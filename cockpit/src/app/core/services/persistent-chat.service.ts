@@ -1118,6 +1118,26 @@ export class PersistentChatService {
     });
     this.destroyRef.onDestroy(() => this._stopAwaitingClock());
 
+    // Stamp the first Session read in the awaiting stretch that shows no
+    // container view after one that did: the woken workspace is back, and the
+    // queued bubble's "busier than usual" notice counts from here. A view
+    // that comes back, or the stretch's end, drops the stamp.
+    effect(() => {
+      const awaiting = this.isAwaitingTurn();
+      const containerView =
+        this.workspaceLifecycle() === null && this.containerLifecycle() !== null;
+      untracked(() => {
+        if (!awaiting || containerView) {
+          this.awaitingSawContainerView = awaiting;
+          if (this.awaitingWorkspaceBackAt() !== null) this.awaitingWorkspaceBackAt.set(null);
+          return;
+        }
+        if (this.awaitingSawContainerView && this.awaitingWorkspaceBackAt() === null) {
+          this.awaitingWorkspaceBackAt.set(Date.now());
+        }
+      });
+    });
+
     // While a send awaits a claim, poll the durable queue block so a unit
     // that gets parked (or a reload that lost the accept) is rendered from
     // the server's truth rather than process-local state. A parked verdict
@@ -1531,6 +1551,10 @@ export class PersistentChatService {
       !this.retirementPermanent(),
   );
   readonly workspaceLifecycle = signal<WorkspaceLifecycleView | null>(null);
+  /** A container Session's workspace from the Session read: asleep, waking
+   *  or a release held. Null for any other Session (a VM Session has
+   *  workspaceLifecycle). */
+  readonly containerLifecycle = signal<WorkspaceLifecycleView | null>(null);
   readonly workspaceCreation = signal<WorkspaceCreationView | null>(null);
   /** The Session read's in-place upgrade state (stateless C1; C2 shares it).
    *  Unknown phases are carried through; only `failed` is acted on here. */
@@ -1660,10 +1684,20 @@ export class PersistentChatService {
    * awaiting. Derived from isAwaitingTurn by a constructor effect, so every
    * pendingTurnCount reset (turn.started, terminal frames, teardown, thread
    * switch) ends the stretch without each site knowing. Feeds the queued
-   * bubble's "busier than usual" escalation and elapsed counter — never a
-   * queue position (deliberate: depth is not user-facing information).
+   * bubble's elapsed counter, and its "busier than usual" escalation unless
+   * the stretch saw its container workspace come back
+   * (awaitingWorkspaceBackAt) — never a queue position (deliberate: depth is
+   * not user-facing information).
    */
   readonly awaitingSince = signal<number | null>(null);
+  /** When the current awaiting stretch saw its container workspace come back
+   *  (ms epoch): the first Session read without a container view after one
+   *  with a view (asleep, waking or a held release). Null while not awaiting,
+   *  while the view lasts, and for a stretch that never had one (an awake
+   *  Session, a VM Session, a pinned Session, an orchestrator without
+   *  container_lifecycle): those count from the send, as before. */
+  readonly awaitingWorkspaceBackAt = signal<number | null>(null);
+  private awaitingSawContainerView = false;
   private readonly awaitingNow = signal(Date.now());
   private awaitingTicker: ReturnType<typeof setInterval> | null = null;
   private queuePollTimer: ReturnType<typeof setInterval> | null = null;
@@ -1672,6 +1706,15 @@ export class PersistentChatService {
   readonly awaitingElapsedMs = computed(() => {
     const since = this.awaitingSince();
     return since === null ? 0 : Math.max(0, this.awaitingNow() - since);
+  });
+  /** What the queued bubble's "busier than usual" notice counts: from
+   *  awaitingWorkspaceBackAt once the woken workspace is back, else from
+   *  awaitingSince. 0 when not awaiting. The elapsed counter keeps
+   *  awaitingElapsedMs. */
+  readonly awaitingNoticeElapsedMs = computed(() => {
+    const since = this.awaitingSince();
+    if (since === null) return 0;
+    return Math.max(0, this.awaitingNow() - (this.awaitingWorkspaceBackAt() ?? since));
   });
 
   private _stopAwaitingClock(): void {
@@ -1903,7 +1946,7 @@ export class PersistentChatService {
   // The composer is open but no thread exists yet; the first send creates
   // the session with a minimal body and the orchestrator resolves the
   // owner's defaults (knowledge-base/knowledge/features/instant_landing_session.md). Distinct
-  // from the composer's persisted text "draft" (localStorage).
+  // from the composer's persisted text "draft" (sessionStorage).
   readonly isDraftSession = signal(false);
   // Resolve the default project and session admission before enabling Send.
   private draftProjectIds: string[] | null = null;
@@ -1912,6 +1955,10 @@ export class PersistentChatService {
   readonly draftDatasourceIds = signal<string[] | null>(null);
   readonly draftDefaultsLoading = signal(false);
   readonly draftDefaultsError = signal(false);
+  /** Why the defaults failed (a server refusal such as "Project access
+   *  changed", or the status's own sentence), for the line with Retry above
+   *  the input; null while nothing failed. */
+  readonly draftDefaultsErrorText = signal<string | null>(null);
   readonly draftConnectorsEnabled = signal(true);
   /** The recovery view's workspace choice (Slice A3). `default` omits the field, so the project or installation decides. */
   readonly draftWorkspaceChoice = signal<WorkspaceChoice>({kind: 'default'});
@@ -1936,6 +1983,14 @@ export class PersistentChatService {
 
   private sse: EventSource | null = null;
   private sseWatchdogTimer: ReturnType<typeof setInterval> | null = null;
+  /** Reads an asleep Session whose workspace is still being put to sleep,
+   *  is coming back or whose release is held; started by a send it accepted
+   *  or by a read that finds it so (_followAsleepSession). */
+  private asleepFollower: {
+    threadId: string;
+    generation: number;
+    timer: ReturnType<typeof setTimeout> | null;
+  } | null = null;
   private sseRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private sseRetryProbeInFlight: { generation: number } | null = null;
   private sseRetryAttempt = 0;
@@ -2557,6 +2612,7 @@ export class PersistentChatService {
     this.sessionReady.set(false);
     if (lifecycle === 'ended' || this.retirementDisposition() === 'ended') {
       this.workspaceLifecycle.set(null);
+      this.containerLifecycle.set(null);
     }
     this.startupPhase.set(null);
     this.connectionState.set('disconnected');
@@ -2858,6 +2914,7 @@ export class PersistentChatService {
     this.draftDatasourceIds.set(null);
     this.draftDefaultsLoading.set(true);
     this.draftDefaultsError.set(false);
+    this.draftDefaultsErrorText.set(null);
     this.error.set(null);
     try {
       // A raw read, kept deliberately: this context is fail-closed, and the
@@ -2918,7 +2975,13 @@ export class PersistentChatService {
     } catch (err) {
       if (generation !== this.draftDefaultsGeneration || !this.isDraftSession()) return;
       this.draftDefaultsError.set(true);
-      this.error.set(this.errors.translate(err, 'chat.draft.defaultsFailed'));
+      const reason = this.errors.translate(err, 'chat.draft.defaultsFailed');
+      this.draftDefaultsErrorText.set(reason);
+      // The landing states it once, on the line above the input, which
+      // cannot be dismissed while Send stays blocked. A refused start's
+      // recovery card keeps the banner it had: its own control says only
+      // that the connectors failed, and the banner carries the reason.
+      if (this.outbox().length > 0) this.error.set(reason);
     } finally {
       if (generation === this.draftDefaultsGeneration) {
         this.draftDefaultsLoading.set(false);
@@ -3434,6 +3497,7 @@ export class PersistentChatService {
         this._switchToPinnedTransport(threadId, 'lane-read');
       }
       this.workspaceLifecycle.set(thread.workspace_lifecycle ?? null);
+      this.containerLifecycle.set(thread.container_lifecycle ?? null);
       this.workspaceCreation.set(thread.workspace_creation ?? null);
       this.workspaceUpgrade.set(thread.workspace_upgrade ?? null);
       if (!lifecycleOnly) {
@@ -3457,6 +3521,13 @@ export class PersistentChatService {
       } else if (thread.status === 'ended') {
         this._retireTerminalControl(threadId, runtimeGeneration);
       }
+      // Asleep while the release still runs, with a wake under way or with a
+      // release held (a reload or remount during one included): each ends
+      // without a frame, so follow it. Plain asleep (since a time) changes
+      // only on a message, which follows it itself, or SSH.
+      if (this._asleepWorkspaceStillChanging()) {
+        this._followAsleepSession(threadId, { readNow: false });
+      }
       return thread;
     } catch (err: any) {
       // A permanent Delete can settle after its request returned a retryable
@@ -3467,6 +3538,12 @@ export class PersistentChatService {
           this.threadStatus() === 'ending') {
         this.disconnect();
         this.deletedThreadId.set(threadId);
+      }
+      // The Session is gone (deleted elsewhere): nothing is left to follow.
+      // Other errors leave the follower reading at its interval.
+      if (err?.status === 404 && this.asleepFollower?.threadId === threadId &&
+          this.asleepFollower.generation === generation) {
+        this._stopAsleepFollower();
       }
       // Non-fatal — UI will show fallback values
       return null;
@@ -3949,6 +4026,83 @@ export class PersistentChatService {
       clearInterval(this.sseWatchdogTimer);
       this.sseWatchdogTimer = null;
     }
+  }
+
+  /** A container Session asleep whose workspace is still being put to sleep
+   *  (`suspended` without a `since`: the server gives none while the release
+   *  runs), is coming back, or whose release is held: it leaves that state
+   *  without a frame. */
+  private _asleepWorkspaceStillChanging(): boolean {
+    if (this.threadStatus() !== 'suspended') return false;
+    const view = this.containerLifecycle();
+    return view?.state === 'waking' || view?.state === 'release_held' ||
+      (view?.state === 'suspended' && !view.since);
+  }
+
+  /**
+   * Follow an asleep Session that changes without a frame: read it every
+   * watchdog interval while it is asleep with its workspace still being put
+   * to sleep (no `since` yet), coming back, or its release held. Started by a
+   * send it accepted (`readNow`: one read at once) and by a read that finds
+   * it so (the next read after an interval). A stateless Session falls
+   * asleep without a terminal frame, the first read that says so can land
+   * while the release still runs, and a message kept behind an idle release
+   * past its point of no return (a held one included) leaves the row
+   * suspended until the release finishes. The watchdog does not read a
+   * suspended Session. Any other read result stops it: awake (the watchdog
+   * reads from there), plain asleep since a time, no container view (VM,
+   * pinned) or a 404 (see _readThreadMeta); so do a switch, a close and the
+   * terminal latch. A read that fails otherwise is tried again at the same
+   * interval. disconnect() cancels it. One runs at a time.
+   */
+  private _followAsleepSession(threadId: string, opts: { readNow: boolean }): void {
+    const generation = this.connectGeneration;
+    const running = this.asleepFollower;
+    if (running?.threadId === threadId && running.generation === generation) return;
+    this._stopAsleepFollower();
+    const follower = {
+      threadId,
+      generation,
+      timer: null as ReturnType<typeof setTimeout> | null,
+    };
+    this.asleepFollower = follower;
+    const viewed = (): boolean =>
+      this.asleepFollower === follower &&
+      this._isCurrentConnect(threadId, generation) &&
+      this.terminalControlThreadId !== threadId;
+    // connect() reads the Session before it reopens the view (its
+    // disconnect() left intentionalClose set), so only the follower's own
+    // reads check the close.
+    const following = (): boolean => viewed() && !this.intentionalClose;
+    const end = (): void => {
+      if (this.asleepFollower === follower) this.asleepFollower = null;
+    };
+    const schedule = (): void => {
+      follower.timer = setTimeout(() => void read(), SSE_WATCHDOG_INTERVAL_MS);
+    };
+    const read = async (): Promise<void> => {
+      follower.timer = null;
+      if (!following()) return end();
+      const observation = await this.loadThreadMeta(threadId, generation, {
+        fresh: true,
+        lifecycleOnly: true,
+      });
+      // null while still following: the read failed (a 404 has already
+      // stopped it), so nothing new was learned; try again while asleep.
+      const again = observation === null
+        ? this.threadStatus() === 'suspended'
+        : this._asleepWorkspaceStillChanging();
+      if (following() && again) schedule();
+      else end();
+    };
+    if (opts.readNow) void read();
+    else if (viewed() && this._asleepWorkspaceStillChanging()) schedule();
+    else end();
+  }
+
+  private _stopAsleepFollower(): void {
+    if (this.asleepFollower?.timer) clearTimeout(this.asleepFollower.timer);
+    this.asleepFollower = null;
   }
 
   /**
@@ -4759,13 +4913,17 @@ export class PersistentChatService {
     this._dispatchCompaction(deferred.focus, deferred.boundaryMessageId);
   }
 
-  /** `/done` on a session without an `archive` socket: the owner End path the
-   *  End button uses, which works on both lanes (and asks before stopping a
-   *  busy stateless turn). Stays on the page, like the socket `/done`. */
+  /** `/done`: the owner End path the End button uses, on every session
+   *  (socket or not, both lanes; it asks before stopping a turn in flight).
+   *  Stays on the page. "Ending session..." is said at once and taken back
+   *  when the user declines to stop the turn: the session then runs on. */
   private async _endFromSlashCommand(): Promise<void> {
+    const line = this._systemMessage('Ending session...');
     try {
       const outcome = await this.endSession();
-      if (outcome === 'retryable') {
+      if (outcome === 'kept') {
+        this.dispatch({ type: 'remove_turn', id: line });
+      } else if (outcome === 'retryable') {
         this.error.set(this.transloco.translate('errors.sessions.endRetryable'));
       }
     } catch (err: unknown) {
@@ -4785,25 +4943,13 @@ export class PersistentChatService {
     const queued = this.controlOutbox.filter((item) => item.threadId === threadId);
     if (queued.length === 0) return;
     this.controlOutbox = this.controlOutbox.filter((item) => item.threadId !== threadId);
-    let failed = false;
     for (const item of queued) {
       let requestId: string | undefined;
-      let method: unknown;
       try {
-        const parsed = JSON.parse(item.frame);
-        requestId = parsed?.request_id;
-        method = parsed?.method;
+        requestId = JSON.parse(item.frame)?.request_id;
       } catch {
         requestId = undefined;
       }
-      if (method === 'archive') {
-        // A /done typed before /connection answered: it already said
-        // "Ending session...", so finish it on the End path instead of
-        // contradicting that line.
-        void this._endFromSlashCommand();
-        continue;
-      }
-      failed = true;
       if (requestId) {
         this._settlePendingConfigUpdate(requestId, {
           ok: false,
@@ -4813,7 +4959,7 @@ export class PersistentChatService {
         });
       }
     }
-    if (failed) this.error.set(this.transloco.translate('chat.control.unavailable'));
+    this.error.set(this.transloco.translate('chat.control.unavailable'));
   }
 
   private _settlePendingConfigUpdate(requestId: string, outcome: ConfigUpdateOutcome): boolean {
@@ -5642,6 +5788,7 @@ export class PersistentChatService {
     this.controlWsReconnectAttempt = 0;
     this.pendingCanvasSourceUpdate = null;
     this._stopSseWatchdog();
+    this._stopAsleepFollower();
     this._stopControlWsWatchdog();
     this._clearSendKickstart();
     if (this.cloudDiffRefreshTimer) {
@@ -5741,6 +5888,7 @@ export class PersistentChatService {
     this.sshHandle.set(null);
     this.threadStatus.set(null);
     this.workspaceLifecycle.set(null);
+    this.containerLifecycle.set(null);
     this.workspaceCreation.set(null);
     this.workspaceUpgrade.set(null);
     this.workspaceUpgradeFailureAnnounced = null;
@@ -6453,6 +6601,14 @@ export class PersistentChatService {
           // the banner is now lying. Clear both.
           this.outboxStalled.set(false);
           this.error.set(null);
+          // An asleep Session accepted this send, and no frame reports the
+          // wake. Read it at once through the shared reader and its guards,
+          // and again every watchdog interval while it stays asleep with its
+          // workspace still being put to sleep, coming back or held
+          // (_followAsleepSession); awake, the watchdog reads it.
+          if (this.threadStatus() === 'suspended') {
+            this._followAsleepSession(tidAtPost, { readNow: true });
+          }
           continue;
         }
         if (result.status === 404 || result.status === 410) {
@@ -7042,15 +7198,12 @@ export class PersistentChatService {
         this.requestCompaction(arg);
         return true;
       case '/done':
-        // The socket verb where one exists (it also syncs the cloud folder
-        // and titles the session); otherwise the owner End path. Announce
-        // only what was actually dispatched.
-        if (this.controlTransport('archive') === 'websocket') {
-          if (this._sendControl({ method: 'archive' })) {
-            this._systemMessage('Ending session...');
-          }
-        } else if (this.threadId() && this._controlPlaneAllowed(this.threadId()!)) {
-          this._systemMessage('Ending session...');
+        // Always the owner End path, also on a session with an open socket:
+        // `/done` is the user's End, exactly like the End button, and only
+        // the End route records it as one (the legion hides a session its
+        // owner ended, and keeps one the idle timeout ended for a day). The
+        // agent's `archive` socket verb stays for other callers.
+        if (this.threadId() && this._controlPlaneAllowed(this.threadId()!)) {
           void this._endFromSlashCommand();
         }
         return true;
@@ -7104,13 +7257,16 @@ export class PersistentChatService {
     }
   }
 
-  private _systemMessage(content: string): void {
+  /** Add a system line to the transcript; returns its id. */
+  private _systemMessage(content: string): string {
+    const id = makeLocalId('sys');
     this.dispatch({
       type: 'system_message',
-      id: makeLocalId('sys'),
+      id,
       content,
       timestamp: Date.now(),
     });
+    return id;
   }
 
   /** Map the durable snapshot's aggregated token telemetry onto `UsageState`,

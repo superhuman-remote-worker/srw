@@ -1,7 +1,7 @@
 import {Component, DestroyRef, computed, effect, inject, signal} from '@angular/core';
 import {Router} from '@angular/router';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
-import {ApiService} from '../../core/services/api.service';
+import {ApiService, IdeSessionStatus} from '../../core/services/api.service';
 import {DataService} from '../../core/services/data.service';
 import {UserService} from '../../core/services/user.service';
 import {Datasource, Job, ProjectMemberRole, PullRequestStatus, RepositoryForge} from '../../core/models/api.model';
@@ -1122,6 +1122,7 @@ export class JobReviewComponent {
         if (result.code_server_url) {
           window.open(result.code_server_url, '_blank');
         }
+        this.noteIdeFromGit(result);
         return;
       }
 
@@ -1159,6 +1160,15 @@ export class JobReviewComponent {
       }
       this.ideLoading.set(false);
     });
+  }
+
+  /** An IDE opened from the Git repository lacks the files that were never
+   *  committed: say so, as a note and not an error. */
+  private noteIdeFromGit(result: IdeSessionStatus): void {
+    if (result.git_fallback) {
+      this.resultMessage.set(this.transloco.translate('jobs.ide.fromGit'));
+      this.resultIsError.set(false);
+    }
   }
 
   private openVmIde(jobId: string): void {
@@ -1246,6 +1256,7 @@ export class JobReviewComponent {
           if (result.code_server_url) {
             window.open(result.code_server_url, '_blank');
           }
+          this.noteIdeFromGit(result);
         } else if (result.status === 'failed' || result.status === 'unavailable') {
           if (this.idePollingInterval) clearInterval(this.idePollingInterval);
           this.idePollingInterval = null;

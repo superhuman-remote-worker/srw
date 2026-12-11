@@ -21,10 +21,12 @@ import dataclasses
 import functools
 import hashlib
 import json
+import logging
 import threading
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4
 
 import asyncpg
@@ -509,6 +511,9 @@ async def test_a_background_restore_cut_off_by_its_bound_is_counted_and_holds(
 ):
     monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "1")
     w = await released_job(db, monkeypatch)
+    # The hold gives the restore's Pod back; the cluster deletes it as a real
+    # one does, so its cleanup settles.
+    terminates_when_deleted(w)
     entered = asyncio.Event()
 
     class UnendingExtract(FakeExtract):
@@ -540,6 +545,8 @@ async def test_a_background_restore_cut_off_by_its_bound_is_counted_and_holds(
     assert reservation["restore_work_claimed_by"] is None
     assert reservation["restore_work_completed_at"] is None
     assert context["workspace_container"][MARKER] is True
+    # The count held: the restore's Pod was given back.
+    await assert_its_pod_was_given_back(db, w)
 
     # At the limit the next wake answers HELD with that reason and starts
     # nothing.
@@ -827,6 +834,9 @@ async def test_a_dispatcher_pass_after_a_failed_extract_claims_nothing_and_count
 ):
     monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "2")
     w = await released_job(db, monkeypatch)
+    # The hold gives the restore's Pod back; the cluster deletes it as a real
+    # one does, so its cleanup settles.
+    terminates_when_deleted(w)
     # Queued for its next turn, as Resume leaves a job whose workspace is asleep.
     await set_status(db, w.job_id, "paused")
     extract = FakeExtract(db, answers=[False] * 5)
@@ -864,6 +874,8 @@ async def test_a_dispatcher_pass_after_a_failed_extract_claims_nothing_and_count
         restore = await assert_queued_and_not_restored()
         assert len(extract.calls) == 2
         assert (restore["attempts"], restore["held"]) == (2, True)
+        # The count held: the restore's Pod was given back.
+        await assert_its_pod_was_given_back(db, w)
 
         # Held: a further pass restores nothing.
         await step_past_the_restore_backoff(db, w)
@@ -909,9 +921,47 @@ async def assert_waiting_on_the_unrestored_pod(db, w, dispatcher):
     return row["context"]["workspace_restore"]
 
 
+async def cleanup_intents_of_pod(db, w, runtime):
+    """The cleanup intents of the job's workspace Pod ``runtime``."""
+    return [
+        dict(row)
+        for row in await db.fetch(
+            "SELECT * FROM managed_repository_workspace_cleanup_intents "
+            "WHERE owner_kind='job' AND owner_id=$1 "
+            "AND scope='workspace_container' AND runtime_incarnation=$2",
+            w.job_id,
+            UUID(runtime),
+        )
+    ]
+
+
+async def assert_its_pod_was_given_back(db, w):
+    """The restore is held and its new Pod is gone: deleted with its own UID
+    as the precondition (the fake asserts it) and put back to sleep with the
+    marker, as a lost restore Pod is. Returns the job's row."""
+    row = await job_row(db, w.job_id)
+    [given_back] = w.restore.created
+    assert w.restore.deleted == [given_back]
+    assert "pod" not in w.cluster.resources
+    workspace = row["context"]["workspace_container"]
+    assert (workspace["status"], workspace[MARKER]) == ("suspended", True)
+    assert workspace["_runtime_incarnation"] == given_back
+    [retirement] = await cleanup_intents_of_pod(db, w, given_back)
+    assert (retirement["target_disposition"], retirement["result_kind"]) == (
+        "suspended",
+        "settled",
+    )
+    assert retirement["snapshot_restore_required"] is True
+    assert row["context"]["workspace_restore"]["held"] is True
+    return row
+
+
 async def held_after_the_attempt_limit(db, w, extract, dispatcher, tmp_path):
     """Resume an asleep job and run the dispatcher until its restore holds
-    (``CONTAINER_RESTORE_MAX_ATTEMPTS=3``, every extract fails)."""
+    (``CONTAINER_RESTORE_MAX_ATTEMPTS=3``, every extract fails). Below the
+    limit the restore's new Pod stays for the next try; the count that holds
+    gives it back (:func:`assert_its_pod_was_given_back`)."""
+    terminates_when_deleted(w)
     result = await resume(db, tmp_path, w)
     assert result == {"status": "queued", "message": ASLEEP, "job_id": str(w.job_id)}
     row = await job_row(db, w.job_id)
@@ -922,7 +972,15 @@ async def held_after_the_attempt_limit(db, w, extract, dispatcher, tmp_path):
             # The failed restore's work is offered again only after 30 s.
             await step_past_the_restore_backoff(db, w)
         await dispatch_tests.dispatch_pending_jobs(dependencies=dispatcher.deps)
-        restore = await assert_waiting_on_the_unrestored_pod(db, w, dispatcher)
+        if attempt < 3:
+            restore = await assert_waiting_on_the_unrestored_pod(db, w, dispatcher)
+            assert w.restore.deleted == []
+        else:
+            row = await assert_its_pod_was_given_back(db, w)
+            assert (row["status"], row["assigned_agent_id"]) == ("paused", None)
+            dispatcher.delivery.dispatch.assert_not_awaited()
+            dispatcher.delivery.resume.assert_not_awaited()
+            restore = row["context"]["workspace_restore"]
         assert len(extract.calls) == attempt
         assert (restore["attempts"], restore["held"]) == (attempt, attempt == 3)
         assert restore["last_error"] == EXTRACT_FAILED
@@ -942,13 +1000,15 @@ async def test_corrupt_archive_holds_after_the_attempt_limit(
         held = await held_after_the_attempt_limit(db, w, extract, dispatcher, tmp_path)
         assert held["held_at"]
 
-        # Held: a fourth pass restores nothing and creates no Pod.
+        # Held: a fourth pass restores nothing and creates no Pod. The Pod
+        # that could not be restored was given back at the hold.
         await step_past_the_restore_backoff(db, w)
         await dispatch_tests.dispatch_pending_jobs(dependencies=dispatcher.deps)
-        assert await assert_waiting_on_the_unrestored_pod(db, w, dispatcher) == held
+        row = await assert_its_pod_was_given_back(db, w)
+        assert row["context"]["workspace_restore"] == held
+        assert (row["status"], row["assigned_agent_id"]) == ("paused", None)
         assert len(extract.calls) == 3
         assert len(w.restore.created) == 1
-        assert w.restore.deleted == []
     finally:
         await dispatcher.deps.state.drain()
 
@@ -964,9 +1024,10 @@ async def test_resume_retries_a_held_workspace(
     dispatcher = await dispatcher_for(db, w, service, monkeypatch)
     try:
         await held_after_the_attempt_limit(db, w, extract, dispatcher, tmp_path)
+        [given_back] = w.restore.created
 
-        # The held Pod is `ready` with an address: Resume would have posted to
-        # the agent directly. It resets the hold and queues the job instead.
+        # The held workspace is asleep again (its Pod was given back at the
+        # hold). Resume resets the hold and queues the job for the wake.
         result = await resume(db, tmp_path, w)
 
         assert result == {
@@ -974,18 +1035,35 @@ async def test_resume_retries_a_held_workspace(
             "message": RETRYING,
             "job_id": str(w.job_id),
         }
-        restore = await assert_waiting_on_the_unrestored_pod(db, w, dispatcher)
+        row = await job_row(db, w.job_id)
+        assert (row["status"], row["assigned_agent_id"]) == ("paused", None)
+        workspace = row["context"]["workspace_container"]
+        assert (workspace["status"], workspace[MARKER]) == ("suspended", True)
+        assert workspace["_runtime_incarnation"] == given_back
+        restore = row["context"]["workspace_restore"]
         assert (restore["attempts"], restore["held"], restore["held_at"]) == (
             0,
             False,
             None,
         )
 
-        # The next pass restores into the same Pod; the extract now works.
-        await step_past_the_restore_backoff(db, w)
+        # The next pass restores from the given-back Pod's suspension into a
+        # new Pod; the extract now works and still expects the release's
+        # checksum.
         await dispatch_tests.dispatch_pending_jobs(dependencies=dispatcher.deps)
         assert len(extract.calls) == 4
-        assert_restored(await context_of(db, w), w)
+        assert (
+            extract.calls[-1]["expected_checksum_sha256"] == (w.snapshots.checksums[0])
+        )
+        [_, restored] = w.restore.created
+        assert restored != given_back
+        context = await context_of(db, w)
+        workspace = context["workspace_container"]
+        assert (workspace["status"], workspace[MARKER]) == ("ready", False)
+        assert workspace["_runtime_incarnation"] == restored
+        restore = context["workspace_restore"]
+        assert restore["attempts"] == 0 and restore["held"] is False
+        assert restore["notice_pending"] is True and restore["source"] == "snapshot"
 
         # A restored workspace is dispatched as any other.
         for _ in range(2):
@@ -1001,9 +1079,286 @@ async def test_resume_retries_a_held_workspace(
         assert str(row["assigned_agent_id"]) == dispatcher.agent_id
         assert row["context"]["workspace_container"][MARKER] is False
         assert len(extract.calls) == 4
-        assert len(w.restore.created) == 1
+        assert len(w.restore.created) == 2
     finally:
         await dispatcher.deps.state.drain()
+
+
+@pytest.mark.asyncio
+async def test_a_held_restore_gives_its_pod_back(db, monkeypatch):
+    """A corrupt archive, three attempts. Below the limit the restore's new
+    Pod stays for the next try; the count that holds gives it back, after its
+    restore work was released, and nothing is captured from it."""
+    monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "3")
+    w = await released_job(db, monkeypatch)
+    terminates_when_deleted(w)
+    extract = FakeExtract(db, answers=[False] * 10)
+    service = suspension_for(db, w, extract)
+    snapshot = (await context_of(db, w))["snapshot"]
+    captures = list(w.snapshots.captures)
+
+    for attempt in (1, 2):
+        if attempt > 1:
+            await step_past_the_restore_backoff(db, w)
+        assert await wake(db, w, service, inline=True) == WakeResult(WakeState.WAKING)
+        workspace = (await context_of(db, w))["workspace_container"]
+        assert (workspace["status"], workspace[MARKER]) == ("ready", True)
+        assert workspace["_runtime_incarnation"] == w.restore.created[0]
+        assert w.restore.deleted == []
+
+    await step_past_the_restore_backoff(db, w)
+    assert await wake(db, w, service, inline=True) == WakeResult(
+        WakeState.HELD, EXTRACT_FAILED
+    )
+
+    row = await assert_its_pod_was_given_back(db, w)
+    restore = row["context"]["workspace_restore"]
+    assert (restore["attempts"], restore["last_error"]) == (3, EXTRACT_FAILED)
+    assert restore["held_at"]
+    assert len(extract.calls) == 3
+    # Its restore work was let go, not completed, before the cleanup.
+    [reservation] = await restore_reservations(db, w)
+    assert reservation["restore_work_claimed_by"] is None
+    assert reservation["restore_work_completed_at"] is None
+    # Nothing was captured from it: the released archive stays the job's
+    # snapshot.
+    assert w.snapshots.captures == captures
+    assert row["context"]["snapshot"] == snapshot
+    assert (row["status"], row["assigned_agent_id"]) == ("pending_review", None)
+
+    # Held: the wake starts nothing and asks for no Pod.
+    assert await wake(db, w, service, inline=True) == WakeResult(
+        WakeState.HELD, EXTRACT_FAILED
+    )
+    assert len(w.restore.created) == 1
+    assert len(extract.calls) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("limit", "held"), [("1", True), ("2", False)], ids=["holds", "below-the-limit"]
+)
+async def test_the_timed_out_background_restore_that_holds_gives_its_pod_back(
+    db, monkeypatch, limit, held
+):
+    monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", limit)
+    w = await released_job(db, monkeypatch)
+    terminates_when_deleted(w)
+    entered = asyncio.Event()
+
+    class UnendingExtract(FakeExtract):
+        async def __call__(self, job_id, ssh_host, **kwargs):
+            await super().__call__(job_id, ssh_host, **kwargs)
+            entered.set()
+            await asyncio.Event().wait()
+
+    extract = UnendingExtract(db)
+    service = suspension_for(db, w, extract)
+    dependencies = WakeDependencies(
+        store=db, workspace_suspension=service, preflight_timeout_seconds=3
+    )
+
+    assert await wake_job_workspace(
+        str(w.job_id), dependencies=dependencies
+    ) == WakeResult(WakeState.WAKING)
+    task = wake_module._restore_tasks[str(w.job_id)]
+    assert await asyncio.wait_for(task, 30) is False
+
+    assert entered.is_set()
+    row = await job_row(db, w.job_id)
+    restore = row["context"]["workspace_restore"]
+    assert (restore["attempts"], restore["held"]) == (1, held)
+    assert restore["last_error"] == "restore timed out"
+    [created] = w.restore.created
+    if held:
+        await assert_its_pod_was_given_back(db, w)
+        assert await wake_job_workspace(
+            str(w.job_id), dependencies=dependencies
+        ) == WakeResult(WakeState.HELD, "restore timed out")
+        assert str(w.job_id) not in wake_module._restore_tasks
+    else:
+        # Below the limit the Pod stays for the next try.
+        workspace = row["context"]["workspace_container"]
+        assert (workspace["status"], workspace[MARKER]) == ("ready", True)
+        assert workspace["_runtime_incarnation"] == created
+        assert w.restore.deleted == []
+        assert await cleanup_intents_of_pod(db, w, created) == []
+    assert len(w.restore.created) == 1
+    assert len(extract.calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry", ["resume", "ide-retry"])
+async def test_resume_of_a_held_job_whose_pod_was_given_back_restores_into_a_new_pod(
+    db, monkeypatch, tmp_path, no_dispatcher_error, retry
+):
+    monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "1")
+    w = await released_job(db, monkeypatch)
+    terminates_when_deleted(w)
+    extract = FakeExtract(db, answers=[False])
+    service = suspension_for(db, w, extract)
+    assert await wake(db, w, service, inline=True) == WakeResult(
+        WakeState.HELD, EXTRACT_FAILED
+    )
+    await assert_its_pod_was_given_back(db, w)
+    [given_back] = w.restore.created
+
+    if retry == "resume":
+        result = await resume(db, tmp_path, w)
+        assert result == {
+            "status": "queued",
+            "message": RETRYING,
+            "job_id": str(w.job_id),
+        }
+        dispatcher = await dispatcher_for(db, w, service, monkeypatch)
+        try:
+            await dispatch_tests.dispatch_pending_jobs(dependencies=dispatcher.deps)
+        finally:
+            await dispatcher.deps.state.drain()
+    else:
+        # Opening the IDE asks the wake with ``retry_held``.
+        assert await wake(db, w, service, retry_held=True, inline=True) == WakeResult(
+            WakeState.WAKING
+        )
+
+    # A new Pod from the same snapshot: the restore starts from the
+    # given-back Pod's suspension and still expects the release's checksum.
+    [_, restored] = w.restore.created
+    assert restored != given_back
+    context = await context_of(db, w)
+    workspace = context["workspace_container"]
+    assert (workspace["status"], workspace[MARKER]) == ("ready", False)
+    assert workspace["_runtime_incarnation"] == restored
+    assert len(extract.calls) == 2
+    assert extract.calls[-1]["expected_checksum_sha256"] == w.snapshots.checksums[0]
+    restore = context["workspace_restore"]
+    assert (restore["attempts"], restore["held"]) == (0, False)
+    assert w.restore.deleted == [given_back]
+    assert await wake(db, w, service) == WakeResult(WakeState.READY)
+
+
+@asynccontextmanager
+async def _no_vector_connection():
+    yield SimpleNamespace(execute=AsyncMock())
+
+
+async def job_controls_for(db, w, snapshots):
+    """The real Cancel and Delete of a job: its real job-end teardown and the
+    real reclaim of its workspace history. The agent, the repository, the
+    vector store and the notifications are stand-ins."""
+    from orchestrator.services.job_mutation_controls import JobControlOperations
+    from orchestrator.services.job_workspace_history_cleanup import (
+        reclaim_job_workspace_history,
+    )
+
+    dependencies = await teardown_dependencies(db, w)
+    return JobControlOperations(
+        SimpleNamespace(
+            store=db,
+            logger=logging.getLogger(__name__),
+            completion_commands_enabled=lambda: False,
+            completion_control=SimpleNamespace(
+                dispatch_guard_kwargs=lambda: {},
+                active_claim=lambda _job: False,
+            ),
+            manifest_cancel=AsyncMock(return_value=False),
+            archive_and_cleanup_workspace=functools.partial(
+                thread_retirement.archive_and_cleanup_workspace,
+                dependencies=dependencies,
+            ),
+            handle_scholar_completion=AsyncMock(),
+            maybe_wake_session=AsyncMock(),
+            kick_session_wake_drain=MagicMock(),
+            trigger_dispatch=MagicMock(),
+            resolve_job_notifications=AsyncMock(),
+            snapshot_service=snapshots,
+            gitea_client=SimpleNamespace(is_initialized=False),
+            revoke_and_delete_managed_repository=AsyncMock(return_value=True),
+            vector_db=SimpleNamespace(acquire=_no_vector_connection),
+            reclaim_job_workspace_history=lambda job_id: (
+                reclaim_job_workspace_history(db, w.provisioner, job_id)
+            ),
+        )
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["asleep", "held-pod-given-back"])
+async def test_a_held_job_whose_pod_was_given_back_can_be_cancelled_and_deleted(
+    db, monkeypatch, state
+):
+    """Cancel answers as for a job asleep: its workspace record becomes
+    `deleted` for its last Pod, no Pod is deleted and nothing is captured.
+    Delete then removes the job and its snapshot."""
+    monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "1")
+    w = await released_job(db, monkeypatch)
+    terminates_when_deleted(w)
+    monkeypatch.setattr(w.provisioner, "_snapshot_service", w.snapshots)
+    last_pod = w.runtime
+    if state == "held-pod-given-back":
+        service = suspension_for(db, w, FakeExtract(db, answers=[False]))
+        assert await wake(db, w, service, inline=True) == WakeResult(
+            WakeState.HELD, EXTRACT_FAILED
+        )
+        await assert_its_pod_was_given_back(db, w)
+        [last_pod] = w.restore.created
+    before = await job_row(db, w.job_id)
+    assert before["context"]["workspace_container"]["status"] == "suspended"
+    deleted = list(w.restore.deleted)
+    captures = list(w.snapshots.captures)
+    snapshots = SimpleNamespace(
+        is_available=True,
+        delete_snapshot=AsyncMock(return_value=True),
+        delete_blob=AsyncMock(),
+    )
+    controls = await job_controls_for(db, w, snapshots)
+
+    cancelled = await controls.cancel(
+        str(w.job_id), job=await db.get_job(str(w.job_id))
+    )
+
+    assert cancelled == {"status": "cancelled"}
+    row = await job_row(db, w.job_id)
+    assert row["status"] == "cancelled"
+    gone = row["context"]["workspace_container"]
+    assert (gone["status"], gone["_runtime_incarnation"]) == ("deleted", last_pod)
+    assert w.restore.deleted == deleted
+    assert "pod" not in w.cluster.resources
+    assert w.snapshots.captures == captures
+    assert row["context"]["snapshot"] == before["context"]["snapshot"]
+    # The cancel admitted the terminal reclaim of that Pod; Delete waits for
+    # it until the cleanup sweep has settled it.
+    unsettled = [
+        intent
+        for intent in await cleanup_intents_of_pod(db, w, last_pod)
+        if intent["settled_at"] is None
+    ]
+    assert [intent["target_disposition"] for intent in unsettled] == ["deleted"]
+    assert await db.job_workspace_delete_blocker(str(w.job_id)) == "releasing"
+    await w.provisioner.reconcile_pending_workspace_cleanup_intents()
+    [terminal] = [
+        intent
+        for intent in await cleanup_intents_of_pod(db, w, last_pod)
+        if intent["resource_policy"] == "terminal_reclaim"
+    ]
+    assert (terminal["target_disposition"], terminal["result_kind"]) == (
+        "deleted",
+        "settled",
+    )
+    # An earlier Pod's history (the released Pod, for a job whose restore
+    # Pod was given back) is completed by Delete itself.
+
+    result = await controls.delete(
+        str(w.job_id),
+        caller={"id": str(uuid4()), "is_admin": True},
+        job=await db.get_job(str(w.job_id)),
+    )
+
+    assert result["status"] == "deleted"
+    assert await db.get_job(str(w.job_id)) is None
+    snapshots.delete_snapshot.assert_awaited_once_with(str(w.job_id))
+    assert w.restore.deleted == deleted
+    assert w.restore.created == ([] if state == "asleep" else [last_pod])
 
 
 ARCHIVE = b"the released home, as tar.zst"
@@ -1195,16 +1550,22 @@ REPROVISIONING = "No live sandbox workspace — queued for re-provisioning"
 def terminates_when_deleted(w):
     """The fake cluster deletes the job's Pod as a real one does: its kubelet
     stops every container, and the Pod stays, terminating, until its
-    process-zero finalizer is released."""
-    pod = w.cluster.resources["pod"]
+    process-zero finalizer is released. Applies to whichever Pod the job has
+    when it is deleted, also one created after this call."""
+    resources = w.cluster.resources
 
     def delete_pod(*, name, body=None, **_):
+        pod = resources.get("pod")
+        if pod is None or pod.metadata.name != name:
+            raise ApiException(status=404)
         assert body["preconditions"]["uid"] == pod.metadata.uid
-        pod.metadata.deletion_timestamp = datetime.now(timezone.utc)
-        stop_every_container(pod, exit_code=143)
+        if pod.metadata.deletion_timestamp is None:
+            pod.metadata.deletion_timestamp = datetime.now(timezone.utc)
+            stop_every_container(pod, exit_code=143)
         w.restore.deleted.append(pod.metadata.uid)
 
     def release_finalizer(*, name, body, **_):
+        pod = resources["pod"]
         assert {
             "op": "test",
             "path": "/metadata/uid",
@@ -1414,25 +1775,54 @@ async def test_resume_of_a_job_cancelled_under_restore_is_queued_for_a_new_works
 async def test_resume_of_a_job_cancelled_while_its_restore_was_held(
     db, monkeypatch, tmp_path, no_dispatcher_error
 ):
-    """The hold makes the predicate true whatever the marker says, so Resume
-    takes the wake's queue path and resets the hold first. Without the hold
-    the leftover marker on the `deleted` record counts for nothing: the next
-    dispatcher pass makes a new workspace and hands the job to its agent."""
+    """The hold makes the predicate true whatever the workspace record says,
+    but nothing is restored from a `deleted` record: once the cleanup sweep
+    has settled the end of its last Pod, Resume asks for a new workspace, as
+    for a job asleep, and resets the hold. Without the hold the `deleted`
+    record counts for nothing: the next dispatcher pass makes a new
+    workspace and hands the job to its agent. A Resume before the sweep:
+    ``test_resume_of_a_held_job_cancelled_waits_for_the_cleanup_sweep``."""
     monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "1")
     w = await released_job(db, monkeypatch)
+    terminates_when_deleted(w)
     extract = FakeExtract(db, answers=[False])
     service = suspension_for(db, w, extract)
-    gone = await cancelled_under_restore(
-        db, w, service, monkeypatch, answer=WakeResult(WakeState.HELD, EXTRACT_FAILED)
+    # The count that holds gives the restore's new Pod back: the job is
+    # asleep again when it is cancelled.
+    assert await wake(db, w, service, inline=True) == WakeResult(
+        WakeState.HELD, EXTRACT_FAILED
     )
+    await assert_its_pod_was_given_back(db, w)
+    [created] = w.restore.created
+    assert await db.cancel_job(str(w.job_id)) is True
+    monkeypatch.setattr(w.provisioner, "_snapshot_service", w.snapshots)
+    await thread_retirement.archive_and_cleanup_workspace(
+        str(w.job_id), dependencies=await teardown_dependencies(db, w)
+    )
+    # The teardown found no Pod: nothing more was deleted or captured. As
+    # for any job asleep, the cancel admitted the terminal reclaim of that
+    # Pod and the cleanup sweep settles it.
+    assert w.restore.deleted == [created]
+    assert len(w.snapshots.captures) == 1
+    await w.provisioner.reconcile_pending_workspace_cleanup_intents()
     row = await job_row(db, w.job_id)
+    assert row["status"] == "cancelled"
+    gone = row["context"]["workspace_container"]
+    assert (gone["status"], gone["_runtime_incarnation"]) == ("deleted", created)
+    # As for a job asleep: the marker and the time it went to sleep are
+    # dropped with the move to `deleted`.
+    assert MARKER not in gone and "suspended_at" not in gone
     held = row["context"]["workspace_restore"]
     assert (held["held"], held["attempts"]) == (True, 1)
     assert job_workspace_needs_wake(row) is True
 
     result = await resume_for_a_new_workspace(db, tmp_path, w)
 
-    assert result == {"status": "queued", "message": RETRYING, "job_id": str(w.job_id)}
+    assert result == {
+        "status": "queued",
+        "message": REPROVISIONING,
+        "job_id": str(w.job_id),
+    }
     row = await job_row(db, w.job_id)
     assert row["status"] == "paused"
     assert row["assigned_agent_id"] is None
@@ -1452,6 +1842,152 @@ async def test_resume_of_a_job_cancelled_while_its_restore_was_held(
     assert row["status"] == "processing"
     assert str(row["assigned_agent_id"]) == agent
     assert len(extract.calls) == 1
+
+
+async def resume_refused(db, tmp_path, w):
+    """The real Resume, which refuses: its answer."""
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as refused:
+        await resume_for_a_new_workspace(db, tmp_path, w)
+    return refused.value.status_code, refused.value.detail
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lane", ["pinned", "stateless"])
+@pytest.mark.parametrize(
+    "state", ["asleep", "asleep-at-the-hold", "held-pod-given-back"]
+)
+async def test_resume_of_a_held_job_cancelled_waits_for_the_cleanup_sweep(
+    db, monkeypatch, tmp_path, no_dispatcher_error, state, lane
+):
+    """Cancel, then Resume before the cleanup sweep has settled the terminal
+    reclaim of the last Pod: a held job gets the answer a job asleep gets,
+    and the refused Resume changes nothing. After the sweep, Resume resets
+    the hold and arms the Git rebuild notice as for the job asleep, and the
+    dispatcher gives the job a new workspace."""
+    monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "1")
+    w = await released_job(db, monkeypatch)
+    terminates_when_deleted(w)
+    await db.execute("UPDATE jobs SET execution_lane=$2 WHERE id=$1", w.job_id, lane)
+    monkeypatch.setattr(w.provisioner, "_snapshot_service", w.snapshots)
+    extract = FakeExtract(db, answers=[False])
+    service = suspension_for(db, w, extract)
+    last_pod = w.runtime
+    if state == "held-pod-given-back":
+        assert await wake(db, w, service, inline=True) == WakeResult(
+            WakeState.HELD, EXTRACT_FAILED
+        )
+        await assert_its_pod_was_given_back(db, w)
+        [last_pod] = w.restore.created
+    elif state == "asleep-at-the-hold":
+        # An older hold (a lost or overdue restore Pod) left the job asleep,
+        # its record naming its released Pod.
+        await a_ready_pod_without_the_marker_and_a_held_restore(db, w.job_id)
+    controls = await job_controls_for(
+        db,
+        w,
+        SimpleNamespace(
+            is_available=True, delete_snapshot=AsyncMock(), delete_blob=AsyncMock()
+        ),
+    )
+    assert await controls.cancel(
+        str(w.job_id), job=await db.get_job(str(w.job_id))
+    ) == {"status": "cancelled"}
+    # The job's repository, and the `emptyDir` home of its last Pod: the new
+    # Pod starts empty and the agent is told it clones the repository again.
+    await db.execute("UPDATE jobs SET repo_name='repo' WHERE id=$1", w.job_id)
+    await write_past_the_guards(
+        db,
+        "UPDATE jobs SET context=jsonb_set(context,"
+        "'{_workspace_binding,backing_id}',to_jsonb($2::text)) WHERE id=$1",
+        w.job_id,
+        f"k8s-pod:srw:{last_pod}",
+    )
+    cancelled = await job_row(db, w.job_id)
+    gone = cancelled["context"]["workspace_container"]
+    assert (gone["status"], gone["_runtime_incarnation"]) == ("deleted", last_pod)
+    hold = cancelled["context"].get("workspace_restore")
+    if state == "asleep":
+        assert hold is None
+    else:
+        assert (hold["held"], hold["attempts"]) == (True, 1)
+        assert job_workspace_needs_wake(cancelled) is True
+
+    # Before the sweep: refused as for a job asleep, and nothing is written.
+    assert await resume_refused(db, tmp_path, w) == (
+        409,
+        {
+            "code": "job_state_conflict",
+            "message": (
+                "The Job's workspace changed while this request ran. Reload the "
+                "Job and try again."
+            ),
+        },
+    )
+    row = await job_row(db, w.job_id)
+    assert row["status"] == "cancelled"
+    assert row["assigned_agent_id"] is None
+    assert row["context"] == cancelled["context"]
+    assert w.restore.created == ([] if state != "held-pod-given-back" else [last_pod])
+    if lane == "stateless":
+        assert await worker_unit(db, w) is None
+
+    await w.provisioner.reconcile_pending_workspace_cleanup_intents()
+
+    result = await resume_for_a_new_workspace(db, tmp_path, w)
+
+    assert result == {
+        "status": "queued",
+        "message": REPROVISIONING,
+        "job_id": str(w.job_id),
+    }
+    row = await job_row(db, w.job_id)
+    assert row["status"] == "paused"
+    assert row["assigned_agent_id"] is None
+    assert row["context"]["workspace_container"] == gone
+    # The hold is reset, and the Git rebuild notice is armed as for the job
+    # asleep.
+    restore = row["context"]["workspace_restore"]
+    assert (restore["held"], restore["held_at"], restore["attempts"]) == (
+        False,
+        None,
+        0,
+    )
+    assert (restore["source"], restore["notice_pending"]) == ("git", True)
+    assert job_workspace_needs_wake(row) is False
+    # The repository has no managed repository authority here, which the
+    # dispatcher's claim asks for.
+    await db.execute("UPDATE jobs SET repo_name=NULL WHERE id=$1", w.job_id)
+
+    monkeypatch.delenv("CONTAINER_STARTUP_STAGE_AUTHORITY_ENABLED", raising=False)
+    if lane == "stateless":
+        # The worker batch stays closed until the dispatcher has given the
+        # job its new workspace and admitted it.
+        assert (await worker_unit(db, w))["state"] == "done"
+        w.provisioner._core_api.patch_namespaced_pod.side_effect = None
+        w.restore = restorable(w, monkeypatch)
+        before = await creation_reservations(db, w)
+        row = await admit_and_claim_the_stateless_job(db, w, service, monkeypatch)
+        made = [
+            (kind, runtime)
+            for _id, kind, runtime in await creation_reservations(db, w)
+            if (_id, kind, runtime) not in before
+        ]
+        created = w.restore.created
+    else:
+        made, created, agent = await one_dispatcher_pass(db, w, service, monkeypatch)
+
+    [fresh] = created
+    assert made == [("create", fresh)]
+    row = await job_row(db, w.job_id)
+    workspace = row["context"]["workspace_container"]
+    assert (workspace["status"], workspace["_runtime_incarnation"]) == ("ready", fresh)
+    assert MARKER not in workspace
+    assert row["status"] == "processing"
+    if lane == "pinned":
+        assert str(row["assigned_agent_id"]) == agent
+    assert len(extract.calls) == (1 if state == "held-pod-given-back" else 0)
 
 
 @pytest.mark.asyncio
@@ -1850,6 +2386,9 @@ async def test_a_second_reply_to_a_held_job_keeps_the_first(
 
     monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "1")
     w = await released_job(db, monkeypatch)
+    # The hold gives the restore's Pod back; the cluster deletes it as a real
+    # one does, so its cleanup settles and the retry restores into a new Pod.
+    terminates_when_deleted(w)
     await db.execute("UPDATE jobs SET execution_lane=$2 WHERE id=$1", w.job_id, lane)
     extract = FakeExtract(db, answers=[False])
     service = suspension_for(db, w, extract)

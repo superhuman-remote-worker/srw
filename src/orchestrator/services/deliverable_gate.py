@@ -691,9 +691,9 @@ def _render_bounce_feedback(
 ) -> tuple[str, str]:
     """(full feedback, short banner reason) for a bounced seal.
 
-    The full text rides ``queued_feedback`` into the worker's compacted
-    context; the short reason renders verbatim in the [FEEDBACK_RESUME]
-    banner (P1-A honest-cause contract).
+    The full text rides ``queued_feedback`` into the worker's conversation
+    (compacted only when it is over its thresholds); the short reason renders
+    verbatim in the [FEEDBACK_RESUME] banner (P1-A honest-cause contract).
     """
     sha = report.get("commit_sha")
     where = f"commit {sha[:12]}" if sha else "the branch HEAD"

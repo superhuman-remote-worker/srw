@@ -214,9 +214,8 @@ def paused_grace_seconds() -> float:
     minutes into that window (see
     knowledge-base/knowledge/issues/vm_upgrade_pause_workspace_reaped_before_approval.md). Keep it
     warm for the grace so a fast decision resumes losslessly; a slow one pays
-    a snapshot-restore. Defaults to the suspension sweep's
-    ``WORKSPACE_IDLE_TIMEOUT`` (minutes, default 30) so the graceful
-    snapshot-then-free path gets first claim on the workspace.
+    a snapshot-restore. Defaults to ``WORKSPACE_IDLE_TIMEOUT`` (minutes,
+    default 30).
     """
     try:
         return float(os.environ["WORKSPACE_PAUSED_REAP_GRACE_S"])
@@ -382,6 +381,10 @@ class WorkspaceInstanceManager:
         # or with CONTAINER_IDLE_RELEASE_ENABLED off, the tick queues nothing
         # and the reap predicates answer as they always did.
         self._idle_release = idle_release
+        # Owned waiting workspaces whose Pod never got an address, by Pod UID
+        # (a job's Pod name repeats): neither released nor reaped, so each Pod
+        # is reported once per process.
+        self._reported_addressless_idle_jobs: set[str] = set()
         # What the tick wakes an interrupted restore with (``WakeDependencies``:
         # the dispatcher's store and suspension service, and its preflight
         # timeout). Without it the tick continues no restore.
@@ -567,6 +570,10 @@ class WorkspaceInstanceManager:
         command (a Pod in any other phase is the unhealthy path's, or not up
         yet). A Pod whose restore has not finished (``restore_required``) is
         never a candidate; its restore is :meth:`continue_restores`' work.
+        An owned waiting job whose ``Pending`` or ``Running`` Pod is older
+        than the wait period and has no address (and no unfinished restore) is
+        reported once per Pod UID with a WARNING: neither the release nor the
+        reaper takes it.
         One read-only query (:func:`due_idle_release_job_ids`) says
         which of them get a turn and in which order; their ids are submitted
         in that order until ``container_idle_release_max_per_tick()`` were
@@ -592,6 +599,27 @@ class WorkspaceInstanceManager:
         for inst in instances:
             if not self._idle_release_owns(inst):
                 continue
+            pod_age_s = inst.metadata.get("pod_age_s")
+            reported_pod = str(inst.metadata.get("pod_uid") or inst.id)
+            if (
+                inst.metadata.get("job_status") in _IDLE_RELEASE_JOB_STATUSES
+                and not inst.metadata.get("pod_ip")
+                # A Failed, Unknown or Succeeded Pod is the unhealthy delete's.
+                and inst.metadata.get("pod_phase") in ("Pending", "Running")
+                and inst.metadata.get("restore_required") is not True
+                and isinstance(pod_age_s, (int, float))
+                and not isinstance(pod_age_s, bool)
+                and pod_age_s >= container_idle_wait_seconds()
+                and reported_pod not in self._reported_addressless_idle_jobs
+            ):
+                self._reported_addressless_idle_jobs.add(reported_pod)
+                logger.warning(
+                    "Idle release: job %s waits with workspace Pod %s that has "
+                    "no address (phase %s); it is neither released nor reaped",
+                    inst.bound_to,
+                    inst.id,
+                    inst.metadata.get("pod_phase"),
+                )
             if (
                 inst.metadata.get("job_status") not in _IDLE_RELEASE_JOB_STATUSES
                 or inst.metadata.get("pod_phase") != "Running"
@@ -795,10 +823,9 @@ class WorkspaceInstanceManager:
     async def is_idle(self, inst: Instance) -> bool:
         """A workspace is drainable when its bound work is paused/ended.
 
-        We don't gate on ``last_activity > IDLE_TIMEOUT`` here — that's
-        the existing ``workspace_idle_sweeper``'s domain (suspension on
-        no-traffic). For drift detection we want to react as soon as the
-        bound work is in a quiescent state, regardless of how long.
+        We don't gate on ``last_activity > IDLE_TIMEOUT`` here: for drift
+        detection we want to react as soon as the bound work is in a
+        quiescent state, regardless of how long.
         """
         if _is_stateless_thread_instance(inst):
             return False
@@ -1670,8 +1697,9 @@ class WorkspaceInstanceManager:
         unfinished = not self._is_terminal(inst)
         # The Pod of a restore was never worked in: what a restore needs is
         # the archive its marker stands for, whatever the snapshot record
-        # says (a stopped capture leaves it `capturing`). It goes back to
-        # sleep with the marker; `deleted` with the marker could not be woken.
+        # says (a capture that crashed or was cancelled leaves it
+        # `capturing`). It goes back to sleep with the marker; `deleted` with
+        # the marker could not be woken.
         target_disposition = (
             "suspended"
             if unfinished

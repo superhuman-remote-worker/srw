@@ -1,6 +1,7 @@
 /**
  * API data models for the Cockpit.
  */
+import type {ModelColorKey, ModelMaker} from '../util/model-color';
 
 /**
  * Table metadata from the API.
@@ -456,6 +457,11 @@ export interface DatasourceIndexStatus {
   /** Per-run progress counters while a KB indexes (advisory; null when idle). */
   notes_done?: number | null;
   notes_total?: number | null;
+  /**
+   * The last run's line about notes it skipped (a duplicate note id, invalid
+   * front matter); null when it skipped none. English, written by the server.
+   */
+  advisory?: string | null;
 }
 
 /** Tolerant summary returned by a manual incremental/full KB reindex. */
@@ -1088,6 +1094,13 @@ export interface CatalogModel {
   access?: CatalogModelAccessFlag;
   /** How many users and projects the row's access list names (list endpoint only). */
   access_count?: number;
+  /** The admin's colour: a lower-case `#rrggbb`, or one of the default keys;
+   *  null = the maker's default (`default_color`). See core/util/model-color. */
+  color?: string | null;
+  /** Who made the model (not who serves it), or null when not known. Read-only. */
+  maker?: ModelMaker | null;
+  /** The key that applies while `color` is null. Read-only. */
+  default_color?: ModelColorKey;
 }
 
 export type CatalogModelAccessFlag = 'everyone' | 'restricted';
@@ -1141,6 +1154,9 @@ export interface CatalogModelUpdateRequest {
   enabled?: boolean;
   notes?: string | null;
   access?: CatalogModelAccessFlag;
+  /** A `#rrggbb`, a default key, or null for the maker's default. Sent alone,
+   *  it is not an admin edit of a Helm-managed row. */
+  color?: string | null;
 }
 
 export interface CatalogModelTestResult {
@@ -1199,6 +1215,9 @@ export interface UserSettings {
   language?: 'en' | 'de-DE' | null;
   /** Admin "View as" scope: 'all' = fleet-wide (default), 'me' = own data only. */
   admin_view_mode?: 'me' | 'all' | null;
+  /** Whether the New chat screen shows the legion (on unless `false`) or the
+   * starter prompts. Mirrored to localStorage by SettingsService. */
+  legion_view?: boolean | null;
   communication?: CommunicationSettings | null;
   persistent_agent?: PersistentAgentSettings | null;
   /** How the aux LLM rewrites messages for read-aloud (reasoning + custom prompt). */
@@ -2345,6 +2364,9 @@ export interface Thread {
   /** True only while a retirement is pending AND it is a permanent Delete. */
   retirement_permanent?: boolean;
   workspace_lifecycle?: WorkspaceLifecycleView | null;
+  /** A container Session's workspace: asleep, waking or a release held. Null for any
+   *  other Session; a VM Session reports workspace_lifecycle. */
+  container_lifecycle?: WorkspaceLifecycleView | null;
   /** Bounded progress for this exact pinned VM creation source. */
   vm_creation?: VMCreationView | null;
   workspace_creation?: WorkspaceCreationView | null;
@@ -2450,14 +2472,17 @@ export interface KnowledgeNote {
 }
 
 /**
- * An outgoing link of a knowledge note that is an edge in the knowledge graph,
- * as `KnowledgeGraphDB.read_note` returns it. Links to notes not written yet
- * have no edge; they are in the note's content.
+ * A note directly linked with the opened note, in either direction, as the
+ * orchestrator reads it from the knowledge base's link table.
  */
 export interface KnowledgeRelationship {
+  /** The kind of link; `references` for every link read from the link table. */
   type: string;
+  /** From the opened note's side. Missing in answers of an older orchestrator. */
+  direction?: 'outgoing' | 'incoming' | 'both' | null;
   target: string;
   target_title?: string | null;
+  target_type?: string | null;
 }
 
 /**
@@ -2468,6 +2493,8 @@ export interface KnowledgeNoteDetail extends KnowledgeNote {
   retrieval_messages?: string[];
   content_hash?: string;
   relationships: KnowledgeRelationship[];
+  /** All direct links of the note; `relationships` holds at most 100 of them. */
+  relationships_total?: number;
 }
 
 /**
@@ -2789,6 +2816,11 @@ export interface Job {
   vm_creation?: VMCreationView | null;
   workspace_creation?: WorkspaceCreationView | null;
   workspace_lifecycle?: WorkspaceLifecycleView | null;
+  /** Where the job's workspace last came from: a saved snapshot, or the Git
+   *  repository after its Pod was lost with nothing saved; null when neither.
+   *  `workspace_restored_at` is when. */
+  workspace_restored_from?: 'snapshot' | 'git' | null;
+  workspace_restored_at?: string | null;
   /** Whether the job plans in phases (`core/util/phases.ts`): `true` plans,
    *  works through to-dos in phases and reviews; `false` does its task
    *  directly. `null` is unknown: a job from before the setting, or one on a

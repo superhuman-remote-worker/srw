@@ -18,6 +18,7 @@ import type {
 } from '../../core/services/api.service';
 import {ToolsGroupComponent} from '../agent-settings/tools-group.component';
 import {SettingsPaneComponent} from './settings-pane.component';
+import {UserService} from '../../core/services/user.service';
 import {ConnectorDriversService} from '../../core/services/connector-drivers.service';
 import {
   ConnectorDriver,
@@ -31,6 +32,12 @@ const BUILTIN_DRIVERS = (driversFixture as unknown as ConnectorDriverMatrix).dri
 
 /** The run-record download has its own suite below; elsewhere a stub keeps the
  *  pane's harnesses free of Transloco and HTTP. */
+/** The project label's namer: no signed-in user, so stored names show. */
+const PROJECT_NAME_STUBS: Provider[] = [
+  {provide: UserService, useValue: {currentUser: signal(null)}},
+  {provide: TranslocoService, useValue: {translate: (key: string) => key}},
+];
+
 const RUN_RECORDS_STUB: Provider = {
   provide: RunRecordDownloadService,
   useValue: {isDownloading: () => false, download: vi.fn()},
@@ -165,6 +172,7 @@ function createPane(options: {
       {provide: ModelService, useValue: modelService},
       {provide: ConnectorDriversService, useValue: connectorDrivers},
       RUN_RECORDS_STUB,
+      ...PROJECT_NAME_STUBS,
       ...(options.providers ?? []),
     ],
   });
@@ -276,6 +284,7 @@ function createPaneWithRealToolsGroup(toolGroups: SessionToolGroupsResponse) {
       {provide: ModelService, useValue: modelService},
       {provide: ConnectorDriversService, useValue: driversStub()},
       RUN_RECORDS_STUB,
+      ...PROJECT_NAME_STUBS,
     ],
   });
   const component = TestBed.inject(SettingsPaneComponent);

@@ -23,7 +23,7 @@ import (
 
 const tokenMenu = "Settings → API Keys"
 
-// identity is what GET /api/auth/me answers. Only the fields srw shows are
+// identity is what GET /api/auth/me answers. Only the fields srw uses are
 // decoded; unknown fields are ignored.
 type identity struct {
 	User struct {
@@ -32,6 +32,9 @@ type identity struct {
 		Email       string `json:"email"`
 		IsAdmin     bool   `json:"is_admin"`
 		IsApproved  bool   `json:"is_approved"`
+		// DefaultProjectID is the user's personal project, which srw legion
+		// names "Personal project"; null when the user has none.
+		DefaultProjectID *string `json:"default_project_id"`
 	} `json:"user"`
 	// Credential is null on a server that does not report it yet.
 	Credential *struct {

@@ -1,0 +1,359 @@
+// The legion: board J's sizes (knowledge/research/legion_view/mockups/
+// legion_view_j_agreed.html). legion-fold.ts computes the fold from these
+// same numbers: keep them in step (frame chrome 42 px, officer row 30 px,
+// 24 px dot pitch, 12 px field gap, ninth frame 68 px).
+@use '../../../styles/mixins' as m;
+
+:host {
+  display: block;
+  width: 100%;
+}
+
+.legion {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+
+  // The read fades in when it returns; the screen never waits for it.
+  animation: legion-fade-in 0.2s ease-out;
+}
+
+.legion--full {
+  align-items: stretch;
+}
+
+.legion-summary {
+  @include m.visually-hidden;
+}
+
+.legion-empty {
+  max-width: 34em;
+  margin: 0 auto;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.5;
+  text-align: center;
+}
+
+.legion-empty-link {
+  color: var(--accent-color);
+  white-space: nowrap;
+
+  &:hover {
+    color: var(--accent-hover);
+  }
+}
+
+.legion-field {
+  display: grid;
+  justify-content: center;
+  gap: 12px;
+}
+
+// ---------------------------------------------------------------------------
+// A frame: 148 px (fluid on a phone), padding 10 / 12 px, the name line,
+// the officer's row, then rows of five 24 px dot slots.
+// ---------------------------------------------------------------------------
+
+.frame {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  box-sizing: border-box;
+  min-width: 0;
+  padding: 10px 12px 12px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-lg);
+  background: var(--surface-0);
+}
+
+.legion--phone .frame {
+  padding-inline: 9px;
+}
+
+// The frame's grid row: its name, the officer's row and the dots.
+.frame-row {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+
+// The full view: a frame whose list is open stands across the whole field.
+.frame--wide {
+  grid-column: 1 / -1;
+}
+
+// The page's frameExtra (the full view's counts, List toggle and list): a
+// row of its own with one cell, above the touch target so its controls take
+// a tap.
+.frame-extra-row {
+  position: relative;
+  z-index: 2;
+  align-self: stretch;
+  min-width: 0;
+}
+
+.frame-extra {
+  min-width: 0;
+}
+
+.frame-name {
+  max-width: 100%;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 18px;
+
+  @include m.truncate;
+}
+
+.name-cell {
+  display: inline;
+}
+
+.name-link {
+  color: inherit;
+  text-decoration: none;
+
+  &:hover {
+    color: var(--text-primary);
+    text-decoration: underline;
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 1px;
+    border-radius: var(--radius-sm);
+  }
+}
+
+.officer-row {
+  display: flex;
+  justify-content: center;
+}
+
+.dots {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  width: 120px;
+}
+
+.cell {
+  position: relative;
+  display: flex;
+  width: 24px;
+  height: 24px;
+}
+
+.dot-link,
+.plus {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: none;
+  cursor: pointer;
+
+  &:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 0;
+  }
+}
+
+.dot {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+}
+
+// The ring: a 1.5 px stroke with a 2 px gap round the 14 px dot
+// (7 + 2 + 1.5 = 10.5 px radius, so 1.5 px in from the 24 px slot).
+.ring {
+  position: absolute;
+  inset: 1.5px;
+  box-sizing: border-box;
+  border: 1.5px solid var(--legion-ring);
+  border-radius: 50%;
+  pointer-events: none;
+}
+
+// Two breaths, all in step, when the screen loads; later only a new ring.
+.ring.breathe {
+  animation: legion-breathe 2s ease-in-out 2;
+}
+
+.plus {
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  text-decoration: none;
+
+  &:hover {
+    color: var(--text-primary);
+  }
+}
+
+// On a touch screen the whole frame is the target (a dot is small for a
+// finger); keyboard and screen-reader users keep the grid underneath. The
+// frame's extra row stands above it (z-index 2).
+.frame-target {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  padding: 0;
+  border: 0;
+  border-radius: inherit;
+  background: none;
+  cursor: pointer;
+}
+
+// ---------------------------------------------------------------------------
+// The ninth frame: "All projects", opening the full view.
+// ---------------------------------------------------------------------------
+
+.frame-all-row,
+.all-cell {
+  display: flex;
+}
+
+.all-cell {
+  flex: 1;
+}
+
+.frame--all {
+  flex: 1;
+  justify-content: center;
+  min-height: 68px;
+  border-style: dashed;
+  border-color: var(--surface-2);
+  background: none;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  text-decoration: none;
+
+  svg {
+    width: 16px;
+    height: 16px;
+    fill: none;
+    stroke: currentcolor;
+    stroke-width: 1.5;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+
+  &:hover {
+    color: var(--text-primary);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 1px;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// The card at a dot: the legion's own popover. It stays while the pointer is
+// on the dot or on the card (WCAG 1.4.13); the ::after bridges the gap.
+// ---------------------------------------------------------------------------
+
+.card {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 50%;
+  z-index: 4;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  width: max-content;
+  max-width: 240px;
+  padding: 6px 10px;
+  border: 1px solid var(--surface-2);
+  border-radius: var(--radius-md);
+  background: var(--surface-1);
+  box-shadow: var(--shadow-md);
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 17px;
+  text-align: left;
+  transform: translateX(-50%);
+
+  &::after {
+    content: '';
+    position: absolute;
+    top: 100%;
+    right: 0;
+    left: 0;
+    height: 8px;
+  }
+}
+
+.card--start {
+  left: 0;
+  transform: none;
+}
+
+.card--end {
+  right: 0;
+  left: auto;
+  transform: none;
+}
+
+.card-title {
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.card-line,
+.card-note {
+  color: var(--text-secondary);
+}
+
+.card-note {
+  font-style: italic;
+}
+
+@keyframes legion-breathe {
+  0%,
+  100% {
+    opacity: 1;
+  }
+
+  50% {
+    opacity: 0.45;
+  }
+}
+
+@keyframes legion-fade-in {
+  from {
+    opacity: 0;
+  }
+
+  to {
+    opacity: 1;
+  }
+}
+
+// The global rule in styles.scss clamps only transitions; the legion stops
+// its own animations (WCAG 2.3.3).
+@media (prefers-reduced-motion: reduce) {
+  .legion,
+  .ring,
+  .ring.breathe,
+  .card {
+    animation: none !important;
+    transition: none !important;
+  }
+}

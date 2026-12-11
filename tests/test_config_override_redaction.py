@@ -289,6 +289,8 @@ class TestRedactThreadMetadataShape:
         ``ended`` with the marker still set).
         """
 
+        import json
+
         out = redact_thread_metadata(
             self._stateless(
                 {
@@ -296,6 +298,8 @@ class TestRedactThreadMetadataShape:
                     "_stateless_claim_retirement": {
                         "terminal_token": 8,
                         "permanent": permanent,
+                        "runtime_incarnation": "6a5b7eb8-ba34-4179-884d-7da1bee7bcc8",
+                        "host_key_fingerprint": "SHA256:" + "m" * 43,
                     },
                 }
             )
@@ -304,6 +308,11 @@ class TestRedactThreadMetadataShape:
         assert out["runtime_retirement_pending"] is True
         assert out["retirement_disposition"] == "ended"
         assert out["retirement_permanent"] is permanent
+        published = json.dumps(out)
+        assert "6a5b7eb8-ba34-4179-884d-7da1bee7bcc8" not in published
+        assert "SHA256:" not in published
+        assert "_stateless_claim_retirement" not in published
+        assert "_stateless_workspace_retirement_pending" not in published
 
     def test_settled_stateless_retirement_is_not_pending(self):
         out = redact_thread_metadata(
@@ -353,8 +362,10 @@ class TestRedactThreadMetadataShape:
         assert out["retirement_disposition"] == "ended"
         assert out["retirement_permanent"] is True
         assert row == original
-        assert "runtime_incarnation" not in out
-        assert "backing_id" not in out
+        published = json.dumps(out)
+        assert "6a5b7eb8-ba34-4179-884d-7da1bee7bcc8" not in published
+        assert "9f06c714-07d3-439b-91b7-c599d9d49231" not in published
+        assert "_stateless_workspace_retirement_settled" not in published
 
     @pytest.mark.parametrize(
         ("status", "lane", "permanent", "cleanup_complete"),

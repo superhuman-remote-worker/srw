@@ -114,6 +114,13 @@ class UserSettingsUpdate(BaseModel):
     # ViewModeService; the live request narrowing rides the X-Admin-View-As
     # header (orchestrator/security/auth.py), this just persists the choice.
     admin_view_mode: Literal["me", "all"] | None = None
+    # Whether the Cockpit's New chat screen shows the user's legion (their
+    # sessions, jobs, automations and officers) or the starter prompts.
+    # Client-only: the Cockpit reads it back from GET and mirrors it to
+    # localStorage for the first paint. On unless the account says false;
+    # null removes the key, which turns it back on
+    # (legion_view_on_the_new_chat_landing.md § The switch).
+    legion_view: bool | None = None
     # persistent_agent sub-object: model, permission_mode,
     # idle_timeout_minutes, headless_mode and headless_attention_sleep_minutes.
     # Patch-replaces the whole sub-object. Free-form by design, so legacy keys

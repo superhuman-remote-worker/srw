@@ -1,4 +1,5 @@
 import {beforeEach, describe, expect, it, vi} from 'vitest';
+import {readFileSync} from 'node:fs';
 import {signal} from '@angular/core';
 
 import {
@@ -7,9 +8,18 @@ import {
     clearDraft,
     codeFenceLanguage,
     composeDenyPrefill,
+    type ComposerPlaceholderState,
+    composerDraftId,
+    composerPlaceholderKey,
     countTurnsAfter,
     describeAttachmentRejection,
+    draftDefaultsRetryShown,
     draftKey,
+    headerSettingsAction,
+    headerSettingsIconOnly,
+    LANDING_DRAFT_ID,
+    moveLandingDraft,
+    sendButtonTitleKey,
     extractClipboardFiles,
     filterRewindCandidates,
     formatPermissionArgs,
@@ -162,6 +172,14 @@ describe('queuedNotice', () => {
         expect(queuedNotice('fresh', false)).toBeNull();
         expect(queuedNotice('busy', false)).toBe('busy');
         expect(queuedNotice('long', false)).toBe('busy');
+    });
+
+    it('says the workspace is coming back instead of busy while it wakes, and a stalled pool still wins', () => {
+        expect(queuedNotice('fresh', false, true)).toBeNull();
+        expect(queuedNotice('busy', false, true)).toBe('waking');
+        expect(queuedNotice('long', false, true)).toBe('waking');
+        expect(queuedNotice('busy', true, true)).toBe('unavailable');
+        expect(queuedNotice('busy', false, false)).toBe('busy');
     });
 });
 
@@ -1242,6 +1260,150 @@ describe('draft persistence', () => {
     });
 });
 
+/**
+ * The New chat screen's typed text (legion_view § The header and the input):
+ * kept in one fixed slot while it is the landing's draft, moved to the session
+ * that Settings → Create makes, restored there by the composer's restore effect.
+ */
+describe("the landing's composer text", () => {
+    beforeEach(() => {
+        sessionStorage.clear();
+    });
+
+    it("lives under the same scheme as a thread's: cockpit:draft:landing", () => {
+        expect(draftKey(LANDING_DRAFT_ID)).toBe('cockpit:draft:landing');
+    });
+
+    it.each([
+        // thread id, on the landing route, a draft session → the slot
+        ['thread-1', true, true, 'thread-1'],
+        ['thread-1', false, false, 'thread-1'],
+        [null, true, true, 'landing'],
+        // A session page mounted while the service is still the landing's
+        // draft (its own connect is one read away): never the landing's text.
+        [null, false, true, null],
+        // The landing between its first send and the new thread's id.
+        [null, true, false, null],
+        [null, false, false, null],
+    ] as const)('composerDraftId(%s, landing route %s, draft %s) is %s', (threadId, landing, draft, slot) => {
+        expect(composerDraftId(threadId, landing, draft)).toBe(slot);
+    });
+
+    it('round-trips: typed on /, moved by Create to the new session, restored from its slot', () => {
+        saveDraft(composerDraftId(null, true, true), 'Plan the migration');
+        expect(sessionStorage.getItem('cockpit:draft:landing')).toBe('Plan the migration');
+
+        moveLandingDraft('thread-new');
+
+        expect(loadDraft(composerDraftId('thread-new', false, false))).toBe('Plan the migration');
+        expect(sessionStorage.getItem('cockpit:draft:landing')).toBeNull();
+    });
+
+    it("moves nothing when the landing has no text, and never empties a session's own", () => {
+        saveDraft('thread-new', 'already here');
+        moveLandingDraft('thread-new');
+        expect(loadDraft('thread-new')).toBe('already here');
+    });
+});
+
+describe("the header's Settings button", () => {
+    it.each([
+        // draft, connected → what it does
+        [true, false, 'advanced'],
+        [true, true, 'advanced'],
+        [false, true, 'pane'],
+        // Starting, ended, suspended: hidden, as the chips and the menu were.
+        [false, false, null],
+    ] as const)('draft %s, connected %s: %s', (draft, connected, action) => {
+        expect(headerSettingsAction(draft, connected)).toBe(action);
+    });
+
+    it.each([
+        // draft, phone, measured overflow → icon alone.
+        // A new session's header has room: the phone alone does not fold it.
+        [true, true, false, false],
+        [true, false, false, false],
+        [true, true, true, true],
+        [true, false, true, true],
+        // A live one folds like the Files buttons (headerCompact).
+        [false, true, false, true],
+        [false, false, true, true],
+        [false, false, false, false],
+    ] as const)('draft %s, phone %s, overflow %s: icon only %s', (draft, mobile, overflow, iconOnly) => {
+        expect(headerSettingsIconOnly(draft, mobile, overflow)).toBe(iconOnly);
+    });
+});
+
+describe('composerPlaceholderKey', () => {
+    const live: ComposerPlaceholderState = {
+        draft: false, mobile: false, reconnecting: false, resuming: false, threadStatus: 'active',
+        parked: false, parkedOverUnknownResults: false, parkedRetryable: false, starting: false,
+        connected: true, interrupting: false, streaming: false, awaitingTurn: false,
+    };
+    const draft: ComposerPlaceholderState = {...live, draft: true, connected: false, threadStatus: null};
+
+    it.each([
+        ['a new session on a desktop', draft, 'chat.input.draft'],
+        ['a new session on a phone', {...draft, mobile: true}, 'chat.input.draftMobile'],
+        ['an idle live session', live, 'chat.input.default'],
+        ['an idle live session on a phone', {...live, mobile: true}, 'chat.input.defaultMobile'],
+        ['a reconnect', {...live, reconnecting: true}, 'chat.input.reconnecting'],
+        ['a resume', {...live, resuming: true}, 'chat.input.resuming'],
+        ['an ending session', {...live, threadStatus: 'ending'}, 'chat.input.ending'],
+        ['an ended session', {...live, connected: false, threadStatus: 'ended'}, 'chat.input.endedSendResumes'],
+        ['a suspended session', {...live, connected: false, threadStatus: 'suspended'}, 'chat.input.suspendedSendResumes'],
+        ['a retryable park', {...live, parked: true, parkedRetryable: true}, 'chat.input.parked'],
+        ['a blocked park', {...live, parked: true}, 'chat.input.parkedBlocked'],
+        ['a park over unknown results', {...live, parked: true, parkedOverUnknownResults: true}, 'chat.input.parkedDecide'],
+        ['a starting session', {...live, connected: false, starting: true}, 'chat.input.sessionStarting'],
+        ['a disconnected session', {...live, connected: false}, 'chat.input.connect'],
+        ['a stop on its way', {...live, streaming: true, interrupting: true}, 'chat.input.stopping'],
+        ['a running turn', {...live, streaming: true}, 'chat.input.working'],
+        ['a send waiting for an agent', {...live, awaitingTurn: true}, 'chat.input.queued'],
+    ] as const)('%s: %s', (_name, state, key) => {
+        expect(composerPlaceholderKey(state)).toBe(key);
+    });
+
+    it("says the old subtitle's sentence on a new session, without the live session's key hints", () => {
+        expect(en.chat.input.draft).toBe('Just start typing — your session spins up when you send.');
+        expect(en.chat.input.draft).not.toContain('Enter');
+        expect(en.chat.input.draftMobile.length).toBeLessThan(en.chat.input.draft.length);
+        expect(de.chat.input.draft).toBeTruthy();
+        expect(de.chat.input.draftMobile).toBeTruthy();
+        expect((en.chat.draft as Record<string, string>)['subtitle']).toBeUndefined();
+        expect((en.chat.draft as Record<string, string>)['advanced']).toBeUndefined();
+    });
+});
+
+describe('the defaults load on a new session', () => {
+    it.each([
+        // streaming, a draft's defaults loading → Send's tooltip
+        [false, false, 'chat.composer.send'],
+        [false, true, 'chat.draft.defaultsLoading'],
+        [true, false, 'chat.composer.stop'],
+    ] as const)('streaming %s, loading %s: %s', (streaming, loading, key) => {
+        expect(sendButtonTitleKey(streaming, loading)).toBe(key);
+    });
+
+    it("names the wait in Send's tooltip", () => {
+        expect(en.chat.draft.defaultsLoading).toBe('Loading your session defaults…');
+        expect(de.chat.draft.defaultsLoading).toBeTruthy();
+    });
+
+    it.each([
+        // draft, failed, outbox → the line with Retry
+        [true, true, 0, true],
+        // Loading or loaded: nothing to say.
+        [true, false, 0, false],
+        // A refused start's recovery card keeps its own control.
+        [true, true, 1, false],
+        // A live session has no draft defaults.
+        [false, true, 0, false],
+    ] as const)('draft %s, failed %s, outbox %s: line %s', (draft, failed, outbox, shown) => {
+        expect(draftDefaultsRetryShown(draft, failed, outbox)).toBe(shown);
+    });
+});
+
 describe('pickWorkspaceOfferCard', () => {
     const offer = {tier: 'sandbox', reason: 'need to run pytest'};
 
@@ -1424,5 +1586,80 @@ describe('countTurnsAfter', () => {
 
     it('returns -1 when the target is not in the loaded window', () => {
         expect(countTurnsAfter([user('u1')], 'nope')).toBe(-1);
+    });
+});
+
+describe('the landing beside a refused start\'s recovery card', () => {
+    // The chat cannot be mounted in a spec, so this pins its template: the
+    // draft landing and the recovery card can both render, and the landing is
+    // told about the card by the same condition, so its legion never takes
+    // the card's room (chat-empty-state/landing.ts, landingCentre).
+    const source = readFileSync('src/app/views/persistent-chat/persistent-chat.component.ts', 'utf8');
+    const element = (variant: string) =>
+        source.match(new RegExp(`<app-chat-empty-state\\s+variant="${variant}"[\\s\\S]*?/>`))?.[0] ?? '';
+
+    it('tells the draft landing when the recovery card is there', () => {
+        expect(source).toContain('@if (chat.isDraftSession() && chat.outbox().length > 0) {');
+        expect(element('recovery')).not.toBe('');
+        expect(element('draft')).toContain('[recovering]="chat.outbox().length > 0"');
+    });
+
+    it('never tells the ready landing: a session that exists shows its sends as turns', () => {
+        expect(element('ready')).not.toContain('[recovering]');
+    });
+});
+
+describe('focusComposerOnLanding', () => {
+    // The landing's decision is pure (chat-empty-state/landing.ts); this pins
+    // the wiring: the media query, the active element, the composer.
+    function host() {
+        const textarea = document.createElement('textarea');
+        document.body.appendChild(textarea);
+        return {textarea, ctx: {inputEl: {nativeElement: textarea}}};
+    }
+
+    function pointer(fine: boolean): void {
+        vi.stubGlobal('matchMedia', (query: string) => ({matches: query === '(pointer: fine)' ? fine : false}));
+    }
+
+    beforeEach(() => {
+        vi.unstubAllGlobals();
+        (document.activeElement as HTMLElement | null)?.blur?.();
+        document.body.replaceChildren();
+    });
+
+    it('gives the composer the focus on a fine pointer when nothing holds it', () => {
+        pointer(true);
+        const {textarea, ctx} = host();
+        PersistentChatComponent.prototype.focusComposerOnLanding.call(ctx);
+        expect(document.activeElement).toBe(textarea);
+    });
+
+    it('leaves the focus alone on a phone, whose keyboard would fold the legion away', () => {
+        pointer(false);
+        const {ctx} = host();
+        PersistentChatComponent.prototype.focusComposerOnLanding.call(ctx);
+        expect(document.activeElement).toBe(document.body);
+    });
+
+    it('takes it from the rail link that opened the landing', () => {
+        pointer(true);
+        const {textarea, ctx} = host();
+        const newChat = document.createElement('a');
+        newChat.href = '/';
+        document.body.appendChild(newChat);
+        newChat.focus();
+        PersistentChatComponent.prototype.focusComposerOnLanding.call(ctx);
+        expect(document.activeElement).toBe(textarea);
+    });
+
+    it('does not take the focus from a field someone is typing in', () => {
+        pointer(true);
+        const {ctx} = host();
+        const filter = document.createElement('input');
+        document.body.appendChild(filter);
+        filter.focus();
+        PersistentChatComponent.prototype.focusComposerOnLanding.call(ctx);
+        expect(document.activeElement).toBe(filter);
     });
 });

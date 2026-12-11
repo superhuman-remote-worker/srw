@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 
 from orchestrator.schemas.thread_lifecycle import (
     ThreadResumeRequest,
@@ -17,6 +18,13 @@ end_router = APIRouter()
 resume_router = APIRouter()
 rewind_router = APIRouter()
 router = APIRouter()
+
+logger = logging.getLogger(__name__)
+
+#: End's refusals that start nothing: a turn in flight without ``force``, a
+#: busy stateless unit. The owner's End did not happen, so its marker goes.
+#: Not the stateless 503 "retry End", after which End may have begun.
+_END_REFUSED_BEFORE_START = frozenset({"turn_in_flight", "stateless_end_busy"})
 
 
 class ThreadRetirementOperations(Protocol):
@@ -92,12 +100,61 @@ async def end_thread(
     _user, thread = await dependencies.require_thread_owner(
         request, dependencies.store, thread_id
     )
-    return await dependencies.retirement.end_thread_flow(
-        thread_id,
-        thread,
-        permanent=permanent,
-        force=force,
+    marker = None
+    if not permanent:
+        # The owner's End (the End button, the Cockpit's /done, the MCP end
+        # tool) is marked here, before the retirement and never inside
+        # end_thread_flow, the funnel the idle end and every system End share:
+        # the legion read hides only a session its owner ended
+        # (legion_view_on_the_new_chat_landing.md, D24). A turn started after
+        # the marker outdates it.
+        marker = await _best_effort(
+            "mark",
+            thread_id,
+            dependencies.store.mark_thread_ended_by_user(thread_id),
+        )
+    try:
+        return await dependencies.retirement.end_thread_flow(
+            thread_id,
+            thread,
+            permanent=permanent,
+            force=force,
+        )
+    except HTTPException as exc:
+        if marker is not None and _refused_before_start(exc):
+            # The owner declined to stop the turn (or the unit was busy):
+            # this End never began, and an idle end later must not pass for
+            # it. Only this request's own marker is taken back.
+            await _best_effort(
+                "clear",
+                thread_id,
+                dependencies.store.clear_thread_ended_by_user(thread_id, marker),
+            )
+        raise
+
+
+def _refused_before_start(exc: HTTPException) -> bool:
+    detail = exc.detail
+    return (
+        exc.status_code == 409
+        and isinstance(detail, dict)
+        and detail.get("code") in _END_REFUSED_BEFORE_START
     )
+
+
+async def _best_effort(what: str, thread_id: str, write: Awaitable[Any]) -> Any:
+    """The End marker never holds End up: any failure short of
+    cancellation is logged, and End goes on unmarked."""
+    try:
+        return await write
+    except Exception:
+        logger.warning(
+            "Could not %s the owner's End marker of thread %s",
+            what,
+            thread_id,
+            exc_info=True,
+        )
+        return None
 
 
 @resume_router.post("/api/persistent/threads/{thread_id}/resume")

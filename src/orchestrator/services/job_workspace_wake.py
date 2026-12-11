@@ -31,8 +31,11 @@ counted as one attempt with the error :data:`RESTORE_TIMED_OUT`, written
 after the cancelled restore let go of its work, unless a fresh read shows
 the workspace restored (the bound expired in the restore's last database
 round trips) or cannot be made; the next wake starts a new one, which the
-restore-work lease lets in, and at the attempt limit the restore is held. :func:`cancel_background_restores` ends them at shutdown;
-a restore cancelled there counts no attempt.
+restore-work lease lets in, and at the attempt limit the restore is held
+and the Pod it could not restore is given back
+(``retire_held_restore_pod`` of the workspace suspension service).
+:func:`cancel_background_restores` ends them at shutdown; a restore
+cancelled there counts no attempt.
 
 :func:`job_workspace_needs_wake` is the one test every caller uses to decide
 whether to ask the wake at all; :func:`workspace_wake_message` is the answer
@@ -298,8 +301,9 @@ async def wake_job_workspace(
     ):
         # Start or continue the restore; a restore's new Pod that is not Ready
         # yet is continued the same way. The snapshot record's status is not
-        # consulted: a stopped capture can leave it at `capturing` or
-        # `capture_failed` while the released archive is whole.
+        # consulted: a capture that crashed or was cancelled leaves it at
+        # `capturing`, and one that failed or stopped can leave
+        # `capture_failed`, while the released archive is whole.
         return await _restore(job_id, dependencies, inline=inline)
     if status in _CREATING_STATUSES:
         return WakeResult(WakeState.WAKING)
@@ -454,6 +458,9 @@ async def _run_restore(
     or the restore marker set). A restored workspace counts nothing and the
     answer is True. A fresh read that fails counts nothing either: a missed
     count is retried by the next wake, a wrong one can hold a healthy job.
+    A count that makes the record held gives back the Pod the restore could
+    not restore (``suspension.retire_held_restore_pod``); a failure of that
+    is logged, never raised.
 
     A cancellation from outside (shutdown, :func:`cancel_background_restores`)
     is not a time-out: it propagates and counts nothing.
@@ -496,7 +503,7 @@ async def _run_restore(
             bound_seconds,
         )
         try:
-            await record_restore_attempt(
+            record = await record_restore_attempt(
                 store,
                 job_id=job_id,
                 error=RESTORE_TIMED_OUT,
@@ -507,6 +514,18 @@ async def _run_restore(
                 "The timed-out restore of the workspace of job %s was not counted",
                 job_id,
             )
+            return False
+        if isinstance(record, dict) and record.get("held") is True:
+            # Held: no restore goes on in its Pod; it is given back.
+            try:
+                await suspension.retire_held_restore_pod(job_id)
+            except Exception as exc:
+                logger.warning(
+                    "The Pod of job %s, whose restore is held, could not be "
+                    "given back: %s",
+                    job_id,
+                    exc,
+                )
         return False
     except Exception:
         logger.exception("Restore of the workspace of job %s failed", job_id)

@@ -34,12 +34,14 @@ from orchestrator.services.container_idle_release_store import record_idle_relea
 from orchestrator.services.ide_access_lease import IdeAccessLease
 from orchestrator.services.ide_session import ide_workspace_wake_state
 from orchestrator.services.job_workspace_quiesce import QuiesceResult
+from orchestrator.services.job_workspace_restore_record import record_restore_success
 from orchestrator.services.job_workspace_wake import (
     WakeDependencies,
     WakeResult,
     WakeState,
     wake_job_workspace,
 )
+from orchestrator.services.snapshot_service import CAPTURE_STOPPED_ERROR
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 from orchestrator.services.workspace_suspension import WorkspaceSuspensionService
 from tests.test_container_idle_release_store_real_postgres import (
@@ -113,10 +115,13 @@ class FakeSnapshots:
     """The snapshot service as the release sees it; no SSH and no S3.
 
     ``capture_vm_snapshot`` asks the authority at its start, writes
-    ``capturing``, runs ``hook`` (the SSH read and the upload), asks the
-    authority again where the real one asks it before it publishes, and then
-    writes the ``available`` record with a new checksum through the same
-    database method. Refused, it returns False and writes nothing more.
+    ``capturing`` with its own token, runs ``hook`` (the SSH read and the
+    upload), asks the authority again where the real one asks it before it
+    publishes, and then writes the ``available`` record with a new checksum
+    through the same database methods: the begin is a merge, the outcome is
+    written under the capture's token. Refused, it hands the record back
+    under its token (an earlier ``available`` snapshot stays available) and
+    returns False.
     """
 
     is_available = True
@@ -133,9 +138,22 @@ class FakeSnapshots:
         # The release's reads of the store, and the error they raise.
         self.manifest_reads: list[tuple[str, str, bool]] = []
         self.manifest_error: BaseException | None = None
+        # The release's write probes, and what the probe answers.
+        self.write_probes = 0
+        self.write_answer = True
+
+    async def store_accepts_writes(self):
+        self.write_probes += 1
+        return self.write_answer
 
     async def get_manifest(
-        self, job_id, phase_number=None, entity_type="jobs", *, raise_unreachable=False
+        self,
+        job_id,
+        phase_number=None,
+        entity_type="jobs",
+        *,
+        raise_unreachable=False,
+        store_check=False,
     ):
         self.manifest_reads.append((job_id, entity_type, raise_unreachable))
         if self.manifest_error is not None:
@@ -150,19 +168,53 @@ class FakeSnapshots:
         )
         if capture_authority is not None and not await capture_authority():
             return False
-        await self.db.merge_snapshot_context(job_id, {"status": "capturing"})
+        previously_available = (
+            await self.db.fetchval(
+                "SELECT context #>> '{snapshot,status}' FROM jobs WHERE id=$1::uuid",
+                str(job_id),
+            )
+            == "available"
+        )
+        token = uuid4().hex
+        await self.db.merge_snapshot_context(
+            job_id,
+            {
+                "status": "capturing",
+                "capture_token": token,
+                "capture_started_at": datetime.now(timezone.utc).isoformat(),
+            },
+        )
         if self.hook is not None:
             await self.hook(job_id)
         if capture_authority is not None:
             answer = await capture_authority()
             self.authority_answers.append(answer)
             if not answer:
+                await self.db.finish_snapshot_capture(
+                    job_id,
+                    capture_token=token,
+                    updates=(
+                        {
+                            "status": "available",
+                            "last_capture_error": CAPTURE_STOPPED_ERROR,
+                            "last_capture_failed_at": datetime.now(
+                                timezone.utc
+                            ).isoformat(),
+                        }
+                        if previously_available
+                        else {
+                            "status": "capture_failed",
+                            "error": CAPTURE_STOPPED_ERROR,
+                        }
+                    ),
+                )
                 return False
         checksum = uuid4().hex + uuid4().hex
         self.checksums.append(checksum)
-        await self.db.merge_snapshot_context(
+        return await self.db.finish_snapshot_capture(
             job_id,
-            {
+            capture_token=token,
+            updates={
                 "status": "available",
                 "source_type": "pod",
                 "created_at": datetime.now(timezone.utc).isoformat(),
@@ -170,8 +222,8 @@ class FakeSnapshots:
                 "phase_number": None,
                 "checksum_sha256": checksum,
             },
+            drop_keys=("error", "last_capture_error", "last_capture_failed_at"),
         )
-        return True
 
     async def verify_snapshot(
         self, job_id, *, entity_type="jobs", deep=None, expected_checksum_sha256=None
@@ -418,6 +470,22 @@ async def test_the_job_list_hands_the_view_a_decoded_row(db, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_job_list_row_says_where_its_workspace_came_from(db):
+    # A workspace the agent rebuilt from Git: the job panel says so from the
+    # list row, which carries no context.
+    w = await waiting_pod_job(db)
+    await record_restore_success(db, job_id=str(w.job_id), source="git")
+    record = (await job_row(db, w.job_id))["context"]["workspace_restore"]
+
+    page = await db.query_jobs(limit=500)
+
+    [listed] = [job for job in page.jobs if str(job["id"]) == str(w.job_id)]
+    assert listed["workspace_restored_from"] == "git"
+    assert listed["workspace_restored_at"] == record["restored_at"]
+    assert "_workspace_context" not in listed and "context" not in listed
+
+
+@pytest.mark.asyncio
 async def test_resume_during_capture_deletes_nothing(db):
     w = await waiting_pod_job(db)
 
@@ -495,10 +563,11 @@ async def test_switch_off_during_capture_drops_the_release(db, monkeypatch):
 
     assert outcome == ReleaseOutcome("abandoned", "switch_off")
     # The capture stopped: the authority said no and nothing was published.
+    # The capture handed its record back; there was no earlier snapshot.
     assert w.snapshots.authority_answers == [False]
     assert w.snapshots.checksums == []
     snapshot = (await job_row(db, w.job_id))["context"]["snapshot"]
-    assert snapshot["status"] == "capturing"
+    assert snapshot == {"status": "capture_failed", "error": CAPTURE_STOPPED_ERROR}
     await assert_nothing_deleted(db, w)
 
 
@@ -722,6 +791,44 @@ async def test_a_second_attempt_waits_for_the_backoff(db, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_a_store_that_refuses_writes_leaves_a_waiting_job_running(
+    db, monkeypatch, quiesce
+):
+    # The store answers the read and refuses the write probe.
+    w = await waiting_pod_job(db)
+    w.snapshots.write_answer = False
+
+    outcome = await w.service.release_job(str(w.job_id))
+
+    assert outcome == ReleaseOutcome("abandoned", "store_unreachable")
+    assert w.snapshots.manifest_reads == [(str(w.job_id), "jobs", True)]
+    assert w.snapshots.write_probes == 1
+    # Nothing was stopped, captured or deleted.
+    assert quiesce == []
+    assert w.snapshots.captures == []
+    await assert_nothing_deleted(db, w)
+    row = await job_row(db, w.job_id)
+    assert row["status"] == "pending_review"
+    context = row["context"]
+    last = context["last_idle_release"]
+    assert (last["outcome"], last["reason"], last["durations_ms"]) == (
+        "abandoned",
+        "store_unreachable",
+        {},
+    )
+    # No "kept" notice: the job's processes were never stopped.
+    assert "workspace_restore" not in context
+
+    # No new offer within the wait: not even the probe is asked again.
+    wait_of(monkeypatch, FAR_WAIT)
+    assert await w.service.release_job(str(w.job_id)) == ReleaseOutcome(
+        "skipped", "backoff"
+    )
+    assert w.snapshots.write_probes == 1
+    assert quiesce == []
+
+
+@pytest.mark.asyncio
 async def test_failed_verify_leaves_the_pod(db):
     w = await waiting_pod_job(db)
     w.snapshots.verify_answer = (False, "hash mismatch")
@@ -752,11 +859,15 @@ async def test_a_replaced_record_stops_the_publication(db):
 
     outcome = await w.service.release_job(str(w.job_id))
 
-    # The capture authority the service passed said no: nothing published.
+    # The capture authority the service passed said no: nothing published,
+    # and the capture handed its record back.
     assert w.snapshots.authority_answers == [False]
     assert w.snapshots.checksums == []
     context = (await job_row(db, w.job_id))["context"]
-    assert context["snapshot"]["status"] == "capturing"
+    assert context["snapshot"] == {
+        "status": "capture_failed",
+        "error": CAPTURE_STOPPED_ERROR,
+    }
     # The stored record is not this release's: the store refuses to drop it,
     # and the release says so.
     assert outcome == ReleaseOutcome("skipped", "record_gone")

@@ -1,0 +1,676 @@
+"""Safety contract of the local k3d gate for workspace save, release and
+restore (``scripts/k3d-workspace-release-gate.py``; never run against a
+cluster here: every test either refuses before any call or answers the
+kubectl calls with a fake)."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+_SCRIPT = ROOT / "scripts" / "k3d-workspace-release-gate.py"
+_SPEC = importlib.util.spec_from_file_location("k3d_workspace_release_gate", _SCRIPT)
+assert _SPEC is not None and _SPEC.loader is not None
+gate = importlib.util.module_from_spec(_SPEC)
+sys.modules[_SPEC.name] = gate
+_SPEC.loader.exec_module(gate)
+
+CONFIRMED = ["--run", "--confirm", gate.LOCAL_CONFIRMATION]
+_PLAN_LINE = re.compile(r"^\s*(\d+[ab]?)\. \[(automated|manual)\] ", re.MULTILINE)
+
+#: The store key of the fakes below, and what the orchestrator Pod reports
+#: about its own access key (a digest, never the id).
+_KEY_ID = "GK0123456789abcdef01234567"
+_KEY_DIGEST = hashlib.sha256(_KEY_ID.encode()).hexdigest()[:16]
+_GOOD_ENV = {
+    "WORKSPACE_PVC_ENABLED": "false",
+    "CONTAINER_IDLE_RELEASE_ENABLED": "true",
+    "CONTAINER_IDLE_RELEASE_WAIT_MINUTES": "2",
+    "CONTAINER_IDLE_RELEASE_MAX_FAILURES": "5",
+}
+
+
+@pytest.fixture
+def no_cluster(monkeypatch):
+    monkeypatch.setattr(
+        subprocess, "run", lambda *a, **k: pytest.fail("must not touch the cluster")
+    )
+
+
+class FakeRunner:
+    """Answers one test's kubectl calls by step name and records them.
+
+    A step without an answer is recorded in ``unexpected`` and raises, so a
+    test can tell "the gate went further than it should" from "the gate
+    stopped by itself".
+    """
+
+    def __init__(self, answers):
+        self.answers = answers
+        self.calls = []
+        self.unexpected = []
+
+    def run(self, arguments, *, step, stdin=None, timeout=None):
+        self.calls.append(
+            SimpleNamespace(step=step, arguments=list(arguments), stdin=stdin or "")
+        )
+        if step not in self.answers:
+            self.unexpected.append(step)
+            raise gate.GateFailure(f"{step} has no fake answer")
+        answer = self.answers[step]
+        return answer(arguments, stdin) if callable(answer) else answer
+
+    def steps(self, step):
+        return [call for call in self.calls if call.step == step]
+
+
+def _settings(env=None, store=True):
+    return json.dumps(
+        {
+            "env": {**_GOOD_ENV, **(env or {})},
+            "store": store,
+            "bucket": "srw-snapshots",
+            "key_digest": _KEY_DIGEST,
+        }
+    )
+
+
+def _use(monkeypatch, fake):
+    monkeypatch.setattr(gate, "KubectlRunner", lambda: fake)
+
+
+_JOB = "0b7c2f4e-1d2a-4c3b-9e8f-6a5b4c3d2e1f"
+_DURATIONS = {"quiesce": 140, "capture": 3200, "verify": 90, "settle": 20}
+
+
+class _Clock:
+    """Stands in for the gate's ``time``: a sleep moves the clock on, so a
+    wait ends at once and the test can read how long the gate waited."""
+
+    def __init__(self):
+        self.now = 1000.0
+        self.slept = 0.0
+
+    def time(self):
+        return self.now
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+        self.slept += seconds
+
+
+def _gate(monkeypatch, answers=None):
+    """A run's gate object whose kubectl calls go to a fake (none by default,
+    so a step the test did not stub fails it)."""
+    fake = FakeRunner(answers or {})
+    _use(monkeypatch, fake)
+    return gate.Gate(gate.parser().parse_args(CONFIRMED)), fake
+
+
+def test_plan_defaults_are_local_and_non_mutating(no_cluster, capsys):
+    assert gate.main([]) == 0
+    out = capsys.readouterr().out
+    assert "dry run" in out and "nothing is touched" in out
+    assert f"context {gate.CONTEXT}" in out and f"namespace {gate.NAMESPACE}" in out
+    assert [found[0] for found in _PLAN_LINE.findall(out)] == [
+        check_id for check_id, _, _ in gate.PLAN
+    ]
+    assert f"--run --confirm {gate.LOCAL_CONFIRMATION}" in out
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--context", "k3d-other"],
+        ["--context", "main"],
+        ["--namespace", "default"],
+        [*CONFIRMED, "--context", "k3d-other"],
+        [*CONFIRMED, "--context", "main"],
+        [*CONFIRMED, "--namespace", "default"],
+    ],
+)
+def test_context_and_namespace_cannot_escape_the_local_cluster(argv, no_cluster):
+    assert gate.main(argv) == 2
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--run"],
+        ["--run", "--confirm", "yes"],
+        ["--confirm", gate.LOCAL_CONFIRMATION],
+    ],
+)
+def test_mutation_requires_exact_confirmation(argv, no_cluster):
+    assert gate.main(argv) == 2
+
+
+def test_gate_id_must_be_an_exact_slug(no_cluster):
+    for bad in ("wsrg-xyz", "clig-0123abcd", "wsrg-0123ABCD", "wsrg-0123abcd0"):
+        assert gate.main([*CONFIRMED, "--gate-id", bad]) == 2
+        assert gate.main(["--gate-id", bad]) == 2
+    good = gate.parser().parse_args([*CONFIRMED, "--gate-id", "wsrg-0123abcd"])
+    assert gate.refusal(good) is None
+    # Accepted, and without --run it is still only the plan.
+    assert gate.main(["--gate-id", "wsrg-0123abcd"]) == 0
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--sweep"],
+        ["--gate-id", "wsrg-0123abcd", "--sweep"],
+        [*CONFIRMED, "--sweep"],
+    ],
+)
+def test_sweep_needs_run_confirm_and_gate_id(argv, no_cluster):
+    assert gate.main(argv) == 2
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        [*CONFIRMED, "--model", "bad model; rm -rf /"],
+        [*CONFIRMED, "--user", "Robert'); DROP TABLE users;--"],
+    ],
+)
+def test_values_that_reach_sql_or_a_shell_are_checked_first(argv, no_cluster):
+    assert gate.main(argv) == 2
+
+
+def test_kubectl_runner_always_pins_context_and_namespace(monkeypatch):
+    observed = {}
+
+    def fake_run(argv, **kwargs):
+        observed["argv"] = argv
+        observed["kwargs"] = kwargs
+        return SimpleNamespace(returncode=0, stdout="{}", stderr="")
+
+    monkeypatch.setattr(gate.subprocess, "run", fake_run)
+    runner = gate.KubectlRunner()
+    assert runner.run(["get", "pods"], step="test") == "{}"
+    assert observed["argv"][:5] == [
+        "kubectl",
+        "--context",
+        "k3d-srw",
+        "--namespace",
+        "srw",
+    ]
+    assert observed["argv"][5:] == ["get", "pods"]
+    # Every call has a time limit.
+    assert observed["kwargs"]["timeout"] > 0
+
+
+def test_subprocess_failure_never_echoes_output_or_arguments(monkeypatch):
+    private_marker = "-----BEGIN PRIVATE KEY-----"
+
+    def fake_run(_argv, **_kwargs):
+        return SimpleNamespace(
+            returncode=41,
+            stdout=private_marker,
+            stderr="credential-bearing internal endpoint",
+        )
+
+    monkeypatch.setattr(gate.subprocess, "run", fake_run)
+    runner = gate.KubectlRunner()
+    with pytest.raises(gate.GateFailure) as caught:
+        runner.run(
+            ["exec", "pod", "--", "tool", "argument-must-not-echo"],
+            step="redacted operation",
+            stdin=private_marker,
+        )
+    message = str(caught.value)
+    assert message == "redacted operation failed (rc=41)"
+    assert private_marker not in message
+    assert "endpoint" not in message
+    assert "argument-must-not-echo" not in message
+
+    def timed_out(argv, **_kwargs):
+        raise subprocess.TimeoutExpired(argv, 5, output=private_marker)
+
+    monkeypatch.setattr(gate.subprocess, "run", timed_out)
+    with pytest.raises(gate.GateFailure) as caught:
+        runner.run(["exec", "argument-must-not-echo"], step="slow operation")
+    assert str(caught.value) == "slow operation timed out"
+    # Nothing of the call travels on as the cause of the failure either.
+    assert caught.value.__cause__ is None and caught.value.__suppress_context__
+
+
+@pytest.mark.parametrize(
+    ("env", "store", "named"),
+    [
+        ({"WORKSPACE_PVC_ENABLED": "true"}, True, "WORKSPACE_PVC_ENABLED"),
+        (
+            {"CONTAINER_IDLE_RELEASE_ENABLED": "false"},
+            True,
+            "CONTAINER_IDLE_RELEASE_ENABLED",
+        ),
+        (
+            {"CONTAINER_IDLE_RELEASE_WAIT_MINUTES": "15"},
+            True,
+            "CONTAINER_IDLE_RELEASE_WAIT_MINUTES",
+        ),
+        ({}, False, "snapshot store"),
+    ],
+)
+def test_wrong_values_are_refused_before_any_job_is_created(
+    env, store, named, monkeypatch, no_cluster, capsys
+):
+    fake = FakeRunner(
+        {
+            gate.STEP_SETTINGS: _settings(env, store),
+            gate.STEP_MODEL: "1\n",
+            gate.STEP_USER: "6ed1b6f4-4931-461f-ba92-1d98f062af10\n",
+        }
+    )
+    _use(monkeypatch, fake)
+    assert gate.main(CONFIRMED) != 0
+    out = capsys.readouterr()
+    assert named in out.out + out.err
+    # The settings were read; nothing that creates anything was attempted.
+    assert fake.unexpected == []
+    assert {call.step for call in fake.calls} <= {
+        gate.STEP_SETTINGS,
+        gate.STEP_MODEL,
+        gate.STEP_USER,
+    }
+    assert not any("/api/jobs" in call.stdin for call in fake.calls)
+
+
+def test_a_missing_model_row_is_refused_before_any_job_is_created(
+    monkeypatch, no_cluster, capsys
+):
+    fake = FakeRunner(
+        {
+            gate.STEP_SETTINGS: _settings(),
+            gate.STEP_MODEL: "0\n",
+            gate.STEP_USER: "6ed1b6f4-4931-461f-ba92-1d98f062af10\n",
+        }
+    )
+    _use(monkeypatch, fake)
+    assert gate.main(CONFIRMED) != 0
+    assert "model" in capsys.readouterr().out
+    assert fake.unexpected == []
+    assert not any("/api/jobs" in call.stdin for call in fake.calls)
+
+
+def test_the_plan_lists_every_check_in_order_and_marks_the_manual_ones(
+    no_cluster, capsys
+):
+    assert [check_id for check_id, _, _ in gate.PLAN] == [
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7",
+        "8",
+        "9",
+        "10",
+        "11a",
+        "11b",
+        "12",
+        "13",
+    ]
+    manual = {check_id for check_id, mode, _ in gate.PLAN if mode == "manual"}
+    # Step 1 of the task made check 13 automated (see the module docstring).
+    assert manual == {"7", "11b", "12"}
+    assert gate.main([]) == 0
+    out = capsys.readouterr().out
+    printed = _PLAN_LINE.findall(out)
+    assert [check_id for check_id, _ in printed] == [c for c, _, _ in gate.PLAN]
+    assert {check_id for check_id, mode in printed if mode == "manual"} == manual
+    # The model stand-in comes from the Stage 3 evidence folder; the gate
+    # deploys none.
+    assert "deploy.yaml" in out and "standin.py" in out
+    assert "2026-12-03-workspace-release-stage-3-k3d-live-pass-evidence" in out
+    assert "The gate deploys no model" in out
+    # Every automated check the plan names is a method the run calls.
+    for check_id, mode, _ in gate.PLAN:
+        if mode == "automated" and check_id != "1":
+            assert callable(getattr(gate.Gate, f"check_{check_id}"))
+    assert [c for c, m, _ in gate.PLAN if m == "automated" and c != "1"] == list(
+        gate.AUTOMATED
+    )
+
+
+_ALLOW_READ_WRITE = ["allow", "--read", "--write", "srw-snapshots", "--key", _KEY_ID]
+
+
+def _only_check_9(monkeypatch, deny_answer):
+    """A whole run in which only check 9 does anything: the store key's
+    calls are answered by a fake, every other check is skipped."""
+    fake = FakeRunner(
+        {
+            gate.STEP_SETTINGS: _settings(),
+            gate.STEP_MODEL: "1\n",
+            gate.STEP_USER: "6ed1b6f4-4931-461f-ba92-1d98f062af10\n",
+            gate.STEP_KEYS: (
+                "List of keys:\n"
+                "GKaaaaaaaaaaaaaaaaaaaaaaaa  someone-else\n"
+                f"{_KEY_ID}  srw-snapshots\n"
+            ),
+            gate.STEP_RIGHTS: (
+                "Bucket: 0123\nAuthorized keys:\n"
+                f"  RW   {_KEY_ID}  srw-snapshots\n"
+                "  R    GKaaaaaaaaaaaaaaaaaaaaaaaa  someone-else\n"
+            ),
+            gate.STEP_DENY: deny_answer,
+            gate.STEP_ALLOW: "New permissions: read true, write true\n",
+        }
+    )
+    _use(monkeypatch, fake)
+    for check_id in gate.AUTOMATED:
+        if check_id != "9":
+            monkeypatch.setattr(gate.Gate, f"check_{check_id}", lambda self: "skipped")
+    monkeypatch.setattr(gate.Gate, "inventory", lambda self: {})
+    monkeypatch.setattr(gate.Gate, "start_batch", lambda self: None)
+    monkeypatch.setattr(gate.Gate, "remove_run_objects", lambda self: True)
+    monkeypatch.setattr(gate.Gate, "released_batch_job", lambda self, label: "b" * 8)
+    monkeypatch.setattr(gate.Gate, "store_down_job", lambda self: "a" * 8)
+    return fake
+
+
+def test_the_store_is_given_back_when_a_check_fails_after_the_deny(
+    monkeypatch, no_cluster, capsys
+):
+    fake = _only_check_9(monkeypatch, "New permissions: read false, write false\n")
+
+    def fails_after_the_deny(self, job_id):
+        assert self.store_denied is not None
+        raise gate.GateFailure("wait for the store-down job's release failed (rc=1)")
+
+    monkeypatch.setattr(gate.Gate, "expect_not_released", fails_after_the_deny)
+
+    assert gate.main(CONFIRMED) == 1
+    out = capsys.readouterr().out
+    assert len(fake.steps(gate.STEP_DENY)) == 1
+    deny = fake.steps(gate.STEP_DENY)[0].arguments
+    assert deny[-6:] == ["deny", "--read", "--write", "srw-snapshots", "--key", _KEY_ID]
+    # Given back once, with exactly the rights the key had: read and write.
+    allows = fake.steps(gate.STEP_ALLOW)
+    assert len(allows) == 1
+    assert allows[0].arguments[-6:] == [
+        "allow",
+        "--read",
+        "--write",
+        "srw-snapshots",
+        "--key",
+        _KEY_ID,
+    ]
+    assert fake.unexpected == []
+    assert re.search(r"9\. FAIL", out)
+    # Only the key's first 8 characters are ever printed.
+    assert _KEY_ID[:8] in out and _KEY_ID not in out
+
+
+def test_the_store_is_given_back_in_check_9_when_the_deny_call_itself_fails(
+    monkeypatch, no_cluster, capsys
+):
+    # A deny that times out may still have been applied: check 9's own
+    # finally gives the store back, before any later check runs against it.
+    def deny_times_out(arguments, stdin):
+        raise gate.GateFailure(f"{gate.STEP_DENY} timed out")
+
+    fake = _only_check_9(monkeypatch, deny_times_out)
+    checked = []
+    monkeypatch.setattr(
+        gate.Gate,
+        "expect_not_released",
+        lambda self, job_id: checked.append(job_id) or "not released",
+    )
+    later = []
+
+    def check_10(self):
+        later.append((self.store_denied, len(fake.steps(gate.STEP_ALLOW))))
+        return "skipped"
+
+    monkeypatch.setattr(gate.Gate, "check_10", check_10)
+
+    assert gate.main(CONFIRMED) == 1
+    out = capsys.readouterr().out
+    assert len(fake.steps(gate.STEP_DENY)) == 1
+    assert checked == []
+    # Given back by check 9 itself: check 10 already found it so.
+    assert later == [(None, 1)]
+    allows = fake.steps(gate.STEP_ALLOW)
+    assert len(allows) == 1
+    assert allows[0].arguments[-6:] == _ALLOW_READ_WRITE
+    assert fake.unexpected == []
+    assert re.search(r"9\. FAIL .*timed out", out)
+    assert _KEY_ID not in out
+
+
+_RUN_JOBS = [f"{n}" * 8 + "-1d2a-4c3b-9e8f-6a5b4c3d2e1f" for n in range(1, 7)]
+_KEPT_JOB = "0" * 8 + "-1d2a-4c3b-9e8f-6a5b4c3d2e1f"
+_SESSION = "7" * 8 + "-1d2a-4c3b-9e8f-6a5b4c3d2e1f"
+_CONNECTOR = "8" * 8 + "-1d2a-4c3b-9e8f-6a5b4c3d2e1f"
+
+
+def _cleanup_gate(monkeypatch, *, memory=True, stays=()):
+    """A run's gate at its cleanup. The database holds six jobs of the run,
+    the job kept for 11b, one Session and one connector; with ``memory`` the
+    gate's memory holds the same ids (a sweep's holds none). Each removal
+    answers "removed" and takes its row away, except the ids in ``stays``."""
+    db = {
+        "jobs": [{"id": job, "kept": False} for job in _RUN_JOBS]
+        + [{"id": _KEPT_JOB, "kept": True}],
+        "threads": [{"id": _SESSION}],
+        "connectors": [{"id": _CONNECTOR}],
+    }
+
+    def table(name):
+        return lambda _arguments, _stdin: json.dumps(db[name])
+
+    def remove_fixture(_arguments, stdin):
+        assert json.loads(stdin)["connectors"] == [_CONNECTOR]
+        db["connectors"] = [row for row in db["connectors"] if row["id"] in stays]
+        return json.dumps({"repository": True})
+
+    g, fake = _gate(
+        monkeypatch,
+        {
+            "find the run's jobs": table("jobs"),
+            "find the run's Sessions": table("threads"),
+            "find the run's connectors": table("connectors"),
+            "remove the repository fixture": remove_fixture,
+        },
+    )
+    removed = []
+
+    def removal(name):
+        def remove(row_id):
+            removed.append(row_id)
+            if row_id not in stays:
+                db[name] = [row for row in db[name] if row["id"] != row_id]
+            return True
+
+        return remove
+
+    g.remove_job = removal("jobs")
+    g.remove_session = removal("threads")
+    if memory:
+        g.jobs = {f"job {n}": job for n, job in enumerate(_RUN_JOBS)}
+        g.jobs["kept"] = _KEPT_JOB
+        g.sessions = [_SESSION]
+        g.connectors = [_CONNECTOR]
+    return g, fake, removed
+
+
+@pytest.mark.parametrize("memory", [True, False], ids=["run", "sweep"])
+def test_the_cleanup_counts_what_is_left_from_the_database(
+    memory, monkeypatch, no_cluster, capsys
+):
+    # Gate run 1: everything was removed, but the recount still added the
+    # ids in the gate's memory and printed "left: 7 job(s), 1 Session(s),
+    # 1 connector(s)".
+    g, fake, removed = _cleanup_gate(monkeypatch, memory=memory)
+
+    assert g.remove_run_objects() is True
+    out = capsys.readouterr().out
+    assert "left:" not in out
+    assert g.cleanup_failed == []
+    assert fake.unexpected == []
+    # A sweep finds the interrupted run's objects in the database alone.
+    assert sorted(removed) == sorted([_SESSION, *_RUN_JOBS])
+    assert len(fake.steps("find the run's jobs")) == 2
+
+
+def test_the_cleanup_names_what_the_database_still_holds(
+    monkeypatch, no_cluster, capsys
+):
+    g, fake, _removed = _cleanup_gate(monkeypatch, stays={_RUN_JOBS[0]})
+
+    assert g.remove_run_objects() is False
+    out = capsys.readouterr().out
+    assert "left: 1 job(s), 0 Session(s), 0 connector(s)" in out
+    assert fake.unexpected == []
+
+
+def _check_2_gate(monkeypatch, releases):
+    """Check 2 with its cluster steps stubbed; the job row's
+    ``last_idle_release`` answers ``releases`` in turn, then the last one."""
+    g, _ = _gate(monkeypatch)
+    clock = _Clock()
+    monkeypatch.setattr(gate, "time", clock)
+    reads = []
+
+    def job_row(job_id):
+        reads.append(job_id)
+        release = releases[min(len(reads), len(releases)) - 1]
+        return {"status": "pending_review", "last_release": release}
+
+    g.create_job = lambda label: _JOB
+    g.wait_review = lambda job_id, **kwargs: None
+    g.ready_pod = lambda *args, **kwargs: "pod"
+    g.workspace = lambda pod, script, **kwargs: "ignored=yes\n"
+    g.wait_suspended = lambda job_id, **kwargs: {
+        "transitions": [[12.5, {"workspace_lifecycle.state": "suspended"}]]
+    }
+    g.job_row = job_row
+    return g, clock, reads
+
+
+def test_check_2_waits_for_the_release_durations_after_suspended(
+    monkeypatch, no_cluster
+):
+    # The view says suspended one write before the release's record is done.
+    g, clock, reads = _check_2_gate(
+        monkeypatch,
+        [
+            None,
+            {"outcome": "released"},
+            {"outcome": "released", "durations_ms": _DURATIONS},
+        ],
+    )
+    detail = g.check_2()
+    assert "suspended 12.5 s" in detail
+    assert "quiesce=140 capture=3200 verify=90 settle=20" in detail
+    assert len(reads) == 3
+    assert 0 < clock.slept < gate.DURATIONS_WAIT_SECONDS
+
+
+def test_check_2_fails_when_the_release_durations_never_come(monkeypatch, no_cluster):
+    g, clock, reads = _check_2_gate(
+        monkeypatch,
+        [{"outcome": "released", "durations_ms": {"quiesce": 140, "capture": 3200}}],
+    )
+    with pytest.raises(gate.GateFailure, match=r"lacks \['verify', 'settle'\]"):
+        g.check_2()
+    # Failed only once the wait was over, not on the first read.
+    assert gate.DURATIONS_WAIT_SECONDS == 60
+    assert clock.slept >= gate.DURATIONS_WAIT_SECONDS
+    assert len(reads) > 1
+
+
+@pytest.mark.parametrize(("status", "passes"), [(200, True), (302, False)])
+def test_check_6_opens_the_ide_proxy_at_the_workspace_folder(
+    status, passes, monkeypatch, no_cluster
+):
+    g, _ = _gate(monkeypatch)
+    g.results["5"] = ("PASS", "")
+    g.files = {"uncommitted.txt": "ab" * 32}
+    g.released_job = lambda: _JOB
+    g.wait_suspended = lambda job_id, **kwargs: {}
+    g.agent_marks = lambda job_id: (None, 1)
+    g.watch = lambda path, **kwargs: {
+        "act_fields": {"status": "restoring"},
+        "transitions": [[3.0, {"status": "active", "source": gate.LIVE_WORKSPACE}]],
+    }
+    g.job_row = lambda job_id: {"status": "pending_review"}
+    g.ready_pod = lambda *args, **kwargs: "pod"
+    g.workspace = lambda pod, script, **kwargs: f"sha uncommitted.txt {'ab' * 32}\n"
+    calls = []
+
+    def api(method, path, body=None, **kwargs):
+        calls.append((method, path))
+        return status, None
+
+    g.api = api
+    if passes:
+        assert g.check_6().endswith("proxy 200")
+    else:
+        with pytest.raises(gate.GateFailure, match="HTTP 302"):
+            g.check_6()
+    # The path the product's own IDE URL opens (ide_session.py), not the bare
+    # proxy root, which code-server answers with a redirect.
+    assert calls == [
+        ("GET", f"/api/ide/{_JOB}/proxy/?folder=/home/agent-host/workspace")
+    ]
+
+
+def test_a_remote_url_is_named_by_its_shape_without_its_token():
+    token = "s3cr3t-t0ken-value"
+    assert (
+        gate.remote_shape(f"https://oauth2:{token}@gitea.example:3000/o/r.git")
+        == "https://<credentials>@gitea.example:3000/o/r.git"
+    )
+    assert (
+        gate.remote_shape(f"https://{token}@forge.example/o/r.git")
+        == "https://<credentials>@forge.example/o/r.git"
+    )
+    assert gate.remote_shape("ssh://git@srw-gitea:2222/o/r.git") == (
+        "ssh://<credentials>@srw-gitea:2222/o/r.git"
+    )
+    assert gate.remote_shape("srw-repo-" + "0" * 32 + ":o/r.git") == (
+        "srw-repo-" + "0" * 32 + ":o/r.git"
+    )
+    assert gate.remote_shape(f"{token}@host:o/r.git") == "<credentials>@host:o/r.git"
+    assert gate.remote_shape("") == "<no remote>"
+    for url in (
+        f"https://oauth2:{token}@gitea.example:3000/o/r.git",
+        f"{token}@host:o/r.git",
+    ):
+        assert token not in gate.remote_shape(url)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "IN_POD_API",
+        "IN_POD_WATCH",
+        "IN_POD_FIRST_TURN",
+        "IN_POD_REQUEST_COUNT",
+        "IN_POD_SETTINGS",
+        "IN_POD_S3",
+        "IN_POD_CONTROL",
+        "IN_POD_REPOSITORY",
+    ],
+)
+def test_the_in_pod_programs_are_valid_python(name):
+    # Compiled only, never run: a typo would otherwise first show on the
+    # cluster, as a step that "failed" with no output to read.
+    compile(getattr(gate, name), name, "exec")

@@ -33,7 +33,7 @@ def test_parallel_jobs_preserve_publication_gates(branch):
     assert "always()" in gate["if"]
     browser = jobs["test-cockpit-browser"]
     assert browser["strategy"]["fail-fast"] is False
-    assert browser["strategy"]["matrix"]["gate"] == ["canvas", "cloud-review"]
+    assert browser["strategy"]["matrix"]["gate"] == ["canvas", "cloud-review", "legion"]
     assert browser["needs"] == ["test-cockpit-build"]
     upload = next(
         s["with"]

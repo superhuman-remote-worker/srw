@@ -699,9 +699,52 @@ def _duplicate_advisory(
     text = (
         f"{len(skipped)} note(s) skipped — duplicate note id: "
         + "; ".join(parts)
-        + ". Give one file an explicit `id:` or run kb_lint."
+        + ". Give one file an explicit `id:`."
     )
     return text[:2000]
+
+
+_MALFORMED_ADVISORY_NAMED = 5
+
+
+def _malformed_advisory(paths: List[str]) -> Optional[str]:
+    """Render the notes skipped for invalid front matter into advisory text.
+
+    ``paths`` are repository-relative, in the order the sweep skipped them.
+    Only the first few are named and no parse reasons are given: the advisory
+    is shown to a model on empty searches and must stay short. ``kb_lint``
+    names the error only when it lints the files themselves (a checkout,
+    with ``path``); the index it lints otherwise does not hold these notes.
+    ``None`` when nothing was skipped.
+    """
+    if not paths:
+        return None
+    named = ", ".join(paths[:_MALFORMED_ADVISORY_NAMED])
+    rest = len(paths) - _MALFORMED_ADVISORY_NAMED
+    more = f" +{rest} more" if rest > 0 else ""
+    return (
+        f"{len(paths)} note(s) skipped — invalid front matter: {named}{more}. "
+        "Fix the YAML front matter of these files."
+    )
+
+
+def _combined_advisory(
+    duplicate: Optional[str], malformed: Optional[str]
+) -> Optional[str]:
+    """Join the duplicate-id and malformed-front-matter parts for the watermark.
+
+    Duplicate sentence first, then the malformed one, separated by one space;
+    ``None`` when both are ``None``, so a clean run still clears a stale
+    advisory. The whole text stays within 2000 characters, like the duplicate
+    text alone. When both parts are there and do not fit, the duplicate part
+    is the one that is cut: the malformed part is short by construction, and
+    losing it would hide those notes again.
+    """
+    if duplicate and malformed:
+        room = max(0, 2000 - len(malformed) - 1)
+        return f"{duplicate[:room]} {malformed}"[:2000]
+    part = duplicate or malformed
+    return part[:2000] if part else None
 
 
 _kb_locks: Dict[uuid.UUID, asyncio.Lock] = {}
@@ -1351,7 +1394,10 @@ async def _reindex_snapshot(
             source_head=head,
             status="ready",
             last_error=None,
-            advisory=_duplicate_advisory(skipped_duplicates),
+            advisory=_combined_advisory(
+                _duplicate_advisory(skipped_duplicates),
+                _malformed_advisory(invalid_paths),
+            ),
         )
         status = "completed"
     else:

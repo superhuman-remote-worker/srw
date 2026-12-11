@@ -800,8 +800,9 @@ export class SidebarComponent {
   );
 
   /**
-   * The settings rail: every user's sections, then — for admins — the
-   * Administration group (navigation_fixed_rail.md §4). Hiding the group is
+   * The settings rail: every user's sections and the Overview group (the
+   * legion), then — for admins — the Administration group
+   * (navigation_fixed_rail.md §4). Hiding the group is
    * UX; /admin/* keeps its own adminGuard.
    */
   readonly settingsGroups = computed<RailLinkGroup[]>(() => {
@@ -827,6 +828,10 @@ export class SidebarComponent {
         ],
       },
       {labelKey: 'settings.nav.groupAccess', items: access},
+      // A view, not a setting, for every user: placed last before
+      // Administration, so an admin finds it just above Usage (owner,
+      // 2026-12-08).
+      {labelKey: 'settings.nav.groupOverview', items: [{path: '/settings/legion', labelKey: 'settings.nav.legion'}]},
     ];
     if (this.userService.currentUser()?.is_admin) {
       groups.push({

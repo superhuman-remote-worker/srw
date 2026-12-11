@@ -9,3 +9,13 @@
   gap: v.$space-xs;
   min-width: 0;
 }
+
+// A colour preset's dot, before the label.
+.swatch {
+  display: inline-block;
+  inline-size: 10px;
+  block-size: 10px;
+  margin-inline-end: v.$space-xs;
+  border-radius: 50%;
+  vertical-align: -1px;
+}

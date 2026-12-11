@@ -29,7 +29,7 @@ server, etc.) — see [Production install](#production-install-bring-your-own).
 | `databases.vector` | pgvector for embeddings, citations, memories | internal or external |
 | `databases.keycloak` | Dedicated Postgres for the bundled Keycloak (only relevant when `keycloak.internal: true`) | internal or external |
 | `databases.audit` | Audit trail — LLM/agent/chat traces (optional but recommended) | internal or external |
-| `databases.neo4j` | Project knowledge graph, **off by default** (`databases.neo4j.enabled`). The knowledge base runs on the Postgres store without it; Neo4j adds only the typed graph edges, note relationships and the knowledge export. `edition: community` (default) or `enterprise` (set `acceptLicense` to `"yes"` for Startup Program / commercial, or `"eval"` for non-production). | internal or external |
+| `databases.neo4j` | Project knowledge graph, **off by default** (`databases.neo4j.enabled`). The knowledge base runs on the Postgres store without it; Neo4j adds only the typed graph edges behind `kb_contradictions`, `kb_provenance` and `kb_unanswered`, the graph projection of note updates and deletes, and the knowledge export. `edition: community` (default) or `enterprise` (set `acceptLicense` to `"yes"` for Startup Program / commercial, or `"eval"` for non-production). | internal or external |
 | `keycloak` | OIDC provider | internal or external |
 | `gitea` | Git server for agent code workspaces | internal or external |
 | `opencloud` / `nextcloud` | Cloud storage backend | one or external |
@@ -1196,6 +1196,7 @@ orchestrator:
 | `orchestrator.containerIdleRelease.enabled` | `false` | Release container workspaces that wait for a person |
 | `orchestrator.containerIdleRelease.waitMinutes` | `15` | Minutes a workspace stays warm after the wait starts, or after the last IDE or SSH connection ends, whichever is later |
 | `orchestrator.containerIdleRelease.maxFailuresPastMark` | `5` | How many passes of a Session's release may fail after its processes were stopped before the release is held |
+| `orchestrator.containerIdleRelease.restoreStartDeadlineSeconds` | `900` | Seconds a workspace's new Pod may take to become ready when the workspace is brought back, before the Pod is replaced |
 
 A change of these values replaces the orchestrator Pods.
 
@@ -1214,6 +1215,9 @@ A change of these values replaces the orchestrator Pods.
   a sub-job that shares its Pod runs.
 - A workspace whose home folder is larger than `s3.snapshotMaxSizeGb`, and a
   Session whose home folder holds an entry the snapshot cannot read.
+- A Session whose page is open in a browser. The open page keeps the Session
+  awake; its wait starts when the page is closed or its computer goes to
+  sleep.
 - Any workspace while the snapshot store does not answer or refuses writes.
 
 **What a release keeps.** SRW stops the workspace's processes, saves the home
@@ -1237,6 +1241,23 @@ and Delete on such a Session, without starting the workspace first.
 The agent is told once that its workspace was restored, or that its processes
 were stopped while its files were kept.
 
+**The snapshot at the end of a Job.** SRW also saves a Job's home folder to
+the snapshot store when the Job completes, fails or is cancelled, with idle
+release on or off. The Job's IDE opens from that snapshot later. Approve of a
+Job on the default lane whose workspace still runs does not take one yet: its
+Pod is removed a few minutes later without a final snapshot. A Job that was
+asleep when it was approved keeps the snapshot of its release.
+
+**When a workspace comes from Git instead.** Resume of a Job that failed or
+was cancelled does not use that snapshot: the Job gets a new workspace from
+its Git repository. The IDE of an ended Job opens from the Git repository
+when the Job has no snapshot that can be used. In both cases files that were
+never committed are missing, and SRW says so. The agent is told at the
+Resume, the Job's panel shows **Workspace rebuilt from Git on …**, the IDE
+shows **Opened from the Git repository. Files that were never committed are
+missing.**, and the API carries it in `workspace_restored_from` and
+`git_fallback` (see [API](../docs/api.md#follow-and-control-a-job)).
+
 **What people see.** A Job's panel in the Cockpit shows **Pausing
 workspace…**, **Workspace asleep** or **Starting workspace…**, and since
 when. `GET /api/jobs/{id}` and the Job list carry the same state in
@@ -1253,6 +1274,11 @@ Resume, once the cluster accepts its Pod again. A Session resumed while the
 cluster still refuses its Pod can be neither ended nor deleted until the
 cluster accepts the Pod.
 
+**When a workspace's new Pod does not start.** A Pod that is not ready within
+`restoreStartDeadlineSeconds` is deleted and a new one is asked for. A Job's
+restore counts that as one failed attempt and is held after five; a held Job
+keeps no Pod. A Session is shown as starting until a Pod comes up.
+
 **When a Session's release keeps failing** after its processes were stopped,
 it is held after `maxFailuresPastMark` passes: SRW tries it once per wait
 period instead of every minute, logs one WARNING, and shows the Session as
@@ -1263,16 +1289,40 @@ until a try works. A permanent Delete with force ends the Session.
 
 - The snapshot store must work: the bundled Garage, or your own store in
   `s3.endpoint`. `s3.snapshotMaxSizeGb` (10 by default) is the largest
-  archive SRW stores; a home folder larger than that is not released.
+  archive SRW stores; a home folder larger than that is not released. The
+  bundled Garage keeps every snapshot on one volume of
+  `garage.dataStorageSize` (20Gi by default): size it for the snapshots you
+  keep.
+- The store's key must be allowed to read, write and delete objects and to
+  list the bucket. On AWS S3 that is `s3:GetObject`, `s3:PutObject` and
+  `s3:DeleteObject` on the bucket's objects and `s3:ListBucket` on the
+  bucket. SRW asks the store before every release. A store that answers
+  "access denied" for an object that does not exist, as S3 does for a key
+  without `s3:ListBucket`, counts as a store that does not answer, and
+  nothing is released. Before each release SRW also writes and deletes one
+  small object, `probes/idle-release-write-check`: on a bucket with
+  versioning each check leaves a version and a delete marker, and a key that
+  may not delete stops every release.
 - Leave `orchestrator.completionCommandsEnabled` off. A completion command
   does not yet wait for, or wake, a workspace that is being released.
 - With `workspace.pvcEnabled: true` new workspaces get a volume, and idle
   release never releases those. A workspace released without a volume comes
   back without one, also after `workspace.pvcEnabled` was turned on.
+- If you keep volumes on, also set
+  `orchestrator.workspaceCleanupReconciliationEnabled: true`. With it off,
+  nothing removes a workspace Pod that is being deleted, for example by a
+  node drain or an eviction. A Job that waits for a review on such a Pod
+  fails when it is resumed, and its volume is deleted with the files on it.
 
 **Switching it off.** No new release begins. A release that has begun is
 finished, or cancelled if it had not stopped anything yet. Workspaces that
 are asleep still come back.
+
+**When something looks wrong.** See
+[A workspace does not go to sleep](../docs/troubleshooting.md#a-workspace-does-not-go-to-sleep),
+[A Job shows "Workspace start needs attention"](../docs/troubleshooting.md#a-job-shows-workspace-start-needs-attention)
+and
+[The IDE says it opened from the Git repository](../docs/troubleshooting.md#the-ide-says-it-opened-from-the-git-repository).
 
 ---
 
@@ -2152,8 +2202,9 @@ templates, not tested).
 ### Neo4j is off by default (0.2.0)
 
 Since 0.2.0 `databases.neo4j.enabled` defaults to `false`: the knowledge base
-runs on the Postgres store, and Neo4j adds only the typed graph edges, note
-relationships and the knowledge export.
+runs on the Postgres store, and Neo4j adds only the typed graph edges, the
+graph projection of note updates and deletes, and the knowledge export. Since
+0.6.1 a note's linked notes come from the Postgres store as well.
 
 An install that ran the bundled Neo4j only because of the old default loses
 its StatefulSet, Service and NetworkPolicy on the upgrade. The data volume

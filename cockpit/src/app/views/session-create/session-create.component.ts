@@ -1,4 +1,5 @@
 import {workspaceCreationFields, workspacePreviewConfig} from "../agent-settings/workspace-selection";
+import {ProjectNamePipe} from '../../core/pipes/project-name.pipe';
 import {WorkspacePickerComponent} from '../agent-settings/workspace-picker.component';
 import {WorkspaceChoice} from '../../core/models/workspace-template.model';
 import {choiceBackend, choiceRequestFields} from '../workspaces/workspace-template-utils';
@@ -20,6 +21,7 @@ import {ModelService} from '../../core/services/model.service';
 import {CapabilitiesService} from '../../core/services/capabilities.service';
 import {ErrorMessageService} from '../../core/services/error-message.service';
 import {SidebarToggleComponent} from '../../shell/sidebar-toggle/sidebar-toggle.component';
+import {moveLandingDraft} from '../persistent-chat/persistent-chat.component';
 import {TranslocoPipe} from '@jsverse/transloco';
 import {AppButtonComponent} from '../../ui/button';
 import {AppInputComponent} from '../../ui/input';
@@ -118,6 +120,7 @@ interface ExpertDetail extends Expert {
   selector: 'app-session-create',
   standalone: true,
   imports: [
+    ProjectNamePipe,
     AgentSettingsComponent,
     WorkspacePickerComponent,
     SidebarToggleComponent,
@@ -190,9 +193,9 @@ interface ExpertDetail extends Expert {
                     <app-chip
                       [selected]="selectedProjectIds().has(project.id)"
                       [disabled]="creating()"
-                      [ariaLabel]="project.description || project.name"
+                      [ariaLabel]="project.description || (project.name | projectName: project.id)"
                       (clicked)="selectProject(project.id)"
-                    >{{ project.name }}@if (project.status === 'archived') { {{ 'sessions.create.projectArchived' | transloco }}}</app-chip>
+                    >{{ project.name | projectName: project.id }}@if (project.status === 'archived') { {{ 'sessions.create.projectArchived' | transloco }}}</app-chip>
                   }
                 </div>
               </app-form-field>
@@ -1084,6 +1087,9 @@ export class SessionCreateComponent implements OnInit {
             body,
           ),
         );
+        // Text typed on the New chat screen before its Settings button led
+        // here goes with the session, unsent, into its composer.
+        moveLandingDraft(resp.thread_id);
         navigated = !!(await this.router.navigate(['/sessions', resp.thread_id]));
       } catch (err) {
         this.createError.set(

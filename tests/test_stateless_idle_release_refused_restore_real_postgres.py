@@ -20,8 +20,8 @@ recorded refusal still holds End with a 503. Resume after the End through the
 refusal restores the files into a new Pod, from the clear the wake wrote for
 the released Pod; once the cluster accepts that Pod the Session can be used or
 deleted, and while it refuses, the restore is asked for again after the pause.
-A restore Pod the cluster accepted but whose start-up check stopped it strands
-the Session: that defect is pinned here as an expected failure.
+A restore Pod the cluster accepted but whose start-up check stopped it is
+deleted and asked for again in the same pass.
 
 The protocol, the restore and the database run their production code; only
 Kubernetes, the snapshot store and the SSH-bearing stages are fakes, as in
@@ -1143,15 +1143,6 @@ def readiness_errors(case, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "A Session restore Pod stopped by its network gate strands the Session: "
-        "the gate-stopped restore Pod B is never deleted (restore-mode clear "
-        "requires exact_absent); issue filed by the controller"
-    ),
-)
 async def test_a_session_restore_pod_stopped_by_its_network_gate_is_not_stranded(
     database, actor, monkeypatch
 ):

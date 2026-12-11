@@ -87,6 +87,7 @@ async def recovery_db(recovery_pg_dsn: str):
         await conn.execute("DROP TABLE IF EXISTS wrapped_atomic_probe CASCADE")
         await conn.execute("DROP TABLE IF EXISTS maintenance_gate_probe CASCADE")
         await conn.execute("DROP TABLE IF EXISTS jobs CASCADE")
+        await conn.execute("DROP TABLE IF EXISTS thread_events CASCADE")
         await conn.execute("DROP TABLE IF EXISTS schema_migrations CASCADE")
         await conn.execute(
             """
@@ -1514,3 +1515,208 @@ async def test_the_migrate_command_fails_while_a_migration_is_left_failed(
     async with idle_episode_db.acquire() as conn:
         _assert_built_idle_episode_index(await _idle_episode_index(conn))
         _assert_applied_idle_episode_ledger(await _idle_episode_ledger(conn))
+
+
+# --------------------------------------------------------------------------
+# 0597: an optional index with INCLUDE columns
+# --------------------------------------------------------------------------
+
+LIVE_TOP_LEVEL_INDEX = APP_MIGRATIONS / "0597_jobs_live_top_level_idx.notx.sql"
+LIVE_TOP_LEVEL_INDEX_NAME = "idx_jobs_live_top_level"
+LIVE_TOP_LEVEL_COLUMNS = "0596_live_top_level_columns.sql"
+
+
+def test_0597_is_registered_as_a_not_required_index_with_its_include_columns() -> None:
+    recovery = NOTX_RECOVERIES[LIVE_TOP_LEVEL_INDEX.name]
+    assert recovery.index_name == LIVE_TOP_LEVEL_INDEX_NAME
+    assert recovery.table_name == "jobs"
+    assert recovery.unique is False
+    assert recovery.required is False
+    assert recovery.cleanup_filename is None
+    assert recovery.replay_filename is None
+    assert recovery.include_columns == ("status", "user_id", "origin")
+    assert recovery.key_definitions[0] == "project_id"
+    assert recovery.key_definitions[2:] == ("created_at", "id")
+    # Indexes registered before INCLUDE was supported keep none.
+    assert NOTX_RECOVERIES[IDLE_EPISODE_INDEX.name].include_columns == ()
+    assert NOTX_RECOVERIES[CREATE_INDEX.name].include_columns == ()
+
+
+def _stage_live_top_level_chain(tmp_path: Path, *, with_index: bool) -> Path:
+    """The jobs columns the index reads, with the production types (the
+    catalog prints ``status``'s casts from its varchar type), then 0597."""
+    migrations_dir = tmp_path / "live-top-level"
+    migrations_dir.mkdir(exist_ok=True)
+    (migrations_dir / LIVE_TOP_LEVEL_COLUMNS).write_text(
+        "ALTER TABLE jobs ALTER COLUMN status TYPE character varying(50), "
+        "ADD COLUMN project_id uuid, ADD COLUMN user_id uuid, "
+        "ADD COLUMN origin text NOT NULL DEFAULT 'user';\n"
+    )
+    if with_index:
+        (migrations_dir / LIVE_TOP_LEVEL_INDEX.name).write_bytes(
+            LIVE_TOP_LEVEL_INDEX.read_bytes()
+        )
+    return migrations_dir
+
+
+async def _live_top_level_state(conn: asyncpg.Connection) -> tuple[Any, bool, Any]:
+    recovery = NOTX_RECOVERIES[LIVE_TOP_LEVEL_INDEX.name]
+    state = await _concurrent_index_state(conn, recovery)
+    ledger = await conn.fetchrow(
+        "SELECT success, error FROM schema_migrations WHERE filename = $1",
+        LIVE_TOP_LEVEL_INDEX.name,
+    )
+    oid = await conn.fetchval("SELECT to_regclass($1)::oid", LIVE_TOP_LEVEL_INDEX_NAME)
+    return oid, _is_expected_concurrent_index(state, recovery), ledger
+
+
+@pytest.mark.asyncio
+async def test_the_0597_index_converges_and_a_second_run_keeps_it(
+    recovery_db: asyncpg.Pool,
+    tmp_path: Path,
+) -> None:
+    chain = _stage_live_top_level_chain(tmp_path, with_index=True)
+    await run_migrations(recovery_db, chain)
+    async with recovery_db.acquire() as conn:
+        oid, expected, ledger = await _live_top_level_state(conn)
+    assert expected, "the registry names the shape 0597 builds"
+    assert ledger["success"] is True and ledger["error"] is None
+
+    # As if the build committed and the process died before its ledger row:
+    # the next run records the healthy index instead of rebuilding it.
+    async with recovery_db.acquire() as conn:
+        await conn.execute(
+            "DELETE FROM schema_migrations WHERE filename = $1",
+            LIVE_TOP_LEVEL_INDEX.name,
+        )
+    await run_migrations(recovery_db, chain)
+    async with recovery_db.acquire() as conn:
+        again, expected, ledger = await _live_top_level_state(conn)
+    assert again == oid and expected
+    assert ledger["success"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_same_name_index_without_the_include_columns_is_rebuilt(
+    recovery_db: asyncpg.Pool,
+    tmp_path: Path,
+) -> None:
+    await run_migrations(
+        recovery_db, _stage_live_top_level_chain(tmp_path, with_index=False)
+    )
+    statement = _sql_statements(LIVE_TOP_LEVEL_INDEX.read_text())[0]
+    without_include = statement.replace(
+        " INCLUDE (status, user_id, origin)", ""
+    ).replace(" CONCURRENTLY", "")
+    assert "INCLUDE" not in without_include
+    async with recovery_db.acquire() as conn:
+        await conn.execute(without_include)
+        wrong, expected, _ = await _live_top_level_state(conn)
+    assert wrong is not None and not expected
+
+    await run_migrations(
+        recovery_db, _stage_live_top_level_chain(tmp_path, with_index=True)
+    )
+    async with recovery_db.acquire() as conn:
+        rebuilt, expected, ledger = await _live_top_level_state(conn)
+    assert rebuilt != wrong and expected
+    assert ledger["success"] is True
+
+
+# --------------------------------------------------------------------------
+# 0598: the session journal's turn-lifecycle index (INCLUDE, descending keys)
+# --------------------------------------------------------------------------
+
+TURN_LIFECYCLE_INDEX = APP_MIGRATIONS / "0598_thread_events_turn_lifecycle_idx.notx.sql"
+TURN_LIFECYCLE_INDEX_NAME = "idx_thread_events_turn_lifecycle"
+TURN_LIFECYCLE_TABLE = "0597_thread_events_table.sql"
+
+
+def test_0598_is_registered_as_a_not_required_index_with_its_include_columns() -> None:
+    recovery = NOTX_RECOVERIES[TURN_LIFECYCLE_INDEX.name]
+    assert recovery.index_name == TURN_LIFECYCLE_INDEX_NAME
+    assert recovery.table_name == "thread_events"
+    assert recovery.unique is False
+    assert recovery.required is False
+    assert recovery.cleanup_filename is None
+    assert recovery.replay_filename is None
+    assert recovery.key_definitions == ("thread_id", "epoch", "seq")
+    assert recovery.include_columns == ("kind", "created_at")
+
+
+def _stage_turn_lifecycle_chain(tmp_path: Path, *, with_index: bool) -> Path:
+    """The journal table with the production column types, then 0598."""
+    migrations_dir = tmp_path / "turn-lifecycle"
+    migrations_dir.mkdir(exist_ok=True)
+    (migrations_dir / TURN_LIFECYCLE_TABLE).write_text(
+        "CREATE TABLE thread_events (id bigint NOT NULL, thread_id uuid NOT NULL, "
+        "epoch integer NOT NULL, seq bigint NOT NULL, kind text NOT NULL, "
+        "payload jsonb NOT NULL, created_at timestamptz DEFAULT now() NOT NULL);\n"
+    )
+    if with_index:
+        (migrations_dir / TURN_LIFECYCLE_INDEX.name).write_bytes(
+            TURN_LIFECYCLE_INDEX.read_bytes()
+        )
+    return migrations_dir
+
+
+async def _turn_lifecycle_state(conn: asyncpg.Connection) -> tuple[Any, bool, Any]:
+    recovery = NOTX_RECOVERIES[TURN_LIFECYCLE_INDEX.name]
+    state = await _concurrent_index_state(conn, recovery)
+    ledger = await conn.fetchrow(
+        "SELECT success, error FROM schema_migrations WHERE filename = $1",
+        TURN_LIFECYCLE_INDEX.name,
+    )
+    oid = await conn.fetchval("SELECT to_regclass($1)::oid", TURN_LIFECYCLE_INDEX_NAME)
+    return oid, _is_expected_concurrent_index(state, recovery), ledger
+
+
+@pytest.mark.asyncio
+async def test_the_0598_index_converges_and_a_second_run_keeps_it(
+    recovery_db: asyncpg.Pool,
+    tmp_path: Path,
+) -> None:
+    chain = _stage_turn_lifecycle_chain(tmp_path, with_index=True)
+    await run_migrations(recovery_db, chain)
+    async with recovery_db.acquire() as conn:
+        oid, expected, ledger = await _turn_lifecycle_state(conn)
+    assert expected, "the registry names the shape 0598 builds"
+    assert ledger["success"] is True and ledger["error"] is None
+
+    async with recovery_db.acquire() as conn:
+        await conn.execute(
+            "DELETE FROM schema_migrations WHERE filename = $1",
+            TURN_LIFECYCLE_INDEX.name,
+        )
+    await run_migrations(recovery_db, chain)
+    async with recovery_db.acquire() as conn:
+        again, expected, ledger = await _turn_lifecycle_state(conn)
+    assert again == oid and expected
+    assert ledger["success"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_same_name_journal_index_without_the_include_columns_is_rebuilt(
+    recovery_db: asyncpg.Pool,
+    tmp_path: Path,
+) -> None:
+    await run_migrations(
+        recovery_db, _stage_turn_lifecycle_chain(tmp_path, with_index=False)
+    )
+    statement = _sql_statements(TURN_LIFECYCLE_INDEX.read_text())[0]
+    without_include = statement.replace(" INCLUDE (kind, created_at)", "").replace(
+        " CONCURRENTLY", ""
+    )
+    assert "INCLUDE" not in without_include
+    async with recovery_db.acquire() as conn:
+        await conn.execute(without_include)
+        wrong, expected, _ = await _turn_lifecycle_state(conn)
+    assert wrong is not None and not expected
+
+    await run_migrations(
+        recovery_db, _stage_turn_lifecycle_chain(tmp_path, with_index=True)
+    )
+    async with recovery_db.acquire() as conn:
+        rebuilt, expected, ledger = await _turn_lifecycle_state(conn)
+    assert rebuilt != wrong and expected
+    assert ledger["success"] is True

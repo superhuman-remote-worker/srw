@@ -194,6 +194,95 @@ class TestLintKb:
         report = lint_kb([_note("knowledge/index.md", text)])
         assert "orphan" not in _rules(report)
 
+    # `related:` front matter is part of the link graph, as the indexer stores
+    # it (kb_reindex: body targets + frontmatter_link_targets) — the lint must
+    # see the same links.
+
+    def test_related_dead_target_is_reported(self):
+        from shared.runtime.knowledge.gardener import lint_kb
+
+        text = (
+            '---\nid: n1\ntype: decision\ndescription: "d"\n'
+            'related: ["[[ghost]]"]\n---\n\n# N1\n\nno body links\n'
+        )
+        report = lint_kb([_note("knowledge/n1.md", text)])
+        dead = [f for f in report.findings if f.rule == "dead-link"]
+        assert [(f.path, f.severity, f.message) for f in dead] == [
+            ("knowledge/n1.md", "error", "`related:` target 'ghost' not found")
+        ]
+
+    def test_related_only_link_is_not_orphan_either_side(self):
+        from shared.runtime.knowledge.gardener import lint_kb
+
+        a = (
+            '---\nid: a\ntype: learning\ndescription: "d"\n'
+            'related: ["[[b]]"]\n---\n\n# A\n\nno body links\n'
+        )
+        b = '---\nid: b\ntype: learning\ndescription: "d"\n---\n\n# B\n\nno links\n'
+        report = lint_kb([_note("knowledge/a.md", a), _note("knowledge/b.md", b)])
+        orphans = [f.path for f in report.findings if f.rule == "orphan"]
+        assert orphans == []
+        assert "dead-link" not in _rules(report)
+
+    def test_dead_target_in_body_and_related_reported_once(self):
+        from shared.runtime.knowledge.gardener import lint_kb
+
+        text = (
+            '---\nid: n1\ntype: decision\ndescription: "d"\n'
+            'related: ["[[ghost]]"]\n---\n\n# N1\n\nSee [[ghost]].\n'
+        )
+        report = lint_kb([_note("knowledge/n1.md", text)])
+        dead = [f for f in report.findings if f.rule == "dead-link"]
+        assert [(f.path, f.message) for f in dead] == [
+            ("knowledge/n1.md", "link target 'ghost' not found")
+        ]
+
+    def test_related_scalar_string_resolves(self):
+        from shared.runtime.knowledge.gardener import lint_kb
+
+        a = (
+            '---\nid: a\ntype: learning\ndescription: "d"\n'
+            "related: other-note\n---\n\n# A\n\nno body links\n"
+        )
+        other = (
+            '---\nid: other-note\ntype: learning\ndescription: "d"\n---\n\n'
+            "# Other\n\nno links\n"
+        )
+        report = lint_kb(
+            [_note("knowledge/a.md", a), _note("knowledge/other-note.md", other)]
+        )
+        assert "dead-link" not in _rules(report)
+        assert [f.path for f in report.findings if f.rule == "orphan"] == []
+
+    def test_related_target_resolves_by_frontmatter_id(self):
+        from shared.runtime.knowledge.gardener import lint_kb
+
+        a = (
+            '---\nid: a\ntype: learning\ndescription: "d"\n'
+            'related: ["[[the-real-id]]"]\n---\n\n# A\n\nno body links\n'
+        )
+        target = (
+            '---\nid: the-real-id\ntype: learning\ndescription: "d"\n---\n\n'
+            "# Target\n\nno links\n"
+        )
+        report = lint_kb(
+            [
+                _note("knowledge/a.md", a),
+                _note("knowledge/file-name-differs.md", target),
+            ]
+        )
+        assert "dead-link" not in _rules(report)
+        assert [f.path for f in report.findings if f.rule == "orphan"] == []
+
+    def test_unparsable_frontmatter_with_related_still_reports_invalid_yaml(self):
+        from shared.runtime.knowledge.gardener import lint_kb
+
+        text = '---\nid: n1\nrelated: ["[[ghost]]"\n : : :\n---\n\n# N1\n'
+        report = lint_kb([_note("knowledge/n1.md", text)])
+        assert [f.path for f in report.findings if f.rule == "invalid-yaml"] == [
+            "knowledge/n1.md"
+        ]
+
     def test_missing_title_warning(self):
         from shared.runtime.knowledge.gardener import lint_kb
 

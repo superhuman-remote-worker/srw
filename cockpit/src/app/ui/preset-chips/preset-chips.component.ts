@@ -10,6 +10,9 @@ export interface PresetOption {
   label: string;
   /** The exact value, when the label shortens it. Shown as the chip's tooltip and read out after the label. */
   hint?: string;
+  /** A CSS colour drawn as a dot before the label, for a preset that is a
+   *  colour. The label still names it. */
+  swatch?: string;
 }
 
 /**
@@ -41,7 +44,7 @@ export interface PresetOption {
         [appTooltip]="chip.hint ?? ''"
         tooltipPlacement="bottom"
         (click)="pick(chip)"
-      >{{ chip.label }}</app-chip>
+      >@if (chip.swatch) {<span class="swatch" aria-hidden="true" [style.background]="chip.swatch"></span>}{{ chip.label }}</app-chip>
     }
   `,
   styleUrl: './preset-chips.component.scss',
@@ -61,6 +64,8 @@ export class AppPresetChipsComponent {
   emptyLabel = input<string>('');
   /** What the empty state resolves to, as that chip's hint. */
   emptyHint = input<string>('');
+  /** The empty chip's swatch (see `PresetOption.swatch`). */
+  emptySwatch = input<string>('');
   disabled = input<boolean>(false);
   /** Names the group for assistive technology, for example "Context window presets". */
   ariaLabel = input<string>('');
@@ -70,7 +75,10 @@ export class AppPresetChipsComponent {
   protected readonly chips = computed<readonly PresetOption[]>(() => {
     const label = this.emptyLabel();
     if (!label) return this.options();
-    return [{value: '', label, hint: this.emptyHint() || undefined}, ...this.options()];
+    return [
+      {value: '', label, hint: this.emptyHint() || undefined, swatch: this.emptySwatch() || undefined},
+      ...this.options(),
+    ];
   });
 
   /** The label first, so the spoken name starts with the text on screen. */

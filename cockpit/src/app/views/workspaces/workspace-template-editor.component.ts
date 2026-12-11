@@ -1,4 +1,5 @@
 import {Component, OnInit, computed, inject, signal} from '@angular/core';
+import {injectProjectName} from '../../core/pipes/project-name.pipe';
 import {ActivatedRoute, Router} from '@angular/router';
 import {HttpErrorResponse} from '@angular/common/http';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
@@ -109,6 +110,7 @@ export class WorkspaceTemplateEditorComponent implements OnInit {
   private readonly router = inject(Router);
   private readonly route = inject(ActivatedRoute);
   private readonly transloco = inject(TranslocoService);
+  private readonly projectNameOf = injectProjectName();
   private readonly users = inject(UserService);
   /** Router state is only readable during construction (expert-editor.component.ts does the same). */
   private readonly duplicateOf = (this.router.getCurrentNavigation()?.extras.state as WorkspaceEditorNavigationState | undefined)?.duplicateOf;
@@ -294,6 +296,6 @@ export class WorkspaceTemplateEditorComponent implements OnInit {
     if (kind === 'Catalog') return this.transloco.translate('workspaces.scope.shared');
     if (kind === 'Account') return this.transloco.translate('workspaces.scope.mine');
     const project = this.projects().find((p) => p.id === name);
-    return this.transloco.translate('workspaces.scope.project', {name: project?.name ?? name});
+    return this.transloco.translate('workspaces.scope.project', {name: this.projectNameOf(project?.name, project?.id) ?? name});
   }
 }

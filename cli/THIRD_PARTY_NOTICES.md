@@ -16,7 +16,7 @@ This file is maintained by hand and shipped in every archive and in the
 | `github.com/spf13/pflag` | v1.0.9 | BSD-3-Clause | Command-line flags |
 | `go.yaml.in/yaml/v3` | v3.0.6 | MIT and Apache-2.0 | The config file and YAML output |
 | `golang.org/x/term` | v0.48.0 | BSD-3-Clause | Terminal detection and the hidden token prompt |
-| `golang.org/x/sys` | v0.50.0 | BSD-3-Clause | System calls, used by golang.org/x/term |
+| `golang.org/x/sys` | v0.50.0 | BSD-3-Clause | System calls: turns on colour in a Windows console (`srw legion`), and used by golang.org/x/term |
 | `github.com/inconshreveable/mousetrap` | v1.1.0 | Apache-2.0 | Windows only: detects a start from Explorer |
 | The Go standard library and runtime | the release `srw` is built with | BSD-3-Clause | Everything else |
 

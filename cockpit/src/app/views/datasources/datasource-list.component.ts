@@ -1,4 +1,5 @@
 import {Component, computed, DestroyRef, inject, isDevMode, OnInit, signal} from '@angular/core';
+import {ProjectNamePipe, injectProjectName} from '../../core/pipes/project-name.pipe';
 import {NgTemplateOutlet} from '@angular/common';
 import {takeUntilDestroyed} from '@angular/core/rxjs-interop';
 import {forkJoin, timer} from 'rxjs';
@@ -158,6 +159,7 @@ const TOOL_NAME_PATTERN = /^[a-z][a-z0-9]*([_-][a-z0-9]+)*$/;
   selector: 'app-datasource-list',
   standalone: true,
   imports: [
+    ProjectNamePipe,
     TranslocoPipe,
     AppButtonComponent,
     AppIconButtonComponent,
@@ -258,7 +260,7 @@ const TOOL_NAME_PATTERN = /^[a-z][a-z0-9]*([_-][a-z0-9]+)*$/;
             >
               <option value="">{{ 'datasources.catalog.anyProject' | transloco }}</option>
               @for (project of catalogProjects(); track project.id) {
-                <option [value]="project.id">{{ project.name }}</option>
+                <option [value]="project.id">{{ project.name | projectName: project.id }}</option>
               }
             </app-select>
             @if (catalogProjectsLoading()) {
@@ -1377,10 +1379,10 @@ const TOOL_NAME_PATTERN = /^[a-z][a-z0-9]*([_-][a-z0-9]+)*$/;
                             size="sm"
                             [selectable]="false"
                             [disabled]="isSaving()"
-                            [ariaLabel]="'datasources.form.removeSelectedProject' | transloco: {name: project.name}"
+                            [ariaLabel]="'datasources.form.removeSelectedProject' | transloco: {name: project.name | projectName: project.id}"
                             (clicked)="toggleScopeProject(project)"
                           >
-                            {{ project.name }} <app-icon size="sm">close</app-icon>
+                            {{ project.name | projectName: project.id }} <app-icon size="sm">close</app-icon>
                           </app-chip>
                         }
                       </div>
@@ -1394,7 +1396,7 @@ const TOOL_NAME_PATTERN = /^[a-z][a-z0-9]*([_-][a-z0-9]+)*$/;
                             (change)="toggleScopeProject(project)"
                             [disabled]="isSaving() || (!project.addable && !formProjectIds().has(project.id))"
                           >
-                          <span>{{ project.name }}</span>
+                          <span>{{ project.name | projectName: project.id }}</span>
                           @if (project.retained_only) {
                             <small>{{ 'datasources.form.projectRetainedOnly' | transloco }}</small>
                           }
@@ -1816,6 +1818,11 @@ const TOOL_NAME_PATTERN = /^[a-z][a-z0-9]*([_-][a-z0-9]+)*$/;
                 </span>
               }
             </div>
+            @if (indexAdvisory(indexStatus); as advisory) {
+              <div class="index-status-advisory" data-index-advisory [title]="advisory">
+                {{ advisory }}
+              </div>
+            }
           }
           @if (viewport.isMobile()) {
             <!-- Visibility and availability, whose columns a phone hides. -->
@@ -2982,6 +2989,21 @@ const TOOL_NAME_PATTERN = /^[a-z][a-z0-9]*([_-][a-z0-9]+)*$/;
         color: var(--danger);
       }
 
+      /* The notes the last run skipped: six lines at most, the whole text on
+         hover. Six hold both sentences when a run skips notes of both kinds;
+         the line is there only when something was skipped. */
+      .index-status-advisory {
+        max-width: 360px;
+        margin-top: 3px;
+        font-size: 11px;
+        color: var(--warning, var(--text-secondary));
+        display: -webkit-box;
+        -webkit-line-clamp: 6;
+        -webkit-box-orient: vertical;
+        overflow: hidden;
+        overflow-wrap: anywhere;
+      }
+
       .index-progress {
         display: inline-flex;
         align-items: center;
@@ -3134,6 +3156,7 @@ const TOOL_NAME_PATTERN = /^[a-z][a-z0-9]*([_-][a-z0-9]+)*$/;
 export class DatasourceListComponent implements OnInit {
   private readonly api = inject(ApiService);
   private readonly transloco = inject(TranslocoService);
+  private readonly projectNameOf = injectProjectName();
   private readonly userService = inject(UserService);
   /** The installation default for MCP server questions, read for an admin
    *  (the endpoint is admin-only) to name it on "Follow the default". */
@@ -3545,7 +3568,7 @@ export class DatasourceListComponent implements OnInit {
     }
     const projectId = this.catalogProjectId();
     if (projectId) {
-      const name = this.catalogProjects().find((project) => project.id === projectId)?.name ?? projectId.slice(0, 8);
+      const name = this.projectNameOf(this.catalogProjects().find((project) => project.id === projectId)?.name, projectId) ?? projectId.slice(0, 8);
       tokens.push({id: 'project', labelKey: 'datasources.catalog.token.project', labelParams: {name}});
     }
     const availability = {
@@ -4575,7 +4598,7 @@ export class DatasourceListComponent implements OnInit {
       const wasLinked = this.editingOriginal?.project_ids?.includes(project.id) ?? false;
       if (
         wasLinked &&
-        !confirm(this.transloco.translate('datasources.form.removeProjectWarning', {name: project.name}))
+        !confirm(this.transloco.translate('datasources.form.removeProjectWarning', {name: this.projectNameOf(project.name, project.id)}))
       ) return;
       next.delete(project.id);
     } else if (project.addable) {
@@ -5327,6 +5350,11 @@ export class DatasourceListComponent implements OnInit {
     if (total <= 0) return 0;
     const done = Math.min(status.notes_done ?? 0, total);
     return Math.round((done / total) * 100);
+  }
+
+  /** The last run's line about skipped notes, or null when there is none. */
+  indexAdvisory(status: DatasourceIndexStatus): string | null {
+    return status.advisory?.trim() || null;
   }
 
   redactIndexError(value: string): string {

@@ -32,13 +32,25 @@ from shared.permission_modes import DEFAULT_PERMISSION_MODE, normalize_permissio
 from shared.thread_controls import applied_control_scalar
 
 
-_TURN_LIFECYCLE_KINDS = (
+#: The journal frames that open or close a turn. The newest of them in the
+#: thread's current epoch says whether a turn is open (``turn.started``) on
+#: the pinned lane. Shared with the legion read
+#: (``orchestrator.database.repositories.legion_sessions``) and textually in
+#: step with the partial index ``idx_thread_events_turn_lifecycle``
+#: (migration ``0598_thread_events_turn_lifecycle_idx.notx.sql``), so the
+#: chat's open turn and the legion's ring cannot disagree.
+TURN_LIFECYCLE_KINDS = (
     "turn.started",
     "turn.completed",
     "turn.error",
     "turn.interrupted",
     "turn.parked",
     "ready",
+)
+#: The frames that end a turn: the lifecycle kinds but the turn's start and
+#: the ``ready`` the loop also sends before its first turn.
+TURN_END_KINDS = tuple(
+    kind for kind in TURN_LIFECYCLE_KINDS if kind not in ("turn.started", "ready")
 )
 
 _TURN_TERMINAL_KINDS = (
@@ -274,7 +286,7 @@ async def build_session_state_snapshot(
                 """,
                 thread_id,
                 epoch,
-                list(_TURN_LIFECYCLE_KINDS),
+                list(TURN_LIFECYCLE_KINDS),
             )
             # Every call still running, not only the latest: a session
             # delegation batch runs several at once (parallel_subagents.md
@@ -548,4 +560,4 @@ async def build_session_state_snapshot(
     }
 
 
-__all__ = ["build_session_state_snapshot"]
+__all__ = ["TURN_END_KINDS", "TURN_LIFECYCLE_KINDS", "build_session_state_snapshot"]

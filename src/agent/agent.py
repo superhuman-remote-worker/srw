@@ -34,6 +34,7 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.errors import NodeCancelledError
 
 from shared.worker_errors import worker_error_cause
+from shared.git_restore_deprecation import log_git_restore
 from shared.runtime.core.loader import (
     AgentConfig,
     LLMConfig,
@@ -245,6 +246,23 @@ def _workspace_notice_from_metadata(
     if isinstance(notice, str) and notice and isinstance(notice_id, str) and notice_id:
         return notice, notice_id
     return None
+
+
+def _stopped_on_llm_failure(values: Dict[str, Any]) -> bool:
+    """Whether the checkpoint ``values`` end on a failed LLM call.
+
+    Either kind: an ``llm_unavailable`` freeze (the outage give-ups, whose
+    failure reason tells the person to resume with feedback) or an
+    ``llm_error`` (a rejection, quota or cooldown that failed the job at
+    once). Read from the state before a Resume, since a feedback Resume
+    clears both, on either lane, in the update that carries the feedback.
+    """
+
+    frozen = values.get("freeze_data")
+    if isinstance(frozen, dict) and frozen.get("freeze_type") == "llm_unavailable":
+        return True
+    error = values.get("error")
+    return isinstance(error, dict) and error.get("type") == "llm_error"
 
 
 def _merge_worker_resume_updates(
@@ -1854,6 +1872,19 @@ class UniversalAgent:
             "verdict_decision": None,
             "client_report_id": None,
             "completion_report_payload": None,
+            # The Resume consumes the stop on both lanes, as the stateless
+            # arm's START update already did: a stop left in a pinned
+            # checkpoint would force a later Resume's compaction and could be
+            # reported again at the next END. restore_from_feedback learns of
+            # an LLM-failure stop from this flag instead, and forces its
+            # compaction.
+            "freeze_data": None,
+            "error": None,
+            # A re-delivery before the node ran keeps the pending flag; the
+            # node resets it to None once consumed, so it cannot leak into a
+            # later Resume.
+            "resume_after_llm_failure": _stopped_on_llm_failure(checkpoint_values)
+            or bool(checkpoint_values.get("resume_after_llm_failure")),
         }
         if stateless_worker:
             feedback_update["delivered_feedback_keys"] = sorted(
@@ -4239,6 +4270,10 @@ class UniversalAgent:
 
         from agent.core.backends.seed import mark_workspace_seeded, workspace_is_seeded
 
+        # DEPRECATED (2026-12-01, owner decision 3): restoring a workspace from
+        # Git. The S3 snapshot is the primary way a workspace is saved and
+        # restored; this path stays until Git restore is reviewed again. See
+        # knowledge-base/knowledge/features/workspace_snapshot_release_and_restore.md.
         # Pod handoff: clone workspace from Gitea if resuming on a new pod
         # (no git working tree yet — G2 above already preserved and returned
         # for any tree that has one).
@@ -4277,6 +4312,7 @@ class UniversalAgent:
                     model_name=self.config.llm.model,
                 )
                 logger.info(f"[{job_id}] workspace_init_path=clone")
+                log_git_restore("UniversalAgent._setup_job_workspace", owner=job_id)
                 logger.info(f"Pod handoff complete for job {job_id}")
                 return metadata or {}
             logger.warning(

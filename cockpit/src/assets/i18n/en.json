@@ -683,6 +683,7 @@
     "namePlaceholder": "Project name (required)",
     "descriptionPlaceholder": "Description (optional)",
     "goalPlaceholder": "Goal (optional)",
+    "personalName": "Personal project",
     "badgePersonal": "Personal",
     "jobsCount": "{{count}} jobs",
     "jobsCountOne": "{{count}} job",
@@ -737,6 +738,7 @@
       "lastStatus": "Last status",
       "openProject": "Open project",
       "runNow": "Run now",
+      "view": "View",
       "toggleAria": "Enable or pause this automation",
       "confirmDelete": "Delete the automation \"{{name}}\"? This cannot be undone.",
       "softCap": "You have {{count}} automations. The recommended limit is 20 — consider consolidating before adding more.",
@@ -750,6 +752,8 @@
     "editor": {
       "titleCreate": "New automation",
       "titleEdit": "Edit automation",
+      "titleView": "Automation",
+      "readOnly": "You can view this automation, but only its owner, an editor or owner of its project, or an administrator can change it.",
       "name": "Name",
       "namePlaceholder": "e.g. Monday Instagram drafts",
       "description": "Description (optional)",
@@ -799,7 +803,8 @@
     },
     "errors": {
       "generic": "Something went wrong. Please try again.",
-      "liveConnectorTaken": "Already used by automation {{name}}"
+      "liveConnectorTaken": "Already used by automation {{name}}",
+      "linkedMissing": "That automation could not be opened. It may have been deleted, or you no longer have access to it."
     }
   },
   "sessions": {
@@ -813,6 +818,7 @@
     "emptyFilterActive": "No active sessions.",
     "emptyFilterEnded": "No ended sessions.",
     "endedTag": "ended",
+    "asleepTag": "asleep",
     "untitledSession": "Untitled Session",
     "ownerTooltip": "{{ name }}'s session",
     "ownerUnknown": "Unknown user",
@@ -1162,7 +1168,11 @@
         "attention": "The workspace is waiting for a safe retry.",
         "restoreFailed": "The saved workspace could not be restored. Continue the job to try again.",
         "storeUnavailable": "The snapshot store cannot be reached.",
-        "startFailed": "The workspace could not be started. Continue the job to try again."
+        "startFailed": "The workspace could not be started. Continue the job to try again.",
+        "clusterRefused": "The cluster did not accept the workspace; SRW tries again by itself.",
+        "releaseFailed": "Saving the workspace failed several times. An administrator may have to look at it; messages you send wait until it works.",
+        "storeUnreachable": "The workspace could not be saved because the snapshot store cannot be reached. Please contact your administrator. Messages you send wait until the store is back.",
+        "startTimedOut": "The workspace did not start in time; SRW tries again by itself."
       },
       "idleAt": "May pause at",
       "nextRetry": "Next retry",
@@ -1170,7 +1180,11 @@
       "wakingTab": "Starting your workspace…",
       "popupBlocked": "Allow popups for this site, then open the IDE again.",
       "wakeTimedOut": "The workspace is taking longer to start. Open the IDE again to check its progress.",
-      "ideUnavailable": "The workspace IDE is unavailable. Try opening it again shortly."
+      "ideUnavailable": "The workspace IDE is unavailable. Try opening it again shortly.",
+      "rebuiltFromGit": "Workspace rebuilt from Git on {{time}}. Files that were never committed were not kept."
+    },
+    "ide": {
+      "fromGit": "Opened from the Git repository. Files that were never committed are missing."
     },
     "delegationChildren": "{{count}} children",
     "promote": {
@@ -1589,6 +1603,26 @@
         "modelMaximum": "Model maximum"
       },
       "deleteConfirm": "Delete \"{{label}}\" from the catalog?",
+      "edit": {
+        "title": "Edit model",
+        "openLabel": "Edit {{label}}",
+        "modelId": "Model ID",
+        "provider": "Provider",
+        "identityHint": "These stay as they are: sessions, jobs and defaults name the model by its ID. To change either, add the model again.",
+        "displayLabel": "Display label",
+        "servedModelId": "Served model id",
+        "servedModelIdHint": "The name sent to the provider, when it differs from the model ID. The model ID must then be this name plus a suffix, e.g. claude-opus-5-5-api.",
+        "servedModelIdEmpty": "Leave empty to send the model ID",
+        "capabilities": "Capabilities",
+        "capabilitiesHint": "Search, fetch, live voice and image generation come with adapter settings: add such a model as a new row.",
+        "capabilitiesLocked": "A search, fetch, live-voice or image model keeps its capabilities: add the model again to change them.",
+        "family": "Family",
+        "contextWindow": "Context window (optional)",
+        "familyDefaultPlaceholder": "Family default: {{tokens}}",
+        "noCapability": "Select at least one capability.",
+        "invalidContextWindow": "Enter a token count such as 200k or 200000, or leave the field empty for the family default.",
+        "saveFailed": "The model could not be saved."
+      },
       "access": {
         "title": "Who can use it",
         "intro": "Who may pick {{label}} and run on it. Administrators always may.",
@@ -1611,6 +1645,19 @@
         "loadFailed": "The access list could not be read.",
         "saveFailed": "The access setting could not be saved.",
         "deleteConfirmRestricted": "Delete \"{{label}}\" from the catalog? Its list of users and projects is lost, and a model added again under this id is open to everyone."
+      },
+      "color": {
+        "title": "Model color",
+        "intro": "The color that marks {{label}} where agents are shown by their model, such as on the new-chat screen.",
+        "openLabel": "Color of {{label}}: {{color}}. Edit.",
+        "picker": "Pick a color",
+        "hex": "Color as #rrggbb",
+        "presets": "Default colors",
+        "default": "Default ({{maker}})",
+        "defaultUnknown": "Default",
+        "hint": "A default color is drawn in the shade that suits the current theme. Your own color is used as it is in both themes, so check that it stays visible in both.",
+        "invalidHex": "Enter a color as #rrggbb, for example #3b82f6.",
+        "saveFailed": "The color could not be saved."
       }
     }
   },
@@ -1626,10 +1673,12 @@
     "nav": {
       "groupSettings": "Settings",
       "groupAccess": "Access",
+      "groupOverview": "Overview",
       "groupAdmin": "Administration",
       "general": "General",
       "defaults": "Defaults",
       "notifications": "Notifications",
+      "legion": "Legion",
       "connectorDrivers": "Connector drivers",
       "apiKeys": "API keys",
       "mcp": "MCP tokens",
@@ -1668,6 +1717,11 @@
       "officerLensHint": "Applies to officer sessions.",
       "officerLensFolded": "Fold quiet wakes",
       "officerLensAll": "Show everything"
+    },
+    "legionView": {
+      "title": "New chat screen",
+      "desc": "Above the message box, your legion shows your sessions, jobs and automations, and the officers of your projects, at a glance. Turn it off to see starter prompts there instead. Saved on your account and used on every device.",
+      "label": "Show your legion"
     },
     "language": {
       "title": "Language",
@@ -2206,6 +2260,10 @@
       "delete": "Delete",
       "phaseLabel": "Phase {{phase}}",
       "relationships": "Relationships",
+      "linkOutgoing": "links to",
+      "linkIncoming": "linked from",
+      "linkBoth": "both ways",
+      "relationshipsMore": "and {{count}} more",
       "loading": "Loading notes...",
       "empty": "No knowledge notes found",
       "loadMore": "Load more",
@@ -2429,6 +2487,7 @@
     },
     "jumpToLatest": "Jump to latest · {{count}} new",
     "header": {
+      "settings": "Settings",
       "settingsTooltip": "Session settings",
       "filesButton": "Files",
       "filesTooltip": "Open session files in Cloud",
@@ -2592,7 +2651,12 @@
       "waiting": "Waiting for an available agent…",
       "busy": "Our systems are busier than usual — this may take a few minutes. You can leave this page; the reply will be here when you return.",
       "unavailable": "Chat is temporarily unavailable; an administrator has been notified. Your message is saved.",
-      "elapsed": "Waiting for {{time}}"
+      "elapsed": "Waiting for {{time}}",
+      "waking": "Bringing your workspace back…",
+      "wakingHint": "Its files are being restored from the saved copy. This takes from a few seconds to a few minutes."
+    },
+    "workspace": {
+      "asleepHint": "A message or an SSH connection brings it back."
     },
     "parked": {
       "title": "This message couldn't be processed",
@@ -2759,14 +2823,14 @@
     },
     "draft": {
       "title": "What shall we conquer today?",
-      "subtitle": "Just start typing — your session spins up when you send.",
-      "advanced": "Advanced options",
       "connectorsLabel": "Default connectors",
       "connectorsLoading": "Loading default connectors…",
       "connectorsFailed": "Default connectors could not be loaded.",
       "connectorsRetry": "Retry",
       "connectorsCount": "Default connectors ({{count}})",
       "defaultsFailed": "Your session defaults could not be loaded. Retry before sending.",
+      "defaultsLoading": "Loading your session defaults…",
+      "defaultsRetry": "Retry",
       "recoveryTitle": "Your chat could not start",
       "recoveryBody": "Your messages have not been sent. Adjust the options below, then retry.",
       "retrySend": "Retry sending"
@@ -2957,6 +3021,8 @@
       "uploading": "Uploading attachments…",
       "default": "Type a message... (Enter to send, Shift+Enter for newline)",
       "defaultMobile": "Type a message...",
+      "draft": "Just start typing — your session spins up when you send.",
+      "draftMobile": "Just start typing…",
       "resuming": "Resuming session…",
       "ending": "Session is finishing safely…",
       "endedSendResumes": "Type a message — sending resumes the session",
@@ -5890,5 +5956,169 @@
     "adminOnly": "Only an administrator can choose a wider network",
     "notOffered": "not offered on this installation",
     "noWorkspacePod": "\"Virtual\" and \"No workspace\" have no workspace pod, so this setting only blocks the agent's web tools."
+  },
+  "models": {
+    "maker": {
+      "anthropic": "Anthropic",
+      "deepseek": "DeepSeek",
+      "openai": "OpenAI",
+      "moonshot": "Moonshot",
+      "google": "Google",
+      "qwen": "Qwen",
+      "minimax": "MiniMax",
+      "zai": "Z.ai",
+      "meta": "Meta",
+      "mistral": "Mistral",
+      "xai": "xAI"
+    },
+    "color": {
+      "copper": "Copper",
+      "lapis": "Lapis",
+      "grey": "Gray",
+      "ink": "Ink",
+      "teal": "Teal",
+      "violet": "Violet",
+      "mauve": "Mauve",
+      "olive": "Olive"
+    }
+  },
+  "legion": {
+    "label": "Your legion",
+    "noProject": "No project",
+    "allProjects": "All projects",
+    "moreLabel": "{{count}} more in {{project}}",
+    "personalOf": "{{project}}, {{owner}}'s personal project",
+    "empty": {
+      "line": "No one in the field yet. Your sessions, jobs and automations fall in here.",
+      "link": "Set up an automation"
+    },
+    "legend": {
+      "button": "Legend",
+      "title": "What the legion shows",
+      "ring": "A ring: working, or waiting for you",
+      "officer": "The dot alone in a frame's first row is the project's officer.",
+      "dots": "One dot is one job, automation or session. Click a dot to open it."
+    },
+    "summary": {
+      "text": "Legion: {{projects}}, {{units}}, {{active}} working or waiting for you.",
+      "projectOne": "1 project",
+      "projects": "{{n}} projects",
+      "unitOne": "1 unit",
+      "units": "{{n}} units"
+    },
+    "a11y": {
+      "unit": "{{title}}: {{kind}}, {{model}}, {{words}}. In {{project}}.",
+      "officer": "{{title}}: {{model}}, {{words}}."
+    },
+    "card": {
+      "officerOf": "Officer of {{project}}",
+      "meta": "{{kind}} · {{model}}"
+    },
+    "kind": {
+      "job": "Job",
+      "automation": "Automation",
+      "session": "Session"
+    },
+    "untitled": {
+      "job": "Untitled job",
+      "automation": "Untitled automation",
+      "session": "Untitled session"
+    },
+    "model": {
+      "unknown": "model not known",
+      "stale": "{{id}} — no longer in the catalog"
+    },
+    "state": {
+      "working": "working",
+      "waiting": "waiting for you",
+      "standing_by": "standing by",
+      "paused": "paused"
+    },
+    "time": {
+      "now": "just now",
+      "minutes": "{{n}} min ago",
+      "hours": "{{n}} h ago",
+      "dayOne": "1 day ago",
+      "days": "{{n}} days ago"
+    },
+    "workspace": {
+      "asleep": "workspace asleep",
+      "waking": "workspace waking up",
+      "releasing": "workspace being put to sleep",
+      "held": "workspace needs attention"
+    },
+    "page": {
+      "title": "Legion",
+      "failed": "The legion could not be read just now. The page tries again every minute.",
+      "oldServer": "This server does not offer the legion yet."
+    },
+    "counts": {
+      "projectOne": "1 project",
+      "projects": "{{n}} projects",
+      "unitOne": "1 unit",
+      "units": "{{n}} units",
+      "officerOne": "1 officer",
+      "officers": "{{n}} officers",
+      "waitingOne": "{{n}} waiting for you",
+      "waiting": "{{n}} waiting for you",
+      "workingOne": "{{n}} working",
+      "working": "{{n}} working",
+      "standing_byOne": "{{n}} standing by",
+      "standing_by": "{{n}} standing by",
+      "pausedOne": "{{n}} paused",
+      "paused": "{{n}} paused"
+    },
+    "list": {
+      "toggle": "List",
+      "toggleLabel": "{{project}} as a list",
+      "label": "Units of {{project}}",
+      "loading": "Reading the list…",
+      "failed": "The list could not be read.",
+      "empty": "Nothing stands in this frame right now.",
+      "more": "and {{count}} more: open the Jobs list"
+    },
+    "detail": {
+      "job": {
+        "processing": "working, started {{ago}}",
+        "processingBare": "working",
+        "reviewing": "being reviewed by a critic",
+        "waiting_subjob": "waiting on a sub-job",
+        "pending_review": "waiting for your review",
+        "waiting_for_reply": "has a question for you",
+        "sudo": "waits for a sudo approval",
+        "queued": "queued {{ago}}",
+        "queuedBare": "queued",
+        "system_pause": "paused by the system, resumes by itself",
+        "held": "paused",
+        "archived": "paused: the project is archived",
+        "workspace_held": "its workspace could not be started; continue the job to try again"
+      },
+      "automation": {
+        "running": "running: {{words}}",
+        "scheduled": "next run {{at}}",
+        "scheduledBare": "scheduled",
+        "listening": "listens for calls",
+        "event": "waits for an event",
+        "off": "switched off"
+      },
+      "session": {
+        "approval": "waits for your approval",
+        "question": "has a question for you",
+        "sudo_approval": "waits for a sudo approval",
+        "parked": "stopped: needs your decision",
+        "working": "working, started {{ago}}",
+        "workingBare": "working",
+        "queued_input": "your message is about to start",
+        "resting": "resting, last turn ended {{ago}}",
+        "restingBare": "resting",
+        "approval_expired": "stopped: an approval was not answered"
+      },
+      "officer": {
+        "awake": "awake, working",
+        "asleep": "asleep, next wake {{at}}",
+        "asleepBare": "asleep",
+        "held": "on hold"
+      }
+    }
   }
 }

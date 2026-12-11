@@ -46,6 +46,8 @@
           <h2 class="editor-title">
             @if (ed.mode === 'create') {
               {{ 'automations.editor.titleCreate' | transloco }}
+            } @else if (ed.readOnly) {
+              {{ 'automations.editor.titleView' | transloco }}
             } @else {
               {{ 'automations.editor.titleEdit' | transloco }}
             }
@@ -55,11 +57,18 @@
           </app-button>
         </div>
 
+        @if (ed.readOnly) {
+          <p class="field-note editor-read-only" data-testid="automation-read-only">
+            {{ 'automations.editor.readOnly' | transloco }}
+          </p>
+        }
+
         <div class="editor-grid">
           <label class="field">
             <span class="field-label">{{ 'automations.editor.name' | transloco }}</span>
             <app-input
               [value]="ed.name"
+              [disabled]="ed.readOnly"
               (changed)="updateEditor('name', $event)"
               [placeholder]="'automations.editor.namePlaceholder' | transloco"
             />
@@ -69,6 +78,7 @@
             <span class="field-label">{{ 'automations.editor.description' | transloco }}</span>
             <app-input
               [value]="ed.description"
+              [disabled]="ed.readOnly"
               (changed)="updateEditor('description', $event)"
               [placeholder]="'automations.editor.descriptionPlaceholder' | transloco"
             />
@@ -80,7 +90,8 @@
               <app-select [value]="ed.projectId ?? ''" (changed)="onProjectChange($event || null)">
                 <option value="">{{ 'automations.editor.noProject' | transloco }}</option>
                 @for (project of projectChoices(); track project.id) {
-                  <option [value]="project.id">{{ project.name }}@if (project.is_default) { {{ 'automations.editor.projectPersonal' | transloco }}}</option>
+                  @let shown = project.name | projectName: project.id;
+                  <option [value]="project.id">{{ shown }}@if (project.is_default && shown === project.name) { {{ 'automations.editor.projectPersonal' | transloco }}}</option>
                 }
                 @if (unlistedProjectId(); as id) {
                   <option [value]="id">{{ projectName(id) ?? ('automations.list.projectFilter.fallbackName' | transloco) }}</option>
@@ -119,6 +130,7 @@
               <app-datasources-group #livePicker [datasources]="liveConnectors()"
                 [initialSelectedIds]="ed.connectorIds" [contextKey]="connectorContext()"
                 [loading]="connectorsLoading()" [error]="connectorsError()"
+                [disabled]="ed.readOnly"
                 [showHeader]="false" [searchable]="true"
                 (settingsChange)="onConnectorChange()" (retry)="retryConnectors()" />
               @if (!connectorsLoading() && !connectorsError() && !liveConnectors().length) {
@@ -128,7 +140,7 @@
               }
               <label class="field">
                 <span class="field-label">{{ 'automations.editor.primaryConnector' | transloco }}</span>
-                <app-select [value]="ed.primaryConnectorId"
+                <app-select [value]="ed.primaryConnectorId" [disabled]="ed.readOnly"
                   (changed)="updateEditor('primaryConnectorId', $event ?? '')">
                   <option value="">{{ 'datasources.generic.unset' | transloco }}</option>
                   @for (connector of selectedLiveConnectors(); track connector.id) {
@@ -141,8 +153,9 @@
                 [initialSelectedIds]="ed.connectorIds" [contextKey]="connectorContext()"
                 [showHeader]="false" [searchable]="true"
                 [loading]="connectorsLoading()" [error]="connectorsError()"
+                [disabled]="ed.readOnly"
                 (settingsChange)="onConnectorChange()" (retry)="retryConnectors()" />
-              <app-workspace-picker role="job" [projectId]="ed.projectId"
+              <app-workspace-picker role="job" [projectId]="ed.projectId" [disabled]="ed.readOnly"
                 [choice]="ed.workspaceChoice" (choiceChange)="updateEditor('workspaceChoice', $event)"
                 [showNetwork]="true" [networkPreview]="ed.projectId ? null : networkPreview()"
                 [networkStored]="ed.storedNetworkTier"
@@ -153,6 +166,7 @@
               <span class="field-label">{{ 'automations.editor.preset' | transloco }}</span>
               <app-select
                 [value]="ed.preset"
+                [disabled]="ed.readOnly"
                 (changed)="updateEditor('preset', $any($event))"
               >
                 @for (opt of presetOptions; track opt.value) {
@@ -168,6 +182,7 @@
                   type="time"
                   class="time-input"
                   [value]="ed.time"
+                  [disabled]="ed.readOnly"
                   (change)="updateEditor('time', $any($event.target).value)"
                 />
               </label>
@@ -177,6 +192,7 @@
                 <app-input
                   type="number"
                   [value]="ed.time"
+                  [disabled]="ed.readOnly"
                   (changed)="updateEditor('time', '00:' + (+$event).toString().padStart(2, '0'))"
                   [placeholder]="'0'"
                 />
@@ -186,6 +202,7 @@
                 <span class="field-label">{{ 'automations.editor.customCron' | transloco }}</span>
                 <app-input
                   [value]="ed.customCron"
+                  [disabled]="ed.readOnly"
                   (changed)="updateEditor('customCron', $event)"
                   placeholder="0 9 * * *"
                 />
@@ -196,6 +213,7 @@
               <span class="field-label">{{ 'automations.editor.timezone' | transloco }}</span>
               <app-select
                 [value]="ed.timezone"
+                [disabled]="ed.readOnly"
                 (changed)="updateEditor('timezone', $any($event))"
               >
                 @for (tz of timezoneOptions(); track tz.value) {
@@ -215,6 +233,7 @@
             <span class="field-label">{{ 'automations.editor.expert' | transloco }}</span>
             <app-select
               [value]="ed.expert"
+              [disabled]="ed.readOnly"
               (changed)="updateEditor('expert', $any($event))"
             >
               @for (opt of expertOptions(); track opt.value) {
@@ -228,6 +247,7 @@
             <div class="switch-row">
               <app-switch
                 [checked]="ed.enabled"
+                [disabled]="ed.readOnly"
                 (changed)="updateEditor('enabled', $event)"
               />
               <span class="switch-state">
@@ -240,6 +260,7 @@
             <span class="field-label">{{ 'automations.editor.prompt' | transloco }}</span>
             <app-textarea
               [value]="ed.prompt"
+              [disabled]="ed.readOnly"
               (changed)="updateEditor('prompt', $event)"
               [rows]="4"
               [placeholder]="'automations.editor.promptPlaceholder' | transloco"
@@ -260,6 +281,7 @@
               <span class="field-label">{{ 'automations.editor.autonomy' | transloco }}</span>
               <app-select
                 [value]="ed.autonomy"
+                [disabled]="ed.readOnly"
                 (changed)="updateEditor('autonomy', $any($event))"
               >
                 @for (opt of autonomyOptions; track opt.value) {
@@ -273,6 +295,7 @@
               <app-input
                 type="number"
                 [value]="ed.priority.toString()"
+                [disabled]="ed.readOnly"
                 (changed)="updateEditor('priority', +$event)"
               />
             </label>
@@ -282,6 +305,7 @@
               <app-input
                 type="number"
                 [value]="ed.maxFiresPerDay.toString()"
+                [disabled]="ed.readOnly"
                 (changed)="updateEditor('maxFiresPerDay', +$event)"
               />
             </label>
@@ -292,6 +316,7 @@
                 <app-input
                   type="number"
                   [value]="ed.catchupWindowHours.toString()"
+                  [disabled]="ed.readOnly"
                   (changed)="updateEditor('catchupWindowHours', +$event)"
                 />
               </label>
@@ -301,16 +326,18 @@
 
         <div class="editor-actions">
           <app-button variant="ghost" size="md" (clicked)="closeEditor()">
-            {{ 'common.cancel' | transloco }}
+            {{ (ed.readOnly ? 'common.close' : 'common.cancel') | transloco }}
           </app-button>
-          <app-button variant="primary" size="md" (clicked)="saveEditor()"
-            [disabled]="ed.triggerType === 'live' && (connectorsLoading() || connectorsError())">
-            @if (ed.mode === 'create') {
-              {{ 'automations.editor.create' | transloco }}
-            } @else {
-              {{ 'automations.editor.save' | transloco }}
-            }
-          </app-button>
+          @if (!ed.readOnly) {
+            <app-button variant="primary" size="md" (clicked)="saveEditor()"
+              [disabled]="ed.triggerType === 'live' && (connectorsLoading() || connectorsError())">
+              @if (ed.mode === 'create') {
+                {{ 'automations.editor.create' | transloco }}
+              } @else {
+                {{ 'automations.editor.save' | transloco }}
+              }
+            </app-button>
+          }
         </div>
       </section>
     } @else {
@@ -366,25 +393,34 @@
                 </div>
               </div>
               <div class="row-actions">
+                @let changeable = canChange(row);
                 <app-switch
                   [checked]="row.enabled"
+                  [disabled]="!changeable"
                   (changed)="toggleEnabled(row)"
                   [ariaLabel]="'automations.list.toggleAria' | transloco"
                 />
-                @if (row.trigger_type !== 'live') {
+                @if (row.trigger_type !== 'live' && changeable) {
                   <app-button variant="ghost" size="sm" (clicked)="runNow(row)">
                     <app-icon size="inherit">play_arrow</app-icon>
                     {{ 'automations.list.runNow' | transloco }}
                   </app-button>
                 }
-                <app-button variant="ghost" size="sm" (clicked)="openEditor(row)">
-                  <app-icon size="inherit">edit</app-icon>
-                  {{ 'common.edit' | transloco }}
-                </app-button>
-                <app-button variant="ghost" size="sm" (clicked)="remove(row)">
-                  <app-icon size="inherit">delete</app-icon>
-                  {{ 'common.delete' | transloco }}
-                </app-button>
+                @if (changeable) {
+                  <app-button variant="ghost" size="sm" (clicked)="openEditor(row)">
+                    <app-icon size="inherit">edit</app-icon>
+                    {{ 'common.edit' | transloco }}
+                  </app-button>
+                  <app-button variant="ghost" size="sm" (clicked)="remove(row)">
+                    <app-icon size="inherit">delete</app-icon>
+                    {{ 'common.delete' | transloco }}
+                  </app-button>
+                } @else {
+                  <app-button variant="ghost" size="sm" (clicked)="openEditor(row, null, {readOnly: true})">
+                    <app-icon size="inherit">visibility</app-icon>
+                    {{ 'automations.list.view' | transloco }}
+                  </app-button>
+                }
               </div>
             </article>
           }

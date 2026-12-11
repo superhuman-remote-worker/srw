@@ -1,4 +1,5 @@
 import {SidebarToggleComponent} from '../../shell/sidebar-toggle/sidebar-toggle.component';
+import {ProjectNamePipe, injectProjectName} from '../../core/pipes/project-name.pipe';
 import {
   Component,
   DestroyRef,
@@ -77,6 +78,7 @@ import {JOB_TITLE_MAX_LENGTH, jobDisplayName, jobMayStillBeNamed, jobNameSuggest
 import {plansInPhases} from '../../core/util/phases';
 import {AppInlineEditableTextComponent} from '../../ui/inline-editable-text';
 import {mayChangeJob, projectRoles} from '../../core/util/job-control';
+import {uuidParam} from '../../core/util/uuid-param';
 import {ProjectMemberRole} from '../../core/models/api.model';
 
 /**
@@ -120,6 +122,7 @@ export type {JobCloudAction};
   selector: 'app-job-list',
   standalone: true,
   imports: [
+    ProjectNamePipe,
     SidebarToggleComponent, TranslocoPipe, DatePipe,
     AppButtonComponent,
     AppBadgeComponent,
@@ -417,9 +420,9 @@ export type {JobCloudAction};
                     <span
                       class="project-name"
                       [class.empty]="!row.job.project_id"
-                      [title]="row.job.project_id ? ((row.job.project_name || ('jobs.projectUnknown' | transloco)) + ' · ' + row.job.project_id) : ('jobs.projectNone' | transloco)"
+                      [title]="row.job.project_id ? (((row.job.project_name | projectName: row.job.project_id) || ('jobs.projectUnknown' | transloco)) + ' · ' + row.job.project_id) : ('jobs.projectNone' | transloco)"
                     >
-                      {{ row.job.project_name || (row.job.project_id ? ('jobs.projectUnknown' | transloco) : ('jobs.projectNone' | transloco)) }}
+                      {{ (row.job.project_name | projectName: row.job.project_id) || (row.job.project_id ? ('jobs.projectUnknown' | transloco) : ('jobs.projectNone' | transloco)) }}
                     </span>
                   </td>
                   <td>
@@ -1223,6 +1226,7 @@ export class JobListComponent implements OnInit, OnDestroy {
   private readonly data = inject(DataService);
   private readonly userService = inject(UserService);
   private readonly transloco = inject(TranslocoService);
+  private readonly projectNameOf = injectProjectName();
   private readonly router = inject(Router);
   protected readonly viewport = inject(ViewportService);
   /** The Jobs list's Resume rule, for the button and the row menu. */
@@ -1426,6 +1430,10 @@ export class JobListComponent implements OnInit, OnDestroy {
       this.searchDraft.set(next.search);
       this.load();
       this.loadFacets();
+      // `?job=<id>` (the legion's job dots: legion_view_on_the_new_chat_landing.md
+      // § Click) opens that job's panel. Not a filter: `search` narrows the
+      // list to the job, this opens its row. Anything but a UUID is ignored.
+      this.openLinkedJob(uuidParam(params.get('job')));
     });
 
     this.api.getSnapshotStats().subscribe((stats) => {
@@ -1579,7 +1587,7 @@ export class JobListComponent implements OnInit, OnDestroy {
   private loadProjects(): void {
     this.api.getProjects().subscribe((projects) => {
       this.projectOptions.set(
-        (projects ?? []).map((project) => ({value: project.id, label: project.name})),
+        (projects ?? []).map((project) => ({value: project.id, label: this.projectNameOf(project.name, project.id)})),
       );
       this.projectRoles.set(projectRoles(projects));
     });
@@ -1755,6 +1763,23 @@ export class JobListComponent implements OnInit, OnDestroy {
 
   selectJob(jobId: string): void {
     this.selectedJobId.set(jobId);
+  }
+
+  /** The `?job=` the panel was last opened for: a later filter change keeps
+   *  the parameter in the URL (`merge`), and must not reopen a panel the
+   *  reader has closed since. */
+  private linkedJobOpened: string | null = null;
+
+  /**
+   * Open the panel a link names (`?job=<id>`), once per id. The row is
+   * selected and marked expanded at once; its panel draws when the list
+   * brings the row, and its detail loads now.
+   */
+  private openLinkedJob(jobId: string | null): void {
+    if (jobId === null || jobId === this.linkedJobOpened) return;
+    this.linkedJobOpened = jobId;
+    this.selectJob(jobId);
+    if (!this.expandedJobIds().has(jobId)) this.toggleExpand(jobId);
   }
 
   /**

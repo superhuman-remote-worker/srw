@@ -55,6 +55,37 @@
   }
 }
 
+// A new session whose defaults failed to load: the reason and Retry on one
+// line above the composer's text box (legion_view_on_the_new_chat_landing.md
+// § The header and the input, D18). The stalled bubble's classes and look,
+// here for the same budget reason; `.draft-defaults` scopes it to that line.
+.composer .queued-actions.draft-defaults {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  padding: 10px 14px 0;
+  font-size: 0.8rem;
+
+  .queued-note {
+    color: var(--danger);
+  }
+
+  .queued-action {
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--text-secondary);
+    font: inherit;
+    text-decoration: underline;
+    cursor: pointer;
+
+    &:hover {
+      color: var(--text-primary);
+    }
+  }
+}
+
 /* Upload stage block inside a queued user bubble. Lives here, not in the
    component sheet, to keep new bytes out of that sheet's anyComponentStyle
    budget (knowledge-base/knowledge/issues/persistent_chat_component_style_budget.md).

@@ -7,11 +7,13 @@ boundary first (``orchestrator.services.kb_materialize``) and only then
 projects, which is why the write paths answer 409 ``pending_sync`` rather than
 mutating the index behind a failed commit.
 
-Reads degrade: a missing Neo4j costs relationships, not the note.
+A note's links come from the link table; a failed link read costs the links,
+not the note.
 """
 
 from __future__ import annotations
 
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,6 +33,10 @@ from shared.backlog_tags import OFFICER_ONLY_TAGS, normalize_tag
 
 if TYPE_CHECKING:  # pragma: no cover - import cycle-free typing only
     from orchestrator.services.knowledge_index import KnowledgeIndexDependencies
+
+# The note view lists at most this many direct links; the answer's
+# ``relationships_total`` counts them all.
+NOTE_VIEW_LINK_LIMIT = 100
 
 
 @dataclass(frozen=True)
@@ -205,17 +211,36 @@ async def get_knowledge_note(
         result.pop("embedding", None)
         result.pop("search_doc", None)
 
-        # Fetch relationships from Neo4j if available
-        kg = dependencies.graph.get()
-        if kg:
-            try:
-                neo4j_note = kg.read_note(project_id, note_id)
-                if neo4j_note:
-                    result["relationships"] = neo4j_note.get("relationships", [])
-            except Exception:
-                result["relationships"] = []
-        else:
+        # The note's direct links, from the link table on every install: the
+        # same walk as the agent's kb_related, one hop. A legacy row without
+        # kb_id reads its links by the project id.
+        try:
+            from shared.runtime.services.knowledge_store import KnowledgeStore
+
+            kb_id = uuid.UUID(str(result.get("kb_id") or project_id))
+            related = await KnowledgeStore(
+                db=dependencies.vector_db, embedding_service=None
+            ).walk_related_notes(kb_id, note_id, max_hops=1, limit=NOTE_VIEW_LINK_LIMIT)
+            result["relationships"] = [
+                {
+                    "type": "references",
+                    "direction": n.direction,
+                    "target": n.id,
+                    "target_title": n.title,
+                    "target_type": n.type,
+                }
+                for n in related.notes
+            ]
+            result["relationships_total"] = len(related.notes) + related.not_shown
+        except Exception as e:
+            dependencies.logger.warning(
+                "Could not read the links of note %s in project %s: %s",
+                note_id,
+                project_id,
+                e,
+            )
             result["relationships"] = []
+            result["relationships_total"] = 0
 
         return result
     except HTTPException:

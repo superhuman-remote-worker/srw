@@ -200,7 +200,12 @@ def isolated_logging(monkeypatch):
     # Reset the latch so configure_logging captures this test's current hook;
     # monkeypatch restores both the inherited latch and hook after the test.
     monkeypatch.setattr(logging, "_warnings_showwarning", None)
-    for name in ("logging-test.application", "logging-test.library", "uvicorn.access"):
+    for name in (
+        "logging-test.application",
+        "logging-test.library",
+        "uvicorn.access",
+        "asyncssh",
+    ):
         logger = logging.getLogger(name)
         monkeypatch.setattr(logger, "level", logging.NOTSET)
         monkeypatch.setattr(logger, "disabled", False)
@@ -236,6 +241,23 @@ def test_setup_keeps_debug_policy_and_captures_warnings(
 def test_orchestrator_access_logging_policy_stays_optional(isolated_logging):
     orch_log.configure_logging(disable_uvicorn_access=True)
     assert logging.getLogger("uvicorn.access").disabled
+
+
+def test_orchestrator_setup_keeps_asyncssh_at_warning(
+    monkeypatch, isolated_logging, capsys
+):
+    """asyncssh logs every command it sends at INFO; the job-end quiesce sends
+    its whole program inline, so only its warnings reach the log."""
+    monkeypatch.setenv("LOG_FORMAT", "json")
+    monkeypatch.setenv("LOG_LEVEL", "INFO")
+    orch_log.configure_logging()
+    asyncssh_logger = logging.getLogger("asyncssh")
+    asyncssh_logger.info("  Command: %s", "the whole quiesce program")
+    asyncssh_logger.warning("asyncssh-warning")
+    records = [json.loads(line) for line in capsys.readouterr().err.splitlines()]
+    assert [
+        record["message"] for record in records if record["logger"] == "asyncssh"
+    ] == ["asyncssh-warning"]
 
 
 @pytest.mark.parametrize(

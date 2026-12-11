@@ -11,11 +11,15 @@ container workspace and carries a one-time notice for the job's agent:
   opening the IDE through the wake's ``retry_held``).
   ``last_error`` is a fixed string, never exception text; the job API tells
   some of them apart (:data:`RESTORE_STORE_UNAVAILABLE`,
-  :data:`RESTORE_POD_NOT_CREATED`, :data:`RESTORE_POD_FAILED_TO_START`).
+  :data:`RESTORE_POD_NOT_CREATED`, :data:`RESTORE_POD_FAILED_TO_START`,
+  :data:`RESTORE_POD_START_TIMED_OUT`).
 - ``notice_pending``, ``notice_id`` and ``source``: the agent is told once
-  that its workspace was restored from a snapshot (``source="snapshot"``) or
+  that its workspace was restored from a snapshot (``source="snapshot"``),
   that its processes were stopped while the files were kept
-  (``source="kept"``). ``restored_at`` is the last successful restore.
+  (``source="kept"``), or that it was rebuilt from the Git repository
+  (``source="git"``, :func:`arm_git_rebuild_notice`). ``restored_at`` is the
+  last successful restore; the public job carries it with its source
+  (:func:`workspace_restored_from`).
 
 A failed restore is counted here and never marks the workspace ``failed``.
 
@@ -49,18 +53,23 @@ a switch, talks to a Pod or decides whether a restore runs.
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Iterable, Mapping
 from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID, uuid4
 
+from shared.git_restore_deprecation import log_git_restore
 from shared.job_steering import context_delivery_key
+from shared.workspace_disk import volume_kept_from_backing
 from shared.workspace_restore_notice import (
     NOTICE_DELIVERY_KIND,
     NOTICE_ID_KEY,
     NOTICE_TEXT_KEY,
     workspace_notice,
 )
+
+logger = logging.getLogger(__name__)
 
 RESTORE_KEY = "workspace_restore"
 #: The record of the IDE's own Pod: same shape, without the notice fields.
@@ -80,6 +89,9 @@ RESTORE_STORE_UNAVAILABLE = "snapshot store unavailable"
 RESTORE_POD_NOT_CREATED = "workspace pod was not created"
 #: ``last_error`` of a restore whose new Pod failed or went away.
 RESTORE_POD_FAILED_TO_START = "workspace pod failed to start"
+#: ``last_error`` of a restore whose new Pod was not attested by its restore
+#: start deadline (``container_restore_start_deadline_seconds``).
+RESTORE_POD_START_TIMED_OUT = "workspace pod did not start in time"
 
 _ERROR_MAX_CHARS = 300
 _ZERO_RECORD = {"attempts": 0, "last_error": None, "held": False, "held_at": None}
@@ -228,10 +240,11 @@ async def record_kept_after_release_on_conn(conn, *, job_id: str) -> None:
 
     The stored record (the zero record when the job has none) gains
     ``notice_pending=True``, a new ``notice_id`` and ``source="kept"``; its
-    counters are left as they are. A restore notice the agent was not told
-    yet (``source="snapshot"``, ``notice_pending=True``) is left as it is:
-    that restore lost files, so "Its files are unchanged" would be false, and
-    the restore notice already says that processes are gone. One statement.
+    counters are left as they are. A restore notice or a Git rebuild notice
+    the agent was not told yet (``source`` ``"snapshot"`` or ``"git"``,
+    ``notice_pending=True``) is left as it is: that workspace lost files, so
+    "Its files are unchanged" would be false, and its notice already says
+    that processes are gone. One statement.
     """
     notice = {"notice_pending": True, "notice_id": str(uuid4()), "source": "kept"}
     await conn.execute(
@@ -244,11 +257,13 @@ async def record_kept_after_release_on_conn(conn, *, job_id: str) -> None:
                         ELSE $2::jsonb END || $3::jsonb)
          WHERE id = $1
            AND NOT COALESCE(context->'workspace_restore' @> $4::jsonb, false)
+           AND NOT COALESCE(context->'workspace_restore' @> $5::jsonb, false)
         """,
         _job_uuid(job_id),
         json.dumps(_ZERO_RECORD),
         json.dumps(notice),
         json.dumps({"source": "snapshot", "notice_pending": True}),
+        json.dumps({"source": "git", "notice_pending": True}),
     )
 
 
@@ -308,6 +323,147 @@ async def clear_restore_notice(pool, *, job_id: str, notice_id: str) -> bool:
     return changed is not None
 
 
+def _context_mapping(context: Any) -> Mapping[str, Any]:
+    """A job's ``context`` as a mapping (asyncpg can hand back JSON text); an
+    empty one when it is neither."""
+    if isinstance(context, str):
+        try:
+            context = json.loads(context)
+        except ValueError:
+            return {}
+    return context if isinstance(context, Mapping) else {}
+
+
+#: A job's end deletes its volume: the terminal status write admits a
+#: ``terminal_reclaim`` cleanup with ``reclaim_shared_resources`` for its
+#: ``workspace_container`` (trigger
+#: ``cancel_workspace_creation_on_terminal_owner_transition``).
+_TERMINAL_JOB_STATUSES = frozenset({"completed", "failed", "cancelled"})
+
+
+def _job_status(job: Mapping[str, Any]) -> str | None:
+    """The row's ``status`` as text: a plain string, or an enum's ``value``."""
+    status = job.get("status")
+    status = getattr(status, "value", status)
+    return status if isinstance(status, str) else None
+
+
+def git_rebuild_expected(job: Mapping[str, Any], *, volume_lost: bool = False) -> bool:
+    """Whether the job's agent rebuilds its workspace from Git.
+
+    ``job`` is the row a missing-workspace branch read before any shed: the
+    job is queued for a new workspace, and the new Pod starts empty when all
+    of these hold. Its contract does not assign the VM tier
+    (``job_needs_vm``). Its ``status`` is not ``created``: a job that never
+    started gets its first start, not a rebuild. Its context (a dict or JSON
+    text) has a ``workspace_container`` with ``provisioner == "k8s"`` and a
+    string ``_runtime_incarnation``: a Pod existed. The wake does not take it
+    (``job_workspace_needs_wake``): an asleep workspace is restored from its
+    snapshot. ``_workspace_binding.backing_id`` names an ``emptyDir``
+    (``volume_kept_from_backing`` is False), or a volume (``k8s-pvc:``) of a
+    job whose status is ``completed``, ``failed`` or ``cancelled``: the
+    job's end deleted that volume. A volume of a job that has not ended, or
+    a backing that is not known, keeps or may keep the files. And
+    ``repo_name`` is a non-empty string: the agent clones that repository.
+    ``volume_lost=True`` is the provisioner's word that the job's volume
+    claim was gone and a new, empty one was made: the backing rules are
+    skipped, every other rule holds. Pure.
+    """
+    from orchestrator.services.job_workspace_runtime import job_needs_vm
+    from orchestrator.services.job_workspace_wake import job_workspace_needs_wake
+
+    if job_needs_vm(dict(job)):
+        return False
+    status = _job_status(job)
+    if status == "created":
+        return False
+    context = _context_mapping(job.get("context"))
+    workspace = context.get("workspace_container")
+    if not (
+        isinstance(workspace, Mapping)
+        and workspace.get("provisioner") == "k8s"
+        and isinstance(workspace.get("_runtime_incarnation"), str)
+    ):
+        return False
+    if job_workspace_needs_wake(job):
+        return False
+    if not volume_lost:
+        binding = context.get("_workspace_binding")
+        backing_id = binding.get("backing_id") if isinstance(binding, Mapping) else None
+        volume_kept = volume_kept_from_backing(backing_id)
+        if volume_kept is None:
+            return False
+        if volume_kept and status not in _TERMINAL_JOB_STATUSES:
+            return False
+    repo_name = job.get("repo_name")
+    return isinstance(repo_name, str) and bool(repo_name)
+
+
+async def arm_git_rebuild_notice(
+    pool, *, job: Mapping[str, Any], path: str, volume_lost: bool = False
+) -> bool:
+    """Tell the job's agent once that its workspace was rebuilt from Git.
+
+    ``job`` is the row the missing-workspace branch ``path`` read, with its
+    ``id``; the branch calls this after it queued the job for a new
+    workspace, or the provisioner calls it with ``volume_lost=True`` after it
+    made a new, empty volume claim for the job's lost one. When
+    :func:`git_rebuild_expected` (with ``volume_lost``) holds and the row's
+    record is not already a pending Git notice (``source == "git"`` and
+    ``notice_pending is True``), logs the use of ``path``
+    (``git_restore_used``) and arms the notice with
+    :func:`record_restore_success` (``source="git"``); True. Otherwise writes
+    nothing; False. Never raises: an arming that fails is logged at WARNING
+    and answers False, and the branch goes on.
+    """
+    job_id = str(job.get("id"))
+    try:
+        if not git_rebuild_expected(job, volume_lost=volume_lost):
+            return False
+        stored = _context_mapping(job.get("context")).get(RESTORE_KEY)
+        if (
+            isinstance(stored, Mapping)
+            and stored.get("source") == "git"
+            and stored.get("notice_pending") is True
+        ):
+            return False
+        # DEPRECATED (2026-12-01, owner decision 3): restoring a workspace from
+        # Git. The S3 snapshot is the primary way a workspace is saved and
+        # restored; this path stays until Git restore is reviewed again. See
+        # knowledge-base/knowledge/features/workspace_snapshot_release_and_restore.md.
+        log_git_restore(path, owner=job_id)
+        await record_restore_success(pool, job_id=job_id, source="git")
+        return True
+    except Exception:
+        logger.warning(
+            "The Git rebuild notice of job %s could not be armed (%s)",
+            job_id,
+            path,
+            exc_info=True,
+        )
+        return False
+
+
+def workspace_restored_from(
+    context: Mapping[str, Any] | str | None,
+) -> tuple[str | None, str | None]:
+    """Where the job's workspace last came from, for the public job.
+
+    ``(source, restored_at)`` of ``context.workspace_restore`` when its
+    ``source`` is ``"snapshot"`` or ``"git"`` (``restored_at`` None when it
+    is not text); ``(None, None)`` for ``"kept"``, any other source, or no
+    record. ``context`` is a dict or the JSON text asyncpg can hand back.
+    """
+    restore = _context_mapping(context).get(RESTORE_KEY)
+    if not isinstance(restore, Mapping):
+        return None, None
+    source = restore.get("source")
+    if source not in ("snapshot", "git"):
+        return None, None
+    restored_at = restore.get("restored_at")
+    return source, restored_at if isinstance(restored_at, str) else None
+
+
 def pending_notice_fields(context: Any) -> dict[str, str]:
     """The two keys an agent reads for the job's pending notice.
 
@@ -352,10 +508,13 @@ __all__ = [
     "RESTORE_KEY",
     "RESTORE_POD_FAILED_TO_START",
     "RESTORE_POD_NOT_CREATED",
+    "RESTORE_POD_START_TIMED_OUT",
     "RESTORE_STORE_UNAVAILABLE",
     "WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY",
+    "arm_git_rebuild_notice",
     "clear_restore_notice",
     "delivered_notice_ids",
+    "git_rebuild_expected",
     "pending_notice_fields",
     "read_restore_record",
     "record_kept_after_release",
@@ -363,4 +522,5 @@ __all__ = [
     "record_restore_attempt",
     "record_restore_success",
     "reset_restore_hold",
+    "workspace_restored_from",
 ]

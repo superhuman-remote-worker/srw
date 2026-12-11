@@ -150,9 +150,14 @@ class World:
         self.capture_writes: dict | None = dict(SNAPSHOT)
         self.capture_calls: list[dict] = []
         # The release's reads of the snapshot store, and the error they raise.
-        self.manifest_reads: list[tuple[str, str, bool]] = []
+        # (owner, entity type, raise_unreachable, store_check)
+        self.manifest_reads: list[tuple[str, str, bool, bool]] = []
         self.manifest_error: BaseException | None = None
         self.during_manifest_read = None
+        # The release's write probes, each as (store reads before it, the
+        # calls before it), and what the probe answers.
+        self.write_probes: list[tuple[int, list[str]]] = []
+        self.write_answer = True
         self.verify_answer = (True, "ok")
         # The checksum the stored manifest names.
         self.manifest_checksum = CHECKSUM
@@ -268,15 +273,30 @@ class FakeSnapshots:
         return self.available
 
     async def get_manifest(
-        self, job_id, phase_number=None, entity_type="jobs", *, raise_unreachable=False
+        self,
+        job_id,
+        phase_number=None,
+        entity_type="jobs",
+        *,
+        raise_unreachable=False,
+        store_check=False,
     ):
         # Not in ``world.calls``: the order of the other steps stays as it is.
-        self.world.manifest_reads.append((job_id, entity_type, raise_unreachable))
+        self.world.manifest_reads.append(
+            (job_id, entity_type, raise_unreachable, store_check)
+        )
         if self.world.during_manifest_read is not None:
             self.world.during_manifest_read()
         if self.world.manifest_error is not None:
             raise self.world.manifest_error
         return None
+
+    async def store_accepts_writes(self):
+        # Not in ``world.calls`` either, for the same reason.
+        self.world.write_probes.append(
+            (len(self.world.manifest_reads), list(self.world.calls))
+        )
+        return self.world.write_answer
 
     async def capture_vm_snapshot(self, job_id, ssh_host, ssh_port, **kwargs):
         self.world.calls.append("capture")
@@ -580,7 +600,7 @@ def test_a_job_is_not_quiesced_while_the_store_does_not_answer(world, caplog):
     assert outcome == ReleaseOutcome("abandoned", "store_unreachable")
     assert world.quiesce_calls == []
     assert "capture" not in world.calls
-    assert world.manifest_reads == [(JOB_ID, "jobs", True)]
+    assert world.manifest_reads == [(JOB_ID, "jobs", True, True)]
     # The store is asked before the authority: neither was read.
     assert world.authority_calls == []
     assert world.calls == AFTER_IDENTITY + ["abandon"]
@@ -592,10 +612,54 @@ def test_a_job_is_not_quiesced_while_the_store_does_not_answer(world, caplog):
     ]
 
 
+def test_a_job_is_not_quiesced_while_the_store_refuses_writes(world, caplog):
+    # The store answers the read and refuses the write probe: the capture
+    # could not be uploaded, so the job's processes are not stopped for it.
+    world.write_answer = False
+    service = service_for(world)
+
+    with caplog.at_level(logging.DEBUG, logger=release_module.logger.name):
+        outcome = run(service.release_job(JOB_ID))
+
+    assert outcome == ReleaseOutcome("abandoned", "store_unreachable")
+    assert world.quiesce_calls == []
+    assert "capture" not in world.calls
+    assert world.manifest_reads == [(JOB_ID, "jobs", True, True)]
+    # One probe, after the read and before the authority read.
+    assert world.write_probes == [(1, AFTER_IDENTITY)]
+    assert world.authority_calls == []
+    assert world.calls == AFTER_IDENTITY + ["abandon"]
+    assert world.abandoned == [("store_unreachable", {})]
+    assert world.context["last_idle_release"]["reason"] == "store_unreachable"
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == [
+        f"Snapshot store did not answer for job {JOB_ID}: write refused"
+    ]
+    # A job's refusal is not a Session outage: that log stays as it was.
+    assert service._session_store_down is False
+    assert not [r for r in caplog.records if "Sessions" in r.getMessage()]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [SnapshotStoreUnreachable("down"), RuntimeError("access denied")],
+    ids=["unreachable", "refused_read"],
+)
+def test_a_job_whose_read_fails_is_not_write_probed(world, error):
+    world.manifest_error = error
+
+    outcome = run(service_for(world).release_job(JOB_ID))
+
+    assert outcome == ReleaseOutcome("abandoned", "store_unreachable")
+    assert world.manifest_reads == [(JOB_ID, "jobs", True, True)]
+    assert world.write_probes == []
+    assert world.quiesce_calls == []
+
+
 def test_a_job_whose_store_answers_is_quiesced_as_before(world):
     outcome = run(service_for(world).release_job(JOB_ID))
 
     assert outcome == ReleaseOutcome("released", "ok")
+    assert world.write_probes == [(1, AFTER_IDENTITY)]
     assert world.quiesce_calls == [
         {"host": POD_IP, "port": 30022, "host_key_fingerprint": FINGERPRINT}
     ]
@@ -615,6 +679,8 @@ def test_the_authority_is_read_after_the_store_and_last_before_the_quiesce(world
     assert outcome == ReleaseOutcome("released", "ok")
     # The one store read came after the identity, before the authority read.
     assert calls_at_the_store_read == [AFTER_IDENTITY]
+    # The one write probe came after that read, also before the authority read.
+    assert world.write_probes == [(1, AFTER_IDENTITY)]
     # The authority read is the step right before the quiesce.
     assert world.calls[: len(AFTER_IDENTITY) + 2] == AFTER_IDENTITY + [
         "authority",

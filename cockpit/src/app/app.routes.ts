@@ -148,6 +148,20 @@ export const routes: Routes = [
       import('./views/automations/automations-page.component').then(m => m.AutomationsPageComponent),
     canActivate: [authGuard],
   },
+  // The legion's full view (legion_view_on_the_new_chat_landing.md § Many
+  // units, many projects): every frame, the counts, a list per frame. A
+  // Settings page, listed for every user in the settings rail's Overview group
+  // (owner, 2026-12-08), and reached from the New chat screen's +N, its ninth
+  // frame and a tapped frame (`?project=<id|none>`); the workbench offers it as
+  // a panel too. /legion, its first address, redirects here with its query.
+  // Lazy, so the initial bundle carries none of it.
+  {
+    path: 'settings/legion',
+    loadComponent: () =>
+      import('./views/legion/legion-page.component').then((m) => m.LegionPageComponent),
+    canActivate: [authGuard],
+  },
+  {path: 'legion', redirectTo: 'settings/legion'},
   // Settings is one page per section, all rendered by SettingsComponent from
   // the route's `section` (navigation_fixed_rail.md §5). Loaded on demand,
   // keeping account and subscription controls out of the initial chat bundle

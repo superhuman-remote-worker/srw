@@ -1226,9 +1226,13 @@ class TestFallbackAfterSwap:
         git_mgr._run_git_nul_records.assert_called_once_with(
             ["config", "-z", "--local", "--get-all", "transfer.credentialsInUrl"]
         )
-        # A "warn" checkout keeps its origin when reused.
+        # A "warn" checkout keeps its origin (a pre-C3 token URL) when reused.
+        # A clean URL would take the token back whatever the setting says.
         if value == "warn":
             ws = _workspace(exists=True)
+            git_mgr = _reused_checkout(
+                f"https://oauth2:{TOKEN}@github.com/o/r.git", credentials_in_url=value
+            )
             with patch("agent.managers.git_manager.GitManager", return_value=git_mgr):
                 clone_repository_datasources(
                     [self._driver_off()], ws, legacy_key_files="sweep"
@@ -1236,14 +1240,16 @@ class TestFallbackAfterSwap:
             git_mgr.add_remote.assert_not_called()
 
     def test_a_pre_c3_token_checkout_is_left_as_it_was(self):
-        # No swap-era trace: the checkout keeps its origin, as before C3.
+        # No swap-era trace: the checkout keeps its token origin, as before C3.
         ws = _workspace(exists=True)
-        reused = self._swap_era_checkout(None)
+        origin = f"https://oauth2:{TOKEN}@github.com/o/r.git"
+        reused = _reused_checkout(origin)
         with patch("agent.managers.git_manager.GitManager", return_value=reused):
             clone_repository_datasources(
                 [self._driver_off()], ws, legacy_key_files="sweep"
             )
         reused.add_remote.assert_not_called()
+        assert reused.config["remote.origin.url"] == origin
         # The owner's sweep prunes all the same (nothing to prune here).
         ws.backend.install_git_swap_wiring.assert_called_once_with(
             [], remove=[], prune=True
@@ -1355,6 +1361,171 @@ class TestCheckoutNames:
         ) is other
         # An origin that cannot be read decides nothing.
         assert _other_repository(_reused_checkout(None), expected) is None
+
+
+class TestStrippedTokenCheckout:
+    """A token checkout reused with the clean URL as its origin: the token
+    was taken out of its remote before a snapshot (or by a job's quiesce
+    before an idle release). With the driver off its entry says nothing
+    about the driver, so the attach gives it the token URL back, or its
+    fetch and push would have no credential. Nothing else is re-pointed."""
+
+    CLEAN = "https://github.com/o/r.git"
+    TOKEN_URL = f"https://oauth2:{TOKEN}@github.com/o/r.git"
+
+    @staticmethod
+    def _token_entry(url="https://github.com/o/r.git"):
+        # gitSwap.enabled=false: the pre-C3 token entry, no git_swap block.
+        entry = _entry(url=url, credentials={"token": TOKEN})
+        entry.pop("git_swap")
+        return entry
+
+    @staticmethod
+    def _facts(ws, entry) -> str:
+        rt = RuntimeContext(execution="session", workspace_manager=ws)
+        [facts] = CheckoutMaterializer().facts(deliveries_from_payload([entry]), rt)
+        return facts.lines[0]
+
+    @pytest.mark.parametrize("legacy_key_files", ["sweep", "own"])
+    def test_a_reused_token_checkout_with_the_clean_url_gets_its_token_url_back(
+        self, legacy_key_files
+    ):
+        ws = _workspace(exists=True)
+        reused = _reused_checkout(self.CLEAN)
+        entry = self._token_entry()
+        assert checkout_auth(entry) == "token_in_url"
+        with patch(
+            "agent.managers.git_manager.GitManager", return_value=reused
+        ) as manager:
+            manager.clone = MagicMock()
+            clone_repository_datasources([entry], ws, legacy_key_files=legacy_key_files)
+        manager.clone.assert_not_called()
+        reused.add_remote.assert_called_once_with("origin", self.TOKEN_URL)
+        assert reused.config["remote.origin.url"] == self.TOKEN_URL
+        assert ws.source_repos == {"r": reused}
+        line = self._facts(ws, entry)
+        assert "cloned at" in line and "NOT cloned" not in line
+
+    @pytest.mark.parametrize(
+        "origin",
+        [
+            f"https://oauth2:{TOKEN}@github.com/o/r.git",
+            f"https://x-access-token:{TOKEN}@github.com/o/r.git",
+            "https://oauth2:an-older-token@github.com/o/r.git",
+        ],
+    )
+    def test_a_reused_token_checkout_that_still_has_its_token_is_left_alone(
+        self, origin
+    ):
+        ws = _workspace(exists=True)
+        reused = _reused_checkout(origin)
+        with patch("agent.managers.git_manager.GitManager", return_value=reused):
+            clone_repository_datasources([self._token_entry()], ws)
+        reused.add_remote.assert_not_called()
+        reused._run_git.assert_not_called()
+        assert reused.config["remote.origin.url"] == origin
+        assert ws.source_repos == {"r": reused}
+
+    def test_a_reused_checkout_of_another_repository_is_still_skipped(self, caplog):
+        ws = _workspace(exists=True)
+        entry = self._token_entry(url="https://github.com/x/r.git")
+        reused = _reused_checkout(self.CLEAN)  # github.com/o/r
+        with patch("agent.managers.git_manager.GitManager", return_value=reused):
+            clone_repository_datasources([entry], ws)
+        reused.add_remote.assert_not_called()
+        reused._run_git.assert_not_called()
+        assert reused.config["remote.origin.url"] == self.CLEAN
+        assert ws.source_repos == {}
+        line = self._facts(ws, entry)
+        assert "NOT cloned" in line
+        assert "checkout of another repository (github.com/o/r)" in line
+        assert TOKEN not in line and TOKEN not in caplog.text
+
+    def test_a_swap_served_checkout_keeps_the_clean_url(self):
+        ws = _workspace(exists=True)
+        reused = _reused_checkout(self.CLEAN)
+        entry = _entry()
+        assert checkout_auth(entry) == "swap"
+        with patch("agent.managers.git_manager.GitManager", return_value=reused):
+            clone_repository_datasources([entry], ws)
+        # The swap reset to the clean URL is its only remote write.
+        reused.add_remote.assert_called_once_with("origin", self.CLEAN)
+        assert reused.config["remote.origin.url"] == self.CLEAN
+        reused._run_git.assert_called_once_with(
+            ["config", "transfer.credentialsInUrl", "die"]
+        )
+        assert ws.source_repos == {"r": reused}
+
+    def test_kept_legacy_key_files_are_not_re_pointed(self):
+        # A child job on its parent's workspace leaves the parent's checkout
+        # as it is.
+        ws = _workspace(exists=True)
+        reused = _reused_checkout(self.CLEAN)
+        with patch("agent.managers.git_manager.GitManager", return_value=reused):
+            clone_repository_datasources(
+                [self._token_entry()], ws, legacy_key_files="keep"
+            )
+        reused.add_remote.assert_not_called()
+        reused._run_git.assert_not_called()
+        assert reused.config["remote.origin.url"] == self.CLEAN
+        assert ws.source_repos == {"r": reused}
+        ws.backend.install_git_swap_wiring.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("origin", "connection_url", "clean"),
+        [
+            ("https://github.com/o/r.git", "https://github.com/o/r.git", True),
+            ("https://github.com/o/r", "https://github.com/o/r.git", True),
+            ("https://github.com/o/r.git", "https://github.com/o/r", True),
+            ("https://github.com/o/r/", "https://github.com/o/r.git", True),
+            ("https://GitHub.com/O/R.git\n", "https://github.com/o/r", True),
+            (
+                "https://git.example.com:3000/o/r.git",
+                "https://git.example.com:3000/o/r",
+                True,
+            ),
+            (
+                f"https://oauth2:{TOKEN}@github.com/o/r.git",
+                "https://github.com/o/r.git",
+                False,
+            ),
+            (
+                f"https://x-access-token:{TOKEN}@github.com/o/r.git",
+                "https://github.com/o/r.git",
+                False,
+            ),
+            ("https://someone@github.com/o/r.git", "https://github.com/o/r.git", False),
+            ("https://gitlab.com/o/r.git", "https://github.com/o/r.git", False),
+            ("https://github.com/x/r.git", "https://github.com/o/r.git", False),
+            ("http://github.com/o/r.git", "https://github.com/o/r.git", False),
+            ("https://github.com:8443/o/r.git", "https://github.com/o/r.git", False),
+            ("ssh://srw-repo-abc/o/r.git", "https://github.com/o/r.git", False),
+            ("git@github.com:o/r.git", "https://github.com/o/r.git", False),
+            # Two origin URLs, one of them still with its token.
+            (
+                (
+                    "https://github.com/o/r.git",
+                    f"https://oauth2:{TOKEN}@github.com/o/r.git",
+                ),
+                "https://github.com/o/r.git",
+                False,
+            ),
+            (None, "https://github.com/o/r.git", False),
+            ("https://github.com/o/r.git", "", False),
+        ],
+    )
+    def test_origin_is_clean_url(self, origin, connection_url, clean):
+        from agent.connectors.checkout import _origin_is_clean_url
+
+        git_mgr = _reused_checkout(origin if not isinstance(origin, tuple) else None)
+        if isinstance(origin, tuple):
+            git_mgr._run_git_nul_records.side_effect = lambda args: list(origin)
+        assert _origin_is_clean_url(git_mgr, connection_url) is clean
+        if connection_url:
+            # Read NUL-delimited, as every reused checkout's origin is.
+            git_mgr._run_git_nul_records.assert_called_once_with(
+                ["config", "-z", "--get-all", "remote.origin.url"]
+            )
 
 
 class _NoopForm:

@@ -45,7 +45,7 @@ class _Acquire:
 
 def _pool(conn):
     """Minimal asyncpg-pool stand-in: ``async with pool.acquire() as conn``."""
-    return SimpleNamespace(acquire=lambda: _Acquire(conn))
+    return SimpleNamespace(acquire=lambda: _Acquire(conn), fetch=conn.fetch)
 
 
 def _conn(**over):
@@ -217,8 +217,42 @@ def test_a_real_note_id_still_reaches_the_note_route():
     # Vector/tsvector columns never leave the process.
     assert "embedding" not in body
     assert "search_doc" not in body
-    # Neo4j absent → empty relationships, not a failure.
     assert body["relationships"] == []
+    assert body["relationships_total"] == 0
+
+
+def test_the_note_route_lists_links_from_the_link_table():
+    row = {"note_id": "adr-7", "title": "T"}
+    hop = [
+        {
+            "src": "adr-7",
+            "dst": "n2",
+            "deg": 1,
+            "fwd": True,
+            "back": False,
+            "title": "N2",
+            "note_type": "decision",
+        }
+    ]
+    conn = _conn(
+        fetchrow=AsyncMock(return_value=row), fetch=AsyncMock(return_value=hop)
+    )
+    graph = SimpleNamespace(get=MagicMock(side_effect=AssertionError("no Neo4j")))
+    body = (
+        _wire(conn=conn, graph=graph)
+        .client.get(f"/api/projects/{PROJECT_ID}/knowledge/adr-7")
+        .json()
+    )
+    assert body["relationships"] == [
+        {
+            "type": "references",
+            "direction": "outgoing",
+            "target": "n2",
+            "target_title": "N2",
+            "target_type": "decision",
+        }
+    ]
+    assert body["relationships_total"] == 1
 
 
 # =============================================================================

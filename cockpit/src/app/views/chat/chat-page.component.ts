@@ -103,7 +103,8 @@ export function browserReplacementTargetMatches(
           <div id="chat-panel" class="chat-panel"
                [attr.inert]="chatAreaHidden() ? '' : null"
                [attr.aria-hidden]="chatAreaHidden() ? 'true' : null">
-            <app-persistent-chat (canvasRequested)="openCanvas(true)"
+            <app-persistent-chat [landing]="isDraftRoute"
+                                 (canvasRequested)="openCanvas(true)"
                                  (settingsRequested)="openSettings($event)"
                                  (workspaceFileRequested)="openWorkspaceFile($event)">
               @if (browserActionVisible()) {
@@ -382,7 +383,7 @@ export class ChatPageComponent implements OnInit, OnDestroy {
     });
 
     /** Instant-landing draft chat at `/` (route data, not a URL param). */
-    private readonly isDraftRoute = this.route.snapshot.data['draft'] === true;
+    protected readonly isDraftRoute = this.route.snapshot.data['draft'] === true;
 
     constructor() {
         // A viewed ending thread can disappear after a permanent Delete

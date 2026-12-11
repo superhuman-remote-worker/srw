@@ -298,6 +298,10 @@ class UniversalAgentState(TypedDict):
     # by restore_from_feedback, then cleared.
     resume_reason: Optional[str]
 
+    # True when the run before this feedback Resume stopped on an LLM failure:
+    # restore_from_feedback then forces its compaction and clears it.
+    resume_after_llm_failure: Optional[bool]
+
 
 def create_initial_state(
     job_id: str,
@@ -393,4 +397,5 @@ def create_initial_state(
         # Resume from feedback
         resume_feedback=None,
         resume_reason=None,
+        resume_after_llm_failure=None,
     )

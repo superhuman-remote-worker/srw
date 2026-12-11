@@ -37,6 +37,27 @@ STAMP = datetime(2026, 9, 7, 8, 0, tzinfo=timezone.utc)
 DETAIL = f"/api/jobs/{JOB}"
 PROJECT_JOBS = f"/api/projects/{PROJECT}/jobs"
 STATS = "/api/stats/jobs"
+POD_UID = "3f0c9a52-7d4e-4b1a-9c55-0a6f2e8d1b77"
+HOST_KEY = "SHA256:synthetic-private-workspace-host-key"
+IDE_POD_UID = "6e5d4c3b-2a19-4087-9f6e-5d4c3b2a1908"
+IDE_HOST_KEY = "SHA256:synthetic-private-ide-host-key"
+IDE_POD_IP = "10.42.3.17"
+#: The workspace's binding and the IDE's record, as the server stores them
+#: (tests/test_job_projection.py).
+WORKSPACE_BINDING = {
+    "generation": "2d3e4f5a-6b7c-4d8e-9f0a-1b2c3d4e5f6a",
+    "kind": "remote",
+    "backing_id": f"k8s-pod:agent-workspaces:{POD_UID}",
+    "ssh_host_key_fingerprint": HOST_KEY,
+}
+IDE_SESSION = {
+    "status": "active",
+    "restore_type": "k8s_container",
+    "_runtime_incarnation": IDE_POD_UID,
+    "ssh_host_key_fingerprint": IDE_HOST_KEY,
+    "pod_ip": IDE_POD_IP,
+}
+PRIVATE_IDENTITIES = (POD_UID, HOST_KEY, IDE_POD_UID, IDE_HOST_KEY, IDE_POD_IP)
 
 
 def job_row(**fields):
@@ -253,12 +274,38 @@ async def test_project_audit_is_one_batch_with_null_or_zero_for_missing_counts(
 
 
 @pytest.mark.asyncio
+async def test_project_array_publishes_no_workspace_binding_or_ide_session(
+    reads_wire,
+):
+    # The job_summary view carries no context; a listed row that did still
+    # leaves through the same projection as the detail.
+    for row in reads_wire.state.rows:
+        row["context"] = {
+            "safe": "context",
+            "_workspace_binding": WORKSPACE_BINDING,
+            "ide_session": IDE_SESSION,
+        }
+
+    response = await get(reads_wire, PROJECT_JOBS)
+
+    assert response.status_code == 200, response.text
+    for identity in PRIVATE_IDENTITIES:
+        assert identity not in response.text
+    assert [job["context"] for job in response.json()] == [{"safe": "context"}] * 2
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("available,count", [(False, None), (True, 0), (True, 9)])
 @pytest.mark.parametrize("as_text", [False, True])
 async def test_detail_audit_and_private_projection_preserve_jsonb_and_extensions(
     reads_wire, available, count, as_text
 ):
-    context = {"safe": "context", "vm": {"ssh_host": "synthetic-private"}}
+    context = {
+        "safe": "context",
+        "vm": {"ssh_host": "synthetic-private"},
+        "_workspace_binding": WORKSPACE_BINDING,
+        "ide_session": IDE_SESSION,
+    }
     config = {
         "llm": {"model": "synthetic-model", "api_key": "synthetic-private"},
         "workspace": {"backend": "remote", "remote": {"host": "synthetic-private"}},
@@ -279,6 +326,8 @@ async def test_detail_audit_and_private_projection_preserve_jsonb_and_extensions
     item = response.json()
     assert item["audit_count"] == count
     assert "synthetic-private" not in response.text
+    for identity in PRIVATE_IDENTITIES:
+        assert identity not in response.text
     assert isinstance(item["context"], str if as_text else dict)
     assert isinstance(item["config_override"], str if as_text else dict)
     assert (json.loads(item["context"]) if as_text else item["context"]) == {

@@ -28,6 +28,11 @@ from agent.tools.knowledge.knowledge_tools import (
     _post_vault_file,
     create_kb_tools,
 )
+from shared.runtime.services.knowledge_related import (
+    RelatedHub,
+    RelatedNote,
+    RelatedNotes,
+)
 from tests._kb_context import KbMockContext
 
 
@@ -80,6 +85,12 @@ def _invoke_unvalidated(tool_func, **kwargs):
     schema, and this reaches them.
     """
     return tool_func.func(**kwargs)
+
+
+def _related(**over):
+    base = {"notes": (), "hubs": (), "not_shown": 0, "stopped_early": False}
+    base.update(over)
+    return RelatedNotes(**base)
 
 
 def _capture_workspace():
@@ -1247,77 +1258,161 @@ class TestKbRelated:
         result = _invoke(_get_tool(tools, "kb_related"), {"note": "n1"})
         assert "Error" in result
 
-    def test_passes_max_hops(self):
+    def test_asks_the_store_even_with_a_graph(self):
         tools, ctx = _make_tools()
-        ctx.knowledge_graph.get_related.return_value = []
+        ctx.knowledge_store.walk_related_notes.return_value = _related()
 
         _invoke(_get_tool(tools, "kb_related"), {"note": "n1", "max_hops": 3})
-        ctx.knowledge_graph.get_related.assert_called_once()
-        assert ctx.knowledge_graph.get_related.call_args[1]["max_hops"] == 3
 
-    def test_formats_hop_singular(self):
+        ctx.knowledge_store.walk_related_notes.assert_awaited_once_with(
+            kb_id=uuid.UUID(ctx.project_id), note_id="n1", max_hops=3, limit=20
+        )
+        ctx.knowledge_graph.get_related.assert_not_called()
+
+    @pytest.mark.parametrize("given, expected", [(0, 1), (-1, 1), (99, 3), (2, 2)])
+    def test_max_hops_is_limited_to_one_to_three(self, given, expected):
         tools, ctx = _make_tools()
-        ctx.knowledge_graph.get_related.return_value = [
-            {
-                "id": "n2",
-                "title": "T",
-                "type": "decision",
-                "status": "active",
-                "distance": 1,
-                "rel_types": ["SUPPORTS"],
-            },
-        ]
+        ctx.knowledge_store.walk_related_notes.return_value = _related()
+
+        result = _invoke(
+            _get_tool(tools, "kb_related"), {"note": "n1", "max_hops": given}
+        )
+
+        call = ctx.knowledge_store.walk_related_notes.call_args
+        assert call.kwargs["max_hops"] == expected
+        assert "Error" not in result
+
+    def test_direct_links_show_their_direction(self):
+        tools, ctx = _make_tools()
+        ctx.knowledge_store.walk_related_notes.return_value = _related(
+            notes=(
+                RelatedNote("n2", "Beta", "decision", 1, direction="both"),
+                RelatedNote("n3", "Gamma", "learning", 1, direction="incoming"),
+                RelatedNote("n4", "Delta", "learning", 1, direction="outgoing"),
+            )
+        )
 
         result = _invoke(_get_tool(tools, "kb_related"), {"note": "n1"})
-        assert "1 hop)" in result  # singular
 
-    def test_formats_hops_plural(self):
+        assert "**Related to 'project:n1'** (3 notes):" in result
+        assert (
+            "  (1 hop, both ways) [project] **project:n2** — Beta (decision)" in result
+        )
+        assert (
+            "  (1 hop, incoming) [project] **project:n3** — Gamma (learning)" in result
+        )
+        assert (
+            "  (1 hop, outgoing) [project] **project:n4** — Delta (learning)" in result
+        )
+        assert " via " not in result
+
+    def test_notes_further_away_name_their_connecting_notes(self):
         tools, ctx = _make_tools()
-        ctx.knowledge_graph.get_related.return_value = [
-            {
-                "id": "n2",
-                "title": "T",
-                "type": "decision",
-                "status": "active",
-                "distance": 2,
-                "rel_types": ["SUPPORTS", "REFERENCES"],
-            },
-        ]
+        ctx.knowledge_store.walk_related_notes.return_value = _related(
+            notes=(
+                RelatedNote("n5", "Eps", "learning", 2, via=("n2", "n3"), via_more=2),
+                RelatedNote("n6", "Zeta", "learning", 3, via=("n5",)),
+            )
+        )
 
         result = _invoke(_get_tool(tools, "kb_related"), {"note": "n1"})
-        assert "2 hops)" in result  # plural
 
-    def test_shows_relationship_chain(self):
+        assert (
+            "  (2 hops) [project] **project:n5** — Eps (learning) "
+            "via project:n2, project:n3 +2"
+        ) in result
+        assert any(
+            line.endswith("**project:n6** — Zeta (learning) via project:n5")
+            for line in result.splitlines()
+        )
+
+    def test_hubs_are_named_on_their_own_line(self):
         tools, ctx = _make_tools()
-        ctx.knowledge_graph.get_related.return_value = [
-            {
-                "id": "n2",
-                "title": "T",
-                "type": "learning",
-                "status": "active",
-                "distance": 2,
-                "rel_types": ["SUPPORTS", "DERIVED_FROM"],
-            },
-        ]
+        ctx.knowledge_store.walk_related_notes.return_value = _related(
+            notes=(RelatedNote("n2", "Beta", "decision", 1, direction="outgoing"),),
+            hubs=(RelatedHub("backlog", 725), RelatedHub("tag_index", 61)),
+        )
 
         result = _invoke(_get_tool(tools, "kb_related"), {"note": "n1"})
-        assert "SUPPORTS → DERIVED_FROM" in result
 
-    def test_shows_non_active_status(self):
+        assert (
+            "Not walked through (more than 50 links each): "
+            "**project:backlog** (725 links), **project:tag_index** (61 links). "
+            "Call kb_related on one of them to see its links."
+        ) in result
+
+    def test_the_hub_line_names_at_most_ten(self):
         tools, ctx = _make_tools()
-        ctx.knowledge_graph.get_related.return_value = [
-            {
-                "id": "n2",
-                "title": "T",
-                "type": "decision",
-                "status": "archived",
-                "distance": 1,
-                "rel_types": ["REFERENCES"],
-            },
-        ]
+        ctx.knowledge_store.walk_related_notes.return_value = _related(
+            notes=(RelatedNote("n2", "Beta", "decision", 1, direction="outgoing"),),
+            hubs=tuple(RelatedHub(f"h{i:02d}", 100 - i) for i in range(1, 13)),
+        )
 
         result = _invoke(_get_tool(tools, "kb_related"), {"note": "n1"})
-        assert "[archived]" in result
+
+        assert "**project:h10** (90 links) +2 more. Call kb_related" in result
+        assert "project:h11" not in result
+
+    def test_says_how_many_found_notes_are_not_shown(self):
+        tools, ctx = _make_tools()
+        ctx.knowledge_store.walk_related_notes.return_value = _related(
+            notes=(RelatedNote("n2", "Beta", "decision", 1, direction="outgoing"),),
+            not_shown=14,
+        )
+        tool = _get_tool(tools, "kb_related")
+
+        two = _invoke(tool, {"note": "n1", "max_hops": 2})
+        one = _invoke(tool, {"note": "n1", "max_hops": 1})
+
+        assert "14 more notes within 2 hops were found and are not shown." in two
+        assert "14 more notes within 1 hop were found and are not shown." in one
+
+    def test_says_when_further_notes_were_not_looked_up(self):
+        tools, ctx = _make_tools()
+        ctx.knowledge_store.walk_related_notes.return_value = _related(
+            notes=(RelatedNote("n2", "Beta", "decision", 1, direction="outgoing"),),
+            stopped_early=True,
+        )
+
+        result = _invoke(_get_tool(tools, "kb_related"), {"note": "n1"})
+
+        assert (
+            "Notes further away were not looked up, because the list was already full."
+        ) in result
+
+    def test_no_closing_lines_when_nothing_was_cut(self):
+        tools, ctx = _make_tools()
+        ctx.knowledge_store.walk_related_notes.return_value = _related(
+            notes=(RelatedNote("n2", "Beta", "decision", 1, direction="outgoing"),),
+        )
+
+        result = _invoke(_get_tool(tools, "kb_related"), {"note": "n1"})
+
+        for text in (
+            "Not walked through",
+            "are not shown",
+            "not looked up",
+            "max_hops was not applied",
+        ):
+            assert text not in result
+
+    def test_nothing_related(self):
+        tools, ctx = _make_tools()
+        ctx.knowledge_store.walk_related_notes.return_value = _related()
+
+        result = _invoke(_get_tool(tools, "kb_related"), {"note": "n1"})
+
+        assert result == "No related notes found for 'n1'."
+
+    def test_note_only_in_the_graph_gets_the_empty_answer(self):
+        tools, ctx = _make_tools()
+        ctx.knowledge_store.walk_related_notes.return_value = _related()
+        ctx.knowledge_graph.read_note.return_value = {"id": "n1"}
+        ctx.knowledge_store.get_note_by_slug.return_value = None
+
+        result = _invoke(_get_tool(tools, "kb_related"), {"note": "n1"})
+
+        assert result == "No related notes found for 'n1'."
 
 
 # =============================================================================
@@ -1722,6 +1817,52 @@ class TestKbLint:
         tools, _ = _make_tools(ctx)
         result = _invoke(_get_tool(tools, "kb_lint"), {})
         assert "Error reading the knowledge index" in result
+
+    def test_reads_related_links_from_the_link_table(self):
+        # The index keeps a note's body, not its front matter: its `related:`
+        # targets live only in the link table. Without them the normal mode
+        # missed a dead `related:` target and called both ends orphans.
+        ctx = _make_context()
+        ctx.has_workspace.return_value = False
+        store = _fake_kb_store(
+            ctx,
+            [
+                _store_row("alpha", "decision", "# Alpha\n\nNo links in the text.\n"),
+                _store_row("beta", "decision", "# Beta\n\nNo links either.\n"),
+            ],
+        )
+        store.list_link_targets = AsyncMock(return_value={"alpha": ["beta", "ghost"]})
+        tools, _ = _make_tools(ctx)
+        result = _invoke(_get_tool(tools, "kb_lint"), {})
+        assert "`related:` target 'ghost' not found" in result
+        assert "orphan" not in result
+        store.list_link_targets.assert_awaited_once()
+
+    def test_a_link_in_the_text_is_not_reported_twice(self):
+        # The link table holds the text's links too; only the others are
+        # added, so a dead target named in the text is one finding.
+        ctx = _make_context()
+        ctx.has_workspace.return_value = False
+        store = _fake_kb_store(
+            ctx, [_store_row("n1", "decision", "# N1\n\nSee [ghost](ghost.md).\n")]
+        )
+        store.list_link_targets = AsyncMock(return_value={"n1": ["ghost"]})
+        tools, _ = _make_tools(ctx)
+        result = _invoke(_get_tool(tools, "kb_lint"), {})
+        assert result.count("ghost") == 1
+        assert "link target 'ghost' not found" in result
+
+    def test_a_failed_link_read_lints_without_the_link_table(self):
+        ctx = _make_context()
+        ctx.has_workspace.return_value = False
+        store = _fake_kb_store(
+            ctx, [_store_row("n1", "decision", "# N1\n\nSee [ghost](ghost.md).\n")]
+        )
+        store.list_link_targets = AsyncMock(side_effect=RuntimeError("pgvector down"))
+        tools, _ = _make_tools(ctx)
+        result = _invoke(_get_tool(tools, "kb_lint"), {})
+        assert "dead-link" in result
+        assert "Error" not in result
 
     def test_error_when_no_knowledge_base_in_scope(self):
         ctx = _make_context()
@@ -3743,138 +3884,34 @@ def _make_context_no_kg():
 
 
 class TestKbToolsWithoutNeo4j:
-    """When Neo4j is absent, kb_related degrades to the knowledge_links 1-hop
-    query; the genuinely graph-shaped tools (contradictions / provenance /
-    unanswered / export) degrade honestly to a Graph-tier message rather than
-    fabricating results from the generic link table."""
+    """When Neo4j is absent, kb_related walks the knowledge_links table up to
+    three hops, as it does with Neo4j; the genuinely graph-shaped tools
+    (contradictions / provenance / unanswered / export) degrade honestly to a
+    Graph-tier message rather than fabricating results from the generic link
+    table."""
 
-    def test_kb_related_uses_link_table_when_no_kg(self):
+    def test_kb_related_uses_the_walk_when_no_kg(self):
         ctx = _make_context_no_kg()
-        ctx.knowledge_store.get_related_notes.return_value = [
-            {
-                "id": "note-b",
-                "title": "B",
-                "type": "decision",
-                "status": "active",
-                "distance": 1,
-                "rel_types": ["references"],
-            }
-        ]
+        ctx.knowledge_store.walk_related_notes.return_value = _related(
+            notes=(RelatedNote("note-b", "B", "decision", 1, direction="outgoing"),)
+        )
         tools, _ = _make_tools(ctx)
         result = _invoke(_get_tool(tools, "kb_related"), {"note": "note-a"})
-        ctx.knowledge_store.get_related_notes.assert_called_once()
+        ctx.knowledge_store.walk_related_notes.assert_awaited_once()
         assert "note-b" in result
 
     def test_kb_related_no_neighbours_message(self):
         ctx = _make_context_no_kg()
-        ctx.knowledge_store.get_related_notes.return_value = []
+        ctx.knowledge_store.walk_related_notes.return_value = _related()
         tools, _ = _make_tools(ctx)
         result = _invoke(_get_tool(tools, "kb_related"), {"note": "note-a"})
+        ctx.knowledge_store.walk_related_notes.assert_awaited_once()
         assert "No related notes" in result
 
-    # The link-table path answers one hop whatever max_hops says. The answer
-    # must say so, or "(1 hop)" rows read as "nothing further away exists".
-
-    def test_kb_related_says_max_hops_was_not_applied_without_kg(self):
-        ctx = _make_context_no_kg()
-        ctx.knowledge_store.get_related_notes.return_value = [
-            {
-                "id": "note-b",
-                "title": "B",
-                "type": "decision",
-                "status": "active",
-                "distance": 1,
-                "rel_types": ["references"],
-            }
-        ]
-        tools, _ = _make_tools(ctx)
-        result = _invoke(
-            _get_tool(tools, "kb_related"), {"note": "note-a", "max_hops": 3}
-        )
-        assert "note-b" in result
-        assert "max_hops was not applied" in result
-
-    def test_kb_related_empty_answer_says_max_hops_was_not_applied(self):
-        ctx = _make_context_no_kg()
-        ctx.knowledge_store.get_related_notes.return_value = []
-        tools, _ = _make_tools(ctx)
-        result = _invoke(
-            _get_tool(tools, "kb_related"), {"note": "note-a", "max_hops": 2}
-        )
-        assert "No related notes" in result
-        assert "max_hops was not applied" in result
-
-    def test_kb_related_one_hop_request_gets_no_depth_notice(self):
-        ctx = _make_context_no_kg()
-        ctx.knowledge_store.get_related_notes.return_value = [
-            {
-                "id": "note-b",
-                "title": "B",
-                "type": "decision",
-                "status": "active",
-                "distance": 1,
-                "rel_types": ["references"],
-            }
-        ]
-        tools, _ = _make_tools(ctx)
-        result = _invoke(
-            _get_tool(tools, "kb_related"), {"note": "note-a", "max_hops": 1}
-        )
-        assert "max_hops was not applied" not in result
-
-    def test_kb_related_graph_answer_gets_no_depth_notice(self):
-        tools, ctx = _make_tools()
-        ctx.knowledge_graph.get_related.return_value = [
-            {
-                "id": "n2",
-                "title": "T",
-                "type": "decision",
-                "status": "active",
-                "distance": 2,
-                "rel_types": ["SUPPORTS", "REFERENCES"],
-            },
-        ]
-        result = _invoke(_get_tool(tools, "kb_related"), {"note": "n1", "max_hops": 3})
-        assert "max_hops was not applied" not in result
-
-
-class TestGraphToolDescriptionsStateTheirTier:
-    """The model reads these descriptions on every install, and Neo4j is off by
-    default. A description must not promise a traversal or a result the install
-    without the Graph tier cannot give (issue
-    kb_graph_tools_promise_what_the_postgres_tier_cannot_do)."""
-
-    @pytest.mark.parametrize(
-        "name", ["kb_contradictions", "kb_provenance", "kb_unanswered"]
-    )
-    def test_graph_only_tool_says_it_needs_the_graph_tier(self, name):
+    def test_graph_tier_message_names_three_hops(self):
         tools, _ = _make_tools(_make_context_no_kg())
-        assert "Graph tier (Neo4j)" in _get_tool(tools, name).description
-
-    def test_kb_related_says_direct_links_only_without_the_graph_tier(self):
-        tools, _ = _make_tools(_make_context_no_kg())
-        description = _get_tool(tools, "kb_related").description
-        assert "Graph tier (Neo4j)" in description
-        assert "direct links only" in description
-
-    @pytest.mark.parametrize(
-        "name", ["kb_contradictions", "kb_provenance", "kb_unanswered"]
-    )
-    def test_catalog_entry_of_graph_only_tool_names_neo4j(self, name):
-        meta = _knowledge_catalog()[name]
-        assert "Neo4j" in meta["description"]
-        assert "Neo4j" in meta["short_description"]
-
-    def test_catalog_entry_of_kb_related_names_the_one_hop_limit(self):
-        meta = _knowledge_catalog()["kb_related"]
-        assert "Neo4j" in meta["description"]
-        assert "Neo4j" in meta["short_description"]
-
-
-def _knowledge_catalog():
-    from shared.tool_catalog.definitions import KNOWLEDGE_TOOLS_METADATA
-
-    return KNOWLEDGE_TOOLS_METADATA
+        result = _invoke(_get_tool(tools, "kb_contradictions"), {})
+        assert "linked notes up to 3 hops away are available via kb_related" in result
 
     def test_kb_contradictions_degrades_to_graph_tier_message(self):
         ctx = _make_context_no_kg()
@@ -3943,6 +3980,48 @@ def _knowledge_catalog():
         result = _invoke(_get_tool(tools, "kb_list"), {})
         ctx.knowledge_store.list_notes.assert_called_once()
         assert "n1" in result
+
+
+class TestGraphToolDescriptionsStateTheirTier:
+    """The model reads these descriptions on every install, and Neo4j is off by
+    default. A description must not promise a traversal or a result the install
+    without the Graph tier cannot give (issue
+    kb_graph_tools_promise_what_the_postgres_tier_cannot_do)."""
+
+    @pytest.mark.parametrize(
+        "name", ["kb_contradictions", "kb_provenance", "kb_unanswered"]
+    )
+    def test_graph_only_tool_says_it_needs_the_graph_tier(self, name):
+        tools, _ = _make_tools(_make_context_no_kg())
+        assert "Graph tier (Neo4j)" in _get_tool(tools, name).description
+
+    def test_kb_related_promises_three_hops_on_every_install(self):
+        tools, _ = _make_tools(_make_context_no_kg())
+        description = _get_tool(tools, "kb_related").description
+        assert "1-3" in description
+        assert "every install" in description
+        assert "Neo4j" not in description and "Graph tier" not in description
+
+    @pytest.mark.parametrize(
+        "name", ["kb_contradictions", "kb_provenance", "kb_unanswered"]
+    )
+    def test_catalog_entry_of_graph_only_tool_names_neo4j(self, name):
+        meta = _knowledge_catalog()[name]
+        assert "Neo4j" in meta["description"]
+        assert "Neo4j" in meta["short_description"]
+
+    def test_catalog_entry_of_kb_related_does_not_name_neo4j(self):
+        meta = _knowledge_catalog()["kb_related"]
+        assert meta["description"] == (
+            "Find notes within 1-3 links of a note, closest and best-connected first"
+        )
+        assert meta["short_description"] == "Find linked notes up to 3 hops away."
+
+
+def _knowledge_catalog():
+    from shared.tool_catalog.definitions import KNOWLEDGE_TOOLS_METADATA
+
+    return KNOWLEDGE_TOOLS_METADATA
 
 
 def _existing_note(note_id="n1", content="old body", **over):

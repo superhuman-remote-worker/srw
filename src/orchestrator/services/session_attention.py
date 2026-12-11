@@ -34,12 +34,17 @@ from typing import Any
 
 from fastapi import HTTPException
 
-from orchestrator.database.postgres import restore_refusal_pause_seconds
+from orchestrator.database.postgres import (
+    given_back_restore_pod_deletion_sql,
+    restore_refusal_pause_seconds,
+    restore_start_clock_sql,
+)
 from orchestrator.services import headless_notifications
 from orchestrator.services.container_idle_settings import (
     container_idle_release_enabled,
     container_idle_release_max_per_tick,
     container_idle_wait_seconds,
+    container_restore_start_deadline_seconds,
 )
 from orchestrator.services.persistent_recycler import read_recycle_record
 from orchestrator.services.session_class_policy import require_stateless_workspace
@@ -963,26 +968,31 @@ async def refused_stateless_restore_session_ids(conn, *, limit: int) -> list[str
 
 async def _drive_refused_stateless_restores(
     dependencies: SessionAttentionDependencies,
-) -> None:
+    *,
+    limit: int | None = None,
+) -> int:
     """Schedule the workspace ensure of every woken Session whose restore Pod
     the cluster refused, once the refusal's pause has passed.
 
     Nothing else runs that ensure until the person writes or connects again;
-    its give-back asks for the Pod again. At most the idle release's per-pass
-    limit, whatever the idle release's switch says. The scheduler is single
-    flight and returns at once: this never waits for an ensure. Never raises:
-    a failure is logged once for the pass.
+    its give-back asks for the Pod again. At most ``limit``, by default the
+    idle release's per-pass limit, whatever the idle release's switch says.
+    The scheduler is single flight and returns at once: this never waits for
+    an ensure. Returns how many were scheduled. Never raises: a failure is
+    logged once for the pass.
     """
     schedule = getattr(dependencies, "schedule_stateless_workspace_ensure", None)
     if schedule is None:
-        return
+        return 0
+    if limit is None:
+        limit = container_idle_release_max_per_tick()
+    scheduled = 0
     try:
         async with dependencies.store.acquire() as conn:
-            thread_ids = await refused_stateless_restore_session_ids(
-                conn, limit=container_idle_release_max_per_tick()
-            )
+            thread_ids = await refused_stateless_restore_session_ids(conn, limit=limit)
         for thread_id in thread_ids:
             schedule(thread_id)
+            scheduled += 1
     except asyncio.CancelledError:
         raise
     except Exception as exc:
@@ -990,6 +1000,233 @@ async def _drive_refused_stateless_restores(
             "Sessions whose restore Pod the cluster refused could not be read: %s",
             exc,
         )
+    return scheduled
+
+
+# The awake stateless Sessions whose restore Pod's give-back is due, the one
+# that became due most recently first, at most $2. Two kinds:
+#
+# Overdue. The restore published its new Pod and its open restore
+# reservation, bound to that Pod, is past the restore start deadline ($1
+# seconds) in database time, by the clock ``restore_start_overdue`` reads
+# (``restore_start_clock_sql``). Due since that clock plus the deadline, so
+# among these the newest clock comes first (ruling P2-R22): a Session still
+# overdue after its drive is one the give-back declined or could not finish
+# (a Pod Kubernetes shows Ready that the ensure then refuses keeps its
+# reservation open with the same clock), and a given-back one gets a new
+# reservation and leaves the list until it is overdue again, then it is the
+# newest. Oldest first, a few such Sessions would take every slot of every
+# pass.
+# - the thread is a stateless Session in a status a creation goes on in, its
+#   metadata an object without a retirement or claim-loss key, not protected
+#   cloud;
+# - the workspace record is Kubernetes with the restore marker true and the
+#   restore creation of the thread's generation, and names a Pod
+#   (`_runtime_incarnation`);
+# - the owner's latest reservation (highest reservation_generation) is a
+#   restore of that generation, open and bound to that Pod.
+#
+# Retired (ruling P2-R23). A give-back's retirement of that Pod settled (in
+# the give-back's own pass, or later in the clean-up sweep when it outlasted
+# that pass or its hand-off answered "retryable"), and nothing completed the
+# give-back: no count written for the Pod, no new Pod asked for. Due since
+# the Pod's deletion settled (the time this Session became a candidate;
+# its aborted reservation's clock is when the retirement began).
+# - the thread as above;
+# - the workspace record is Kubernetes, `deleted`, without a Pod, with the
+#   restore marker true and the restore creation of the thread's generation,
+#   still the Pod's (attempted, or naming the Pod as the one it replaces: a
+#   row an older version re-armed), and names the reservation below
+#   (`_creation_reservation_id`);
+# - the owner's latest reservation is a restore of that generation bound to
+#   a Pod, cancelled as a deletion that keeps the restore source
+#   (`aborted`, deleted, storage kept, the restore still required); nothing
+#   of the owner is open (no reservation, no cleanup record);
+# - the Pod's newest cleanup record is the given-back deletion
+#   (`given_back_restore_pod_deletion_sql`) of the thread's generation.
+# The `retiring` stage (the Pod's deletion not settled, the record still
+# naming the Pod) is not listed: an ensure there is refused before it
+# reaches the give-back.
+#
+# A candidate list only: the give-back decides under its own locks.
+_AWAKE_STATELESS_RESTORE_FROM_SQL = """
+  FROM threads t
+  CROSS JOIN LATERAL (
+        SELECT o.*
+          FROM managed_repository_workspace_creation_reservations o
+         WHERE o.owner_kind = 'thread'
+           AND o.owner_id = t.id
+           AND o.scope = 'workspace_container'
+         ORDER BY o.reservation_generation DESC
+         LIMIT 1
+       ) r"""
+
+_AWAKE_STATELESS_RESTORE_WHERE_SQL = """
+ WHERE t.execution_lane = 'stateless'
+   AND t.status IN ('created', 'active', 'awaiting_user')
+   AND jsonb_typeof(t.metadata) = 'object'
+   AND NOT (t.metadata ?| ARRAY['_stateless_workspace_retirement_pending',
+                                '_stateless_claim_retirement',
+                                '_stateless_claim_loss_hold',
+                                '_stateless_claim_losses'])
+   AND COALESCE(t.metadata -> 'protected_cloud', 'false'::jsonb) = 'false'::jsonb
+   AND (t.metadata #> '{workspace_container,provisioner}') = '"k8s"'::jsonb
+   AND (t.metadata #> '{workspace_container,_snapshot_restore_required}')
+         = 'true'::jsonb
+   AND (t.metadata #> '{workspace_container,_runtime_creation,generation}')
+         = to_jsonb(t.runtime_generation::text)
+   AND (t.metadata #> '{workspace_container,_runtime_creation,mode}')
+         = '"restore"'::jsonb
+   AND r.operation_kind = 'restore'
+   AND r.thread_runtime_generation = t.runtime_generation"""
+
+# The newest cleanup record of the latest reservation's Pod, and whether it
+# is that Pod's given-back deletion of the thread's generation. (The shape's
+# own subqueries name their tables r and z; inside them those are theirs.)
+_RESTORE_POD_NEWEST_CLEANUP_SQL = (
+    """
+  CROSS JOIN LATERAL (
+        SELECT i.settled_at,
+               ("""
+    + given_back_restore_pod_deletion_sql("t.id")
+    + """
+                AND i.thread_runtime_generation = t.runtime_generation)
+                 AS given_back
+          FROM managed_repository_workspace_cleanup_intents i
+         WHERE i.owner_kind = 'thread'
+           AND i.owner_id = t.id
+           AND i.scope = 'workspace_container'
+           AND i.runtime_incarnation = r.runtime_incarnation
+         ORDER BY i.intent_generation DESC
+         LIMIT 1
+       ) b"""
+)
+
+_OVERDUE_STATELESS_RESTORE_SESSIONS_SQL = (
+    """
+SELECT due.thread_id::text AS thread_id
+  FROM (
+SELECT t.id AS thread_id,
+       """
+    + restore_start_clock_sql("r")
+    + """ + make_interval(secs => $1) AS due_at"""
+    + _AWAKE_STATELESS_RESTORE_FROM_SQL
+    + _AWAKE_STATELESS_RESTORE_WHERE_SQL
+    + """
+   AND jsonb_typeof(t.metadata #> '{workspace_container,_runtime_incarnation}')
+         = 'string'
+   AND r.settled_at IS NULL
+   AND r.phase = 'runtime_bound'
+   AND r.runtime_incarnation::text
+         = (t.metadata #>> '{workspace_container,_runtime_incarnation}')
+   AND r.external_mutation_started_at IS NOT NULL
+   AND now() >= """
+    + restore_start_clock_sql("r")
+    + """ + make_interval(secs => $1)
+ UNION ALL
+SELECT t.id AS thread_id, b.settled_at AS due_at"""
+    + _AWAKE_STATELESS_RESTORE_FROM_SQL
+    + _RESTORE_POD_NEWEST_CLEANUP_SQL
+    + _AWAKE_STATELESS_RESTORE_WHERE_SQL
+    + """
+   AND (t.metadata #> '{workspace_container,status}') = '"deleted"'::jsonb
+   AND COALESCE(t.metadata #> '{workspace_container,_runtime_incarnation}',
+                'null'::jsonb) = 'null'::jsonb
+   AND ((t.metadata #> '{workspace_container,_runtime_creation,attempted}')
+          = 'true'::jsonb
+        OR (t.metadata #>> '{workspace_container,_runtime_creation,replaces_uid}')
+          = r.runtime_incarnation::text)
+   AND (t.metadata #>> '{workspace_container,_creation_reservation_id}')
+         = r.id::text
+   AND r.runtime_incarnation IS NOT NULL
+   AND r.settled_at IS NOT NULL
+   AND r.phase = 'aborted'
+   AND r.result_kind = 'aborted'
+   AND r.cancel_target_disposition = 'deleted'
+   AND r.cancel_resource_policy = 'preserve'
+   AND r.cancel_snapshot_restore_required IS TRUE
+   AND b.given_back IS TRUE
+   AND NOT EXISTS (
+         SELECT 1
+           FROM managed_repository_workspace_creation_reservations u
+          WHERE u.owner_kind = 'thread'
+            AND u.owner_id = t.id
+            AND u.scope = 'workspace_container'
+            AND u.settled_at IS NULL)
+   AND NOT EXISTS (
+         SELECT 1
+           FROM managed_repository_workspace_cleanup_intents u
+          WHERE u.owner_kind = 'thread'
+            AND u.owner_id = t.id
+            AND u.scope = 'workspace_container'
+            AND u.settled_at IS NULL)
+       ) due
+ ORDER BY due.due_at DESC, due.thread_id
+ LIMIT $2
+"""
+)
+
+
+async def overdue_stateless_restore_session_ids(
+    conn, *, limit: int, deadline_seconds: int
+) -> list[str]:
+    """The awake stateless Sessions whose restore Pod did not become ready
+    within ``deadline_seconds``, or whose give-back's retirement of that Pod
+    settled and nothing completed the give-back, the one due most recently
+    first, at most ``limit``.
+
+    One read-only query (:data:`_OVERDUE_STATELESS_RESTORE_SESSIONS_SQL`),
+    which reads the deadline's clock as ``restore_start_overdue`` does. A
+    candidate list only: the give-back decides under its own locks.
+    """
+    if limit <= 0:
+        return []
+    return [
+        str(row["thread_id"])
+        for row in await conn.fetch(
+            _OVERDUE_STATELESS_RESTORE_SESSIONS_SQL, int(deadline_seconds), int(limit)
+        )
+    ]
+
+
+async def _drive_overdue_stateless_restores(
+    dependencies: SessionAttentionDependencies,
+    *,
+    limit: int,
+) -> int:
+    """Schedule the workspace ensure of every woken Session whose restore Pod
+    did not become ready within the restore start deadline, or whose
+    give-back's retirement of that Pod settled outside the give-back's pass.
+
+    Nothing else runs that ensure once the person stopped writing; its
+    give-back deletes the Pod (or finds it deleted) and asks for a new one.
+    At most ``limit``, the one due most recently first. The
+    scheduler is single flight and returns at once: this never waits for an
+    ensure. Returns how many were scheduled. Never raises: a failure is logged
+    once for the pass.
+    """
+    schedule = getattr(dependencies, "schedule_stateless_workspace_ensure", None)
+    if schedule is None or limit <= 0:
+        return 0
+    scheduled = 0
+    try:
+        async with dependencies.store.acquire() as conn:
+            thread_ids = await overdue_stateless_restore_session_ids(
+                conn,
+                limit=limit,
+                deadline_seconds=container_restore_start_deadline_seconds(),
+            )
+        for thread_id in thread_ids:
+            schedule(thread_id)
+            scheduled += 1
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning(
+            "Sessions whose restore Pod did not start in time could not be read: %s",
+            exc,
+        )
+    return scheduled
 
 
 async def attention_sleep_sweeper(
@@ -1130,9 +1367,17 @@ async def attention_sleep_sweeper(
         )
         # Woken Sessions whose restore Pod the cluster refused: their ensure is
         # scheduled again once the refusal's pause has passed, whatever the
-        # idle release's switch says. Neither step raises, so neither skips
-        # the other.
-        await _drive_refused_stateless_restores(dependencies)
+        # idle release's switch says. Then, sharing that per-pass limit, woken
+        # Sessions whose restore Pod did not start in time, or whose
+        # give-back's retirement of that Pod settled outside its pass, the
+        # one due most recently first. No step raises, so none skips another.
+        restore_limit = container_idle_release_max_per_tick()
+        refused_restores = await _drive_refused_stateless_restores(
+            dependencies, limit=restore_limit
+        )
+        await _drive_overdue_stateless_restores(
+            dependencies, limit=restore_limit - refused_restores
+        )
 
         try:
             await asyncio.wait_for(shutdown_event.wait(), timeout=float(interval_s))
@@ -1152,6 +1397,7 @@ __all__ = [
     "attention_sleep_sweeper",
     "due_idle_release_session_ids",
     "due_idle_release_sessions",
+    "overdue_stateless_restore_session_ids",
     "refused_stateless_restore_session_ids",
     "thread_permission_notify_sweeper",
     "wake_after_permission_decision",

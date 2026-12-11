@@ -1,5 +1,5 @@
-"""The built ``srw`` binary against the real manifest, identity, version and
-run record routes.
+"""The built ``srw`` binary against the real manifest, identity, version, run
+record and legion routes.
 
 The Go client is written against an API without typed responses, so nothing
 but a real request shows when the two drift apart. These cases run the binary
@@ -423,3 +423,112 @@ def test_record_exports_a_project(srw, installation, user, tmp_path):
     again = srw(token, "record", "--project", project, "--dir", str(directory))
     assert again.code == 0, again.err
     assert "is complete: 2 run records" in again.err
+
+
+# --- The legion --------------------------------------------------------------
+
+
+def legion_scene(installation, user: str) -> dict[str, str]:
+    """A project the user owns with a working and a queued job on a catalogue
+    model with the admin's own colour, and a queued job in no project."""
+
+    async def seed():
+        db = installation.db
+        suffix = uuid4().hex[:6]
+        model = f"wire-model-{suffix}"
+        await db.execute(
+            "INSERT INTO models (provider_kind, provider_ref, model_id, "
+            "display_label, capabilities, family, color) VALUES ('system', "
+            "'openrouter', $1, 'Wire Model', ARRAY['chat'], 'default', '#3b82f6')",
+            model,
+        )
+        name = f"legion-{suffix}"
+        project = await db.fetchval(
+            "INSERT INTO projects (name) VALUES ($1) RETURNING id", name
+        )
+        await db.execute(
+            "INSERT INTO project_members (project_id, user_id, role) "
+            "VALUES ($1, $2::uuid, 'owner')",
+            project,
+            user,
+        )
+        scene = {"project": str(project), "name": name, "model": model}
+        for key, status, project_id in (
+            ("working", "processing", project),
+            ("queued", "created", project),
+            ("loose", "created", None),
+        ):
+            scene[key] = str(
+                await db.fetchval(
+                    "INSERT INTO jobs (description, status, user_id, project_id, "
+                    "config_name, resolved_config) VALUES ($1, $2, $3::uuid, $4, "
+                    "'worker_base', $5::jsonb) RETURNING id",
+                    f"Legion {key}",
+                    status,
+                    user,
+                    project_id,
+                    json.dumps({"agent": {"llm": {"model": model}}}),
+                )
+            )
+        return scene
+
+    return installation.run(seed())
+
+
+def legion_unit_ids(document: dict) -> set[str]:
+    return {unit["id"] for frame in document["centuries"] for unit in frame["units"]}
+
+
+def test_legion_draws_the_real_read(srw, installation, user):
+    token = installation.token(user, *READ)
+    scene = legion_scene(installation, user)
+
+    # -o json is the read the API serves (generated_at is the clock's).
+    printed = srw(token, "legion", "-o", "json")
+    assert printed.code == 0, printed.err
+    document = json.loads(printed.out)
+    body, _headers = served(installation, token, "/api/me/legion")
+    expected = json.loads(body)
+    assert {**document, "generated_at": None} == {**expected, "generated_at": None}
+    assert document["view"] == "mine"
+    assert legion_unit_ids(document) == {
+        scene["working"],
+        scene["queued"],
+        scene["loose"],
+    }
+    assert document["models"][scene["model"]]["color"]["custom"] == "#3b82f6"
+
+    # The grid in a pipe: letters, the legend under it, the frames by name
+    # and "No project" last. The working job is ringed: upper case.
+    grid = srw(token, "legion")
+    assert grid.code == 0, grid.err
+    assert "\x1b[" not in grid.out
+    lines = grid.out.splitlines()
+    assert lines[lines.index(scene["name"]) + 1] == "A a"
+    assert lines[lines.index("No project") + 1] == "a"
+    assert "a Wire Model" in grid.out
+    assert "Upper case: working, or waiting for you" in grid.out
+    assert lines[lines.index("Units by state") + 2].split() == ["working", "1"]
+
+    # The route needs jobs:read.
+    refused = srw(installation.token(user, "memory:read"), "legion")
+    assert refused.code == 3
+    assert "requires jobs:read" in refused.err
+
+
+def test_legion_mine_narrows_an_admin_to_a_members_view(srw, installation, user):
+    scene = legion_scene(installation, user)
+    admin = installation.token(
+        installation.user(admin=True, name="Legion admin"), "admin"
+    )
+    everyone = srw(admin, "legion", "-o", "json")
+    assert everyone.code == 0, everyone.err
+    document = json.loads(everyone.out)
+    assert document["view"] == "all"
+    assert scene["working"] in legion_unit_ids(document)
+
+    mine = srw(admin, "legion", "--mine", "-o", "json")
+    assert mine.code == 0, mine.err
+    document = json.loads(mine.out)
+    assert document["view"] == "mine"
+    assert scene["working"] not in legion_unit_ids(document)

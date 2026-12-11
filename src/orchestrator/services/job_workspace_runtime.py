@@ -305,6 +305,10 @@ def resume_missing_workspace(
         return None
     if contract.assigned_backend in LITE_BACKENDS:
         return None
+    # DEPRECATED (2026-12-01, owner decision 3): restoring a workspace from
+    # Git. The S3 snapshot is the primary way a workspace is saved and
+    # restored; this path stays until Git restore is reviewed again. See
+    # knowledge-base/knowledge/features/workspace_snapshot_release_and_restore.md.
     decision = resolve_workspace_runtime(job, vm_mode=dependencies.vm_mode())
     return None if decision.ready else contract.assigned_backend
 

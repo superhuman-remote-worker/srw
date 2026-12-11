@@ -691,7 +691,9 @@ async def test_the_list_leaks_no_record_and_nothing_the_view_read(wire, list_sto
         NOTICE_ID,
         "snapshot store unavailable",
         "idle_release",
-        "workspace_restore",
+        # The record's key; the public workspace_restored_from and
+        # workspace_restored_at begin with the same letters.
+        '"workspace_restore"',
         "workspace_container",
         "_runtime_incarnation",
         "_snapshot_restore_required",

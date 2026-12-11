@@ -11,6 +11,7 @@ DEFAULT_WAIT_MINUTES = 15
 DEFAULT_MAX_PER_TICK = 3
 DEFAULT_RESTORE_MAX_ATTEMPTS = 5
 DEFAULT_RELEASE_MAX_FAILURES = 5
+DEFAULT_RESTORE_START_DEADLINE_SECONDS = 900
 # Ten years. A larger wait would overflow where it becomes a duration.
 CONTAINER_IDLE_WAIT_MAX_MINUTES = 5_256_000
 
@@ -60,4 +61,21 @@ def container_idle_release_max_failures() -> int:
     of no return before the release is held (tried once per wait period)."""
     return _int_at_least(
         "CONTAINER_IDLE_RELEASE_MAX_FAILURES", DEFAULT_RELEASE_MAX_FAILURES
+    )
+
+
+def container_restore_start_deadline_seconds() -> int:
+    """How long a restored workspace's new Pod may take to become ready,
+    counted from the latest of its restore reservation's first write, the
+    issue of its Pod's creation and its settlement, in the database's time.
+
+    ``CONTAINER_RESTORE_START_DEADLINE_SECONDS``: 900 when unset; a value
+    below 180 (the creation's own 120-second wait for a Ready Pod and its
+    30-second SSH check fit under it) or one that cannot be read gives 900.
+    Read whether or not idle release is on: every restore has a deadline.
+    """
+    return _int_at_least(
+        "CONTAINER_RESTORE_START_DEADLINE_SECONDS",
+        DEFAULT_RESTORE_START_DEADLINE_SECONDS,
+        floor=180,
     )

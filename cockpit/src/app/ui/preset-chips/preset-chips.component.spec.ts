@@ -36,7 +36,7 @@ const TOKENS: PresetOption[] = [
   {value: '1048576', label: '1M', hint: '1,048,576'},
 ];
 
-type SeedableInput = 'options' | 'value' | 'emptyLabel' | 'emptyHint' | 'disabled' | 'ariaLabel';
+type SeedableInput = 'options' | 'value' | 'emptyLabel' | 'emptyHint' | 'emptySwatch' | 'disabled' | 'ariaLabel';
 
 interface Harness {
   fixture: ComponentFixture<AppPresetChipsComponent>;
@@ -53,7 +53,16 @@ function render(inputs: Partial<Record<SeedableInput, unknown>> = {}): Harness {
   TestBed.overrideComponent(AppPresetChipsComponent, {set: {imports: [StubChip], styleUrl: undefined}});
   const fixture = TestBed.createComponent(AppPresetChipsComponent);
   const component = fixture.componentInstance as unknown as Record<SeedableInput, WritableSignal<unknown>>;
-  const seeded = {options: TOKENS, value: '', emptyLabel: '', emptyHint: '', disabled: false, ariaLabel: '', ...inputs};
+  const seeded = {
+    options: TOKENS,
+    value: '',
+    emptyLabel: '',
+    emptyHint: '',
+    emptySwatch: '',
+    disabled: false,
+    ariaLabel: '',
+    ...inputs,
+  };
   for (const [key, value] of Object.entries(seeded)) component[key as SeedableInput] = signal(value);
 
   const picked: string[] = [];
@@ -123,6 +132,23 @@ describe('AppPresetChipsComponent', () => {
     expect(pressed(h)).toEqual(['64k']);
     buttons(h)[0].click();
     expect(h.picked).toEqual(['']);
+  });
+
+  it("draws a colour preset's swatch before its label, hidden from assistive technology", () => {
+    const h = render({
+      options: [
+        {value: 'copper', label: 'Copper', swatch: 'var(--model-copper)'},
+        {value: 'plain', label: 'Plain'},
+      ],
+      emptyLabel: 'Default (Anthropic)',
+      emptySwatch: 'var(--model-copper)',
+    });
+    const swatches = buttons(h).map((b) => b.querySelector<HTMLElement>('.swatch'));
+    expect(swatches[0]?.style.background).toBe('var(--model-copper)');
+    expect(swatches[1]?.style.background).toBe('var(--model-copper)');
+    expect(swatches[1]?.getAttribute('aria-hidden')).toBe('true');
+    expect(swatches[2]).toBeNull();
+    expect(labels(h)).toEqual(['Default (Anthropic)', 'Copper', 'Plain']);
   });
 
   it('disables every chip and reports nothing while disabled', () => {

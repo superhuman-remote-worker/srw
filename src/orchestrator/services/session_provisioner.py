@@ -48,6 +48,10 @@ from shared.backend_kinds import LITE_BACKENDS, VM_BACKENDS
 
 logger = logging.getLogger(__name__)
 
+#: In :func:`_stateless_creation_arguments`' answer: the restore's new Pod was
+#: given back and the creation reset, so the caller reads the record again.
+_RESTORE_POD_GIVEN_BACK = "_restore_pod_given_back"
+
 
 def _thread_metadata(thread: dict) -> dict:
     md = thread.get("metadata") or {}
@@ -82,13 +86,18 @@ async def ensure_session_workspace(
     _workspace_lifecycle_lock_held: bool = False,
     expected_runtime_generation: str | None = None,
     _pinned_runtime_lock_held: bool = False,
+    _restore_pod_given_back: bool = False,
 ) -> Optional[EnsureResult]:
     """Idempotently drive a session's *container* workspace toward ready.
 
     Returns None when there is nothing for this function to provision: the thread
     is gone or ended, or its tier owns no workspace container — ``virtual``/
     ``none`` (no workspace pod at all) and ``vm`` (the workspace is the VM in
-    ``metadata.vm``). Only container-backed tiers reach ``ensure_workspace``."""
+    ``metadata.vm``). Only container-backed tiers reach ``ensure_workspace``.
+
+    A restore Pod given back in this pass (it did not start in time, or
+    stopped before it was ready) is followed by one re-entry with the lock
+    still held, which reads the reset record and asks for a new Pod."""
     thread = await db.get_thread(thread_id)
     if not thread or thread.get("status") == "ended":
         return None
@@ -247,6 +256,32 @@ async def ensure_session_workspace(
                 _workspace_lifecycle_lock_held=True,
             )
 
+    creation_arguments = await _stateless_creation_arguments(
+        thread_id,
+        db=db,
+        workspace_context=workspace_context,
+        requires_runtime_attestation=requires_runtime_attestation,
+        lifecycle_lock_held=_workspace_lifecycle_lock_held,
+        provisioner=provisioner,
+    )
+    if creation_arguments.pop(_RESTORE_POD_GIVEN_BACK, False):
+        if _restore_pod_given_back:
+            # One give-back per pass; the next pass goes on.
+            return EnsureResult(EnsureOutcome.PENDING, status=_ws_status(thread))
+        # The restore Pod was given back and the creation reset: read the
+        # record again, with the lock still held, so this pass asks for the
+        # new Pod.
+        return await ensure_session_workspace(
+            thread_id,
+            db=db,
+            provisioner=provisioner,
+            suspension=suspension,
+            _workspace_lifecycle_lock_held=_workspace_lifecycle_lock_held,
+            expected_runtime_generation=expected_runtime_generation,
+            _pinned_runtime_lock_held=_pinned_runtime_lock_held,
+            _restore_pod_given_back=True,
+        )
+
     result = await ensure_workspace(
         WorkspaceOwner.session(thread_id),
         provisioner=provisioner,
@@ -270,14 +305,7 @@ async def ensure_session_workspace(
         snapshot_restore_marker_present=(
             WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY in workspace_context
         ),
-        **await _stateless_creation_arguments(
-            thread_id,
-            db=db,
-            workspace_context=workspace_context,
-            requires_runtime_attestation=requires_runtime_attestation,
-            lifecycle_lock_held=_workspace_lifecycle_lock_held,
-            provisioner=provisioner,
-        ),
+        **creation_arguments,
         pinned_runtime_lock_held=_pinned_runtime_lock_held,
     )
 
@@ -333,9 +361,13 @@ async def _stateless_creation_arguments(
     persisted before Kubernetes actuation.  This helper reports whether it is
     still unattempted; the provisioner performs the durable false-to-true CAS
     immediately before the sole Pod-create call.  An attempted marker is
-    read/adopt-only on every later retry, with one exception: a restore
+    read/adopt-only on every later retry, with two exceptions: a restore
     whose Pod the cluster definitely refused is given back by the
-    provisioner once the refusal's pause has passed, and is created again.
+    provisioner once the refusal's pause has passed, and is created again;
+    and a restore whose new Pod did not become ready within the restore start
+    deadline, or stopped before it was ready, is given back once that Pod is
+    retired (the answer then carries :data:`_RESTORE_POD_GIVEN_BACK`, and the
+    caller reads the reset record again before it creates).
     """
 
     if not requires_runtime_attestation:
@@ -412,6 +444,30 @@ async def _stateless_creation_arguments(
             if answer == "waiting":
                 # The cluster refused this restore's Pod: wait out the
                 # refusal's pause without creating or logging on each poll.
+                return {"stateless_creation_refused": True}
+    if marker.get("mode") == "restore":
+        # A restore's new Pod that did not become ready within the restore
+        # start deadline, or stopped before it was ready: published (its
+        # record names it) or, once its retirement settled, no longer named
+        # by the record (the database names it then).
+        give_back_unstarted = getattr(
+            provisioner, "give_back_unstarted_stateless_restore", None
+        )
+        if callable(give_back_unstarted):
+            answer = await give_back_unstarted(
+                WorkspaceOwner.session(thread_id),
+                generation=generation,
+                runtime_incarnation=(
+                    plan.get("runtime_incarnation")
+                    if plan.get("state") == "runtime"
+                    else None
+                ),
+            )
+            if answer == "given_back":
+                return {_RESTORE_POD_GIVEN_BACK: True}
+            if answer == "waiting":
+                # Its retirement is in flight: nothing re-arms or creates
+                # over that Pod until it settles.
                 return {"stateless_creation_refused": True}
     return {
         "stateless_creation_generation": generation,

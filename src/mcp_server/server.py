@@ -1486,14 +1486,14 @@ async def get_knowledge_note(project_id: str, note_id: str) -> str:
     """Get a single knowledge note with full content and relationships.
 
     Returns the complete note including content, metadata, tags, keywords,
-    confidence score, and Neo4j graph relationships.
+    confidence score, and the notes it links to or is linked from.
 
     Args:
         project_id: Project UUID
         note_id: Note ID
 
     Returns:
-        Full note detail with content and relationships
+        Full note detail with content and linked notes
     """
     client = _get_client()
     data = await client.get_knowledge_note(project_id, note_id)

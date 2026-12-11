@@ -206,6 +206,18 @@ def test_the_refusal_reason_is_the_status_message():
     assert admission_refusal_reason(TimeoutError()) == ""
 
 
+def test_a_lone_surrogate_in_the_refusal_reason_becomes_a_space():
+    """A ``\\udXXX`` escape in the cluster's JSON is a lone surrogate, which
+    the database's UTF-8 encode refuses: the whole record write would fail."""
+    escaped = ApiException(status=403, reason="Forbidden")
+    escaped.body = b'{"kind": "Status", "code": 403, "message": "quota \\ud800 used"}'
+
+    reason = admission_refusal_reason(escaped)
+
+    assert reason == "quota   used"
+    assert reason.encode("utf-8") == b"quota   used"
+
+
 def test_the_pause_doubles_to_five_minutes():
     assert [restore_refusal_pause_seconds(n) for n in range(7)] == [
         15,
@@ -368,6 +380,51 @@ async def test_a_diagnostic_needs_a_current_reservation_and_never_raises(
         strict_stateless=False,
     )
     provisioner._set_context.assert_not_awaited()
+
+
+class _RefusalRecordDB:
+    """Answers the refusal write as the database would: True when it wrote."""
+
+    def __init__(self, answer):
+        self.answer = answer
+        self.calls = []
+
+    async def record_refused_workspace_creation_pod_effect(self, owner_id, **kwargs):
+        self.calls.append((owner_id, kwargs))
+        if isinstance(self.answer, BaseException):
+            raise self.answer
+        return self.answer
+
+
+_SESSION_RESTORE = {
+    "reservation_generation": 3,
+    "claimed_by": "creator",
+    "claim_token": 7,
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("answer", "error", "recorded"),
+    [
+        (True, refused._refusal, True),
+        # The write matched nothing: for example the Pod is already bound.
+        (False, refused._refusal, False),
+        (RuntimeError("database unavailable"), refused._refusal, False),
+        (True, lambda: ApiException(status=403, reason="Forbidden"), False),
+        (True, lambda: TimeoutError("no answer"), False),
+    ],
+    ids=["recorded", "matched-nothing", "write-failed", "no-status-body", "timeout"],
+)
+async def test_the_refusal_record_says_whether_it_recorded(answer, error, recorded):
+    provisioner = ContainerProvisioner()
+    provisioner._db = _RefusalRecordDB(answer)
+    owner = WorkspaceOwner.session("66666666-7777-4888-8999-aaaaaaaaaaaa")
+
+    assert (
+        await provisioner._record_refused_pod_create(owner, _SESSION_RESTORE, error())
+        is recorded
+    )
 
 
 def failing_pull(body):

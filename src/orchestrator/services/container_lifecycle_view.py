@@ -25,6 +25,7 @@ from orchestrator.services.job_workspace_restore_record import (
     RESTORE_KEY,
     RESTORE_POD_FAILED_TO_START,
     RESTORE_POD_NOT_CREATED,
+    RESTORE_POD_START_TIMED_OUT,
     RESTORE_STORE_UNAVAILABLE,
     WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY,
 )
@@ -39,7 +40,9 @@ _TERMINAL_JOB_STATUSES = frozenset({"completed", "failed", "cancelled"})
 _WAKING_STATUSES = frozenset({"ready", "restoring", "created", "creating", "pending"})
 # Statuses the wake holds a job for without the marker, and cannot restore.
 _STUCK_WITHOUT_MARKER = frozenset({"suspended", "restoring"})
-_START_FAILED_ERRORS = frozenset({RESTORE_POD_NOT_CREATED, RESTORE_POD_FAILED_TO_START})
+_START_FAILED_ERRORS = frozenset(
+    {RESTORE_POD_NOT_CREATED, RESTORE_POD_FAILED_TO_START, RESTORE_POD_START_TIMED_OUT}
+)
 
 
 def container_job_lifecycle_view(

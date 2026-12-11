@@ -687,13 +687,6 @@ spec:
                 configMapKeyRef:
                   name: {{ include "srw.configMapName" . }}
                   key: WORKSPACE_REATTACH_FRESH_FALLBACK
-            # Reclaim-on-idle (Task 7): the orchestrator runs
-            # suspend_thread_workspace, so it must see this flag too.
-            - name: WORKSPACE_RECLAIM_ON_IDLE
-              valueFrom:
-                configMapKeyRef:
-                  name: {{ include "srw.configMapName" . }}
-                  key: WORKSPACE_RECLAIM_ON_IDLE
             # The lifecycle reaper releases idle job workspace Pods.
             - name: WORKSPACE_IDLE_POD_RELEASE_SECONDS
               valueFrom:
@@ -715,6 +708,11 @@ spec:
                 configMapKeyRef:
                   name: {{ include "srw.configMapName" . }}
                   key: CONTAINER_IDLE_RELEASE_MAX_FAILURES
+            - name: CONTAINER_RESTORE_START_DEADLINE_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "srw.configMapName" . }}
+                  key: CONTAINER_RESTORE_START_DEADLINE_SECONDS
             - name: SNAPSHOT_TMPDIR
               valueFrom:
                 configMapKeyRef:
@@ -1000,9 +998,9 @@ spec:
             # Neo4j knowledge graph (optional, databases.neo4j.enabled). This
             # Deployment does not envFrom the shared ConfigMap, so without these
             # the agents' NEO4J_URL never reached the orchestrator and its graph
-            # leg (note relationships, the update and delete projection, the
-            # knowledge export) never ran. KnowledgeGraphHandle and
-            # init.get_neo4j_config read exactly these three names. The URL is
+            # leg (the update and delete projection, the knowledge export) never
+            # ran. KnowledgeGraphHandle and init.get_neo4j_config read exactly
+            # these three names. The URL is
             # the agents' one (srw.neo4jUrl: the bundled Service, or
             # databases.neo4j.externalUrl when internal=false); the credentials
             # are the Secret keys the bundled server and the agents use, optional

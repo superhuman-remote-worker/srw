@@ -404,6 +404,7 @@ class TestAutomationFireOnAnArchivedProject:
             gitea_client=MagicMock(),
             main_cloud_router=MagicMock(),
             trigger_dispatch=MagicMock(),
+            project_job=MagicMock(),
         )
 
         with (

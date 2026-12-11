@@ -216,6 +216,9 @@ export interface IdeSessionStatus {
   code_server_url?: string | null;
   access_lease_id?: string;
   workspace_lifecycle?: WorkspaceLifecycleView | null;
+  /** The IDE was opened from the Git repository: files that were never
+   *  committed are missing. */
+  git_fallback?: boolean;
     gitea_url?: string | null;
   snapshot_type?: string;
   estimated_seconds?: number;

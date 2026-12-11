@@ -24,7 +24,7 @@ import threading
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from botocore.exceptions import ClientError, EndpointConnectionError, ReadTimeoutError
@@ -33,6 +33,9 @@ from kubernetes.client.exceptions import ApiException
 from orchestrator.services import thread_retirement
 from orchestrator.services import workspace_suspension as suspension_module
 from orchestrator.services.container_idle_release import ReleaseOutcome
+from orchestrator.services.container_idle_settings import (
+    container_restore_start_deadline_seconds,
+)
 from orchestrator.services.container_provisioner import WorkspaceImagePullError
 from orchestrator.services.job_workspace_restore_record import reset_restore_hold
 from orchestrator.services.job_workspace_wake import WakeResult, WakeState
@@ -73,6 +76,7 @@ db = _db_fixture
 NOT_CREATED = "workspace pod was not created"
 FAILED_TO_START = "workspace pod failed to start"
 STORE_UNAVAILABLE = "snapshot store unavailable"
+START_TIMED_OUT = "workspace pod did not start in time"
 
 
 # =============================================================================
@@ -300,6 +304,25 @@ async def cleanup_intents_of(db, w, runtime):
             UUID(runtime),
         )
     ]
+
+
+async def past_the_restore_start_deadline(db, w, runtime):
+    """The restore reservation that bound Pod ``runtime`` began its Kubernetes
+    writes, issued that Pod's creation and was settled on that Pod, one
+    restore start deadline ago, in the database's time."""
+    aged = await db.execute(
+        "UPDATE managed_repository_workspace_creation_reservations "
+        "SET external_mutation_started_at = now() - make_interval(secs => $3), "
+        "settled_at = now() - make_interval(secs => $3), "
+        "external_effects = jsonb_set(external_effects, '{pod,issued_at}', "
+        "to_jsonb(now() - make_interval(secs => $3))) "
+        "WHERE owner_kind='job' AND owner_id=$1 AND operation_kind='restore' "
+        "AND runtime_incarnation=$2",
+        w.job_id,
+        UUID(runtime),
+        container_restore_start_deadline_seconds(),
+    )
+    assert aged == "UPDATE 1"
 
 
 async def guard_is_free(db, w):
@@ -868,6 +891,7 @@ async def test_a_custom_image_that_cannot_be_pulled_is_counted_on_each_pass(
 ):
     monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "2")
     w = await released_job(db, monkeypatch)
+    pods_keep_their_finalizer(w)
     pods_start_as(w, "Pending")
     message = (
         "Workspace image registry.example/team/workspace:7 could not be "
@@ -910,16 +934,116 @@ async def test_a_custom_image_that_cannot_be_pulled_is_counted_on_each_pass(
     restore = row["context"]["workspace_restore"]
     assert (restore["attempts"], restore["held"]) == (2, True)
     assert restore["last_error"] == NOT_CREATED
-    assert row["context"]["workspace_container"]["error"] == message
     assert row["status"] == "pending_review"
     assert w.restore.created == [created]
     assert w.provisioner._core_api.create_namespaced_pod.call_count == 2
     assert waits == [created, created]
     assert extract.calls == []
-    # The same reservation, still open: each pass re-entered it.
-    [still_open] = await restore_reservations(db, w)
-    assert still_open["id"] == reservation["id"]
-    assert still_open["settled_at"] is None
+    # The same reservation: each pass re-entered it. The hold gave its Pod
+    # back, which cancelled it.
+    [given_back] = await restore_reservations(db, w)
+    assert given_back["id"] == reservation["id"]
+    assert given_back["cancel_requested_at"] is not None
+    assert w.restore.deleted == [created]
+    assert "pod" not in w.cluster.resources
+    workspace = row["context"]["workspace_container"]
+    assert (workspace["status"], workspace[MARKER]) == ("suspended", True)
+    assert workspace["_runtime_incarnation"] == created
+    # The give-back moves the record to `suspended` and leaves the pull
+    # failure's message on it.
+    assert workspace["error"] == message
+
+
+@pytest.mark.asyncio
+async def test_a_held_pull_failure_gives_its_pod_back(db, monkeypatch, caplog):
+    # A creation whose image cannot be pulled never settles: no restore work
+    # is ever claimed. At the hold its Pod is given back at once, and the
+    # cleanup cancels the creation's open reservation.
+    monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "2")
+    w = await released_job(db, monkeypatch)
+    pods_keep_their_finalizer(w)
+    start_running = pods_start_slowly(w, monkeypatch)
+    real_wait = w.provisioner._wait_for_ready
+    pulls = SimpleNamespace(fail=True)
+
+    async def wait_for_ready(pod_name, **kwargs):
+        if not pulls.fail:
+            return await real_wait(pod_name, **kwargs)
+        raise WorkspaceImagePullError("ErrImagePull (manifest unknown)")
+
+    monkeypatch.setattr(w.provisioner, "_wait_for_ready", wait_for_ready)
+    extract = FakeExtract(db)
+    service = suspension_for(db, w, extract)
+
+    # Below the limit the Pod stays, bound to the open reservation.
+    assert await wake(db, w, service, inline=True) == WakeResult(WakeState.WAKING)
+    [pulling] = w.restore.created
+    [reservation] = await restore_reservations(db, w)
+    assert (reservation["settled_at"], reservation["cancel_requested_at"]) == (
+        None,
+        None,
+    )
+    assert str(reservation["runtime_incarnation"]) == pulling
+    assert w.restore.deleted == []
+    assert await cleanup_intents_of(db, w, pulling) == []
+
+    assert await wake(db, w, service, inline=True) == WakeResult(
+        WakeState.HELD, NOT_CREATED
+    )
+
+    restore = await restore_record(db, w)
+    assert (restore["attempts"], restore["held"]) == (2, True)
+    # Deleted with its own UID as the precondition (the fake asserts it),
+    # gone once its finalizer was released.
+    assert w.restore.deleted == [pulling]
+    assert "pod" not in w.cluster.resources
+    workspace = (await context_of(db, w))["workspace_container"]
+    assert (workspace["status"], workspace[MARKER]) == ("suspended", True)
+    assert workspace["_runtime_incarnation"] == pulling
+    # The record keeps the pull failure's message; the job's view of the
+    # hold says why from the restore record's `last_error`.
+    assert workspace["error"] == "ErrImagePull (manifest unknown)"
+    [retirement] = await cleanup_intents_of(db, w, pulling)
+    assert (retirement["target_disposition"], retirement["result_kind"]) == (
+        "suspended",
+        "settled",
+    )
+    assert retirement["snapshot_restore_required"] is True
+    [cancelled] = await restore_reservations(db, w)
+    assert cancelled["id"] == reservation["id"]
+    assert cancelled["cancel_requested_at"] is not None
+    assert cancelled["restore_work_claimed_by"] is None
+    assert extract.calls == []
+    assert (await job_row(db, w.job_id))["status"] == "pending_review"
+
+    # Pulls work again: a retry of the held restore starts from the
+    # given-back Pod's suspension and restores into a new Pod. The cancelled
+    # reservation cannot be followed back to the release, so it has no
+    # expected checksum, and says so.
+    pulls.fail = False
+    start_running()
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=suspension_module.__name__):
+        assert await wake(db, w, service, retry_held=True, inline=True) == WakeResult(
+            WakeState.WAKING
+        )
+
+    [_, restored] = w.restore.created
+    workspace = (await context_of(db, w))["workspace_container"]
+    assert (workspace["status"], workspace[MARKER]) == ("ready", False)
+    # The new Pod's Ready write clears it.
+    assert workspace["error"] is None
+    assert workspace["_runtime_incarnation"] == restored != pulling
+    [call] = extract.calls
+    assert call["expected_checksum_sha256"] is None
+    assert [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == suspension_module.__name__ and r.levelno >= logging.WARNING
+    ] == [
+        f"The restore of job {w.job_id} cannot follow a cancelled restore back "
+        "to its released archive; it is restored without the release's checksum"
+    ]
 
 
 # =============================================================================
@@ -958,6 +1082,236 @@ async def test_a_slow_pod_is_not_a_failed_attempt(db, monkeypatch):
     assert_restored(await context_of(db, w), w)
     assert len(extract.calls) == 1
     assert w.restore.created == [created]
+
+
+@pytest.mark.asyncio
+async def test_the_restore_start_deadline_is_read_from_the_reservation_in_database_time(
+    db, monkeypatch
+):
+    monkeypatch.delenv("CONTAINER_RESTORE_START_DEADLINE_SECONDS", raising=False)
+    w = await released_job(db, monkeypatch)
+    pods_start_as(w, "Pending")
+    short_ready_wait(w, monkeypatch)
+    service = suspension_for(db, w, FakeExtract(db))
+    assert await service.restore_workspace(str(w.job_id)) is False
+    [reservation] = await restore_reservations(db, w)
+    [created] = w.restore.created
+    assert reservation["external_mutation_started_at"] is not None
+
+    async def overdue(owner_id=w.job_id, owner_kind="job", reservation_id=None):
+        return await db.restore_start_overdue(
+            str(owner_id),
+            owner_kind=owner_kind,
+            reservation_id=str(reservation_id or reservation["id"]),
+            deadline_seconds=900,
+        )
+
+    # Just started: within its deadline.
+    assert await overdue() is False
+    await past_the_restore_start_deadline(db, w, created)
+    assert await overdue() is True
+    # Another reservation, another owner, another kind of owner: unknown.
+    assert await overdue(reservation_id=uuid4()) is False
+    assert await overdue(owner_id=uuid4()) is False
+    assert await overdue(owner_kind="thread") is False
+    # A reservation of the same owner that is not a restore's: not asked about.
+    await set_operation_kind(db, reservation["id"], "create")
+    assert await overdue() is False
+    await set_operation_kind(db, reservation["id"], "restore")
+    assert await overdue() is True
+    # A reservation that never started its Kubernetes writes has no clock.
+    await db.execute(
+        "UPDATE managed_repository_workspace_creation_reservations "
+        "SET external_mutation_started_at = NULL WHERE id=$1",
+        reservation["id"],
+    )
+    assert await overdue() is False
+
+
+async def set_operation_kind(db, reservation_id, kind):
+    assert (
+        await db.execute(
+            "UPDATE managed_repository_workspace_creation_reservations "
+            "SET operation_kind=$2 WHERE id=$1",
+            reservation_id,
+            kind,
+        )
+        == "UPDATE 1"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_pod_created_late_in_a_re_entered_reservation_has_its_whole_deadline(
+    db, monkeypatch
+):
+    # A restore reservation whose Pod the cluster refused stays open and is
+    # re-entered; its Kubernetes writes may have begun long before the Pod
+    # that is finally created. That Pod's deadline counts from the record of
+    # its creation (the reservation settled on it), not from the first try.
+    monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "5")
+    monkeypatch.delenv("CONTAINER_RESTORE_START_DEADLINE_SECONDS", raising=False)
+    deadline = container_restore_start_deadline_seconds()
+    w = await released_job(db, monkeypatch)
+    pods_keep_their_finalizer(w)
+    refuse_pod_creations(w, times=1)
+    pods_start_as(w, "Pending")
+    short_ready_wait(w, monkeypatch)
+    extract = FakeExtract(db)
+    service = suspension_for(db, w, extract)
+
+    # The cluster refuses the first Pod: counted, the reservation stays open.
+    assert await service.restore_workspace(str(w.job_id)) is False
+    [reservation] = await restore_reservations(db, w)
+    assert reservation["settled_at"] is None
+    assert reservation["external_mutation_started_at"] is not None
+    # The refusals went on for a whole deadline.
+    await db.execute(
+        "UPDATE managed_repository_workspace_creation_reservations "
+        "SET external_mutation_started_at = now() - make_interval(secs => $2) "
+        "WHERE id=$1",
+        reservation["id"],
+        deadline,
+    )
+
+    # The next pass re-enters the reservation and the cluster accepts a Pod,
+    # which is still Pending: it is waited for, nothing more is counted.
+    assert await service.restore_workspace(str(w.job_id)) is False
+
+    [pending] = w.restore.created
+    [settled] = await restore_reservations(db, w)
+    assert settled["id"] == reservation["id"]
+    assert settled["settled_at"] is not None
+    assert str(settled["runtime_incarnation"]) == pending
+    assert (
+        await db.restore_start_overdue(
+            str(w.job_id),
+            owner_kind="job",
+            reservation_id=str(settled["id"]),
+            deadline_seconds=deadline,
+        )
+        is False
+    )
+    restore = await restore_record(db, w)
+    assert (restore["attempts"], restore["last_error"]) == (1, NOT_CREATED)
+    assert w.restore.deleted == []
+    workspace = (await context_of(db, w))["workspace_container"]
+    assert (workspace["status"], workspace["_runtime_incarnation"]) == (
+        "creating",
+        pending,
+    )
+
+    # Once the Pod's own record is a deadline old, it is counted and put back
+    # to sleep.
+    await past_the_restore_start_deadline(db, w, pending)
+    assert (
+        await db.restore_start_overdue(
+            str(w.job_id),
+            owner_kind="job",
+            reservation_id=str(settled["id"]),
+            deadline_seconds=deadline,
+        )
+        is True
+    )
+    await step_past_the_restore_backoff(db, w)
+    assert await service.restore_workspace(str(w.job_id)) is False
+
+    restore = await restore_record(db, w)
+    assert (restore["attempts"], restore["last_error"]) == (2, START_TIMED_OUT)
+    assert w.restore.deleted == [pending]
+    workspace = (await context_of(db, w))["workspace_container"]
+    assert (workspace["status"], workspace[MARKER]) == ("suspended", True)
+    assert extract.calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_restore_pod_that_does_not_start_by_its_deadline_is_counted_and_put_back_to_sleep(
+    db, monkeypatch
+):
+    monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "5")
+    monkeypatch.delenv("CONTAINER_RESTORE_START_DEADLINE_SECONDS", raising=False)
+    w = await released_job(db, monkeypatch)
+    pods_keep_their_finalizer(w)
+    start_running = pods_start_slowly(w, monkeypatch)
+    extract = FakeExtract(db)
+    service = suspension_for(db, w, extract)
+
+    # Before its deadline the Pending Pod is waited for: nothing is counted.
+    assert await service.restore_workspace(str(w.job_id)) is False
+    assert (await restore_record(db, w)).get("attempts", 0) == 0
+    [pending] = w.restore.created
+    await past_the_restore_start_deadline(db, w, pending)
+    await step_past_the_restore_backoff(db, w)
+
+    assert await service.restore_workspace(str(w.job_id)) is False
+
+    row = await job_row(db, w.job_id)
+    restore = row["context"]["workspace_restore"]
+    assert (restore["attempts"], restore["held"]) == (1, False)
+    assert restore["last_error"] == START_TIMED_OUT
+    workspace = row["context"]["workspace_container"]
+    assert (workspace["status"], workspace[MARKER]) == ("suspended", True)
+    assert workspace["_runtime_incarnation"] == pending
+    # Deleted with its own UID as the precondition (the fake asserts it),
+    # gone once its finalizer was released.
+    assert w.restore.deleted == [pending]
+    assert "pod" not in w.cluster.resources
+    [retirement] = await cleanup_intents_of(db, w, pending)
+    assert (retirement["target_disposition"], retirement["result_kind"]) == (
+        "suspended",
+        "settled",
+    )
+    assert retirement["snapshot_restore_required"] is True
+    assert (row["status"], row["assigned_agent_id"]) == ("pending_review", None)
+    assert extract.calls == []
+
+    # Pods start again: the next wake starts from the retired Pod's
+    # suspension and restores into a new Pod, still expecting the release's
+    # checksum.
+    start_running()
+    assert await wake(db, w, service, inline=True) == WakeResult(WakeState.WAKING)
+
+    workspace = (await context_of(db, w))["workspace_container"]
+    assert (workspace["status"], workspace[MARKER]) == ("ready", False)
+    [_, restored] = w.restore.created
+    assert workspace["_runtime_incarnation"] == restored != pending
+    [call] = extract.calls
+    assert call["expected_checksum_sha256"] == w.snapshots.checksums[0]
+    assert (await restore_record(db, w))["attempts"] == 0
+
+
+@pytest.mark.asyncio
+async def test_a_pod_that_never_starts_ends_in_a_hold_without_a_pod(db, monkeypatch):
+    monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "2")
+    monkeypatch.delenv("CONTAINER_RESTORE_START_DEADLINE_SECONDS", raising=False)
+    w = await released_job(db, monkeypatch)
+    pods_keep_their_finalizer(w)
+    pods_start_slowly(w, monkeypatch)
+    extract = FakeExtract(db)
+    service = suspension_for(db, w, extract)
+
+    for counted in (1, 2):
+        # A new Pod, Pending: waited for until its deadline, then counted and
+        # put back to sleep.
+        assert await service.restore_workspace(str(w.job_id)) is False
+        assert (await restore_record(db, w)).get("attempts", 0) == counted - 1
+        await past_the_restore_start_deadline(db, w, w.restore.created[-1])
+        await step_past_the_restore_backoff(db, w)
+        assert await service.restore_workspace(str(w.job_id)) is False
+
+    restore = await restore_record(db, w)
+    assert (restore["attempts"], restore["held"]) == (2, True)
+    assert restore["last_error"] == START_TIMED_OUT
+    workspace = (await context_of(db, w))["workspace_container"]
+    assert (workspace["status"], workspace[MARKER]) == ("suspended", True)
+    assert len(set(w.restore.created)) == 2
+    assert w.restore.deleted == w.restore.created
+    assert "pod" not in w.cluster.resources
+    # The hold starts no restore and asks for no Pod.
+    assert await wake(db, w, service, inline=True) == WakeResult(
+        WakeState.HELD, START_TIMED_OUT
+    )
+    assert len(w.restore.created) == 2
+    assert extract.calls == []
 
 
 @pytest.mark.asyncio

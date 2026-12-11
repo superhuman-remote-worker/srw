@@ -296,6 +296,10 @@ class TestClassifyRoute:
             ("GET", "/api/jobs/{job_id}/run-record", "jobs:read"),
             ("GET", "/api/persistent/threads/{thread_id}/run-record", "chat:read"),
             ("GET", "/api/projects/{project_id}/run-records", "jobs:read"),
+            # The legion read: a job reader's; its session units also need
+            # chat:read, which the read checks.
+            ("GET", "/api/me/legion", "jobs:read"),
+            ("GET", "/api/me/legionnaires", UNMAPPED),
             ("GET", "/api/jobsearch", UNMAPPED),
             ("GET", "/api/workspace-cache", "jobs:read"),
             ("GET", "/api/workspace/status", "admin"),

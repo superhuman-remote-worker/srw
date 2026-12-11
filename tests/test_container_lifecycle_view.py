@@ -217,6 +217,7 @@ def test_a_row_without_a_kubernetes_workspace_or_a_hold_never_resolves_a_contrac
         ("snapshot store unavailable", "snapshot_store_unavailable"),
         ("workspace pod was not created", "workspace_start_failed"),
         ("workspace pod failed to start", "workspace_start_failed"),
+        ("workspace pod did not start in time", "workspace_start_failed"),
         ("restore timed out", "restore_failed"),
         ("snapshot extraction failed on restore", "restore_failed"),
         ("no SSH host after provisioning for restore", "restore_failed"),

@@ -14,10 +14,10 @@
 
 [![SRW — A complete agent platform, under your control. Travertine banner with a three-pillar Roman temple.](docs/assets/readme-hero.png)](https://superhuman-remote-worker.com/)
 
-Superhuman Remote Worker (SRW) is a self-hosted agent platform for interactive
-assistance and autonomous work. Choose your models, tools and infrastructure,
-then combine three reusable building blocks to create agents that research,
-create and automate:
+Superhuman Remote Worker (SRW) is an open-source, self-hosted agent platform
+for interactive assistance and autonomous work, under the Apache License 2.0.
+Choose your models, tools and infrastructure, then combine three reusable
+building blocks to create agents that research, create and automate:
 
 - an **expert** — the harness image and its private settings. The included SRW
   harness supplies configurable prompts, models and tools;

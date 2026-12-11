@@ -113,6 +113,75 @@ class TestFormatKnowledgeNoteDetail:
         assert "Confidence:" not in out
 
 
+class TestFormatKnowledgeNoteDetailLinks:
+    def _detail(self, relationships, total=None):
+        data = TestFormatKnowledgeNoteDetail()._detail("high")
+        data["relationships"] = relationships
+        if total is not None:
+            data["relationships_total"] = total
+        return data
+
+    def test_links_are_printed_with_their_direction(self):
+        rels = [
+            {
+                "type": "references",
+                "direction": "outgoing",
+                "target": "b",
+                "target_title": "Bravo",
+                "target_type": "learning",
+            },
+            {
+                "type": "references",
+                "direction": "incoming",
+                "target": "c",
+                "target_title": "Charlie",
+                "target_type": "learning",
+            },
+            {
+                "type": "references",
+                "direction": "both",
+                "target": "d",
+                "target_title": "Delta",
+                "target_type": "learning",
+            },
+        ]
+        out = format_knowledge_note_detail(self._detail(rels, 3))
+        assert "--- Linked notes (3) ---" in out
+        assert "  → Bravo (b)" in out
+        assert "  ← Charlie (c)" in out
+        assert "  ↔ Delta (d)" in out
+
+    def test_an_entry_without_direction_is_printed(self):
+        rels = [{"type": "SUPPORTS", "target": "n2", "target_title": "T"}]
+        out = format_knowledge_note_detail(self._detail(rels))
+        assert "--- Linked notes (1) ---" in out
+        assert "  → T (n2)" in out
+
+    def test_an_entry_without_a_title_prints_its_id(self):
+        rels = [{"type": "references", "direction": "incoming", "target": "n2"}]
+        out = format_knowledge_note_detail(self._detail(rels))
+        assert "  ← n2 (n2)" in out
+
+    def test_only_twenty_are_printed_and_the_rest_counted(self):
+        rels = [
+            {
+                "type": "references",
+                "direction": "outgoing",
+                "target": f"t{i:02d}",
+                "target_title": f"T{i:02d}",
+            }
+            for i in range(30)
+        ]
+        out = format_knowledge_note_detail(self._detail(rels, 120))
+        assert sum(1 for line in out.splitlines() if line.startswith("  → ")) == 20
+        assert "--- Linked notes (120) ---" in out
+        assert "  ... and 100 more" in out
+
+    def test_no_links_no_section(self):
+        out = format_knowledge_note_detail(self._detail([], 0))
+        assert "Linked notes" not in out
+
+
 class TestFormatFrozenJob:
     @pytest.mark.parametrize(
         "confidence,expected",

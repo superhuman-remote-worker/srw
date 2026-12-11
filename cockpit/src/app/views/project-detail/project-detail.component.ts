@@ -1,4 +1,5 @@
 import {ChangeDetectionStrategy, Component, computed, DestroyRef, inject, OnDestroy, OnInit, signal} from '@angular/core';
+import {ProjectNamePipe} from '../../core/pipes/project-name.pipe';
 import {takeUntilDestroyed} from '@angular/core/rxjs-interop';
 import {forkJoin} from 'rxjs';
 import {ActivatedRoute, Router} from '@angular/router';
@@ -59,6 +60,7 @@ import {
     Job,
     KnowledgeNote,
     KnowledgeNoteDetail,
+    KnowledgeRelationship,
     KnowledgeSummary,
     NetworkTier,
     Project,
@@ -122,6 +124,7 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
   standalone: true,
   changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [
+    ProjectNamePipe,
     SidebarToggleComponent,
     TranslocoPipe,
     AppIconComponent,
@@ -169,10 +172,10 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
                 <!-- An archived project takes a status-only PATCH, so a rename
                      is refused whole. Do not offer the control at all rather
                      than let the title be typed into and then snap back. -->
-                <span class="page-title-static" [title]="proj.name">{{ proj.name }}</span>
+                <span class="page-title-static" [title]="proj.name | projectName: proj.id">{{ proj.name | projectName: proj.id }}</span>
               } @else {
                 <app-inline-editable-text
-                  [value]="proj.name"
+                  [value]="proj.name | projectName: proj.id"
                   [clickToEdit]="true"
                   [ariaLabel]="'common.rename' | transloco"
                   (save)="onRenameProject($event)"
@@ -543,13 +546,22 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
                   @if (note.relationships && note.relationships.length > 0) {
                     <div class="kb-relationships">
                       <h4>{{ 'projectDetail.knowledge.relationships' | transloco }}</h4>
-                      @for (rel of note.relationships; track rel.type + ':' + rel.target) {
+                      @for (rel of note.relationships; track rel.target) {
                         <div class="kb-rel-item">
-                          <span class="kb-rel-type">{{ rel.type }}</span>
+                          <span class="kb-rel-type">
+                            @if (relationshipLabel(rel); as labelKey) {
+                              {{ labelKey | transloco }}
+                            } @else {
+                              {{ rel.type }}
+                            }
+                          </span>
                           <button class="kb-rel-link" (click)="openNote(rel.target)">
                             {{ rel.target_title || rel.target }}
                           </button>
                         </div>
+                      }
+                      @if (relationshipsNotShown(note) > 0) {
+                        <div class="kb-rel-more">{{ 'projectDetail.knowledge.relationshipsMore' | transloco:{ count: relationshipsNotShown(note) } }}</div>
                       }
                     </div>
                   }
@@ -1387,7 +1399,7 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
                   <div class="cloud-folder-row">
                     <label class="form-label-sm">{{ 'projectDetail.settings.folder' | transloco }}</label>
                     <a [href]="proj.cloud_storage_url" target="_blank" rel="noopener" class="cloud-folder-link">
-                      {{ proj.name }}
+                      {{ proj.name | projectName: proj.id }}
                       <app-icon size="xs">open_in_new</app-icon>
                     </a>
                   </div>
@@ -2629,6 +2641,8 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
     }
 
     .kb-rel-link:hover { opacity: 0.8; }
+
+    .kb-rel-more { font-size: 12px; color: var(--text-muted); margin-top: 4px; }
 
     .table-scroll {
       overflow-x: auto;
@@ -4064,6 +4078,29 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
     this.api.getKnowledgeNote(this.projectId, noteId).subscribe((note) => {
       if (note) this.kbSelectedNote.set(note);
     });
+  }
+
+  /**
+   * The translation key of a linked note's badge, which the template pipes;
+   * null for an entry without a direction (an older orchestrator), whose badge
+   * is its link type.
+   */
+  relationshipLabel(rel: KnowledgeRelationship): string | null {
+    switch (rel.direction) {
+      case 'outgoing':
+        return 'projectDetail.knowledge.linkOutgoing';
+      case 'incoming':
+        return 'projectDetail.knowledge.linkIncoming';
+      case 'both':
+        return 'projectDetail.knowledge.linkBoth';
+      default:
+        return null;
+    }
+  }
+
+  /** Direct links of the note that the answer counts but does not list. */
+  relationshipsNotShown(note: KnowledgeNoteDetail): number {
+    return Math.max(0, (note.relationships_total ?? 0) - (note.relationships?.length ?? 0));
   }
 
   updateNoteStatus(noteId: string, status: string): void {

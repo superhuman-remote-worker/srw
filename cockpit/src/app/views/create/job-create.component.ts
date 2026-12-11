@@ -1,4 +1,5 @@
 import {SidebarToggleComponent} from '../../shell/sidebar-toggle/sidebar-toggle.component';
+import {ProjectNamePipe} from '../../core/pipes/project-name.pipe';
 import {WorkspacePickerComponent} from '../agent-settings/workspace-picker.component';
 import {WorkspaceChoice} from '../../core/models/workspace-template.model';
 import {choiceBackend, choiceRequestFields} from '../workspaces/workspace-template-utils';
@@ -35,6 +36,7 @@ import {ViewportService} from '../../core/services/viewport.service';
   selector: 'app-job-create',
   standalone: true,
   imports: [
+    ProjectNamePipe,
     SidebarToggleComponent, AgentSettingsComponent, WorkspacePickerComponent, ExpertPickerComponent,
     TranslocoPipe,
     AppButtonComponent,
@@ -239,8 +241,9 @@ import {ViewportService} from '../../core/services/viewport.service';
                 >
                   <option value="" [selected]="!selectedProjectId()">{{ 'jobs.create.projectNone' | transloco }}</option>
                   @for (proj of projects(); track proj.id) {
+                    @let shown = proj.name | projectName: proj.id;
                     <option [value]="proj.id" [selected]="proj.id === selectedProjectId()">
-                      {{ proj.name }}@if (proj.is_default) { {{ 'jobs.create.projectPersonal' | transloco }}}@if (proj.status === 'archived') { {{ 'jobs.create.projectArchived' | transloco }}}
+                      {{ shown }}@if (proj.is_default && shown === proj.name) { {{ 'jobs.create.projectPersonal' | transloco }}}@if (proj.status === 'archived') { {{ 'jobs.create.projectArchived' | transloco }}}
                     </option>
                   }
                 </select>

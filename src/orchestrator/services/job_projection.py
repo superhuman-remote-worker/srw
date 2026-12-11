@@ -24,6 +24,7 @@ from orchestrator.services.container_lifecycle_view import (
 from orchestrator.services.job_workspace_restore_record import (
     IDE_RESTORE_KEY,
     RESTORE_KEY,
+    workspace_restored_from,
 )
 from orchestrator.services.vm_creation_progress import vm_creation_projection
 from shared.workspace_contract import (
@@ -32,6 +33,26 @@ from shared.workspace_contract import (
     WORKSPACE_RUNTIME_CONTEXT_KEY,
     workspace_contract_projection,
 )
+
+
+# A capture's token and its start (SnapshotService.capture_vm_snapshot) are
+# for the capture's own writes and for people reading the database; the public
+# job and Session answers drop them from a copy of the snapshot record.
+SNAPSHOT_CAPTURE_KEYS = ("capture_token", "capture_started_at")
+
+
+def public_snapshot_record(snapshot: Any) -> Any:
+    """The snapshot record without the capture's own keys: a new dict when
+    one is there, the value itself otherwise (the row is never changed)."""
+    if not isinstance(snapshot, dict) or not any(
+        key in snapshot for key in SNAPSHOT_CAPTURE_KEYS
+    ):
+        return snapshot
+    return {
+        key: value
+        for key, value in snapshot.items()
+        if key not in SNAPSHOT_CAPTURE_KEYS
+    }
 
 
 class JobCloudBackend(Protocol):
@@ -219,6 +240,14 @@ def redact_job_config_override(
         if "context" in job
         else job.get("workspace_lifecycle")
     )
+    # Where the workspace last came from (a snapshot or the Git repository),
+    # read from the restore record that is stripped below; a list row keeps
+    # what query_jobs read.
+    restored_from, restored_at = (
+        workspace_restored_from(job.get("context"))
+        if "context" in job
+        else (job.get("workspace_restored_from"), job.get("workspace_restored_at"))
+    )
     # get_job loads native idle authority for approval's route-load fence; it
     # is not part of the public Job projection.
     job.pop("workspace_idle_episode", None)
@@ -237,6 +266,8 @@ def redact_job_config_override(
     job.pop("_vm_creation", None)
     job["vm_creation"] = creation
     job["workspace_lifecycle"] = lifecycle
+    job["workspace_restored_from"] = restored_from
+    job["workspace_restored_at"] = restored_at
     job = redact_nested_workspace_state(
         job, field="context", runtime_incarnation_key=runtime_incarnation_key
     )
@@ -261,9 +292,11 @@ def redact_job_config_override(
         # public contract. Provisioner branches contain SSH hosts, pod/service
         # coordinates and generation authority needed only by server and
         # worker paths; never return them from the user-facing job API. The
-        # idle release records carry the Pod UID and its host key; the
-        # restore record is shown as workspace_lifecycle, and the IDE's own
-        # restore record is internal (the IDE status says when it gave up).
+        # binding and the idle release records carry the Pod UID and its host
+        # key; the restore record is shown as workspace_lifecycle. The IDE's
+        # record names its Pod, its host key and its address, and the IDE's
+        # own restore record is internal: the IDE status
+        # (GET /api/jobs/{id}/ide) says what the IDE is doing.
         public_context = dict(context)
         for key in (
             "vm",
@@ -271,6 +304,7 @@ def redact_job_config_override(
             "_vm_creation_pending",
             "workspace_container",
             "last_workspace_container",
+            "_workspace_binding",
             WORKSPACE_CONTRACT_CONTEXT_KEY,
             WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY,
             WORKSPACE_RUNTIME_CONTEXT_KEY,
@@ -278,9 +312,14 @@ def redact_job_config_override(
             IDLE_RELEASE_KEY,
             LAST_IDLE_RELEASE_KEY,
             RESTORE_KEY,
+            "ide_session",
             IDE_RESTORE_KEY,
         ):
             public_context.pop(key, None)
+        if "snapshot" in public_context:
+            public_context["snapshot"] = public_snapshot_record(
+                public_context["snapshot"]
+            )
         job["context"] = (
             json.dumps(public_context) if context_was_str else public_context
         )

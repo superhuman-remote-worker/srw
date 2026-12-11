@@ -2968,16 +2968,21 @@ def format_knowledge_note_detail(data: dict[str, Any]) -> str:
     if content:
         lines.append(f"\n--- Content ---\n{content}")
 
-    relationships = data.get("relationships", [])
+    relationships = data.get("relationships") or []
     if relationships:
-        lines.append(f"\n--- Relationships ({len(relationships)}) ---")
+        total = data.get("relationships_total")
+        if not isinstance(total, int) or isinstance(total, bool):
+            total = len(relationships)
+        arrows = {"outgoing": "→", "incoming": "←", "both": "↔"}
+        lines.append(f"\n--- Linked notes ({total}) ---")
         for rel in relationships[:20]:
-            rel_type = rel.get("type", "RELATED_TO")
-            target = rel.get("target", {})
-            target_title = target.get("title", target.get("id", "?"))
-            lines.append(f"  —[{rel_type}]→ {target_title}")
-        if len(relationships) > 20:
-            lines.append(f"  ... and {len(relationships) - 20} more")
+            arrow = arrows.get(rel.get("direction"), "→")
+            target = rel.get("target")
+            target = target if isinstance(target, str) else str(target)
+            title = rel.get("target_title") or target
+            lines.append(f"  {arrow} {title} ({target})")
+        if total > 20:
+            lines.append(f"  ... and {total - 20} more")
 
     return "\n".join(lines)
 
@@ -3446,8 +3451,6 @@ def format_persistent_thread_detail(thread: dict[str, Any]) -> str:
     ws_ctx = metadata.get("workspace_container") or {}
     if ws_ctx.get("status"):
         lines.append(f"\nWorkspace: {ws_ctx.get('status', 'N/A')}")
-        if ws_ctx.get("pod_ip"):
-            lines.append(f"  Pod IP: {ws_ctx['pod_ip']}")
 
     vm_ctx = metadata.get("vm") or {}
     if vm_ctx.get("status"):

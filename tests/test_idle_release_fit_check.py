@@ -226,6 +226,17 @@ def test_the_unreadable_example_has_no_control_character_and_is_bounded():
     assert parsed.unreadable_example == long.decode()[:200]
 
 
+def test_the_unreadable_example_has_no_format_or_separator_character():
+    """Bidi controls, invisible characters and line or paragraph separators in
+    a file name would spoof or break the operator's WARNING line."""
+    name = "/home/agent-host/‮evil​ x y⁦z".encode()
+    parsed = parse_home_measurement(
+        b"7\t/home/agent-host/\n--srw-unreadable--\n" + name + b"\n"
+    )
+
+    assert parsed == HomeMeasurement(7, "/home/agent-host/evilxyz")
+
+
 # --- the measurement ---------------------------------------------------------
 
 
@@ -294,6 +305,7 @@ async def test_the_capture_runs_on_the_same_channel():
     verify.returncode = 0
     create = AsyncMock(side_effect=[scan, capture, verify])
     service = _service()
+    service._db = AsyncMock(get_thread=AsyncMock(return_value=None))
     service.upload_snapshot = AsyncMock(return_value=True)
 
     with (
@@ -331,8 +343,9 @@ async def test_the_capture_runs_on_the_same_channel():
         "30022",
         "agent-host@10.0.0.5",
     )
-    assert ssh[-1] == _snapshot_tar_pipeline(
-        list(POD_CAPTURE_DIRS), strict_terminal=True
+    # The archive follows the checkout token strip (tests/test_snapshot_service.py).
+    assert ssh[-1].endswith(
+        "; " + _snapshot_tar_pipeline(list(POD_CAPTURE_DIRS), strict_terminal=True)
     )
 
 

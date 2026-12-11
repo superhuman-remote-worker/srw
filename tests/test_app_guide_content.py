@@ -523,10 +523,16 @@ def test_guide_names_only_session_controls_and_cloud_settings_that_exist():
     """Session fa2a9885 (app_guide_describes_ui_and_cloud_that_no_longer_exist):
     the agent sent its user to a Files button, a sliders icon, a narrow-screen
     three-dot menu and a project read-only toggle, none of which exist, and
-    called Virtual files "cloud-backed". Every secondary header control is in
+    called Virtual files "cloud-backed". The secondary header controls are in
     the More actions (⋮) menu (persistent-chat.component.ts), Files only with
     a session folder, and a cloud folder's access is its Default access level
-    on the Connectors tab (project-detail.component.ts)."""
+    on the Connectors tab (project-detail.component.ts).
+
+    Since the legion view, Session settings is no longer a ⋮ entry: the
+    header has a visible button named Settings (its tune icon alone when the
+    header is short of room), so the guide names that button and never sends
+    the user to the menu for Session settings. The guide still names the
+    button by its label, never by its glyph."""
     for path in sorted((_GUIDE / "references").glob("*.md")):
         body = " ".join(path.read_text(encoding="utf-8").lower().split())
         for stale in (
@@ -538,11 +544,24 @@ def test_guide_names_only_session_controls_and_cloud_settings_that_exist():
             "cloud-backed",
             "**files** button in the chat header",
             "cloud changes (n)",
+            # Session settings in the ⋮ menu, as four references said.
+            "**copy session id** and **session settings**",
+            "menu and choose **session settings**",
+            "**session settings** is in the chat header's **more actions**",
+            "**session settings** from the chat header's **more actions**",
+            "in the chat header's **more actions** (⋮) menu, or behind",
         ):
             assert stale not in body, (path.name, stale)
 
     _, sessions = _focused_topic("sessions")
     assert "a **more actions** (⋮) menu" in sessions
+    assert "**settings** opens **session settings**" in sessions
+    assert "choose **settings** in the chat header" in sessions
+    for topic in ("permissions-and-availability", "datasources", "canvas-and-browser"):
+        # datasources.md has no front matter, so read the whole file.
+        text = (_GUIDE / "references" / f"{topic}.md").read_text(encoding="utf-8")
+        body = " ".join(text.lower().split())
+        assert "**settings** in the chat header" in body, topic
     assert "**files** only when the session has a session folder in the cloud" in (
         sessions
     )

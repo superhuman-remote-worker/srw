@@ -1,4 +1,4 @@
-import {ChangeDetectionStrategy, Component, computed, DestroyRef, effect, ElementRef, inject, Injector, OnInit, signal, viewChild} from '@angular/core';
+import {ChangeDetectionStrategy, Component, computed, DestroyRef, DOCUMENT, effect, ElementRef, inject, Injector, OnInit, signal, viewChild} from '@angular/core';
 import {tlsView} from '../providers/admin-providers.tls-pin';
 import {takeUntilDestroyed} from '@angular/core/rxjs-interop';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
@@ -14,6 +14,7 @@ import {
   CatalogModelAccess,
   CatalogModelAccessFlag,
   CatalogModelTestResult,
+  CatalogModelUpdateRequest,
   Project,
   User,
   CatalogProviderKind,
@@ -37,6 +38,17 @@ import {AppPresetChipsComponent, PresetOption} from '../../../ui/preset-chips';
 import {AppMultiSelectComponent, MultiSelectOption} from '../../../ui/multi-select';
 import {AppRadioComponent, AppRadioGroupComponent} from '../../../ui/radio-group';
 import {formatTokens, parseTokens} from '../../../core/util/format-tokens';
+import {
+  catalogModelColor,
+  isHexColor,
+  isModelColorKey,
+  isModelMaker,
+  MODEL_COLOR_KEYS,
+  modelColorKeyName,
+  modelColorVar,
+  modelMakerKey,
+  parseHexColor,
+} from '../../../core/util/model-color';
 
 interface ProviderOption {
   kind: CatalogProviderKind;
@@ -315,6 +327,120 @@ export function openTwinOf(row: CatalogModel, rows: readonly CatalogModel[]): Ca
 }
 
 /**
+ * The PATCH the Color dialog sends: `{color}` alone (a lower-case hex, a
+ * default key, or null for the maker's default), or null when the choice is
+ * the stored one, so an untouched dialog writes nothing.
+ */
+export function colorPatch(
+  stored: string | null | undefined,
+  draft: string | null,
+): {color: string | null} | null {
+  const before = stored ? stored.toLowerCase() : null;
+  const after = draft ? draft.toLowerCase() : null;
+  return before === after ? null : {color: after};
+}
+
+/**
+ * A capability set after one checkbox click, in CATALOG_CAPABILITIES order so
+ * the array sent is the same whatever the click order. Live voice and image
+ * generation are each a row's only capability: ticking one clears the rest,
+ * ticking anything else clears them.
+ */
+export function toggledCapabilities(
+  current: readonly CatalogCapability[],
+  capability: CatalogCapability,
+  checked: boolean,
+): CatalogCapability[] {
+  const next = new Set(current);
+  if (checked) {
+    if (EXCLUSIVE_CAPABILITIES.includes(capability)) next.clear();
+    else for (const exclusive of EXCLUSIVE_CAPABILITIES) next.delete(exclusive);
+    next.add(capability);
+  } else {
+    next.delete(capability);
+  }
+  return CATALOG_CAPABILITIES.filter((c) => next.has(c));
+}
+
+/**
+ * Capabilities the Edit dialog neither adds nor removes. Each comes with
+ * settings only the add form asks for (a search/fetch adapter and its
+ * operations; the live-voice or image adapter), and a row that has one keeps
+ * its capabilities as they are: a model is not turned into another kind of
+ * model by editing it.
+ */
+export const EDIT_LOCKED_CAPABILITIES: ReadonlySet<CatalogCapability> = new Set<CatalogCapability>([
+  'search',
+  'fetch',
+  'live_voice',
+  'image_generation',
+]);
+
+/** What the Edit dialog holds; `catalogEditPatch` compares it with the row. */
+export interface CatalogEditDraft {
+  displayLabel: string;
+  /** Empty sends the model ID to the provider. */
+  servedModelId: string;
+  capabilities: CatalogCapability[];
+  family: string;
+  /** Null inherits the family default. */
+  contextWindow: number | null;
+  /** TTS and live-voice rows only; empty leaves the backend's default. */
+  voice: string;
+}
+
+/** The row's voice, as `params_json.voice` keeps it ('' when there is none). */
+export function voiceOf(params: Record<string, unknown> | null): string {
+  const raw = params?.['voice'];
+  return typeof raw === 'string' ? raw : '';
+}
+
+/**
+ * The PATCH the Edit dialog sends: only the fields that differ from the row,
+ * or null when nothing does, so an untouched dialog writes nothing (and does
+ * not mark a Helm-managed row as edited). The voice is merged into the row's
+ * `params_json`, which PATCH replaces wholesale (see `mergePricingId`). Family
+ * and context window apply only to a model called through the chat slot, as
+ * in the add form.
+ */
+export function catalogEditPatch(
+  row: CatalogModel,
+  draft: CatalogEditDraft,
+): CatalogModelUpdateRequest | null {
+  const patch: CatalogModelUpdateRequest = {};
+  // An empty label falls back to the model ID, as when the row is added.
+  const label = (draft.displayLabel.trim() || row.model_id).slice(0, 200);
+  if (label !== row.display_label) patch.display_label = label;
+  const served = draft.servedModelId.trim() || null;
+  if (served !== (row.served_model_id ?? null)) patch.served_model_id = served;
+  const capabilities = CATALOG_CAPABILITIES.filter((c) => draft.capabilities.includes(c));
+  const stored = row.capabilities ?? [];
+  if (
+    capabilities.length !== stored.length ||
+    capabilities.some((c) => !stored.includes(c))
+  ) {
+    patch.capabilities = capabilities;
+  }
+  if (!capabilities.some((c) => EDIT_LOCKED_CAPABILITIES.has(c))) {
+    const family = draft.family.trim();
+    if (family && family !== row.family) patch.family = family;
+    if (draft.contextWindow !== (row.context_window ?? null)) {
+      patch.context_window = draft.contextWindow;
+    }
+  }
+  if (capabilities.includes('tts') || capabilities.includes('live_voice')) {
+    const voice = draft.voice.trim();
+    if (voice !== voiceOf(row.params_json)) {
+      const params: Record<string, unknown> = {...(row.params_json ?? {})};
+      if (voice) params['voice'] = voice;
+      else delete params['voice'];
+      patch.params_json = Object.keys(params).length ? params : null;
+    }
+  }
+  return Object.keys(patch).length ? patch : null;
+}
+
+/**
  * The user picker's options: every user, then a listed user the list lacks
  * (by the name the access read returned), then a selected id neither knows.
  */
@@ -437,6 +563,17 @@ export function reasoningStarveWarning(ctx: number | null): string | null {
                 @for (m of group.rows; track m.id) {
                   <div class="model-row">
                     <span class="col-display">
+                      @if (takesColor(m)) {
+                        <!-- The colour the row's model is painted with; opens the Color dialog. -->
+                        <button
+                          type="button"
+                          class="color-swatch"
+                          data-testid="color-swatch"
+                          [title]="colorLabel(m)"
+                          [attr.aria-label]="'admin.catalog.color.openLabel' | transloco: {label: m.display_label, color: colorLabel(m)}"
+                          (click)="openColor(m)"
+                        ><span class="color-dot" [style.background]="rowColor(m)"></span></button>
+                      }
                       {{ m.display_label }}
                       <app-helm-managed-badge [managed]="m.managed_by_helm" [drift]="m.helm_drift" />
                       @if (accessApplies(m)) {
@@ -528,6 +665,15 @@ export function reasoningStarveWarning(ctx: number | null): string | null {
                           (clicked)="testRow(m.id)"
                         >
                           Test
+                        </app-button>
+                        <app-button
+                          variant="secondary"
+                          size="sm"
+                          data-testid="edit-row"
+                          [ariaLabel]="'admin.catalog.edit.openLabel' | transloco: {label: m.display_label}"
+                          (clicked)="openEdit(m)"
+                        >
+                          {{ 'common.edit' | transloco }}
                         </app-button>
                         <app-button
                           variant="danger"
@@ -1152,6 +1298,157 @@ export function reasoningStarveWarning(ctx: number | null): string | null {
           </app-dialog>
         }
 
+        @if (editRow(); as row) {
+          <app-dialog
+            [open]="true"
+            [title]="'admin.catalog.edit.title' | transloco"
+            size="md"
+            (closed)="closeEdit()"
+          >
+            <!-- What the row is, and stays: the model ID and its provider. -->
+            <dl class="edit-identity" data-testid="edit-identity">
+              <div>
+                <dt>{{ 'admin.catalog.edit.modelId' | transloco }}</dt>
+                <dd class="mono">{{ row.model_id }}</dd>
+              </div>
+              <div>
+                <dt>{{ 'admin.catalog.edit.provider' | transloco }}</dt>
+                <dd>{{ row.provider_kind === 'endpoint' ? endpointLabel(row.provider_ref) : row.provider_ref }}</dd>
+              </div>
+            </dl>
+            <p class="field-hint edit-identity-hint">{{ 'admin.catalog.edit.identityHint' | transloco }}</p>
+
+            <div class="edit-fields">
+              <app-form-field [label]="'admin.catalog.edit.displayLabel' | transloco">
+                <app-input
+                  data-testid="edit-label"
+                  [value]="editLabel()"
+                  [placeholder]="row.model_id"
+                  [disabled]="editSaving()"
+                  (valueChange)="editLabel.set($event)"
+                />
+              </app-form-field>
+
+              @if (editTakesServedModelId()) {
+                <app-form-field
+                  [label]="'admin.catalog.edit.servedModelId' | transloco"
+                  [hint]="'admin.catalog.edit.servedModelIdHint' | transloco"
+                >
+                  <app-input
+                    data-testid="edit-served"
+                    [value]="editServedModelId()"
+                    [placeholder]="'admin.catalog.edit.servedModelIdEmpty' | transloco"
+                    [disabled]="editSaving()"
+                    (valueChange)="editServedModelId.set($event)"
+                  />
+                </app-form-field>
+              }
+
+              <app-form-field [label]="'admin.catalog.edit.capabilities' | transloco">
+                @if (editCapabilitiesLocked()) {
+                  <!-- A search, fetch, live-voice or image row keeps its capabilities. -->
+                  <span class="cap-badges" data-testid="edit-caps-fixed">
+                    @for (c of editCapabilities(); track c) {
+                      <app-badge tone="neutral" size="xs">{{ c }}</app-badge>
+                    }
+                  </span>
+                } @else {
+                  <!-- Only the capabilities an edit may add or remove. -->
+                  <fieldset class="cap-fieldset" data-testid="edit-caps" [disabled]="editSaving()">
+                    @for (c of editCapabilityOptions; track c) {
+                      <label class="cap-checkbox">
+                        <app-checkbox
+                          size="sm"
+                          [checked]="editCapabilities().includes(c)"
+                          [ariaLabel]="c"
+                          (changed)="toggleEditCapability(c, $event)"
+                        />
+                        <span>{{ c }}</span>
+                      </label>
+                    }
+                  </fieldset>
+                }
+              </app-form-field>
+              <p class="field-hint">
+                {{ (editCapabilitiesLocked() ? 'admin.catalog.edit.capabilitiesLocked' : 'admin.catalog.edit.capabilitiesHint') | transloco }}
+              </p>
+
+              @if (editTakesFamily()) {
+                <app-form-field [label]="'admin.catalog.edit.family' | transloco">
+                  <app-select
+                    data-testid="edit-family"
+                    [value]="editFamily()"
+                    [disabled]="editSaving()"
+                    (changed)="editFamily.set($event ?? editFamily())"
+                  >
+                    @for (f of editFamilyOptions(); track f) {
+                      <option [value]="f">{{ f }}</option>
+                    }
+                  </app-select>
+                </app-form-field>
+                <app-form-field [label]="'admin.catalog.edit.contextWindow' | transloco" forId="catalog-edit-context-window">
+                  <app-input
+                    type="text"
+                    inputId="catalog-edit-context-window"
+                    data-testid="edit-context"
+                    [value]="editContextText()"
+                    [placeholder]="editContextPlaceholder()"
+                    [invalid]="editContextInvalid()"
+                    [disabled]="editSaving()"
+                    (valueChange)="editContextText.set($event)"
+                  />
+                  <app-preset-chips
+                    class="field-presets"
+                    [options]="tokenPresetOptions"
+                    [value]="editContextValue()"
+                    [emptyLabel]="'admin.catalog.presets.familyDefault' | transloco"
+                    [emptyHint]="editFamilyDefaultHint()"
+                    [disabled]="editSaving()"
+                    [ariaLabel]="'admin.catalog.presets.contextWindow' | transloco"
+                    (picked)="pickEditContextWindow($event)"
+                  />
+                  @if (editContextWarning(); as warn) {
+                    <small class="field-hint field-hint--warn">{{ warn }}</small>
+                  }
+                </app-form-field>
+              }
+
+              @if (editTakesVoice()) {
+                <app-form-field [label]="'admin.catalog.liveVoice.voice' | transloco">
+                  <app-input
+                    data-testid="edit-voice"
+                    [value]="editVoice()"
+                    placeholder="e.g. af_heart, alloy, marin"
+                    [disabled]="editSaving()"
+                    (valueChange)="editVoice.set($event)"
+                  />
+                </app-form-field>
+              }
+            </div>
+
+            @if (editError(); as err) {
+              <p class="form-error" role="alert" data-testid="edit-error">{{ err }}</p>
+            }
+
+            <div appDialogActions>
+              <app-button
+                variant="secondary"
+                size="sm"
+                [disabled]="editSaving()"
+                (clicked)="closeEdit()"
+              >{{ 'common.cancel' | transloco }}</app-button>
+              <app-button
+                variant="primary"
+                size="sm"
+                data-testid="edit-save"
+                [loading]="editSaving()"
+                [disabled]="editSaving()"
+                (clicked)="saveEdit()"
+              >{{ 'common.save' | transloco }}</app-button>
+            </div>
+          </app-dialog>
+        }
+
         @if (accessRow(); as row) {
           <app-dialog
             [open]="true"
@@ -1229,6 +1526,79 @@ export function reasoningStarveWarning(ctx: number | null): string | null {
                 [loading]="accessSaving()"
                 [disabled]="accessSaving() || accessLoading()"
                 (clicked)="saveAccess()"
+              >{{ 'common.save' | transloco }}</app-button>
+            </div>
+          </app-dialog>
+        }
+
+        @if (colorRow(); as row) {
+          <app-dialog
+            [open]="true"
+            [title]="'admin.catalog.color.title' | transloco"
+            size="md"
+            (closed)="closeColor()"
+          >
+            <p class="dialog-intro">
+              {{ 'admin.catalog.color.intro' | transloco: {label: row.display_label} }}
+            </p>
+
+            <!-- The well shows what Save would apply, a preset in the current
+                 theme's shade; the hex field holds only the admin's own colour. -->
+            <div class="color-fields">
+              <app-input
+                type="color"
+                data-testid="color-well"
+                [fullWidth]="false"
+                [value]="colorWellValue()"
+                [disabled]="colorSaving()"
+                [ariaLabel]="'admin.catalog.color.picker' | transloco"
+                (valueChange)="pickColorWell($event)"
+              />
+              <app-input
+                type="text"
+                class="color-hex"
+                data-testid="color-hex"
+                [fullWidth]="false"
+                [value]="colorHexText()"
+                [placeholder]="colorWellValue()"
+                [invalid]="colorHexInvalid()"
+                [disabled]="colorSaving()"
+                [ariaLabel]="'admin.catalog.color.hex' | transloco"
+                (valueChange)="onColorHexText($event)"
+              />
+            </div>
+            <app-preset-chips
+              class="color-presets"
+              data-testid="color-presets"
+              [options]="colorPresets()"
+              [value]="colorDraft() ?? ''"
+              [emptyLabel]="defaultColorLabel(row)"
+              [emptyHint]="defaultColorName(row)"
+              [emptySwatch]="defaultColorVar(row)"
+              [disabled]="colorSaving()"
+              [ariaLabel]="'admin.catalog.color.presets' | transloco"
+              (picked)="pickColorPreset($event)"
+            />
+            <p class="field-hint">{{ 'admin.catalog.color.hint' | transloco }}</p>
+
+            @if (colorError(); as err) {
+              <p class="form-error" role="alert" data-testid="color-error">{{ err }}</p>
+            }
+
+            <div appDialogActions>
+              <app-button
+                variant="secondary"
+                size="sm"
+                [disabled]="colorSaving()"
+                (clicked)="closeColor()"
+              >{{ 'common.cancel' | transloco }}</app-button>
+              <app-button
+                variant="primary"
+                size="sm"
+                data-testid="color-save"
+                [loading]="colorSaving()"
+                [disabled]="colorSaving()"
+                (clicked)="saveColor()"
               >{{ 'common.save' | transloco }}</app-button>
             </div>
           </app-dialog>
@@ -1377,11 +1747,94 @@ export function reasoningStarveWarning(ctx: number | null): string | null {
       background: var(--hover);
       color: var(--text-primary);
     }
+    /* The row's model colour before its label: a dot in a hit target the
+       size of a small control. The inset edge keeps an admin's colour that
+       is close to the row fill findable. */
+    .color-swatch {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      inline-size: 20px;
+      block-size: 20px;
+      padding: 0;
+      margin: -2px 2px -2px -4px;
+      vertical-align: middle;
+      background: none;
+      border: none;
+      border-radius: var(--radius-control);
+      cursor: pointer;
+    }
+    .color-swatch:hover,
+    .color-swatch:focus-visible {
+      background: var(--hover);
+    }
+    .color-dot {
+      inline-size: 12px;
+      block-size: 12px;
+      border-radius: 50%;
+      box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text-primary) 18%, transparent);
+    }
+    .color-fields {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .color-hex {
+      inline-size: 120px;
+      font-family: ui-monospace, monospace;
+    }
     .access-pickers {
       display: flex;
       flex-direction: column;
       gap: 10px;
       margin-top: 12px;
+    }
+    .edit-fields {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      margin-bottom: 8px;
+    }
+    /* The hint under the capabilities sits with them, not a full gap below. */
+    .edit-fields > .field-hint {
+      margin-top: -8px;
+    }
+    /* The fixed part of the row, boxed apart from the fields below it. */
+    .edit-identity {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px 24px;
+      margin: 0;
+      padding: 8px 12px;
+      border: 1px solid var(--border-color);
+      border-radius: var(--radius-control);
+      background: var(--surface-0);
+      font-size: 13px;
+    }
+    .edit-identity > div {
+      display: flex;
+      gap: 8px;
+      align-items: baseline;
+      min-width: 0;
+    }
+    .edit-identity dt {
+      color: var(--text-muted);
+      font-size: 12px;
+    }
+    .edit-identity dd {
+      margin: 0;
+      color: var(--text-primary);
+      overflow-wrap: anywhere;
+    }
+    /* Outranks .field-hint's own margin, which comes later in this sheet. */
+    .field-hint.edit-identity-hint {
+      margin: 6px 0 16px;
+    }
+    .edit-fields .field-hint--warn {
+      display: block;
+      margin-top: 4px;
+      color: var(--color-warning, #b45309);
     }
     .dialog-intro {
       margin: 0 0 12px;
@@ -1638,13 +2091,14 @@ export function reasoningStarveWarning(ctx: number | null): string | null {
       color: var(--text-muted);
       font-variant-numeric: tabular-nums;
     }
-    @container catalog (max-width: 1100px) {
+    @container catalog (max-width: 1160px) {
       /* Below this width the nine columns no longer fit: the content-sized
          ones get squeezed (the API-shape select truncates, Delete reaches the
          row edge). The widest table, measured on k3d with a 160px mapped
          pricing id plus the longest family name in the config matrix
-         (gemini-3.8-flash), needs ~1,089px. Collapse each row into a stacked
-         card so every field and control stays whole. */
+         (gemini-3.8-flash), needed ~1,089px; the Edit button adds 51px (43px
+         plus the 8px gap, measured on k3d), so ~1,140px. Collapse each row
+         into a stacked card so every field and control stays whole. */
       .catalog-grid,
       .provider-group {
         display: flex;
@@ -1660,7 +2114,7 @@ export function reasoningStarveWarning(ctx: number | null): string | null {
          top-right, the conventional spot); the model-id becomes a muted
          subtitle so an id identical to the display label reads as a faint echo
          rather than a duplicate; capabilities + family share row 3 (tags left,
-         family right); Test/Delete span the bottom. */
+         family right); Test/Edit/Delete span the bottom. */
       .model-row {
         grid-template-columns: 1fr auto;
         grid-column: auto;
@@ -2002,6 +2456,154 @@ export class AdminCatalogComponent implements OnInit {
       });
   }
 
+  // --- Color: how the row's model is painted -------------------------------
+  // The admin's own #rrggbb, used as it is in both themes, or one of the
+  // eight default keys, which each theme paints with its own --model-<key>;
+  // null is the maker's default. A colour alone is not an admin edit of a
+  // Helm-managed row (the server leaves its source alone), so Save asks no
+  // Helm question.
+  private readonly document = inject(DOCUMENT);
+  /** The row whose Color dialog is open; null when closed. */
+  readonly colorRow = signal<CatalogModel | null>(null);
+  /** What Save sends: a lower-case hex, a default key, or null for the maker's default. */
+  readonly colorDraft = signal<string | null>(null);
+  /** The hex field as typed; empty while a preset or the default is chosen. */
+  readonly colorHexText = signal('');
+  readonly colorSaving = signal(false);
+  readonly colorError = signal<string | null>(null);
+  /** The eight default keys as chips, each with its swatch; built when the dialog opens. */
+  readonly colorPresets = signal<readonly PresetOption[]>([]);
+
+  readonly colorHexInvalid = computed(() => {
+    const text = this.colorHexText().trim();
+    return text !== '' && parseHexColor(text) === null;
+  });
+
+  /** The colour Save would apply, as the native well needs it: a preset or
+   *  the default in the current theme's shade. */
+  readonly colorWellValue = computed(() => {
+    const row = this.colorRow();
+    const draft = this.colorDraft();
+    if (isHexColor(draft)) return draft.toLowerCase();
+    const key = isModelColorKey(draft) ? draft : row?.default_color;
+    return (key && this.themeHex(key)) || '#000000';
+  });
+
+  /** Whether the row is painted by its model's colour: a model an agent runs on. */
+  takesColor(m: CatalogModel): boolean {
+    return (m.capabilities ?? []).some((c) => API_SHAPE_CAPABILITIES.includes(c));
+  }
+
+  /** The row's swatch: its own hex, else its key's token in the current theme. */
+  rowColor(m: CatalogModel): string {
+    return modelColorVar(catalogModelColor(m));
+  }
+
+  /** The row's colour in words: its hex, its preset's name, or "Default (maker)". */
+  colorLabel(m: CatalogModel): string {
+    const stored = m.color ?? null;
+    if (isHexColor(stored)) return stored.toLowerCase();
+    if (isModelColorKey(stored)) return this.transloco.translate(modelColorKeyName(stored));
+    return this.defaultColorLabel(m);
+  }
+
+  /** The Reset chip: "Default (Anthropic)", or "Default" when the maker is not known. */
+  defaultColorLabel(m: CatalogModel): string {
+    return isModelMaker(m.maker)
+      ? this.transloco.translate('admin.catalog.color.default', {
+          maker: this.transloco.translate(modelMakerKey(m.maker)),
+        })
+      : this.transloco.translate('admin.catalog.color.defaultUnknown');
+  }
+
+  /** The default's colour name, as the Reset chip's hint. */
+  defaultColorName(m: CatalogModel): string {
+    return isModelColorKey(m.default_color) ? this.transloco.translate(modelColorKeyName(m.default_color)) : '';
+  }
+
+  defaultColorVar(m: CatalogModel): string {
+    return modelColorVar({custom: null, default: m.default_color ?? 'none'});
+  }
+
+  openColor(m: CatalogModel): void {
+    const stored = m.color ?? null;
+    this.colorRow.set(m);
+    this.colorDraft.set(stored);
+    this.colorHexText.set(isHexColor(stored) ? stored.toLowerCase() : '');
+    this.colorError.set(null);
+    this.colorPresets.set(
+      MODEL_COLOR_KEYS.map((key) => ({
+        value: key,
+        label: this.transloco.translate(modelColorKeyName(key)),
+        swatch: modelColorVar({custom: null, default: key}),
+      })),
+    );
+  }
+
+  closeColor(): void {
+    if (this.colorSaving()) return;
+    this.colorRow.set(null);
+  }
+
+  /** The native well: every pick is the admin's own colour. */
+  pickColorWell(value: string): void {
+    const hex = parseHexColor(value);
+    if (!hex) return;
+    this.colorDraft.set(hex);
+    this.colorHexText.set(hex);
+    this.colorError.set(null);
+  }
+
+  /** The hex field: a complete `#rrggbb` (the `#` optional) becomes the choice. */
+  onColorHexText(text: string): void {
+    this.colorHexText.set(text);
+    this.colorError.set(null);
+    const hex = parseHexColor(text);
+    if (hex) this.colorDraft.set(hex);
+  }
+
+  /** A preset chip gives its key; the Default chip gives '' (back to the maker's default). */
+  pickColorPreset(value: string): void {
+    this.colorDraft.set(value || null);
+    this.colorHexText.set('');
+    this.colorError.set(null);
+  }
+
+  saveColor(): void {
+    const row = this.colorRow();
+    if (!row) return;
+    if (this.colorHexInvalid()) {
+      this.colorError.set(this.transloco.translate('admin.catalog.color.invalidHex'));
+      return;
+    }
+    const patch = colorPatch(row.color, this.colorDraft());
+    if (!patch) {
+      this.colorRow.set(null);
+      return;
+    }
+    // No confirmHelmOverride: a colour-only PATCH does not stamp the row as
+    // an admin edit, so the next Helm upgrade neither reverts it nor logs it.
+    this.colorSaving.set(true);
+    this.models.updateModel(row.id, patch).subscribe({
+      next: () => {
+        this.colorSaving.set(false);
+        this.colorRow.set(null);
+      },
+      error: (err) => {
+        this.colorError.set(
+          catalogErrorDetail(err, this.transloco.translate('admin.catalog.color.saveFailed')),
+        );
+        this.colorSaving.set(false);
+      },
+    });
+  }
+
+  /** A default key's hex in the theme on the page, or null when it is not set. */
+  private themeHex(key: string): string | null {
+    const view = this.document.defaultView;
+    if (!view) return null;
+    return parseHexColor(view.getComputedStyle(this.document.body).getPropertyValue(`--model-${key}`));
+  }
 
   // Mirror for the number input — keeps an empty string when null so the
   // input renders blank instead of "0".
@@ -2310,20 +2912,9 @@ export class AdminCatalogComponent implements OnInit {
     return this.rowCapabilities(m).some((c) => API_SHAPE_CAPABILITIES.includes(c));
   }
 
-  /** Toggle one capability checkbox in the create/edit form. Maintains
-   * CATALOG_CAPABILITIES order so the array sent to the backend is
-   * deterministic regardless of click order. */
+  /** Toggle one capability checkbox in the add form (see toggledCapabilities). */
   toggleFormCapability(capability: CatalogCapability, checked: boolean): void {
-    const current = new Set(this.formCapabilities());
-    if (checked) {
-      if (EXCLUSIVE_CAPABILITIES.includes(capability)) current.clear();
-      else for (const exclusive of EXCLUSIVE_CAPABILITIES) current.delete(exclusive);
-      current.add(capability);
-    } else {
-      current.delete(capability);
-    }
-    const ordered = this.capabilities.filter((c) => current.has(c));
-    this.formCapabilities.set(ordered);
+    this.formCapabilities.set(toggledCapabilities(this.formCapabilities(), capability, checked));
   }
 
   onSearchProviderChange(value: string | null): void {
@@ -2601,6 +3192,148 @@ export class AdminCatalogComponent implements OnInit {
           this.pricingSaving.set(false);
         },
       });
+  }
+
+  // --- Edit: a row's own settings ------------------------------------------
+  // The label, the served model id, the capabilities, the family, the context
+  // window and a TTS voice. The model ID and the provider stay as they are:
+  // sessions, jobs, defaults and access lists name the model by its ID, so a
+  // new ID is a new row. Pricing, API shape, colour, access and enabled keep
+  // their own controls in the row.
+  /** The row whose Edit dialog is open; null when closed. */
+  readonly editRow = signal<CatalogModel | null>(null);
+  readonly editLabel = signal('');
+  readonly editServedModelId = signal('');
+  readonly editCapabilities = signal<CatalogCapability[]>([]);
+  readonly editFamily = signal('');
+  /** The context window as typed ("200k", "200000"); empty = family default. */
+  readonly editContextText = signal('');
+  readonly editVoice = signal('');
+  readonly editSaving = signal(false);
+  readonly editError = signal<string | null>(null);
+
+  readonly editContextWindow = computed(() => parseTokens(this.editContextText()));
+  readonly editContextInvalid = computed(() => {
+    if (!this.editContextText().trim()) return false;
+    const tokens = this.editContextWindow();
+    return tokens == null || tokens <= 0;
+  });
+  /** The typed window as a token count, the form the preset chips compare with. */
+  readonly editContextValue = computed(() => {
+    const tokens = this.editContextWindow();
+    return tokens == null ? this.editContextText().trim() : String(tokens);
+  });
+  readonly editContextWarning = computed(() => reasoningStarveWarning(this.editContextWindow()));
+  /** Whether the row's capabilities are fixed: it is a search, fetch, live-voice or image row. */
+  readonly editCapabilitiesLocked = computed(() =>
+    (this.editRow()?.capabilities ?? []).some((c) => EDIT_LOCKED_CAPABILITIES.has(c)),
+  );
+  /** Family and context window: a model called through the chat slot, as in the add form. */
+  readonly editTakesFamily = computed(
+    () => !this.editCapabilities().some((c) => EDIT_LOCKED_CAPABILITIES.has(c)),
+  );
+  /** A search or fetch adapter sends no model name, and a live-voice row may not
+   *  have one (the server refuses it); an image model may. */
+  readonly editTakesServedModelId = computed(
+    () => !this.editCapabilities().some((c) => c === 'search' || c === 'fetch' || c === 'live_voice'),
+  );
+  readonly editTakesVoice = computed(() =>
+    this.editCapabilities().some((c) => c === 'tts' || c === 'live_voice'),
+  );
+  /** The families to pick from, with the row's own even when the matrix lacks it. */
+  readonly editFamilyOptions = computed(() => {
+    const families = this.models.families();
+    const own = this.editRow()?.family;
+    return own && !families.includes(own) ? [own, ...families] : families;
+  });
+  readonly editContextPlaceholder = computed(() => {
+    const def = this.models.familyDefaults()[this.editFamily()];
+    return def
+      ? this.transloco.translate('admin.catalog.edit.familyDefaultPlaceholder', {tokens: formatTokens(def)})
+      : 'e.g. 128k or 131072';
+  });
+  readonly editFamilyDefaultHint = computed(() => {
+    const def = this.models.familyDefaults()[this.editFamily()];
+    return def ? def.toLocaleString() : '';
+  });
+
+  /** The capabilities the Edit dialog lists as checkboxes. */
+  readonly editCapabilityOptions = CATALOG_CAPABILITIES.filter((c) => !EDIT_LOCKED_CAPABILITIES.has(c));
+
+  /** Whether a capability's checkbox is fixed in the Edit dialog. */
+  editCapabilityLocked(capability: CatalogCapability): boolean {
+    return this.editCapabilitiesLocked() || EDIT_LOCKED_CAPABILITIES.has(capability);
+  }
+
+  openEdit(m: CatalogModel): void {
+    this.editRow.set(m);
+    this.editLabel.set(m.display_label);
+    this.editServedModelId.set(m.served_model_id ?? '');
+    this.editCapabilities.set([...(m.capabilities ?? [])]);
+    this.editFamily.set(m.family);
+    // The stored count as it is: a compact form would not always parse back
+    // to the same number (128000 shows as "128k", which reads as 131072).
+    this.editContextText.set(m.context_window == null ? '' : String(m.context_window));
+    this.editVoice.set(voiceOf(m.params_json));
+    this.editError.set(null);
+  }
+
+  closeEdit(): void {
+    if (this.editSaving()) return;
+    this.editRow.set(null);
+  }
+
+  toggleEditCapability(capability: CatalogCapability, checked: boolean): void {
+    if (this.editCapabilityLocked(capability)) return;
+    this.editCapabilities.set(toggledCapabilities(this.editCapabilities(), capability, checked));
+    this.editError.set(null);
+  }
+
+  /** A preset chip: `value` is a token count, or empty for the family default. */
+  pickEditContextWindow(value: string): void {
+    this.editContextText.set(value);
+  }
+
+  saveEdit(): void {
+    const row = this.editRow();
+    if (!row) return;
+    if (this.editCapabilities().length === 0) {
+      this.editError.set(this.transloco.translate('admin.catalog.edit.noCapability'));
+      return;
+    }
+    if (this.editTakesFamily() && this.editContextInvalid()) {
+      this.editError.set(this.transloco.translate('admin.catalog.edit.invalidContextWindow'));
+      return;
+    }
+    const patch = catalogEditPatch(row, {
+      displayLabel: this.editLabel(),
+      servedModelId: this.editServedModelId(),
+      capabilities: this.editCapabilities(),
+      family: this.editFamily(),
+      contextWindow: this.editContextWindow(),
+      voice: this.editVoice(),
+    });
+    if (!patch) {
+      this.editRow.set(null);
+      return;
+    }
+    if (!this.confirmHelmOverride(row)) return;
+    this.editSaving.set(true);
+    this.editError.set(null);
+    this.models.updateModel(row.id, patch).subscribe({
+      next: () => {
+        this.editSaving.set(false);
+        this.editRow.set(null);
+      },
+      error: (err) => {
+        // The server's reason, e.g. a served model id the model ID does not
+        // extend, or a restricted row left with only embedding or rerank.
+        this.editError.set(
+          catalogErrorDetail(err, this.transloco.translate('admin.catalog.edit.saveFailed')),
+        );
+        this.editSaving.set(false);
+      },
+    });
   }
 
   deleteRow(model: CatalogModel): void {

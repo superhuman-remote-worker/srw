@@ -1,5 +1,6 @@
 """Restore clears only a proven suspended predecessor, preserving its volume."""
 
+import json
 import logging
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -718,3 +719,250 @@ async def test_fresh_create_still_publishes_ready_without_restore_debt(
     assert (await continuation.reservation(database, case.thread_id))[
         "result_kind"
     ] == "settled"
+
+
+# A restore Pod given back after its start deadline (Task 5): its settled
+# deletion is the owner's newest clean-up, and the reads look past it.
+
+
+async def given_back(database, actor, monkeypatch):
+    """A woken Session whose restore Pod B was given back after its start
+    deadline: B deleted, the creation reset for the released Pod A."""
+    from tests import (
+        test_stateless_unstarted_restore_give_back_real_postgres as unstarted,
+    )
+    from orchestrator.services.workspace_lifecycle import WorkspaceOwner
+
+    case = await unstarted.restore_pod_published(database, actor, monkeypatch)
+    suspension, clear = await unstarted.released_lineage(database, case)
+    await unstarted.past_the_restore_start_deadline(database, case)
+    case.generation = await unstarted.generation_of(database, case)
+    assert (
+        await case.provisioner.give_back_unstarted_stateless_restore(
+            WorkspaceOwner.session(case.thread_id),
+            generation=case.generation,
+            runtime_incarnation=case.restore_pod_uid,
+        )
+        == "given_back"
+    )
+    case.suspension_intent, case.clear_intent = suspension, clear
+    unstarted.assert_reset_for_the_released_pod(
+        await unstarted.workspace_of(database, case), case, case.generation
+    )
+    *_, retired = await cleanup_rows(database, case.thread_id)
+    assert str(retired["runtime_incarnation"]) == case.restore_pod_uid
+    case.retired_intent = retired
+    return case
+
+
+@pytest.mark.asyncio
+async def test_the_predecessor_is_still_the_released_pod_after_a_give_back(
+    database, actor, monkeypatch
+):
+    case = await given_back(database, actor, monkeypatch)
+
+    predecessor = await database.get_stateless_thread_workspace_restore_predecessor(
+        case.thread_id, generation=case.generation
+    )
+
+    assert predecessor["id"] == case.suspension_intent["id"]
+    assert str(predecessor["runtime_incarnation"]) == case.pod_uid
+
+
+@pytest.mark.asyncio
+async def test_the_predecessor_does_not_look_past_a_deletion_that_keeps_no_source(
+    database, actor, monkeypatch
+):
+    case = await given_back(database, actor, monkeypatch)
+    await database.execute(
+        "UPDATE managed_repository_workspace_cleanup_intents "
+        "SET snapshot_restore_required = false WHERE id=$1",
+        case.retired_intent["id"],
+    )
+
+    assert (
+        await database.get_stateless_thread_workspace_restore_predecessor(
+            case.thread_id, generation=case.generation
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_given_back_deletion_whose_reservation_predates_the_lineage_is_not_looked_past(
+    database, actor, monkeypatch
+):
+    # The cancellation replaced the reservation's claimant, so the source it
+    # was claimed for is read from the order of the records: a reservation
+    # made before the lineage's latest record (the wake's clear D) settled
+    # was not made for this restore. Same owner, generation, Pod and shape
+    # otherwise: a comparison of those alone would look past it.
+    case = await given_back(database, actor, monkeypatch)
+    reservation_generation = json.loads(case.retired_intent["lifecycle_fingerprint"])[
+        "cancelled_creation_generation"
+    ]
+    moved = await database.execute(
+        "UPDATE managed_repository_workspace_creation_reservations "
+        "SET created_at = $3::timestamptz - interval '1 second' "
+        "WHERE owner_kind='thread' AND owner_id=$1::uuid "
+        "AND reservation_generation=$2",
+        case.thread_id,
+        reservation_generation,
+        case.clear_intent["settled_at"],
+    )
+    assert moved == "UPDATE 1"
+
+    assert (
+        await database.get_stateless_thread_workspace_restore_predecessor(
+            case.thread_id, generation=case.generation
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reservation", ["after_the_lineage", "before_the_lineage"])
+async def test_a_given_back_deletion_of_an_earlier_generation_is_looked_past_after_end_and_resume(
+    database, actor, monkeypatch, reservation
+):
+    # Ruling P2-R19: B was given back in the wake's generation G, the retry
+    # was refused, the person Ended through the refusal and Resumed, which
+    # asks for a new generation over the same source. B held no state of the
+    # Session: its deletion is looked past in the Resume's generation too, as
+    # long as its reservation was made after the lineage's latest record (D)
+    # settled. (A completed restore needs no case: the schema lets only a
+    # settled reservation carry restore work, so an aborted one never
+    # completed it `ready`.)
+    from tests import (
+        test_stateless_idle_release_refused_restore_real_postgres as refused_restore,
+    )
+    from tests import (
+        test_stateless_unstarted_restore_give_back_real_postgres as unstarted,
+    )
+
+    case = await unstarted.ended_through_a_refused_retry_after_a_give_back(
+        database, actor, monkeypatch
+    )
+    retired = await unstarted.cleanup_of(database, case, case.restore_pod_uid)
+    assert retired["thread_runtime_generation"] == UUID(case.given_back_generation)
+    if reservation == "before_the_lineage":
+        # The same deletion, its reservation made before D settled. (Moved
+        # before the Resume: a reservation of an earlier generation cannot
+        # be written once the generation moved on.)
+        moved = await database.execute(
+            "UPDATE managed_repository_workspace_creation_reservations "
+            "SET created_at = $3::timestamptz - interval '1 second' "
+            "WHERE owner_kind='thread' AND owner_id=$1::uuid "
+            "AND reservation_generation=$2",
+            case.thread_id,
+            json.loads(retired["lifecycle_fingerprint"])[
+                "cancelled_creation_generation"
+            ],
+            case.clear_intent["settled_at"],
+        )
+        assert moved == "UPDATE 1"
+
+    await refused_restore.resume(database, case, actor)
+
+    generation = await unstarted.generation_of(database, case)
+    assert generation != case.given_back_generation
+    predecessor = await database.get_stateless_thread_workspace_restore_predecessor(
+        case.thread_id, generation=generation
+    )
+    if reservation == "after_the_lineage":
+        assert predecessor["id"] == case.clear_intent["id"]
+    else:
+        assert predecessor is None
+
+
+@pytest.mark.asyncio
+async def test_the_given_back_shape_compares_its_creation_as_a_number_and_never_raises(
+    database, actor, monkeypatch
+):
+    # Ruling P2-R24: the given-back shape names the creation reservation it
+    # was handed off from by number, so the reservations' unique index on
+    # that number serves the join; a value that is not a whole number within
+    # bigint is no match, never an error under the reads' FOR UPDATE.
+    from orchestrator.database.postgres import _GIVEN_BACK_RESTORE_POD_DELETION_SQL
+
+    case = await given_back(database, actor, monkeypatch)
+    record = case.retired_intent
+    fingerprint = json.loads(record["lifecycle_fingerprint"])
+    generation = fingerprint["cancelled_creation_generation"]
+    assert type(generation) is int
+
+    async def is_given_back(changed):
+        # The production shape on B's deletion with its fingerprint changed:
+        # a row of the table's type, nothing written.
+        return await database.fetchval(
+            "SELECT "
+            + _GIVEN_BACK_RESTORE_POD_DELETION_SQL
+            + " FROM jsonb_populate_record("
+            "NULL::managed_repository_workspace_cleanup_intents, "
+            "(SELECT to_jsonb(x) FROM managed_repository_workspace_cleanup_intents x "
+            "WHERE x.id = $2) || jsonb_build_object('lifecycle_fingerprint', $3::jsonb)"
+            ") i",
+            UUID(case.thread_id),
+            record["id"],
+            json.dumps(changed),
+        )
+
+    assert await is_given_back(fingerprint) is True
+    assert (
+        await is_given_back(
+            {**fingerprint, "cancelled_creation_generation": str(generation)}
+        )
+        is True
+    )
+    for value in (
+        None,
+        "",
+        "abc",
+        "1e3",
+        "-1",
+        f"0{generation}",
+        generation + 0.5,
+        "9" * 19,
+        "9" * 40,
+        int("9" * 40),
+        True,
+        [generation],
+        {"generation": generation},
+    ):
+        assert (
+            await is_given_back({**fingerprint, "cancelled_creation_generation": value})
+            is False
+        ), value
+    without = {
+        key: value
+        for key, value in fingerprint.items()
+        if key != "cancelled_creation_generation"
+    }
+    assert await is_given_back(without) is False
+    assert await is_given_back([generation]) is False
+
+    # The reads themselves: B's deletion carrying a value that is no number
+    # is not looked past, so the predecessor read refuses, and nothing raises.
+    for value in ("abc", int("9" * 40)):
+        await database.execute(
+            "UPDATE managed_repository_workspace_cleanup_intents "
+            "SET lifecycle_fingerprint = $2::jsonb WHERE id = $1",
+            record["id"],
+            json.dumps({**fingerprint, "cancelled_creation_generation": value}),
+        )
+        assert (
+            await database.get_stateless_thread_workspace_restore_predecessor(
+                case.thread_id, generation=case.generation
+            )
+            is None
+        )
+    await database.execute(
+        "UPDATE managed_repository_workspace_cleanup_intents "
+        "SET lifecycle_fingerprint = $2::jsonb WHERE id = $1",
+        record["id"],
+        json.dumps(fingerprint),
+    )
+    predecessor = await database.get_stateless_thread_workspace_restore_predecessor(
+        case.thread_id, generation=case.generation
+    )
+    assert predecessor["id"] == case.suspension_intent["id"]

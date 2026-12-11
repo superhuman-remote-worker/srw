@@ -10,6 +10,10 @@ export function workspaceLifecycleReasonKey(reason: string): string {
   if (reason === 'restore_failed') return 'jobs.lifecycle.reason.restoreFailed';
   if (reason === 'snapshot_store_unavailable') return 'jobs.lifecycle.reason.storeUnavailable';
   if (reason === 'workspace_start_failed') return 'jobs.lifecycle.reason.startFailed';
+  if (reason === 'cluster_refused') return 'jobs.lifecycle.reason.clusterRefused';
+  if (reason === 'release_failed') return 'jobs.lifecycle.reason.releaseFailed';
+  if (reason === 'store_unreachable') return 'jobs.lifecycle.reason.storeUnreachable';
+  if (reason === 'start_timed_out') return 'jobs.lifecycle.reason.startTimedOut';
   return 'jobs.lifecycle.reason.attention';
 }
 

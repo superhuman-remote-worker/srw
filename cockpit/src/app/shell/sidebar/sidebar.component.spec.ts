@@ -190,12 +190,23 @@ describe('SidebarComponent settings rail', () => {
   const paths = (component: SidebarComponent) =>
     component.settingsGroups().flatMap((g) => g.items.map((i) => i.path));
 
-  it('gives every user the Settings and Access groups', () => {
+  it('gives every user the Settings, Access and Overview groups', () => {
     const {component} = create({url: '/settings/general'});
     expect(component.settingsGroups().map((g) => g.labelKey)).toEqual([
       'settings.nav.groupSettings',
       'settings.nav.groupAccess',
+      'settings.nav.groupOverview',
     ]);
+  });
+
+  it('lists the legion for every user, under Overview, just before an admin\'s Administration', () => {
+    const overview = {labelKey: 'settings.nav.groupOverview', items: [{path: '/settings/legion', labelKey: 'settings.nav.legion'}]};
+    expect(create({url: '/settings/general', isAdmin: false}).component.settingsGroups().at(-1)).toEqual(overview);
+    expect(create({url: '/settings/general', isAdmin: true}).component.settingsGroups().at(-2)).toEqual(overview);
+  });
+
+  it('keeps the settings rail on the legion page', () => {
+    expect(railViewFor('/settings/legion')).toBe('settings');
   });
 
   it('lists the connector driver matrix for every user, under Settings', () => {

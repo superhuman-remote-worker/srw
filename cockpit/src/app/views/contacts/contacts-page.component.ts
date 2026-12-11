@@ -1,4 +1,5 @@
 import {ChangeDetectionStrategy, Component, OnInit, inject, signal} from '@angular/core';
+import {ProjectNamePipe} from '../../core/pipes/project-name.pipe';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
 import {forkJoin, of, switchMap} from 'rxjs';
 
@@ -21,6 +22,7 @@ import {ContactListComponent} from './contact-list.component';
   standalone: true,
   changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [
+    ProjectNamePipe,
     TranslocoPipe,
     ContactListComponent,
     ContactFormComponent,
@@ -85,7 +87,7 @@ import {ContactListComponent} from './contact-list.component';
           >
             <option value="">{{ 'contacts.filter.allProjects' | transloco }}</option>
             @for (p of projects(); track p.id) {
-              <option [value]="p.id">{{ p.name }}</option>
+              <option [value]="p.id">{{ p.name | projectName: p.id }}</option>
             }
           </app-select>
         </div>

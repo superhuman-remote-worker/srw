@@ -349,6 +349,7 @@ class TestAutomationRouteTransportFence:
             gitea_client=MagicMock(),
             main_cloud_router=MagicMock(),
             trigger_dispatch=MagicMock(),
+            project_job=MagicMock(),
         )
 
     @pytest.mark.asyncio
@@ -480,6 +481,7 @@ class TestRunNowSaysWhyAFireCannotRun:
             gitea_client=MagicMock(),
             main_cloud_router=MagicMock(),
             trigger_dispatch=MagicMock(),
+            project_job=MagicMock(),
         )
 
     async def _run_now(self, monkeypatch, error):
@@ -555,3 +557,107 @@ class TestRunNowSaysWhyAFireCannotRun:
     async def test_an_unexpected_error_stays_a_server_error(self, monkeypatch):
         with pytest.raises(RuntimeError):
             await self._run_now(monkeypatch, RuntimeError("boom"))
+
+
+RUN_NOW_AUTOMATION_ID = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+RUN_NOW_JOB_ID = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+RUN_NOW_POD_UID = "7c6b5a49-3827-4f16-9e05-d4c3b2a1f0e9"
+RUN_NOW_HOST_KEY = "SHA256:run-now-workspace-host-key"
+RUN_NOW_API_KEY = "sk-run-now-SECRET"
+
+
+@pytest.mark.parametrize("as_text", [False, True])
+def test_run_now_answers_the_projected_job(monkeypatch, as_text):
+    """The job Run now created leaves through the projection GET /api/jobs/{id}
+    answers with: no workspace binding, no credential of its configuration."""
+    import dataclasses
+    import json
+    from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
+
+    from orchestrator.application import jobs as jobs_composition
+    from orchestrator.application import workflows
+    from orchestrator.routers import automations as routes
+    from orchestrator.services import job_provisioning
+
+    from ._mounted_router import mount_router
+
+    # What the provisioner writes once it created a job's Pod, and a
+    # credential in the configuration an automation re-plants on every fire.
+    context = {
+        "automation_id": RUN_NOW_AUTOMATION_ID,
+        "_workspace_binding": {
+            "generation": "2d3e4f5a-6b7c-4d8e-9f0a-1b2c3d4e5f6a",
+            "kind": "remote",
+            "backing_id": f"k8s-pod:agent-workspaces:{RUN_NOW_POD_UID}",
+            "ssh_host_key_fingerprint": RUN_NOW_HOST_KEY,
+        },
+    }
+    config_override = {"llm": {"model": "test-model", "api_key": RUN_NOW_API_KEY}}
+    job = {
+        "id": RUN_NOW_JOB_ID,
+        "status": "created",
+        "description": "Draft 3 Instagram posts about physiotherapy",
+        "origin": "automation",
+        "context": json.dumps(context) if as_text else context,
+        "config_override": (
+            json.dumps(config_override) if as_text else config_override
+        ),
+    }
+    stored = json.loads(json.dumps(job))
+    db = MagicMock()
+    db.get_automation = AsyncMock(
+        return_value={**_make_automation_row(), "trigger_type": "cron"}
+    )
+    monkeypatch.setattr(
+        routes,
+        "require_approved_user",
+        AsyncMock(return_value={"id": "admin", "is_admin": True}),
+    )
+    monkeypatch.setattr(
+        routes, "create_job_from_automation", AsyncMock(return_value=job)
+    )
+    provision = AsyncMock()
+    monkeypatch.setattr(job_provisioning, "provision_job_repo", provision)
+    resources = SimpleNamespace(
+        postgres_db=db,
+        audit_reader=MagicMock(),
+        gitea_client=MagicMock(),
+        main_cloud_router=MagicMock(),
+    )
+    # The application's own wiring, with the dispatch nudge made inert.
+    dependencies = dataclasses.replace(
+        workflows.automations_dependencies(resources), trigger_dispatch=MagicMock()
+    )
+    app = mount_router(
+        routes.router,
+        factories={"automations_dependencies_factory": lambda: dependencies},
+    )
+
+    response = TestClient(app).post(f"/api/automations/{RUN_NOW_AUTOMATION_ID}/run-now")
+
+    assert response.status_code == 200
+    for value in (
+        "_workspace_binding",
+        RUN_NOW_POD_UID,
+        RUN_NOW_HOST_KEY,
+        RUN_NOW_API_KEY,
+    ):
+        assert value not in response.text
+    body = response.json()
+    assert set(body) == {"automation_id", "job"}
+    assert body["automation_id"] == RUN_NOW_AUTOMATION_ID
+    assert body["job"]["id"] == RUN_NOW_JOB_ID
+    assert body["job"]["status"] == "created"
+    # Exactly what GET /api/jobs/{id} builds from the same row before it adds
+    # what it reads elsewhere (the audit count, the phases, the Expert's name).
+    reads = jobs_composition.job_reads_dependencies(resources).reads
+    assert body["job"] == json.loads(
+        json.dumps(reads.with_cloud_review_mode(reads.redact_job(dict(stored))))
+    )
+    # The repository is provisioned from the row as stored, which is not
+    # changed.
+    assert provision.await_args.kwargs["job_row"] is job
+    assert job == stored
+    dependencies.trigger_dispatch.assert_called_once_with()

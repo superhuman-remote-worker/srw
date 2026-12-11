@@ -19,7 +19,8 @@ export type InputType =
   | 'tel'
   | 'url'
   | 'date'
-  | 'datetime-local';
+  | 'datetime-local'
+  | 'color';
 export type InputSize = 'sm' | 'md' | 'lg';
 
 @Component({

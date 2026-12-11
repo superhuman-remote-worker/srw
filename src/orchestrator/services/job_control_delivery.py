@@ -39,6 +39,7 @@ from orchestrator.services.implied_project_knowledge import (
 )
 from orchestrator.services.job_start_bundle import JobStartRefusal
 from orchestrator.services.job_workspace_restore_record import (
+    arm_git_rebuild_notice,
     clear_restore_notice,
     pending_notice_fields,
 )
@@ -753,6 +754,11 @@ async def resume_job_on_agent(
                     job_id,
                     exc_info=True,
                 )
+        # A new empty Pod for a lost one without a volume: the agent clones
+        # its repository again, and is told so once.
+        await arm_git_rebuild_notice(
+            dependencies.store, job={**job, "id": job_id}, path="resume_job_on_agent"
+        )
         return False
 
     # What this resume delivers, for its run record row after the confirm.

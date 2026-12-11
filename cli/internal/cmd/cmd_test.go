@@ -42,6 +42,8 @@ type harness struct {
 	routes map[string]http.HandlerFunc
 	// stdoutTerminal says a person reads the output.
 	stdoutTerminal bool
+	// width is the terminal's in columns, 0 for unknown.
+	width int
 	// clock is the time the command sees; a wait between two polls moves it
 	// on instead of sleeping.
 	clock  time.Time
@@ -123,7 +125,7 @@ func (h *harness) run(stdin string, args ...string) (stdout, stderr string, code
 			h.clock = h.clock.Add(pause)
 			return ctx.Err()
 		},
-		StdinIsTerminal: h.terminal, StdoutIsTerminal: h.stdoutTerminal,
+		StdinIsTerminal: h.terminal, StdoutIsTerminal: h.stdoutTerminal, TerminalWidth: h.width,
 		ReadSecret: func(string) (string, error) { return h.secret, nil },
 		Version:    h.version, Commit: "c0ffee1",
 		Pauses: []time.Duration{0, 0},

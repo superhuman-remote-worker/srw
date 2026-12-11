@@ -3826,6 +3826,713 @@ describe('PersistentChatService — REST sends', () => {
     expect(staleApplies).toBe(false);
   });
 
+  it('an accepted send to an asleep session reads the session once more and stops when it is awake', async () => {
+    // A stateless Session falls asleep without a terminal frame, so nothing
+    // re-reads it after the message that wakes it is accepted: the view
+    // kept saying asleep until a reload. One read after that accept brings
+    // its status and its workspace state; the watchdog reads from then on.
+    const ctx = createService();
+    ctx.service.threadId.set('thread-asleep');
+    ctx.service.executionLane.set('stateless');
+    ctx.service.threadStatus.set('suspended');
+
+    const connect = vi.spyOn(ctx.service, 'connect').mockResolvedValue();
+    await expect(ctx.service.sendMessage('hello')).resolves.toBe(true);
+    expect(connect).toHaveBeenCalledWith('thread-asleep', { preserveReviewPlane: true });
+
+    (ctx.service as any).sessionRuntimeGeneration = SESSION_RUNTIME_GENERATION_B;
+    ctx.service.sessionReady.set(true);
+    const waking = {
+      state: 'waking',
+      since: null,
+      reason_code: null,
+      idle_expires_at: null,
+      next_retry_at: null,
+    };
+    ctx.mockHttp.get.mockImplementation((url: string) =>
+      String(url).endsWith('/persistent/threads/thread-asleep')
+        ? of({
+            status: 'created',
+            execution_lane: 'stateless',
+            runtime_retirement_pending: false,
+            session_runtime_generation: SESSION_RUNTIME_GENERATION_B,
+            container_lifecycle: waking,
+          })
+        : of({ messages: [], total: 0 }),
+    );
+    ctx.mockHttp.get.mockClear();
+    const sessionReads = () =>
+      ctx.mockHttp.get.mock.calls.filter((call: any[]) =>
+        String(call[0]).endsWith('/persistent/threads/thread-asleep'),
+      );
+    const settle = async () => {
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+    };
+
+    await (ctx.service as any)._flushOutbox();
+    await settle();
+
+    expect(sessionReads()).toHaveLength(1);
+    expect(ctx.service.threadStatus()).toBe('created');
+    expect(ctx.service.containerLifecycle()?.state).toBe('waking');
+
+    // Awake: a send reads nothing more; the watchdog keeps reading.
+    await expect(ctx.service.sendMessage('again')).resolves.toBe(true);
+    await (ctx.service as any)._flushOutbox();
+    await settle();
+    expect(
+      ctx.mockHttp.post.mock.calls.filter((call: any[]) =>
+        String(call[0]).endsWith('/persistent/threads/thread-asleep/input'),
+      ),
+    ).toHaveLength(2);
+    expect(sessionReads()).toHaveLength(1);
+  });
+
+  // The service's SSE_WATCHDOG_INTERVAL_MS.
+  const WATCHDOG_INTERVAL_MS = 5000;
+
+  /** A Session asleep in this view (stateless unless `lane` says otherwise)
+   *  accepts a send; every read of it answers `answer()`: a thread, or an
+   *  HTTP error `{status: <number>}`. Run under fake timers. */
+  async function acceptedSendToAsleepSession(
+    threadId: string,
+    answer: () => Record<string, unknown>,
+    { lane = 'stateless', accepted = {} }: { lane?: 'stateless' | 'pinned'; accepted?: unknown } = {},
+  ) {
+    const ctx = createService();
+    ctx.service.threadId.set(threadId);
+    ctx.service.executionLane.set(lane);
+    ctx.service.threadStatus.set('suspended');
+    const connect = vi.spyOn(ctx.service, 'connect').mockResolvedValue();
+    // No SSE data follows the send here; the send kickstart is not under test.
+    vi.spyOn(ctx.service, 'reconnectNow').mockImplementation(() => {});
+    await expect(ctx.service.sendMessage('hello')).resolves.toBe(true);
+    (ctx.service as any).sessionRuntimeGeneration = SESSION_RUNTIME_GENERATION_B;
+    ctx.service.sessionReady.set(true);
+    ctx.mockHttp.post.mockReturnValue(of(accepted));
+    ctx.mockHttp.get.mockImplementation((url: string) => {
+      if (!String(url).endsWith(`/persistent/threads/${threadId}`)) {
+        return of({ messages: [], total: 0 });
+      }
+      const body = answer();
+      return typeof body['status'] === 'number'
+        ? throwError(() => body)
+        : of({
+            execution_lane: lane,
+            runtime_retirement_pending: false,
+            session_runtime_generation: SESSION_RUNTIME_GENERATION_B,
+            ...body,
+          });
+    });
+    ctx.mockHttp.get.mockClear();
+    const reads = () =>
+      ctx.mockHttp.get.mock.calls.filter((call: any[]) =>
+        String(call[0]).endsWith(`/persistent/threads/${threadId}`),
+      ).length;
+    await (ctx.service as any)._flushOutbox();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(
+      ctx.mockHttp.post.mock.calls.filter((call: any[]) =>
+        String(call[0]).endsWith(`/persistent/threads/${threadId}/input`),
+      ),
+    ).toHaveLength(1);
+    return { ...ctx, connect, reads };
+  }
+
+  it('an accepted send while the release is past its point of no return keeps reading until the session is awake', async () => {
+    // The server keeps the message behind an idle release past its point of
+    // no return (always so for a held one): the row stays suspended until
+    // the release finishes, and that sends no frame.
+    vi.useFakeTimers();
+    try {
+      const held = {
+        state: 'release_held',
+        since: '2026-12-06T10:12:00+00:00',
+        reason_code: 'store_unreachable',
+        idle_expires_at: null,
+        next_retry_at: null,
+      };
+      const waking = {
+        state: 'waking',
+        since: null,
+        reason_code: null,
+        idle_expires_at: null,
+        next_retry_at: null,
+      };
+      let answer: Record<string, unknown> = { status: 'suspended', container_lifecycle: held };
+      const ctx = await acceptedSendToAsleepSession('thread-held', () => answer);
+
+      expect(ctx.reads()).toBe(1);
+      expect(ctx.service.threadStatus()).toBe('suspended');
+      expect(ctx.service.containerLifecycle()).toEqual(held);
+
+      // A second message waits behind the same release: one follower only.
+      await expect(ctx.service.sendMessage('and this')).resolves.toBe(true);
+      await (ctx.service as any)._flushOutbox();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(
+        ctx.mockHttp.post.mock.calls.filter((call: any[]) =>
+          String(call[0]).endsWith('/persistent/threads/thread-held/input'),
+        ),
+      ).toHaveLength(2);
+      expect(ctx.reads()).toBe(1);
+
+      answer = { status: 'created', container_lifecycle: waking };
+      await vi.advanceTimersByTimeAsync(WATCHDOG_INTERVAL_MS);
+      expect(ctx.reads()).toBe(2);
+      expect(ctx.service.threadStatus()).toBe('created');
+      expect(ctx.service.containerLifecycle()).toEqual(waking);
+
+      // Awake: the follower is done; the watchdog reads from here.
+      await vi.advanceTimersByTimeAsync(WATCHDOG_INTERVAL_MS);
+      expect(ctx.reads()).toBe(2);
+      expect(ctx.service.threadStatus()).toBe('created');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('the follower stops on a thread switch and on disconnect', async () => {
+    vi.useFakeTimers();
+    try {
+      const asleep = () => ({
+        status: 'suspended',
+        container_lifecycle: {
+          state: 'waking',
+          since: null,
+          reason_code: null,
+          idle_expires_at: null,
+          next_retry_at: null,
+        },
+      });
+
+      // A switch to another Session.
+      const switched = await acceptedSendToAsleepSession('thread-left', asleep);
+      expect(switched.reads()).toBe(1);
+      await vi.advanceTimersByTimeAsync(WATCHDOG_INTERVAL_MS);
+      expect(switched.reads()).toBe(2);
+      switched.connect.mockRestore();
+      await switched.service.connect('thread-other');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(switched.service.threadId()).toBe('thread-other');
+      await vi.advanceTimersByTimeAsync(3 * WATCHDOG_INTERVAL_MS);
+      expect(switched.reads()).toBe(2);
+
+      // disconnect().
+      const closed = await acceptedSendToAsleepSession('thread-closed', asleep);
+      expect(closed.reads()).toBe(1);
+      await vi.advanceTimersByTimeAsync(WATCHDOG_INTERVAL_MS);
+      expect(closed.reads()).toBe(2);
+      closed.service.disconnect();
+      await vi.advanceTimersByTimeAsync(3 * WATCHDOG_INTERVAL_MS);
+      expect(closed.reads()).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  /** A stateless Session in this view, read once through loadThreadMeta as
+   *  connect() reads it; every later read answers `answer()`: a thread, or
+   *  an HTTP error `{status: <number>}`. Run under fake timers. */
+  async function readAsleepSession(threadId: string, answer: () => Record<string, unknown>) {
+    const ctx = createService();
+    ctx.service.threadId.set(threadId);
+    ctx.mockHttp.get.mockImplementation((url: string) => {
+      if (!String(url).endsWith(`/persistent/threads/${threadId}`)) {
+        return of({ messages: [], total: 0 });
+      }
+      const body = answer();
+      return typeof body['status'] === 'number'
+        ? throwError(() => body)
+        : of({
+            execution_lane: 'stateless',
+            runtime_retirement_pending: false,
+            session_runtime_generation: SESSION_RUNTIME_GENERATION,
+            ...body,
+          });
+    });
+    const reads = () =>
+      ctx.mockHttp.get.mock.calls.filter((call: any[]) =>
+        String(call[0]).endsWith(`/persistent/threads/${threadId}`),
+      ).length;
+    await (ctx.service as any).loadThreadMeta(threadId, (ctx.service as any).connectGeneration, {
+      fresh: true,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    return { ...ctx, reads };
+  }
+
+  const lifecycleView = (state: string, reason_code: string | null = null) => ({
+    state,
+    since: '2026-12-06T10:12:00+00:00',
+    reason_code,
+    idle_expires_at: null,
+    next_retry_at: null,
+  });
+
+  it('a read that shows a held release or a wake while asleep keeps reading until the session is awake', async () => {
+    // A reload or remount during a held release or a wake: connect()'s own
+    // read finds the Session asleep with a message waiting behind it.
+    vi.useFakeTimers();
+    try {
+      const held = lifecycleView('release_held', 'release_failed');
+      const waking = lifecycleView('waking');
+      let answer: Record<string, unknown> = { status: 'suspended', container_lifecycle: held };
+      const ctx = await readAsleepSession('thread-found-held', () => answer);
+      expect(ctx.reads()).toBe(1);
+      expect(ctx.service.threadStatus()).toBe('suspended');
+      expect(ctx.service.containerLifecycle()).toEqual(held);
+
+      answer = { status: 'created', container_lifecycle: waking };
+      await vi.advanceTimersByTimeAsync(WATCHDOG_INTERVAL_MS);
+      expect(ctx.reads()).toBe(2);
+      expect(ctx.service.threadStatus()).toBe('created');
+      expect(ctx.service.containerLifecycle()).toEqual(waking);
+
+      await vi.advanceTimersByTimeAsync(2 * WATCHDOG_INTERVAL_MS);
+      expect(ctx.reads()).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("connect()'s own read of a Session asleep behind a held release follows it", async () => {
+    // A reload or remount: connect() reads before it reopens the view.
+    vi.useFakeTimers();
+    try {
+      const ctx = createService();
+      const held = lifecycleView('release_held', 'store_unreachable');
+      let answer: Record<string, unknown> = { status: 'suspended', container_lifecycle: held };
+      ctx.mockHttp.get.mockImplementation((url: string) =>
+        String(url).endsWith('/persistent/threads/thread-reloaded')
+          ? of({
+              execution_lane: 'stateless',
+              runtime_retirement_pending: false,
+              session_runtime_generation: SESSION_RUNTIME_GENERATION,
+              ...answer,
+            })
+          : activeSessionGet(url),
+      );
+      const reads = () =>
+        ctx.mockHttp.get.mock.calls.filter((call: any[]) =>
+          String(call[0]).endsWith('/persistent/threads/thread-reloaded'),
+        ).length;
+      await ctx.service.connect('thread-reloaded');
+      await vi.advanceTimersByTimeAsync(0);
+      const afterConnect = reads();
+      expect(ctx.service.threadStatus()).toBe('suspended');
+      expect(ctx.service.containerLifecycle()).toEqual(held);
+
+      answer = { status: 'awaiting_user', container_lifecycle: null };
+      await vi.advanceTimersByTimeAsync(WATCHDOG_INTERVAL_MS);
+      expect(reads()).toBe(afterConnect + 1);
+      expect(ctx.service.threadStatus()).toBe('awaiting_user');
+      expect(ctx.service.containerLifecycle()).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a plain asleep read starts no follower', async () => {
+    // Plain asleep changes only on a message or an SSH connection; the send
+    // path already covers the message. Asleep since a time: the release has
+    // finished.
+    vi.useFakeTimers();
+    try {
+      const asleep = lifecycleView('suspended');
+      expect(asleep.since).not.toBeNull();
+      const ctx = await readAsleepSession('thread-plain-asleep', () => ({
+        status: 'suspended',
+        container_lifecycle: asleep,
+      }));
+      expect(ctx.reads()).toBe(1);
+      expect(ctx.service.containerLifecycle()).toEqual(asleep);
+      await vi.advanceTimersByTimeAsync(3 * WATCHDOG_INTERVAL_MS);
+      expect(ctx.reads()).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a read that finds the session falling asleep keeps reading until the release has finished', async () => {
+    // A page left open while the Session falls asleep: the first read that
+    // says suspended lands while the release still runs, and the server
+    // gives no since then. The release's finish, a hold or a give-back
+    // follows without a frame.
+    vi.useFakeTimers();
+    try {
+      const falling = { ...lifecycleView('suspended'), since: null };
+      const asleep = lifecycleView('suspended');
+      let answer: Record<string, unknown> = { status: 'suspended', container_lifecycle: falling };
+      const ctx = await readAsleepSession('thread-falling-asleep', () => answer);
+      expect(ctx.reads()).toBe(1);
+      expect(ctx.service.containerLifecycle()).toEqual(falling);
+
+      answer = { status: 'suspended', container_lifecycle: asleep };
+      await vi.advanceTimersByTimeAsync(WATCHDOG_INTERVAL_MS);
+      expect(ctx.reads()).toBe(2);
+      expect(ctx.service.containerLifecycle()).toEqual(asleep);
+      await vi.advanceTimersByTimeAsync(3 * WATCHDOG_INTERVAL_MS);
+      expect(ctx.reads()).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a page open while the session falls asleep follows it from the watchdog's read", async () => {
+    // The watchdog reads a live Session every interval and stops at
+    // suspended; its first suspended read lands while the release runs.
+    vi.useFakeTimers();
+    try {
+      const ctx = createService();
+      const threadId = 'thread-falls-asleep';
+      let answer: Record<string, unknown> = { status: 'active', container_lifecycle: null };
+      ctx.mockHttp.get.mockImplementation((url: string) =>
+        String(url).endsWith(`/persistent/threads/${threadId}`)
+          ? of({
+              execution_lane: 'stateless',
+              runtime_retirement_pending: false,
+              session_runtime_generation: SESSION_RUNTIME_GENERATION,
+              ...answer,
+            })
+          : activeSessionGet(url),
+      );
+      const reads = () =>
+        ctx.mockHttp.get.mock.calls.filter((call: any[]) =>
+          String(call[0]).endsWith(`/persistent/threads/${threadId}`),
+        ).length;
+      await ctx.service.connect(threadId);
+      fireSseOpen(ctx.sseInstances[0]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ctx.service.threadStatus()).toBe('active');
+
+      const falling = { ...lifecycleView('suspended'), since: null };
+      answer = { status: 'suspended', container_lifecycle: falling };
+      const before = reads();
+      await vi.advanceTimersByTimeAsync(WATCHDOG_INTERVAL_MS);
+      expect(reads()).toBe(before + 1);
+      expect(ctx.service.threadStatus()).toBe('suspended');
+      expect(ctx.service.containerLifecycle()).toEqual(falling);
+
+      const asleep = lifecycleView('suspended');
+      answer = { status: 'suspended', container_lifecycle: asleep };
+      await vi.advanceTimersByTimeAsync(WATCHDOG_INTERVAL_MS);
+      expect(reads()).toBe(before + 2);
+      expect(ctx.service.containerLifecycle()).toEqual(asleep);
+      await vi.advanceTimersByTimeAsync(3 * WATCHDOG_INTERVAL_MS);
+      expect(reads()).toBe(before + 2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a follower stops when a held release clears to plain asleep', async () => {
+    // With no message behind it, a release's finish clears the hold and the
+    // Session stays asleep: nothing more to follow.
+    vi.useFakeTimers();
+    try {
+      let answer: Record<string, unknown> = {
+        status: 'suspended',
+        container_lifecycle: lifecycleView('release_held', 'release_failed'),
+      };
+      const ctx = await readAsleepSession('thread-hold-cleared', () => answer);
+      expect(ctx.reads()).toBe(1);
+
+      const asleep = lifecycleView('suspended');
+      answer = { status: 'suspended', container_lifecycle: asleep };
+      await vi.advanceTimersByTimeAsync(WATCHDOG_INTERVAL_MS);
+      expect(ctx.reads()).toBe(2);
+      expect(ctx.service.containerLifecycle()).toEqual(asleep);
+      await vi.advanceTimersByTimeAsync(3 * WATCHDOG_INTERVAL_MS);
+      expect(ctx.reads()).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('an accepted send to an asleep VM session reads it once', async () => {
+    // A VM idle wake answers 202 waking and keeps the row suspended; its
+    // workspace_lifecycle reports the wake, and it has no container view.
+    vi.useFakeTimers();
+    try {
+      const vmWaking = {
+        state: 'waking',
+        since: null,
+        reason_code: null,
+        idle_expires_at: null,
+        next_retry_at: null,
+      };
+      const ctx = await acceptedSendToAsleepSession(
+        'thread-vm-asleep',
+        () => ({ status: 'suspended', container_lifecycle: null, workspace_lifecycle: vmWaking }),
+        {
+          lane: 'pinned',
+          accepted: { accepted: false, state: 'waking', wake_id: 'wake-1', thread_id: 'thread-vm-asleep' },
+        },
+      );
+      expect(ctx.reads()).toBe(1);
+      expect(ctx.service.threadStatus()).toBe('suspended');
+      expect(ctx.service.workspaceLifecycle()).toEqual(vmWaking);
+      expect(ctx.service.containerLifecycle()).toBeNull();
+      await vi.advanceTimersByTimeAsync(3 * WATCHDOG_INTERVAL_MS);
+      expect(ctx.reads()).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // The chat component's QUEUE_BUSY_AFTER_MS: the queued bubble's "busier
+  // than usual" notice comes at this awaitingNoticeElapsedMs.
+  const BUSY_NOTICE_AFTER_MS = 10_000;
+
+  /** One Session read as the follower and the watchdog make it. */
+  const readSessionOnce = (service: PersistentChatService, threadId: string) =>
+    (service as any).loadThreadMeta(threadId, (service as any).connectGeneration, {
+      fresh: true,
+      lifecycleOnly: true,
+    });
+
+  it('counts the busy notice from the read that shows the woken workspace back, and the elapsed counter from the send', async () => {
+    // A wake of tens of seconds is not a busy system: once the workspace is
+    // back the notice gets its own 10 s, while "Waiting for m:ss" keeps the
+    // person's whole wait. Timer order moves the read by a tick, so the
+    // assertions hold around the 10 s mark, not on exact values.
+    vi.useFakeTimers();
+    try {
+      let answer: Record<string, unknown> = {
+        status: 'suspended',
+        container_lifecycle: lifecycleView('waking'),
+      };
+      const ctx = await acceptedSendToAsleepSession('thread-woken', () => answer);
+      TestBed.tick();
+      expect(ctx.service.isAwaitingTurn()).toBe(true);
+      expect(ctx.service.containerLifecycle()?.state).toBe('waking');
+
+      // While it wakes, the notice (the waking hint) counts from the send.
+      await vi.advanceTimersByTimeAsync(BUSY_NOTICE_AFTER_MS);
+      TestBed.tick();
+      expect(ctx.service.containerLifecycle()?.state).toBe('waking');
+      expect(ctx.service.awaitingWorkspaceBackAt()).toBeNull();
+      expect(ctx.service.awaitingNoticeElapsedMs()).toBeGreaterThanOrEqual(BUSY_NOTICE_AFTER_MS);
+      expect(ctx.service.awaitingNoticeElapsedMs()).toBe(ctx.service.awaitingElapsedMs());
+
+      // The follower's next read shows it back.
+      answer = { status: 'created', container_lifecycle: null };
+      await vi.advanceTimersByTimeAsync(WATCHDOG_INTERVAL_MS);
+      TestBed.tick();
+      expect(ctx.service.threadStatus()).toBe('created');
+      expect(ctx.service.containerLifecycle()).toBeNull();
+      expect(ctx.service.isAwaitingTurn()).toBe(true);
+      expect(ctx.service.awaitingWorkspaceBackAt()).not.toBeNull();
+      expect(ctx.service.awaitingNoticeElapsedMs()).toBeLessThan(BUSY_NOTICE_AFTER_MS);
+      expect(ctx.service.awaitingElapsedMs()).toBeGreaterThanOrEqual(
+        BUSY_NOTICE_AFTER_MS + WATCHDOG_INTERVAL_MS,
+      );
+
+      await vi.advanceTimersByTimeAsync(BUSY_NOTICE_AFTER_MS);
+      expect(ctx.service.awaitingNoticeElapsedMs()).toBeGreaterThanOrEqual(BUSY_NOTICE_AFTER_MS);
+      expect(ctx.service.awaitingElapsedMs()).toBeGreaterThanOrEqual(
+        2 * BUSY_NOTICE_AFTER_MS + WATCHDOG_INTERVAL_MS,
+      );
+
+      // A view that comes back drops the stamp: the notice counts from the
+      // send again until the next return.
+      answer = { status: 'suspended', container_lifecycle: lifecycleView('waking') };
+      await readSessionOnce(ctx.service, 'thread-woken');
+      TestBed.tick();
+      expect(ctx.service.containerLifecycle()?.state).toBe('waking');
+      expect(ctx.service.awaitingWorkspaceBackAt()).toBeNull();
+      expect(ctx.service.awaitingNoticeElapsedMs()).toBe(ctx.service.awaitingElapsedMs());
+
+      // The stretch's end drops it as well.
+      answer = { status: 'created', container_lifecycle: null };
+      await vi.advanceTimersByTimeAsync(WATCHDOG_INTERVAL_MS);
+      TestBed.tick();
+      expect(ctx.service.awaitingWorkspaceBackAt()).not.toBeNull();
+      ctx.service.pendingTurnCount.set(0);
+      TestBed.tick();
+      expect(ctx.service.awaitingWorkspaceBackAt()).toBeNull();
+      expect(ctx.service.awaitingNoticeElapsedMs()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a VM lifecycle or a missing container_lifecycle never restarts the notice count', async () => {
+    // No container view in the stretch, no restart: the notice counts from
+    // the send as before. A VM Session reports its own lifecycle (a container
+    // view beside it is not one), a pinned Session gets no container view,
+    // and an older orchestrator sends no container_lifecycle at all.
+    vi.useFakeTimers();
+    try {
+      const variants: {
+        name: string;
+        lane: 'stateless' | 'pinned';
+        asleep: Record<string, unknown>;
+        back: Record<string, unknown>;
+      }[] = [
+        {
+          name: 'vm',
+          lane: 'pinned',
+          asleep: {
+            status: 'suspended',
+            container_lifecycle: null,
+            workspace_lifecycle: lifecycleView('waking'),
+          },
+          back: {
+            status: 'created',
+            container_lifecycle: null,
+            workspace_lifecycle: lifecycleView('ready'),
+          },
+        },
+        {
+          name: 'vm-beside-container-view',
+          lane: 'pinned',
+          asleep: {
+            status: 'suspended',
+            container_lifecycle: lifecycleView('waking'),
+            workspace_lifecycle: lifecycleView('waking'),
+          },
+          back: {
+            status: 'created',
+            container_lifecycle: null,
+            workspace_lifecycle: lifecycleView('ready'),
+          },
+        },
+        {
+          name: 'pinned',
+          lane: 'pinned',
+          asleep: { status: 'suspended', container_lifecycle: null },
+          back: { status: 'created', container_lifecycle: null },
+        },
+        {
+          name: 'older-orchestrator',
+          lane: 'stateless',
+          asleep: { status: 'suspended' },
+          back: { status: 'created' },
+        },
+      ];
+      for (const variant of variants) {
+        const threadId = `thread-no-view-${variant.name}`;
+        let answer = variant.asleep;
+        const ctx = await acceptedSendToAsleepSession(threadId, () => answer, {
+          lane: variant.lane,
+        });
+        TestBed.tick();
+        expect(ctx.service.isAwaitingTurn(), variant.name).toBe(true);
+        await vi.advanceTimersByTimeAsync(BUSY_NOTICE_AFTER_MS);
+
+        answer = variant.back;
+        await readSessionOnce(ctx.service, threadId);
+        TestBed.tick();
+        await vi.advanceTimersByTimeAsync(1_000);
+        TestBed.tick();
+        const notice = ctx.service.awaitingNoticeElapsedMs();
+        expect(ctx.service.threadStatus(), variant.name).toBe('created');
+        expect(ctx.service.containerLifecycle(), variant.name).toBeNull();
+        expect(ctx.service.awaitingWorkspaceBackAt(), variant.name).toBeNull();
+        expect(notice, variant.name).toBeGreaterThanOrEqual(BUSY_NOTICE_AFTER_MS);
+        expect(notice, variant.name).toBe(ctx.service.awaitingElapsedMs());
+        ctx.service.disconnect();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a send whose first read fails reads again until a read answers', async () => {
+    // Only a read that answers says whether the wake is under way; a failed
+    // one leaves the view as it was before the send.
+    vi.useFakeTimers();
+    try {
+      let answer: Record<string, unknown> = { status: 503 };
+      const ctx = await acceptedSendToAsleepSession('thread-first-read-failed', () => answer);
+      expect(ctx.reads()).toBe(1);
+      expect(ctx.service.threadStatus()).toBe('suspended');
+
+      answer = { status: 'created', container_lifecycle: lifecycleView('waking') };
+      await vi.advanceTimersByTimeAsync(WATCHDOG_INTERVAL_MS);
+      expect(ctx.reads()).toBe(2);
+      expect(ctx.service.threadStatus()).toBe('created');
+      await vi.advanceTimersByTimeAsync(2 * WATCHDOG_INTERVAL_MS);
+      expect(ctx.reads()).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('the follower stops when the session is gone', async () => {
+    vi.useFakeTimers();
+    try {
+      const waking = { status: 'suspended', container_lifecycle: lifecycleView('waking') };
+
+      // Deleted elsewhere: the second read answers 404, and none follows.
+      let answer: Record<string, unknown> = waking;
+      const gone = await readAsleepSession('thread-gone', () => answer);
+      expect(gone.reads()).toBe(1);
+      answer = { status: 404 };
+      await vi.advanceTimersByTimeAsync(WATCHDOG_INTERVAL_MS);
+      expect(gone.reads()).toBe(2);
+      await vi.advanceTimersByTimeAsync(3 * WATCHDOG_INTERVAL_MS);
+      expect(gone.reads()).toBe(2);
+      expect(gone.service.threadStatus()).toBe('suspended');
+
+      // Any other error: it reads again at the same interval.
+      let other: Record<string, unknown> = waking;
+      const unavailable = await readAsleepSession('thread-unavailable', () => other);
+      expect(unavailable.reads()).toBe(1);
+      other = { status: 503 };
+      await vi.advanceTimersByTimeAsync(WATCHDOG_INTERVAL_MS);
+      expect(unavailable.reads()).toBe(2);
+      await vi.advanceTimersByTimeAsync(WATCHDOG_INTERVAL_MS);
+      expect(unavailable.reads()).toBe(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a thread read sets the container lifecycle and a switch or an End clears it', async () => {
+    const ctx = createService();
+    const id = 'thread-container-state';
+    ctx.service.threadId.set(id);
+    const asleep = {
+      state: 'suspended',
+      since: '2026-12-06T10:12:00+00:00',
+      reason_code: null,
+      idle_expires_at: null,
+      next_retry_at: null,
+    };
+    let meta: Record<string, unknown> = {};
+    ctx.mockHttp.get.mockImplementation((url: string) =>
+      String(url).endsWith(`/persistent/threads/${id}`)
+        ? of({ status: 'suspended', execution_lane: 'stateless', runtime_retirement_pending: false, ...meta })
+        : of({ messages: [], total: 0 }),
+    );
+    const read = () =>
+      (ctx.service as any).loadThreadMeta(id, (ctx.service as any).connectGeneration, { fresh: true });
+
+    meta = { container_lifecycle: asleep };
+    await read();
+    expect(ctx.service.containerLifecycle()).toEqual(asleep);
+    expect(ctx.service.workspaceLifecycle()).toBeNull();
+
+    meta = {};
+    await read();
+    expect(ctx.service.containerLifecycle()).toBeNull();
+
+    meta = { container_lifecycle: asleep };
+    await read();
+    expect(ctx.service.containerLifecycle()).toEqual(asleep);
+    ctx.service.disconnect();
+    expect(ctx.service.containerLifecycle()).toBeNull();
+
+    await read();
+    expect(ctx.service.containerLifecycle()).toEqual(asleep);
+    (ctx.service as any)._retireTerminalControl(id);
+    expect(ctx.service.threadStatus()).toBe('ended');
+    expect(ctx.service.containerLifecycle()).toBeNull();
+  });
+
   it('sendMessage with an attachment on an ended thread resumes FIRST and uploads after', async () => {
     // Pre-Task-4 the upload ran above the ended-thread branch, so on a
     // pod/VM-tier ended thread it 409'd against a torn-down workspace,
@@ -4710,11 +5417,59 @@ describe('PersistentChatService — control commands', () => {
     expect(ctx.service.outbox()).toEqual([]);
   });
 
-  it('/done sends archive', async () => {
+  it('/done on an open socket ends through the owner End path, never the archive verb', async () => {
+    // The End route is what records the user's End (the legion hides a
+    // session its owner ended): /done and the End button must do the same.
     const ctx = await readySession();
+    expect(ctx.service.controlTransport('archive')).toBe('websocket');
+    ctx.mockHttp.delete.mockReturnValue(of({ status: 'ending', retirement_disposition: 'ended' }));
+    const stamps = vi.spyOn(ctx.service as any, '_systemMessage');
+
     await ctx.service.sendMessage('/done');
+    await Promise.resolve();
+
+    expect(stamps).toHaveBeenCalledWith('Ending session...');
+    expect(ctx.mockHttp.delete).toHaveBeenCalledTimes(1);
+    expect(ctx.mockHttp.delete.mock.calls[0][0]).toMatch(/\/persistent\/threads\/thread-c$/);
     const sent = ctx.wsInstances[0].send.mock.calls.map((c: any) => JSON.parse(c[0]));
-    expect(sent).toContainEqual({ method: 'archive' });
+    expect(sent.some((frame: any) => frame.method === 'archive')).toBe(false);
+    expect(ctx.service.error()).toBeNull();
+  });
+
+  it('/done mid-turn that the user declines takes its "Ending session..." line back', async () => {
+    // The line is said at once; End then asks before stopping the turn in
+    // flight. Declined, the session runs on, so the line must not stay.
+    const confirmSpy = vi.spyOn(globalThis, 'confirm').mockReturnValue(false);
+    try {
+      const ctx = await readySession();
+      ctx.mockHttp.delete.mockReturnValue(
+        throwError(() => ({ status: 409, error: { detail: { code: 'turn_in_flight' } } })),
+      );
+      const ending = () =>
+        ctx.service.turns().filter((t: any) => t.kind === 'system' && t.content === 'Ending session...');
+
+      await ctx.service.sendMessage('/done');
+      expect(ending()).toHaveLength(1);
+      for (let i = 0; i < 5; i++) await Promise.resolve();
+
+      expect(confirmSpy).toHaveBeenCalledWith('sessions.confirmEndMidTurn');
+      expect(ctx.mockHttp.delete).toHaveBeenCalledTimes(1);
+      expect(ending()).toHaveLength(0);
+      expect(ctx.service.error()).toBeNull();
+
+      // Confirmed, End goes ahead and the line stays.
+      confirmSpy.mockReturnValue(true);
+      ctx.mockHttp.delete
+        .mockReturnValueOnce(throwError(() => ({ status: 409, error: { detail: { code: 'turn_in_flight' } } })))
+        .mockReturnValueOnce(of({ status: 'ending', retirement_disposition: 'ended' }));
+      await ctx.service.sendMessage('/done');
+      for (let i = 0; i < 5; i++) await Promise.resolve();
+
+      expect(ctx.mockHttp.delete.mock.calls[2][0]).toMatch(/\?force=true$/);
+      expect(ending()).toHaveLength(1);
+    } finally {
+      confirmSpy.mockRestore();
+    }
   });
 
   it('/undo preserves the pinned legacy WebSocket transport exactly', async () => {
@@ -12198,7 +12953,9 @@ describe('PersistentChatService — awaiting-turn state (queued input visibility
   // The queued bubble escalates on time alone ("busier than usual" at 10 s,
   // elapsed counter at 60 s) — never on a queue position. The clock lives in
   // the service, keyed off isAwaitingTurn, so every pendingTurnCount reset
-  // ends it without each site knowing.
+  // ends it without each site knowing. Both count from the send; only a
+  // stretch that saw a container workspace come back counts the notice from
+  // that return (the asleep-Session cases above).
   it('stamps awaitingSince and advances awaitingElapsedMs once a second while queued', async () => {
     const ctx = await readySession();
     vi.useFakeTimers();
@@ -12208,11 +12965,18 @@ describe('PersistentChatService — awaiting-turn state (queued input visibility
       TestBed.tick();
       expect(ctx.service.awaitingSince()).not.toBeNull();
       expect(ctx.service.awaitingElapsedMs()).toBe(0);
+      expect(ctx.service.awaitingNoticeElapsedMs()).toBe(0);
 
       vi.advanceTimersByTime(10_000);
       expect(ctx.service.awaitingElapsedMs()).toBe(10_000);
       vi.advanceTimersByTime(55_000);
       expect(ctx.service.awaitingElapsedMs()).toBe(65_000);
+      // An awake Session read without container_lifecycle: the notice counts
+      // from the send, as the elapsed counter does.
+      TestBed.tick();
+      expect(ctx.service.containerLifecycle()).toBeNull();
+      expect(ctx.service.awaitingWorkspaceBackAt()).toBeNull();
+      expect(ctx.service.awaitingNoticeElapsedMs()).toBe(65_000);
     } finally {
       vi.useRealTimers();
     }
@@ -12232,8 +12996,11 @@ describe('PersistentChatService — awaiting-turn state (queued input visibility
       TestBed.tick();
       expect(ctx.service.awaitingSince()).toBeNull();
       expect(ctx.service.awaitingElapsedMs()).toBe(0);
+      expect(ctx.service.awaitingNoticeElapsedMs()).toBe(0);
+      expect(ctx.service.awaitingWorkspaceBackAt()).toBeNull();
       vi.advanceTimersByTime(5_000);
       expect(ctx.service.awaitingElapsedMs()).toBe(0);
+      expect(ctx.service.awaitingNoticeElapsedMs()).toBe(0);
     } finally {
       vi.useRealTimers();
     }
@@ -12251,6 +13018,8 @@ describe('PersistentChatService — awaiting-turn state (queued input visibility
     expect(ctx.service.pendingTurnCount()).toBe(0);
     expect(ctx.service.awaitingSince()).toBeNull();
     expect(ctx.service.awaitingElapsedMs()).toBe(0);
+    expect(ctx.service.awaitingNoticeElapsedMs()).toBe(0);
+    expect(ctx.service.awaitingWorkspaceBackAt()).toBeNull();
   });
 
   it('an unstarted turn can never decrement below zero', async () => {

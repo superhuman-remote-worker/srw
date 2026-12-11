@@ -25,6 +25,16 @@ from fastapi.testclient import TestClient
 from orchestrator.routers import thread_session
 
 from ._mounted_router import mount_router
+from .test_stateless_idle_release_projection import (
+    END_RECORD_CASES,
+    END_RECORD_IDENTITIES,
+    END_RECORD_KEYS,
+    POD_UID,
+    WORKSPACE_IDENTITIES,
+    WORKSPACE_IDENTITY_CASES,
+    WORKSPACE_IDENTITY_KEYS,
+    _mounted_cloud_folders,
+)
 
 THREAD_ID = "11111111-2222-4333-8444-555555555555"
 PROJECT_ID = "22222222-3333-4444-8555-666666666666"
@@ -158,6 +168,87 @@ def test_detail_route_projects_settled_permanent_cleanup_as_ending() -> None:
     assert body["retirement_permanent"] is True
     assert "runtime_retirement_token" not in body
     assert "runtime_retirement_context" not in body
+    assert "_stateless_workspace_retirement_settled" not in response.text
+    assert "6a5b7eb8-ba34-4179-884d-7da1bee7bcc8" not in response.text
+
+
+@pytest.mark.parametrize(("make", "public"), END_RECORD_CASES)
+def test_detail_route_publishes_no_end_records(make, public) -> None:
+    row = {
+        **_raw_row(),
+        "runtime_retirement_token": None,
+        "runtime_retirement_authorized_at": None,
+        "runtime_retirement_context": None,
+        "runtime_retirement_stage_receipt": None,
+        **make(),
+        "id": THREAD_ID,
+    }
+
+    response = _client(_Store(), row).get(f"/api/persistent/threads/{THREAD_ID}")
+
+    assert response.status_code == 200
+    for key in END_RECORD_KEYS:
+        assert key not in response.text
+    for identity in END_RECORD_IDENTITIES:
+        assert identity not in response.text
+    body = response.json()
+    assert (
+        body["runtime_retirement_pending"],
+        body["retirement_disposition"],
+        body["retirement_permanent"],
+    ) == public
+
+
+@pytest.mark.parametrize(("make", "public", "lifecycle"), WORKSPACE_IDENTITY_CASES)
+def test_detail_route_publishes_no_ide_record_claim_record_or_pod_address(
+    make, public, lifecycle
+) -> None:
+    row = {
+        **_raw_row(),
+        "runtime_retirement_token": None,
+        "runtime_retirement_authorized_at": None,
+        "runtime_retirement_context": None,
+        "runtime_retirement_stage_receipt": None,
+        **make(),
+        "id": THREAD_ID,
+    }
+
+    response = _client(_Store(), row).get(f"/api/persistent/threads/{THREAD_ID}")
+
+    assert response.status_code == 200
+    for key in WORKSPACE_IDENTITY_KEYS:
+        assert key not in response.text
+    for identity in WORKSPACE_IDENTITIES:
+        assert identity not in response.text
+    body = response.json()
+    assert (
+        body["runtime_retirement_pending"],
+        body["retirement_disposition"],
+        body["retirement_permanent"],
+    ) == public
+    assert body["container_lifecycle"] == lifecycle
+
+
+def test_detail_route_names_no_pod_uid_in_the_mount_records() -> None:
+    row = {
+        **_raw_row(),
+        "runtime_retirement_token": None,
+        "runtime_retirement_authorized_at": None,
+        "runtime_retirement_context": None,
+        "runtime_retirement_stage_receipt": None,
+        **_mounted_cloud_folders(),
+        "id": THREAD_ID,
+    }
+
+    response = _client(_Store(), row).get(f"/api/persistent/threads/{THREAD_ID}")
+
+    assert response.status_code == 200
+    assert POD_UID not in response.text
+    # The Cockpit still reads each folder's state from the record.
+    assert (
+        response.json()["metadata"]["cloud_mount_status"]["mounts"]
+        == json.loads(row["metadata"])["cloud_mount_status"]["mounts"]
+    )
 
 
 def test_detail_route_mints_a_missing_handle_and_projects_mounts() -> None:
@@ -272,6 +363,37 @@ def test_detail_says_when_the_workspace_passed_its_network_check() -> None:
     store.container_workspace_network_checks.return_value = {}
     body = _client(store).get(f"/api/persistent/threads/{THREAD_ID}").json()
     assert body["workspace_network_verified_at"] is None
+
+
+def test_detail_carries_the_container_lifecycle_of_an_asleep_session() -> None:
+    row = {
+        **_raw_row(),
+        "execution_lane": "stateless",
+        "status": "suspended",
+        "runtime_retirement_token": None,
+        "runtime_retirement_authorized_at": None,
+        "runtime_retirement_context": None,
+        "metadata": json.dumps(
+            {
+                "workspace_container": {
+                    "status": "suspended",
+                    "provisioner": "k8s",
+                    "_snapshot_restore_required": True,
+                    "suspended_at": "2026-12-06T10:12:00+00:00",
+                }
+            }
+        ),
+    }
+
+    body = _client(_Store(), row).get(f"/api/persistent/threads/{THREAD_ID}").json()
+
+    assert body["container_lifecycle"]["state"] == "suspended"
+    assert body["workspace_lifecycle"] is None
+    # The asleep record itself stays public as it was.
+    assert (
+        body["metadata"]["workspace_container"]
+        == json.loads(row["metadata"])["workspace_container"]
+    )
 
 
 @pytest.mark.parametrize("permanent", [False, True])

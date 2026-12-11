@@ -158,7 +158,7 @@ prerequisites, the bootstrap script, the Helm install and a smoke test. The
 
 ## First steps in Cockpit
 
-Open the Cockpit address and sign in. You land on an empty chat.
+Open the Cockpit address and sign in. You land on a new chat.
 
 ### 1. Add models
 
@@ -183,12 +183,41 @@ default. Installs made with a model already seeded may skip this step.
 
 ### 2. Start a session
 
-A session is a live conversation with an agent. Type into the empty chat (or
-choose **New chat** in the rail) and send: the session starts when you send
-the first message. Cockpit shows **Starting session** while it creates the
-thread, provisions the agent and connects. For more control, choose
-**Advanced options** to pick the **Expert**, **Workspace** and **Connectors**
-before you start.
+A session is a live conversation with an agent. In a new chat (choose **New
+chat** in the rail for another), the message box says "Just start typing —
+your session spins up when you send." Type and send: the session starts when
+you send the first message. Cockpit shows **Starting session** while it
+creates the thread, provisions the agent and connects. For more control,
+choose **Settings** in the chat's header bar before you send. It opens **New
+Session**, where you pick the **Expert**, **Workspace** and **Connectors**, and
+what you typed goes with you into the new session. When the header is short
+of room, the button shows only its icon. On a running session, the same
+button opens the session's settings beside the conversation.
+
+Above the message box, the new chat shows your **legion**: what you have
+running and standing by. Each project is a frame, with the project's officer
+alone in its first row. Each job and automation of your projects, and each of
+your own sessions, is a dot in the colour of its model, and a ring around a
+dot means that it is working or waiting for you. Point at a dot to see what
+it is, and click it to open it; from the keyboard, the legion is one Tab stop
+and the arrow keys move between the dots. On a touch screen, tap a frame to
+see its work as a list. The round **i** button at the top right names the
+colours. Until you have work, it says "No one in the field yet. Your
+sessions, jobs and automations fall in here." with a link, **Set up an
+automation**. An administrator on **All data**, the default, sees everyone's
+jobs, automations and officers there, not only those of their own projects;
+**Only my data** narrows it to what a member sees.
+
+A frame shows a few dots and counts the rest as **+N**, and when not every
+project fits, the last frame reads **All projects**. Both open the whole
+legion, where each project also has a **List** of its work. The whole legion
+is also under **Settings → Overview → Legion**, and the **Workbench** offers
+it as a panel. Your personal project shows there, and everywhere else in the
+Cockpit, as **Personal project** until you rename it. To see starter
+prompts in the legion's place, turn off **Show your legion** under
+**Settings → General → New chat screen**; the choice is saved on your
+account. An administrator chooses the colours: see
+[Model colours](models.md#model-colours).
 
 ### 3. Create a job
 

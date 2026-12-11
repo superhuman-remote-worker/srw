@@ -638,16 +638,42 @@ describe('PersistentChatService — instant-landing draft sessions', () => {
         })));
         ctx.service.enterDraftSession();
         await flushTick();
-        expect(ctx.service.error()).toBe('Project access changed');
+        // Stated once, on the landing's line with Retry above the input (D18),
+        // with the server's reason; not also in the dismissable banner.
+        expect(ctx.service.draftDefaultsErrorText()).toBe('Project access changed');
+        expect(ctx.service.error()).toBeNull();
         expect(ctx.service.draftDefaultsError()).toBe(true);
         expect(await ctx.service.sendMessage('hello')).toBe(false);
         expect(ctx.service.outbox()).toEqual([]);
         expect(createPosts(ctx)).toEqual([]);
         ctx.mockHttp.post.mockImplementation(post);
         await ctx.service.retryDraftDefaults();
+        expect(ctx.service.draftDefaultsErrorText()).toBeNull();
         expect(await ctx.service.sendMessage('hello')).toBe(true);
         await flushTick();
         expect(createPosts(ctx)).toHaveLength(1);
+    });
+
+    it("keeps the banner's reason for a refused start's recovery card, whose own control has none", async () => {
+        const opts = {createFails: true};
+        const ctx = createService(opts);
+        ctx.service.enterDraftSession();
+        await flushTick();
+        await ctx.service.sendMessage('hello');
+        await flushTick();
+        expect(ctx.service.outbox()).toHaveLength(1);
+        const post = ctx.mockHttp.post.getMockImplementation();
+        ctx.mockHttp.post.mockImplementation((url: string, ...rest: unknown[]) =>
+            url.includes('/persistent/threads/preview')
+                ? throwError(() => new HttpErrorResponse({status: 403, error: {detail: 'Project access changed'}}))
+                : post!(url, ...rest));
+
+        ctx.service.setDraftWorkspaceChoice({kind: 'inline', spec: {backend: 'vm'}});
+        await flushTick();
+
+        expect(ctx.service.draftDefaultsError()).toBe(true);
+        expect(ctx.service.draftDefaultsErrorText()).toBe('Project access changed');
+        expect(ctx.service.error()).toBe('Project access changed');
     });
 
     it('ignores a stale preview after a workspace change', async () => {

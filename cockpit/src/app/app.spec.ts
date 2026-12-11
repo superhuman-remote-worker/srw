@@ -4,6 +4,9 @@ import {provideRouter} from '@angular/router';
 import {beforeAll, beforeEach, describe, expect, it, vi} from 'vitest';
 
 import {App} from './app';
+
+// The workbench test only checks which module the legion panel loads.
+vi.mock('./views/legion/legion-page.component', () => ({LegionPageComponent: class LegionPageStandIn {}}));
 import {UserService, UserLoadState} from './core/services/user.service';
 import {ViewportService} from './core/services/viewport.service';
 import {SidebarService} from './core/services/sidebar.service';
@@ -114,5 +117,13 @@ describe('App shell when the user cannot be loaded', () => {
 
     expect(root.querySelector('[role="alert"]')).toBeNull();
     expect(root.querySelector('router-outlet')).not.toBeNull();
+  });
+
+  it('offers the legion as a workbench panel, loading its full view', async () => {
+    render('loading');
+    const register = TestBed.inject(ComponentRegistryService).register as ReturnType<typeof vi.fn>;
+    const legion = register.mock.calls.map(([meta]) => meta).find((meta) => meta.type === 'legion');
+    expect(legion?.displayName).toBe('Legion');
+    expect(await legion.load()).toBe((await import('./views/legion/legion-page.component')).LegionPageComponent);
   });
 });

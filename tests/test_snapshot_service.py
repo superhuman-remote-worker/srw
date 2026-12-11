@@ -22,12 +22,13 @@
 See knowledge-base/knowledge/features/workspace_durability_tiering.md §C2/§C3.
 """
 
+import base64
 import hashlib
 import json
 import logging
 import os
 from datetime import datetime, timedelta, timezone
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from botocore.exceptions import (
@@ -37,15 +38,23 @@ from botocore.exceptions import (
     EndpointConnectionError,
     HTTPClientError,
     IncompleteReadError,
+    NoCredentialsError,
     ProxyConnectionError,
     ReadTimeoutError,
     ResponseStreamingError,
     SSLError,
 )
 
+from orchestrator.services.container_idle_release import ContainerIdleReleaseService
+from orchestrator.services.managed_repository_process_retirement import (
+    strip_checkout_tokens_command,
+)
 from orchestrator.services.snapshot_service import (
+    CHECKOUT_TOKEN_STRIP_FAILED_STATUS,
+    POD_CAPTURE_DIRS,
     SnapshotService,
     SnapshotStoreUnreachable,
+    _snapshot_tar_pipeline,
     snapshot_store_unreachable,
 )
 
@@ -1155,7 +1164,10 @@ class TestStoreReprobe:
         assert svc.is_available is True
         assert svc.needs_reprobe is False
         assert svc._s3 is client
-        assert built == ["http://garage:3900", "http://garage:3900"]
+        assert svc._s3_check is client
+        # One client on the failing probe; the data client and the check
+        # client on the re-probe.
+        assert built == ["http://garage:3900"] * 3
 
     @pytest.mark.asyncio
     async def test_a_permanent_403_keeps_failing_with_a_rate_limited_warning(
@@ -1173,11 +1185,71 @@ class TestStoreReprobe:
         assert results == [False] * 12
         assert svc.is_available is False
         assert svc._s3 is None
+        assert svc._s3_check is None
         warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
         assert [r.getMessage().split(" failed")[0] for r in warnings] == [
             "Snapshot service: S3 re-probe 1",
             "Snapshot service: S3 re-probe 11",
         ]
+
+    @pytest.mark.asyncio
+    async def test_the_check_client_has_short_timeouts(self, store, monkeypatch):
+        from orchestrator.services import snapshot_service as module
+
+        built = []
+
+        def build(service_name, **kwargs):
+            client = MagicMock(name=f"client-{len(built)}")
+            built.append((service_name, kwargs, client))
+            return client
+
+        monkeypatch.setattr(module, "boto3", MagicMock(client=build))
+        # Each client's configuration, as the client is given it.
+        monkeypatch.setattr(module, "BotoConfig", lambda **kwargs: kwargs)
+        monkeypatch.setenv("SNAPSHOT_S3_ACCESS_KEY_ID", "key-id")
+        monkeypatch.setenv("SNAPSHOT_S3_SECRET_ACCESS_KEY", "key-secret")
+        monkeypatch.setenv("S3_REGION", "eu-central-1")
+        svc = SnapshotService()
+
+        await svc.connect(db=None)
+
+        assert svc.is_available is True
+        (
+            (data_service, data_kwargs, data_client),
+            (
+                check_service,
+                check_kwargs,
+                check_client,
+            ),
+        ) = built
+        # The data client is as it was: three retries, botocore's own waits.
+        assert data_kwargs.pop("config") == {
+            "signature_version": "s3v4",
+            "retries": {"max_attempts": 3, "mode": "standard"},
+        }
+        assert check_kwargs.pop("config") == {
+            "signature_version": "s3v4",
+            "connect_timeout": 5,
+            "read_timeout": 10,
+            "retries": {"total_max_attempts": 2, "mode": "standard"},
+        }
+        # The same store, key and region.
+        assert data_service == check_service == "s3"
+        assert (
+            data_kwargs
+            == check_kwargs
+            == {
+                "endpoint_url": "http://garage:3900",
+                "aws_access_key_id": "key-id",
+                "aws_secret_access_key": "key-secret",
+                "region_name": "eu-central-1",
+            }
+        )
+        assert svc._s3 is data_client
+        assert svc._s3_check is check_client
+        # The bucket is ensured on the data client, as before.
+        data_client.head_bucket.assert_called_once_with(Bucket="srw-snapshots")
+        check_client.head_bucket.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_an_unconfigured_store_is_never_reprobed(self, monkeypatch):
@@ -1261,16 +1333,19 @@ class TestGcSoftDeleteUnfinishedJobs:
 class TestStoreUnreachable:
     """A caller that asks (``raise_unreachable=True``) learns that the store
     could not be reached: the S3 client's connection and time-out errors
-    raise ``SnapshotStoreUnreachable``. An answer of the store (a missing
-    object, access denied, a 5xx) is not one, and a caller that does not
-    ask sees exactly what it saw before: ``None`` or ``False``."""
+    raise ``SnapshotStoreUnreachable``. A missing object is an answer
+    (``None``). A refused read is not an answer: any other error of the read
+    (access denied, a 5xx, missing credentials) reaches a caller that asks as
+    it is (ruling W4-25). A caller that does not ask sees exactly what it saw
+    before: ``None`` or ``False``."""
 
     _JOB_ID = "11111111-2222-4333-8444-555555555555"
     _ARCHIVE = b"an archive"
 
     @staticmethod
-    def _answers(svc, **by_name):
-        """``get_object`` answers each object name with bytes or raises."""
+    def _answers(svc, *, client=None, **by_name):
+        """``get_object`` of ``client`` (the data client unless one is named)
+        answers each object name with bytes or raises."""
 
         reads = []
 
@@ -1285,7 +1360,7 @@ class TestStoreUnreachable:
             body.read.side_effect = lambda _size: chunks.pop(0)
             return {"Body": body}
 
-        svc._s3.get_object.side_effect = get_object
+        (client if client is not None else svc._s3).get_object.side_effect = get_object
         return reads
 
     def _manifest(self) -> bytes:
@@ -1335,15 +1410,192 @@ class TestStoreUnreachable:
             await svc.get_manifest(self._JOB_ID, raise_unreachable=True)
         assert reads == ["manifest.json", "manifest.json"]
 
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("code", ["NoSuchKey", "AccessDenied", "NoSuchBucket"])
-    async def test_a_manifest_the_store_refused_is_none(self, svc, code):
-        self._answers(
-            svc,
-            **{"manifest.json": ClientError({"Error": {"Code": code}}, "GetObject")},
+    @staticmethod
+    def _refused(code: str) -> ClientError:
+        return ClientError(
+            {"Error": {"Code": code, "Message": "the store's own words"}},
+            "GetObject",
         )
 
+    def _store_check(self, svc, entity_type: str):
+        """The idle release's store check, asking this real snapshot service."""
+        release = ContainerIdleReleaseService(
+            db=None, provisioner=None, snapshot_service=svc, suspension=None
+        )
+        return release._store_answers(self._JOB_ID, entity_type=entity_type)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("code", ["NoSuchKey", "404", "NotFound"])
+    async def test_a_missing_manifest_is_an_answer(self, svc, code):
+        self._answers(svc, **{"manifest.json": self._refused(code)})
+
         assert await svc.get_manifest(self._JOB_ID, raise_unreachable=True) is None
+        assert await self._store_check(svc, "jobs")() is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "error",
+        [NoCredentialsError(), HTTPClientError(error="Invalid URL 'http//garage'")],
+        ids=["no-credentials", "http-client-error"],
+    )
+    async def test_a_read_that_fails_without_a_store_error_is_not_an_answer(
+        self, svc, error
+    ):
+        self._answers(svc, **{"manifest.json": error})
+
+        # A caller that does not ask sees what it saw before.
+        assert await svc.get_manifest(self._JOB_ID) is None
+        with pytest.raises(type(error)):
+            await svc.get_manifest(self._JOB_ID, raise_unreachable=True)
+        assert await self._store_check(svc, "jobs")() is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("code", ["AccessDenied", "NoSuchBucket", "503"])
+    async def test_a_manifest_read_the_store_refuses_is_not_an_answer(
+        self, svc, code, caplog
+    ):
+        # Ruling W4-25: a store that refuses the job's read cannot take its
+        # capture either, so the job is not quiesced for it.
+        self._answers(svc, **{"manifest.json": self._refused(code)})
+
+        # A caller that does not ask sees what it saw before.
+        assert await svc.get_manifest(self._JOB_ID) is None
+
+        caplog.clear()
+        caplog.set_level(logging.DEBUG)
+        with pytest.raises(ClientError) as raised:
+            await svc.get_manifest(self._JOB_ID, raise_unreachable=True)
+        assert raised.value.response["Error"]["Code"] == code
+        assert await self._store_check(svc, "jobs")() is False
+        # A Session's check fails at the read too; its write probe is not asked.
+        assert await self._store_check(svc, "threads")() is False
+        svc._s3.put_object.assert_not_called()
+        # The job's check names the error's type; nothing logs the store's text.
+        assert f"Snapshot store did not answer for job {self._JOB_ID}: ClientError" in [
+            r.getMessage() for r in caplog.records
+        ]
+        assert not [
+            r for r in caplog.records if "the store's own words" in r.getMessage()
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_jobs_store_check_asks_the_write_probe(self, svc, caplog):
+        # The store answers the job's read and refuses its write: the job is
+        # not quiesced for a capture that could not be uploaded.
+        self._answers(svc, **{"manifest.json": self._refused("NoSuchKey")})
+        svc._s3.put_object.side_effect = ClientError(
+            {"Error": {"Code": "AccessDenied", "Message": "the store's own words"}},
+            "PutObject",
+        )
+
+        with caplog.at_level(logging.WARNING):
+            assert await self._store_check(svc, "jobs")() is False
+
+        svc._s3.put_object.assert_called_once()
+        svc._s3.delete_object.assert_not_called()
+        assert [r.getMessage() for r in caplog.records] == [
+            f"Snapshot store did not answer for job {self._JOB_ID}: write refused"
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_store_check_read_uses_the_check_client(self, svc):
+        svc._s3_check = MagicMock()
+        checked = self._answers(
+            svc, client=svc._s3_check, **{"manifest.json": self._manifest()}
+        )
+        read = self._answers(svc, **{"manifest.json": self._manifest()})
+        manifest = json.loads(self._manifest())
+
+        assert (
+            await svc.get_manifest(
+                self._JOB_ID, raise_unreachable=True, store_check=True
+            )
+            == manifest
+        )
+        assert (checked, read) == (["manifest.json"], [])
+        # Every other read keeps the data client.
+        assert await svc.get_manifest(self._JOB_ID, raise_unreachable=True) == manifest
+        assert (checked, read) == (["manifest.json"], ["manifest.json"])
+        # The idle release's check reads on the check client for a job and a
+        # Session, and the write probe of each writes on it too.
+        assert await self._store_check(svc, "jobs")() is True
+        assert await self._store_check(svc, "threads")() is True
+        assert checked == ["manifest.json"] * 3
+        assert read == ["manifest.json"]
+        svc._s3.put_object.assert_not_called()
+        svc._s3.delete_object.assert_not_called()
+        assert svc._s3_check.put_object.call_count == 2
+        assert svc._s3_check.delete_object.call_count == 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "error",
+        [
+            ConnectTimeoutError(endpoint_url="http://garage:3900"),
+            ReadTimeoutError(endpoint_url="http://garage:3900"),
+        ],
+        ids=["connect_timeout", "read_timeout"],
+    )
+    async def test_a_store_check_read_that_times_out_is_unreachable_not_missing(
+        self, svc, error
+    ):
+        svc._s3_check = MagicMock()
+        self._answers(svc, client=svc._s3_check, **{"manifest.json": error})
+        # The data client would say the manifest is missing; it is not asked.
+        read = self._answers(svc, **{"manifest.json": self._refused("NoSuchKey")})
+
+        with pytest.raises(SnapshotStoreUnreachable) as raised:
+            await svc.get_manifest(
+                self._JOB_ID, raise_unreachable=True, store_check=True
+            )
+        assert raised.value.__cause__ is error
+        assert await self._store_check(svc, "jobs")() is False
+        assert await self._store_check(svc, "threads")() is False
+        assert read == []
+        svc._s3_check.put_object.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_store_check_without_raise_unreachable_is_refused(self, svc):
+        # A store check that may not raise would read a time-out as a
+        # missing object.
+        svc._s3_check = MagicMock()
+
+        with pytest.raises(ValueError, match="raise_unreachable"):
+            await svc.get_manifest(self._JOB_ID, store_check=True)
+        with pytest.raises(ValueError, match="raise_unreachable"):
+            await svc.get_blob(f"jobs/{self._JOB_ID}/manifest.json", store_check=True)
+        svc._s3.get_object.assert_not_called()
+        svc._s3_check.get_object.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "archive", ["refused", "served"], ids=["archive-refused", "archive-served"]
+    )
+    async def test_a_restore_whose_manifest_read_is_refused_is_false(
+        self, svc, tmp_path, archive
+    ):
+        # The job restore asks with ``raise_unreachable``: a refused manifest
+        # read is not an answer, so the download is False and the archive is
+        # not read, even when the store would serve it (ruling W4-27).
+        reads = self._answers(
+            svc,
+            **{
+                "manifest.json": self._refused("AccessDenied"),
+                "env.tar.zst": (
+                    self._refused("AccessDenied")
+                    if archive == "refused"
+                    else self._ARCHIVE
+                ),
+            },
+        )
+        dest = tmp_path / "restore.tar.zst"
+
+        assert (
+            await svc.download_snapshot(self._JOB_ID, str(dest), raise_unreachable=True)
+            is False
+        )
+        assert not dest.exists()
+        assert reads == ["manifest.json"]
 
     @pytest.mark.asyncio
     async def test_an_archive_the_store_stops_answering(self, svc, tmp_path):
@@ -1394,3 +1646,86 @@ class TestStoreUnreachable:
             self._JOB_ID, str(dest), raise_unreachable=True
         )
         assert dest.read_bytes() == self._ARCHIVE
+
+
+# Every strict capture of a Pod strips the repository tokens from its clones'
+# remotes before the archive is read; no other capture runs the strip.
+
+
+def _child(*, stdout: list[bytes], returncode: int) -> MagicMock:
+    process = MagicMock()
+    process.stdout.read = AsyncMock(side_effect=[*stdout, b""])
+    process.stderr.read = AsyncMock(side_effect=[b""])
+    process.wait = AsyncMock(return_value=returncode)
+    process.returncode = returncode
+    return process
+
+
+async def _remote_command_of_a_capture(**capture_kwargs) -> str:
+    """The remote command one successful capture sends over SSH. The host-key
+    scan, the SSH child, the archive check, the environment collection and
+    the upload are faked."""
+
+    key = b"workspace-host-key"
+    fingerprint = "SHA256:" + base64.b64encode(hashlib.sha256(key).digest()).decode(
+        "ascii"
+    ).rstrip("=")
+    scanned = f"10.0.0.5 ssh-ed25519 {base64.b64encode(key).decode('ascii')}\n"
+    children = {
+        "ssh-keyscan": _child(stdout=[scanned.encode()], returncode=0),
+        "ssh": _child(stdout=[b"archive"], returncode=0),
+        "bash": _child(stdout=[], returncode=0),
+    }
+    create = AsyncMock(side_effect=lambda *argv, **_kwargs: children[argv[0]])
+    service = SnapshotService()
+    service._available = True
+    service._snapshot_is_available = AsyncMock(return_value=False)
+    service._set_snapshot_context = AsyncMock()
+    service.upload_snapshot = AsyncMock(return_value=True)
+    with (
+        patch.object(
+            SnapshotService, "_collect_environment_info", AsyncMock(return_value={})
+        ),
+        patch(
+            "orchestrator.services.snapshot_service.asyncio.create_subprocess_exec",
+            new=create,
+        ),
+    ):
+        captured = await service.capture_vm_snapshot(
+            job_id="capture",
+            ssh_host="10.0.0.5",
+            ssh_port=30022,
+            expected_host_key_fingerprint=fingerprint,
+            **capture_kwargs,
+        )
+    assert captured is True
+    (ssh_call,) = [call for call in create.await_args_list if call.args[0] == "ssh"]
+    return ssh_call.args[-1]
+
+
+@pytest.mark.asyncio
+async def test_a_strict_pod_capture_strips_checkout_tokens_before_the_archive():
+    command = await _remote_command_of_a_capture(
+        source_type="pod", entity_type="threads", strict_terminal=True
+    )
+
+    strip = strip_checkout_tokens_command()
+    archive = _snapshot_tar_pipeline(list(POD_CAPTURE_DIRS), strict_terminal=True)
+    # The strip first; when it fails the shell exits before tar starts.
+    assert command == f"{strip} || exit {CHECKOUT_TOKEN_STRIP_FAILED_STATUS}; {archive}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "capture_kwargs",
+    [
+        pytest.param({"source_type": "pod", "strict_terminal": False}, id="pod"),
+        pytest.param({"source_type": "vm", "strict_terminal": True}, id="strict-vm"),
+    ],
+)
+async def test_a_non_strict_or_vm_capture_runs_no_strip(capture_kwargs):
+    command = await _remote_command_of_a_capture(**capture_kwargs)
+
+    assert strip_checkout_tokens_command() not in command
+    # The remote command is the archive alone.
+    assert command.startswith(("bash -c 'tar ", "bash -o pipefail -c 'tar "))

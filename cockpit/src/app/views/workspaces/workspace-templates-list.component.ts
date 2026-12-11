@@ -1,4 +1,5 @@
 import {Component, OnInit, computed, inject, signal} from '@angular/core';
+import {ProjectNamePipe} from '../../core/pipes/project-name.pipe';
 import {Router} from '@angular/router';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
 import {Subscription, catchError, of} from 'rxjs';
@@ -46,6 +47,7 @@ function ordered(items: WorkspaceTemplateItem[]): WorkspaceTemplateItem[] {
   selector: 'app-workspace-templates-list',
   standalone: true,
   imports: [
+    ProjectNamePipe,
     TranslocoPipe, AppBadgeComponent, AppButtonComponent, AppChipComponent, AppDialogComponent, AppIconComponent,
     AppIconButtonComponent, AppMenuComponent, AppMenuItemComponent, AppMenuTriggerDirective, AppSelectComponent,
     AppSpinnerComponent,
@@ -68,7 +70,7 @@ function ordered(items: WorkspaceTemplateItem[]): WorkspaceTemplateItem[] {
             (changed)="selectProject($event ?? '')">
             <option value="">{{ 'workspaces.list.chip.project' | transloco }}</option>
             @for (p of projects(); track p.id) {
-              <option [value]="p.id">{{ p.name }}</option>
+              <option [value]="p.id">{{ p.name | projectName: p.id }}</option>
             }
           </app-select>
         }

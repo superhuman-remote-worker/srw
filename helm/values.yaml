@@ -676,6 +676,12 @@ orchestrator:
     # its files and its messages wait until a try works. A permanent Delete
     # with force ends the Session.
     maxFailuresPastMark: 5
+    # -- Seconds a restored workspace's new Pod may take to become ready.
+    # After that its Pod is deleted and a new one is asked for; a job's
+    # restore counts one failed attempt. Keep it above
+    # workspace.imagePullTimeoutSeconds when custom images are used. Applies
+    # whether or not enabled is true.
+    restoreStartDeadlineSeconds: 900
   # -- Admit exact never-Ready cancelled Job VM retention. New admissions only:
   # persisted retention guards, retries and typed permanent Delete stay active
   # when false. Enable only after qualified controllers and cleanup actors have
@@ -2924,9 +2930,8 @@ databases:
     #    list, get, update and delete all run there. Postgres also needs no
     #    extra license: Neo4j Community is GPLv3 and Enterprise is commercial.
     #    Turn it on only for what has no Postgres equivalent: the typed graph
-    #    edges behind kb_contradictions, kb_provenance and kb_unanswered, the
-    #    relationship list on the orchestrator's note read, and the project
-    #    knowledge export (which answers 503 without Neo4j).
+    #    edges behind kb_contradictions, kb_provenance and kb_unanswered, and
+    #    the project knowledge export (which answers 503 without Neo4j).
     #    When on, NEO4J_URL plus NEO4J_USERNAME/NEO4J_PASSWORD from the Secret
     #    reach both the agents and the orchestrator. The "Default Neo4j"
     #    datasource is seeded from them only by `python -m orchestrator.init`,
@@ -3679,9 +3684,9 @@ workspace:
   # -- PVC-backed workspaces (Branch a). Covers BOTH jobs and sessions: every
   # workspace created while this is on gets a PVC named by its owner UUID
   # (`pvc-workspace-<job>` / `pvc-ws-thread-<thread>`) so on-disk files survive
-  # pod crashes and reattach by name on recreate. A session ALSO gets a second
-  # claim for its agent pod (`pvc-agent-s-<thread>`), so one session consumes
-  # TWO claims; job agent pods stay emptyDir.
+  # pod crashes and reattach by name on recreate. A pinned session ALSO gets a
+  # second claim for its agent pod (`pvc-agent-s-<thread>`), so one pinned
+  # session consumes TWO claims; job agent pods stay emptyDir.
   #
   # Reclaim is asymmetric, and that is the part to internalize before flipping
   # this on:
@@ -3726,7 +3731,8 @@ workspace:
   #     claim restored from a backup has a new UID and counts as replaced),
   #     the workspace does not come back: a restore stays waiting, a held
   #     job's Resume answers 409, a Session ended during its first start
-  #     answers 503 on Resume, and no new claim is made.
+  #     answers 503 on Resume, and no new claim is made. To clear it, cancel
+  #     the job, or delete the Session permanently and start a new one.
   # Pinned Sessions (Sessions with their own agent Pod instead of the
   # stateless executors, see agent.stateless) are the exception for now:
   # this value decides for them each time a Pod is made. While it is false,
@@ -3739,10 +3745,11 @@ workspace:
   # one.
   pvcEnabled: false
   # -- Size of each new workspace PVC: used while pvcEnabled is true, and for
-  # the new, empty claim that replaces a gone claim on the first list under
-  # pvcEnabled. Applies to every claim: job workspace, session workspace, and
-  # session agent; a WorkspaceTemplate that sets a storage size takes its
-  # place for that template's workspace claims.
+  # the new, empty claim made when a claim is gone in the first case under
+  # "What happens when that claim cannot be used" (see pvcEnabled). Applies
+  # to every claim: job workspace, session workspace, and session agent; a
+  # WorkspaceTemplate that sets a storage size takes its place for that
+  # template's workspace claims.
   pvcSize: "10Gi"
   # -- Single-replica node-loss fallback (Phase 3b). Extended ready-wait (s) for a
   # PVC REATTACH: a transient node reboot (the replica's node returning) recovers
@@ -3756,14 +3763,6 @@ workspace:
   # destructive recovery path). false → a wedged reattach stays in recovery until
   # the node returns or the recovery cap fails it loud, never discarding.
   freshFallback: false
-  # -- Reclaim-on-idle (Task 7). On a session's idle-suspend, once the S3
-  # snapshot is confirmed restorable (verify_snapshot), drop its workspace
-  # PVC instead of retaining it — the next touch extracts from S3 like any
-  # never-PVC-backed session. Bounds live PVCs to currently-active +
-  # recently-crashed sessions instead of every retained thread ever. Fail-
-  # safe: an unverifiable snapshot always keeps the PVC. Default off = keep
-  # today's retain-on-idle behavior.
-  reclaimOnIdle: false
   # -- Idle Pod release for Kubernetes job workspaces, in seconds. A job left in
   # pending_review, waiting_for_reply or paused with no agent and no live IDE
   # for this long gives up its workspace Pod; its PVC keeps the files, and the
@@ -4805,10 +4804,12 @@ garage:
   replicas: 1                         # informational only — the StatefulSet fixes replicas to 1 (not tunable)
   storageClass: ""
   dataStorageSize: "20Gi"             # one PVC backs meta + data + both buckets
-  # Single-node layout capacity advertised to Garage, in BYTES. Keep strictly
-  # BELOW dataStorageSize — meta + data share the one PVC, so advertising the
-  # full PVC size risks a disk-full store under load.
-  capacityBytes: 17179869184          # 16 GiB (headroom under the 20Gi PVC)
+  # Layout capacity advertised to Garage, in BYTES. This is a weight Garage
+  # uses to place data, not a limit: Garage keeps writing until the volume is
+  # full, and this version can then accept a write it did not store. Size
+  # dataStorageSize for the snapshots you keep (helm/README.md, section
+  # "Idle release for container workspaces (preview)").
+  capacityBytes: 17179869184          # 16 GiB
   buckets:
     # Snapshot bucket reuses s3.bucket (single source of truth). Only the
     # virtual-tier workspace bucket is named here.

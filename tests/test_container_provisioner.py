@@ -3162,6 +3162,63 @@ async def test_dark_reconciler_finishes_every_committed_generation():
 
 
 @pytest.mark.asyncio
+async def test_a_guard_wait_that_times_out_does_not_stop_the_other_intents(caplog):
+    """A request that holds one owner's guard longer than the pass waits for
+    it costs that owner a pass, not every intent listed after it."""
+    import logging
+
+    from orchestrator.services.container_provisioner import (
+        ContainerProvisioner,
+        WorkspaceCleanupOutcome,
+    )
+
+    held = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    free = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    intents = [
+        {
+            "owner_id": owner_id,
+            "owner_kind": "job",
+            "scope": "workspace_container",
+            "runtime_incarnation": "11111111-1111-4111-8111-111111111111",
+            "intent_generation": 1,
+            "intent_source": "current",
+        }
+        for owner_id in (held, free)
+    ]
+    provisioner = ContainerProvisioner()
+    provisioner._db = _PendingCleanupDB(intents)
+    provisioner._k8s_available = True
+    provisioner._workspace_cleanup_reconciliation_enabled = False
+    provisioner.reconcile_pending_workspace_creation_reservations = AsyncMock(
+        return_value={"handed_off": 0, "aborted": 0, "retryable": 0}
+    )
+    provisioner._reconcile_stale_or_orphan_workspace_finalizers = AsyncMock()
+
+    async def reconcile(owner, **_kwargs):
+        if owner.id == held:
+            raise TimeoutError
+        return WorkspaceCleanupOutcome("settled", 1)
+
+    provisioner.reconcile_workspace_cleanup_intent = AsyncMock(side_effect=reconcile)
+
+    with caplog.at_level(
+        logging.INFO, logger="orchestrator.services.container_provisioner"
+    ):
+        result = await provisioner.reconcile_pending_workspace_cleanup_intents(limit=10)
+
+    assert result == {"settled": 1, "superseded": 0, "retryable": 1}
+    assert [
+        call.args[0].id
+        for call in provisioner.reconcile_workspace_cleanup_intent.await_args_list
+    ] == [held, free]
+    assert [
+        record.getMessage()
+        for record in caplog.records
+        if "timed out" in record.getMessage()
+    ] == [f"Workspace cleanup of job {held} timed out; it is retried on the next pass"]
+
+
+@pytest.mark.asyncio
 async def test_one_failing_creation_reconciliation_does_not_stop_the_others():
     """A generation whose reconciliation raises is retried later; the rest run.
 
@@ -6522,6 +6579,125 @@ class TestCreateWorkspacePvc:
         assert "pvc-workspace-abcdef123456" in warning
         assert f"job {owner.id}" in warning
 
+    @staticmethod
+    async def _create_watching_the_git_arm(p, owner, **kwargs):
+        """Create ``owner``'s workspace with the Git notice's arm replaced by
+        a mock; the creation's answer and the mock."""
+        with (
+            patch.object(
+                p, "_wait_for_ready", new_callable=AsyncMock, return_value="10.42.0.100"
+            ),
+            patch(
+                "orchestrator.services.container_provisioner.arm_git_rebuild_notice",
+                new_callable=AsyncMock,
+            ) as arm,
+        ):
+            created = await p.create_workspace(owner, **kwargs)
+        return created, arm
+
+    @pytest.mark.asyncio
+    async def test_a_job_whose_claim_is_gone_arms_the_git_notice(self):
+        owner = WorkspaceOwner.job("abcdef123456-rest-uuid")
+        p = self._provisioner(pvc_enabled=False)
+        p._db = self._released_job_db()
+        p._core_api = self._capture_core({}, {})
+
+        created, arm = await self._create_watching_the_git_arm(p, owner)
+
+        assert created is True
+        # The row the creation read under its guard, before it wrote anything.
+        arm.assert_awaited_once_with(
+            p._db,
+            job=await p._db.get_job(owner.id),
+            path="ContainerProvisioner._prepare_workspace_reserved",
+            volume_lost=True,
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_reattached_claim_arms_no_git_notice(self, caplog):
+        owner = WorkspaceOwner.job("abcdef123456-rest-uuid")
+        p = self._provisioner(pvc_enabled=False)
+        p._db = self._released_job_db()
+        pvc_body = {
+            "metadata": {
+                "name": "pvc-workspace-abcdef123456",
+                "namespace": p._namespace,
+                "labels": {
+                    "app": "srw-workspace",
+                    "srw/component": "workspace-pvc",
+                    "srw.io/component": "agent-workspace",
+                    owner.label_key: owner.id,
+                },
+            },
+            "spec": {
+                "accessModes": ["ReadWriteOnce"],
+                "storageClassName": p._storage_class,
+            },
+        }
+        core = self._capture_core({}, pvc_body)
+        core.create_namespaced_persistent_volume_claim = MagicMock(
+            side_effect=ApiException(status=409, reason="AlreadyExists")
+        )
+        p._core_api = core
+        caplog.set_level(
+            "WARNING", logger="orchestrator.services.container_provisioner"
+        )
+
+        created, arm = await self._create_watching_the_git_arm(p, owner)
+
+        assert created is True
+        assert self._new_claim_warnings(caplog) == []
+        arm.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_job_restore_whose_claim_is_gone_arms_no_git_notice(self, caplog):
+        # A restore extracts the job's snapshot and arms its own notice.
+        owner = WorkspaceOwner.job("abcdef123456-rest-uuid")
+        p = self._provisioner(pvc_enabled=False)
+        p._db = self._released_job_db()
+        p._db.get_managed_repository_workspace_cleanup_intent_by_id = AsyncMock(
+            return_value=_cleanup_intent(pvc_uid=_TEST_RESOURCE_UID)
+        )
+        p._core_api = self._capture_core({}, {})
+        caplog.set_level(
+            "WARNING", logger="orchestrator.services.container_provisioner"
+        )
+
+        _created, arm = await self._create_watching_the_git_arm(
+            p, owner, operation_kind="restore", operation_id=_SAVED_SUSPENSION
+        )
+
+        assert p._db._creation_reservation["operation_kind"] == "restore"
+        (warning,) = self._new_claim_warnings(caplog)
+        assert f"job {owner.id}" in warning
+        arm.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_session_whose_claim_is_gone_arms_no_git_notice(self, caplog):
+        # A Session has no Git notice; its binding names the lost claim.
+        strict = TestStrictStatelessWorkspaceCreation
+        owner = strict._owner()
+        db = _StrictCreationDB()
+        db.thread["metadata"]["_workspace_binding"] = {
+            "backing_id": f"k8s-pvc:superhuman-remote-worker:{_TEST_RESOURCE_UID}"
+        }
+        p = strict._provisioner(db)
+        p._core_api = self._capture_core({}, {})
+        caplog.set_level(
+            "WARNING", logger="orchestrator.services.container_provisioner"
+        )
+
+        _created, arm = await self._create_watching_the_git_arm(
+            p,
+            owner,
+            stateless_creation_generation=strict.GENERATION,
+            allow_stateless_create=True,
+        )
+
+        (warning,) = self._new_claim_warnings(caplog)
+        assert f"session {owner.id}" in warning
+        arm.assert_not_awaited()
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("drift", "transport"),
@@ -8805,10 +8981,10 @@ class TestWorkspaceNamedResourceAuthority:
 
         assert job_end_quiesce.calls == []
         p._snapshot_service.capture_vm_snapshot.assert_awaited_once()
-        assert (
-            p._snapshot_service.capture_vm_snapshot.await_args.kwargs["entity_type"]
-            == "threads"
-        )
+        capture_kwargs = p._snapshot_service.capture_vm_snapshot.await_args.kwargs
+        assert capture_kwargs["entity_type"] == "threads"
+        # Not quiesced here, and still strict.
+        assert capture_kwargs["strict_terminal"] is True
 
     @pytest.mark.asyncio
     async def test_s36_capture_is_not_quiesced_here(self, job_end_quiesce):
@@ -8863,6 +9039,42 @@ class TestWorkspaceNamedResourceAuthority:
         await self._second_try(job_end_quiesce, False)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("first", [False, True], ids=["strict-failed", "strict-ok"])
+    async def test_the_second_try_is_logged_when_it_starts(
+        self, job_end_quiesce, caplog, first
+    ):
+        import logging
+
+        p, identity = self._live_release(capture=AsyncMock(side_effect=[first, True]))
+
+        with caplog.at_level(
+            logging.INFO, logger="orchestrator.services.container_provisioner"
+        ):
+            assert await p.release_workspace(
+                self.JOB_OWNER,
+                teardown_identity=identity,
+                strict=True,
+                strict_terminal_snapshot=True,
+                non_strict_retry=True,
+            )
+
+        second_try = [
+            record.getMessage()
+            for record in caplog.records
+            if record.name == "orchestrator.services.container_provisioner"
+            and record.levelno == logging.INFO
+            and "trying once" in record.getMessage()
+        ]
+        assert second_try == (
+            []
+            if first
+            else [
+                f"Job-end strict snapshot of job {self.JOB_OWNER.id} failed; "
+                "trying once without the repositories"
+            ]
+        )
+
+    @pytest.mark.asyncio
     async def test_a_raising_strict_capture_is_tried_once_non_strict(
         self, job_end_quiesce
     ):
@@ -8886,7 +9098,12 @@ class TestWorkspaceNamedResourceAuthority:
         assert p._snapshot_service.capture_vm_snapshot.await_count == 2
 
     @pytest.mark.asyncio
-    async def test_a_required_strict_capture_is_not_retried(self, job_end_quiesce):
+    async def test_a_failed_required_s36_capture_is_taken_once_and_refuses_the_release(
+        self, job_end_quiesce
+    ):
+        """A required capture carries a terminal generation, so it is never
+        quiesced and never gets the second try (the try needs a finished
+        quiesce): one capture, and the release is refused."""
         p, identity = self._live_release(capture=AsyncMock(return_value=False))
 
         assert not await p.release_workspace(
@@ -9292,7 +9509,9 @@ class TestWorkspaceNamedResourceAuthority:
         sleep.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_a_read_error_during_the_wait_is_not_taken_for_gone(self):
+    async def test_a_read_error_during_the_wait_is_not_taken_for_gone(self, caplog):
+        import logging
+
         p = self._provisioner()
         claim = TestStrictStatelessWorkspaceCreation._claim
         p._core_api.read_namespaced_persistent_volume_claim.side_effect = (
@@ -9300,7 +9519,12 @@ class TestWorkspaceNamedResourceAuthority:
         )
         sleep = AsyncMock()
 
-        with patch("orchestrator.services.container_provisioner.asyncio.sleep", sleep):
+        with (
+            patch("orchestrator.services.container_provisioner.asyncio.sleep", sleep),
+            caplog.at_level(
+                logging.WARNING, logger="orchestrator.services.container_provisioner"
+            ),
+        ):
             outcome = await p._delete_pvc_outcome(
                 f"pvc-ws-thread-{self.OWNER.id[:12]}",
                 expected_owner=self.OWNER,
@@ -9311,6 +9535,16 @@ class TestWorkspaceNamedResourceAuthority:
         assert outcome.state == "refused"
         assert sleep.await_count == 1
         assert p._core_api.read_namespaced_persistent_volume_claim.call_count == 3
+        # The refusal is explained.
+        assert [
+            record.getMessage()
+            for record in caplog.records
+            if record.levelno == logging.WARNING
+        ] == [
+            f"Workspace PVC pvc-ws-thread-{self.OWNER.id[:12]} (UID "
+            f"{self.RESOURCE_UID}) could not be read while its delete was "
+            "awaited (ApiException); its clean-up is checked again later"
+        ]
 
     @pytest.mark.asyncio
     async def test_a_successor_that_appears_during_the_wait_is_reported_as_one(self):

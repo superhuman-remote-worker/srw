@@ -280,8 +280,8 @@ The agent runs your tools through its shell, so the trial Job needs an Expert
 with the shell tools. The shipped default Expert for Jobs, **General Worker**,
 has them, and so does **Engineer**. The `shell_tools` capability grant is on by
 default; if an administrator has restricted it, a Job can't run commands even
-when the image has your tools. A Job's IDE terminal runs in a separate pod with
-the installation's image, so it doesn't have your tools either. See
+when the image has your tools. A finished Job's IDE terminal runs in a separate
+pod with the installation's image, so it doesn't have your tools either. See
 [Known limitations](../examples/manifests/container-workspace-templates.md#known-limitations).
 
 ## When it doesn't start

@@ -3956,6 +3956,133 @@ class TestIdleReleaseQueue:
             "reviewing, no volume, no address",
         ]
 
+    def _warnings(self, caplog) -> list[logging.LogRecord]:
+        return [
+            r
+            for r in caplog.records
+            if r.name == self._LOGGER and r.levelno == logging.WARNING
+        ]
+
+    @pytest.mark.asyncio
+    async def test_an_owned_waiting_workspace_without_an_address_is_reported_once(
+        self, caplog
+    ):
+        service = _release_service()
+        mgr, db = _manager_with(service)
+        inst = _waiting_job(
+            _job_id(1), pod_ip=None, pod_phase="Pending", pod_age_s=421.0
+        )
+        prefilter = AsyncMock(side_effect=lambda _db, *, job_ids, **_: job_ids)
+        caplog.set_level(logging.WARNING, logger=self._LOGGER)
+        with patch(self._PREFILTER, prefilter):
+            assert await mgr.queue_idle_releases([inst]) == 0
+            assert await mgr.queue_idle_releases([inst]) == 0
+        service.submit.assert_not_called()
+        prefilter.assert_not_awaited()
+        db.acquire.assert_not_called()
+        records = self._warnings(caplog)
+        assert [r.getMessage() for r in records] == [
+            f"Idle release: job {inst.bound_to} waits with workspace Pod {inst.id} "
+            "that has no address (phase Pending); it is neither released nor reaped"
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_running_pod_without_an_address_is_reported(self, caplog):
+        service = _release_service()
+        mgr, _ = _manager_with(service)
+        inst = _waiting_job(
+            _job_id(1), pod_ip=None, pod_phase="Running", pod_age_s=421.0
+        )
+        caplog.set_level(logging.WARNING, logger=self._LOGGER)
+        assert await mgr.queue_idle_releases([inst]) == 0
+        assert [r.getMessage() for r in self._warnings(caplog)] == [
+            f"Idle release: job {inst.bound_to} waits with workspace Pod {inst.id} "
+            "that has no address (phase Running); it is neither released nor reaped"
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("pod_phase", ["Failed", "Unknown", "Succeeded"])
+    async def test_a_pod_the_unhealthy_delete_removes_is_not_reported(
+        self, caplog, pod_phase
+    ):
+        service = _release_service()
+        mgr, _ = _manager_with(service)
+        inst = _waiting_job(
+            _job_id(1), pod_ip=None, pod_phase=pod_phase, pod_age_s=421.0
+        )
+        caplog.set_level(logging.WARNING, logger=self._LOGGER)
+        assert await mgr.queue_idle_releases([inst]) == 0
+        service.submit.assert_not_called()
+        assert self._warnings(caplog) == []
+
+    @pytest.mark.asyncio
+    async def test_a_later_pod_of_the_same_job_is_reported_again(self, caplog):
+        """The Pod's name repeats for every Pod of the job; its UID does not."""
+        service = _release_service()
+        mgr, _ = _manager_with(service)
+        first = _waiting_job(
+            _job_id(1), pod_ip=None, pod_phase="Pending", pod_age_s=421.0
+        )
+        later = _waiting_job(
+            _job_id(1),
+            pod_ip=None,
+            pod_phase="Pending",
+            pod_age_s=421.0,
+            pod_uid="22222222-2222-4222-8222-222222222222",
+        )
+        assert first.id == later.id
+        caplog.set_level(logging.WARNING, logger=self._LOGGER)
+        assert await mgr.queue_idle_releases([first]) == 0
+        assert await mgr.queue_idle_releases([first]) == 0
+        assert await mgr.queue_idle_releases([later]) == 0
+        assert len(self._warnings(caplog)) == 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("pod_age_s", [419.0, None])
+    async def test_a_young_pod_without_an_address_is_not_reported(
+        self, caplog, pod_age_s
+    ):
+        service = _release_service()
+        mgr, _ = _manager_with(service)
+        inst = _waiting_job(
+            _job_id(1), pod_ip=None, pod_phase="Pending", pod_age_s=pod_age_s
+        )
+        caplog.set_level(logging.WARNING, logger=self._LOGGER)
+        assert await mgr.queue_idle_releases([inst]) == 0
+        service.submit.assert_not_called()
+        assert self._warnings(caplog) == []
+
+    @pytest.mark.asyncio
+    async def test_switch_off_reports_nothing(self, caplog, monkeypatch):
+        monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED")
+        service = _release_service()
+        mgr, _ = _manager_with(service)
+        inst = _waiting_job(
+            _job_id(1), pod_ip=None, pod_phase="Pending", pod_age_s=421.0
+        )
+        caplog.set_level(logging.WARNING, logger=self._LOGGER)
+        assert await mgr.queue_idle_releases([inst]) == 0
+        service.submit.assert_not_called()
+        assert self._warnings(caplog) == []
+
+    @pytest.mark.asyncio
+    async def test_a_pod_under_restore_without_an_address_is_not_reported(self, caplog):
+        # Its restore is continue_restores' work, with its own attempt limit
+        # and hold.
+        service = _release_service()
+        mgr, _ = _manager_with(service)
+        inst = _waiting_job(
+            _job_id(1),
+            pod_ip=None,
+            pod_phase="Pending",
+            pod_age_s=421.0,
+            restore_required=True,
+        )
+        caplog.set_level(logging.WARNING, logger=self._LOGGER)
+        assert await mgr.queue_idle_releases([inst]) == 0
+        service.submit.assert_not_called()
+        assert self._warnings(caplog) == []
+
 
 # =============================================================================
 # A Pod whose restore marker is set holds only part of the home

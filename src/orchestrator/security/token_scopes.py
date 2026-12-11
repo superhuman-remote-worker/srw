@@ -288,6 +288,9 @@ _RULES: tuple[_Rule, ...] = (
     _prefix("/api/sudo", _JOBS),
     _prefix("/api/vms", _JOBS),
     _prefix("/api/me/active-jobs", _JOBS),
+    # The legion read (features/legion_view_on_the_new_chat_landing.md): its
+    # session units also need chat:read, which the read checks.
+    _prefix("/api/me/legion", _JOBS),
     _prefix("/api/actions", _JOBS),
     _prefix("/api/stats", _JOBS),
     _prefix("/api/usage", _JOBS),

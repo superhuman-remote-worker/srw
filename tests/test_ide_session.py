@@ -529,6 +529,190 @@ async def test_restore_session_falls_back_to_gitea_when_pod_snapshot_restore_fai
 
 
 @pytest.mark.asyncio
+async def test_a_restore_from_gitea_logs_its_use_once(caplog):
+    """One IDE restore from Git logs one ``git_restore_used`` line, in
+    ``_restore_session``: for the Gitea choice and for the fallback after a
+    Pod snapshot restore that did not succeed."""
+    from orchestrator.services.ide_session import IdeSessionService
+
+    async def git_restore_lines(source, job, restore_context=None):
+        svc = IdeSessionService()
+        svc._ide_restore_held = AsyncMock(return_value=False)
+        svc._restore_gitea_container = AsyncMock(return_value=True)
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="shared.git_restore_deprecation"):
+            await svc._restore_session(
+                job["id"], job, source, 8, "16Gi", restore_context=restore_context
+            )
+        svc._restore_gitea_container.assert_awaited_once_with(job["id"], job)
+        return [
+            record.getMessage()
+            for record in caplog.records
+            if "git_restore_used" in record.getMessage()
+        ]
+
+    assert await git_restore_lines(
+        "gitea", {"id": "job-git-0001", "repo_name": "demo/repo"}
+    ) == ["git_restore_used path=IdeSessionService._restore_session owner=job-git-0001"]
+    # Without a container provisioner the Pod snapshot path cannot run, so
+    # the Gitea fallback does.
+    assert await git_restore_lines(
+        "snapshot",
+        {
+            "id": "job-git-0002",
+            "repo_name": "demo/repo",
+            "context": {"snapshot": {"status": "available", "source_type": "pod"}},
+        },
+        restore_context={"snapshot_type": "pod"},
+    ) == ["git_restore_used path=IdeSessionService._restore_session owner=job-git-0002"]
+
+
+@pytest.mark.asyncio
+async def test_restore_session_marks_a_restore_from_gitea(service_factory):
+    """On the Kubernetes path the IDE's record says whether it was opened
+    from Git: ``from_git`` is True for the Gitea choice and for the fallback
+    after a Pod snapshot restore that did not succeed, False for the
+    snapshot. The record's ``source`` stays ``snapshot`` after a fallback:
+    it chooses the path when the status is read again."""
+    svc = service_factory
+    written: list[dict] = []
+
+    async def record(_job_id, updates, *, expected_runtime_incarnation):
+        assert expected_runtime_incarnation == IDE_RUNTIME
+        written.append(dict(updates))
+        return True
+
+    svc._set_session_context_if_runtime = AsyncMock(side_effect=record)
+    svc._extract_snapshot_to_k8s_pod = AsyncMock(return_value=False)
+    svc._repair_git_after_snapshot = AsyncMock(return_value=True)
+    svc._seed_ide_profile_for_user = AsyncMock()
+    svc._install_and_sync_managed_repository_over_ssh = AsyncMock(return_value=True)
+    svc._wait_for_code_server = AsyncMock(return_value=True)
+    svc._restore_snapshot_container = AsyncMock(wraps=svc._restore_snapshot_container)
+    svc._restore_gitea_container = AsyncMock(wraps=svc._restore_gitea_container)
+    job = {
+        "id": "job-git-fallback",
+        "repo_name": "demo/repo",
+        "branch_name": "main",
+        "context": {"snapshot": {"status": "available", "source_type": "pod"}},
+    }
+    restore_context = {
+        "status": "restoring",
+        "source": "snapshot",
+        "snapshot_type": "pod",
+    }
+
+    await svc._restore_session(
+        job["id"], job, "snapshot", 8, "16Gi", restore_context=restore_context
+    )
+
+    snapshot_kwargs = svc._restore_snapshot_container.await_args.kwargs
+    gitea_kwargs = svc._restore_gitea_container.await_args.kwargs
+    assert snapshot_kwargs["restore_context"] == {**restore_context, "from_git": False}
+    assert gitea_kwargs["restore_context"] == {**restore_context, "from_git": True}
+    # The caller's context is not changed.
+    assert "from_git" not in restore_context
+    restoring = [update for update in written if update.get("status") == "restoring"]
+    assert [update["from_git"] for update in restoring] == [False, True]
+    assert all(update["source"] == "snapshot" for update in restoring)
+
+    # The Gitea choice itself.
+    svc._restore_gitea_container.reset_mock()
+    written.clear()
+    await svc._restore_session(
+        job["id"],
+        job,
+        "gitea",
+        8,
+        "16Gi",
+        restore_context={**restore_context, "source": "gitea"},
+    )
+    assert (
+        svc._restore_gitea_container.await_args.kwargs["restore_context"]["from_git"]
+        is True
+    )
+    assert [
+        update["from_git"] for update in written if update.get("status") == "restoring"
+    ] == [True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["active", "idle", "restoring"])
+@pytest.mark.parametrize(
+    "from_git", [True, False, None], ids=["from_git", "not_from_git", "absent"]
+)
+async def test_ide_status_flags_a_git_fallback(service_factory, status, from_git):
+    svc = service_factory
+    ide = {
+        "status": status,
+        "restore_type": "k8s_container",
+        "source": "snapshot",
+        "code_server_url": None if status == "restoring" else "https://ide.invalid",
+        "started_at": "2026-12-07T10:00:00+00:00",
+    }
+    svc._get_job = AsyncMock(
+        side_effect=lambda job_id: {"id": job_id, "context": {"ide_session": ide}}
+    )
+    plain = await svc._resolve_session_status("job-git-status")
+    if from_git is not None:
+        ide["from_git"] = from_git
+
+    result = await svc._resolve_session_status("job-git-status")
+
+    assert result["status"] == status
+    if from_git is True:
+        assert result["git_fallback"] is True
+        assert {
+            key: value for key, value in result.items() if key != "git_fallback"
+        } == plain
+    else:
+        assert "git_fallback" not in result
+        assert result == plain
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["active", "idle", "restoring"])
+@pytest.mark.parametrize("restore_type", ["vm", None], ids=["vm", "absent"])
+async def test_only_a_kubernetes_ide_says_it_came_from_git(
+    service_factory, status, restore_type
+):
+    """``from_git`` is written by a Kubernetes IDE only; on a VM or local
+    restore it can be left from an earlier one."""
+    svc = service_factory
+    ide = {
+        "status": status,
+        "from_git": True,
+        "code_server_url": None if status == "restoring" else "https://ide.invalid",
+    }
+    if restore_type is not None:
+        ide["restore_type"] = restore_type
+    svc._get_job = AsyncMock(
+        return_value={"id": "job-git-vm", "context": {"ide_session": ide}}
+    )
+
+    result = await svc._resolve_session_status("job-git-vm")
+
+    assert result["status"] == status
+    assert "git_fallback" not in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held", [False, True], ids=["failed", "restore_held"])
+async def test_other_ide_answers_carry_no_git_flag(service_factory, held):
+    svc = service_factory
+    ide = {"status": "restoring" if held else "failed", "from_git": True}
+    context = {"ide_session": ide}
+    if held:
+        context["ide_restore"] = {"attempts": 5, "held": True}
+    svc._get_job = AsyncMock(return_value={"id": "job-git-held", "context": context})
+
+    result = await svc._resolve_session_status("job-git-held")
+
+    assert result["status"] == "failed"
+    assert "git_fallback" not in result
+
+
+@pytest.mark.asyncio
 async def test_restore_session_routes_vm_snapshot_to_vm(service_factory):
     """VM snapshots stay on VM restore path."""
     svc = service_factory
@@ -3958,6 +4142,86 @@ def test_an_unborn_head_in_a_whole_repository_is_pointed_at_the_fetched_tip(
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
+def test_the_step_after_the_fetch_can_be_run_again(tmp_path):
+    """Git writes the index before it moves the ref: a pass cut between the
+    two leaves the fetched tip's index and no branch ref, and the next pass
+    finishes the work."""
+    env = _git_env(tmp_path)
+    ws = _repository_with_one_commit(env, tmp_path)
+    shutil.rmtree(ws / ".git" / "objects")
+    first = _run(env, "bash", "-c", _repair_and_fetch(ws))
+    assert first.returncode == 0, first.stderr
+    # The cut: the index is written, the branch ref is not.
+    _git_ok(env, ws, "update-ref", "-d", "refs/heads/main")
+
+    following = _run(env, "bash", "-c", _repair_and_fetch(ws))
+
+    assert following.returncode == 0, following.stderr
+    assert _git_ok(env, ws, "symbolic-ref", "HEAD") == "refs/heads/main"
+    assert _git_ok(env, ws, "rev-parse", "HEAD") == _origin_tip(env, tmp_path)
+    status = _run(env, "git", "-C", str(ws), "status", "--porcelain")
+    assert status.returncode == 0, status.stderr
+    # ``git status`` passes over an index that names lost objects;
+    # ``git write-tree`` does not.
+    tree = _run(env, "git", "-C", str(ws), "write-tree")
+    assert tree.returncode == 0, tree.stderr
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
+def test_the_repair_drops_an_index_with_undo_records(tmp_path):
+    """A merge that stopped on a conflict leaves an index that names both
+    sides' versions of the file; after the object store is lost they are
+    gone, and an index still naming them would fail ``git gc``."""
+    env = _git_env(tmp_path)
+    ws = _repository_with_one_commit(env, tmp_path)
+    _git_ok(env, ws, "checkout", "-q", "-b", "side")
+    (ws / "a.txt").write_text("side\n")
+    _git_ok(env, ws, *_AUTHOR, "commit", "-q", "-a", "-m", "side")
+    _git_ok(env, ws, "checkout", "-q", "main")
+    (ws / "a.txt").write_text("main\n")
+    _git_ok(env, ws, *_AUTHOR, "commit", "-q", "-a", "-m", "main")
+    merged = _run(env, "git", "-C", str(ws), *_AUTHOR, "merge", "-q", "side")
+    assert merged.returncode != 0, "the merge was expected to conflict"
+    shutil.rmtree(ws / ".git" / "objects")
+
+    done = _run(env, "bash", "-c", _repair_and_fetch(ws))
+
+    assert done.returncode == 0, done.stderr
+    collected = _run(env, "git", "-C", str(ws), "gc", "--quiet")
+    assert collected.returncode == 0, collected.stderr
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
+def test_a_leftover_index_lock_or_head_lock_does_not_fail_the_pass(tmp_path):
+    env = _git_env(tmp_path)
+    ws = _repository_with_one_commit(env, tmp_path)
+    shutil.rmtree(ws / ".git" / "objects")
+    (ws / ".git" / "index.lock").write_text("")
+    (ws / ".git" / "HEAD.lock").write_text("")
+
+    done = _run(env, "bash", "-c", _repair_and_fetch(ws))
+
+    assert done.returncode == 0, done.stderr
+    assert _git_ok(env, ws, "rev-parse", "HEAD") == _origin_tip(env, tmp_path)
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
+def test_a_failed_fetch_ends_with_its_own_status(tmp_path):
+    """Status 42 tells a fetch that failed apart from the other steps of the
+    managed Git command."""
+    from orchestrator.services.ide_session import IDE_GIT_FETCH_FAILED_STATUS
+
+    env = _git_env(tmp_path)
+    ws = _repository_with_one_commit(env, tmp_path)
+    shutil.rmtree(tmp_path / "remote.git")
+
+    done = _run(env, "bash", "-c", _repair_and_fetch(ws))
+
+    assert IDE_GIT_FETCH_FAILED_STATUS == 42
+    assert done.returncode == 42, done.stderr
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
 def test_the_repair_puts_head_on_a_job_branch_whose_name_has_a_slash(tmp_path):
     branch = "job/abcd1234"
     env = _git_env(tmp_path)
@@ -4064,16 +4328,18 @@ def test_managed_git_command_contains_the_repair_before_its_git_branch(
         "rm -rf /home/agent-host/workspace/.git/refs "
         "/home/agent-host/workspace/.git/packed-refs "
         "/home/agent-host/workspace/.git/logs; "
+        "rm -f /home/agent-host/workspace/.git/index "
+        "/home/agent-host/workspace/.git/index.lock "
+        "/home/agent-host/workspace/.git/HEAD.lock; "
         "mkdir -p /home/agent-host/workspace/.git/refs/heads "
         "/home/agent-host/workspace/.git/refs/tags; "
         "git -C /home/agent-host/workspace symbolic-ref HEAD refs/heads/main; fi; "
     )
     fetch = git_fetch_and_repoint_fragment(workspace, "main")
     assert fetch == (
-        "git -C /home/agent-host/workspace fetch origin main; "
+        "git -C /home/agent-host/workspace fetch origin main || exit 42; "
         "git -C /home/agent-host/workspace rev-parse -q --verify HEAD >/dev/null "
-        "|| { git -C /home/agent-host/workspace update-ref HEAD FETCH_HEAD; "
-        "git -C /home/agent-host/workspace reset -q; }; "
+        "|| git -C /home/agent-host/workspace reset -q FETCH_HEAD; "
     )
     assert command.count(fragment) == 1
     assert command.count(fetch) == 1

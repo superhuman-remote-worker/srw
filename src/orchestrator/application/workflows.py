@@ -33,6 +33,7 @@ from orchestrator.services import (
     job_freeze_notifications as job_freeze_notification_service,
     job_guidance as job_guidance_service,
     knowledge_index as knowledge_index_operations,
+    legion as legion_service,
     loop_plan_filing as loop_plan_filing_service,
     message_thread_reads as message_thread_read_service,
     notification_actions as notification_action_service,
@@ -157,6 +158,10 @@ def automations_dependencies(
             jobs_composition.job_dispatch_dependencies,
             resources,
         ),
+        # The job read route's projection (job_reads_dependencies).
+        project_job=lambda job: jobs_composition.with_cloud_review_mode(
+            resources, jobs_composition.redact_job_config_override(job)
+        ),
     )
 
 
@@ -270,6 +275,14 @@ def officer_conference_dependencies(
         store=resources.postgres_db,
         kick_officer_event_drain=session_wake.kick_event_drain,
     )
+
+
+def legion_dependencies(
+    resources: ApplicationResources,
+) -> legion_service.LegionDependencies:
+    """The legion read (``GET /api/me/legion``): the store's legion reads,
+    one snapshot per request; the roster's backend-for-frontend shape."""
+    return legion_service.LegionDependencies(store=resources.postgres_db)
 
 
 def officer_post_view_dependencies(

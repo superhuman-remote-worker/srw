@@ -1053,6 +1053,10 @@ async def test_actual_create_json_keeps_row_nulls_extensions_and_serialization(
         # The job projection says whether a sandbox workspace is asleep,
         # starting, being put to sleep or held; a new job has no record yet.
         "workspace_lifecycle": None,
+        # Where the workspace last came from (a snapshot or the Git
+        # repository) and when; a new job has not been restored.
+        "workspace_restored_from": None,
+        "workspace_restored_at": None,
     }
     wire.db.create_job.assert_awaited_once()
     wire.provision.assert_awaited_once()

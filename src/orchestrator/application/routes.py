@@ -53,6 +53,7 @@ from orchestrator.routers import (
     citations as citations_routes,
     cloud_remote_token as cloud_remote_token_routes,
     cloud_user_root as cloud_user_root_routes,
+    me_legion as me_legion_routes,
     me_memory as me_memory_routes,
     memory_review as memory_review_routes,
     session_runtime_memory as session_runtime_memory_routes,
@@ -397,6 +398,12 @@ def bind_router_dependencies(app: FastAPI, resources: ApplicationResources) -> N
             flows=resources.cloud_root_connect_flows,
         )
     )
+    app.state.me_legion_dependencies_factory = lambda: (
+        me_legion_routes.MeLegionDependencies(
+            store=resources.postgres_db,
+            legion=workflows_composition.legion_dependencies(resources),
+        )
+    )
     app.state.me_memory_dependencies_factory = lambda: (
         me_memory_routes.MeMemoryDependencies(
             store=resources.postgres_db,
@@ -520,6 +527,7 @@ def include_routers(app: FastAPI) -> None:
     app.include_router(thread_cloud_diff_routes.router)
     app.include_router(main_cloud_settings_routes.router)
     app.include_router(cloud_user_root_routes.router)
+    app.include_router(me_legion_routes.router)
     app.include_router(me_memory_routes.router)
     app.include_router(memory_review_routes.router)
     app.include_router(session_runtime_memory_routes.router)

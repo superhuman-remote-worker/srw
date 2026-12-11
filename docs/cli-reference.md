@@ -36,6 +36,12 @@ These work with every command.
 | `SRW_CONFIG` | Absolute path of the config file, in place of ~/.config/srw/config.yaml. credentials.yaml is read beside it |
 | `XDG_CONFIG_HOME` | When it is an absolute path, the config directory is $XDG_CONFIG_HOME/srw |
 | `HTTPS_PROXY` | Proxy for requests to the API. NO_PROXY lists the hosts that bypass it |
+| `NO_COLOR` | Any value but empty: srw legion prints no colour |
+| `FORCE_COLOR` | Any value but empty: srw legion prints colour also into a pipe or a file, unless NO_COLOR is set |
+| `CLICOLOR_FORCE` | Any value but empty or 0: as FORCE_COLOR |
+| `COLORTERM` | truecolor or 24bit: srw legion uses 24-bit colour |
+| `TERM` | dumb: srw legion prints no colour. A name with 256color: 256 colours. Otherwise, without COLORTERM or WT_SESSION, 16 colours |
+| `WT_SESSION` | Set by Windows Terminal: srw legion uses 24-bit colour. In a Windows console without it, the legion's dots are letters |
 
 ## srw api
 
@@ -572,6 +578,45 @@ Examples:
   srw get project website -o yaml
   srw get wt --project website
   srw get 0b5c2f6e-…
+```
+
+## srw legion
+
+Show your jobs, automations and sessions as dots, one block per project.
+
+```text
+srw legion [flags]
+```
+
+```text
+Show your legion, as the Cockpit does: one block per project, its officer alone
+in a first row, then one dot per job, automation or session in the colour of
+its model. A ringed dot (⊙) is working or waiting for you. A block shows at
+most 13 dots; +N counts the rest. The legend names the models with the dots
+of each, and counts all units by state.
+
+Models can share a colour (a maker's, the same default pick, or an admin's
+choice); the legend names every model of a colour. Without colour (NO_COLOR,
+a pipe), on a terminal of 16 colours, or where two different colours would
+look the same, the dots are letters: each model has its letter in the legend,
+in upper case for working or waiting.
+
+A token with the admin scope sees everyone's jobs, automations and officers,
+as "All data" in the Cockpit; --mine shows what "Only my data" shows.
+-o json or -o yaml prints the server's answer unchanged. The token needs
+jobs:read; sessions show only with chat:read as well.
+```
+
+| Flag | Meaning |
+|---|---|
+| `--mine` | Show what a member sees, as "Only my data" does for an admin in the Cockpit |
+
+Examples:
+
+```text
+  srw legion
+  srw legion --mine
+  srw legion -o json | jq .totals
 ```
 
 ## srw login

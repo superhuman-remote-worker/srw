@@ -1,10 +1,11 @@
 import {afterEach, beforeAll, describe, expect, it, vi} from 'vitest';
+import {ProjectNamePipe} from '../../core/pipes/project-name.pipe';
 import {readFileSync} from 'node:fs';
 import {TestBed} from '@angular/core/testing';
 import {DatePipe} from '@angular/common';
 import {CUSTOM_ELEMENTS_SCHEMA, ɵresolveComponentResources, Injector, runInInjectionContext, signal} from '@angular/core';
 import {ActivatedRoute, Router, RouterLink, convertToParamMap, provideRouter} from '@angular/router';
-import {of, throwError} from 'rxjs';
+import {Subject, of, throwError} from 'rxjs';
 import {Automation} from '../../core/services/automations.service';
 import en from '../../../assets/i18n/en.json';
 import {TranslocoPipe, TranslocoService, TranslocoTestingModule} from '@jsverse/transloco';
@@ -14,10 +15,13 @@ import {
   derivePresetCron,
   inferPresetFromCron,
   connectorBindings,
+  mayEditAutomation,
 } from './automations-page.component';
 import {ApiService} from '../../core/services/api.service';
 import {AutomationsService} from '../../core/services/automations.service';
 import {UserService} from '../../core/services/user.service';
+import {ViewModeService} from '../../core/services/view-mode.service';
+import type {ProjectMemberRole} from '../../core/models/api.model';
 
 /**
  * Construct the component in a minimal injection context with mocked
@@ -40,6 +44,7 @@ function createComponent(queryParams: Record<string, string> = {}) {
     resume: vi.fn().mockReturnValue(of({})),
     runNow: vi.fn().mockReturnValue(of({})),
     listRuns: vi.fn().mockReturnValue(of([])),
+    get: vi.fn().mockReturnValue(throwError(() => ({status: 404}))),
   };
 
   const apiServiceMock = {
@@ -57,6 +62,8 @@ function createComponent(queryParams: Record<string, string> = {}) {
     currentUser: signal<{id: string; is_admin: boolean} | null>({id: 'user-1', is_admin: false}),
     currentUserId: signal<string | null>('user-1'),
   };
+  // An admin's "All data" / "Only my data"; a non-admin is always 'me'.
+  const viewModeMock = {effectiveMode: signal<'me' | 'all'>('all')};
 
   const routerMock = {navigate: vi.fn()};
   const routeMock = {
@@ -78,6 +85,7 @@ function createComponent(queryParams: Record<string, string> = {}) {
       {provide: ActivatedRoute, useValue: routeMock},
       {provide: TranslocoService, useValue: translocoMock},
       {provide: UserService, useValue: userServiceMock},
+      {provide: ViewModeService, useValue: viewModeMock},
     ],
   });
 
@@ -86,7 +94,7 @@ function createComponent(queryParams: Record<string, string> = {}) {
     () => new AutomationsPageComponent(),
   );
 
-  return {component, automationsServiceMock, apiServiceMock, routerMock, userServiceMock};
+  return {component, automationsServiceMock, apiServiceMock, routerMock, userServiceMock, viewModeMock};
 }
 
 describe('derivePresetCron', () => {
@@ -732,21 +740,21 @@ describe('live automation rendering', () => {
   beforeAll(async () => { await ɵresolveComponentResources(() => Promise.resolve('')); });
   afterEach(() => TestBed.resetTestingModule());
   function mount(queryParams: Record<string, string> = {}, projects: unknown[] = []) {
-    const {automationsServiceMock: service, apiServiceMock: api, userServiceMock: users} = createComponent();
+    const {automationsServiceMock: service, apiServiceMock: api, userServiceMock: users, viewModeMock} = createComponent();
     api.getEligibleDatasources.mockReturnValue(of([{id: 'phone-1', name: 'Empfang', type: 'gpt_live_sip'}]));
     api.getProjects.mockReturnValue(of(projects));
     TestBed.configureTestingModule({imports: [AutomationsPageComponent,
       TranslocoTestingModule.forRoot({langs: {en}, translocoConfig: {availableLangs: ['en'], defaultLang: 'en'}, preloadLangs: true})],
       providers: [
         {provide: AutomationsService, useValue: service}, {provide: ApiService, useValue: api},
-        {provide: UserService, useValue: users},
+        {provide: UserService, useValue: users}, {provide: ViewModeService, useValue: viewModeMock},
         provideRouter([]),
         {provide: ActivatedRoute, useValue: {snapshot: {queryParamMap: convertToParamMap(queryParams)}}},
       ]});
     TestBed.overrideComponent(AutomationsPageComponent, {set: {
       template: readFileSync('src/app/views/automations/automations-page.component.html', 'utf8'),
       templateUrl: undefined, styles: [], styleUrl: undefined, styleUrls: [],
-      imports: [DatePipe, TranslocoPipe, RouterLink], schemas: [CUSTOM_ELEMENTS_SCHEMA],
+      imports: [DatePipe, TranslocoPipe, RouterLink, ProjectNamePipe], schemas: [CUSTOM_ELEMENTS_SCHEMA],
     }});
     const fixture = TestBed.createComponent(AutomationsPageComponent);
     fixture.detectChanges();
@@ -866,5 +874,236 @@ describe('live automation rendering', () => {
     fixture.detectChanges();
     expect(host.textContent).not.toContain(en.automations.editor.noLiveConnectorsChooseProject);
     expect(host.textContent).toContain(en.automations.editor.noLiveConnectors);
+  });
+});
+
+describe('mayEditAutomation', () => {
+  const roles: Record<string, ProjectMemberRole> = {p1: 'viewer', p2: 'editor', p3: 'owner'};
+  const roleOf = (id: string) => roles[id];
+  const member = {id: 'user-1', admin: false};
+
+  it.each<[string, {owner_id?: string; project_id: string | null}, {id: string; admin: boolean} | null, boolean]>([
+    ['its owner, even as a viewer of its project', {owner_id: 'user-1', project_id: 'p1'}, member, true],
+    ['an editor of its project', {owner_id: 'user-2', project_id: 'p2'}, member, true],
+    ['an owner of its project', {owner_id: 'user-2', project_id: 'p3'}, member, true],
+    ['a viewer of its project', {owner_id: 'user-2', project_id: 'p1'}, member, false],
+    ['an admin on "All data"', {owner_id: 'user-2', project_id: 'p1'}, {id: 'user-1', admin: true}, true],
+    ['a project missing from the caller\'s list (the safer side)', {owner_id: 'user-2', project_id: 'p9'}, member, false],
+    ['nobody signed in yet', {owner_id: 'user-1', project_id: null}, null, false],
+    ['whoever sees a project-less one (its owner or an admin)', {owner_id: 'user-2', project_id: null}, member, true],
+  ])('%s → %s', (_who, automation, caller, expected) => {
+    expect(mayEditAutomation(automation, caller, roleOf)).toBe(expected);
+  });
+});
+
+/** The linked automation's id: a link carries a UUID, and only a UUID is read. */
+const A9 = '6f9619ff-8b86-4d01-b42d-00cf4fc964ff';
+
+describe('a link opens one automation (?automation=)', () => {
+  // The legion's automation dots: /automations?automation=<id>.
+  const linked = (owner: string, projectId: string | null = 'p1') => ({
+    id: A9, owner_id: owner, project_id: projectId, trigger_type: 'cron', cron_expr: '0 9 * * *', timezone: 'UTC',
+    name: 'Nightly digest', description: null, expert: 'scholar', prompt: 'Digest the night', enabled: true,
+    autonomy: 'review', priority: 5, max_fires_per_day: 100, catchup_window_seconds: 3600, config_override: {},
+  }) as unknown as Automation;
+  const clinic = (role: ProjectMemberRole) => [{id: 'p1', name: 'Clinic', user_role: role, is_default: false}];
+
+  function open(automation: Automation, role: ProjectMemberRole, params: Record<string, string> = {}) {
+    const result = createComponent({automation: automation.id, ...params});
+    result.automationsServiceMock.get.mockReturnValue(of(automation));
+    result.apiServiceMock.getProjects.mockReturnValue(of(clinic(role)));
+    result.apiServiceMock.getProject.mockReturnValue(of({id: 'p1', name: 'Clinic'}));
+    result.component.ngOnInit();
+    return result;
+  }
+
+  afterEach(() => vi.clearAllMocks());
+
+  it('fetches it, scopes the list to its project and opens it', () => {
+    const {component, automationsServiceMock} = open(linked('user-1'), 'viewer');
+    expect(automationsServiceMock.get).toHaveBeenCalledWith(A9);
+    expect(automationsServiceMock.loadByProject).toHaveBeenCalledWith('p1');
+    expect(automationsServiceMock.loadMine).not.toHaveBeenCalled();
+    expect(component.projectFilter()).toBe('p1');
+    expect(component.projectFilterName()).toBe('Clinic');
+    expect(component.editor()).toMatchObject({mode: 'edit', id: A9, projectId: 'p1'});
+  });
+
+  it('wins over ?project=, which would open a create form', () => {
+    const {component} = open(linked('user-1'), 'editor', {project: 'p2'});
+    expect(component.editor()).toMatchObject({mode: 'edit', id: A9});
+    expect(component.projectFilter()).toBe('p1');
+  });
+
+  it('opens it only once the experts and the caller\'s projects are in', () => {
+    const experts = new Subject<unknown[]>();
+    const projectList = new Subject<unknown[]>();
+    const {component, automationsServiceMock, apiServiceMock} = createComponent({automation: A9});
+    automationsServiceMock.get.mockReturnValue(of(linked('user-2')));
+    apiServiceMock.getExperts.mockReturnValue(experts);
+    apiServiceMock.getProjects.mockReturnValue(projectList);
+    component.ngOnInit();
+    expect(component.editor()).toBeNull();
+    experts.next([{id: 'scholar', display_name: 'Scholar'}]);
+    expect(component.editor()).toBeNull();
+    projectList.next(clinic('editor'));
+    expect(component.editor()).toMatchObject({id: A9, readOnly: false, expert: 'scholar'});
+  });
+
+  it('keeps the owner\'s editor editable, whatever their project role', () => {
+    const {component} = open(linked('user-1'), 'viewer');
+    expect(component.editor()?.readOnly).toBe(false);
+  });
+
+  it('opens an editor of its project editable', () => {
+    const {component, automationsServiceMock} = open(linked('user-2'), 'editor');
+    expect(component.editor()?.readOnly).toBe(false);
+    component.updateEditor('prompt', 'Digest the day');
+    component.saveEditor();
+    expect(automationsServiceMock.update).toHaveBeenCalledWith(A9, expect.objectContaining({prompt: 'Digest the day'}));
+  });
+
+  it('opens an admin\'s editable on "All data", read-only on "Only my data" as a viewer', () => {
+    const admin = open(linked('user-2'), 'viewer');
+    admin.userServiceMock.currentUser.set({id: 'user-1', is_admin: true});
+    expect(admin.component.canChange(linked('user-2'))).toBe(true);
+    admin.viewModeMock.effectiveMode.set('me');
+    expect(admin.component.canChange(linked('user-2'))).toBe(false);
+  });
+
+  it('opens a viewer\'s look at another member\'s automation read-only: no save, no run, no delete', () => {
+    const {component, automationsServiceMock} = open(linked('user-2'), 'viewer');
+    expect(component.editor()?.readOnly).toBe(true);
+
+    component.updateEditor('prompt', 'Changed');
+    component.updateEditor('showAdvanced', true);
+    expect(component.editor()).toMatchObject({prompt: 'Digest the night', showAdvanced: true});
+    component.saveEditor();
+    expect(automationsServiceMock.update).not.toHaveBeenCalled();
+
+    const row = linked('user-2');
+    component.runNow(row);
+    component.toggleEnabled(row);
+    component.remove(row);
+    expect(automationsServiceMock.runNow).not.toHaveBeenCalled();
+    expect(automationsServiceMock.pause).not.toHaveBeenCalled();
+    expect(automationsServiceMock.delete).not.toHaveBeenCalled();
+  });
+
+  it('keeps the caller\'s own list for a project-less automation', () => {
+    const {component, automationsServiceMock} = open(linked('user-1', null), 'viewer');
+    expect(automationsServiceMock.loadMine).toHaveBeenCalledTimes(1);
+    expect(automationsServiceMock.loadByProject).not.toHaveBeenCalled();
+    expect(component.projectFilter()).toBeNull();
+    expect(component.editor()).toMatchObject({id: A9, readOnly: false});
+  });
+
+  it('says so over the caller\'s own list when the automation is gone or out of reach', () => {
+    const {component, automationsServiceMock} = createComponent({automation: '0e4b2c4a-6d1f-4f0a-9c3e-1b2a3c4d5e6f'});
+    component.ngOnInit();
+    expect(automationsServiceMock.loadMine).toHaveBeenCalledTimes(1);
+    expect(component.editor()).toBeNull();
+    expect(component.errorMessage()).toBe('automations.errors.linkedMissing');
+  });
+
+  it.each(['../me/legion', `${A9}/../../me/legion`, 'a-9', ''])(
+    'ignores ?automation=%j: no request, the caller\'s own list, no message',
+    (raw) => {
+      const {component, automationsServiceMock} = createComponent({automation: raw});
+      component.ngOnInit();
+      expect(automationsServiceMock.get).not.toHaveBeenCalled();
+      expect(automationsServiceMock.loadMine).toHaveBeenCalledTimes(1);
+      expect(component.editor()).toBeNull();
+      expect(component.errorMessage()).toBeNull();
+    },
+  );
+
+  it('lets ?project= apply when ?automation= is not an id', () => {
+    const {component, automationsServiceMock} = createComponent({automation: '../me/legion', project: 'p2'});
+    component.ngOnInit();
+    expect(automationsServiceMock.get).not.toHaveBeenCalled();
+    expect(automationsServiceMock.loadByProject).toHaveBeenCalledWith('p2');
+    expect(component.editor()).toMatchObject({mode: 'create', projectId: 'p2'});
+  });
+});
+
+describe('a linked automation, rendered', () => {
+  beforeAll(async () => { await ɵresolveComponentResources(() => Promise.resolve('')); });
+  afterEach(() => TestBed.resetTestingModule());
+
+  const linked = {
+    id: A9, owner_id: 'user-2', project_id: 'p1', trigger_type: 'cron', cron_expr: '0 9 * * *', timezone: 'UTC',
+    name: 'Nightly digest', description: null, expert: 'scholar', prompt: 'Digest the night', enabled: true,
+    autonomy: 'review', priority: 5, max_fires_per_day: 100, catchup_window_seconds: 3600, config_override: {},
+  } as unknown as Automation;
+
+  function mount(role: ProjectMemberRole, user = {id: 'user-1', is_admin: false}) {
+    const mocks = createComponent();
+    const {automationsServiceMock: service, apiServiceMock: api, userServiceMock: users, viewModeMock} = mocks;
+    users.currentUser.set(user);
+    service.get.mockReturnValue(of(linked));
+    service.loadByProject.mockImplementation(() => service.automations.set([linked]));
+    api.getProjects.mockReturnValue(of([{id: 'p1', name: 'Clinic', user_role: role, is_default: false}]));
+    TestBed.configureTestingModule({imports: [AutomationsPageComponent,
+      TranslocoTestingModule.forRoot({langs: {en}, translocoConfig: {availableLangs: ['en'], defaultLang: 'en'}, preloadLangs: true})],
+      providers: [
+        {provide: AutomationsService, useValue: service}, {provide: ApiService, useValue: api},
+        {provide: UserService, useValue: users}, {provide: ViewModeService, useValue: viewModeMock},
+        provideRouter([]),
+        {provide: ActivatedRoute, useValue: {snapshot: {queryParamMap: convertToParamMap({automation: A9})}}},
+      ]});
+    TestBed.overrideComponent(AutomationsPageComponent, {set: {
+      template: readFileSync('src/app/views/automations/automations-page.component.html', 'utf8'),
+      templateUrl: undefined, styles: [], styleUrl: undefined, styleUrls: [],
+      imports: [DatePipe, TranslocoPipe, RouterLink, ProjectNamePipe], schemas: [CUSTOM_ELEMENTS_SCHEMA],
+    }});
+    const fixture = TestBed.createComponent(AutomationsPageComponent);
+    fixture.detectChanges();
+    return {fixture, component: fixture.componentInstance, host: fixture.nativeElement as HTMLElement, service};
+  }
+
+  /** The buttons' words, without their icons' ligature names. */
+  const buttons = (host: HTMLElement) =>
+    [...host.querySelectorAll('app-button')].map((button) => {
+      const words = button.cloneNode(true) as HTMLElement;
+      words.querySelectorAll('app-icon').forEach((icon) => icon.remove());
+      return (words.textContent ?? '').replace(/\s+/g, ' ').trim();
+    });
+  const disabled = (el: Element | null) => (el as unknown as {disabled?: boolean} | null)?.disabled;
+
+  it('shows a viewer the automation with its fields disabled and no Save', () => {
+    const {host} = mount('viewer');
+    expect(host.querySelector('.editor-title')?.textContent?.trim()).toBe(en.automations.editor.titleView);
+    expect(host.querySelector('[data-testid="automation-read-only"]')?.textContent).toContain(en.automations.editor.readOnly);
+    expect(buttons(host)).not.toContain(en.automations.editor.save);
+    expect(buttons(host)).toContain(en.common.close);
+    const fields = [...host.querySelectorAll('.editor-grid app-input, .editor-grid app-textarea, .editor-grid app-switch')];
+    expect(fields.length).toBeGreaterThan(3);
+    for (const field of fields) expect(disabled(field)).toBe(true);
+    const selects = [...host.querySelectorAll('.editor-grid app-select')];
+    for (const select of selects) expect(disabled(select)).toBe(true);
+  });
+
+  it('leaves a viewer no Run now, Edit or Delete on the project\'s list, only View', () => {
+    const {fixture, component, host} = mount('viewer');
+    component.closeEditor();
+    fixture.detectChanges();
+    const actions = host.querySelector('.row-actions')!;
+    const labels = buttons(actions as HTMLElement);
+    expect(labels).toEqual([en.automations.list.view]);
+    expect(disabled(actions.querySelector('app-switch'))).toBe(true);
+  });
+
+  it.each<[string, ProjectMemberRole, {id: string; is_admin: boolean}]>([
+    ['an editor of its project', 'editor', {id: 'user-1', is_admin: false}],
+    ['an owner of its project', 'owner', {id: 'user-1', is_admin: false}],
+    ['its owner', 'viewer', {id: 'user-2', is_admin: false}],
+    ['an admin', 'viewer', {id: 'user-9', is_admin: true}],
+  ])('lets %s edit it, with Save', (_who, role, user) => {
+    const {host} = mount(role, user);
+    expect(host.querySelector('.editor-title')?.textContent?.trim()).toBe(en.automations.editor.titleEdit);
+    expect(host.querySelector('[data-testid="automation-read-only"]')).toBeNull();
+    expect(buttons(host)).toContain(en.automations.editor.save);
+    expect(disabled(host.querySelector('.editor-grid app-input'))).toBe(false);
   });
 });

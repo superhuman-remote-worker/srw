@@ -286,6 +286,32 @@ describe('SessionCreateComponent submit flow', () => {
     expect(component.createError()).toBeNull();
   });
 
+  // The New chat screen's Settings button leads here; what was typed there
+  // goes, unsent, into the new session's composer
+  // (legion_view_on_the_new_chat_landing.md § The header and the input).
+  it("moves the New chat screen's typed text to the created session, and only on success", async () => {
+    sessionStorage.clear();
+    sessionStorage.setItem('cockpit:draft:landing', 'Plan the migration');
+    const {fixture, http, navigate} = setup();
+    const component = fixture.componentInstance;
+
+    let pending = component.createSession();
+    http.expectOne((r) => r.url.endsWith('/persistent/threads') && r.method === 'POST')
+      .flush({detail: 'refused'}, {status: 400, statusText: 'Bad Request'});
+    await pending;
+    expect(sessionStorage.getItem('cockpit:draft:landing')).toBe('Plan the migration');
+
+    pending = component.createSession();
+    http.expectOne((r) => r.url.endsWith('/persistent/threads') && r.method === 'POST')
+      .flush({thread_id: 'thread-xyz'});
+    await pending;
+
+    expect(navigate).toHaveBeenCalledWith(['/sessions', 'thread-xyz']);
+    expect(sessionStorage.getItem('cockpit:draft:thread-xyz')).toBe('Plan the migration');
+    expect(sessionStorage.getItem('cockpit:draft:landing')).toBeNull();
+    sessionStorage.clear();
+  });
+
   it('sends the level chosen for each cloud folder, and no protected flag', async () => {
     const {fixture, http} = setup();
     const component = fixture.componentInstance;

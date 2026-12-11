@@ -4972,7 +4972,9 @@ def create_restore_from_feedback_node(
 
     This node is executed when a frozen job is resumed with --feedback.
     It:
-    1. Force-compacts old conversation context
+    1. Compacts old conversation context only when it is over the ordinary
+       thresholds, and always after a stop on an LLM failure (the stored
+       history may hold the request the model rejects)
     2. Writes feedback.md to workspace for persistence
     3. Injects feedback as a HumanMessage
     4. Loads resume-specific strategic todos
@@ -4982,7 +4984,7 @@ def create_restore_from_feedback_node(
         workspace: WorkspaceManager for file operations
         todo_manager: TodoManager instance to load resume todos into
         config: Agent configuration
-        context_mgr: ContextManager for force compaction
+        context_mgr: ContextManager for the compaction
         auxiliary_llm: AuxiliaryLLM instance for summarization
         summarization_prompt: Prompt template for summarization
 
@@ -4991,7 +4993,7 @@ def create_restore_from_feedback_node(
     """
 
     async def restore_from_feedback(state: UniversalAgentState) -> Dict[str, Any]:
-        """Process feedback resume: compact context, inject feedback, load resume todos."""
+        """Process feedback resume: compact context if over its thresholds or after an LLM failure, inject feedback, load resume todos."""
         job_id = state.get("job_id", "unknown")
         feedback = state.get("resume_feedback", "")
         messages = state.get("messages", [])
@@ -5012,7 +5014,7 @@ def create_restore_from_feedback_node(
         )
 
         # Step 0: Answer the calls the stopped run never finished, so the
-        # compacted history and every request after it stay well formed.
+        # history and every request after it stay well formed.
         messages, settled = settle_interrupted_tool_calls(messages)
         if settled:
             logger.warning(
@@ -5020,14 +5022,25 @@ def create_restore_from_feedback_node(
                 f"tool call(s): {', '.join(m.name or '?' for m in settled)}"
             )
 
-        # Step 1: Force-compact old conversation context
-        # This gives the agent a "fresh start" with just a summary of prior work
+        # Step 1: Compact old conversation context only when it is over the
+        # ordinary thresholds, as before any model request. A Resume used to
+        # force a summary whatever the size: one summarization call per Resume,
+        # and the Task Brief replaced by a summary (owner, Q25, 2026-12-08: not
+        # intended). Undone like the phase boundary's forced summary
+        # (knowledge-base/knowledge/issues/phase_model_overhead_amnesia_loop.md).
+        # A conversation near its model's limit is still compacted here, and
+        # execute's pre-request safety net bounds what is left.
+        # After a stop on an LLM failure the summary is still forced: the
+        # stored history may hold the request the model rejects, and the
+        # job's failure reason tells the person to resume for exactly that.
+        # The agent reads that stop from the checkpoint before the Resume
+        # (resume_after_llm_failure); the Resume itself clears the stop.
         compacted_messages = await context_mgr.ensure_within_limits(
             messages,
             auxiliary_llm,
             summarization_prompt,
             max_summary_length=config.context_management.max_summary_length,
-            force=True,
+            force=bool(state.get("resume_after_llm_failure")),
         )
 
         # Separate RemoveMessage markers from actual messages
@@ -5188,7 +5201,7 @@ def create_restore_from_feedback_node(
             )
 
         # Step 5: Return state updates
-        # Include remove markers + compacted messages + feedback message
+        # Remove markers (when compacted) + messages + feedback message
         result_messages = remove_markers + actual_messages + [feedback_message]
 
         # A feedback resume demands NEW work, so any journaled finalization
@@ -5207,6 +5220,7 @@ def create_restore_from_feedback_node(
             "messages": result_messages,
             "resume_feedback": None,  # Clear — consumed
             "resume_reason": None,  # Clear — consumed
+            "resume_after_llm_failure": None,  # Clear — consumed
             "is_final_phase": False,
             "completion_decision": None,  # Void — new round, new decision
             "verdict_decision": None,  # Void — new round, new decision

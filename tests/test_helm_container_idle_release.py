@@ -71,6 +71,54 @@ def test_the_failure_bound_past_the_mark_reaches_the_orchestrator():
     assert _checksum(default) != _checksum(changed)
 
 
+START_DEADLINE = "CONTAINER_RESTORE_START_DEADLINE_SECONDS"
+
+
+def test_the_restore_start_deadline_is_nine_hundred_seconds_by_default():
+    rendered = render()
+    assert _config_map(rendered)[START_DEADLINE] == "900"
+    assert _env(rendered, _orchestrator(rendered))[START_DEADLINE] == "900"
+
+
+def test_the_restore_start_deadline_reaches_the_orchestrator():
+    default = render()
+    changed = render(
+        "orchestrator.containerIdleRelease.restoreStartDeadlineSeconds=600"
+    )
+    assert _config_map(changed)[START_DEADLINE] == "600"
+    assert _env(changed, _orchestrator(changed))[START_DEADLINE] == "600"
+    assert _checksum(default) != _checksum(changed)
+
+
+def test_the_restore_start_deadline_does_not_need_the_switch():
+    # It applies to every restore, whether or not idle release is on.
+    rendered = render(
+        "orchestrator.containerIdleRelease.enabled=false",
+        "orchestrator.containerIdleRelease.restoreStartDeadlineSeconds=1200",
+    )
+    assert _env(rendered, _orchestrator(rendered))[START_DEADLINE] == "1200"
+
+
+def test_a_missing_idle_release_block_renders_the_default_deadline():
+    rendered = render("orchestrator.containerIdleRelease=null")
+    assert _env(rendered, _orchestrator(rendered))[START_DEADLINE] == "900"
+
+
+RECLAIM_ON_IDLE = "WORKSPACE_RECLAIM_ON_IDLE"
+
+
+def test_reclaim_on_idle_is_gone():
+    rendered = render()
+    assert RECLAIM_ON_IDLE not in _env(rendered, _orchestrator(rendered))
+    assert RECLAIM_ON_IDLE not in _config_map(rendered)
+
+
+def test_a_leftover_reclaim_on_idle_value_still_renders():
+    rendered = render("workspace.reclaimOnIdle=true", check=True)
+    assert RECLAIM_ON_IDLE not in _env(rendered, _orchestrator(rendered))
+    assert RECLAIM_ON_IDLE not in _config_map(rendered)
+
+
 @pytest.mark.parametrize(
     ("settings", "expected"),
     [

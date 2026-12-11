@@ -1,3 +1,5 @@
+> Removed on 2026-12-07: the reclaimOnIdle value and WORKSPACE_RECLAIM_ON_IDLE had been inert since a7093b7cc "feat(runtime-authority): durable creation/cleanup, exact-UID fencing and default-dark rollout for the officer/workspace tranche" (2026-08-27). This runbook is kept as history.
+
 # Reclaim-on-idle + verifiable-capture — dev-cluster validation runbook
 
 **Purpose.** Validate the workspace-durability work (F1, C1a–d, C2, C3, reclaim-on-idle) on the **dev

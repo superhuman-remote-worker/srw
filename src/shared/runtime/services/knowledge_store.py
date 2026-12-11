@@ -50,6 +50,7 @@ from shared.runtime.core.context_entries import (
     UPDATED_ITEM_MARKER,
     knowledge_item_key,
 )
+from shared.runtime.services.knowledge_related import RelatedNotes, walk_related
 
 logger = logging.getLogger(__name__)
 
@@ -1707,10 +1708,10 @@ class KnowledgeStore:
         The files-canonical successor to the Neo4j relationship edges: the
         reindexer extracts body markdown link targets and rewrites this note's
         edge set (delete all + re-insert, mirroring :meth:`replace_note_chunks`),
-        so the 1-hop ``kb_related`` degrade has a link table to query when Neo4j
-        is absent. Targets are stored as slugs and resolved to note rows at read
-        time — a link to a not-yet-indexed note is kept, and dead links simply
-        fall out of the read-time join. Repeated targets collapse to one edge.
+        so :meth:`walk_related_notes` has a link table to walk. Targets are
+        stored as slugs and resolved to note rows at read time — a link to a
+        not-yet-indexed note is kept, and dead links simply fall out of the
+        read-time join. Repeated targets collapse to one edge.
         Returns the number of edges written.
         """
         await self.db.execute(
@@ -1731,7 +1732,7 @@ class KnowledgeStore:
             # the Better Resavio archive looped this way indefinitely, holding
             # the whole KB at `partial` while the other 2618 were fine.
             #
-            # Truncating costs no reachability: get_related_notes resolves
+            # Truncating costs no reachability: walk_related_notes resolves
             # target_id against knowledge_index.note_id, which ingest already
             # clamps to the same bound, so an over-long target could never have
             # matched a note. It gains some — a target written out in full now
@@ -1755,55 +1756,24 @@ class KnowledgeStore:
             written += 1
         return written
 
-    async def get_related_notes(
+    async def walk_related_notes(
         self,
         kb_id: uuid.UUID,
         note_id: str,
+        *,
+        max_hops: int = 1,
         limit: int = 20,
-    ) -> List[Dict[str, Any]]:
-        """1-hop link neighbours of a note (the kg-less ``kb_related`` backend).
+    ) -> RelatedNotes:
+        """The link neighbours of a note up to ``max_hops`` links away.
 
-        Neighbours are notes ``note_id`` links to (outbound) or that link to it
-        (inbound), resolved against ``knowledge_index`` for title/type/status and
-        filtered to ``status = 'active'`` — dead links (targets with no active
-        note) drop out of the join. Returns the same shape as the Neo4j
-        ``get_related`` (``id``/``title``/``type``/``status``/``distance``/
-        ``rel_types``) so the tool formats both worlds identically; every edge is
-        a generic body-markdown ``references`` link, hence ``distance = 1`` and a
-        constant ``rel_types``.
+        For native and datasource knowledge bases alike: both fill
+        ``knowledge_links`` through the reindexer. See
+        :func:`shared.runtime.services.knowledge_related.walk_related` for the
+        rules (which notes count, hubs, the order, the early stop).
         """
-        rows = await self.db.fetch(
-            """
-            SELECT DISTINCT ki.note_id AS id, ki.title AS title,
-                   ki.note_type AS type, ki.status AS status
-            FROM (
-                SELECT target_id AS neighbour FROM knowledge_links
-                WHERE kb_id = $1 AND source_id = $2
-                UNION
-                SELECT source_id AS neighbour FROM knowledge_links
-                WHERE kb_id = $1 AND target_id = $2
-            ) nbr
-            JOIN knowledge_index ki
-              ON ki.kb_id = $1 AND ki.note_id = nbr.neighbour
-            WHERE ki.status = 'active'
-            ORDER BY ki.title
-            LIMIT $3
-            """,
-            kb_id,
-            note_id,
-            limit,
+        return await walk_related(
+            self.db, kb_id, note_id, max_hops=max_hops, limit=limit
         )
-        return [
-            {
-                "id": r["id"],
-                "title": r["title"],
-                "type": r["type"],
-                "status": r["status"],
-                "distance": 1,
-                "rel_types": ["references"],
-            }
-            for r in rows
-        ]
 
     async def get_gardening_health(
         self, kb_id: uuid.UUID, *, grace: timedelta = timedelta(days=14)
@@ -2010,6 +1980,28 @@ class KnowledgeStore:
         )
         return [dict(r) for r in rows]
 
+    async def list_link_targets(self, kb_id: uuid.UUID) -> Dict[str, List[str]]:
+        """Each note's stored link targets in one knowledge base, by source id.
+
+        The index keeps a note's body but not its front matter, so the targets
+        of its ``related:`` list exist only here. ``kb_lint`` reads them to lint
+        the index the way the files would lint. Targets are unresolved, so a
+        dead one is listed too; each note's targets are sorted.
+        """
+        rows = await self.db.fetch(
+            """
+            SELECT source_id, target_id
+            FROM knowledge_links
+            WHERE kb_id = $1
+            ORDER BY source_id, target_id
+            """,
+            kb_id,
+        )
+        links: Dict[str, List[str]] = {}
+        for row in rows:
+            links.setdefault(str(row["source_id"]), []).append(str(row["target_id"]))
+        return links
+
     async def get_inbound_links(
         self,
         kb_id: uuid.UUID,
@@ -2022,7 +2014,7 @@ class KnowledgeStore:
 
         kb_gardening G5: a note an active decision/goal/plan/ticket links to
         is load-bearing and must not be retired by an agent. This is the
-        one-hop inbound side of :meth:`get_related_notes`, with the filters
+        inbound side of :meth:`walk_related_notes` at distance 1, with the filters
         the guard needs — ``active_only`` drops retired sources (a link from
         an archived note protects nothing), ``note_types`` narrows to the
         durable root types. Returns ``[{id, title, type, status}]``.
@@ -2066,8 +2058,8 @@ class KnowledgeStore:
         produces (``id``/``type`` rather than ``note_id``/``note_type``) so the
         tool formats both worlds identically. Status-agnostic — a direct read
         must surface superseded/archived notes too, unlike search. Neo4j-only
-        fields (``relationships``) are absent; 1-hop links come from
-        :meth:`get_related_notes`. Returns None if the slug isn't in the KB.
+        fields (``relationships``) are absent; linked notes come from
+        :meth:`walk_related_notes`. Returns None if the slug isn't in the KB.
 
         Files-canonical (symmetry with :meth:`list_notes`): only rows a file
         backs are read (``path IS NOT NULL``) — a pathless ghost row from the

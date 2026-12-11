@@ -91,6 +91,19 @@ async def test_explicit_null_and_whole_subobject_replacement_keep_sql_semantics(
     }
 
 
+async def test_a_false_switch_is_stored_and_null_returns_it_to_the_default(db):
+    # The legion switch (legion_view_on_the_new_chat_landing.md § The switch)
+    # is on unless the account says false: jsonb_strip_nulls must keep a false
+    # and drop only a null, which is how the Cockpit turns it back on by default.
+    user = await seed_user(db, {"language": "en"})
+    assert await db.update_user_settings(user, {"legion_view": False}) is True
+    assert await db.get_user_settings(user) == {"language": "en", "legion_view": False}
+    assert await db.update_user_settings(user, {"legion_view": True}) is True
+    assert await db.get_user_settings(user) == {"language": "en", "legion_view": True}
+    assert await db.update_user_settings(user, {"legion_view": None}) is True
+    assert await db.get_user_settings(user) == {"language": "en"}
+
+
 async def test_concurrent_null_reset_and_subobject_patch_do_not_lose_sibling_updates(
     db, migrated_dsn
 ):

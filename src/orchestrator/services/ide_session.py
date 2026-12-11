@@ -87,6 +87,7 @@ from orchestrator.services.workspace_access_leases import (
     acquire_access_lease,
     read_access_state_on_conn,
 )
+from shared.git_restore_deprecation import log_git_restore
 from shared.runtime.core.managed_repository import (
     managed_repository_agent_launch_command,
     managed_repository_agent_retirement_command,
@@ -219,6 +220,15 @@ IDE_RESTORE_HELD_ERROR = (
     "The IDE could not be prepared from the saved workspace. Open it again to retry."
 )
 
+#: The exit status of the managed Git command when its ``git fetch`` fails
+#: (``git_fetch_and_repoint_fragment``), told apart from the other steps
+#: through ``_log_ide_git_setup_failure``'s ``exit_code``. The command checks
+#: the remote with ``git ls-remote <url> HEAD`` before it fetches: a remote
+#: that does not answer fails that check with Git's own status (128), not
+#: with this one. 42 marks a fetch that fails after the check, unless the
+#: agent rollback that runs on a failed exit fails too (88).
+IDE_GIT_FETCH_FAILED_STATUS = 42
+
 
 def git_objects_repair_fragment(workspace_dir: str, branch: str) -> str:
     """Shell text that gives ``<workspace_dir>/.git`` back its ``objects/``,
@@ -241,23 +251,46 @@ def git_objects_repair_fragment(workspace_dir: str, branch: str) -> str:
     ``HEAD`` at the job's branch, also where it was detached or on another
     branch (a Cancel in the middle of a rebase or of a checkout of a tag): a
     detached ``HEAD`` would name a lost commit too.
-    ``git_fetch_and_repoint_fragment`` then fills the store and creates the
-    branch at the fetched tip.
+
+    The index that came in the archive names objects of the lost store as
+    well: an unpushed commit's files, staged files, and both sides of a
+    merge that stopped on a conflict (a reset keeps those as the index's
+    undo records, and ``git gc`` fails on them). A lock file that came in
+    the archive (``index.lock``, ``HEAD.lock``) would fail ``symbolic-ref``
+    and the reset. So the repair also removes that index and those two
+    locks, before ``symbolic-ref``. ``git_fetch_and_repoint_fragment`` then
+    fills the store, creates the branch at the fetched tip and builds a new
+    index from it.
+
+    A later pass on the same disk does not always finish three situations:
+    a pass cut inside this text, between its ``mkdir -p …/objects`` and its
+    ``symbolic-ref``; a Pod that ``_create_or_resume_k8s_ide`` resumed and
+    the archive extracted again over an earlier pass's ``objects/`` (the
+    extract does not clear the folder); and a ``git reset`` killed while it
+    holds ``index.lock``. In each, ``objects/`` exists, so the repair is
+    skipped. In the first two, the pass ends with 42 or 128 when a ref
+    still names a lost object or ``refs/`` is gone. When the archive's
+    ``HEAD`` names a commit the fetch brings back, it exits 0: the index the
+    archive brought can still name a lost object (``git write-tree`` and
+    ``git commit`` fail later), or ``HEAD`` stays detached (its index may be
+    empty). After the killed ``reset``, every later pass ends with 128: the
+    lock it left fails the next reset.
 
     What the person loses: local tags, other local branches and the stash.
     Their objects were not in the archive, so they were unusable anyway;
     unpushed commits were already lost with the store (their files stay in
-    the working tree).
+    the working tree, as untracked or changed files).
 
     A whole repository (with ``objects/``) and a folder without ``.git`` are
-    left exactly as they are: the refs and ``HEAD`` of a repository that has
-    its objects are never touched.
+    left exactly as they are: the refs, the index and ``HEAD`` of a
+    repository that has its objects are never touched.
     """
     quoted = shlex.quote(workspace_dir)
     return (
         f"if test -d {quoted}/.git && ! test -d {quoted}/.git/objects; "
         f"then mkdir -p {quoted}/.git/objects; "
         f"rm -rf {quoted}/.git/refs {quoted}/.git/packed-refs {quoted}/.git/logs; "
+        f"rm -f {quoted}/.git/index {quoted}/.git/index.lock {quoted}/.git/HEAD.lock; "
         f"mkdir -p {quoted}/.git/refs/heads {quoted}/.git/refs/tags; "
         f"git -C {quoted} symbolic-ref HEAD {shlex.quote('refs/heads/' + branch)}; "
         "fi; "
@@ -267,30 +300,42 @@ def git_objects_repair_fragment(workspace_dir: str, branch: str) -> str:
 def git_fetch_and_repoint_fragment(workspace_dir: str, branch: str) -> str:
     """Shell text that fetches ``branch`` from ``origin`` into
     ``<workspace_dir>`` and, when ``HEAD`` does not resolve, creates
-    ``HEAD``'s branch at the fetched commit and rebuilds the index from it.
+    ``HEAD``'s branch at the fetched commit and builds the index from it.
 
     ``HEAD`` resolves in a whole repository, and the second command then does
     nothing. It does not resolve after ``git_objects_repair_fragment``
-    dropped the refs. The index the snapshot kept names objects of the lost
-    store (an unpushed commit's files, staged files), and Git would refuse to
-    commit from it; ``git reset -q`` rebuilds it from the fetched tip and
-    leaves the working tree alone, so those files come back as untracked or
-    changed files that can be committed.
+    dropped the refs and the index. ``git reset -q FETCH_HEAD`` creates the
+    branch at the fetched tip and builds the index from it in one step, and
+    leaves the working tree alone, so the files of an unpushed commit or of
+    a staged change come back as untracked or changed files that can be
+    committed.
 
-    The condition is "``HEAD`` does not resolve", not "the repair ran in
-    this pass": a pass whose fetch fails after the repair leaves
-    ``objects/`` in place, so the next pass skips the repair, and this text
-    still finishes the work then. The accepted cost: a whole repository whose
-    ``HEAD`` is unborn (an orphan branch) gets that branch at the fetched
-    tip and its index rebuilt; its files are untouched, and its staged
-    files become untracked.
+    Git writes the index before it moves the ref. A pass cut between the two
+    leaves the new index and a ``HEAD`` that still does not resolve, and the
+    next pass runs the reset again and finishes the work. A ``reset`` killed
+    while it still holds ``index.lock`` is not finished by a later pass (see
+    ``git_objects_repair_fragment`` for that and the other cuts a later pass
+    does not always finish). The condition is
+    "``HEAD`` does not resolve", not "the repair ran in this pass": a pass
+    whose fetch fails after the repair leaves ``objects/`` in place, so the
+    next pass skips the repair, and this text still finishes the work then.
+    The accepted cost: a whole repository whose ``HEAD`` is unborn (an
+    orphan branch) gets that branch at the fetched tip and its index
+    rebuilt; its files are untouched, and its staged files become
+    untracked.
+
+    A failed fetch exits with :data:`IDE_GIT_FETCH_FAILED_STATUS` (42), so
+    the IDE's Git diagnostic tells it apart from the other steps. In
+    ``IdeSessionService._managed_git_command`` the remote is checked with
+    ``git ls-remote`` before this text runs; a remote that does not answer
+    fails that check with Git's own status, not with 42.
     """
     quoted = shlex.quote(workspace_dir)
     return (
-        f"git -C {quoted} fetch origin {shlex.quote(branch)}; "
+        f"git -C {quoted} fetch origin {shlex.quote(branch)} "
+        f"|| exit {IDE_GIT_FETCH_FAILED_STATUS}; "
         f"git -C {quoted} rev-parse -q --verify HEAD >/dev/null "
-        f"|| {{ git -C {quoted} update-ref HEAD FETCH_HEAD; "
-        f"git -C {quoted} reset -q; }}; "
+        f"|| git -C {quoted} reset -q FETCH_HEAD; "
     )
 
 
@@ -309,6 +354,24 @@ def _ide_workspace_held() -> dict[str, Any]:
         "status": "failed",
         "code_server_url": None,
         "error": IDE_WORKSPACE_HELD_ERROR,
+    }
+
+
+def _with_git_mark(
+    k8s_restore_kwargs: dict[str, Any], *, from_git: bool
+) -> dict[str, Any]:
+    """The Kubernetes restore's arguments with ``from_git`` in its
+    ``restore_context``, which its record writes merge: the IDE's status says
+    whether it was opened from Git (``git_fallback``). Arguments without a
+    ``restore_context`` (the local path) are returned as they are."""
+    if "restore_context" not in k8s_restore_kwargs:
+        return k8s_restore_kwargs
+    return {
+        **k8s_restore_kwargs,
+        "restore_context": {
+            **(k8s_restore_kwargs["restore_context"] or {}),
+            "from_git": from_git,
+        },
     }
 
 
@@ -575,8 +638,17 @@ class IdeSessionService:
                 "source": "live_workspace",
             }
 
-        # 2. Check for active IDE session
+        # 2. Check for active IDE session. An IDE opened from Git (the Gitea
+        # choice or the fallback after a Pod snapshot restore) says so. Only
+        # a Kubernetes IDE's writes set ``from_git``; on a VM or local
+        # restore it can be left from an earlier one, and says nothing.
         session_status = session_ctx.get("status")
+        git_fallback = (
+            {"git_fallback": True}
+            if session_ctx.get("from_git") is True
+            and session_ctx.get("restore_type") == "k8s_container"
+            else {}
+        )
         if session_status in ("active", "idle"):
             url = session_ctx.get("code_server_url")
             expires_at = self._compute_expiry(session_ctx)
@@ -587,6 +659,7 @@ class IdeSessionService:
                 "started_at": session_ctx.get("started_at"),
                 "restore_type": session_ctx.get("restore_type", "vm"),
                 "source": session_ctx.get("source", "restored_snapshot"),
+                **git_fallback,
             }
 
         if session_status == "restoring":
@@ -605,6 +678,7 @@ class IdeSessionService:
                 "estimated_seconds": session_ctx.get("estimated_seconds", 30),
                 "started_at": session_ctx.get("started_at"),
                 "restore_type": session_ctx.get("restore_type", "vm"),
+                **git_fallback,
             }
 
         if session_status == "failed":
@@ -632,6 +706,10 @@ class IdeSessionService:
                 "snapshot_type": snapshot_ctx.get("source_type", "vm"),
             }
 
+        # DEPRECATED (2026-12-01, owner decision 3): restoring a workspace from
+        # Git. The S3 snapshot is the primary way a workspace is saved and
+        # restored; this path stays until Git restore is reviewed again. See
+        # knowledge-base/knowledge/features/workspace_snapshot_release_and_restore.md.
         # 4. Check for Gitea repo (fallback)
         if job.get("repo_name"):
             return {
@@ -791,6 +869,10 @@ class IdeSessionService:
             estimated_seconds = (
                 30 if snapshot_type == "pod" else _VM_READY_TIMEOUT_SECONDS
             )
+        # DEPRECATED (2026-12-01, owner decision 3): restoring a workspace from
+        # Git. The S3 snapshot is the primary way a workspace is saved and
+        # restored; this path stays until Git restore is reviewed again. See
+        # knowledge-base/knowledge/features/workspace_snapshot_release_and_restore.md.
         elif job.get("repo_name"):
             source = "gitea"
             estimated_seconds = 45
@@ -1897,10 +1979,15 @@ class IdeSessionService:
                 }
 
             restored_ok = False
+            # DEPRECATED (2026-12-01, owner decision 3): restoring a workspace from
+            # Git. The S3 snapshot is the primary way a workspace is saved and
+            # restored; this path stays until Git restore is reviewed again. See
+            # knowledge-base/knowledge/features/workspace_snapshot_release_and_restore.md.
             if source == "gitea":
                 # Lightweight container path — no VM needed
+                log_git_restore("IdeSessionService._restore_session", owner=job_id)
                 restored_ok = await self._restore_gitea_container(
-                    job_id, job, **k8s_restore_kwargs
+                    job_id, job, **_with_git_mark(k8s_restore_kwargs, from_git=True)
                 )
             elif source == "snapshot":
                 if snapshot_type == "vm":
@@ -1916,7 +2003,9 @@ class IdeSessionService:
                     and self._container_provisioner.is_available
                 ):
                     restored_ok = await self._restore_snapshot_container(
-                        job_id, job, **k8s_restore_kwargs
+                        job_id,
+                        job,
+                        **_with_git_mark(k8s_restore_kwargs, from_git=False),
                     )
 
                 if not restored_ok:
@@ -1930,8 +2019,13 @@ class IdeSessionService:
                         # The fallback runs under the same exact-B work token.
                         # No failed projection or retry delay is inserted
                         # between the two external strategies.
+                        log_git_restore(
+                            "IdeSessionService._restore_session", owner=job_id
+                        )
                         restored_ok = await self._restore_gitea_container(
-                            job_id, job, **k8s_restore_kwargs
+                            job_id,
+                            job,
+                            **_with_git_mark(k8s_restore_kwargs, from_git=True),
                         )
 
             else:
@@ -2158,6 +2252,10 @@ class IdeSessionService:
                 )
             return False
 
+        # DEPRECATED (2026-12-01, owner decision 3): restoring a workspace from
+        # Git. The S3 snapshot is the primary way a workspace is saved and
+        # restored; this path stays until Git restore is reviewed again. See
+        # knowledge-base/knowledge/features/workspace_snapshot_release_and_restore.md.
         # Route to K8s or local container path
         if self._container_provisioner and self._container_provisioner.is_available:
             return await self._restore_k8s_ide_container(
@@ -2305,6 +2403,10 @@ class IdeSessionService:
             probe_url=clone_url,
             config_content=config,
         )
+        # DEPRECATED (2026-12-01, owner decision 3): restoring a workspace from
+        # Git. The S3 snapshot is the primary way a workspace is saved and
+        # restored; this path stays until Git restore is reviewed again. See
+        # knowledge-base/knowledge/features/workspace_snapshot_release_and_restore.md.
         clone_clause = (
             f"if test -d {quoted_workspace}/.git; then "
             f"git -C {quoted_workspace} remote set-url origin {quoted_url}; "
@@ -2424,6 +2526,10 @@ class IdeSessionService:
         if expected_host_key_fingerprint is None or mutation_authority is None:
             return False
         try:
+            # DEPRECATED (2026-12-01, owner decision 3): restoring a workspace from
+            # Git. The S3 snapshot is the primary way a workspace is saved and
+            # restored; this path stays until Git restore is reviewed again. See
+            # knowledge-base/knowledge/features/workspace_snapshot_release_and_restore.md.
             payload = await self._managed_repository_payload(job_id, backend=backend)
             command, private_key = self._managed_git_command(
                 payload,
@@ -2529,6 +2635,10 @@ class IdeSessionService:
                     ):
                         return False
 
+                    # DEPRECATED (2026-12-01, owner decision 3): restoring a workspace from
+                    # Git. The S3 snapshot is the primary way a workspace is saved and
+                    # restored; this path stays until Git restore is reviewed again. See
+                    # knowledge-base/knowledge/features/workspace_snapshot_release_and_restore.md.
                     # Clone through the exact repository deploy key. No Gitea
                     # credential, URL userinfo, or private-key file enters the
                     # IDE workspace.
@@ -2707,6 +2817,10 @@ class IdeSessionService:
                 if observed_container_id != container_id:
                     installed = False
                 else:
+                    # DEPRECATED (2026-12-01, owner decision 3): restoring a workspace from
+                    # Git. The S3 snapshot is the primary way a workspace is saved and
+                    # restored; this path stays until Git restore is reviewed again. See
+                    # knowledge-base/knowledge/features/workspace_snapshot_release_and_restore.md.
                     payload = await self._managed_repository_payload(
                         job_id, backend="sandbox"
                     )
@@ -3120,17 +3234,26 @@ class IdeSessionService:
     ) -> bool:
         """Replace legacy origin authority and refetch after snapshot restore.
 
-        Snapshot capture excludes ``.git/objects`` (snapshot_service's
-        exclude list — "re-cloned/regenerated on restore"), so the restored
-        workspace repo has config/refs/index but no objects. A fetch
-        repopulates them. This step is now an authorization boundary: a legacy
-        snapshot can contain an administrator-bearing origin, so a repo-backed
-        IDE may not become reachable unless that origin has been replaced by
-        and proven through the scoped deploy-key transport.
+        A strict job-end snapshot keeps ``.git/objects``. A non-strict one
+        leaves it out (snapshot_service's exclude list) but keeps the rest of
+        ``.git``: every job-end snapshot taken before the job-end capture
+        became strict, the one taken after a stop of the job's processes that
+        did not finish, and the non-strict second try after a failed strict
+        capture. Restored from such a snapshot, the workspace repo has
+        config/refs/index but no objects, and the fetch repopulates them. The
+        fetch runs after every Pod snapshot restore of a repo-backed IDE, also
+        from a strict snapshot. This step is now an authorization boundary: a
+        legacy snapshot can contain an administrator-bearing origin, so a
+        repo-backed IDE may not become reachable unless that origin has been
+        replaced by and proven through the scoped deploy-key transport.
         """
         repo_name = job.get("repo_name")
         if not repo_name:
             return True
+        # DEPRECATED (2026-12-01, owner decision 3): restoring a workspace from
+        # Git. The S3 snapshot is the primary way a workspace is saved and
+        # restored; this path stays until Git restore is reviewed again. See
+        # knowledge-base/knowledge/features/workspace_snapshot_release_and_restore.md.
         branch = job.get("branch_name") or "main"
         repaired = await self._install_and_sync_managed_repository_over_ssh(
             job_id,
@@ -3354,37 +3477,6 @@ class IdeSessionService:
                 return await mutation_authority() == initial
             except Exception:
                 return False
-
-    async def _clone_gitea_to_vm(
-        self,
-        job_id: str,
-        job: dict,
-        ssh_host: str,
-        ssh_port: int,
-        *,
-        expected_host_key_fingerprint: str | None = None,
-        mutation_authority: Callable[[], Awaitable[WorkspaceRuntimeAttestation]]
-        | None = None,
-    ) -> bool:
-        """Clone the job's Gitea repo into the VM as a fallback."""
-        repo_name = job.get("repo_name")
-        if (
-            not repo_name
-            or expected_host_key_fingerprint is None
-            or mutation_authority is None
-        ):
-            return False
-        branch = job.get("branch_name") or "main"
-        return await self._install_and_sync_managed_repository_over_ssh(
-            job_id,
-            backend="vm",
-            ssh_host=ssh_host,
-            ssh_port=ssh_port,
-            branch=branch,
-            workspace_path="/home/agent-host/workspace",
-            expected_host_key_fingerprint=expected_host_key_fingerprint,
-            mutation_authority=mutation_authority,
-        )
 
     async def _delete_ide_vm(self, job_id: str, vm_name: str) -> bool:
         """Delete an IDE session VM."""

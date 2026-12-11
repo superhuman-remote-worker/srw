@@ -2,10 +2,9 @@
   display: contents;
 }
 
-/* .empty-inner through .suggestion-text (below) are shared by both variants
-   this component renders — `ready`
-   (chat.sessionReady(), no connectors/advanced link) and `draft` (adds
-   both). They used to be duplicated here and left unchanged in
+/* .empty-inner through .suggestion-text (below) are shared by both landing
+   variants this component renders — `ready` (chat.sessionReady()) and
+   `draft`. They used to be duplicated here and left unchanged in
    persistent-chat.component.scss, because an earlier version of this
    component rendered only the draft branch while sessionReady's markup
    stayed inline in the parent under the same class names — emulated view
@@ -47,6 +46,23 @@
   color: var(--text-primary);
   margin: 0 0 clamp(8px, 2vh, 16px);
   line-height: 1.15;
+}
+
+/* Board J's geometry while the legion is on screen
+   (legion_view_on_the_new_chat_landing.md § The screen; landing.ts decides
+   when). The title needs 645 px on one line at 32 px; the default 700 px
+   reading column less 2 × 20 px gives it 660, where 2 × 48 px left 604 and
+   it wrapped. On a phone 5vw stays below 20 px, so the phone keeps its
+   padding and its two-line title. At 1280×800 the mark gives back 32 px
+   (100 + 20 → 72 + 16) and the one-line title 37 px. */
+.empty-inner--legion {
+  padding-inline: clamp(16px, 5vw, 20px);
+
+  .empty-mark {
+    width: 72px;
+    height: 72px;
+    margin-bottom: 16px;
+  }
 }
 
 .empty-subtitle {
@@ -104,21 +120,9 @@
   flex: 1;
 }
 
-/* `draft`-variant only from here down: the connectors control and the
-   advanced-options link, gated on variant() === 'draft' in the template. */
-
-.draft-advanced {
-  /* was: 26px */
-  margin-top: clamp(12px, 2.5vh, 26px);
-  font-size: 14px;
-  color: var(--text-muted);
-  text-decoration: underline;
-  text-underline-offset: 3px;
-}
-
-.draft-advanced:hover {
-  color: var(--text-primary);
-}
+/* `recovery`-variant only from here down: the connectors control, the
+   workspace picker and the retry button, gated on variant() === 'recovery'
+   in the template. */
 
 .draft-connectors {
   display: flex;
@@ -127,13 +131,6 @@
   justify-content: center;
   margin-top: 12px;
   min-height: 28px;
-}
-
-/* The pill sat flush on the suggestion grid (neither had a margin on that
-   side). Scoped to the adjacent pair so `recovery`, which has no grid, keeps
-   its spacing to the retry button. */
-.draft-connectors + .suggestion-grid {
-  margin-top: clamp(12px, 2vh, 20px);
 }
 
 .draft-connectors-toggle,
@@ -182,6 +179,14 @@
 }
 
 .draft-retry { margin-top: 16px; }
+
+/* Board J on a phone: a 64 px mark. */
+@media (width <= 768px) {
+  .empty-inner--legion .empty-mark {
+    width: 64px;
+    height: 64px;
+  }
+}
 
 /* Below ~480px the two-column grid leaves ~90px per label and the longest
    chip wraps to five lines; one column of single-line chips is shorter. */

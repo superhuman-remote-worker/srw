@@ -378,6 +378,13 @@ jobs:
         #   (X-CLIP, GLM4, Perceiver, Transformer-XL, megatron_gpt2, SEW/SEW-D/HuBERT
         #   convert_config). Same threat model — we don't convert or load attacker-
         #   supplied checkpoints, and no fix versions are listed upstream.
+        # PYSEC-2026-4403..4406 (orjson): published 2026-12-10 with no fixed release;
+        #   3.13.0 is the newest, and 4403 covers every release since 2.0.10, so no
+        #   pin clears them. Our code never imports orjson. langsmith uses it only to
+        #   serialize traces, and no deployment configures LangSmith tracing;
+        #   langgraph-checkpoint-postgres imports it only in its PostgresStore, which
+        #   we do not use (the checkpointer does not touch it). Drop these four once
+        #   orjson ships a fix.
         run: >-
           python scripts/retry_pip_audit.py -- pip-audit --desc
           --ignore-vuln CVE-2026-4539
@@ -413,6 +420,10 @@ jobs:
           --ignore-vuln PYSEC-2025-216
           --ignore-vuln PYSEC-2025-217
           --ignore-vuln PYSEC-2025-218
+          --ignore-vuln PYSEC-2026-4403
+          --ignore-vuln PYSEC-2026-4404
+          --ignore-vuln PYSEC-2026-4405
+          --ignore-vuln PYSEC-2026-4406
       - name: Audit npm dependencies
         working-directory: cockpit
         # lodash-es 4.17.23 is the latest release; no fix available.
@@ -894,9 +905,11 @@ jobs:
 
           # The srw command-line client: its Go tests and what a release
           # ships. The route inventory is an input too: the client's route
-          # table is checked against it.
+          # table is checked against it. So is the legion read's wire
+          # fixture under cockpit/: `srw legion`'s Go tests read it.
           if git diff --name-only "$BASE" HEAD -- 'cli/' 'policy/endpoint_inventory.txt' \
             'scripts/release/build_cli.sh' 'scripts/install-cli.sh' 'docs/cli-reference.md' \
+            'cockpit/src/app/core/models/fixtures/legion.json' \
             '.github/workflows/develop.yml' | grep -q .; then
             echo "cli=true" >> "$GITHUB_OUTPUT"
           else
@@ -1307,7 +1320,7 @@ jobs:
       # tests/test_srw_cli_wire.py builds the srw binary from cli/.
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.26.11'
+          go-version: '1.26.12'
           cache-dependency-path: cli/go.sum
       - uses: astral-sh/setup-uv@v6
         with:
@@ -1459,6 +1472,7 @@ jobs:
         gate:
           - canvas
           - cloud-review
+          - legion
     steps:
       - uses: actions/checkout@v4
         with:
@@ -2454,7 +2468,7 @@ jobs:
       # The same release as docker/Dockerfile.driver-shim's pinned base.
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.26.11'
+          go-version: '1.26.12'
           cache: false
       - name: Vet and test the shim
         working-directory: drivers/shim
@@ -2636,7 +2650,7 @@ jobs:
           ref: ${{ github.sha }}
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.26.11'
+          go-version: '1.26.12'
           cache: false
       - name: Vet and test the MCP test server
         working-directory: drivers/mcp-test
@@ -2660,7 +2674,7 @@ jobs:
           ref: ${{ github.sha }}
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.26.11'
+          go-version: '1.26.12'
           cache-dependency-path: cli/go.sum
       - name: Verify modules, formatting and vet
         working-directory: cli
@@ -2727,7 +2741,7 @@ jobs:
       # The same release as docker/Dockerfile.driver-mcp-front's pinned base.
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.26.11'
+          go-version: '1.26.12'
           cache: false
       - name: Vet and test the front
         working-directory: drivers/mcp-front
@@ -2826,7 +2840,7 @@ jobs:
       # The same release as docker/Dockerfile.driver-git-swap's pinned base.
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.26.11'
+          go-version: '1.26.12'
           cache: false
       - name: Vet and test the git swap driver
         working-directory: drivers/git-swap
@@ -2910,7 +2924,7 @@ jobs:
       # The same release as docker/Dockerfile.driver-gpt-live-sip's pinned base.
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.26.11'
+          go-version: '1.26.12'
           cache: false
       - name: Vet and test the phone-line driver
         working-directory: drivers/gpt-live-sip
@@ -3179,7 +3193,7 @@ jobs:
       # The same release as docker/Dockerfile.in-pod-mount's pinned base.
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.26.11'
+          go-version: '1.26.12'
           cache: false
       - name: Vet and test the FUSE opener
         working-directory: drivers/fuse-opener

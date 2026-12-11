@@ -461,11 +461,6 @@ data:
   # still converge while this is false.
   WORKSPACE_CLEANUP_RECONCILIATION_ENABLED: {{ .Values.orchestrator.workspaceCleanupReconciliationEnabled | default false | quote }}
   CONTAINER_STARTUP_STAGE_AUTHORITY_ENABLED: {{ get (.Values.orchestrator.containerStartupStageAuthority | default dict) "enabled" | default false | quote }}
-  # Reclaim-on-idle (Task 7, opt-in, fail-safe): drop a session's workspace
-  # PVC on idle-suspend once its S3 snapshot verifies restorable. Default off
-  # keeps today's retain-on-idle behavior. See workspace_suspension.py and
-  # knowledge-base/knowledge/features/workspace_durability_tiering.md §D3.
-  WORKSPACE_RECLAIM_ON_IDLE: {{ .Values.workspace.reclaimOnIdle | default false | quote }}
   # Idle job workspaces release their Pod and keep their PVC after this many
   # seconds; 0 disables. Runs only with workspace cleanup reconciliation on.
   WORKSPACE_IDLE_POD_RELEASE_SECONDS: {{ .Values.workspace.idlePodReleaseSeconds | default 0 | quote }}
@@ -474,6 +469,7 @@ data:
   CONTAINER_IDLE_RELEASE_ENABLED: {{ (.Values.orchestrator.containerIdleRelease | default dict).enabled | default false | quote }}
   CONTAINER_IDLE_RELEASE_WAIT_MINUTES: {{ (.Values.orchestrator.containerIdleRelease | default dict).waitMinutes | default 15 | quote }}
   CONTAINER_IDLE_RELEASE_MAX_FAILURES: {{ (.Values.orchestrator.containerIdleRelease | default dict).maxFailuresPastMark | default 5 | quote }}
+  CONTAINER_RESTORE_START_DEADLINE_SECONDS: {{ (.Values.orchestrator.containerIdleRelease | default dict).restoreStartDeadlineSeconds | default 900 | quote }}
 
   # Directory for snapshot archive temp files; the emptyDir mounted in the
   # orchestrator (a fixed path, so no checksum annotation is needed).
@@ -737,7 +733,7 @@ data:
   IDE_SESSION_MAX_LIFETIME: {{ .Values.ide.sessionMaxLifetime | quote }}
   IDE_MAX_CONCURRENT_PER_USER: {{ .Values.ide.maxConcurrentPerUser | quote }}
   CODE_SERVER_IMAGE: {{ .Values.ide.codeServerImage | quote }}
-  IDE_PROXY_BASE_URL: {{ include "srw.apiUrl" . | quote }}
+  IDE_PROXY_BASE_URL: {{ include "srw.ideProxyBaseUrl" . | quote }}
 
   # Notification — SMTP
   SMTP_HOST: {{ .Values.email.smtp.host | quote }}

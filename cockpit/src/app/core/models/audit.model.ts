@@ -203,6 +203,9 @@ export interface JobSummary {
   workspace_contract?: WorkspaceContractProjection;
   workspace_recovery?: WorkspaceRecoveryView | null;
   workspace_lifecycle?: WorkspaceLifecycleView | null;
+  /** See `Job.workspace_restored_from`; the job panel reads it here. */
+  workspace_restored_from?: 'snapshot' | 'git' | null;
+  workspace_restored_at?: string | null;
   vm_creation?: VMCreationView | null;
   workspace_creation?: WorkspaceCreationView | null;
   /** Whether the job plans in phases; `null` when unknown (see `Job.phases`). */

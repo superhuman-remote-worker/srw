@@ -232,6 +232,7 @@ def _automations_app(store: Any):
             gitea_client=object(),
             main_cloud_router=object(),
             trigger_dispatch=lambda: None,
+            project_job=object(),
         )
     )
     return app

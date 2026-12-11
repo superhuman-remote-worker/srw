@@ -17,6 +17,7 @@ job (:func:`sweep_sees_only`), and each test judges only its own job.
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import logging
 from datetime import datetime, timezone
@@ -1032,6 +1033,60 @@ async def test_a_close_cancelled_during_a_renewal_write_puts_the_hold_back_and_s
     assert closing.cancelled()
     assert await db.job_end_workspace_cleanup_is_held(str(admitted["id"])) is False
     assert not hold_tasks(w.job_id)
+
+
+@pytest.mark.asyncio
+async def test_a_write_left_by_a_second_cancellation_has_its_failure_read():
+    """A second cancellation ends the wait for a lease write; the write goes
+    on alone. If it then fails, its error is read, so Python does not report
+    "Task exception was never retrieved". No database: the write is a fake."""
+    entered = asyncio.Event()
+    go = asyncio.Event()
+    writes: list[asyncio.Task] = []
+
+    class _LateFailingWrite:
+        async def hold_job_end_workspace_cleanup(self, job_id, **_kwargs):
+            writes.append(asyncio.current_task())
+            entered.set()
+            await go.wait()
+            raise RuntimeError("the database went away")
+
+    loop = asyncio.get_running_loop()
+    reported: list[dict] = []
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: reported.append(context))
+    try:
+        hold = JobEndSnapshotHold(
+            _LateFailingWrite(), job_id=str(uuid4()), runtime_incarnation=str(uuid4())
+        )
+        starting = asyncio.create_task(hold.start())
+        await asyncio.wait_for(entered.wait(), 10)
+        starting.cancel()
+        await asyncio.sleep(0.05)
+        # The first cancellation waits for the write; the second ends that wait.
+        assert not starting.done()
+        starting.cancel()
+        await asyncio.wait({starting}, timeout=10)
+        assert starting.cancelled()
+        (write,) = writes
+        assert not write.done()
+
+        go.set()
+        # Only waited for: the test must not read the write's error itself.
+        await asyncio.wait({write}, timeout=10)
+        assert write.done() and not write.cancelled()
+        del starting, write, hold
+        writes.clear()
+        gc.collect()
+        await asyncio.sleep(0)
+    finally:
+        loop.set_exception_handler(previous)
+
+    assert [
+        context.get("message")
+        for context in reported
+        if "never retrieved" in str(context.get("message"))
+    ] == []
 
 
 @pytest.mark.asyncio

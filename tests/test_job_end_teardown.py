@@ -121,6 +121,46 @@ async def test_a_failing_teardown_is_logged(caplog):
         f"Job-end teardown of job {JOB_ID} after diff_reject failed: "
         "Kubernetes workspace exact teardown is incomplete"
     ]
+    # The traceback goes with the line.
+    (record,) = warnings
+    assert record.exc_info is not None
+    assert isinstance(record.exc_info[1], RuntimeError)
+
+
+@pytest.mark.asyncio
+async def test_a_start_that_raises_is_logged_and_never_raises(monkeypatch, caplog):
+    """The job's end is already committed: a raise in the start (here the
+    predicate) must not turn the answer into an error."""
+    from orchestrator.services import job_end_teardown
+
+    def unusual(_job):
+        raise ValueError("unusual context")
+
+    monkeypatch.setattr(job_end_teardown, "job_needs_vm", unusual)
+    calls: list[str] = []
+
+    async def teardown(job_id):
+        calls.append(job_id)
+        return []
+
+    with caplog.at_level(logging.WARNING, logger=TEARDOWN_LOGGER):
+        assert start_job_end_teardown(JOB_ID, _job(), teardown, source="approve") is (
+            None
+        )
+    await asyncio.sleep(0)
+
+    assert calls == []
+    warnings = [
+        record
+        for record in caplog.records
+        if record.name == TEARDOWN_LOGGER and record.levelno == logging.WARNING
+    ]
+    assert [record.getMessage() for record in warnings] == [
+        f"Job-end teardown of job {JOB_ID} after approve could not be started"
+    ]
+    (record,) = warnings
+    assert record.exc_info is not None
+    assert isinstance(record.exc_info[1], ValueError)
 
 
 @pytest.mark.asyncio

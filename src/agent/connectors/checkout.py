@@ -359,6 +359,40 @@ def _other_repository(git_mgr: Any, expected_url: str) -> Optional[str]:
     return None
 
 
+def _origin_is_clean_url(git_mgr: Any, connection_url: str) -> bool:
+    """Whether a reused checkout's origin is ``connection_url`` without user
+    information: a token checkout whose token was stripped from its remote.
+
+    The repository is compared as :func:`_other_repository` compares it
+    (:func:`_repository_identity`: host and path, case, a trailing ``.git``
+    and slashes ignored), and the scheme and port must be the same too. An
+    origin that cannot be read, an SSH alias, or an origin with several URLs
+    of which one is not such a URL, is not clean."""
+    want = _repository_identity(connection_url)
+    if want is None or want[0] is None:
+        return False
+    values = _config_values(git_mgr, "remote.origin.url")
+    if not values:
+        return False
+    try:
+        expected = urlparse(str(connection_url).strip())
+        for value in values:
+            current = value.strip()
+            if "://" not in current:
+                return False
+            origin = urlparse(current)
+            if (
+                "@" in origin.netloc
+                or origin.scheme != expected.scheme
+                or origin.port != expected.port
+                or _repository_identity(current) != want
+            ):
+                return False
+    except ValueError:  # a port that is not a number
+        return False
+    return True
+
+
 def _note_skipped(workspace_manager: Any, clone_name: str, reason: str) -> None:
     """Record why a repository was not cloned, for the README."""
     skipped = getattr(workspace_manager, "source_repo_skipped", None)
@@ -584,13 +618,23 @@ def clone_repository_datasources(
                 if (
                     auth == "token_in_url"
                     and legacy_key_files != "keep"
-                    and (_falls_back(ds) or _swap_era(git_mgr))
+                    and (
+                        _falls_back(ds)
+                        or _swap_era(git_mgr)
+                        or _origin_is_clean_url(git_mgr, ds.get("connection_url", ""))
+                    )
                 ):
-                    # The driver served this checkout in an earlier attach:
-                    # its remote is the clean URL and it refuses credentials
-                    # in URLs. On the fallback (or with the driver turned
-                    # off since: no entry says anything about it) it clones
-                    # as before C3 did, with the token in its remote URL.
+                    # The checkout takes the token URL as its remote, as
+                    # before C3, in three cases: the installation falls back
+                    # for this repository (its entry's git_swap block says
+                    # why); the driver served the checkout in an earlier
+                    # attach and is turned off since (no entry says anything
+                    # about it, but the checkout refuses credentials in URLs,
+                    # which only a swap checkout is set to); or its remote is
+                    # the clean URL because the token was stripped from it
+                    # before a snapshot (or by a job's quiesce before an idle
+                    # release). Otherwise a remote that still carries a token,
+                    # or names the repository another way, is left as it is.
                     unusable = _fallback_checkout(git_mgr, repo_url)
                     if unusable is not None:
                         logger.warning(

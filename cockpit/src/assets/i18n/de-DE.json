@@ -683,6 +683,7 @@
     "namePlaceholder": "Projektname (erforderlich)",
     "descriptionPlaceholder": "Beschreibung (optional)",
     "goalPlaceholder": "Ziel (optional)",
+    "personalName": "Persönliches Projekt",
     "badgePersonal": "Persönlich",
     "jobsCount": "{{count}} Aufträge",
     "jobsCountOne": "{{count}} Auftrag",
@@ -737,6 +738,7 @@
       "lastStatus": "Letzter Status",
       "openProject": "Projekt öffnen",
       "runNow": "Jetzt ausführen",
+      "view": "Ansehen",
       "toggleAria": "Automation aktivieren oder pausieren",
       "confirmDelete": "Die Automation \"{{name}}\" löschen? Das kann nicht rückgängig gemacht werden.",
       "softCap": "Du hast {{count}} Automationen. Empfohlen sind höchstens 20 — überlege, vorhandene zusammenzuführen, bevor du weitere anlegst.",
@@ -750,6 +752,8 @@
     "editor": {
       "titleCreate": "Neue Automation",
       "titleEdit": "Automation bearbeiten",
+      "titleView": "Automation",
+      "readOnly": "Du kannst diese Automation ansehen. Ändern können sie nur ihr Eigentümer, die Bearbeiter und Eigentümer ihres Projekts und Systemadministratoren.",
       "name": "Name",
       "namePlaceholder": "z. B. Montag Instagram-Entwürfe",
       "description": "Beschreibung (optional)",
@@ -799,7 +803,8 @@
     },
     "errors": {
       "generic": "Etwas ist schiefgegangen. Bitte erneut versuchen.",
-      "liveConnectorTaken": "Bereits von Automation {{name}} verwendet"
+      "liveConnectorTaken": "Bereits von Automation {{name}} verwendet",
+      "linkedMissing": "Diese Automation ließ sich nicht öffnen. Vielleicht wurde sie gelöscht, oder du hast keinen Zugriff mehr darauf."
     }
   },
   "sessions": {
@@ -813,6 +818,7 @@
     "emptyFilterActive": "Keine aktiven Sitzungen.",
     "emptyFilterEnded": "Keine beendeten Sitzungen.",
     "endedTag": "beendet",
+    "asleepTag": "ruht",
     "untitledSession": "Unbenannte Sitzung",
     "ownerTooltip": "Sitzung von {{ name }}",
     "ownerUnknown": "Unbekannter Benutzer",
@@ -1162,7 +1168,11 @@
         "attention": "Der Arbeitsbereich wartet auf einen sicheren erneuten Versuch.",
         "restoreFailed": "Der gespeicherte Arbeitsbereich konnte nicht wiederhergestellt werden. Setzen Sie den Job fort, um es erneut zu versuchen.",
         "storeUnavailable": "Der Snapshot-Speicher ist nicht erreichbar.",
-        "startFailed": "Der Arbeitsbereich konnte nicht gestartet werden. Setzen Sie den Job fort, um es erneut zu versuchen."
+        "startFailed": "Der Arbeitsbereich konnte nicht gestartet werden. Setzen Sie den Job fort, um es erneut zu versuchen.",
+        "clusterRefused": "Der Cluster hat den Arbeitsbereich nicht angenommen; SRW versucht es selbst erneut.",
+        "releaseFailed": "Das Speichern des Arbeitsbereichs ist mehrmals fehlgeschlagen. Möglicherweise muss ein Administrator es prüfen; Ihre Nachrichten warten, bis es gelingt.",
+        "storeUnreachable": "Der Arbeitsbereich konnte nicht gespeichert werden, weil der Snapshot-Speicher nicht erreichbar ist. Bitte wenden Sie sich an Ihre Systemadministration. Ihre Nachrichten warten, bis der Speicher wieder erreichbar ist.",
+        "startTimedOut": "Der Arbeitsbereich ist nicht rechtzeitig gestartet; SRW versucht es selbst erneut."
       },
       "idleAt": "Kann pausieren um",
       "nextRetry": "Nächster Versuch",
@@ -1170,7 +1180,11 @@
       "wakingTab": "Ihr Arbeitsbereich wird gestartet…",
       "popupBlocked": "Erlauben Sie Pop-ups für diese Seite und öffnen Sie die IDE erneut.",
       "wakeTimedOut": "Der Start des Arbeitsbereichs dauert länger. Öffnen Sie die IDE erneut, um den Fortschritt zu prüfen.",
-      "ideUnavailable": "Die IDE des Arbeitsbereichs ist nicht verfügbar. Versuchen Sie es in Kürze erneut."
+      "ideUnavailable": "Die IDE des Arbeitsbereichs ist nicht verfügbar. Versuchen Sie es in Kürze erneut.",
+      "rebuiltFromGit": "Arbeitsbereich am {{time}} aus Git neu aufgebaut. Nicht committete Dateien wurden nicht übernommen."
+    },
+    "ide": {
+      "fromGit": "Aus dem Git-Repository geöffnet. Nicht committete Dateien fehlen."
     },
     "delegationChildren": "{{count}} Unteraufträge",
     "promote": {
@@ -1589,6 +1603,26 @@
         "modelMaximum": "Modell-Maximum"
       },
       "deleteConfirm": "„{{label}}“ aus dem Katalog löschen?",
+      "edit": {
+        "title": "Modell bearbeiten",
+        "openLabel": "{{label}} bearbeiten",
+        "modelId": "Modell-ID",
+        "provider": "Anbieter",
+        "identityHint": "Beides bleibt, wie es ist: Sitzungen, Jobs und Standards nennen das Modell bei seiner ID. Um eines davon zu ändern, fügen Sie das Modell neu hinzu.",
+        "displayLabel": "Anzeigename",
+        "servedModelId": "Gesendete Modell-ID",
+        "servedModelIdHint": "Der Name, der an den Anbieter geht, wenn er von der Modell-ID abweicht. Die Modell-ID muss dann dieser Name plus ein Suffix sein, z. B. claude-opus-5-5-api.",
+        "servedModelIdEmpty": "Leer lassen, um die Modell-ID zu senden",
+        "capabilities": "Capabilities",
+        "capabilitiesHint": "Search, Fetch, Live Voice und Bildgenerierung bringen Adapter-Einstellungen mit: Fügen Sie ein solches Modell als neue Zeile hinzu.",
+        "capabilitiesLocked": "Ein Search-, Fetch-, Live-Voice- oder Bildmodell behält seine Capabilities: Fügen Sie das Modell neu hinzu, um sie zu ändern.",
+        "family": "Familie",
+        "contextWindow": "Kontextfenster (optional)",
+        "familyDefaultPlaceholder": "Familienstandard: {{tokens}}",
+        "noCapability": "Wählen Sie mindestens eine Capability.",
+        "invalidContextWindow": "Geben Sie eine Tokenzahl wie 200k oder 200000 ein, oder lassen Sie das Feld für den Familienstandard leer.",
+        "saveFailed": "Das Modell konnte nicht gespeichert werden."
+      },
       "access": {
         "title": "Wer es nutzen darf",
         "intro": "Wer {{label}} wählen und damit arbeiten darf. Administratorinnen und Administratoren dürfen es immer.",
@@ -1611,6 +1645,19 @@
         "loadFailed": "Die Zugriffsliste konnte nicht gelesen werden.",
         "saveFailed": "Die Zugriffseinstellung konnte nicht gespeichert werden.",
         "deleteConfirmRestricted": "„{{label}}“ aus dem Katalog löschen? Die Liste der Nutzer und Projekte geht verloren, und ein unter dieser ID neu angelegtes Modell ist für alle offen."
+      },
+      "color": {
+        "title": "Modellfarbe",
+        "intro": "Die Farbe, die {{label}} dort kennzeichnet, wo Agenten nach ihrem Modell gezeigt werden, etwa auf dem Bildschirm für einen neuen Chat.",
+        "openLabel": "Farbe von {{label}}: {{color}}. Bearbeiten.",
+        "picker": "Farbe wählen",
+        "hex": "Farbe als #rrggbb",
+        "presets": "Standardfarben",
+        "default": "Standard ({{maker}})",
+        "defaultUnknown": "Standard",
+        "hint": "Eine Standardfarbe wird in dem Ton gezeichnet, der zum aktuellen Theme passt. Eine eigene Farbe gilt unverändert in beiden Themes; sie sollte in beiden gut sichtbar bleiben.",
+        "invalidHex": "Eine Farbe als #rrggbb eingeben, zum Beispiel #3b82f6.",
+        "saveFailed": "Die Farbe konnte nicht gespeichert werden."
       }
     }
   },
@@ -1626,10 +1673,12 @@
     "nav": {
       "groupSettings": "Einstellungen",
       "groupAccess": "Zugang",
+      "groupOverview": "Überblick",
       "groupAdmin": "Administration",
       "general": "Allgemein",
       "defaults": "Standardwerte",
       "notifications": "Benachrichtigungen",
+      "legion": "Legion",
       "connectorDrivers": "Konnektortreiber",
       "apiKeys": "API-Schlüssel",
       "mcp": "MCP-Tokens",
@@ -1668,6 +1717,11 @@
       "officerLensHint": "Gilt für Offiziers-Sitzungen.",
       "officerLensFolded": "Ruhige Wachen einklappen",
       "officerLensAll": "Alles anzeigen"
+    },
+    "legionView": {
+      "title": "Bildschirm „Neuer Chat“",
+      "desc": "Über dem Eingabefeld zeigt Ihre Legion Ihre Sitzungen, Aufträge und Automationen sowie die Offiziere Ihrer Projekte auf einen Blick. Schalten Sie sie aus, um dort stattdessen Startvorschläge zu sehen. Wird in Ihrem Konto gespeichert und gilt auf allen Geräten.",
+      "label": "Ihre Legion anzeigen"
     },
     "language": {
       "title": "Sprache",
@@ -2206,6 +2260,10 @@
       "delete": "Löschen",
       "phaseLabel": "Phase {{phase}}",
       "relationships": "Beziehungen",
+      "linkOutgoing": "verweist auf",
+      "linkIncoming": "verlinkt von",
+      "linkBoth": "gegenseitig",
+      "relationshipsMore": "und {{count}} weitere",
       "loading": "Notizen werden geladen...",
       "empty": "Keine Wissensnotizen gefunden",
       "loadMore": "Mehr laden",
@@ -2429,6 +2487,7 @@
     },
     "jumpToLatest": "Zum Aktuellen · {{count}} neu",
     "header": {
+      "settings": "Einstellungen",
       "settingsTooltip": "Sitzungseinstellungen",
       "filesButton": "Dateien",
       "filesTooltip": "Sitzungsdateien in der Cloud öffnen",
@@ -2592,7 +2651,12 @@
       "waiting": "Warten auf einen verfügbaren Agenten…",
       "busy": "Unsere Systeme sind stärker ausgelastet als üblich – das kann einige Minuten dauern. Sie können die Seite verlassen; die Antwort wartet hier auf Sie.",
       "unavailable": "Der Chat ist vorübergehend nicht verfügbar; ein Administrator wurde benachrichtigt. Ihre Nachricht ist gespeichert.",
-      "elapsed": "Wartezeit {{time}}"
+      "elapsed": "Wartezeit {{time}}",
+      "waking": "Ihr Arbeitsbereich wird zurückgeholt…",
+      "wakingHint": "Seine Dateien werden aus der gespeicherten Kopie wiederhergestellt. Das dauert einige Sekunden bis wenige Minuten."
+    },
+    "workspace": {
+      "asleepHint": "Eine Nachricht oder eine SSH-Verbindung holt ihn zurück."
     },
     "parked": {
       "title": "Diese Nachricht konnte nicht verarbeitet werden",
@@ -2759,14 +2823,14 @@
     },
     "draft": {
       "title": "Was wollen wir heute erobern?",
-      "subtitle": "Einfach lostippen — die Sitzung startet beim Absenden.",
-      "advanced": "Erweiterte Optionen",
       "connectorsLabel": "Standard-Konnektoren",
       "connectorsLoading": "Standard-Konnektoren werden geladen…",
       "connectorsFailed": "Standard-Konnektoren konnten nicht geladen werden.",
       "connectorsRetry": "Erneut versuchen",
       "connectorsCount": "Standard-Konnektoren ({{count}})",
       "defaultsFailed": "Sitzungsstandards konnten nicht geladen werden. Vor dem Senden erneut versuchen.",
+      "defaultsLoading": "Sitzungsstandards werden geladen…",
+      "defaultsRetry": "Erneut versuchen",
       "recoveryTitle": "Dein Chat konnte nicht starten",
       "recoveryBody": "Deine Nachrichten wurden noch nicht gesendet. Passe die Optionen unten an und versuche es erneut.",
       "retrySend": "Erneut senden"
@@ -2957,6 +3021,8 @@
       "uploading": "Anhänge werden hochgeladen…",
       "default": "Nachricht eingeben... (Eingabe zum Senden, Umschalt+Eingabe für neue Zeile)",
       "defaultMobile": "Nachricht eingeben...",
+      "draft": "Einfach lostippen — die Sitzung startet beim Absenden.",
+      "draftMobile": "Einfach lostippen…",
       "resuming": "Sitzung wird fortgesetzt…",
       "ending": "Sitzung wird sicher abgeschlossen…",
       "endedSendResumes": "Nachricht schreiben — Senden setzt die Sitzung fort",
@@ -5890,5 +5956,169 @@
     "adminOnly": "Nur ein Administrator kann ein weiteres Netzwerk wählen",
     "notOffered": "auf dieser Installation nicht angeboten",
     "noWorkspacePod": "\"Virtuell\" und \"Kein Workspace\" haben keinen Workspace-Pod; diese Einstellung sperrt dann nur die Web-Werkzeuge des Agenten."
+  },
+  "models": {
+    "maker": {
+      "anthropic": "Anthropic",
+      "deepseek": "DeepSeek",
+      "openai": "OpenAI",
+      "moonshot": "Moonshot",
+      "google": "Google",
+      "qwen": "Qwen",
+      "minimax": "MiniMax",
+      "zai": "Z.ai",
+      "meta": "Meta",
+      "mistral": "Mistral",
+      "xai": "xAI"
+    },
+    "color": {
+      "copper": "Kupfer",
+      "lapis": "Lapis",
+      "grey": "Grau",
+      "ink": "Tinte",
+      "teal": "Petrol",
+      "violet": "Violett",
+      "mauve": "Mauve",
+      "olive": "Oliv"
+    }
+  },
+  "legion": {
+    "label": "Ihre Legion",
+    "noProject": "Kein Projekt",
+    "allProjects": "Alle Projekte",
+    "moreLabel": "{{count}} weitere in {{project}}",
+    "personalOf": "{{project}}, persönliches Projekt von {{owner}}",
+    "empty": {
+      "line": "Noch niemand im Feld. Ihre Sitzungen, Aufträge und Automationen treten hier an.",
+      "link": "Automation einrichten"
+    },
+    "legend": {
+      "button": "Legende",
+      "title": "Was die Legion zeigt",
+      "ring": "Ein Ring: arbeitet oder wartet auf Sie",
+      "officer": "Der Punkt allein in der ersten Reihe eines Rahmens ist der Offizier des Projekts.",
+      "dots": "Ein Punkt ist ein Auftrag, eine Automation oder eine Sitzung. Klicken Sie auf einen Punkt, um ihn zu öffnen."
+    },
+    "summary": {
+      "text": "Legion: {{projects}}, {{units}}, {{active}} arbeiten oder warten auf Sie.",
+      "projectOne": "1 Projekt",
+      "projects": "{{n}} Projekte",
+      "unitOne": "1 Einheit",
+      "units": "{{n}} Einheiten"
+    },
+    "a11y": {
+      "unit": "{{title}}: {{kind}}, {{model}}, {{words}}. In {{project}}.",
+      "officer": "{{title}}: {{model}}, {{words}}."
+    },
+    "card": {
+      "officerOf": "Offizier von {{project}}",
+      "meta": "{{kind}} · {{model}}"
+    },
+    "kind": {
+      "job": "Auftrag",
+      "automation": "Automation",
+      "session": "Sitzung"
+    },
+    "untitled": {
+      "job": "Auftrag ohne Titel",
+      "automation": "Automation ohne Titel",
+      "session": "Sitzung ohne Titel"
+    },
+    "model": {
+      "unknown": "Modell nicht bekannt",
+      "stale": "{{id}} — nicht mehr im Katalog"
+    },
+    "state": {
+      "working": "arbeitet",
+      "waiting": "wartet auf Sie",
+      "standing_by": "in Bereitschaft",
+      "paused": "pausiert"
+    },
+    "time": {
+      "now": "gerade eben",
+      "minutes": "vor {{n}} Min.",
+      "hours": "vor {{n}} Std.",
+      "dayOne": "vor 1 Tag",
+      "days": "vor {{n}} Tagen"
+    },
+    "workspace": {
+      "asleep": "Workspace schläft",
+      "waking": "Workspace wird geweckt",
+      "releasing": "Workspace wird schlafen gelegt",
+      "held": "Workspace braucht Aufmerksamkeit"
+    },
+    "page": {
+      "title": "Legion",
+      "failed": "Die Legion konnte gerade nicht gelesen werden. Die Seite versucht es jede Minute erneut.",
+      "oldServer": "Dieser Server bietet die Legion noch nicht an."
+    },
+    "counts": {
+      "projectOne": "1 Projekt",
+      "projects": "{{n}} Projekte",
+      "unitOne": "1 Einheit",
+      "units": "{{n}} Einheiten",
+      "officerOne": "1 Offizier",
+      "officers": "{{n}} Offiziere",
+      "waitingOne": "{{n}} wartet auf Sie",
+      "waiting": "{{n}} warten auf Sie",
+      "workingOne": "{{n}} arbeitet",
+      "working": "{{n}} arbeiten",
+      "standing_byOne": "{{n}} in Bereitschaft",
+      "standing_by": "{{n}} in Bereitschaft",
+      "pausedOne": "{{n}} pausiert",
+      "paused": "{{n}} pausiert"
+    },
+    "list": {
+      "toggle": "Liste",
+      "toggleLabel": "{{project}} als Liste",
+      "label": "Einheiten von {{project}}",
+      "loading": "Liste wird gelesen …",
+      "failed": "Die Liste konnte nicht gelesen werden.",
+      "empty": "In diesem Rahmen steht gerade niemand.",
+      "more": "und {{count}} weitere: Auftragsliste öffnen"
+    },
+    "detail": {
+      "job": {
+        "processing": "arbeitet, gestartet {{ago}}",
+        "processingBare": "arbeitet",
+        "reviewing": "wird von einem Kritiker geprüft",
+        "waiting_subjob": "wartet auf einen Unterauftrag",
+        "pending_review": "wartet auf Ihre Prüfung",
+        "waiting_for_reply": "hat eine Frage an Sie",
+        "sudo": "wartet auf eine Sudo-Freigabe",
+        "queued": "eingereiht {{ago}}",
+        "queuedBare": "eingereiht",
+        "system_pause": "vom System pausiert, setzt von selbst fort",
+        "held": "pausiert",
+        "archived": "pausiert: das Projekt ist archiviert",
+        "workspace_held": "sein Workspace konnte nicht gestartet werden; setzen Sie den Auftrag fort, um es erneut zu versuchen"
+      },
+      "automation": {
+        "running": "läuft: {{words}}",
+        "scheduled": "nächster Lauf {{at}}",
+        "scheduledBare": "geplant",
+        "listening": "nimmt Anrufe entgegen",
+        "event": "wartet auf ein Ereignis",
+        "off": "ausgeschaltet"
+      },
+      "session": {
+        "approval": "wartet auf Ihre Freigabe",
+        "question": "hat eine Frage an Sie",
+        "sudo_approval": "wartet auf eine Sudo-Freigabe",
+        "parked": "angehalten: braucht Ihre Entscheidung",
+        "working": "arbeitet, gestartet {{ago}}",
+        "workingBare": "arbeitet",
+        "queued_input": "Ihre Nachricht startet gleich",
+        "resting": "ruht, letzte Runde endete {{ago}}",
+        "restingBare": "ruht",
+        "approval_expired": "angehalten: eine Freigabe wurde nicht beantwortet"
+      },
+      "officer": {
+        "awake": "wach, arbeitet",
+        "asleep": "schläft, nächstes Wecken {{at}}",
+        "asleepBare": "schläft",
+        "held": "zurückgestellt"
+      }
+    }
   }
 }

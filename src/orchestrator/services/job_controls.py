@@ -38,6 +38,7 @@ from orchestrator.services.job_projection import (
 )
 from orchestrator.services.job_workspace_restore_record import (
     RESTORE_KEY,
+    arm_git_rebuild_notice,
     reset_restore_hold,
 )
 from orchestrator.services.job_workspace_wake import (
@@ -108,6 +109,30 @@ def _job_context(job: Mapping[str, Any]) -> dict[str, Any]:
         except (TypeError, ValueError):
             return {}
     return context if isinstance(context, dict) else {}
+
+
+def _held_restore_of_a_deleted_workspace(job_id: str, job: Mapping[str, Any]) -> bool:
+    """Whether the wake would take the job only for its held restore, and its
+    own Kubernetes workspace record is ``deleted``.
+
+    The job ended (a Cancel) after the hold gave its Pod back, or while it
+    was asleep at the hold. Nothing is restored from a ``deleted`` record:
+    Resume asks for a new workspace, as for any job whose workspace is gone,
+    and waits as such a job does until the cleanup sweep has settled the end
+    of its last Pod. The held branch would queue it at once, and the
+    dispatcher would then fail it."""
+    if not job_workspace_needs_wake({**job, "id": job_id}):
+        return False
+    context = _job_context(job)
+    restore = context.get(RESTORE_KEY)
+    workspace = context.get("workspace_container")
+    return (
+        isinstance(restore, dict)
+        and restore.get("held") is True
+        and isinstance(workspace, dict)
+        and workspace.get("provisioner") == "k8s"
+        and workspace.get("status") == "deleted"
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1654,11 +1679,19 @@ class JobControlOperations:
                 return context_merge
 
             async def _queued_answer(
-                message: str, queued: bool, *, control_claim: Any | None = None
+                message: str,
+                queued: bool,
+                *,
+                control_claim: Any | None = None,
+                reset_held_restore: bool = False,
             ) -> dict[str, str]:
                 """Answer a queue write of this Resume: queued, the dispatcher
                 kicked and ``message`` given; or the write lost and the reason
-                raised, unless a concurrent resume lifted the same hold."""
+                raised, unless a concurrent resume lifted the same hold.
+
+                ``reset_held_restore`` resets the job's held restore once the
+                write won, before the dispatcher is kicked: a refused Resume
+                leaves the hold as it was."""
                 feedback = request.feedback if request else None
                 if not queued:
                     await self.dependencies.completion_control.abort(control_claim)
@@ -1707,6 +1740,12 @@ class JobControlOperations:
                         status_code=409,
                         detail="Job changed while it was being queued for resume",
                     )
+                if reset_held_restore:
+                    # A dispatcher pass that finds the job queued before this
+                    # reset answers HELD and leaves it queued; the kick below
+                    # only signals the dispatcher, whose next pass picks the
+                    # job up and gives it its new workspace.
+                    await reset_restore_hold(self.dependencies.store, job_id=job_id)
                 self.dependencies.logger.info(
                     f"Queued job {job_id} for auto-dispatch (previous status: "
                     f"{job['status']}, feedback: {bool(feedback)})"
@@ -1721,6 +1760,7 @@ class JobControlOperations:
                 workspace_context_key: str | None = None,
                 control_claim: Any | None = None,
                 expected_status_override: str | None = None,
+                reset_held_restore: bool = False,
             ) -> dict[str, str]:
                 """Park the job as 'paused' (dispatchable, unassigned) and kick the
                 auto-dispatcher. Used both when no agent is ready and when the
@@ -1856,7 +1896,10 @@ class JobControlOperations:
                         if queued:
                             job.update(refreshed)
                 return await _queued_answer(
-                    message, queued, control_claim=control_claim
+                    message,
+                    queued,
+                    control_claim=control_claim,
+                    reset_held_restore=reset_held_restore,
                 )
 
             if job.get("execution_lane") in {"stateless", "pinned"} and (
@@ -1929,17 +1972,24 @@ class JobControlOperations:
             # workspace its credentials back, and the delivery carries the
             # notice. The workspace record is kept; the wake works from it.
             # This is the Resume control: a held restore is reset and tried
-            # again.
-            wake_queue = await self._queue_for_workspace_wake(
-                job_id,
-                job,
-                resume_control=True,
-                context_merge=_resume_context_merge(),
-                expected_status=str(job["status"]),
-                lift_operator_pause_hold=operator_pause_lift,
-            )
-            if wake_queue is not None:
-                return await _queued_answer(wake_queue.message, wake_queue.queued)
+            # again. A held job whose workspace record is already `deleted`
+            # (it was cancelled after the hold) is not taken here: the
+            # missing-workspace branch below asks for a new workspace and
+            # resets the hold once its queue write won.
+            held_on_a_deleted_workspace = _held_restore_of_a_deleted_workspace(
+                job_id, job
+            ) and bool(self.dependencies.resume_missing_workspace(job))
+            if not held_on_a_deleted_workspace:
+                wake_queue = await self._queue_for_workspace_wake(
+                    job_id,
+                    job,
+                    resume_control=True,
+                    context_merge=_resume_context_merge(),
+                    expected_status=str(job["status"]),
+                    lift_operator_pause_hold=operator_pause_lift,
+                )
+                if wake_queue is not None:
+                    return await _queued_answer(wake_queue.message, wake_queue.queued)
 
             # A workspace-backed job with no live workspace cannot be resumed onto an
             # agent — nothing in this path provisions. Shed the stale context and hand
@@ -1955,6 +2005,10 @@ class JobControlOperations:
                 workspace_context_key = self.dependencies.workspace_context_keys[
                     missing_workspace
                 ]
+                # DEPRECATED (2026-12-01, owner decision 3): restoring a workspace from
+                # Git. The S3 snapshot is the primary way a workspace is saved and
+                # restored; this path stays until Git restore is reviewed again. See
+                # knowledge-base/knowledge/features/workspace_snapshot_release_and_restore.md.
                 control_claim = None
                 if (
                     self.dependencies.completion_commands_enabled()
@@ -1981,14 +2035,40 @@ class JobControlOperations:
                     and released_workspace.get("status") == "suspended"
                     and released_workspace.get("_snapshot_restore_required") is True
                 )
-                return await _queue_for_dispatch(
+                # The row as this branch read it: the queue write below may
+                # replace ``job`` with the row it refreshed. A held restore is
+                # taken as reset, as the write that wins leaves it: the agent
+                # is told of a Git rebuild as for any job whose workspace is
+                # gone.
+                branch_row = {**job, "id": job_id}
+                if held_on_a_deleted_workspace:
+                    branch_context = _job_context(job)
+                    branch_row["context"] = {
+                        **branch_context,
+                        RESTORE_KEY: {
+                            **branch_context[RESTORE_KEY],
+                            "attempts": 0,
+                            "held": False,
+                            "held_at": None,
+                        },
+                    }
+                answer = await _queue_for_dispatch(
                     WORKSPACE_ASLEEP_MESSAGE
                     if workspace_asleep
                     else f"No live {missing_workspace} workspace — queued for re-provisioning",
                     workspace_preflight_required=True,
                     workspace_context_key=workspace_context_key,
                     control_claim=control_claim,
+                    reset_held_restore=held_on_a_deleted_workspace,
                 )
+                # A new empty Pod for a lost one without a volume: the agent
+                # clones its repository again, and is told so once.
+                await arm_git_rebuild_notice(
+                    self.dependencies.store,
+                    job=branch_row,
+                    path="JobControlOperations._resume_job_internal",
+                )
+                return answer
 
             # Stateless jobs never select or POST to a registered agent. A live
             # k8s workspace is already proven above; the Class-A resume write and
@@ -3541,9 +3621,11 @@ class JobControlOperations:
         """Queue a job for resume via the auto-dispatcher.
 
         THE escalation verb — this is a destructive resume: the worker
-        force-compacts its context, archives its in-flight todos, and re-plans
-        from scratch against the feedback. Use it when the plan itself is wrong;
-        a mid-run course correction belongs on the guidance lane
+        archives its in-flight todos and re-plans from scratch against the
+        feedback; its conversation is kept (compacted only when it is near the
+        model's limit, or when the job had stopped on a model error). Use it
+        when the plan itself is wrong; a mid-run course correction belongs on
+        the guidance lane
         (``services.inbound_reply.queue_supervisor_guidance``) instead.
 
         Stores feedback in the job's context as ``queued_feedback`` (plus

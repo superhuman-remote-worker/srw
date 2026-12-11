@@ -165,13 +165,15 @@ async def resume_job_with_feedback(
 ) -> str:
     """Resume a frozen/failed job from its checkpoint, optionally injecting feedback.
 
-    MUTATION — and with feedback, DESTRUCTIVE: the worker force-compacts its
-    conversation context, archives its in-flight todos, and re-plans from
-    scratch against the feedback. Use it when the plan itself is wrong; for a
-    mid-run course correction use send_message_to_job (non-destructive, lands
-    in the worker's next LLM turn with urgent=true). Completed jobs and jobs
-    terminalized as blocked/undelivered cannot be resumed. If the originally
-    assigned agent is unavailable, the orchestrator auto-selects a ready agent.
+    MUTATION — and with feedback, DESTRUCTIVE: the worker archives its
+    in-flight todos and re-plans from scratch against the feedback; its
+    conversation is kept (compacted only when it is near the model's limit,
+    or when the job had stopped on a model error).
+    Use it when the plan itself is wrong; for a mid-run course correction use
+    send_message_to_job (non-destructive, lands in the worker's next LLM turn
+    with urgent=true). Completed jobs and jobs terminalized as
+    blocked/undelivered cannot be resumed. If the originally assigned agent is
+    unavailable, the orchestrator auto-selects a ready agent.
 
     Args:
         job_id: Job UUID to resume

@@ -16,18 +16,39 @@ from typing import Any
 from uuid import UUID
 
 from orchestrator.security.access import redact_config_override
-from orchestrator.services.cloud_mount_sidecar import PLAN_CONTEXT_KEY
+from orchestrator.services.cloud_mount_sidecar import (
+    PLAN_CONTEXT_KEY,
+    PLANLESS_CONTEXT_KEY,
+)
+from orchestrator.services.cloud_mount_status import (
+    STATUS_KEY as CLOUD_MOUNT_STATUS_KEY,
+)
 from orchestrator.services.container_provisioner import (
+    WORKSPACE_CREATION_CLAIM_TOKEN_CONTEXT_KEY,
+    WORKSPACE_CREATION_RESERVATION_CONTEXT_KEY,
     WORKSPACE_RESTORE_REFUSALS_KEY,
+    WORKSPACE_RESTORE_START_TIMEOUTS_KEY,
+    WORKSPACE_RUNTIME_CREATION_KEY,
     WORKSPACE_RUNTIME_INCARNATION_KEY,
 )
-from orchestrator.services.job_projection import redact_nested_workspace_state
-from orchestrator.services.session_workspace_view import session_container_lifecycle
+from orchestrator.services.job_projection import (
+    public_snapshot_record,
+    redact_nested_workspace_state,
+)
+from orchestrator.services.session_workspace_view import (
+    projected_idle_release,
+    session_container_lifecycle,
+)
 from shared.session_retirement import (
+    ACTIVE_CLAIM_KEY,
+    CLAIM_LOSS_HOLD_KEY,
+    CLAIM_LOSS_LEDGER_KEY,
+    CLAIM_LOSS_RECEIPTS_KEY,
     CLAIM_RETIREMENT_KEY,
     RESIDENT_RETIREMENT_ACK_KEY,
     SHELL_RETIREMENT_ACK_KEY,
     WORKSPACE_RETIREMENT_PENDING_KEY,
+    WORKSPACE_RETIREMENT_SETTLED_KEY,
     stateless_settled_retirement_authority,
 )
 from shared.session_pending_memory import SESSION_PENDING_MEMORY_KEY
@@ -54,8 +75,9 @@ def redact_thread_metadata(thread: dict[str, Any]) -> dict[str, Any]:
     parsed OBJECT (unparseable/absent → ``{}``).
     """
     original_metadata = thread.get("metadata")
-    # Read from the row as stored, before ``idle_release`` is stripped below;
-    # null for every Session without a view.
+    # Read from the row as stored, before the release's records and the
+    # creation records are stripped below; null for every Session without a
+    # view.
     container_lifecycle = session_container_lifecycle(thread)
     raw_retirement_context = thread.get("runtime_retirement_context") or {}
     if isinstance(raw_retirement_context, str):
@@ -130,15 +152,26 @@ def redact_thread_metadata(thread: dict[str, Any]) -> dict[str, Any]:
     md.pop(SESSION_PENDING_MEMORY_KEY, None)
     workspace = md.get("workspace_container")
     # The Pod's recorded cloud mount plan names internal remotes and the
-    # account they use; the owner reads cloud_mount_status instead. A pending
-    # upgrade's copy source carries the old workspace binding; the owner reads
-    # the projected ``workspace_upgrade`` instead. The count of refused
-    # restore Pods carries the cluster's own words; it is for people reading
-    # the database.
+    # account they use, and the record of a Pod created without one names
+    # the Pod by its UID; the owner reads cloud_mount_status instead. A
+    # pending upgrade's copy source carries the old workspace binding; the
+    # owner reads the projected ``workspace_upgrade`` instead. The count of refused
+    # restore Pods carries the cluster's own words, and the count of restore
+    # Pods given back after their start deadline names those Pods; both are
+    # for people reading the database. A creation's record names the Pod a wake replaces, its
+    # reservation and its claim; the owner reads ``container_lifecycle``. The
+    # Pod's address is for the server's own connections: the agent reads it
+    # from its internal workspace route, which does not use this projection.
     internal_workspace_keys = (
         PLAN_CONTEXT_KEY,
+        PLANLESS_CONTEXT_KEY,
         SEED_FROM_KEY,
         WORKSPACE_RESTORE_REFUSALS_KEY,
+        WORKSPACE_RESTORE_START_TIMEOUTS_KEY,
+        WORKSPACE_RUNTIME_CREATION_KEY,
+        WORKSPACE_CREATION_RESERVATION_CONTEXT_KEY,
+        WORKSPACE_CREATION_CLAIM_TOKEN_CONTEXT_KEY,
+        "pod_ip",
     )
     if isinstance(workspace, dict) and any(
         key in workspace for key in internal_workspace_keys
@@ -148,6 +181,18 @@ def redact_thread_metadata(thread: dict[str, Any]) -> dict[str, Any]:
             for key, value in workspace.items()
             if key not in internal_workspace_keys
         }
+    # The cloud folders' record names the Pod (its UID) or the claim its
+    # states belong to, so a report of an earlier one never lands on its
+    # successor's; the agent's internal routes read it from the row. The
+    # owner reads the folders, their states and reasons, and what was left
+    # out.
+    mount_status = md.get(CLOUD_MOUNT_STATUS_KEY)
+    if isinstance(mount_status, dict) and "runtime_incarnation" in mount_status:
+        md[CLOUD_MOUNT_STATUS_KEY] = {
+            key: value
+            for key, value in mount_status.items()
+            if key != "runtime_incarnation"
+        }
     # C2's VM upgrade seed marker carries the same old binding in its source,
     # and so does the copy a VM upgrade's abort restores (E4).
     internal_vm_keys = (VM_UPGRADE_SEED_KEY, VM_UPGRADE_SOURCE_KEY)
@@ -156,38 +201,19 @@ def redact_thread_metadata(thread: dict[str, Any]) -> dict[str, Any]:
         md["vm"] = {
             key: value for key, value in vm.items() if key not in internal_vm_keys
         }
-    # An idle release's records are for people reading the database, not for
-    # the owner API. A pending idle release is the Session's own `suspended`
-    # (asleep), not an End: its marker and acknowledgements, which name the
-    # Pod and its host key, stay out of public JSON too. A pending End keeps
-    # today's shape.
-    pending_marker = md.get(CLAIM_RETIREMENT_KEY)
-    if (
-        thread.get("execution_lane") == "stateless"
-        and md.get(WORKSPACE_RETIREMENT_PENDING_KEY) is True
-        and isinstance(pending_marker, Mapping)
-        and pending_marker.get("disposition") == "suspended"
-    ):
-        for internal_key in (
-            WORKSPACE_RETIREMENT_PENDING_KEY,
-            CLAIM_RETIREMENT_KEY,
-            RESIDENT_RETIREMENT_ACK_KEY,
-            SHELL_RETIREMENT_ACK_KEY,
-        ):
-            md.pop(internal_key, None)
-    md.pop("idle_release", None)
-    md.pop("last_idle_release", None)
-    thread["metadata"] = md
     # A stateless End or permanent Delete holds its marker until the exact
     # retirement settles; a retryable 503 leaves it pending until End,
     # Delete or Resume is retried.  That is `ending`, not a settled End, and
-    # the retry the server accepts depends on its permanence.
+    # the retry the server accepts depends on its permanence. A pending idle
+    # release is the Session's own `suspended` (asleep), not an End; the view
+    # above reads the same test. Read here, before the records go below.
     if (
         not retirement_pending
         and thread.get("execution_lane") == "stateless"
-        and md.get("_stateless_workspace_retirement_pending") is True
+        and md.get(WORKSPACE_RETIREMENT_PENDING_KEY) is True
+        and projected_idle_release(thread, md) is None
     ):
-        marker = md.get("_stateless_claim_retirement")
+        marker = md.get(CLAIM_RETIREMENT_KEY)
         retirement_pending = True
         retirement_disposition = "ended"
         retirement_permanent = bool(
@@ -200,6 +226,34 @@ def redact_thread_metadata(thread: dict[str, Any]) -> dict[str, Any]:
         retirement_pending = True
         retirement_disposition = "ended"
         retirement_permanent = True
+    # An End's and an idle release's records are for people reading the
+    # database, not for the owner API: they name the Pod, its host key, its
+    # storage and a refused restore's reservation. So are the executors'
+    # claim records (the claimant and every lost one by Pod name and UID, the
+    # hold on the queue unit, the trail of settled losses) and the IDE's
+    # record; the IDE's status route says what the IDE is doing. The owner
+    # reads runtime_retirement_pending, retirement_disposition,
+    # retirement_permanent and container_lifecycle, all computed above.
+    for internal_key in (
+        WORKSPACE_RETIREMENT_PENDING_KEY,
+        CLAIM_RETIREMENT_KEY,
+        RESIDENT_RETIREMENT_ACK_KEY,
+        SHELL_RETIREMENT_ACK_KEY,
+        WORKSPACE_RETIREMENT_SETTLED_KEY,
+        ACTIVE_CLAIM_KEY,
+        CLAIM_LOSS_LEDGER_KEY,
+        CLAIM_LOSS_HOLD_KEY,
+        CLAIM_LOSS_RECEIPTS_KEY,
+        "ide_session",
+    ):
+        md.pop(internal_key, None)
+    md.pop("idle_release", None)
+    md.pop("last_idle_release", None)
+    # A capture's token and its start are for the capture's own writes and
+    # for people reading the database.
+    if "snapshot" in md:
+        md["snapshot"] = public_snapshot_record(md["snapshot"])
+    thread["metadata"] = md
     # These are internal capabilities or immutable physical cleanup evidence,
     # not owner API fields.  Never let a broad SELECT * list/detail response
     # leak them.  Cockpit gets only the durable, non-secret lifecycle shape.

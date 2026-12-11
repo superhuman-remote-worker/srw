@@ -1,8 +1,8 @@
 """Workspace Container Idle Suspension — S3 snapshot + pod lifecycle.
 
-Detects idle workspace containers (pods for paused/frozen jobs), captures
-their environment to S3 via SnapshotService, deletes the pod, and restores
-on demand when the job needs to run again.
+When a caller suspends a workspace container (pods for paused/frozen jobs),
+the service captures its environment to S3 via SnapshotService, deletes the
+pod, and restores it on demand when the job needs to run again.
 
 Requires both ContainerProvisioner (K8s) and SnapshotService (S3) to be
 available. Gracefully degrades: when S3 is unavailable, containers stay alive.
@@ -30,6 +30,7 @@ from orchestrator.services.container_idle_release_store import (
 )
 from orchestrator.services.container_idle_settings import (
     container_restore_max_attempts,
+    container_restore_start_deadline_seconds,
 )
 from orchestrator.services.container_provisioner import (
     WORKSPACE_CREATION_CLAIM_TOKEN_CONTEXT_KEY,
@@ -42,8 +43,10 @@ from orchestrator.services.container_provisioner import (
     WorkspaceTeardownIdentity,
 )
 from orchestrator.services.job_workspace_restore_record import (
+    RESTORE_KEY,
     RESTORE_POD_FAILED_TO_START,
     RESTORE_POD_NOT_CREATED,
+    RESTORE_POD_START_TIMED_OUT,
     RESTORE_STORE_UNAVAILABLE,
     WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY,
     record_restore_attempt,
@@ -309,24 +312,6 @@ def _strict_session_restore_authority(
     )
 
 
-def _reclaim_on_idle_enabled() -> bool:
-    """Opt-in gate for dropping a session's hot-cache PVC on idle-suspend.
-
-    Default OFF: today's retain-on-idle behavior (snapshot + delete pod, keep
-    the PVC) is unchanged unless an operator turns this on. When enabled, the
-    PVC is dropped only after ``verify_snapshot`` confirms the S3 archive is
-    restorable — see the call site in ``suspend_thread_workspace``.
-    Truthy-token parsing mirrors ``canvas_snapshots.snapshots_enabled()``.
-    See knowledge-base/knowledge/features/workspace_durability_tiering.md §D3.
-    """
-    return os.environ.get("WORKSPACE_RECLAIM_ON_IDLE", "false").strip().lower() in (
-        "true",
-        "1",
-        "yes",
-        "on",
-    )
-
-
 DEFAULT_SNAPSHOT_RESTORE_CONCURRENCY = 2
 
 
@@ -440,6 +425,14 @@ RESTORE_SOURCE_MAX_STEPS = 16
 #: (:meth:`WorkspaceSuspensionService._retire_unrestored_restore_pod`)
 #: before the background cleanup sweep finishes it.
 RESTORE_POD_RETIREMENT_TIMEOUT_SECONDS = 20
+
+#: Statuses of a job's workspace whose projection names a restore's new Pod
+#: that may still exist: being created, not ready yet, or ready with the
+#: restore marker. ``suspended``, ``retiring_process_zero`` and ``deleted``
+#: name a Pod that was retired or is being retired.
+_RESTORE_POD_STATUSES = frozenset(
+    {"created", "creating", "pending", "ready", "restoring"}
+)
 
 
 def _unrestored_restore_runtime(creation: Any, *, operation_id: str) -> str | None:
@@ -665,8 +658,7 @@ class WorkspaceSuspensionService:
             if self._vm_provisioner and self._vm_provisioner.is_available:
                 backends.append("vm")
             logger.info(
-                "Workspace suspension enabled (idle_timeout=%dm, backends=%s)",
-                self.idle_timeout_minutes,
+                "Workspace suspension enabled (backends=%s)",
                 ",".join(backends),
             )
         else:
@@ -962,10 +954,113 @@ class WorkspaceSuspensionService:
         )
         return failed, pod
 
+    @staticmethod
+    def _restore_pod_overdue_retirable(
+        pod: WorkspacePodObservation | None, runtime_incarnation: str
+    ) -> bool:
+        """Restore Pod B, not attested by its restore start deadline, can be
+        put back to sleep: the read observed B's own Pod object, in any phase.
+
+        ``Pending``, ``Running`` but not Ready, ``Unknown``, and ``Running``
+        and Ready but refused by the attestation (its SSH host key, network
+        tier or fingerprint) alike: past the deadline B is not waited for any
+        longer. A read that observed no Pod (the API could not answer it) or
+        another Pod under B's name gives nothing to retire.
+        """
+        return pod is not None and pod.runtime_incarnation == runtime_incarnation
+
+    async def _restore_pod_still_there(
+        self, owner: WorkspaceOwner, runtime_incarnation: str
+    ) -> bool:
+        """Whether one read observes restore Pod B's own Pod object, in any
+        phase (:meth:`_restore_pod_overdue_retirable`): a held restore gives
+        back only a B that is still there.
+
+        A read the API could not answer observes nothing, and B is kept (one
+        INFO line says so); any other error of the read propagates.
+        """
+        try:
+            pod = await self._container_provisioner.read_workspace_pod(owner)
+        except _POD_READ_ERRORS:
+            logger.info(
+                "The Pod %s of job %s, whose restore is held, could not be read "
+                "and is kept; the next wake or clean-up pass decides.",
+                runtime_incarnation,
+                owner.id,
+            )
+            return False
+        return self._restore_pod_overdue_retirable(pod, runtime_incarnation)
+
+    async def retire_held_restore_pod(self, job_id: str) -> bool:
+        """Give back the restore Pod of a job whose restore is held.
+
+        For a background restore cut off by its time bound whose count made
+        the job's restore record held (``job_workspace_wake._run_restore``):
+        the cancelled restore has let go of its restore work. The job's row
+        is read again. Its restore Pod B is put back to sleep with the marker
+        (:meth:`_retire_unrestored_restore_pod`) only when the restore record
+        is held; the Kubernetes workspace carries the restore marker, is in
+        one of :data:`_RESTORE_POD_STATUSES` and names B; the restore
+        reservation its projection records is a restore's that bound B and
+        whose restore work did not finish ``ready``; and one read observes
+        B's own Pod object (:meth:`_restore_pod_still_there`). A creation
+        still open is cancelled by B's cleanup.
+
+        True when B's retirement was admitted. A failed read of the database
+        raises; the retirement itself never does.
+        """
+        if not self.is_enabled or not self._db:
+            return False
+        job = await self._db.get_job(job_id)
+        if not job:
+            return False
+        ctx = job.get("context") or {}
+        if isinstance(ctx, str):
+            try:
+                ctx = json.loads(ctx)
+            except (json.JSONDecodeError, TypeError):
+                return False
+        if not isinstance(ctx, dict):
+            return False
+        record = ctx.get(RESTORE_KEY)
+        workspace = ctx.get("workspace_container")
+        if (
+            not isinstance(record, dict)
+            or record.get("held") is not True
+            or not isinstance(workspace, dict)
+            or workspace.get("provisioner") != "k8s"
+            or workspace.get(WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY) is not True
+            or workspace.get("status") not in _RESTORE_POD_STATUSES
+        ):
+            return False
+        runtime = _captured_workspace_runtime(workspace)
+        if runtime is None:
+            return False
+        owner = WorkspaceOwner.job(job_id)
+        creation = (
+            await self._container_provisioner.get_current_workspace_creation_result(
+                owner, operation_kind="restore"
+            )
+        )
+        operation_id = _restore_operation_id(creation)
+        if (
+            operation_id is None
+            or _unrestored_restore_runtime(creation, operation_id=operation_id)
+            != runtime
+        ):
+            return False
+        if not await self._restore_pod_still_there(owner, runtime):
+            return False
+        return await self._retire_unrestored_restore_pod(
+            owner, runtime_incarnation=runtime
+        )
+
     async def _retire_unrestored_restore_pod(
         self, owner: WorkspaceOwner, *, runtime_incarnation: str
     ) -> bool:
-        """Put restore Pod B, which failed to start or was lost, back to sleep.
+        """Put restore Pod B, which failed to start, did not start by its
+        restore start deadline, was lost, or whose restore was held at the
+        attempt limit, back to sleep.
 
         B never held a restored home: it is retired to ``suspended`` with the
         restore marker and its volumes kept, as the unhealthy delete of the
@@ -977,7 +1072,9 @@ class WorkspaceSuspensionService:
         owner under the owner's row lock.
 
         Only for a B whose own Pod object still exists and that the job's
-        projection names (:func:`_restore_pod_retirable`): the callers check.
+        projection names (:func:`_restore_pod_retirable`, past the deadline
+        :meth:`_restore_pod_overdue_retirable`, and at a hold
+        :meth:`_restore_pod_still_there`): the callers check.
 
         True when the cleanup intent was admitted. Never raises. An admitted
         intent that does not finish within
@@ -1564,12 +1661,27 @@ class WorkspaceSuspensionService:
         ("workspace pod was not created"), unless another caller is creating
         the Pod right now (nothing counted). A creation a restart cut off is
         continued in its own reservation. A new Pod that may still start
-        (``Pending``) counts nothing; one that failed or is gone counts
-        ("workspace pod failed to start"). While its Pod object still exists
-        and the projection names it, it is also put back to sleep with the
-        marker (:meth:`_retire_unrestored_restore_pod`), so that the next
-        restore starts from its suspension into a new Pod. A snapshot store
-        that cannot be reached counts as "snapshot store unavailable".
+        (``Pending``) counts nothing until its restore start deadline
+        (:func:`container_restore_start_deadline_seconds`, from the latest
+        of its reservation's first write, the issue of its Pod's creation and
+        its settlement, in the database's time) has
+        passed; then, when the read observed it, it counts ("workspace pod
+        did not start in time"). A Pod the read could not observe (the API
+        did not answer) counts nothing, before or after the deadline. One
+        that failed or is gone counts ("workspace pod failed to start").
+        While its Pod object still exists and the projection names it, a Pod
+        so counted is also put back to sleep with the marker
+        (:meth:`_retire_unrestored_restore_pod`), so that the next restore
+        starts from its suspension into a new Pod. A snapshot store that
+        cannot be reached counts as "snapshot store unavailable".
+
+        A count that makes the record held gives the restore's new Pod back
+        in the same way, when the projection names it and one read observes
+        its Pod object (:meth:`_restore_pod_still_there`): after a claim of
+        its restore work once that work is released, and before any claim
+        (a creation that bound the Pod and stayed open, as after an image
+        that cannot be pulled) at once; its cleanup then cancels the open
+        reservation. A count below the limit keeps the Pod for the next try.
         """
         if not self.is_enabled or not self._db:
             return False
@@ -1607,9 +1719,49 @@ class WorkspaceSuspensionService:
         # One counted attempt per call, even when its own write fails.
         attempt_recorded = False
         restore_owner: WorkspaceOwner | None = None
-        # Restore Pod B, counted as failed to start: retired after its
-        # restore work is released (``finally``).
+        # Restore Pod B, counted as failed to start or as not started by its
+        # deadline, or held at the attempt limit after the claim of its
+        # restore work: retired after that work is released (``finally``).
         retire_runtime: str | None = None
+
+        async def count(error: str, *, held_pod: str | None = None) -> None:
+            """Count this call's one failed attempt.
+
+            ``held_pod`` is the restore's new Pod B that the job's projection
+            names. When the count makes the record held and B's own Pod
+            object is still there, B is given back: after a claim of B's
+            restore work by the ``finally``, once that work is released;
+            before any claim at once, its cleanup cancelling the creation's
+            open reservation.
+            """
+            nonlocal attempt_recorded, retire_runtime
+            attempt_recorded = True
+            record = await record_restore_attempt(
+                self._db,
+                job_id=job_id,
+                error=error,
+                max_attempts=container_restore_max_attempts(),
+            )
+            if (
+                held_pod is None
+                or not isinstance(record, dict)
+                or record.get("held") is not True
+            ):
+                return
+            job_owner = WorkspaceOwner.job(job_id)
+            if not await self._restore_pod_still_there(job_owner, held_pod):
+                return
+            if restore_work is not None:
+                retire_runtime = held_pod
+            else:
+                # Deliberate also when this call claimed no work (the source
+                # read or the claim raised): the record is held, so B goes; a
+                # concurrent restore's lease is fenced before the cleanup is
+                # exposed.
+                await self._retire_unrestored_restore_pod(
+                    job_owner, runtime_incarnation=held_pod
+                )
+
         try:
             ssh_host = None
             # Pod vs VM decides the extract scope below: a pod extract runs as
@@ -1747,13 +1899,7 @@ class WorkspaceSuspensionService:
                                 job_id,
                                 bound_runtime,
                             )
-                            attempt_recorded = True
-                            await record_restore_attempt(
-                                self._db,
-                                job_id=job_id,
-                                error=error_msg,
-                                max_attempts=container_restore_max_attempts(),
-                            )
+                            await count(error_msg)
                             # No restore work was claimed here. B is put back
                             # to sleep (which also cancels the open
                             # reservation) only when the projection names it
@@ -1834,14 +1980,19 @@ class WorkspaceSuspensionService:
                         )
                         return False
                     # No settled new Pod: the cluster refused it, its image
-                    # could not be pulled or its SSH key was refused.
+                    # could not be pulled or its SSH key was refused. A
+                    # creation that bound its Pod and stayed open leaves that
+                    # Pod with the job; the projection names it once
+                    # ``created`` was written.
                     logger.error("Failed to create pod for restore of job %s", job_id)
-                    attempt_recorded = True
-                    await record_restore_attempt(
-                        self._db,
-                        job_id=job_id,
-                        error=RESTORE_POD_NOT_CREATED,
-                        max_attempts=container_restore_max_attempts(),
+                    unsettled_runtime = _open_restore_runtime(creation)
+                    await count(
+                        RESTORE_POD_NOT_CREATED,
+                        held_pod=(
+                            unsettled_runtime
+                            if _captured_workspace_runtime(ws_ctx) == unsettled_runtime
+                            else None
+                        ),
                     )
                     return False
                 ssh_host = ws_ctx.get("pod_ip")
@@ -1896,9 +2047,14 @@ class WorkspaceSuspensionService:
                             )
                         )
                     except WorkspaceRuntimeAuthorityError as exc:
-                        # B is not Running and Ready. A B that failed or is
-                        # gone is a failed attempt; one that may still start
-                        # is continued by a later wake.
+                        # B was not attested (not Running and Ready, or its
+                        # identity was refused). A B that failed or is gone
+                        # is a failed attempt; one that may still start or
+                        # still be attested is continued by a later wake
+                        # until its restore start deadline has passed, then
+                        # counted as not attested in time. Only a B this read
+                        # observed is held to the deadline: a read the API
+                        # could not answer proves nothing about B.
                         (
                             failed_to_start,
                             observed_pod,
@@ -1907,7 +2063,28 @@ class WorkspaceSuspensionService:
                             runtime_incarnation=str(restored_runtime),
                             error=exc,
                         )
-                        if not failed_to_start:
+                        if failed_to_start:
+                            error_msg = RESTORE_POD_FAILED_TO_START
+                            retirable = _restore_pod_retirable(
+                                observed_pod, str(restored_runtime)
+                            )
+                        elif (
+                            self._restore_pod_overdue_retirable(
+                                observed_pod, str(restored_runtime)
+                            )
+                            and await self._db.restore_start_overdue(
+                                job_id,
+                                owner_kind="job",
+                                reservation_id=str(restore_work["id"]),
+                                deadline_seconds=(
+                                    container_restore_start_deadline_seconds()
+                                ),
+                            )
+                            is True
+                        ):
+                            error_msg = RESTORE_POD_START_TIMED_OUT
+                            retirable = True
+                        else:
                             logger.info(
                                 "The workspace Pod of job %s is not ready for "
                                 "its restore yet: %s",
@@ -1915,19 +2092,13 @@ class WorkspaceSuspensionService:
                                 exc,
                             )
                             return False
-                        error_msg = RESTORE_POD_FAILED_TO_START
                         logger.error("%s (job %s): %s", error_msg, job_id, exc)
-                        attempt_recorded = True
-                        await record_restore_attempt(
-                            self._db,
-                            job_id=job_id,
-                            error=error_msg,
-                            max_attempts=container_restore_max_attempts(),
-                        )
                         # The projection names B here; B is put back to
                         # sleep (``finally``) only while its Pod object is
-                        # still there.
-                        if _restore_pod_retirable(observed_pod, str(restored_runtime)):
+                        # still there, which this read observed: a count that
+                        # holds gives back nothing more.
+                        await count(error_msg)
+                        if retirable:
                             retire_runtime = str(restored_runtime)
                         return False
 
@@ -1943,13 +2114,7 @@ class WorkspaceSuspensionService:
                     if not ssh_host:
                         error_msg = "no SSH host after provisioning for restore"
                         logger.error("%s (job %s)", error_msg, job_id)
-                        attempt_recorded = True
-                        await record_restore_attempt(
-                            self._db,
-                            job_id=job_id,
-                            error=error_msg,
-                            max_attempts=container_restore_max_attempts(),
-                        )
+                        await count(error_msg, held_pod=str(restored_runtime))
                         return False
 
                     # Extract snapshot into the workspace. A failed extract is a
@@ -1987,13 +2152,7 @@ class WorkspaceSuspensionService:
                             else RESTORE_STORE_UNAVAILABLE
                         )
                         logger.error("%s (job %s)", error_msg, job_id)
-                        attempt_recorded = True
-                        await record_restore_attempt(
-                            self._db,
-                            job_id=job_id,
-                            error=error_msg,
-                            max_attempts=container_restore_max_attempts(),
-                        )
+                        await count(error_msg, held_pod=str(restored_runtime))
                         return False
 
                     # Re-attest the complete endpoint/key identity and re-lock
@@ -2045,12 +2204,7 @@ class WorkspaceSuspensionService:
                     job_id, {"status": "failed", "error": "restore exception"}
                 )
             elif restored_runtime is not None and not attempt_recorded:
-                await record_restore_attempt(
-                    self._db,
-                    job_id=job_id,
-                    error="restore exception",
-                    max_attempts=container_restore_max_attempts(),
-                )
+                await count("restore exception", held_pod=str(restored_runtime))
             return False
         finally:
             if (
@@ -3562,143 +3716,6 @@ class WorkspaceSuspensionService:
                     expected_runtime_incarnation=restored_runtime,
                 )
             return False
-
-    async def check_idle_threads(self) -> int:
-        """Sweep idle thread workspaces (containers + VMs) and suspend them.
-
-        A thread workspace is idle if:
-        - Thread status is 'ended' (no active WebSocket; agent detached or orphaned)
-        - Workspace or VM status is 'ready'
-        - last_activity is older than idle_timeout_minutes
-
-        Returns the count of workspaces suspended.
-        """
-        if not self.is_enabled or not self._db:
-            return 0
-
-        suspended_count = 0
-        timeout = self.idle_timeout_minutes
-        now = datetime.now(timezone.utc)
-
-        try:
-            async with self._db.acquire() as conn:
-                rows = await conn.fetch(
-                    """
-                    SELECT id, metadata, last_activity
-                    FROM threads
-                    WHERE status = 'ended'
-                      AND (
-                          metadata->'workspace_container'->>'status' = 'ready'
-                          OR metadata->'vm'->>'status' = 'ready'
-                      )
-                    """,
-                )
-        except Exception:
-            logger.exception("Failed to query ended thread workspace containers")
-            return 0
-
-        for row in rows:
-            thread_id = str(row["id"])
-            last_activity = row.get("last_activity", now)
-
-            if last_activity and last_activity.tzinfo is None:
-                last_activity = last_activity.replace(tzinfo=timezone.utc)
-
-            idle_minutes = (now - last_activity).total_seconds() / 60
-
-            if idle_minutes >= timeout:
-                logger.info(
-                    "Suspending idle workspace for thread %s (idle %.0fm, timeout %dm)",
-                    thread_id,
-                    idle_minutes,
-                    timeout,
-                )
-                ok = await self.suspend_thread_workspace(thread_id)
-                if ok:
-                    suspended_count += 1
-
-        return suspended_count
-
-    # =========================================================================
-    # Idle sweep (jobs)
-    # =========================================================================
-
-    async def check_idle_all(self) -> int:
-        """Sweep all ready workspaces (containers + VMs) and suspend idle ones.
-
-        A workspace is idle if:
-        - The job is in paused/pending_review/waiting_for_reply status
-        - last_activity (or updated_at) is older than idle_timeout_minutes
-
-        Returns the count of workspaces suspended.
-        """
-        if not self.is_enabled or not self._db:
-            return 0
-
-        suspended_count = 0
-        timeout = self.idle_timeout_minutes
-        now = datetime.now(timezone.utc)
-
-        try:
-            async with self._db.acquire() as conn:
-                rows = await conn.fetch(
-                    """
-                    SELECT id, context, updated_at
-                    FROM jobs
-                    WHERE status IN ('paused', 'pending_review', 'waiting_for_reply')
-                      AND (
-                          context->'workspace_container'->>'status' = 'ready'
-                          OR context->'vm'->>'status' = 'ready'
-                      )
-                    """,
-                )
-        except Exception:
-            logger.exception("Failed to query idle workspaces")
-            return 0
-
-        for row in rows:
-            job_id = str(row["id"])
-            ctx = row.get("context") or {}
-            if isinstance(ctx, str):
-                try:
-                    ctx = json.loads(ctx)
-                except (ValueError, TypeError):
-                    ctx = {}
-            if not isinstance(ctx, dict):
-                ctx = {}
-
-            # Check both workspace_container and vm contexts
-            ws_ctx = ctx.get("workspace_container", {})
-            vm_ctx = ctx.get("vm", {})
-            last_activity_str = ws_ctx.get("last_activity") or vm_ctx.get(
-                "last_activity"
-            )
-
-            if last_activity_str:
-                try:
-                    last_activity = datetime.fromisoformat(last_activity_str)
-                except (ValueError, TypeError):
-                    last_activity = row.get("updated_at", now)
-            else:
-                last_activity = row.get("updated_at", now)
-
-            if last_activity.tzinfo is None:
-                last_activity = last_activity.replace(tzinfo=timezone.utc)
-
-            idle_minutes = (now - last_activity).total_seconds() / 60
-
-            if idle_minutes >= timeout:
-                logger.info(
-                    "Suspending idle workspace for job %s (idle %.0fm, timeout %dm)",
-                    job_id,
-                    idle_minutes,
-                    timeout,
-                )
-                ok = await self.suspend_workspace(job_id)
-                if ok:
-                    suspended_count += 1
-
-        return suspended_count
 
 
 # Module-level singleton

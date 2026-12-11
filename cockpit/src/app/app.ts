@@ -472,5 +472,14 @@ export class App implements OnInit {
       load: () =>
         import('./views/config-editor/config-editor.component').then((m) => m.ConfigEditorComponent),
     });
+
+    // The legion's full view as a panel (owner, 2026-12-08): it measures its
+    // own width, so it folds to whatever the panel holds.
+    this.registry.register({
+      type: 'legion',
+      displayName: 'Legion',
+      load: () =>
+        import('./views/legion/legion-page.component').then((m) => m.LegionPageComponent),
+    });
   }
 }

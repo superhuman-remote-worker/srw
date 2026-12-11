@@ -27,6 +27,7 @@ from shared.helm_provenance import (
     annotate,
     model_identity,
 )
+from shared.model_makers import default_color_key, maker_of
 
 from orchestrator.schemas.provider_catalog import (
     VALID_DEFAULT_MODEL_KINDS,
@@ -171,6 +172,12 @@ def _normalize_catalog_model_id(
     return model_id
 
 
+def _stored_color(color: str | None) -> str | None:
+    """The colour as ``models.color`` keeps it: a hex in lower case (the
+    pattern already admits only a hex or a lower-case default key)."""
+    return color.lower() if color is not None else None
+
+
 def _provider_slug(label: str | None) -> str:
     """A model-id-safe slug of a provider name or endpoint label.
 
@@ -278,6 +285,17 @@ class ModelCatalogService:
             # Who may use it (restricted_models.md): ``everyone`` or
             # ``restricted`` to the users and projects on its list.
             "access": row.get("access") or "everyone",
+            # The legion view's colour (shared.model_makers): the admin's
+            # ``#rrggbb`` or default key, else null; ``default_color`` is the
+            # key that applies while it is null, ``maker`` whose default it is
+            # (null when not known).
+            "color": row.get("color"),
+            "maker": maker_of(
+                row["model_id"], row.get("family"), row.get("served_model_id")
+            ),
+            "default_color": default_color_key(
+                row["model_id"], row.get("family"), row.get("served_model_id")
+            ),
             "seeded_from": row.get("seeded_from"),
             "source": row.get("source"),
             "notes": row.get("notes"),
@@ -492,6 +510,7 @@ class ModelCatalogService:
                 source=SOURCE_UI,
                 served_model_id=served_model_id,
                 access=body.access,
+                color=_stored_color(body.color),
             )
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
@@ -606,9 +625,14 @@ class ModelCatalogService:
                         fields.get("capabilities") or existing.get("capabilities") or []
                     ),
                 )
+        if "color" in fields:
+            fields["color"] = _stored_color(fields["color"])
         # An admin write is recorded as such; a Helm-reconciled row then shows
-        # as overridden until the next `helm upgrade` re-applies it.
-        fields["source"] = SOURCE_UI
+        # as overridden until the next `helm upgrade` re-applies it. A colour
+        # alone is not: Helm never declares one, so the upgrade would not
+        # revert it (as a list-only access change, set_model_access).
+        if set(fields) != {"color"}:
+            fields["source"] = SOURCE_UI
         try:
             row = await self.store.update_model(catalog_id, **fields)
         except ValueError as e:

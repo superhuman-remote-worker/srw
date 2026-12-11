@@ -434,7 +434,10 @@ async def test_a_store_that_does_not_answer_cancels_the_release_before_the_proce
     )
 
     case.release_snapshots.get_manifest.assert_awaited_once_with(
-        case.thread_id, entity_type="threads", raise_unreachable=True
+        case.thread_id,
+        entity_type="threads",
+        raise_unreachable=True,
+        store_check=True,
     )
     thread = await database.get_thread(case.thread_id)
     assert thread["status"] == "awaiting_user"

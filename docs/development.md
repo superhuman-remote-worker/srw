@@ -378,9 +378,10 @@ npm run i18n:check
 npm run build
 npm run test:e2e:canvas:no-build
 npm run test:e2e:cloud-review:no-build
+npm run test:e2e:legion:no-build
 ```
 
-CI runs unit tests alongside a single production build, then runs both browser
+CI runs unit tests alongside a single production build, then runs the browser
 gates concurrently against that build artifact. Every gate must pass before
 publication. Browser jobs use the pinned Playwright image with its system
 libraries; local browser checks need the matching engines and dependencies.

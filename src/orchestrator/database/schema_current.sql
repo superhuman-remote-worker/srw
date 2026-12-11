@@ -30841,6 +30841,7 @@ CREATE TABLE public.models (
     source_updated_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
     served_model_id text,
     access text DEFAULT 'everyone'::text NOT NULL,
+    color text,
     CONSTRAINT models_access_check CHECK ((access = ANY (ARRAY['everyone'::text, 'restricted'::text]))),
     CONSTRAINT models_capabilities_check CHECK (((cardinality(capabilities) >= 1) AND (capabilities <@ ARRAY['chat'::text, 'auxiliary'::text, 'embedding'::text, 'vision'::text, 'whisper'::text, 'tts'::text, 'search'::text, 'fetch'::text, 'rerank'::text, 'live_voice'::text, 'image_generation'::text]))),
     CONSTRAINT models_provider_kind_check CHECK ((provider_kind = ANY (ARRAY['system'::text, 'endpoint'::text]))),
@@ -30853,6 +30854,13 @@ CREATE TABLE public.models (
 --
 
 COMMENT ON COLUMN public.models.served_model_id IS 'The model name sent to the provider when it differs from model_id. NULL sends model_id (minus a routing prefix such as openrouter/). When set, model_id is this name plus a -suffix of the same family, e.g. claude-opus-5-5-api serving claude-opus-5-5.';
+
+
+--
+-- Name: COLUMN models.color; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.models.color IS 'The model''s colour in the legion view and the Admin catalog: the admin''s own colour as lower-case #rrggbb (used as it is in both themes), or a default key (copper, lapis, grey, ink, teal, violet, mauve, olive) that each client renders per theme. NULL means the default for the model''s maker (shared/model_makers.py). Written only by the admin API, which validates it; Helm never sets it.';
 
 
 --
@@ -39946,6 +39954,19 @@ CREATE INDEX idx_jobs_dispatchable ON public.jobs USING btree (priority DESC, cr
 
 
 --
+-- Name: idx_jobs_live_top_level; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_jobs_live_top_level ON public.jobs USING btree (project_id, (
+CASE
+    WHEN ((status)::text = ANY ((ARRAY['pending_review'::character varying, 'waiting_for_reply'::character varying])::text[])) THEN 0
+    WHEN ((status)::text = ANY ((ARRAY['processing'::character varying, 'reviewing'::character varying, 'waiting'::character varying])::text[])) THEN 1
+    WHEN ((status)::text = 'created'::text) THEN 2
+    ELSE 3
+END), created_at DESC, id DESC) INCLUDE (status, user_id, origin) WHERE ((parent_job_id IS NULL) AND ((status)::text = ANY ((ARRAY['created'::character varying, 'processing'::character varying, 'paused'::character varying, 'pending_review'::character varying, 'reviewing'::character varying, 'waiting'::character varying, 'waiting_for_reply'::character varying])::text[])));
+
+
+--
 -- Name: idx_jobs_origin_created; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -40587,6 +40608,13 @@ CREATE INDEX idx_thread_events_thread_created ON public.thread_events USING btre
 --
 
 CREATE UNIQUE INDEX idx_thread_events_thread_epoch_seq ON public.thread_events USING btree (thread_id, epoch, seq);
+
+
+--
+-- Name: idx_thread_events_turn_lifecycle; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_thread_events_turn_lifecycle ON public.thread_events USING btree (thread_id, epoch DESC, seq DESC) INCLUDE (kind, created_at) WHERE (kind = ANY (ARRAY['turn.started'::text, 'turn.completed'::text, 'turn.error'::text, 'turn.interrupted'::text, 'turn.parked'::text, 'ready'::text]));
 
 
 --

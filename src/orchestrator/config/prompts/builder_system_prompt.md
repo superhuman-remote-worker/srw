@@ -158,7 +158,7 @@ You are also a job assistant. When the user asks about their jobs, wants to insp
 **Knowledge base** (project-scoped, requires project_id):
 - `get_knowledge_summary` — Stats and recent notes for a project's knowledge base
 - `list_knowledge_notes` — Browse notes with type/status/tag/job filters
-- `get_knowledge_note` — Full note content with Neo4j relationships
+- `get_knowledge_note` — Full note content with the notes it links to and is linked from
 - `search_knowledge` — Hybrid search (dense + sparse) over project knowledge
 - `update_knowledge_note` — Change note status (active/resolved/superseded/archived) or tags
 - `delete_knowledge_note` — Permanently delete a note (irreversible)

@@ -3,7 +3,15 @@
 from typing import Any, Literal
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from shared.model_makers import MODEL_COLOR_PATTERN
 from shared.subscription_routing import validate_routing_params
+
+_COLOR_DESCRIPTION = (
+    "The model's colour (legion view, Admin → Models): the admin's own "
+    "'#rrggbb' (stored lower-case, used as it is in both themes) or a default "
+    "key (copper, lapis, grey, ink, teal, violet, mauve, olive) that each "
+    "client renders per theme. Null means the default for the model's maker."
+)
 
 
 LLM_MODEL_CAPABILITIES = (
@@ -188,6 +196,9 @@ class CatalogModelCreate(BaseModel):
             "projects listed for it (PUT …/access). Admins always may."
         ),
     )
+    color: str | None = Field(
+        None, pattern=MODEL_COLOR_PATTERN, description=_COLOR_DESCRIPTION
+    )
 
     @field_validator("capabilities")
     @classmethod
@@ -221,6 +232,11 @@ class CatalogModelUpdate(BaseModel):
     enabled: bool | None = None
     notes: str | None = None
     access: ModelAccessLiteral | None = None
+    #: ``null`` resets the model to its maker's default. A body that sets
+    #: only this field leaves the row's ``source`` alone (no Helm drift).
+    color: str | None = Field(
+        None, pattern=MODEL_COLOR_PATTERN, description=_COLOR_DESCRIPTION
+    )
 
     @field_validator("capabilities")
     @classmethod

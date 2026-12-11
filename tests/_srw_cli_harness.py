@@ -177,9 +177,11 @@ class _NoAuditStore:
 def _application(db):
     from orchestrator.routers import identity as identity_routes
     from orchestrator.routers import manifests as manifest_routes
+    from orchestrator.routers import me_legion as legion_routes
     from orchestrator.routers import run_records as run_record_routes
     from orchestrator.routers import version as version_routes
     from orchestrator.security import auth
+    from orchestrator.services import legion as legion_service
     from orchestrator.services import run_record
     from orchestrator.services.manifest_resources import ManifestResourceService
     from orchestrator.services.manifests import ManifestService
@@ -201,14 +203,20 @@ def _application(db):
             store=db, audit_reader=_NoAuditStore()
         ),
     )
+    # The real caller gate (require_approved_user) is the dataclass's default.
+    legion = legion_routes.MeLegionDependencies(
+        store=db, legion=legion_service.LegionDependencies(store=db)
+    )
     return mount_router(
         manifest_routes.router,
         identity_routes.router,
         version_routes.router,
         run_record_routes.router,
+        legion_routes.router,
         factories={
             "manifest_dependencies_factory": lambda: manifests,
             "run_record_dependencies_factory": lambda: run_records,
+            "me_legion_dependencies_factory": lambda: legion,
             "identity_dependencies_factory": lambda: (
                 identity_routes.IdentityDependencies(store=db)
             ),

@@ -1438,6 +1438,37 @@ class TestReconcileModels:
         assert report.manifest["models"] == ["openai/gpt-5-mini"]
 
     @pytest.mark.asyncio
+    async def test_a_reconcile_keeps_the_admins_colour(self):
+        # Helm stays out of colours (legion view § Model colour): the rewrite
+        # writes only the columns an entry declares, and `color` is never one
+        # of them, not even when the values carry it.
+        db = _fake_db(
+            existing_api_keys=[{"provider": "openai"}],
+            existing_catalog_keys={("openai", "gpt-5-mini")},
+            catalog_rows=[{**self._row, "color": "#3b82f6"}],
+        )
+        await seed(
+            db,
+            {
+                "systemModels": [
+                    {**self._entry, "contextWindow": 400000, "color": "teal"}
+                ]
+            },
+        )
+        kwargs = db.update_model.await_args.kwargs
+        assert kwargs["source"] == "helm"
+        assert kwargs["context_window"] == 400000
+        assert "color" not in kwargs
+        assert db._rows[0]["color"] == "#3b82f6"
+
+    @pytest.mark.asyncio
+    async def test_values_never_give_a_new_row_a_colour(self):
+        db = _fake_db(existing_api_keys=[{"provider": "openai"}])
+        await seed(db, {"systemModels": [{**self._entry, "color": "teal"}]})
+        db.create_model.assert_awaited_once()
+        assert "color" not in db.create_model.await_args.kwargs
+
+    @pytest.mark.asyncio
     async def test_unchanged_reconciled_model_is_a_noop(self):
         db = _fake_db(
             existing_api_keys=[{"provider": "openai"}],

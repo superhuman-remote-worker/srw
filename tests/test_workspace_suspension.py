@@ -3,15 +3,14 @@
 Tests cover:
 1. suspend_workspace: snapshot capture → pod deletion → status transitions
 2. restore_workspace: pod creation → snapshot extraction → status transitions
-3. check_idle_all: idle detection query, timeout calculation, sweep behavior
-4. Edge cases: S3 unavailable, capture failure, restore failure, double entry
+3. Edge cases: S3 unavailable, capture failure, restore failure, double entry
 """
 
 import asyncio
 import hashlib
 import json
 import logging
-from dataclasses import asdict
+from dataclasses import asdict, replace as dataclass_replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -129,6 +128,9 @@ def make_mock_db():
         return _MockAsyncCtx(True)
 
     type(db).thread_advisory_lock = _thread_advisory_lock
+    # A restore's new Pod is within its restore start deadline unless a test
+    # says otherwise.
+    db.restore_start_overdue = AsyncMock(return_value=False)
     return db
 
 
@@ -145,9 +147,6 @@ def make_service(*, s3_available=True, k8s_available=True):
     type(mock_snapshot).is_available = PropertyMock(return_value=s3_available)
     mock_snapshot.capture_vm_snapshot = AsyncMock(return_value=True)
     mock_snapshot.download_snapshot = AsyncMock(return_value=True)
-    # Reclaim-on-idle's fail-safe gate (C2). Defaults to a clean verify so
-    # tests that flip WORKSPACE_RECLAIM_ON_IDLE on don't all need to wire
-    # this individually; tests of the unverified path override it.
     mock_snapshot.verify_snapshot = AsyncMock(return_value=(True, "ok"))
 
     mock_container = MagicMock()
@@ -2011,6 +2010,158 @@ class TestRestoreCreation:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
+        "phase",
+        ["Pending", "Running", "Unknown"],
+        ids=["pending", "running-not-ready", "unknown"],
+    )
+    async def test_an_overdue_pending_pod_is_retired(
+        self, restore_record, monkeypatch, phase
+    ):
+        # Past its restore start deadline, a Pod that may still start is
+        # counted as one that did not start in time and is put back to sleep
+        # in any phase, after its restore work was released.
+        monkeypatch.setenv("CONTAINER_RESTORE_START_DEADLINE_SECONDS", "600")
+        svc = make_service()
+        configure_job_restore(svc)
+        provisioner = self._new_pod_refused(svc, observed_pod(phase=phase))
+        svc._db.restore_start_overdue.return_value = True
+        order = []
+
+        async def release(*_args, **_kwargs):
+            order.append("restore work released")
+            return True
+
+        async def prepare(*_args, **_kwargs):
+            order.append("cleanup intent prepared")
+            return {"id": CLEANUP_ID, "intent_generation": 4}
+
+        provisioner.release_workspace_restore_work.side_effect = release
+        provisioner.prepare_workspace_cleanup_intent.side_effect = prepare
+
+        assert await svc.restore_workspace("some-job-id") is False
+
+        # The deadline is asked about the restore's own reservation, in the
+        # database's time, with the setting read now.
+        svc._db.restore_start_overdue.assert_awaited_once_with(
+            "some-job-id",
+            owner_kind="job",
+            reservation_id=CREATION_ID,
+            deadline_seconds=600,
+        )
+        restore_record.attempt.assert_awaited_once_with(
+            svc._db,
+            job_id="some-job-id",
+            error="workspace pod did not start in time",
+            max_attempts=ANY,
+        )
+        assert order == ["restore work released", "cleanup intent prepared"]
+        provisioner.prepare_workspace_cleanup_intent.assert_awaited_once_with(
+            WorkspaceOwner.job("some-job-id"),
+            expected_runtime_incarnation=SUCCESSOR_RUNTIME,
+            target_disposition="suspended",
+            reclaim_shared_resources=False,
+            suspended_at=ANY,
+            snapshot_restore_required=True,
+            admission_source="explicit",
+        )
+        provisioner.reconcile_workspace_cleanup_intent.assert_awaited_once_with(
+            WorkspaceOwner.job("some-job-id"),
+            expected_runtime_incarnation=SUCCESSOR_RUNTIME,
+            intent_generation=4,
+        )
+        svc._extract_snapshot.assert_not_awaited()
+        provisioner.complete_workspace_restore_work.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            ApiException(status=500),
+            TimeoutError("read timed out"),
+            ProtocolError("connection aborted"),
+        ],
+        ids=["api-error", "time-out", "connection"],
+    )
+    async def test_an_overdue_pod_the_api_could_not_read_is_not_counted_or_retired(
+        self, restore_record, caplog, failure
+    ):
+        # An unreadable Pod proves nothing: past the deadline as before it,
+        # nothing is counted and nothing is retired on that pass, so an API
+        # outage cannot walk a job to its hold.
+        svc = make_service()
+        configure_job_restore(svc)
+        provisioner = self._new_pod_refused(svc, None)
+        provisioner.read_workspace_pod.side_effect = failure
+        svc._db.restore_start_overdue.return_value = True
+
+        with caplog.at_level(logging.INFO, logger=suspension_module.__name__):
+            assert await svc.restore_workspace("some-job-id") is False
+
+        restore_record.attempt.assert_not_awaited()
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+        provisioner.release_workspace_restore_work.assert_awaited_once()
+        provisioner.prepare_workspace_cleanup_intent.assert_not_awaited()
+        provisioner.reconcile_workspace_cleanup_intent.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "pod",
+        [observed_pod(phase="Failed"), observed_pod(terminating=True), None],
+        ids=["failed", "terminating", "gone"],
+    )
+    async def test_a_pod_that_failed_is_counted_as_before_past_its_deadline(
+        self, restore_record, pod
+    ):
+        # A Pod that failed or went away is a failed start, whatever the
+        # deadline says: the deadline is not even asked.
+        svc = make_service()
+        configure_job_restore(svc)
+        self._new_pod_refused(svc, pod)
+        svc._db.restore_start_overdue.return_value = True
+
+        assert await svc.restore_workspace("some-job-id") is False
+
+        svc._db.restore_start_overdue.assert_not_awaited()
+        restore_record.attempt.assert_awaited_once_with(
+            svc._db,
+            job_id="some-job-id",
+            error="workspace pod failed to start",
+            max_attempts=ANY,
+        )
+
+    @pytest.mark.parametrize(
+        ("pod", "retirable"),
+        [
+            (observed_pod(phase="Pending"), True),
+            (observed_pod(phase="Running"), True),
+            (observed_pod(phase="Unknown"), True),
+            (observed_pod(phase="Failed"), True),
+            (observed_pod(terminating=True), True),
+            (observed_pod(uid=WORKSPACE_RUNTIME), False),
+            (None, False),
+        ],
+        ids=[
+            "pending",
+            "running",
+            "unknown",
+            "failed",
+            "terminating",
+            "another-pod",
+            "no-pod",
+        ],
+    )
+    def test_an_overdue_pod_is_retirable_while_its_own_object_is_there(
+        self, pod, retirable
+    ):
+        assert (
+            WorkspaceSuspensionService._restore_pod_overdue_retirable(
+                pod, SUCCESSOR_RUNTIME
+            )
+            is retirable
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
         ("branch", "pod"),
         [
             ("creation-settled", None),
@@ -2423,6 +2574,446 @@ class TestRestoreCreation:
 
 
 # =============================================================================
+# Test: a job whose restore is held gives back the Pod it could not restore
+# =============================================================================
+
+
+HELD_RECORD = {"attempts": 5, "last_error": "x", "held": True, "held_at": "t"}
+
+
+def held_job(status="ready", *, marker=True, held=True):
+    """The job's row after a count held its restore, the projection naming
+    restore Pod B."""
+
+    job = continued_job(status, marker=marker)
+    job["context"]["workspace_restore"] = {**HELD_RECORD, "held": held}
+    return job
+
+
+def restore_reservation_of_b(**changes):
+    """B's settled restore reservation; its restore work is not finished."""
+
+    return {
+        **failed_restore_reservation(CLEANUP_ID, SUCCESSOR_RUNTIME),
+        "id": CREATION_ID,
+        "claim_token": CREATION_TOKEN,
+        **changes,
+    }
+
+
+def recorded_order(provisioner):
+    """The restore work's release and the cleanup's preparation, in order."""
+
+    order = []
+
+    async def release(*_args, **_kwargs):
+        order.append("restore work released")
+        return True
+
+    async def prepare(*_args, **_kwargs):
+        order.append("cleanup intent prepared")
+        return {"id": CLEANUP_ID, "intent_generation": 4}
+
+    provisioner.release_workspace_restore_work.side_effect = release
+    provisioner.prepare_workspace_cleanup_intent.side_effect = prepare
+    return order
+
+
+def assert_b_given_back(provisioner):
+    provisioner.prepare_workspace_cleanup_intent.assert_awaited_once_with(
+        WorkspaceOwner.job("some-job-id"),
+        expected_runtime_incarnation=SUCCESSOR_RUNTIME,
+        target_disposition="suspended",
+        reclaim_shared_resources=False,
+        suspended_at=ANY,
+        snapshot_restore_required=True,
+        admission_source="explicit",
+    )
+    provisioner.reconcile_workspace_cleanup_intent.assert_awaited_once_with(
+        WorkspaceOwner.job("some-job-id"),
+        expected_runtime_incarnation=SUCCESSOR_RUNTIME,
+        intent_generation=4,
+    )
+
+
+class TestHeldRestoreGivesItsPodBack:
+    @staticmethod
+    def _failing(svc, failure):
+        """The restore claims B's work and attests B; then ``failure``."""
+
+        if failure == "no-ssh-host":
+            svc._container_provisioner.attest_workspace_runtime.return_value = (
+                dataclass_replace(b_attestation(), pod_ip="")
+            )
+            return "no SSH host after provisioning for restore"
+        if failure == "extract-failed":
+            svc._extract_snapshot = AsyncMock(return_value=False)
+            return "snapshot extraction failed on restore"
+        if failure == "store-unavailable":
+            svc._extract_snapshot = AsyncMock(
+                side_effect=SnapshotStoreUnreachable("snapshot store unreachable")
+            )
+            return "snapshot store unavailable"
+        svc._extract_snapshot = AsyncMock(side_effect=RuntimeError("a bug"))
+        return "restore exception"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "failure",
+        ["no-ssh-host", "extract-failed", "store-unavailable", "restore-exception"],
+    )
+    async def test_a_count_that_holds_gives_b_back_after_its_work_is_released(
+        self, restore_record, failure
+    ):
+        svc = make_service()
+        configure_job_restore(svc)
+        provisioner = svc._container_provisioner
+        error = self._failing(svc, failure)
+        restore_record.attempt.return_value = dict(HELD_RECORD)
+        order = recorded_order(provisioner)
+
+        assert await svc.restore_workspace("some-job-id") is False
+
+        restore_record.attempt.assert_awaited_once_with(
+            svc._db, job_id="some-job-id", error=error, max_attempts=ANY
+        )
+        # B's own Pod object is read once more at the hold.
+        provisioner.read_workspace_pod.assert_awaited_once_with(
+            WorkspaceOwner.job("some-job-id")
+        )
+        assert order == ["restore work released", "cleanup intent prepared"]
+        assert_b_given_back(provisioner)
+        provisioner.complete_workspace_restore_work.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "failure",
+        ["no-ssh-host", "extract-failed", "store-unavailable", "restore-exception"],
+    )
+    async def test_a_count_below_the_limit_keeps_b(self, restore_record, failure):
+        svc = make_service()
+        configure_job_restore(svc)
+        provisioner = svc._container_provisioner
+        self._failing(svc, failure)
+        restore_record.attempt.return_value = {**HELD_RECORD, "held": False}
+
+        assert await svc.restore_workspace("some-job-id") is False
+
+        restore_record.attempt.assert_awaited_once()
+        provisioner.read_workspace_pod.assert_not_awaited()
+        provisioner.release_workspace_restore_work.assert_awaited_once()
+        provisioner.prepare_workspace_cleanup_intent.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "pod",
+        [
+            None,
+            observed_pod(uid=WORKSPACE_RUNTIME),
+            ApiException(status=500),
+            TimeoutError("read timed out"),
+        ],
+        ids=["gone", "another-pod", "api-error", "time-out"],
+    )
+    async def test_a_held_restore_keeps_a_b_it_cannot_observe(
+        self, restore_record, pod, caplog
+    ):
+        # A cleanup settles only on B's process-zero receipt, which a vanished
+        # object never gives; a read the API could not answer proves nothing.
+        caplog.set_level(logging.INFO, logger=suspension_module.__name__)
+        svc = make_service()
+        configure_job_restore(svc)
+        provisioner = svc._container_provisioner
+        svc._extract_snapshot = AsyncMock(return_value=False)
+        if isinstance(pod, Exception):
+            provisioner.read_workspace_pod.side_effect = pod
+        else:
+            provisioner.read_workspace_pod.return_value = pod
+        restore_record.attempt.return_value = dict(HELD_RECORD)
+
+        assert await svc.restore_workspace("some-job-id") is False
+
+        restore_record.attempt.assert_awaited_once()
+        provisioner.release_workspace_restore_work.assert_awaited_once()
+        provisioner.prepare_workspace_cleanup_intent.assert_not_awaited()
+        # A read the API could not answer says so in one INFO line.
+        unread = [
+            record
+            for record in caplog.records
+            if "could not be read and is kept" in record.getMessage()
+        ]
+        if isinstance(pod, Exception):
+            [line] = unread
+            assert line.levelno == logging.INFO
+            assert line.getMessage() == (
+                f"The Pod {SUCCESSOR_RUNTIME} of job some-job-id, whose restore "
+                "is held, could not be read and is kept; the next wake or "
+                "clean-up pass decides."
+            )
+        else:
+            assert unread == []
+
+    @pytest.mark.asyncio
+    async def test_a_hold_at_a_restore_exception_before_the_claim_gives_b_back(
+        self, restore_record
+    ):
+        # B is settled, but this call claimed no work: the read of the
+        # restore's source raised. Deliberate: the record is held, so B goes
+        # at once; a concurrent restore's lease is fenced before the cleanup
+        # is exposed.
+        svc = make_service()
+        configure_job_restore(svc)
+        provisioner = svc._container_provisioner
+        svc._released_restore_source = AsyncMock(
+            side_effect=RuntimeError("the read failed")
+        )
+        restore_record.attempt.return_value = dict(HELD_RECORD)
+        order = recorded_order(provisioner)
+
+        assert await svc.restore_workspace("some-job-id") is False
+
+        restore_record.attempt.assert_awaited_once_with(
+            svc._db, job_id="some-job-id", error="restore exception", max_attempts=ANY
+        )
+        provisioner.claim_workspace_restore_work.assert_not_awaited()
+        provisioner.read_workspace_pod.assert_awaited_once_with(
+            WorkspaceOwner.job("some-job-id")
+        )
+        assert order == ["cleanup intent prepared"]
+        assert_b_given_back(provisioner)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "pod",
+        [observed_pod(phase="Failed"), observed_pod(phase="Pending")],
+        ids=["failed-to-start", "overdue"],
+    )
+    async def test_a_hold_at_the_attestation_retires_b_once(self, restore_record, pod):
+        # Counted at the refused attestation, B is retired as before, whether
+        # or not the count holds: once, and without a second read.
+        svc = make_service()
+        configure_job_restore(svc)
+        provisioner = TestRestoreCreation._new_pod_refused(svc, pod)
+        svc._db.restore_start_overdue.return_value = True
+        restore_record.attempt.return_value = dict(HELD_RECORD)
+        order = recorded_order(provisioner)
+
+        assert await svc.restore_workspace("some-job-id") is False
+
+        provisioner.read_workspace_pod.assert_awaited_once()
+        assert order == ["restore work released", "cleanup intent prepared"]
+        assert_b_given_back(provisioner)
+
+    @pytest.mark.asyncio
+    async def test_a_held_creation_gives_its_bound_pod_back_before_any_claim(
+        self, restore_record
+    ):
+        # The creation bound B and stayed open (an image that cannot be
+        # pulled): no restore work was claimed. B is given back at once; its
+        # cleanup cancels the open reservation.
+        svc = make_service()
+        provisioner = svc._container_provisioner
+        current = continued_job("created")
+        svc._db.get_job.side_effect = [current, current]
+        provisioner.get_current_workspace_creation_result.return_value = (
+            open_restore_reservation()
+        )
+        provisioner.get_workspace_creation_result.return_value = (
+            open_restore_reservation()
+        )
+        provisioner.read_workspace_pod.return_value = observed_pod(phase="Pending")
+        restore_record.attempt.return_value = dict(HELD_RECORD)
+        provisioner.prepare_workspace_cleanup_intent.return_value = {
+            "id": CLEANUP_ID,
+            "intent_generation": 4,
+        }
+
+        assert await svc.restore_workspace("some-job-id") is False
+
+        provisioner.create_workspace.assert_awaited_once()
+        restore_record.attempt.assert_awaited_once_with(
+            svc._db,
+            job_id="some-job-id",
+            error="workspace pod was not created",
+            max_attempts=ANY,
+        )
+        provisioner.claim_workspace_restore_work.assert_not_awaited()
+        provisioner.release_workspace_restore_work.assert_not_awaited()
+        # Read before the re-entry (B exists) and at the hold.
+        assert provisioner.read_workspace_pod.await_count == 2
+        assert_b_given_back(provisioner)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "case",
+        ["below-the-limit", "projection-names-a", "nothing-bound", "pod-gone"],
+    )
+    async def test_a_creation_that_gives_no_settled_pod_keeps_it_otherwise(
+        self, restore_record, case
+    ):
+        svc = make_service()
+        provisioner = svc._container_provisioner
+        restore_record.attempt.return_value = {
+            **HELD_RECORD,
+            "held": case != "below-the-limit",
+        }
+        if case == "projection-names-a":
+            # Bound to B before the projection named it: still `suspended`.
+            before, _after = configure_job_restore(svc)
+            svc._db.get_job.side_effect = [before, before]
+        else:
+            current = continued_job("created")
+            svc._db.get_job.side_effect = [current, current]
+            provisioner.get_current_workspace_creation_result.return_value = (
+                open_restore_reservation()
+            )
+        provisioner.get_workspace_creation_result.return_value = (
+            open_restore_reservation(phase="mutating", runtime_incarnation=None)
+            if case == "nothing-bound"
+            else open_restore_reservation()
+        )
+        if case == "pod-gone":
+            provisioner.read_workspace_pod.side_effect = [
+                observed_pod(phase="Pending"),
+                None,
+            ]
+        else:
+            provisioner.read_workspace_pod.return_value = observed_pod(phase="Pending")
+
+        assert await svc.restore_workspace("some-job-id") is False
+
+        restore_record.attempt.assert_awaited_once_with(
+            svc._db,
+            job_id="some-job-id",
+            error="workspace pod was not created",
+            max_attempts=ANY,
+        )
+        provisioner.prepare_workspace_cleanup_intent.assert_not_awaited()
+
+
+class TestRetireHeldRestorePod:
+    """``retire_held_restore_pod``: after a background restore cut off by
+    its time bound whose count held the restore."""
+
+    @staticmethod
+    def _svc(job, *, creation=None, pod=None):
+        svc = make_service()
+        svc._db.get_job.side_effect = None
+        svc._db.get_job.return_value = job
+        provisioner = svc._container_provisioner
+        provisioner.get_current_workspace_creation_result.return_value = (
+            restore_reservation_of_b() if creation is None else creation
+        )
+        if isinstance(pod, Exception):
+            provisioner.read_workspace_pod.side_effect = pod
+        elif pod is not None:
+            provisioner.read_workspace_pod.return_value = pod
+        return svc, provisioner
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("status", "creation"),
+        [
+            ("ready", restore_reservation_of_b()),
+            ("creating", restore_reservation_of_b()),
+            (
+                "ready",
+                restore_reservation_of_b(
+                    restore_work_completed_at=datetime.now(timezone.utc),
+                    restore_work_result_kind="failed",
+                ),
+            ),
+            ("created", open_restore_reservation()),
+        ],
+        ids=["ready", "not-ready", "work-failed", "creation-open"],
+    )
+    async def test_the_held_restores_pod_is_given_back(self, status, creation):
+        svc, provisioner = self._svc(held_job(status), creation=creation)
+        provisioner.prepare_workspace_cleanup_intent.return_value = {
+            "id": CLEANUP_ID,
+            "intent_generation": 4,
+        }
+
+        assert await svc.retire_held_restore_pod("some-job-id") is True
+
+        provisioner.get_current_workspace_creation_result.assert_awaited_once_with(
+            WorkspaceOwner.job("some-job-id"), operation_kind="restore"
+        )
+        provisioner.read_workspace_pod.assert_awaited_once_with(
+            WorkspaceOwner.job("some-job-id")
+        )
+        assert_b_given_back(provisioner)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("job", "creation", "pod"),
+        [
+            (held_job(held=False), None, None),
+            (held_job(marker=False), None, None),
+            (held_job("suspended"), None, None),
+            (held_job("retiring_process_zero"), None, None),
+            (held_job("deleted"), None, None),
+            (held_job(), {}, None),
+            (
+                held_job(),
+                restore_reservation_of_b(
+                    restore_work_completed_at=datetime.now(timezone.utc),
+                    restore_work_result_kind="ready",
+                ),
+                None,
+            ),
+            (
+                held_job(),
+                restore_reservation_of_b(runtime_incarnation=WORKSPACE_RUNTIME),
+                None,
+            ),
+            (held_job(), restore_reservation_of_b(operation_kind="create"), None),
+            (held_job(), None, observed_pod(uid=WORKSPACE_RUNTIME)),
+            (held_job(), None, "gone"),
+            (held_job(), None, ApiException(status=500)),
+        ],
+        ids=[
+            "not-held",
+            "no-marker",
+            "asleep",
+            "being-retired",
+            "deleted",
+            "no-restore-reservation",
+            "work-finished-ready",
+            "reservation-of-another-pod",
+            "not-a-restore",
+            "another-pod",
+            "pod-gone",
+            "api-error",
+        ],
+    )
+    async def test_nothing_else_is_given_back(self, job, creation, pod):
+        svc, provisioner = self._svc(
+            job,
+            creation=None if creation == {} else creation,
+            pod=pod if pod != "gone" else None,
+        )
+        if creation == {}:
+            provisioner.get_current_workspace_creation_result.return_value = None
+        if pod == "gone":
+            provisioner.read_workspace_pod.return_value = None
+
+        assert await svc.retire_held_restore_pod("some-job-id") is False
+
+        provisioner.prepare_workspace_cleanup_intent.assert_not_awaited()
+        provisioner.reconcile_workspace_cleanup_intent.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_job_that_is_gone_gives_nothing_back(self):
+        svc, provisioner = self._svc(None)
+
+        assert await svc.retire_held_restore_pod("some-job-id") is False
+
+        provisioner.read_workspace_pod.assert_not_awaited()
+        provisioner.prepare_workspace_cleanup_intent.assert_not_awaited()
+
+
+# =============================================================================
 # Test: _extract_snapshot command selection (pod home-only vs VM full)
 # =============================================================================
 
@@ -2513,139 +3104,6 @@ class TestExtractSnapshotScopedHome:
         # Omitting the override preserves stream_extract_snapshot's full
         # extract default without perturbing strict-authority call shapes.
         assert "remote_cmd" not in mock_stream.call_args.kwargs
-
-
-# =============================================================================
-# Test: check_idle_all
-# =============================================================================
-
-
-class TestCheckIdleAll:
-    @pytest.mark.asyncio
-    async def test_sweep_suspends_idle_containers(self):
-        """Sweep suspends containers that have been idle beyond timeout."""
-        svc = make_service()
-        old_time = (datetime.now(timezone.utc) - timedelta(minutes=60)).isoformat()
-
-        # Mock the query result
-        svc._db._conn.fetch.return_value = [
-            {
-                "id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
-                "context": {
-                    "workspace_container": {
-                        "status": "ready",
-                        "pod_ip": "10.0.0.42",
-                        "last_activity": old_time,
-                    }
-                },
-                "updated_at": datetime.now(timezone.utc) - timedelta(minutes=60),
-            }
-        ]
-
-        # Mock the suspend
-        svc._db.get_job.return_value = make_job(last_activity=old_time)
-
-        count = await svc.check_idle_all()
-
-        assert count == 0
-        svc._snapshot_service.capture_vm_snapshot.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_sweep_skips_recent_activity(self):
-        """Sweep does not suspend containers with recent activity."""
-        svc = make_service()
-        recent_time = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
-
-        svc._db._conn.fetch.return_value = [
-            {
-                "id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
-                "context": {
-                    "workspace_container": {
-                        "status": "ready",
-                        "pod_ip": "10.0.0.42",
-                        "last_activity": recent_time,
-                    }
-                },
-                "updated_at": datetime.now(timezone.utc) - timedelta(minutes=5),
-            }
-        ]
-
-        count = await svc.check_idle_all()
-
-        assert count == 0
-        svc._snapshot_service.capture_vm_snapshot.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_sweep_uses_updated_at_fallback(self):
-        """When last_activity is missing, uses updated_at as fallback."""
-        svc = make_service()
-        old_updated_at = datetime.now(timezone.utc) - timedelta(minutes=60)
-
-        svc._db._conn.fetch.return_value = [
-            {
-                "id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
-                "context": {
-                    "workspace_container": {
-                        "status": "ready",
-                        "pod_ip": "10.0.0.42",
-                        # No last_activity key
-                    }
-                },
-                "updated_at": old_updated_at,
-            }
-        ]
-
-        svc._db.get_job.return_value = make_job()
-
-        count = await svc.check_idle_all()
-
-        assert count == 0
-        svc._snapshot_service.capture_vm_snapshot.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_sweep_empty_results(self):
-        """Sweep returns 0 when no idle containers found."""
-        svc = make_service()
-        svc._db._conn.fetch.return_value = []
-
-        count = await svc.check_idle_all()
-
-        assert count == 0
-
-    @pytest.mark.asyncio
-    async def test_sweep_disabled_returns_zero(self):
-        svc = make_service(s3_available=False)
-
-        count = await svc.check_idle_all()
-
-        assert count == 0
-
-    @pytest.mark.asyncio
-    async def test_sweep_respects_custom_timeout(self):
-        """Sweep uses WORKSPACE_IDLE_TIMEOUT env var."""
-        svc = make_service()
-        # Set a very long timeout — 120 minutes
-        with patch.dict("os.environ", {"WORKSPACE_IDLE_TIMEOUT": "120"}):
-            assert svc.idle_timeout_minutes == 120
-
-            # Activity 60 minutes ago should NOT be idle at 120min timeout
-            old_time = (datetime.now(timezone.utc) - timedelta(minutes=60)).isoformat()
-            svc._db._conn.fetch.return_value = [
-                {
-                    "id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
-                    "context": {
-                        "workspace_container": {
-                            "status": "ready",
-                            "pod_ip": "10.0.0.42",
-                            "last_activity": old_time,
-                        }
-                    },
-                    "updated_at": datetime.now(timezone.utc) - timedelta(minutes=60),
-                }
-            ]
-
-            count = await svc.check_idle_all()
-            assert count == 0
 
 
 # =============================================================================
@@ -3024,117 +3482,6 @@ class TestRestoreExtractionFailure:
             error="restore exception",
             max_attempts=ANY,
         )
-
-
-# =============================================================================
-# Test: multiple containers in one sweep
-# =============================================================================
-
-
-class TestMultipleContainerSweep:
-    @pytest.mark.asyncio
-    async def test_sweep_multiple_idle_containers(self):
-        """Sweep handles multiple idle containers in one cycle."""
-        svc = make_service()
-        old_time = (datetime.now(timezone.utc) - timedelta(minutes=60)).isoformat()
-
-        svc._db._conn.fetch.return_value = [
-            {
-                "id": "aaaaaaaa-1111-1111-1111-111111111111",
-                "context": {
-                    "workspace_container": {
-                        "status": "ready",
-                        "pod_ip": "10.0.0.1",
-                        "last_activity": old_time,
-                    }
-                },
-                "updated_at": datetime.now(timezone.utc) - timedelta(minutes=60),
-            },
-            {
-                "id": "bbbbbbbb-2222-2222-2222-222222222222",
-                "context": {
-                    "workspace_container": {
-                        "status": "ready",
-                        "pod_ip": "10.0.0.2",
-                        "last_activity": old_time,
-                    }
-                },
-                "updated_at": datetime.now(timezone.utc) - timedelta(minutes=60),
-            },
-        ]
-
-        # Mock get_job for each job
-        svc._db.get_job.side_effect = [
-            make_job(
-                job_id="aaaaaaaa-1111-1111-1111-111111111111",
-                pod_ip="10.0.0.1",
-                last_activity=old_time,
-            ),
-            make_job(
-                job_id="bbbbbbbb-2222-2222-2222-222222222222",
-                pod_ip="10.0.0.2",
-                last_activity=old_time,
-            ),
-        ]
-
-        count = await svc.check_idle_all()
-
-        assert count == 0
-        svc._snapshot_service.capture_vm_snapshot.assert_not_awaited()
-        svc._container_provisioner.reconcile_workspace_cleanup_intent.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_sweep_partial_failure(self):
-        """If one suspend fails, others still proceed."""
-        svc = make_service()
-        old_time = (datetime.now(timezone.utc) - timedelta(minutes=60)).isoformat()
-
-        svc._db._conn.fetch.return_value = [
-            {
-                "id": "aaaaaaaa-1111-1111-1111-111111111111",
-                "context": {
-                    "workspace_container": {
-                        "status": "ready",
-                        "pod_ip": "10.0.0.1",
-                        "last_activity": old_time,
-                    }
-                },
-                "updated_at": datetime.now(timezone.utc) - timedelta(minutes=60),
-            },
-            {
-                "id": "bbbbbbbb-2222-2222-2222-222222222222",
-                "context": {
-                    "workspace_container": {
-                        "status": "ready",
-                        "pod_ip": "10.0.0.2",
-                        "last_activity": old_time,
-                    }
-                },
-                "updated_at": datetime.now(timezone.utc) - timedelta(minutes=60),
-            },
-        ]
-
-        # First job: capture fails. Second job: succeeds.
-        svc._snapshot_service.capture_vm_snapshot.side_effect = [False, True]
-
-        svc._db.get_job.side_effect = [
-            make_job(
-                job_id="aaaaaaaa-1111-1111-1111-111111111111",
-                pod_ip="10.0.0.1",
-                last_activity=old_time,
-            ),
-            make_job(
-                job_id="bbbbbbbb-2222-2222-2222-222222222222",
-                pod_ip="10.0.0.2",
-                last_activity=old_time,
-            ),
-        ]
-
-        count = await svc.check_idle_all()
-
-        assert count == 0
-        svc._snapshot_service.capture_vm_snapshot.assert_not_awaited()
-        svc._container_provisioner.reconcile_workspace_cleanup_intent.assert_not_awaited()
 
 
 # =============================================================================
@@ -3579,10 +3926,9 @@ class TestStatelessThreadSuspensionRefusal:
 
 class TestThreadSuspensionRuntimeRaces:
     @pytest.mark.asyncio
-    async def test_successor_runtime_survives_superseded_cleanup(self, monkeypatch):
+    async def test_successor_runtime_survives_superseded_cleanup(self):
         """A thread suspend queued for A must leave replacement B untouched."""
 
-        monkeypatch.delenv("WORKSPACE_RECLAIM_ON_IDLE", raising=False)
         svc = make_service()
         thread = make_container_thread()
         svc._db.get_thread = AsyncMock(return_value=thread)
@@ -3734,30 +4080,6 @@ class TestThreadTierIsExplicit:
         svc._container_provisioner.prepare_workspace_cleanup_intent.assert_not_awaited()
         svc._container_provisioner.reconcile_workspace_cleanup_intent.assert_not_awaited()
         svc._db.merge_thread_workspace_context_if_runtime.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_idle_sweep_actually_suspends_a_vm_thread(self):
-        """End-to-end for the leak: the sweeper already SELECTed vm-tier threads
-        (metadata->'vm'->>'status' = 'ready'), but suspend_thread_workspace bailed
-        on every one of them, so an idle VM session's VM ran until the session
-        ended. This asserts the whole chain now completes."""
-        svc, vm_prov = make_vm_service()
-        thread = make_vm_thread()
-        svc._db._conn.fetch = AsyncMock(
-            return_value=[
-                {
-                    "id": "tid-vm",
-                    "metadata": thread["metadata"],
-                    "last_activity": datetime.now(timezone.utc) - timedelta(hours=3),
-                }
-            ]
-        )
-        svc._db.get_thread = AsyncMock(return_value=thread)
-
-        n = await svc.check_idle_threads()
-
-        assert n == 1, "idle vm-tier thread must actually be suspended"
-        vm_prov.delete_thread_vm.assert_awaited_once_with("tid-vm", purge_disk=False)
 
     @pytest.mark.asyncio
     async def test_vm_suspend_is_dark_before_any_snapshot_or_retirement(
