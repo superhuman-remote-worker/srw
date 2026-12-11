@@ -1256,48 +1256,6 @@ class TestReplaceNoteLinks:
         assert insert[4] == exact
 
 
-# =============================================================================
-# KnowledgeStore.get_related_notes — 1-hop link neighbours (the kg-less
-# kb_related backend), resolved and active-only at read time (slice-3 PR4c)
-# =============================================================================
-
-
-class TestGetRelatedNotes:
-    @pytest.mark.asyncio
-    async def test_returns_one_hop_neighbours(self):
-        store, mock_db, _ = _make_store()
-        mock_db.fetch.return_value = [
-            {"id": "note-b", "title": "B", "type": "decision", "status": "active"},
-        ]
-        result = await store.get_related_notes(kb_id=uuid.uuid4(), note_id="note-a")
-        assert len(result) == 1
-        assert result[0]["id"] == "note-b"
-        assert result[0]["distance"] == 1
-        assert result[0]["rel_types"] == ["references"]
-
-    @pytest.mark.asyncio
-    async def test_query_is_bidirectional_active_only_kb_scoped(self):
-        store, mock_db, _ = _make_store()
-        mock_db.fetch.return_value = []
-        kb = uuid.uuid4()
-        await store.get_related_notes(kb_id=kb, note_id="note-a", limit=7)
-        sql, *params = mock_db.fetch.call_args[0]
-        # Neighbours where note is the source (outbound) OR the target (inbound).
-        assert "source_id" in sql and "target_id" in sql
-        # Joined to knowledge_index for title/type/status, active-only.
-        assert "knowledge_index" in sql
-        assert "status = 'active'" in sql
-        assert kb in params
-        assert "note-a" in params
-        assert 7 in params
-
-    @pytest.mark.asyncio
-    async def test_empty_when_no_links(self):
-        store, mock_db, _ = _make_store()
-        mock_db.fetch.return_value = []
-        assert await store.get_related_notes(uuid.uuid4(), "x") == []
-
-
 class TestWalkRelatedNotes:
     @pytest.mark.asyncio
     async def test_delegates_to_the_walk(self):

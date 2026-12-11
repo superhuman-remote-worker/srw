@@ -793,11 +793,11 @@ KNOWLEDGE_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
     "kb_related": {
         "module": "knowledge.knowledge_tools",
         "function": "kb_related",
-        "description": "Find notes linked to a given note (multi-hop only with Neo4j)",
+        "description": "Find notes within 1-3 links of a note, closest and best-connected first",
         "category": "knowledge",
         "effect": "read",
         "public_internet": False,
-        "short_description": "Find linked notes; N hops with Neo4j, else 1.",
+        "short_description": "Find linked notes up to 3 hops away.",
         "phases": ["strategic", "tactical"],
     },
     "kb_contradictions": {

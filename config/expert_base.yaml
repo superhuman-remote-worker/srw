@@ -191,7 +191,7 @@ tools:
   # Enable in critic config to give reviewer agents approve/return capabilities.
   evaluation: []
   # Knowledge tools — project knowledge base CRUD + search (src/agent/tools/knowledge/)
-  # Available when Neo4j + pgvector are connected; silently skipped otherwise.
+  # Available when the knowledge store (pgvector) is connected; Neo4j is optional.
   knowledge:
     - kb_write
     - kb_update

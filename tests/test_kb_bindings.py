@@ -8,6 +8,7 @@ from agent.services.knowledge.bindings import (
     KnowledgeBinding,
     build_knowledge_bindings,
 )
+from shared.runtime.services.knowledge_related import RelatedNote, RelatedNotes
 from shared.runtime.services.knowledge_store import KnowledgeRecord
 from shared.runtime_actor import RUNTIME_ACTOR_HEADER, RuntimeActorContext
 from agent.tools.knowledge.knowledge_tools import create_kb_tools
@@ -250,16 +251,12 @@ def test_related_external_uses_indexed_links_and_qualified_handles():
     docs = _binding("docs")
     context = _context([docs])
     context.knowledge_store.get_note_by_slug.return_value = _note("Docs")
-    context.knowledge_store.get_related_notes.return_value = [
-        {
-            "id": "next-note",
-            "title": "Next",
-            "type": "source",
-            "status": "active",
-            "distance": 1,
-            "rel_types": ["references"],
-        }
-    ]
+    context.knowledge_store.walk_related_notes.return_value = RelatedNotes(
+        notes=(RelatedNote("next-note", "Next", "source", 1, direction="outgoing"),),
+        hubs=(),
+        not_shown=0,
+        stopped_early=False,
+    )
     context.knowledge_store.get_watermark.return_value = MagicMock(
         indexed_commit="c" * 40
     )
@@ -271,8 +268,8 @@ def test_related_external_uses_indexed_links_and_qualified_handles():
     assert "docs:shared-note" in result
     assert "docs:next-note" in result
     assert "[docs] @ cccccccccccc" in result
-    context.knowledge_store.get_related_notes.assert_awaited_once_with(
-        kb_id=docs.kb_id, note_id="shared-note"
+    context.knowledge_store.walk_related_notes.assert_awaited_once_with(
+        kb_id=docs.kb_id, note_id="shared-note", max_hops=3, limit=20
     )
     context.knowledge_graph.get_related.assert_not_called()
 

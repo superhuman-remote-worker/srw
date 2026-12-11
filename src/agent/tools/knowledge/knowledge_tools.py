@@ -47,6 +47,7 @@ from shared.runtime.services.knowledge_graph import (
     PRIORITY_WORDS,
     slugify,
 )
+from shared.runtime.services.knowledge_related import HUB_LINKS, MAX_HOPS
 from agent.core.redaction_write_guard import (
     adds_redaction_marker,
     redaction_marker_refusal,
@@ -183,8 +184,8 @@ def _retire_denied(
 # from the generic body-link table (which only carries "references" edges).
 _GRAPH_TIER_MSG = (
     "requires the Graph tier (Neo4j), which is not enabled for this knowledge "
-    "base. Notes remain searchable (kb_search) and 1-hop links are available "
-    "via kb_related."
+    "base. Notes remain searchable (kb_search) and linked notes up to 3 hops "
+    "away are available via kb_related."
 )
 
 
@@ -3487,90 +3488,103 @@ def create_kb_tools(
 
     @tool
     def kb_related(note: str, max_hops: int = 2, kb: Optional[str] = None) -> str:
-        """Find notes linked to a given note.
+        """Find notes linked to a given note, up to max_hops links away.
 
-        With the Graph tier (Neo4j), follows all relationship types up to
-        max_hops links away. Without it, and for datasource knowledge bases,
-        returns direct links only (1 hop) and max_hops has no effect.
+        Works the same on every install. Follows the links between notes (body
+        links, [[wikilinks]] and `related:` front matter) in both directions.
+        Closest notes come first; among notes at the same distance, a note reached
+        through several specific notes ranks above one reached through a single
+        widely linked note. Only active notes are listed. A note with more than 50
+        links is not walked through: it is named on a line of its own, and you can
+        call kb_related on it.
 
         Args:
             note: Note slug or qualified ``alias:slug`` handle
-            max_hops: Maximum hops, 1-3 (default 2); Graph tier only
+            max_hops: How many links away to look, 1-3 (default 2)
             kb: Optional selected knowledge-base alias or UUID
 
         Returns:
-            List of linked notes with distance and link types
+            Linked notes with their distance; for a direct link its direction, for
+            a note further away the notes that connect it ("via")
         """
+        max_hops = max(1, min(MAX_HOPS, int(max_hops)))
         bindings, note_slug, _scoped, error = _resolve_note_scope(context, note, kb)
         if error:
             return error
 
         try:
-            if _has_bound_scopes:
-                matches = _matching_notes(bindings, note_slug)
-                if not matches:
-                    return f"Note '{note}' not found."
-                if len(matches) > 1:
-                    return _ambiguous_note(note_slug, matches)
-                target_bindings = [matches[0][0]]
-            else:
-                # Preserve the legacy cross-project aggregation contract.
-                target_bindings = bindings
+            matches = _matching_notes(bindings, note_slug)
+            if not matches:
+                return f"Note '{note}' not found."
+            if len(matches) > 1:
+                return _ambiguous_note(note_slug, matches)
+            binding = matches[0][0]
 
-            results: List[tuple[KnowledgeBinding, Dict[str, Any]]] = []
-            one_hop_only = False
-            for binding in target_bindings:
-                if binding.is_native and kg is not None:
-                    found = kg.get_related(
-                        project_id=str(binding.kb_id),
-                        note_id=note_slug,
-                        max_hops=max_hops,
-                    )
-                else:
-                    # Datasource KBs and graph-less native KBs use the indexed
-                    # body-link table, which answers one hop only. Multi-hop on it:
-                    # knowledge-base/knowledge/features/kb_related_multi_hop_on_postgres.md
-                    found = _run_async(
-                        ks.get_related_notes(kb_id=binding.kb_id, note_id=note_slug)
-                    )
-                    one_hop_only = True
-                results.extend((binding, item) for item in found)
-
-            # Say when the depth asked for was not walked, or a "(1 hop)" list
-            # reads as "nothing further away is linked".
-            depth_notice = (
-                "Direct links only: without the Graph tier (Neo4j) "
-                "max_hops was not applied."
-                if one_hop_only and max_hops > 1
-                else ""
+            # The link table answers on every install, native or datasource,
+            # with or without Neo4j: knowledge_related.walk_related.
+            related = _run_async(
+                ks.walk_related_notes(
+                    kb_id=binding.kb_id,
+                    note_id=note_slug,
+                    max_hops=max_hops,
+                    limit=20,
+                )
             )
+            if not related.notes:
+                return f"No related notes found for '{note}'."
 
-            if not results:
-                empty = f"No related notes found for '{note}'."
-                return f"{empty}\n{depth_notice}" if depth_notice else empty
-
-            display_note = _qualified(target_bindings[0], note_slug)
+            source = f"[{binding.alias}] " if _has_bound_scopes else ""
+            directions = {
+                "outgoing": "outgoing",
+                "incoming": "incoming",
+                "both": "both ways",
+            }
             lines = [
-                f"**Related to '{display_note}'** ({len(results)} notes):",
+                f"**Related to '{_qualified(binding, note_slug)}'** "
+                f"({len(related.notes)} notes):",
                 "",
             ]
-            for binding, r in results:
-                distance = r.get("distance", "?")
-                rel_types = r.get("rel_types", [])
-                rel_str = " → ".join(rel_types) if rel_types else "?"
-                status = f" [{r['status']}]" if r.get("status") != "active" else ""
-                related_id = _qualified(binding, r.get("id", "?"))
-                source = f"[{binding.alias}] " if _has_bound_scopes else ""
-                lines.append(
-                    f"  ({distance} hop{'s' if distance != 1 else ''}) "
-                    f"{source}**{related_id}** — {r.get('title', '?')} "
-                    f"({r.get('type', '?')}{status}) via {rel_str}"
+            for r in related.notes:
+                entry = (
+                    f"{source}**{_qualified(binding, r.id)}** — {r.title} ({r.type})"
                 )
+                if r.distance == 1:
+                    direction = directions.get(r.direction or "", r.direction or "?")
+                    lines.append(f"  (1 hop, {direction}) {entry}")
+                    continue
+                via = ", ".join(_qualified(binding, v) for v in r.via)
+                more = f" +{r.via_more}" if r.via_more > 0 else ""
+                via_text = f" via {via}{more}" if via else ""
+                lines.append(f"  ({r.distance} hops) {entry}{via_text}")
 
-            if depth_notice:
-                lines.extend(["", depth_notice])
+            closing: List[str] = []
+            if related.hubs:
+                named = ", ".join(
+                    f"**{_qualified(binding, h.id)}** ({h.links} links)"
+                    for h in related.hubs[:10]
+                )
+                rest = len(related.hubs) - 10
+                more = f" +{rest} more" if rest > 0 else ""
+                closing.append(
+                    f"Not walked through (more than {HUB_LINKS} links each): "
+                    f"{named}{more}. Call kb_related on one of them to see its links."
+                )
+            if related.not_shown > 0:
+                hops = "hop" if max_hops == 1 else "hops"
+                closing.append(
+                    f"{related.not_shown} more notes within {max_hops} {hops} "
+                    "were found and are not shown."
+                )
+            if related.stopped_early:
+                closing.append(
+                    "Notes further away were not looked up, because the list "
+                    "was already full."
+                )
+            if closing:
+                lines.append("")
+                lines.extend(closing)
 
-            snapshot_marker = _external_snapshot_marker(target_bindings)
+            snapshot_marker = _external_snapshot_marker([binding])
             if snapshot_marker:
                 lines.extend(["", snapshot_marker])
 
