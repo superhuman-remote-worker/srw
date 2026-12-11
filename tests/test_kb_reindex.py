@@ -1560,7 +1560,7 @@ class TestReindexKbIncremental:
         assert kwargs["status"] == "ready"
         duplicate_sentence = (
             f"1 note(s) skipped — duplicate note id: 'README' at {loser} "
-            f"(index holds {holder}). Give one file an explicit `id:` or run kb_lint."
+            f"(index holds {holder}). Give one file an explicit `id:`."
         )
         malformed_sentence = (
             f"1 note(s) skipped — invalid front matter: {bad}. "

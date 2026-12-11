@@ -699,7 +699,7 @@ def _duplicate_advisory(
     text = (
         f"{len(skipped)} note(s) skipped — duplicate note id: "
         + "; ".join(parts)
-        + ". Give one file an explicit `id:` or run kb_lint."
+        + ". Give one file an explicit `id:`."
     )
     return text[:2000]
 
