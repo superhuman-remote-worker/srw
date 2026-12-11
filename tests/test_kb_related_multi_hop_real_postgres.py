@@ -391,3 +391,18 @@ async def test_a_plain_walk_sends_four_statements(vector_pool):
 
     # Three hops and the check.
     assert c.statements == 4
+
+
+@pytest.mark.asyncio
+async def test_the_link_table_lists_each_notes_targets_for_kb_lint(vector_pool):
+    # kb_lint's normal mode lints the index, which keeps a note's body but not
+    # its front matter; a `related:` target exists only in this table. Dead
+    # targets stay listed, and another knowledge base's links never mix in.
+    store = _store(vector_pool)
+    kb, other = uuid.uuid4(), uuid.uuid4()
+    await _seed(store, kb, {"a": ["c", "b", "ghost"], "b": ["a"]}, missing=("ghost",))
+    await _seed(store, other, {"a": ["elsewhere"]})
+
+    links = await store.list_link_targets(kb)
+
+    assert links == {"a": ["b", "c", "ghost"], "b": ["a"]}

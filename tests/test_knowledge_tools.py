@@ -1818,6 +1818,52 @@ class TestKbLint:
         result = _invoke(_get_tool(tools, "kb_lint"), {})
         assert "Error reading the knowledge index" in result
 
+    def test_reads_related_links_from_the_link_table(self):
+        # The index keeps a note's body, not its front matter: its `related:`
+        # targets live only in the link table. Without them the normal mode
+        # missed a dead `related:` target and called both ends orphans.
+        ctx = _make_context()
+        ctx.has_workspace.return_value = False
+        store = _fake_kb_store(
+            ctx,
+            [
+                _store_row("alpha", "decision", "# Alpha\n\nNo links in the text.\n"),
+                _store_row("beta", "decision", "# Beta\n\nNo links either.\n"),
+            ],
+        )
+        store.list_link_targets = AsyncMock(return_value={"alpha": ["beta", "ghost"]})
+        tools, _ = _make_tools(ctx)
+        result = _invoke(_get_tool(tools, "kb_lint"), {})
+        assert "`related:` target 'ghost' not found" in result
+        assert "orphan" not in result
+        store.list_link_targets.assert_awaited_once()
+
+    def test_a_link_in_the_text_is_not_reported_twice(self):
+        # The link table holds the text's links too; only the others are
+        # added, so a dead target named in the text is one finding.
+        ctx = _make_context()
+        ctx.has_workspace.return_value = False
+        store = _fake_kb_store(
+            ctx, [_store_row("n1", "decision", "# N1\n\nSee [ghost](ghost.md).\n")]
+        )
+        store.list_link_targets = AsyncMock(return_value={"n1": ["ghost"]})
+        tools, _ = _make_tools(ctx)
+        result = _invoke(_get_tool(tools, "kb_lint"), {})
+        assert result.count("ghost") == 1
+        assert "link target 'ghost' not found" in result
+
+    def test_a_failed_link_read_lints_without_the_link_table(self):
+        ctx = _make_context()
+        ctx.has_workspace.return_value = False
+        store = _fake_kb_store(
+            ctx, [_store_row("n1", "decision", "# N1\n\nSee [ghost](ghost.md).\n")]
+        )
+        store.list_link_targets = AsyncMock(side_effect=RuntimeError("pgvector down"))
+        tools, _ = _make_tools(ctx)
+        result = _invoke(_get_tool(tools, "kb_lint"), {})
+        assert "dead-link" in result
+        assert "Error" not in result
+
     def test_error_when_no_knowledge_base_in_scope(self):
         ctx = _make_context()
         ctx.project_ids = []

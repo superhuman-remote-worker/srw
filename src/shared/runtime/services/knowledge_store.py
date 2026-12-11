@@ -1980,6 +1980,28 @@ class KnowledgeStore:
         )
         return [dict(r) for r in rows]
 
+    async def list_link_targets(self, kb_id: uuid.UUID) -> Dict[str, List[str]]:
+        """Each note's stored link targets in one knowledge base, by source id.
+
+        The index keeps a note's body but not its front matter, so the targets
+        of its ``related:`` list exist only here. ``kb_lint`` reads them to lint
+        the index the way the files would lint. Targets are unresolved, so a
+        dead one is listed too; each note's targets are sorted.
+        """
+        rows = await self.db.fetch(
+            """
+            SELECT source_id, target_id
+            FROM knowledge_links
+            WHERE kb_id = $1
+            ORDER BY source_id, target_id
+            """,
+            kb_id,
+        )
+        links: Dict[str, List[str]] = {}
+        for row in rows:
+            links.setdefault(str(row["source_id"]), []).append(str(row["target_id"]))
+        return links
+
     async def get_inbound_links(
         self,
         kb_id: uuid.UUID,

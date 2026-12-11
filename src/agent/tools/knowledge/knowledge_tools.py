@@ -58,6 +58,7 @@ from agent.tools.network_access import offline_network, runs_on
 from shared.runtime.knowledge.chunker import embedding_version_for_service
 from shared.runtime.knowledge.gardener import (
     Finding,
+    _internal_link_targets,
     dead_url_findings,
     external_url_map,
     is_reserved,
@@ -932,7 +933,8 @@ def _render_note_md(note: Dict[str, Any]) -> str:
     ``title``, ``description``, ``content``, ``tags``, ``keywords``,
     ``confidence``, ``status``, ``priority``, ``ready_at``, ``author``,
     ``job``, ``branch``, ``created``, ``modified``, ``superseded_by``,
-    ``relationships`` ([{type, target}]).
+    ``relationships`` ([{type, target}]), ``related`` (note ids, written as a
+    ``related:`` list of wikilinks; only ``kb_lint`` sets it).
     """
     note_id = note.get("id", "unknown")
     content = note.get("content", "") or ""
@@ -978,6 +980,9 @@ def _render_note_md(note: Dict[str, Any]) -> str:
         fm.append(f"modified: {note['modified']}")
     if note.get("superseded_by"):
         fm.append(f"superseded_by: {note['superseded_by']}")
+    if note.get("related"):
+        quoted = ", ".join(_yaml_quote(f"[[{target}]]") for target in note["related"])
+        fm.append(f"related: [{quoted}]")
     fm.append("---")
     fm.append("")
 
@@ -1571,10 +1576,24 @@ def _vault_path_intent(path: Optional[str]) -> tuple[bool, Optional[str]]:
     )
 
 
-def _store_note_markdown(row: Dict[str, Any], root: str) -> Dict[str, str]:
+def _related_from_links(row: Dict[str, Any], links: Dict[str, List[str]]) -> List[str]:
+    """The stored link targets of a row that its body does not name.
+
+    The link table holds a note's body links and its ``related:`` targets; the
+    index keeps only the body, so what is left over is the ``related:`` list.
+    """
+    in_body = set(_internal_link_targets(row.get("content") or ""))
+    return [t for t in links.get(str(row.get("id")), []) if t not in in_body]
+
+
+def _store_note_markdown(
+    row: Dict[str, Any], root: str, related: Optional[List[str]] = None
+) -> Dict[str, str]:
     """Render one ``knowledge_index`` row as the OKF note file it materialises to.
 
     ``{"path", "text"}`` — the shape ``lint_kb``/``external_url_map`` consume.
+    ``related`` is written back as the note's ``related:`` front matter, which
+    the index does not keep.
     The path is the row's real file path when the reindexer has stamped one,
     otherwise the flat vault path the note will land at, so a finding is always
     anchored somewhere the agent can act on. A row without a stored
@@ -1599,6 +1618,7 @@ def _store_note_markdown(row: Dict[str, Any], root: str) -> Dict[str, str]:
                 "created": row.get("created"),
                 "modified": row.get("modified"),
                 "superseded_by": row.get("superseded_by"),
+                "related": related or None,
             }
         ),
     }
@@ -3851,6 +3871,19 @@ def create_kb_tools(
             return [], f"Error reading the knowledge index: {e}"
         return list(rows or []), None
 
+    def _vault_links(binding: KnowledgeBinding) -> Dict[str, List[str]]:
+        """Each note's stored link targets, or none when the read fails.
+
+        Without them the lint still runs, as it did before it read them: on
+        the body's links alone.
+        """
+        try:
+            links = _run_async(ks.list_link_targets(binding.kb_id))
+        except Exception as e:
+            logger.warning(f"kb_lint: link table read skipped for {binding.alias}: {e}")
+            return {}
+        return links if isinstance(links, dict) else {}
+
     def _scan_truncated(rows: List[Dict[str, Any]]) -> bool:
         return len(rows) >= _VAULT_SCAN_CAP
 
@@ -3902,7 +3935,11 @@ def create_kb_tools(
                     f"(`{binding.alias}`) — the knowledge index holds no notes "
                     "for this knowledge base."
                 )
-            notes = [_store_note_markdown(row, root) for row in rows]
+            links = _vault_links(binding)
+            notes = [
+                _store_note_markdown(row, root, _related_from_links(row, links))
+                for row in rows
+            ]
             extra_findings = _unmaterialised_finding(rows, root)
             if _scan_truncated(rows):
                 extra_findings.append(
