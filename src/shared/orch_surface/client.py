@@ -2369,7 +2369,7 @@ class AsyncCockpitClient:
             note_id: Note ID
 
         Returns:
-            Full note record with content, metadata, and Neo4j relationships
+            Full note record with content, metadata, and linked notes
         """
         resp = await self._client.get(f"/api/projects/{project_id}/knowledge/{note_id}")
         resp.raise_for_status()

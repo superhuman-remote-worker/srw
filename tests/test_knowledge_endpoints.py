@@ -14,6 +14,9 @@ singleton), and ``tests/test_knowledge_access.py`` plus
 ``TestMaterializeEndpointIndexesInline`` is the exception: it drives the real
 ``orchestrator.routers.knowledge.materialize_knowledge_note``.
 
+The note's links are tested against the shipped code in
+``tests/test_knowledge_note_view_links_real_postgres.py``.
+
 Covers sections 16.1–16.9 of persistent_agent_tests.md:
   - _get_knowledge_graph() (lazy singleton)
   - KnowledgeSearchRequest model
@@ -222,7 +225,6 @@ async def get_knowledge_note(
     project_id: str,
     note_id: str,
     vector_db,
-    kg_func=None,
 ) -> dict[str, Any]:
     """16.6: GET /api/projects/{project_id}/knowledge/{note_id}"""
     try:
@@ -238,17 +240,6 @@ async def get_knowledge_note(
         result = dict(row)
         result.pop("embedding", None)
         result.pop("search_doc", None)
-
-        kg = kg_func() if kg_func else None
-        if kg:
-            try:
-                neo4j_note = kg.read_note(project_id, note_id)
-                if neo4j_note:
-                    result["relationships"] = neo4j_note.get("relationships", [])
-            except Exception:
-                result["relationships"] = []
-        else:
-            result["relationships"] = []
 
         return result
     except HTTPException:
@@ -838,41 +829,6 @@ class TestGetKnowledgeNote:
         }
         result = await get_knowledge_note("proj-1", "n1", conn)
         assert "search_doc" not in result
-
-    @pytest.mark.asyncio
-    async def test_fetches_relationships_from_neo4j(self):
-        conn = _make_conn()
-        conn.fetchrow.return_value = {"note_id": "n1", "content": "text"}
-        mock_kg = MagicMock()
-        mock_kg.read_note.return_value = {
-            "relationships": [{"type": "REFERENCES", "target": "n2"}]
-        }
-        result = await get_knowledge_note("proj-1", "n1", conn, kg_func=lambda: mock_kg)
-        assert len(result["relationships"]) == 1
-        assert result["relationships"][0]["target"] == "n2"
-
-    @pytest.mark.asyncio
-    async def test_empty_relationships_when_neo4j_unavailable(self):
-        conn = _make_conn()
-        conn.fetchrow.return_value = {"note_id": "n1", "content": "text"}
-        result = await get_knowledge_note("proj-1", "n1", conn, kg_func=None)
-        assert result["relationships"] == []
-
-    @pytest.mark.asyncio
-    async def test_empty_relationships_on_neo4j_exception(self):
-        conn = _make_conn()
-        conn.fetchrow.return_value = {"note_id": "n1", "content": "text"}
-        mock_kg = MagicMock()
-        mock_kg.read_note.side_effect = Exception("Neo4j down")
-        result = await get_knowledge_note("proj-1", "n1", conn, kg_func=lambda: mock_kg)
-        assert result["relationships"] == []
-
-    @pytest.mark.asyncio
-    async def test_empty_relationships_when_kg_returns_none(self):
-        conn = _make_conn()
-        conn.fetchrow.return_value = {"note_id": "n1", "content": "text"}
-        result = await get_knowledge_note("proj-1", "n1", conn, kg_func=lambda: None)
-        assert result["relationships"] == []
 
     @pytest.mark.asyncio
     async def test_500_on_database_error(self):
