@@ -29,7 +29,7 @@ server, etc.) — see [Production install](#production-install-bring-your-own).
 | `databases.vector` | pgvector for embeddings, citations, memories | internal or external |
 | `databases.keycloak` | Dedicated Postgres for the bundled Keycloak (only relevant when `keycloak.internal: true`) | internal or external |
 | `databases.audit` | Audit trail — LLM/agent/chat traces (optional but recommended) | internal or external |
-| `databases.neo4j` | Project knowledge graph, **off by default** (`databases.neo4j.enabled`). The knowledge base runs on the Postgres store without it; Neo4j adds only the typed graph edges, note relationships and the knowledge export. `edition: community` (default) or `enterprise` (set `acceptLicense` to `"yes"` for Startup Program / commercial, or `"eval"` for non-production). | internal or external |
+| `databases.neo4j` | Project knowledge graph, **off by default** (`databases.neo4j.enabled`). The knowledge base runs on the Postgres store without it; Neo4j adds only the typed graph edges behind `kb_contradictions`, `kb_provenance` and `kb_unanswered`, the graph projection of note updates and deletes, and the knowledge export. `edition: community` (default) or `enterprise` (set `acceptLicense` to `"yes"` for Startup Program / commercial, or `"eval"` for non-production). | internal or external |
 | `keycloak` | OIDC provider | internal or external |
 | `gitea` | Git server for agent code workspaces | internal or external |
 | `opencloud` / `nextcloud` | Cloud storage backend | one or external |
@@ -2202,8 +2202,9 @@ templates, not tested).
 ### Neo4j is off by default (0.2.0)
 
 Since 0.2.0 `databases.neo4j.enabled` defaults to `false`: the knowledge base
-runs on the Postgres store, and Neo4j adds only the typed graph edges, note
-relationships and the knowledge export.
+runs on the Postgres store, and Neo4j adds only the typed graph edges, the
+graph projection of note updates and deletes, and the knowledge export. Since
+0.6.1 a note's linked notes come from the Postgres store as well.
 
 An install that ran the bundled Neo4j only because of the old default loses
 its StatefulSet, Service and NetworkPolicy on the upgrade. The data volume

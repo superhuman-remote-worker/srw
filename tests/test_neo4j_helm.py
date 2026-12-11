@@ -3,8 +3,8 @@ orchestrator gets the same connection the agents do.
 
 The orchestrator container lists its env by hand (no ``envFrom``), so the
 ConfigMap's ``NEO4J_URL`` used to reach only the agents; the orchestrator's
-knowledge-graph leg (note relationships, update and delete projection, export)
-never ran on a chart install. These pin the chart default, the bundled and the
+knowledge-graph leg (update and delete projection, export) never ran on a chart
+install. These pin the chart default, the bundled and the
 external mode, and that the rendered names are the ones the code reads.
 knowledge-base/knowledge/issues/orchestrator_never_receives_neo4j_url.md
 """
