@@ -2930,9 +2930,8 @@ databases:
     #    list, get, update and delete all run there. Postgres also needs no
     #    extra license: Neo4j Community is GPLv3 and Enterprise is commercial.
     #    Turn it on only for what has no Postgres equivalent: the typed graph
-    #    edges behind kb_contradictions, kb_provenance and kb_unanswered, the
-    #    graph projection of note updates and deletes, and the project
-    #    knowledge export (which answers 503 without Neo4j).
+    #    edges behind kb_contradictions, kb_provenance and kb_unanswered, and
+    #    the project knowledge export (which answers 503 without Neo4j).
     #    When on, NEO4J_URL plus NEO4J_USERNAME/NEO4J_PASSWORD from the Secret
     #    reach both the agents and the orchestrator. The "Default Neo4j"
     #    datasource is seeded from them only by `python -m orchestrator.init`,
