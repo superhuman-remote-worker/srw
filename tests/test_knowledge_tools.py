@@ -3837,45 +3837,6 @@ class TestKbToolsWithoutNeo4j:
         result = _invoke(_get_tool(tools, "kb_related"), {"note": "n1", "max_hops": 3})
         assert "max_hops was not applied" not in result
 
-
-class TestGraphToolDescriptionsStateTheirTier:
-    """The model reads these descriptions on every install, and Neo4j is off by
-    default. A description must not promise a traversal or a result the install
-    without the Graph tier cannot give (issue
-    kb_graph_tools_promise_what_the_postgres_tier_cannot_do)."""
-
-    @pytest.mark.parametrize(
-        "name", ["kb_contradictions", "kb_provenance", "kb_unanswered"]
-    )
-    def test_graph_only_tool_says_it_needs_the_graph_tier(self, name):
-        tools, _ = _make_tools(_make_context_no_kg())
-        assert "Graph tier (Neo4j)" in _get_tool(tools, name).description
-
-    def test_kb_related_says_direct_links_only_without_the_graph_tier(self):
-        tools, _ = _make_tools(_make_context_no_kg())
-        description = _get_tool(tools, "kb_related").description
-        assert "Graph tier (Neo4j)" in description
-        assert "direct links only" in description
-
-    @pytest.mark.parametrize(
-        "name", ["kb_contradictions", "kb_provenance", "kb_unanswered"]
-    )
-    def test_catalog_entry_of_graph_only_tool_names_neo4j(self, name):
-        meta = _knowledge_catalog()[name]
-        assert "Neo4j" in meta["description"]
-        assert "Neo4j" in meta["short_description"]
-
-    def test_catalog_entry_of_kb_related_names_the_one_hop_limit(self):
-        meta = _knowledge_catalog()["kb_related"]
-        assert "Neo4j" in meta["description"]
-        assert "Neo4j" in meta["short_description"]
-
-
-def _knowledge_catalog():
-    from shared.tool_catalog.definitions import KNOWLEDGE_TOOLS_METADATA
-
-    return KNOWLEDGE_TOOLS_METADATA
-
     def test_kb_contradictions_degrades_to_graph_tier_message(self):
         ctx = _make_context_no_kg()
         tools, _ = _make_tools(ctx)
@@ -3943,6 +3904,45 @@ def _knowledge_catalog():
         result = _invoke(_get_tool(tools, "kb_list"), {})
         ctx.knowledge_store.list_notes.assert_called_once()
         assert "n1" in result
+
+
+class TestGraphToolDescriptionsStateTheirTier:
+    """The model reads these descriptions on every install, and Neo4j is off by
+    default. A description must not promise a traversal or a result the install
+    without the Graph tier cannot give (issue
+    kb_graph_tools_promise_what_the_postgres_tier_cannot_do)."""
+
+    @pytest.mark.parametrize(
+        "name", ["kb_contradictions", "kb_provenance", "kb_unanswered"]
+    )
+    def test_graph_only_tool_says_it_needs_the_graph_tier(self, name):
+        tools, _ = _make_tools(_make_context_no_kg())
+        assert "Graph tier (Neo4j)" in _get_tool(tools, name).description
+
+    def test_kb_related_says_direct_links_only_without_the_graph_tier(self):
+        tools, _ = _make_tools(_make_context_no_kg())
+        description = _get_tool(tools, "kb_related").description
+        assert "Graph tier (Neo4j)" in description
+        assert "direct links only" in description
+
+    @pytest.mark.parametrize(
+        "name", ["kb_contradictions", "kb_provenance", "kb_unanswered"]
+    )
+    def test_catalog_entry_of_graph_only_tool_names_neo4j(self, name):
+        meta = _knowledge_catalog()[name]
+        assert "Neo4j" in meta["description"]
+        assert "Neo4j" in meta["short_description"]
+
+    def test_catalog_entry_of_kb_related_names_the_one_hop_limit(self):
+        meta = _knowledge_catalog()["kb_related"]
+        assert "Neo4j" in meta["description"]
+        assert "Neo4j" in meta["short_description"]
+
+
+def _knowledge_catalog():
+    from shared.tool_catalog.definitions import KNOWLEDGE_TOOLS_METADATA
+
+    return KNOWLEDGE_TOOLS_METADATA
 
 
 def _existing_note(note_id="n1", content="old body", **over):
