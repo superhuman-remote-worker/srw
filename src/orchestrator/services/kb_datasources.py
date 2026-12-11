@@ -140,7 +140,11 @@ async def test_kb_datasource(datasource: dict[str, Any]) -> dict[str, Any]:
 def index_status_payload(
     datasource_id: str, watermark: Optional[Any]
 ) -> dict[str, Any]:
-    """Serialize credential-free operational status for REST/Cockpit."""
+    """Serialize credential-free operational status for REST/Cockpit.
+
+    ``advisory`` is the last sweep's line about notes it skipped rather than
+    failed (a duplicate note id, invalid front matter), or ``None``.
+    """
     if watermark is None:
         return {
             "datasource_id": datasource_id,
@@ -153,6 +157,7 @@ def index_status_payload(
             "last_error": None,
             "notes_done": None,
             "notes_total": None,
+            "advisory": None,
         }
     raw = asdict(watermark)
     result: dict[str, Any] = {"datasource_id": datasource_id}
@@ -166,6 +171,7 @@ def index_status_payload(
         "last_error",
         "notes_done",
         "notes_total",
+        "advisory",
     ):
         value = raw.get(key)
         if isinstance(value, datetime):

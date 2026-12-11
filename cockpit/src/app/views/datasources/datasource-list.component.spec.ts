@@ -249,6 +249,32 @@ describe('DatasourceListComponent OKF Knowledge Base support', () => {
     ).toBe('fetch https://***@example.test failed token=***');
   });
 
+  it('shows the notes the last index run skipped', () => {
+    const {component, ds} = createComponent();
+    const status: DatasourceIndexStatus = {
+      datasource_id: ds.id,
+      status: 'ready',
+      source_head: null,
+      indexed_commit: null,
+      pipeline_version: null,
+      last_attempt_at: null,
+      last_success_at: null,
+      last_error: null,
+      advisory:
+        '  1 note(s) skipped — invalid front matter: knowledge/a.md. ' +
+        'Fix the YAML front matter of these files; kb_lint names the error.  ',
+    };
+
+    expect(component.indexAdvisory(status)).toBe(
+      '1 note(s) skipped — invalid front matter: knowledge/a.md. ' +
+        'Fix the YAML front matter of these files; kb_lint names the error.',
+    );
+    // An older orchestrator sends no field; a clean run sends null or blank.
+    expect(component.indexAdvisory({...status, advisory: undefined})).toBeNull();
+    expect(component.indexAdvisory({...status, advisory: null})).toBeNull();
+    expect(component.indexAdvisory({...status, advisory: '   '})).toBeNull();
+  });
+
   it('limits management actions to the creator or an admin', () => {
     const {component, currentUser, ds} = createComponent();
     expect(component.canManage(ds)).toBe(true);

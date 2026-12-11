@@ -1818,6 +1818,11 @@ const TOOL_NAME_PATTERN = /^[a-z][a-z0-9]*([_-][a-z0-9]+)*$/;
                 </span>
               }
             </div>
+            @if (indexAdvisory(indexStatus); as advisory) {
+              <div class="index-status-advisory" data-index-advisory [title]="advisory">
+                {{ advisory }}
+              </div>
+            }
           }
           @if (viewport.isMobile()) {
             <!-- Visibility and availability, whose columns a phone hides. -->
@@ -2982,6 +2987,19 @@ const TOOL_NAME_PATTERN = /^[a-z][a-z0-9]*([_-][a-z0-9]+)*$/;
 
       .index-status-error {
         color: var(--danger);
+      }
+
+      /* The notes the last run skipped: two lines at most, the whole text on hover. */
+      .index-status-advisory {
+        max-width: 360px;
+        margin-top: 3px;
+        font-size: 11px;
+        color: var(--warning, var(--text-secondary));
+        display: -webkit-box;
+        -webkit-line-clamp: 2;
+        -webkit-box-orient: vertical;
+        overflow: hidden;
+        overflow-wrap: anywhere;
       }
 
       .index-progress {
@@ -5330,6 +5348,11 @@ export class DatasourceListComponent implements OnInit {
     if (total <= 0) return 0;
     const done = Math.min(status.notes_done ?? 0, total);
     return Math.round((done / total) * 100);
+  }
+
+  /** The last run's line about skipped notes, or null when there is none. */
+  indexAdvisory(status: DatasourceIndexStatus): string | null {
+    return status.advisory?.trim() || null;
   }
 
   redactIndexError(value: string): string {

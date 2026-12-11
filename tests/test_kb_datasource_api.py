@@ -242,6 +242,33 @@ def test_index_status_payload_is_credential_free_and_serializable():
     assert "credentials" not in result
 
 
+def test_index_status_payload_carries_the_advisory():
+    # The sweep's line about notes it skipped (duplicate ids, invalid front
+    # matter) reaches the Cockpit with the status; before, only an agent's
+    # empty search showed it.
+    advisory = (
+        "1 note(s) skipped — invalid front matter: knowledge/a.md. "
+        "Fix the YAML front matter of these files; kb_lint names the error."
+    )
+    watermark = KbWatermark(
+        kb_id=UUID("11111111-2222-3333-4444-555555555555"),
+        status="ready",
+        advisory=advisory,
+    )
+
+    result = index_status_payload(str(watermark.kb_id), watermark)
+
+    assert result["status"] == "ready"
+    assert result["advisory"] == advisory
+
+
+def test_index_status_payload_without_a_watermark_has_no_advisory():
+    result = index_status_payload("11111111-2222-3333-4444-555555555555", None)
+
+    assert result["status"] == "pending"
+    assert result["advisory"] is None
+
+
 @pytest.mark.asyncio
 async def test_status_endpoint_uses_normal_visibility_gate():
     datasource_id = "11111111-2222-3333-4444-555555555555"

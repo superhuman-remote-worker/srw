@@ -457,6 +457,11 @@ export interface DatasourceIndexStatus {
   /** Per-run progress counters while a KB indexes (advisory; null when idle). */
   notes_done?: number | null;
   notes_total?: number | null;
+  /**
+   * The last run's line about notes it skipped (a duplicate note id, invalid
+   * front matter); null when it skipped none. English, written by the server.
+   */
+  advisory?: string | null;
 }
 
 /** Tolerant summary returned by a manual incremental/full KB reindex. */
