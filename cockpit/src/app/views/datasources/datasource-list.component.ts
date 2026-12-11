@@ -2989,14 +2989,16 @@ const TOOL_NAME_PATTERN = /^[a-z][a-z0-9]*([_-][a-z0-9]+)*$/;
         color: var(--danger);
       }
 
-      /* The notes the last run skipped: two lines at most, the whole text on hover. */
+      /* The notes the last run skipped: six lines at most, the whole text on
+         hover. Six hold both sentences when a run skips notes of both kinds;
+         the line is there only when something was skipped. */
       .index-status-advisory {
         max-width: 360px;
         margin-top: 3px;
         font-size: 11px;
         color: var(--warning, var(--text-secondary));
         display: -webkit-box;
-        -webkit-line-clamp: 2;
+        -webkit-line-clamp: 6;
         -webkit-box-orient: vertical;
         overflow: hidden;
         overflow-wrap: anywhere;
