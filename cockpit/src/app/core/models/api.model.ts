@@ -2467,14 +2467,17 @@ export interface KnowledgeNote {
 }
 
 /**
- * An outgoing link of a knowledge note that is an edge in the knowledge graph,
- * as `KnowledgeGraphDB.read_note` returns it. Links to notes not written yet
- * have no edge; they are in the note's content.
+ * A note directly linked with the opened note, in either direction, as the
+ * orchestrator reads it from the knowledge base's link table.
  */
 export interface KnowledgeRelationship {
+  /** The kind of link; `references` for every link read from the link table. */
   type: string;
+  /** From the opened note's side. Missing in answers of an older orchestrator. */
+  direction?: 'outgoing' | 'incoming' | 'both' | null;
   target: string;
   target_title?: string | null;
+  target_type?: string | null;
 }
 
 /**
@@ -2485,6 +2488,8 @@ export interface KnowledgeNoteDetail extends KnowledgeNote {
   retrieval_messages?: string[];
   content_hash?: string;
   relationships: KnowledgeRelationship[];
+  /** All direct links of the note; `relationships` holds at most 100 of them. */
+  relationships_total?: number;
 }
 
 /**

@@ -60,6 +60,7 @@ import {
     Job,
     KnowledgeNote,
     KnowledgeNoteDetail,
+    KnowledgeRelationship,
     KnowledgeSummary,
     NetworkTier,
     Project,
@@ -545,13 +546,16 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
                   @if (note.relationships && note.relationships.length > 0) {
                     <div class="kb-relationships">
                       <h4>{{ 'projectDetail.knowledge.relationships' | transloco }}</h4>
-                      @for (rel of note.relationships; track rel.type + ':' + rel.target) {
+                      @for (rel of note.relationships; track rel.target) {
                         <div class="kb-rel-item">
-                          <span class="kb-rel-type">{{ rel.type }}</span>
+                          <span class="kb-rel-type">{{ relationshipLabel(rel) }}</span>
                           <button class="kb-rel-link" (click)="openNote(rel.target)">
                             {{ rel.target_title || rel.target }}
                           </button>
                         </div>
+                      }
+                      @if (relationshipsNotShown(note) > 0) {
+                        <div class="kb-rel-more">{{ 'projectDetail.knowledge.relationshipsMore' | transloco:{ count: relationshipsNotShown(note) } }}</div>
                       }
                     </div>
                   }
@@ -2632,6 +2636,8 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
 
     .kb-rel-link:hover { opacity: 0.8; }
 
+    .kb-rel-more { font-size: 12px; color: var(--text-muted); margin-top: 4px; }
+
     .table-scroll {
       overflow-x: auto;
       -webkit-overflow-scrolling: touch;
@@ -4066,6 +4072,25 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
     this.api.getKnowledgeNote(this.projectId, noteId).subscribe((note) => {
       if (note) this.kbSelectedNote.set(note);
     });
+  }
+
+  /** The badge of a linked note: its direction, or the link type from an older orchestrator. */
+  relationshipLabel(rel: KnowledgeRelationship): string {
+    switch (rel.direction) {
+      case 'outgoing':
+        return this.transloco.translate('projectDetail.knowledge.linkOutgoing');
+      case 'incoming':
+        return this.transloco.translate('projectDetail.knowledge.linkIncoming');
+      case 'both':
+        return this.transloco.translate('projectDetail.knowledge.linkBoth');
+      default:
+        return rel.type;
+    }
+  }
+
+  /** Direct links of the note that the answer counts but does not list. */
+  relationshipsNotShown(note: KnowledgeNoteDetail): number {
+    return Math.max(0, (note.relationships_total ?? 0) - (note.relationships?.length ?? 0));
   }
 
   updateNoteStatus(noteId: string, status: string): void {

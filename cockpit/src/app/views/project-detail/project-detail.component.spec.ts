@@ -8,6 +8,8 @@ import {afterEach, describe, expect, it, vi} from 'vitest';
 import {
   Datasource,
   Job,
+  KnowledgeNoteDetail,
+  KnowledgeRelationship,
   NetworkDefaults,
   ProjectDatasource,
   ProjectMemberRole,
@@ -391,6 +393,73 @@ describe('ProjectDetailPageComponent knowledge note controls', () => {
     currentUser.set({id: 'user-1', is_admin: true});
 
     expect(component.canEditKnowledgeNote({note_type: 'charter'})).toBe(true);
+  });
+});
+
+describe('ProjectDetailPageComponent knowledge note links', () => {
+  function rel(overrides: Partial<KnowledgeRelationship> = {}): KnowledgeRelationship {
+    return {type: 'references', target: 'n2', ...overrides};
+  }
+
+  function noteWith(
+    relationships: KnowledgeRelationship[],
+    total?: number,
+  ): KnowledgeNoteDetail {
+    return {
+      note_id: 'n1',
+      relationships,
+      ...(total === undefined ? {} : {relationships_total: total}),
+    } as KnowledgeNoteDetail;
+  }
+
+  it('labels a link by its direction', () => {
+    const {component} = createComponent();
+
+    // The block's translation fake returns the key.
+    expect(component.relationshipLabel(rel({direction: 'outgoing'}))).toBe(
+      'projectDetail.knowledge.linkOutgoing',
+    );
+    expect(component.relationshipLabel(rel({direction: 'incoming'}))).toBe(
+      'projectDetail.knowledge.linkIncoming',
+    );
+    expect(component.relationshipLabel(rel({direction: 'both'}))).toBe(
+      'projectDetail.knowledge.linkBoth',
+    );
+  });
+
+  it('falls back to the link type without a direction', () => {
+    const {component} = createComponent();
+
+    expect(component.relationshipLabel({type: 'SUPPORTS', target: 'n2'})).toBe('SUPPORTS');
+  });
+
+  it('counts the links that are not listed', () => {
+    const {component} = createComponent();
+    const listed = Array.from({length: 100}, (_, i) => rel({target: `t${i}`}));
+
+    expect(component.relationshipsNotShown(noteWith(listed, 725))).toBe(625);
+  });
+
+  it('counts nothing as hidden without a total', () => {
+    const {component} = createComponent();
+    const listed = [rel({target: 'a'}), rel({target: 'b'}), rel({target: 'c'})];
+
+    expect(component.relationshipsNotShown(noteWith(listed))).toBe(0);
+  });
+
+  it('has the four texts in both languages', () => {
+    type Texts = {projectDetail: {knowledge: Record<string, string>}};
+    const enText = (en as Texts).projectDetail.knowledge;
+    const deText = (de as Texts).projectDetail.knowledge;
+
+    expect(enText['linkOutgoing']).toBe('links to');
+    expect(enText['linkIncoming']).toBe('linked from');
+    expect(enText['linkBoth']).toBe('both ways');
+    expect(enText['relationshipsMore']).toBe('and {{count}} more');
+    expect(deText['linkOutgoing']).toBe('verweist auf');
+    expect(deText['linkIncoming']).toBe('verlinkt von');
+    expect(deText['linkBoth']).toBe('gegenseitig');
+    expect(deText['relationshipsMore']).toBe('und {{count}} weitere');
   });
 });
 
