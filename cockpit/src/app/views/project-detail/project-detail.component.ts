@@ -548,7 +548,13 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
                       <h4>{{ 'projectDetail.knowledge.relationships' | transloco }}</h4>
                       @for (rel of note.relationships; track rel.target) {
                         <div class="kb-rel-item">
-                          <span class="kb-rel-type">{{ relationshipLabel(rel) }}</span>
+                          <span class="kb-rel-type">
+                            @if (relationshipLabel(rel); as labelKey) {
+                              {{ labelKey | transloco }}
+                            } @else {
+                              {{ rel.type }}
+                            }
+                          </span>
                           <button class="kb-rel-link" (click)="openNote(rel.target)">
                             {{ rel.target_title || rel.target }}
                           </button>
@@ -4074,17 +4080,21 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
     });
   }
 
-  /** The badge of a linked note: its direction, or the link type from an older orchestrator. */
-  relationshipLabel(rel: KnowledgeRelationship): string {
+  /**
+   * The translation key of a linked note's badge, which the template pipes;
+   * null for an entry without a direction (an older orchestrator), whose badge
+   * is its link type.
+   */
+  relationshipLabel(rel: KnowledgeRelationship): string | null {
     switch (rel.direction) {
       case 'outgoing':
-        return this.transloco.translate('projectDetail.knowledge.linkOutgoing');
+        return 'projectDetail.knowledge.linkOutgoing';
       case 'incoming':
-        return this.transloco.translate('projectDetail.knowledge.linkIncoming');
+        return 'projectDetail.knowledge.linkIncoming';
       case 'both':
-        return this.transloco.translate('projectDetail.knowledge.linkBoth');
+        return 'projectDetail.knowledge.linkBoth';
       default:
-        return rel.type;
+        return null;
     }
   }
 

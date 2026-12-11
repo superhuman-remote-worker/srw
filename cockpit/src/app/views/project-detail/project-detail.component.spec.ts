@@ -412,10 +412,15 @@ describe('ProjectDetailPageComponent knowledge note links', () => {
     } as KnowledgeNoteDetail;
   }
 
-  it('labels a link by its direction', () => {
+  it('labels a link by its direction with a key the template translates', () => {
     const {component} = createComponent();
+    // The template pipes the key, so a language switch never shows a key
+    // asked for before its file has loaded.
+    const translate = vi.spyOn(
+      (component as unknown as {transloco: TranslocoService}).transloco,
+      'translate',
+    );
 
-    // The block's translation fake returns the key.
     expect(component.relationshipLabel(rel({direction: 'outgoing'}))).toBe(
       'projectDetail.knowledge.linkOutgoing',
     );
@@ -425,12 +430,14 @@ describe('ProjectDetailPageComponent knowledge note links', () => {
     expect(component.relationshipLabel(rel({direction: 'both'}))).toBe(
       'projectDetail.knowledge.linkBoth',
     );
+    expect(translate).not.toHaveBeenCalled();
   });
 
   it('falls back to the link type without a direction', () => {
     const {component} = createComponent();
 
-    expect(component.relationshipLabel({type: 'SUPPORTS', target: 'n2'})).toBe('SUPPORTS');
+    // No key: the template prints the link type itself.
+    expect(component.relationshipLabel({type: 'SUPPORTS', target: 'n2'})).toBeNull();
   });
 
   it('counts the links that are not listed', () => {
