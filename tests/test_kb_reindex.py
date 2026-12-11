@@ -1693,12 +1693,21 @@ class TestSkipAdvisoryText:
     def test_duplicate_part_comes_first_joined_by_one_space(self):
         assert _combined_advisory("dup.", "bad.") == "dup. bad."
 
-    def test_combined_text_is_cut_at_2000_characters(self):
-        duplicate = "d" * 1990
+    def test_a_long_duplicate_part_is_cut_so_the_malformed_part_stays_whole(self):
+        # The duplicate part can fill the whole 2000 characters on its own. The
+        # malformed part is short by construction, so it is the duplicate part
+        # that gives way: an advisory that drops the second kind of skip would
+        # hide those notes again.
+        duplicate = "d" * 2000
         malformed = _malformed_advisory(["knowledge/features/light_jobs.md"])
         text = _combined_advisory(duplicate, malformed)
         assert len(text) == 2000
-        assert text == (duplicate + " " + malformed)[:2000]
+        assert text.endswith(" " + malformed)
+        assert text.startswith("d" * (2000 - len(malformed) - 1))
+
+    def test_a_long_part_alone_is_cut_at_2000_characters(self):
+        assert len(_combined_advisory("d" * 2500, None)) == 2000
+        assert len(_combined_advisory(None, "m" * 2500)) == 2000
 
 
 class TestRebuildIsResumable:

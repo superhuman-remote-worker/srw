@@ -733,12 +733,16 @@ def _combined_advisory(
 
     Duplicate sentence first, then the malformed one, separated by one space;
     ``None`` when both are ``None``, so a clean run still clears a stale
-    advisory. Cut at 2000 characters like the duplicate text alone.
+    advisory. The whole text stays within 2000 characters, like the duplicate
+    text alone. When both parts are there and do not fit, the duplicate part
+    is the one that is cut: the malformed part is short by construction, and
+    losing it would hide those notes again.
     """
-    parts = [part for part in (duplicate, malformed) if part]
-    if not parts:
-        return None
-    return " ".join(parts)[:2000]
+    if duplicate and malformed:
+        room = max(0, 2000 - len(malformed) - 1)
+        return f"{duplicate[:room]} {malformed}"[:2000]
+    part = duplicate or malformed
+    return part[:2000] if part else None
 
 
 _kb_locks: Dict[uuid.UUID, asyncio.Lock] = {}
