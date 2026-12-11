@@ -208,6 +208,11 @@ def lint_kb(notes: List[Dict[str, str]]) -> LintReport:
     integrity, supersede-chain integrity, orphans, missing titles. The
     embedding-backed near-duplicate rule and the network dead-external-URL
     sweep are deferred to PR2 (they need `find_similar` / network access).
+
+    A note's links are its body links and the targets in its ``related:``
+    front matter, the same links the indexer stores; they count for dead
+    links and orphans alike. ``index.md`` / ``log.md`` contribute body links
+    only.
     """
     report = LintReport()
 
@@ -232,6 +237,19 @@ def lint_kb(notes: List[Dict[str, str]]) -> LintReport:
         if note_id:
             id_to_paths.setdefault(str(note_id), []).append(path)
             known_slugs.add(str(note_id))
+        out_links = _internal_link_targets(body)
+        # `related:` targets the body does not already name, so one target is
+        # reported once per note. Empty when the front matter is missing or
+        # does not parse; reserved files keep body links only.
+        related_links = (
+            []
+            if reserved
+            else [
+                t
+                for t in dict.fromkeys(frontmatter_link_targets(fm))
+                if t not in out_links
+            ]
+        )
         parsed.append(
             {
                 "path": path,
@@ -241,14 +259,15 @@ def lint_kb(notes: List[Dict[str, str]]) -> LintReport:
                 "body": body,
                 "parse_error": parse_error,
                 "id": note_id,
-                "out_links": _internal_link_targets(body),
+                "out_links": out_links,
+                "related_links": related_links,
             }
         )
 
     # Inbound-link index (resolvable links only) for orphan detection.
     inbound: Dict[str, int] = {}
     for p in parsed:
-        for target in p["out_links"]:
+        for target in p["out_links"] + p["related_links"]:
             if target in known_slugs:
                 inbound[target] = inbound.get(target, 0) + 1
 
@@ -262,6 +281,16 @@ def lint_kb(notes: List[Dict[str, str]]) -> LintReport:
                 report.findings.append(
                     Finding(
                         "dead-link", ERROR, path, f"link target '{target}' not found"
+                    )
+                )
+        for target in p["related_links"]:
+            if target not in known_slugs:
+                report.findings.append(
+                    Finding(
+                        "dead-link",
+                        ERROR,
+                        path,
+                        f"`related:` target '{target}' not found",
                     )
                 )
 
@@ -345,7 +374,7 @@ def lint_kb(notes: List[Dict[str, str]]) -> LintReport:
         # notes (index/moc) are never orphans.
         note_type = str(fm.get("type", "")).lower()
         if note_type not in _INDEX_TYPES:
-            has_out = any(t in known_slugs for t in p["out_links"])
+            has_out = any(t in known_slugs for t in p["out_links"] + p["related_links"])
             has_in = inbound.get(p["slug"], 0) > 0 or (
                 note_id and inbound.get(str(note_id), 0) > 0
             )
