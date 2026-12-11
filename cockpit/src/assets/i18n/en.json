@@ -1603,6 +1603,26 @@
         "modelMaximum": "Model maximum"
       },
       "deleteConfirm": "Delete \"{{label}}\" from the catalog?",
+      "edit": {
+        "title": "Edit model",
+        "openLabel": "Edit {{label}}",
+        "modelId": "Model ID",
+        "provider": "Provider",
+        "identityHint": "These stay as they are: sessions, jobs and defaults name the model by its ID. To change either, add the model again.",
+        "displayLabel": "Display label",
+        "servedModelId": "Served model id",
+        "servedModelIdHint": "The name sent to the provider, when it differs from the model ID. The model ID must then be this name plus a suffix, e.g. claude-opus-5-5-api.",
+        "servedModelIdEmpty": "Leave empty to send the model ID",
+        "capabilities": "Capabilities",
+        "capabilitiesHint": "Search, fetch, live voice and image generation come with adapter settings: add such a model as a new row.",
+        "capabilitiesLocked": "A search, fetch, live-voice or image model keeps its capabilities: add the model again to change them.",
+        "family": "Family",
+        "contextWindow": "Context window (optional)",
+        "familyDefaultPlaceholder": "Family default: {{tokens}}",
+        "noCapability": "Select at least one capability.",
+        "invalidContextWindow": "Enter a token count such as 200k or 200000, or leave the field empty for the family default.",
+        "saveFailed": "The model could not be saved."
+      },
       "access": {
         "title": "Who can use it",
         "intro": "Who may pick {{label}} and run on it. Administrators always may.",

@@ -1603,6 +1603,26 @@
         "modelMaximum": "Modell-Maximum"
       },
       "deleteConfirm": "„{{label}}“ aus dem Katalog löschen?",
+      "edit": {
+        "title": "Modell bearbeiten",
+        "openLabel": "{{label}} bearbeiten",
+        "modelId": "Modell-ID",
+        "provider": "Anbieter",
+        "identityHint": "Beides bleibt, wie es ist: Sitzungen, Jobs und Standards nennen das Modell bei seiner ID. Um eines davon zu ändern, fügen Sie das Modell neu hinzu.",
+        "displayLabel": "Anzeigename",
+        "servedModelId": "Gesendete Modell-ID",
+        "servedModelIdHint": "Der Name, der an den Anbieter geht, wenn er von der Modell-ID abweicht. Die Modell-ID muss dann dieser Name plus ein Suffix sein, z. B. claude-opus-5-5-api.",
+        "servedModelIdEmpty": "Leer lassen, um die Modell-ID zu senden",
+        "capabilities": "Capabilities",
+        "capabilitiesHint": "Search, Fetch, Live Voice und Bildgenerierung bringen Adapter-Einstellungen mit: Fügen Sie ein solches Modell als neue Zeile hinzu.",
+        "capabilitiesLocked": "Ein Search-, Fetch-, Live-Voice- oder Bildmodell behält seine Capabilities: Fügen Sie das Modell neu hinzu, um sie zu ändern.",
+        "family": "Familie",
+        "contextWindow": "Kontextfenster (optional)",
+        "familyDefaultPlaceholder": "Familienstandard: {{tokens}}",
+        "noCapability": "Wählen Sie mindestens eine Capability.",
+        "invalidContextWindow": "Geben Sie eine Tokenzahl wie 200k oder 200000 ein, oder lassen Sie das Feld für den Familienstandard leer.",
+        "saveFailed": "Das Modell konnte nicht gespeichert werden."
+      },
       "access": {
         "title": "Wer es nutzen darf",
         "intro": "Wer {{label}} wählen und damit arbeiten darf. Administratorinnen und Administratoren dürfen es immer.",

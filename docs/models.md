@@ -161,6 +161,28 @@ An administrator can do the same after login. The model pages are under
 When all four have a default, the readiness check passes and new sessions and
 jobs start.
 
+### Editing a model
+
+**Edit** on a row of the **Catalog** tab changes the model's display label,
+served model id, capabilities, family, context window, and the voice of a
+text-to-speech or live-voice model. It offers only the fields that apply: a
+search, fetch or live-voice model has no served model id, and a search, fetch,
+live-voice or image-generation model has no family or context window. Save
+sends only the fields you changed, so an untouched dialog changes nothing.
+Through the API, the same change is `PATCH /api/admin/providers/models/{id}`
+with those fields.
+
+- The model ID and the provider stay as they are, because sessions, jobs and
+  defaults name the model by its ID. To change either, add the model again and
+  delete the old row.
+- A search, fetch, live-voice or image-generation model keeps its
+  capabilities, and no other model can gain one of them by an edit: those
+  capabilities come with adapter settings that only **Add model** asks for.
+- Pricing, API shape, colour, who can use the model, and **Enabled** keep their
+  own controls in the row.
+- On a row that Helm manages with `reconcile: true`, the Cockpit asks first: the
+  next `helm upgrade` sets the row back to its Helm values.
+
 ## Changing the chat model
 
 - Add another chat row: a `systemModels` entry, or **Add model** on the Catalog
