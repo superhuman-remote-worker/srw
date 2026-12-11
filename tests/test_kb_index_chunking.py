@@ -21,7 +21,7 @@ import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -1296,6 +1296,20 @@ class TestGetRelatedNotes:
         store, mock_db, _ = _make_store()
         mock_db.fetch.return_value = []
         assert await store.get_related_notes(uuid.uuid4(), "x") == []
+
+
+class TestWalkRelatedNotes:
+    @pytest.mark.asyncio
+    async def test_delegates_to_the_walk(self):
+        store, mock_db, _ = _make_store()
+        kb = uuid.uuid4()
+        with patch(
+            "shared.runtime.services.knowledge_store.walk_related",
+            new=AsyncMock(return_value="walked"),
+        ) as walk:
+            out = await store.walk_related_notes(kb, "note-a", max_hops=2, limit=7)
+        assert out == "walked"
+        walk.assert_awaited_once_with(mock_db, kb, "note-a", max_hops=2, limit=7)
 
 
 # =============================================================================

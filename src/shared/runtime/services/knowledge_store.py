@@ -50,6 +50,7 @@ from shared.runtime.core.context_entries import (
     UPDATED_ITEM_MARKER,
     knowledge_item_key,
 )
+from shared.runtime.services.knowledge_related import RelatedNotes, walk_related
 
 logger = logging.getLogger(__name__)
 
@@ -1804,6 +1805,25 @@ class KnowledgeStore:
             }
             for r in rows
         ]
+
+    async def walk_related_notes(
+        self,
+        kb_id: uuid.UUID,
+        note_id: str,
+        *,
+        max_hops: int = 1,
+        limit: int = 20,
+    ) -> RelatedNotes:
+        """The link neighbours of a note up to ``max_hops`` links away.
+
+        For native and datasource knowledge bases alike: both fill
+        ``knowledge_links`` through the reindexer. See
+        :func:`shared.runtime.services.knowledge_related.walk_related` for the
+        rules (which notes count, hubs, the order, the early stop).
+        """
+        return await walk_related(
+            self.db, kb_id, note_id, max_hops=max_hops, limit=limit
+        )
 
     async def get_gardening_health(
         self, kb_id: uuid.UUID, *, grace: timedelta = timedelta(days=14)
