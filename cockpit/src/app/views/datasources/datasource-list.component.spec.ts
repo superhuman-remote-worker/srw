@@ -262,12 +262,12 @@ describe('DatasourceListComponent OKF Knowledge Base support', () => {
       last_error: null,
       advisory:
         '  1 note(s) skipped — invalid front matter: knowledge/a.md. ' +
-        'Fix the YAML front matter of these files; kb_lint names the error.  ',
+        'Fix the YAML front matter of these files.  ',
     };
 
     expect(component.indexAdvisory(status)).toBe(
       '1 note(s) skipped — invalid front matter: knowledge/a.md. ' +
-        'Fix the YAML front matter of these files; kb_lint names the error.',
+        'Fix the YAML front matter of these files.',
     );
     // An older orchestrator sends no field; a clean run sends null or blank.
     expect(component.indexAdvisory({...status, advisory: undefined})).toBeNull();

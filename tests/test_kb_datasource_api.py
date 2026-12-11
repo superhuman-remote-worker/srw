@@ -248,7 +248,7 @@ def test_index_status_payload_carries_the_advisory():
     # empty search showed it.
     advisory = (
         "1 note(s) skipped — invalid front matter: knowledge/a.md. "
-        "Fix the YAML front matter of these files; kb_lint names the error."
+        "Fix the YAML front matter of these files."
     )
     watermark = KbWatermark(
         kb_id=UUID("11111111-2222-3333-4444-555555555555"),

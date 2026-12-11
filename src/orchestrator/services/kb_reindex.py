@@ -712,8 +712,10 @@ def _malformed_advisory(paths: List[str]) -> Optional[str]:
 
     ``paths`` are repository-relative, in the order the sweep skipped them.
     Only the first few are named and no parse reasons are given: the advisory
-    is shown to a model on empty searches and must stay short, and ``kb_lint``
-    names each error. ``None`` when nothing was skipped.
+    is shown to a model on empty searches and must stay short. ``kb_lint``
+    names the error only when it lints the files themselves (a checkout,
+    with ``path``); the index it lints otherwise does not hold these notes.
+    ``None`` when nothing was skipped.
     """
     if not paths:
         return None
@@ -722,7 +724,7 @@ def _malformed_advisory(paths: List[str]) -> Optional[str]:
     more = f" +{rest} more" if rest > 0 else ""
     return (
         f"{len(paths)} note(s) skipped — invalid front matter: {named}{more}. "
-        "Fix the YAML front matter of these files; kb_lint names the error."
+        "Fix the YAML front matter of these files."
     )
 
 

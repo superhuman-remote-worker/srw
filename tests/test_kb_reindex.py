@@ -1480,7 +1480,7 @@ class TestReindexKbIncremental:
         assert kwargs["status"] == "ready"
         assert kwargs["advisory"] == (
             f"1 note(s) skipped — invalid front matter: {bad}. "
-            "Fix the YAML front matter of these files; kb_lint names the error."
+            "Fix the YAML front matter of these files."
         )
 
     @pytest.mark.asyncio
@@ -1516,7 +1516,7 @@ class TestReindexKbIncremental:
             "7 note(s) skipped — invalid front matter: "
             + ", ".join(bad[:5])
             + " +2 more. "
-            "Fix the YAML front matter of these files; kb_lint names the error."
+            "Fix the YAML front matter of these files."
         )
         assert " +2 more." in advisory
         assert bad[5] not in advisory and bad[6] not in advisory
@@ -1564,7 +1564,7 @@ class TestReindexKbIncremental:
         )
         malformed_sentence = (
             f"1 note(s) skipped — invalid front matter: {bad}. "
-            "Fix the YAML front matter of these files; kb_lint names the error."
+            "Fix the YAML front matter of these files."
         )
         assert kwargs["advisory"].startswith(duplicate_sentence)
         assert kwargs["advisory"].endswith(malformed_sentence)
@@ -1653,7 +1653,7 @@ class TestReindexKbIncremental:
         assert result["upserted"] == 1
 
 
-_FIX_HINT = "Fix the YAML front matter of these files; kb_lint names the error."
+_FIX_HINT = "Fix the YAML front matter of these files."
 
 
 class TestSkipAdvisoryText:
