@@ -26,6 +26,8 @@ from orchestrator.services.kb_reindex import (
     FIRST_SWEEP_DELAY_SECONDS,
     SWEEP_TICK_SECONDS,
     KbRepoRef,
+    _combined_advisory,
+    _malformed_advisory,
     kb_reindex_sweeper_loop,
     kb_sweep_tick,
     knowledge_blob_map,
@@ -1442,6 +1444,133 @@ class TestReindexKbIncremental:
         assert store.upsert_watermark.await_args_list[-1].kwargs["advisory"] is None
 
     @pytest.mark.asyncio
+    async def test_malformed_note_is_named_in_advisory_and_kb_reaches_ready(self):
+        # A note whose front matter does not parse is skipped (lint's problem),
+        # but a reader of the KB must be told it is missing, not only the log.
+        kb = uuid.uuid4()
+        wm = KbWatermark(
+            kb_id=kb, indexed_commit="old", pipeline_version=CURRENT_VERSION
+        )
+        bad = "knowledge/features/light_jobs.md"
+        good = "knowledge/features/good.md"
+        gitea, store, svc = _make_deps(
+            head="headsha",
+            watermark=wm,
+            tree=[
+                {"path": bad, "type": "blob", "sha": "s1"},
+                {"path": good, "type": "blob", "sha": "s2"},
+            ],
+            contents={bad: "---\n: bad: [yaml\n---\nbody", good: _note_md("good")},
+        )
+
+        result = await reindex_kb(
+            gitea_client=gitea,
+            store=store,
+            embedding_service=svc,
+            kb_id=kb,
+            repo_name="r",
+        )
+
+        assert result["status"] == "completed"
+        assert result["errors"] == 0
+        assert result["skipped"] == 1
+        assert result["upserted"] == 1
+        assert store.upsert_kb_note.await_args[1]["path"] == good
+        kwargs = store.upsert_watermark.await_args_list[-1].kwargs
+        assert kwargs["status"] == "ready"
+        assert kwargs["advisory"] == (
+            f"1 note(s) skipped — invalid front matter: {bad}. "
+            "Fix the YAML front matter of these files; kb_lint names the error."
+        )
+
+    @pytest.mark.asyncio
+    async def test_many_malformed_notes_name_the_first_five_and_count_the_rest(
+        self,
+    ):
+        kb = uuid.uuid4()
+        wm = KbWatermark(
+            kb_id=kb, indexed_commit="old", pipeline_version=CURRENT_VERSION
+        )
+        bad = [f"knowledge/bad{i}.md" for i in range(1, 8)]
+        gitea, store, svc = _make_deps(
+            head="headsha",
+            watermark=wm,
+            tree=[{"path": p, "type": "blob", "sha": f"s{p}"} for p in bad],
+            contents={p: "---\n: bad: [yaml\n---\nbody" for p in bad},
+        )
+
+        result = await reindex_kb(
+            gitea_client=gitea,
+            store=store,
+            embedding_service=svc,
+            kb_id=kb,
+            repo_name="r",
+        )
+
+        assert result["status"] == "completed"
+        assert result["skipped"] == 7
+        kwargs = store.upsert_watermark.await_args_list[-1].kwargs
+        assert kwargs["status"] == "ready"
+        advisory = kwargs["advisory"]
+        assert advisory == (
+            "7 note(s) skipped — invalid front matter: "
+            + ", ".join(bad[:5])
+            + " +2 more. "
+            "Fix the YAML front matter of these files; kb_lint names the error."
+        )
+        assert " +2 more." in advisory
+        assert bad[5] not in advisory and bad[6] not in advisory
+
+    @pytest.mark.asyncio
+    async def test_duplicate_and_malformed_skips_share_one_advisory(self):
+        kb = uuid.uuid4()
+        wm = KbWatermark(
+            kb_id=kb, indexed_commit="old", pipeline_version=CURRENT_VERSION
+        )
+        holder = "knowledge/research/single_cluster_vm/README.md"
+        loser = "knowledge/research/kb_gardening/README.md"
+        bad = "knowledge/features/light_jobs.md"
+        gitea, store, svc = _make_deps(
+            head="headsha",
+            watermark=wm,
+            tree=[
+                {"path": holder, "type": "blob", "sha": "same"},
+                {"path": loser, "type": "blob", "sha": "new"},
+                {"path": bad, "type": "blob", "sha": "bad"},
+            ],
+            indexed={holder: "same"},
+            contents={loser: _note_md("README"), bad: "---\n: bad: [yaml\n---\nbody"},
+        )
+        store.upsert_kb_note.side_effect = _dup_exc("README")
+        store.find_note_id_owner.return_value = {"path": holder, "id": "README"}
+
+        result = await reindex_kb(
+            gitea_client=gitea,
+            store=store,
+            embedding_service=svc,
+            kb_id=kb,
+            repo_name="r",
+        )
+
+        assert result["status"] == "completed"
+        assert result["errors"] == 0
+        assert result["skipped_duplicates"] == 1
+        assert result["skipped"] == 1
+        kwargs = store.upsert_watermark.await_args_list[-1].kwargs
+        assert kwargs["status"] == "ready"
+        duplicate_sentence = (
+            f"1 note(s) skipped — duplicate note id: 'README' at {loser} "
+            f"(index holds {holder}). Give one file an explicit `id:` or run kb_lint."
+        )
+        malformed_sentence = (
+            f"1 note(s) skipped — invalid front matter: {bad}. "
+            "Fix the YAML front matter of these files; kb_lint names the error."
+        )
+        assert kwargs["advisory"].startswith(duplicate_sentence)
+        assert kwargs["advisory"].endswith(malformed_sentence)
+        assert kwargs["advisory"] == f"{duplicate_sentence} {malformed_sentence}"
+
+    @pytest.mark.asyncio
     async def test_history_rewrite_reconciles_directly_from_current_tree(self):
         """A force-push needs no ancestry walk: current path/blob truth wins."""
         kb = uuid.uuid4()
@@ -1522,6 +1651,54 @@ class TestReindexKbIncremental:
         )
         assert result["full"] is True
         assert result["upserted"] == 1
+
+
+_FIX_HINT = "Fix the YAML front matter of these files; kb_lint names the error."
+
+
+class TestSkipAdvisoryText:
+    """The watermark advisory: duplicate-id and malformed-front-matter skips."""
+
+    def test_no_malformed_paths_gives_none(self):
+        assert _malformed_advisory([]) is None
+
+    def test_malformed_paths_are_listed_in_order(self):
+        assert _malformed_advisory(["knowledge/b.md", "knowledge/a.md"]) == (
+            "2 note(s) skipped — invalid front matter: "
+            f"knowledge/b.md, knowledge/a.md. {_FIX_HINT}"
+        )
+
+    def test_exactly_five_malformed_paths_are_all_named(self):
+        paths = [f"knowledge/n{i}.md" for i in range(5)]
+        text = _malformed_advisory(paths)
+        assert text == (
+            f"5 note(s) skipped — invalid front matter: {', '.join(paths)}. {_FIX_HINT}"
+        )
+        assert "more" not in text
+
+    def test_a_sixth_malformed_path_is_counted_not_named(self):
+        paths = [f"knowledge/n{i}.md" for i in range(6)]
+        assert _malformed_advisory(paths) == (
+            f"6 note(s) skipped — invalid front matter: {', '.join(paths[:5])} "
+            f"+1 more. {_FIX_HINT}"
+        )
+
+    def test_both_parts_none_gives_none(self):
+        assert _combined_advisory(None, None) is None
+
+    def test_one_part_alone_is_returned_as_is(self):
+        assert _combined_advisory("dup.", None) == "dup."
+        assert _combined_advisory(None, "bad.") == "bad."
+
+    def test_duplicate_part_comes_first_joined_by_one_space(self):
+        assert _combined_advisory("dup.", "bad.") == "dup. bad."
+
+    def test_combined_text_is_cut_at_2000_characters(self):
+        duplicate = "d" * 1990
+        malformed = _malformed_advisory(["knowledge/features/light_jobs.md"])
+        text = _combined_advisory(duplicate, malformed)
+        assert len(text) == 2000
+        assert text == (duplicate + " " + malformed)[:2000]
 
 
 class TestRebuildIsResumable:

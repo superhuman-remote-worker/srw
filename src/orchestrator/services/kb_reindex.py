@@ -704,6 +704,43 @@ def _duplicate_advisory(
     return text[:2000]
 
 
+_MALFORMED_ADVISORY_NAMED = 5
+
+
+def _malformed_advisory(paths: List[str]) -> Optional[str]:
+    """Render the notes skipped for invalid front matter into advisory text.
+
+    ``paths`` are repository-relative, in the order the sweep skipped them.
+    Only the first few are named and no parse reasons are given: the advisory
+    is shown to a model on empty searches and must stay short, and ``kb_lint``
+    names each error. ``None`` when nothing was skipped.
+    """
+    if not paths:
+        return None
+    named = ", ".join(paths[:_MALFORMED_ADVISORY_NAMED])
+    rest = len(paths) - _MALFORMED_ADVISORY_NAMED
+    more = f" +{rest} more" if rest > 0 else ""
+    return (
+        f"{len(paths)} note(s) skipped — invalid front matter: {named}{more}. "
+        "Fix the YAML front matter of these files; kb_lint names the error."
+    )
+
+
+def _combined_advisory(
+    duplicate: Optional[str], malformed: Optional[str]
+) -> Optional[str]:
+    """Join the duplicate-id and malformed-front-matter parts for the watermark.
+
+    Duplicate sentence first, then the malformed one, separated by one space;
+    ``None`` when both are ``None``, so a clean run still clears a stale
+    advisory. Cut at 2000 characters like the duplicate text alone.
+    """
+    parts = [part for part in (duplicate, malformed) if part]
+    if not parts:
+        return None
+    return " ".join(parts)[:2000]
+
+
 _kb_locks: Dict[uuid.UUID, asyncio.Lock] = {}
 
 
@@ -1351,7 +1388,10 @@ async def _reindex_snapshot(
             source_head=head,
             status="ready",
             last_error=None,
-            advisory=_duplicate_advisory(skipped_duplicates),
+            advisory=_combined_advisory(
+                _duplicate_advisory(skipped_duplicates),
+                _malformed_advisory(invalid_paths),
+            ),
         )
         status = "completed"
     else:
