@@ -378,6 +378,13 @@ jobs:
         #   (X-CLIP, GLM4, Perceiver, Transformer-XL, megatron_gpt2, SEW/SEW-D/HuBERT
         #   convert_config). Same threat model — we don't convert or load attacker-
         #   supplied checkpoints, and no fix versions are listed upstream.
+        # PYSEC-2026-4403..4406 (orjson): published 2026-12-10 with no fixed release;
+        #   3.13.0 is the newest, and 4403 covers every release since 2.0.10, so no
+        #   pin clears them. Our code never imports orjson. langsmith uses it only to
+        #   serialize traces, and no deployment configures LangSmith tracing;
+        #   langgraph-checkpoint-postgres imports it only in its PostgresStore, which
+        #   we do not use (the checkpointer does not touch it). Drop these four once
+        #   orjson ships a fix.
         run: >-
           python scripts/retry_pip_audit.py -- pip-audit --desc
           --ignore-vuln CVE-2026-4539
@@ -413,6 +420,10 @@ jobs:
           --ignore-vuln PYSEC-2025-216
           --ignore-vuln PYSEC-2025-217
           --ignore-vuln PYSEC-2025-218
+          --ignore-vuln PYSEC-2026-4403
+          --ignore-vuln PYSEC-2026-4404
+          --ignore-vuln PYSEC-2026-4405
+          --ignore-vuln PYSEC-2026-4406
       - name: Audit npm dependencies
         working-directory: cockpit
         # lodash-es 4.17.23 is the latest release; no fix available.
