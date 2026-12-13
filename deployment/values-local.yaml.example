@@ -2,8 +2,10 @@
 # Local development overlay — TEMPLATE
 # =============================================================================
 # This file is committed to git. Copy it to `values-local.yaml` (gitignored)
-# and paste your OpenRouter API key into `llm.seed` (end of file) before
-# installing. That one key covers every model SRW needs; see docs/models.md.
+# and set up the models in `llm.seed` (end of file) before installing. The
+# quickest way is to paste an OpenRouter API key: that one key covers every
+# model SRW needs. OpenRouter is optional: the same block shows your own
+# model server instead; see docs/models.md.
 #
 #   cp deployment/values-local.yaml.example deployment/values-local.yaml
 #   $EDITOR deployment/values-local.yaml   # llm.seed.systemApiKeys.openrouter.value
@@ -627,11 +629,13 @@ llm:
     researchProviderWaitSeconds: 900
 
     # -------------------------------------------------------------------------
-    # Models: one OpenRouter key (https://openrouter.ai/keys). Jobs and
-    # sessions are refused until four capabilities each have a model and a
-    # default: chat, auxiliary, embedding (must return 4096-dim vectors) and
-    # rerank. This block seeds all four through the one key. docs/models.md
-    # explains the roles and the alternatives.
+    # Models. Jobs and sessions are refused until four capabilities each have
+    # a model and a default: chat, auxiliary, embedding (must return 4096-dim
+    # vectors) and rerank. This block seeds all four through one OpenRouter
+    # key (https://openrouter.ai/keys), which is the quickest start.
+    # OpenRouter is not required: the end of this block shows your own model
+    # server serving all four, and docs/models.md explains the roles and the
+    # alternatives.
     #
     # The key sits inline (dev mode, secrets.create: true above): it is
     # rendered into a dedicated Secret only the seed Job reads, then encrypted
@@ -683,12 +687,20 @@ llm:
     #     id: "claude-sonnet-5-5"
     #     capabilities: [chat, auxiliary]
     #
-    # A self-hosted OpenAI-compatible server instead of OpenRouter, e.g. vLLM
-    # serving Qwen3 Embedding 8B and Qwen3 Reranker 8B:
+    # Your own OpenAI-compatible server instead of OpenRouter, with no cloud
+    # provider at all: e.g. vLLM serving a chat model, Qwen3 Embedding 8B and
+    # Qwen3 Reranker 8B. Leave the OpenRouter key above empty and remove the
+    # systemModels and defaults that use it. With one model per capability,
+    # SRW pins the defaults itself. Declare one endpoint per server when each
+    # model runs in its own.
     # systemEndpoints:
-    #   - label: "Local Qwen"
+    #   - label: "Local models"
     #     baseUrl: "http://vllm.ai.svc.cluster.local:8000/v1"
     #     models:
+    #       - id: "RedHatAI/gemma-4-31B-it-FP8-Dynamic"
+    #         family: "gemma"
+    #         contextWindow: 128000
+    #         capabilities: [chat, auxiliary]
     #       - id: "Qwen/Qwen3-Embedding-8B"
     #         capability: embedding
     #       - id: "Qwen/Qwen3-Reranker-8B"

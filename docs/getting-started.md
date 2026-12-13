@@ -121,9 +121,11 @@ every value it sets, upgrades and VM workspaces.
 
 SRW needs models for four capabilities before it accepts jobs and sessions:
 **chat**, **embedding** (4096-dimensional vectors), **auxiliary** (memory
-extraction, curation and titles) and **rerank** (memory recall ordering). One
-OpenRouter API key can supply all four. [Models](models.md) lists suitable
-models and other providers.
+extraction, curation and titles) and **rerank** (memory recall ordering). They
+can come from your own OpenAI-compatible server or from a provider of your
+choice; no particular provider is required. The quickest start is one
+OpenRouter API key, which can supply all four. [Models](models.md) lists
+suitable models, other providers and a fully self-hosted setup.
 
 With an OpenRouter key, SRW can be ready at the first login: in the form, open
 **Preconfigure model access**, tick **Preconfigure providers or an endpoint**

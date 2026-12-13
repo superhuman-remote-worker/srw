@@ -1,6 +1,6 @@
 ---
 title: Models
-description: The four model roles SRW needs before jobs and sessions can start, why embeddings must be 4096-dimensional, and the one-key OpenRouter setup.
+description: The four model roles SRW needs before jobs and sessions can start, why embeddings must be 4096-dimensional, the one-key OpenRouter setup and a fully self-hosted one.
 ---
 
 # Models
@@ -10,6 +10,10 @@ model, the provider or endpoint that serves it, and the roles (capabilities) it
 fills. Until four roles each have an enabled model and a default, SRW refuses
 to create jobs and sessions: `POST /api/jobs` and `POST /api/persistent/threads`
 answer `503` with `system_not_ready`, and the Cockpit shows what is missing.
+
+No particular provider is required. Every role can be served by your own
+OpenAI-compatible server, so SRW can run without any cloud model provider (see
+[Fully self-hosted models](#fully-self-hosted-models)).
 
 The shortest way to satisfy all four is one [OpenRouter](https://openrouter.ai)
 API key. The local development overlay ships with that setup. You only paste the
@@ -351,6 +355,35 @@ Usage counts input read from the cache separately, at the provider's cached
 price. A cache write is counted as ordinary input. For Claude, a write costs
 1.25 times the input price, so the cost SRW shows for Claude is slightly lower
 than the provider's bill.
+
+## Fully self-hosted models
+
+OpenRouter is a convenience, not a requirement. Your own OpenAI-compatible
+server can fill all four roles, and SRW then calls no cloud model provider.
+One example is vLLM serving a chat model with tool calling, Qwen3 Embedding 8B
+and Qwen3 Reranker 8B:
+
+```yaml
+llm:
+  seed:
+    enabled: true
+    systemEndpoints:
+      - label: "Local models"
+        baseUrl: "http://vllm.ai.svc.cluster.local:8000/v1"
+        models:
+          - id: "RedHatAI/gemma-4-31B-it-FP8-Dynamic"
+            family: "gemma"
+            contextWindow: 128000
+            capabilities: [chat, auxiliary]
+          - id: "Qwen/Qwen3-Embedding-8B"
+            capability: embedding
+          - id: "Qwen/Qwen3-Reranker-8B"
+            capability: rerank
+```
+
+With one model per role, SRW pins the four defaults itself. When each model
+runs in its own server, declare one endpoint per server. The next section
+covers what the embedding and rerank servers must do.
 
 ## Self-hosted embedding and rerank
 

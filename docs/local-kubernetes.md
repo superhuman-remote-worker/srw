@@ -79,12 +79,14 @@ cp deployment/values-local.yaml.example deployment/values-local.yaml
 $EDITOR deployment/values-local.yaml
 ```
 
-Paste an [OpenRouter](https://openrouter.ai/keys) API key into
-`llm.seed.systemApiKeys.openrouter.value` near the end of the file. The file
-already declares a chat model, the Qwen3 embedding and reranker models, and
-their defaults on that key, which is everything SRW needs before it accepts
-sessions and jobs. [Models](models.md) explains the roles and how to use other
-providers. A key left empty is skipped: paste it later and run the upgrade
+The quickest way to get models is an [OpenRouter](https://openrouter.ai/keys)
+API key: paste it into `llm.seed.systemApiKeys.openrouter.value` near the end
+of the file. The file already declares a chat model, the Qwen3 embedding and
+reranker models, and their defaults on that key, which is everything SRW needs
+before it accepts sessions and jobs. OpenRouter is optional: the same block
+shows your own model server instead, and [Models](models.md) explains the
+roles, other providers and a fully self-hosted setup. A key left empty is
+skipped: paste it later and run the upgrade
 command from [Daily lifecycle](#daily-lifecycle). A Tavily key under `secrets.values` is optional and enables the
 corresponding web-search tools.
 
@@ -291,7 +293,7 @@ runtime startup, and WebSocket connection. Send a short prompt and confirm a
 streamed reply.
 
 If session creation reports that the system is not ready, the model setup is
-incomplete: usually the OpenRouter key was empty at install. The platform path
+incomplete: usually the model provider key was empty at install. The platform path
 can also be healthy while the reply reports an invalid provider key. In both
 cases, correct the key in `deployment/values-local.yaml` and run the upgrade
 command below. The local file marks the key `reconcile: true`, so the upgrade

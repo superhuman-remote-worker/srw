@@ -342,9 +342,11 @@ see [Secret schema](#secret-schema). No test accounts are created.
 After install, follow the printed `NOTES.txt` to back up the encryption key.
 
 Jobs and sessions are refused until chat, auxiliary, embedding (4096-dim) and
-rerank models are configured. One OpenRouter API key covers all four: seed it
-with `llm.seed` or add it under **Settings → Administration → Models** after
-login. See [Models](../docs/models.md).
+rerank models are configured. No particular provider is required: your own
+OpenAI-compatible server can serve all four. The quickest start is one
+OpenRouter API key, which also covers all four: seed it with `llm.seed` or add
+it under **Settings → Administration → Models** after login. See
+[Models](../docs/models.md).
 
 ---
 
@@ -481,7 +483,8 @@ Edit at minimum:
 - `databases.{postgres,vector}.externalHost` / `externalDb` → your managed
   Postgres and pgvector (user and password come from the Secret);
   `databases.keycloak.externalUrl` only with the bundled Keycloak
-- `llm.seed` → the Secret holding your OpenRouter key (or set
+- `llm.seed` → the Secret holding your model provider key, for example
+  OpenRouter, or your own model server under `systemEndpoints` (or set
   `llm.seed.enabled: false` and add models in Settings → Administration →
   Models)
 - `keycloak.externalIssuerUrl` → your IdP issuer URL

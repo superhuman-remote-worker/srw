@@ -37,7 +37,8 @@ complete. It needs:
 `missing_capabilities`, `missing_defaults`, `missing_expert_defaults`). Add
 what is missing under **Settings → Administration → Models**, as described in
 [Get started](getting-started.md#1-add-models). One OpenRouter key can supply
-all four capabilities; see [Models](models.md).
+all four capabilities, and so can your own model server; see
+[Models](models.md).
 
 **Also check the embedding size.** SRW stores embeddings as 4096-dimensional
 vectors, and the readiness check does not test the size. An embedding model

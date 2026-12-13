@@ -102,9 +102,14 @@ k3s, or a cluster you already have.
    the install and the first login, then adding models and running a first
    session and job.
 
-A single k3s node needs at least **8 vCPU and 16 GiB RAM**. You also need an
-[OpenRouter](https://openrouter.ai/keys) API key: that one key covers the
-chat, embedding and rerank models SRW requires (see [Models](docs/models.md)).
+A single k3s node needs at least **8 vCPU and 16 GiB RAM**.
+
+SRW also needs a chat model, an embedding model and a rerank model. Serve them
+yourself from any OpenAI-compatible server, or use a provider of your choice.
+No cloud provider is required. An [OpenRouter](https://openrouter.ai/keys) API
+key is only the quickest way to start, because that one key covers all three.
+[Models](docs/models.md) lists what each model must do and shows a fully
+self-hosted setup.
 
 ### Run from a clone on k3d
 
@@ -113,8 +118,9 @@ To develop SRW or evaluate changes to it, run the same chart on a single-node
 
 You need a Linux host with at least **8 vCPU and 16 GiB RAM**, plus Docker,
 `kubectl`, Helm 3.12+, k3d, OpenSSL, and an SSH client. The default multi-host
-local profile also needs `mkcert`; the single-origin profile does not. Bring
-the same OpenRouter key. See the
+local profile also needs `mkcert`; the single-origin profile does not. For the
+models, an OpenRouter key is the quickest start and your own model server
+works as well. See the
 [complete local prerequisites](docs/local-kubernetes.md#prerequisites)
 before starting.
 
@@ -122,9 +128,11 @@ before starting.
 git clone https://github.com/superhuman-remote-worker/srw.git
 cd srw
 
-# Paste your OpenRouter key into llm.seed.systemApiKeys.openrouter.value.
-# The file already seeds a chat model, the Qwen embedding and reranker, and
-# their defaults from that key (docs/models.md covers other providers).
+# Quickest start: paste an OpenRouter key into
+# llm.seed.systemApiKeys.openrouter.value. The file already seeds a chat model,
+# the Qwen embedding and reranker, and their defaults from that key.
+# OpenRouter is optional: the same block shows a self-hosted model server, and
+# docs/models.md covers that and other providers.
 cp deployment/values-local.yaml.example deployment/values-local.yaml
 $EDITOR deployment/values-local.yaml
 
