@@ -1,6 +1,6 @@
 # Superhuman Remote Worker
 
-**A complete agent platform — Under your control**
+**Self-hosted AI agents on your own Kubernetes, with the models you choose.**
 
 [![Main CI](https://github.com/superhuman-remote-worker/srw/actions/workflows/main.yml/badge.svg)](https://github.com/superhuman-remote-worker/srw/actions/workflows/main.yml)
 [![Latest tag](https://img.shields.io/github/v/tag/superhuman-remote-worker/srw?label=release)](https://github.com/superhuman-remote-worker/srw/tags)
@@ -14,17 +14,22 @@
 
 [![SRW — A complete agent platform, under your control. Travertine banner with a three-pillar Roman temple.](docs/assets/readme-hero.png)](https://superhuman-remote-worker.com/)
 
-Superhuman Remote Worker (SRW) is an open-source, self-hosted agent platform
-for interactive assistance and autonomous work, under the Apache License 2.0.
-Choose your models, tools and infrastructure, then combine three reusable
-building blocks to create agents that research, create and automate:
+Superhuman Remote Worker (SRW) runs AI agents on your own Kubernetes cluster.
+You talk to an agent in a live session, or hand it a job and let it work
+unattended. Anything that needs a shell runs in a separate pod or VM, one per
+job or session, and an agent gets scoped access to the repositories, databases
+and folders you connect. SRW works with hosted model providers and with any
+OpenAI-compatible server, including one you run yourself. It is open source
+under the Apache License 2.0.
 
-- an **expert** — the harness image and its private settings. The included SRW
+You build an agent from three reusable parts:
+
+- an **expert**: the harness image and its private settings. The included SRW
   harness supplies configurable prompts, models and tools;
-- a **workspace** — where the work happens: none, files in your object store, a
-  throwaway pod, or a VM with its own kernel;
-- a **connector** — what it can reach: a repository, a database, a cloud folder,
-  a mailbox, an MCP server. A knowledge base is a connector too.
+- a **workspace**: where the work happens. It can be nothing at all, files in
+  your object store, a throwaway pod, or a VM with its own kernel;
+- a **connector**: what it can reach, such as a repository, a database, a cloud
+  folder, a mailbox or an MCP server. A knowledge base is a connector too.
 
 A job brings an expert, a workspace and connectors together. The SRW
 orchestrator deploys and manages the work, coordinates execution, and returns
