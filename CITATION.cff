@@ -1,0 +1,17 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+type: software
+title: "Superhuman Remote Worker (SRW)"
+abstract: >-
+  An open-source, self-hosted agent platform for interactive assistance and
+  autonomous work.
+authors:
+  - family-names: Hall
+    given-names: Niklas
+repository-code: "https://github.com/superhuman-remote-worker/srw"
+url: "https://superhuman-remote-worker.com/"
+license: Apache-2.0
+keywords:
+  - ai-agents
+  - self-hosted
+  - kubernetes
