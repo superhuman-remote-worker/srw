@@ -740,6 +740,7 @@ def _resolved_llm(base: str, role: str, model: str, **override) -> dict:
         ("gemini-4-carbon", 1.0, "medium"),
         ("gemini-4-neon", 1.0, "high"),
         ("gpt-6.2-sol", 1.0, "medium"),
+        ("gpt-6.3-astra", 1.0, "medium"),
         ("RedHatAI/gemma-4-31B-it-FP8-Dynamic", 0.3, "high"),
         ("deepseek-v4.1-flash", 0.0, "high"),
         # A family that sets no level: the base's fallback stays.

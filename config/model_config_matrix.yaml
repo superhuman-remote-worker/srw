@@ -1315,6 +1315,48 @@ gpt-6.2:
     max_output_tokens: 128000
     image_tokens: { mode: openai_patches, patch_px: 32, budget: 10000, flat: 3000 }
 
+# GPT-6.3 Astra (2026-12-11), OpenAI's flagship after 6.2 Astra. One API model,
+# `gpt-6.3-astra`; the models index lists no other 6.3 tier.
+#   https://developers.openai.com/api/docs/models/gpt-6.3-astra
+# The model page gives the 6.2 contract on everything this matrix carries:
+# 1.05M context, 922K max input, 128K max output, effort low, medium, high,
+# xhigh and max (`none` and `minimal` not listed). The "Using GPT-6.3" guide
+# says to switch `model` from gpt-6.2-astra and "keep most other API settings,
+# tools, and reasoning effort the same", so the row copies gpt-6.2's: medium
+# default, Responses on every endpoint (_RESPONSES_ONLY_FAMILIES in loader.py),
+# no temperature / top_p on the wire, the 6.1 Sol prompts.
+#   https://developers.openai.com/api/docs/guides/latest-model
+# Its own family rather than a gpt-6.2 alias: it is a new generation, and it
+# adds audio input, which 6.2 lacks. SRW sends a model text and images only,
+# so `multimodal: true` keeps meaning image input here.
+# Not used: persistent reasoning (`reasoning.experimental.persistent`, beta,
+# up to 24 h on one task, effort left unset) and the hosted `video_read` tool.
+# Pro mode (`reasoning.mode: pro`) is gone on 6.3; SRW never sent it.
+# family_of() matches only the astra tier: another 6.3 id stays on gpt-6
+# until its own page is read.
+gpt-6.3:
+  reasoning: { method: effort_enum, delivery: native, default: medium, options: [low, medium, high, xhigh, max] }
+  prompts:
+    systemprompt: systemprompt_gpt_6_1_sol.txt
+    systemprompt_interactive: systemprompt_interactive_gpt_6_1_sol.txt
+    persona: persona_gpt_6_1_sol.txt
+    summarization: summarization_prompt_gpt_5.txt
+    memory_extraction: memory_extraction_prompt_gpt_5.txt
+    curation: curation_prompt_gpt_5.txt
+  guardrails:
+    file: gpt_6.yaml
+  settings:
+    compaction: { strategy: native, recipe: codex }  # the model summarizes itself with Codex's prompt (compaction WP6)
+    shell_mode: persistent
+    structured_output_method: json_schema
+    reasoning_level: medium
+    temperature: 1.0  # Internal compatibility value; never sent on the wire.
+    multimodal: true  # text + image (the model also takes audio; SRW sends none)
+    parallel_tool_calls: true
+    model_max_context_tokens: 1050000  # 80% compaction = 840K, below 922K max input.
+    max_output_tokens: 128000
+    image_tokens: { mode: openai_patches, patch_px: 32, budget: 10000, flat: 3000 }
+
 codex:
   reasoning: { method: effort_enum, delivery: native, default: high, options: [low, medium, high] }
   prompts:

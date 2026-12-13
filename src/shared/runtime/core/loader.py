@@ -4374,7 +4374,7 @@ def _should_use_reasoning_summary(model: str) -> bool:
 # whose sampling controls must be omitted, on EVERY endpoint rather than only
 # on OpenAI's own. The openai and codex factories run them on Responses; no
 # factory sends them temperature, top_p or top_k, even from a session override.
-_RESPONSES_ONLY_FAMILIES = frozenset({"gpt-6.1-sol", "gpt-6.2"})
+_RESPONSES_ONLY_FAMILIES = frozenset({"gpt-6.1-sol", "gpt-6.2", "gpt-6.3"})
 
 
 def _is_responses_only(model: str) -> bool:
@@ -5038,7 +5038,7 @@ def _create_openai_llm(
     extra_body: dict = {}
     wire_model = wire_model_name(config)
     # Which wire API this client speaks. Chat Completions everywhere except:
-    #  - GPT-6.1 Sol and GPT-6.2 (_RESPONSES_ONLY_FAMILIES), on any endpoint:
+    #  - GPT-6.1 Sol, 6.2 and 6.3 (_RESPONSES_ONLY_FAMILIES), on any endpoint:
     #    they need Responses for tool calls, including when no effort is
     #    injected and the provider's default reasoning applies.
     #  - OpenAI's own reasoning models (o-series, gpt-5*, gpt-6*) on OpenAI's

@@ -353,6 +353,10 @@ def family_of(model_id: str, default: str = "default") -> str:
     # Only those two tiers: another 6.2 id stays on gpt-6 until it is read.
     if re.match(r"gpt-6\.2-(?:astra|sol)(?:$|[-:])", name):
         return "gpt-6.2"
+    # 6.3 Astra has its own family (6.2's contract plus audio input). Only
+    # that tier: another 6.3 id stays on gpt-6 until its page is read.
+    if re.match(r"gpt-6\.3-astra(?:$|[-:])", name):
+        return "gpt-6.3"
     # GPT-6 (Astra) — a single flagship row today, no tier suffixes. Must sit
     # below the codex checks (which now also cover a future gpt-6 codex
     # variant) so the two resolvers agree; family_matcher.detect_family orders

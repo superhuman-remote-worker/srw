@@ -239,6 +239,8 @@ export function detectModelFamily(model: string): string {
   if (/^gpt-6\.1-sol(?:$|[-:])/.test(name)) return 'gpt-6.1-sol';
   // GPT-6.2 Astra and Sol share one family; only those two tiers, as on the server.
   if (/^gpt-6\.2-(?:astra|sol)(?:$|[-:])/.test(name)) return 'gpt-6.2';
+  // GPT-6.3 Astra; only that tier, as on the server.
+  if (/^gpt-6\.3-astra(?:$|[-:])/.test(name)) return 'gpt-6.3';
   // GPT-6 (Astra). Mirrors family_of() in src/shared/runtime/core/model_registry.py:
   // below the codex checks, above the gpt-5 prefixes.
   if (name.startsWith('gpt-6')) return 'gpt-6';
