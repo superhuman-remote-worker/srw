@@ -63,6 +63,8 @@ the site; edit it on GitHub and the site follows.
 
 - [Versioning and upgrades](versioning.md) — release versions and how to
   upgrade an installation.
+- [Roadmap](roadmap.md) — what comes next, what comes later and what is only
+  an idea.
 - [Security model](security-model.md) — trust assumptions, isolation choices,
   workspace networks, limitations and deployment guidance.
 - [Troubleshooting](troubleshooting.md) — symptoms, causes and fixes.

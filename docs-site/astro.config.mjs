@@ -104,6 +104,7 @@ export default defineConfig({
 							link: `${REPO_URL}/releases`,
 							attrs: { target: '_blank', rel: 'noopener' },
 						},
+						'roadmap',
 						'security-model',
 						'troubleshooting',
 					],

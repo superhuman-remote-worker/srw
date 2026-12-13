@@ -300,6 +300,7 @@ vulnerabilities privately according to [SECURITY.md](SECURITY.md).
 | Work from a terminal or a pipeline | [srw CLI](docs/cli.md) |
 | Try the v1alpha1 resource configuration contract | [Manifest examples and preview](examples/manifests/README.md) |
 | Connect to a session workspace over SSH | [SSH access](ssh-access.md) |
+| See where the work is heading | [Roadmap](docs/roadmap.md) |
 | Browse all public documentation | [docs.superhuman-remote-worker.com](https://docs.superhuman-remote-worker.com/) |
 
 ## Contributing
