@@ -327,6 +327,18 @@ sources and records `wake` or `no_wake`. Only a completed `no_wake` leaves
 the worker asleep. A failed or cancelled check also asks the worker to run.
 While the worker has an unfinished job, new scheduled checks wait.
 
+The former `POST /api/projects/{project_id}/officer/commission` endpoint
+returns 410 to authorized callers. Use the project's **Officers** tab or
+create a named officer with PUT. Ending a legacy post preserves the session
+and job history. It creates no replacement. Review connectors and models
+before activating a new officer.
+
+Cockpit creates an active pair with the owner's default connectors. To
+review access before either automation runs, send
+`PUT /api/projects/{project_id}/officers/{name}` with `If-None-Match: *`
+and `{"state":"Held"}`. Open **Officers**, edit each automation's model
+and connectors, then choose **Release**.
+
 Use `/api/projects/{project_id}/officers` as the base for these routes.
 For a list with the caller's effective `create`, `manage`, `run` and `talk`
 permissions, send `GET` with `?include_permissions=true`. The response has

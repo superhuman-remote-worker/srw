@@ -9,6 +9,8 @@ from fastapi import HTTPException
 from orchestrator import main
 from orchestrator.application import controls
 from orchestrator.database.repositories import officer_transition as transition
+from orchestrator.routers import thread_lifecycle
+from orchestrator.services import thread_retirement
 from orchestrator.services import agent_provisioner as agents
 from orchestrator.services import persistent_provisioner as persistent
 from tests import test_persistent_recycler_real_postgres as fixtures
@@ -19,12 +21,25 @@ db = fixtures.db
 
 
 @pytest.mark.asyncio
-async def test_retirement_retries_after_ack_and_preserves_a_single_notice_count(
-    db, monkeypatch
+@pytest.mark.parametrize("public_end", [False, True], ids=["transition", "soft-end"])
+async def test_retirement_retries_after_ack_and_preserves_history(
+    db, monkeypatch, public_end
 ):
     ids = await fixtures._seed(db, protected_agent_pod=True, workspace_claim=True)
     thread_id = ids["thread"]
     project_id = ids["project"]
+    await db.execute(
+        """INSERT INTO thread_messages(thread_id,role,content,seq)
+           VALUES ($1,'human','prior conversation',1)""",
+        UUID(thread_id),
+    )
+    await db.execute(
+        """INSERT INTO jobs(project_id, user_id, created_by_thread_id, description, status)
+           SELECT $1,$2,$3,'completed officer work','completed' FROM generate_series(1,5)""",
+        UUID(project_id),
+        UUID(ids["user"]),
+        UUID(thread_id),
+    )
     await db.enqueue_session_wake_event(
         thread_id,
         source="legate",
@@ -53,8 +68,25 @@ async def test_retirement_retries_after_ack_and_preserves_a_single_notice_count(
         resources.session_router, "teardown_route", AsyncMock(return_value=True)
     )
 
+    if public_end:
+        # Simulate the external agent's idle attestation. Use the same
+        # non-permanent, non-forced route the operator's MCP client uses.
+        monkeypatch.setattr(
+            thread_retirement, "thread_turn_in_flight", AsyncMock(return_value=False)
+        )
+
     async def end():
         thread = await db.get_thread(thread_id)
+        if public_end:
+            deps = thread_lifecycle.ThreadLifecycleRouteDependencies(
+                store=db,
+                retirement=controls.thread_retirement_operations(resources),
+                resume=MagicMock(),
+                require_thread_owner=AsyncMock(return_value=({}, thread)),
+            )
+            return await thread_lifecycle.end_thread(
+                thread_id, MagicMock(), dependencies=deps
+            )
         return await controls.thread_retirement_operations(resources).end_thread_flow(
             thread_id,
             dict(thread),
@@ -76,8 +108,11 @@ async def test_retirement_retries_after_ack_and_preserves_a_single_notice_count(
     assert (await end())["status"] == "ending"
     entries = await history()
     assert len(entries) == 1
-    assert entries[0]["pending_notes"] == 1
-    assert entries[0]["reason"] == transition.REASON
+    if public_end:
+        assert entries[0]["reason"] == "retired"
+    else:
+        assert entries[0]["pending_notes"] == 1
+        assert entries[0]["reason"] == transition.REASON
     async with db.acquire() as conn:
         assert await transition.finish_project(conn, project_id) is None
     provisioner.delete_agent_pod_exact.assert_not_awaited()
@@ -110,4 +145,28 @@ async def test_retirement_retries_after_ack_and_preserves_a_single_notice_count(
     async with db.acquire() as conn:
         assert await transition.finish_project(conn, project_id) == (1, 1)
         assert await transition.finish_project(conn, project_id) == (0, 0)
-    assert (await db.get_thread(thread_id))["status"] == "ended"
+    ended = await db.get_thread(thread_id)
+    assert ended["status"] == "ended"
+    assert ended["runtime_retirement_token"] is None
+    assert str(ended["user_id"]) == ids["user"]
+    assert (
+        await db.fetchval(
+            "SELECT content FROM thread_messages WHERE thread_id=$1 AND role='human'",
+            UUID(thread_id),
+        )
+        == "prior conversation"
+    )
+    assert (
+        await db.fetchval(
+            "SELECT count(*) FROM jobs WHERE created_by_thread_id=$1 AND status='completed' AND project_id=$2",
+            UUID(thread_id),
+            UUID(project_id),
+        )
+        == 5
+    )
+    assert (
+        await db.fetchval(
+            "SELECT count(*) FROM automations WHERE project_id=$1", UUID(project_id)
+        )
+        == 0
+    )

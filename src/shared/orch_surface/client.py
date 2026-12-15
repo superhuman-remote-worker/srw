@@ -3380,18 +3380,6 @@ class AsyncCockpitClient:
         resp.raise_for_status()
         return resp.json()
 
-    async def commission_officer(
-        self, project_id: str, kit: dict[str, Any] | None = None
-    ) -> dict[str, Any]:
-        """Raise an officer onto the project's post with an optional kit."""
-        resp = await self._mutation_request(
-            "POST",
-            f"/api/projects/{project_id}/officer/commission",
-            json=kit or {},
-        )
-        resp.raise_for_status()
-        return resp.json()
-
     async def decommission_officer(
         self, project_id: str, *, force: bool = False, reason: str | None = None
     ) -> dict[str, Any]:

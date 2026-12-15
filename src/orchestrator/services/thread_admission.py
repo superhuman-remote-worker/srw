@@ -1304,17 +1304,14 @@ async def resolve_thread_creation_plan(
         if not await dependencies.can_manage_project_officer(user, primary_project_id):
             raise HTTPException(
                 status_code=403,
-                detail=(
-                    "Project owner role required to commission an Officer; "
-                    "use the project Officer endpoint"
-                ),
+                detail="Project owner or administrator access is required to set up an officer.",
             )
         if request_body._officer_post_config_snapshot is None:
             raise HTTPException(
                 status_code=400,
                 detail=(
-                    "A project Officer can only be commissioned through the "
-                    "durable project Officer endpoint"
+                    "Standing officer sessions have been retired. "
+                    "Use the project's Officers tab to set up a named officer."
                 ),
             )
         _standing = await dependencies.store.get_officer_thread_for_project(

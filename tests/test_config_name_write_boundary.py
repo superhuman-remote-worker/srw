@@ -877,7 +877,6 @@ def _officer_recycle_request(db, recycler):
         policy=OfficerPostPolicyDependencies(auto_pull_release_enabled=lambda: False),
         kick_officer_event_drain=MagicMock(),
         deliver_officer_note=AsyncMock(),
-        create_thread=AsyncMock(),
         end_thread_flow=AsyncMock(),
     )
     request = MagicMock()

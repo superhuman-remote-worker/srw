@@ -106,7 +106,7 @@ or user grant set to off. The current grant catalog covers:
 - `unattended_operations` allows project loop starts and officer setup. A
   project owner or administrator needs this grant to create an officer.
   Members can still use **Officers** to inspect existing work. Without
-  the grant, the **Loop** and legacy **Centurion** tabs are hidden.
+  the grant, the **Loop** tab is hidden.
   Reading loop state, pausing and stopping remain available.
 - `custom_harness_images` — run an admin-approved custom harness image
   (`manifestHosting.approvedImages`) as a generic manifest Job. Admins bypass

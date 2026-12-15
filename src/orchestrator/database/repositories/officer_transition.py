@@ -25,7 +25,7 @@ async def finish_project(conn, project_id: str) -> tuple[int, int] | None:
         if post and post["thread_id"] is not None:
             return None
         threads = await conn.fetch(
-            """SELECT t.id, t.status
+            """SELECT t.id, t.status, t.runtime_retirement_token
                FROM threads t
                JOIN project_officers p ON p.project_id=t.project_id
                WHERE p.project_id=$1 AND p.incarnations @> jsonb_build_array(
@@ -33,7 +33,10 @@ async def finish_project(conn, project_id: str) -> tuple[int, int] | None:
                ORDER BY t.id FOR UPDATE OF t""",
             project,
         )
-        if any(row["status"] != "ended" for row in threads):
+        if any(
+            row["status"] != "ended" or row["runtime_retirement_token"] is not None
+            for row in threads
+        ):
             return None
         marked = await conn.fetch(
             """UPDATE threads

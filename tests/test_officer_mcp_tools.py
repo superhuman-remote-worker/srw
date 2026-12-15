@@ -141,53 +141,11 @@ async def test_newest_first_reads_the_end_of_a_long_log_in_one_call():
 
 
 # ---------------------------------------------------------------------------
-# Lifecycle: an MCP-driven supervisor can start and stop the officer itself.
-# On dev (2026-11-06) a GPT supervisor had no commission tool, created a
-# "centurion" chat session instead and got a plain stateless chat.
-# ---------------------------------------------------------------------------
+# Only controls on existing posts remain during the transition.
 
 
-@pytest.mark.asyncio
-async def test_commission_sends_only_the_kit_fields_given():
-    client = AsyncMock()
-    client.commission_officer.return_value = {
-        "status": "commissioned",
-        "thread_id": THREAD_ID,
-        "title": "Centurion — Better Resavio",
-        "state_restored": True,
-        "while_vacant": 2,
-    }
-
-    with patch.object(_mcp_server_mod, "_get_client", return_value=client):
-        text = await _mcp_server_mod.commission_officer(
-            PROJECT_ID,
-            model="gpt-6.1-sol",
-            slots={"build": {"count": 1}},
-            auto_pull=False,
-        )
-
-    client.commission_officer.assert_awaited_once_with(
-        PROJECT_ID,
-        {
-            "brain": {"model": "gpt-6.1-sol"},
-            "slots": {"build": {"count": 1}},
-            "auto_pull": False,
-        },
-    )
-    assert "commissioned" in text.lower()
-    assert "restored" in text
-    assert "send_officer_note" in text
-
-
-@pytest.mark.asyncio
-async def test_commission_with_no_kit_keeps_the_saved_post():
-    client = AsyncMock()
-    client.commission_officer.return_value = {"thread_id": THREAD_ID}
-
-    with patch.object(_mcp_server_mod, "_get_client", return_value=client):
-        await _mcp_server_mod.commission_officer(PROJECT_ID)
-
-    client.commission_officer.assert_awaited_once_with(PROJECT_ID, {})
+def test_mcp_cannot_commission_a_standing_officer():
+    assert not hasattr(_mcp_server_mod, "commission_officer")
 
 
 @pytest.mark.asyncio

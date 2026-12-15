@@ -804,17 +804,17 @@ class TestCreationPlan:
         with pytest.raises(HTTPException) as exc:
             await _plan(body, deps)
         assert exc.value.status_code == 403
-        assert "commission an Officer" in exc.value.detail
+        assert "Project owner" in exc.value.detail
 
     @pytest.mark.asyncio
-    async def test_an_officer_create_must_come_through_the_post_endpoint(self):
+    async def test_standing_officer_create_directs_owners_to_the_officers_tab(self):
         body = ThreadCreateRequest(
             project_id=PROJECT, config_override={"officer": {"enabled": True}}
         )
         with pytest.raises(HTTPException) as exc:
             await _plan(body, _deps())
         assert exc.value.status_code == 400
-        assert "durable project Officer endpoint" in exc.value.detail
+        assert "Officers tab" in exc.value.detail
 
     @pytest.mark.asyncio
     async def test_a_held_post_refuses_a_second_officer(self):

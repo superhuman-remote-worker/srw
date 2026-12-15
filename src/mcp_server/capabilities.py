@@ -522,16 +522,6 @@ _MUTATION_CAPABILITIES = (
         open_world=True,
     ),
     _mutation(
-        "commission_officer",
-        "POST /api/projects/{project_id}/officer/commission",
-        "starts a standing project officer with his own pod that wakes, "
-        "dispatches worker jobs and spends tokens until decommissioned",
-        authorization=(
-            _OWNER_AUTH + "; unattended_operations grant enforced server-side"
-        ),
-        open_world=True,
-    ),
-    _mutation(
         "decommission_officer",
         "POST /api/projects/{project_id}/officer/decommission",
         "ends the officer's session and leaves the post vacant; jobs keep running",

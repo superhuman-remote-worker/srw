@@ -52,7 +52,6 @@ import {AppFormFieldComponent} from '../../ui/form-field';
 import {ProjectLoopComponent} from './project-loop.component';
 import {HUMAN_ORIGINS, KNOWN_JOB_ORIGINS} from '../jobs/job-filters';
 import {ProjectOfficersComponent} from './project-officers.component';
-import {ProjectOfficerComponent} from './project-officer.component';
 import {ProjectBacklogComponent} from './project-backlog.component';
 import {ExternalImageDirective} from '../../ui/external-image';
 import {
@@ -119,7 +118,7 @@ export interface ConnectorGroup {
   rows: ProjectDatasource[];
 }
 
-type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'experts' | 'members' | 'loop' | 'officers' | 'centurion' | 'settings';
+type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'experts' | 'members' | 'loop' | 'officers' | 'settings';
 
 @Component({
   selector: 'app-project-detail-page',
@@ -144,7 +143,6 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
     MarkdownComponent,
     ExternalImageDirective,
     ProjectLoopComponent,
-    ProjectOfficerComponent,
     ProjectOfficersComponent,
     ProjectBacklogComponent,
   ],
@@ -1176,13 +1174,6 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
 
           @if (activeTab() === 'officers') {
             <app-project-officers [projectId]="proj.id" />
-          }
-
-          @if (activeTab() === 'centurion' && canRunUnattendedOperations()) {
-            <app-project-officer
-              [projectId]="project()?.id ?? ''"
-              [projectName]="project()?.name ?? ''"
-            />
           }
 
           @if (activeTab() === 'settings') {
@@ -2923,9 +2914,7 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
   readonly kbFilterType = signal('');
   readonly kbFilterStatus = signal('');
 
-  /** True when the caller may run project loops and commission an officer.
-   * Fails closed while capabilities load, so the two tabs appear only once
-   * entitlement is proven. */
+  /** The Officers tab loads its own read and management permissions. */
   readonly canRunUnattendedOperations = this.capabilities.canRunUnattendedOperations;
 
   /** Tabs that are always available, in display order. */
@@ -2939,18 +2928,13 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
     { id: 'members', labelKey: 'projectDetail.tabs.members' },
     { id: 'loop', labelKey: 'projectDetail.tabs.loop' },
     { id: 'officers', labelKey: 'projectOfficers.title' },
-    { id: 'centurion', labelKey: 'projectDetail.tabs.centurion' },
     { id: 'settings', labelKey: 'projectDetail.tabs.settings' },
   ];
 
-  /** `baseTabs` minus the unattended-operations surfaces when the caller lacks
-   * the grant. Hiding rather than disabling: there is nothing useful to show a
-   * user who cannot start either one, and the orchestrator refuses the writes
-   * either way. */
   readonly tabList = computed(() =>
     this.canRunUnattendedOperations()
       ? this.baseTabs
-      : this.baseTabs.filter((t) => t.id !== 'loop' && t.id !== 'centurion'),
+      : this.baseTabs.filter((t) => t.id !== 'loop'),
   );
 
   private projectId = '';
