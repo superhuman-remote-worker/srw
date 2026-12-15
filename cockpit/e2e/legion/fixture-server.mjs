@@ -69,6 +69,7 @@ if (!existsSync(resolve(DIST_ROOT, 'index.html'))) {
 
 /**
  * @typedef {object} Scenario
+ * @property {string} [turnStartedAt]  ISO time of the running third turn, omitted when idle
  * @property {'fixture'|'empty'|'queued1000'|'projects12'|'failing'|'html'|'missing'} legion
  * @property {Record<string, unknown>} preferences  the body of GET /api/settings/preferences
  * @property {'ok'|'refuse'} create                  POST /api/persistent/threads
@@ -378,14 +379,12 @@ async function answerApi(req, res, method, pathname, query) {
 }
 
 // ---------------------------------------------------------------------------
-// A live session, for the header's check (§ The header and the input): the
-// fixture's "Plan the week" session, active on the stateless lane, so the
-// chat attaches through its event stream alone and opens no WebSocket. The
-// stream is the generic `/events` answer above: it opens and stays open,
-// which is what marks the chat connected.
+// The header and composer use the fixture's "Plan the week" session on
+// the stateless lane. The chat attaches through its own event stream.
 // ---------------------------------------------------------------------------
 
 const LIVE_THREAD_ID = '00000005-0000-4000-8000-000000000008';
+const LIVE_ACTIVATION = '77777777-1111-4000-8000-000000000003';
 const LIVE_MODEL = 'claude-opus-5-5';
 const LIVE_RUNTIME_GENERATION = '99999999-9999-4999-8999-999999999999';
 /** Two finished turns, so the session shows a conversation, not the landing. */
@@ -422,6 +421,7 @@ async function answerLiveSession(req, res, method, base, rest, query) {
     });
   }
   if (base !== 'persistent/threads') return false;
+  const started = state.scenario.turnStartedAt;
   if (rest === '' && method === 'GET') {
     return json(res, 200, {
       id: LIVE_THREAD_ID,
@@ -445,16 +445,32 @@ async function answerLiveSession(req, res, method, base, rest, query) {
       thread_id: LIVE_THREAD_ID,
       permission_mode: 'read_only',
       narration_mode: 'auto',
-      turn_count: 2,
-      turn_in_flight: false,
+      turn_count: started ? 3 : 2,
+      turn_in_flight: !!started,
+      turn_started_at: started ?? null,
+      server_time: new Date().toISOString(),
       message_count: LIVE_MESSAGES.length,
       model: LIVE_MODEL,
       temperature: null,
       running_tool: null,
       pending_permissions: [],
-      event_cursor: {epoch: 0, seq: 0},
+      event_cursor: {epoch: 0, seq: started ? 1 : 0},
       replay_cursor: {epoch: 0, seq: 0},
       snapshot_source: 'durable_journal',
+    });
+  }
+  if (rest === '/submissions' && method === 'GET') {
+    return json(res, 200, {
+      cursor: 0,
+      reset: true,
+      conversation_revision: 0,
+      queue_enabled: true,
+      steer_enabled: true,
+      can_queue: !!started,
+      can_steer: !!started,
+      activation_id: started ? LIVE_ACTIVATION : null,
+      turn_id: started ? 3 : null,
+      items: [],
     });
   }
   if (rest === '/messages' && method === 'GET') {
@@ -487,7 +503,7 @@ async function answerLiveSession(req, res, method, base, rest, query) {
       reason: null,
     });
   }
-  // The session's own event stream: open, and quiet.
+  // Replay the opening covered by the snapshot on each fresh connection.
   if (rest === '/stream' && method === 'GET') {
     res.writeHead(200, {
       'Cache-Control': 'no-cache, no-transform',
@@ -495,6 +511,13 @@ async function answerLiveSession(req, res, method, base, rest, query) {
       Connection: 'keep-alive',
     });
     res.write(': fixture\n\n');
+    if (started) {
+      const params = {
+        turn_id: 3, activation_id: LIVE_ACTIVATION,
+        started_at: started, server_time: new Date().toISOString(),
+      };
+      res.write(`id: 0:1\ndata: ${JSON.stringify({method: 'turn.started', params})}\n\n`);
+    }
     return true;
   }
   return false;

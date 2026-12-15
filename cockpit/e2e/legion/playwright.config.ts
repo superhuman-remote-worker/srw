@@ -81,14 +81,15 @@ export default defineConfig({
         locale: 'locale' in size ? size.locale : 'en-US',
       },
     })),
-    // A live session's header (WP5): the Settings button beside the
+    // A live session's composer and header (WP5): the Settings button beside the
     // projected Canvas and browser toggles, ⋮ and Disconnect, at the widest
     // and the narrowest size, in English and in German.
     ...LIVE_SIZES.map((size) => ({
       name: `live-${size.name}`,
-      testMatch: ['legion-live-header.spec.ts'],
+      testMatch: ['legion-live-header.spec.ts', 'session-composer.spec.ts'],
       use: {
-        ...devices['Desktop Chrome'],
+        // DeviceCapabilitiesService reads the user agent for Enter behaviour.
+        ...devices['touch' in size ? 'Pixel 5' : 'Desktop Chrome'],
         viewport: size.viewport,
         hasTouch: 'touch' in size,
         isMobile: 'touch' in size,

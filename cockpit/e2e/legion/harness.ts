@@ -38,6 +38,8 @@ export interface Scenario {
   create?: 'ok' | 'refuse';
   /** POST /api/persistent/threads/preview (the draft's defaults). */
   defaults?: 'ok' | 'refuse';
+  /** ISO opening time of the live session's optional third turn. */
+  turnStartedAt?: string;
 }
 
 export interface FixtureState {
