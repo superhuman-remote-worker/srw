@@ -532,3 +532,77 @@ def test_legion_mine_narrows_an_admin_to_a_members_view(srw, installation, user)
     document = json.loads(mine.out)
     assert document["view"] == "mine"
     assert scene["working"] not in legion_unit_ids(document)
+
+
+def test_officer_manifest_round_trip(srw, installation, tmp_path):
+    admin = installation.user(admin=True, name="Officers")
+    token = installation.token(admin, "admin")
+    scoped = installation.token(admin, *WRITE, "projects:write")
+    project = {
+        **PROJECT,
+        "spec": {"resources": {}, "officers": {"assistant": {"state": "Held"}}},
+    }
+    path = write(tmp_path, "officers.json", project)
+    assert srw(scoped, "apply", "-f", path).code == 3
+    applied = srw(token, "apply", "-f", path)
+    assert applied.code == 0, applied.err
+    uid = json.loads(applied.out)["resources"][0]["uid"]
+    exported = srw(token, "export", uid)
+    assert exported.code == 0, exported.err
+    assert "assistant:" in exported.out and "state: Held" in exported.out
+    again = srw(token, "apply", "-f", "-", stdin=exported.out)
+    assert again.code == 0, again.err
+    assert not json.loads(again.out)["resources"][0]["changed"]
+    assert (
+        installation.run(
+            installation.db.fetchval(
+                "SELECT count(*) FROM automations WHERE officer='assistant' AND NOT enabled"
+            )
+        )
+        == 2
+    )
+
+
+def test_officer_memory_wire_uses_its_own_scope_and_shared_file(
+    srw, installation, tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+    from uuid import uuid4
+    from unittest.mock import AsyncMock
+    from orchestrator.services import kb_reindex
+
+    ref = SimpleNamespace(
+        role="knowledge",
+        forge="gitea",
+        is_managed=True,
+        repository_id=str(uuid4()),
+        name="test-vault",
+        branch="main",
+    )
+    monkeypatch.setattr(kb_reindex, "resolve_kb_repo", AsyncMock(return_value=ref))
+    user = installation.user(admin=True, name="Memory owner")
+    project = {
+        **PROJECT,
+        "metadata": {"name": "officer-memory"},
+        "spec": {"resources": {}, "officers": {"mailbox": {"state": "Held"}}},
+    }
+    applied = srw(
+        installation.token(user, "admin"),
+        "apply",
+        "-f",
+        write(tmp_path, "memory.json", project),
+    )
+    assert applied.code == 0, applied.err
+    pid = installation.run(
+        installation.db.fetchval(
+            "SELECT project_id FROM automations WHERE officer='mailbox'"
+        )
+    )
+    target = f"{pid}/mailbox"
+    reader = installation.token(user, "memory:read")
+    writer = installation.token(user, "memory:write")
+    assert srw(reader, "memory", "add", "Check invoices", "--officer", target).code == 3
+    saved = srw(writer, "memory", "add", "Check invoices", "--officer", target)
+    assert saved.code == 0, saved.err
+    note = srw(reader, "memory", "list", "--officer", target)
+    assert note.code == 0 and "Check invoices" in note.out, note.err

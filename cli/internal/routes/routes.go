@@ -59,6 +59,8 @@ var (
 	// the server also asks for chat:read.
 	ProjectRunRecords = Route{"GET", "/api/projects/{project_id}/run-records", "jobs:read"}
 
+	OfficerMemoryGet      = Route{"GET", "/api/projects/{project_id}/officers/{name}/memory", "memory:read"}
+	OfficerMemoryEdits    = Route{"POST", "/api/projects/{project_id}/officers/{name}/memory/edits", "memory:write"}
 	MemoryGet             = Route{"GET", "/api/me/memory", "memory:read"}
 	MemoryEdits           = Route{"POST", "/api/me/memory/edits", "memory:write"}
 	MemoryHistory         = Route{"GET", "/api/me/memory/history", "memory:read"}
@@ -85,7 +87,7 @@ var All = []Route{
 	JobList, JobCreate, JobGet, JobDelete, JobProgress, JobTodos, JobFrozen, JobReport, JobAudit,
 	JobCancel, JobPause, JobResume, JobApprove, JobRepoContents, JobRepoFile, JobRunRecord,
 	SessionList, SessionRunRecord, ProjectRunRecords,
-	MemoryGet, MemoryEdits, MemoryHistory, MemoryVersion, MemoryRestore, MemoryPause, MemoryClear,
+	OfficerMemoryGet, OfficerMemoryEdits, MemoryGet, MemoryEdits, MemoryHistory, MemoryVersion, MemoryRestore, MemoryPause, MemoryClear,
 	ProjectPersonalMemory, MemoryReview, MemoryReviewStatus,
 	Legion,
 }

@@ -225,11 +225,10 @@ echo '{"network_tier": null}' | srw api -X PATCH /api/projects/PROJECT_ID --inpu
 
 ## Your legion
 
-`srw legion` shows what you have running and standing by, as the Cockpit's
-legion does: one block per project, with the project's officer alone in the
-first row, then one dot per job, automation and session in the colour of its
-model. `⊙` is a dot that is working or waiting for you. A block shows at most
-13 dots and counts the rest as `+N`. The legend names each model with the
+`srw legion` shows one block per project. Each officer gets one dot at the top,
+followed by one dot per job, ordinary automation and session in the colour of
+its model. A ringed dot (`⊙`) is working or waiting for you. A block shows up
+to 13 units below the officers and counts the rest as `+N`. The legend names each model with the
 number of dots on it, and counts all units by state. It stands beside the
 grid on a terminal of 80 columns or more, and under it otherwise:
 
@@ -241,7 +240,7 @@ Platform     9 units, 1 officer, 3 projects
 Research     b ● DeepSeek V4.1 Flash · DeepSeek  3
 ⊙ ●          c ● GPT-6.2 · OpenAI                2
              ⊙ working, or waiting for you
-No project   Alone in a block's first row: the officer
+No project   Officers appear above the other dots
 ●
              Units by state
              waiting for you                     1
@@ -277,6 +276,26 @@ No project   Alone in a block's first row: the officer
 
 The terminal changes how the grid looks, never what it says: in a pipe it is
 the same grid, in letters.
+
+## Officer memory
+
+Use `--officer PROJECT/NAME` to select the officer's shared file. Without
+the flag, these commands use your personal note. Members can read officer
+memory. Owners and administrators can also edit it.
+
+```bash
+srw memory list --officer inbox/night-shift
+srw memory add "Processed mail through message 43." --officer inbox/night-shift
+srw memory edit "through message 43" "Processed mail through message 51." --officer inbox/night-shift
+srw memory rm "through message 51" --officer inbox/night-shift
+```
+
+For officer notes, `--section how` (the default) records handled work.
+Use `stakes` for open work, `where` for references and `about` for the
+officer's remit.
+
+Use a token with `memory:read` for listing and `memory:write` for edits.
+Resolving a project name also needs `jobs:read`. A project ID works directly.
 
 ## Everything else
 

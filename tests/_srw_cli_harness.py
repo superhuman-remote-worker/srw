@@ -180,7 +180,11 @@ def _application(db):
     from orchestrator.routers import me_legion as legion_routes
     from orchestrator.routers import run_records as run_record_routes
     from orchestrator.routers import version as version_routes
-    from orchestrator.security import auth
+    from orchestrator.security import auth, access
+    from orchestrator.routers import project_officers
+    from orchestrator.services.personal_memory import PersonalMemoryDependencies
+    from tests._forge_fake import ForgeFake
+    from unittest.mock import AsyncMock
     from orchestrator.services import legion as legion_service
     from orchestrator.services import run_record
     from orchestrator.services.manifest_resources import ManifestResourceService
@@ -207,7 +211,17 @@ def _application(db):
     legion = legion_routes.MeLegionDependencies(
         store=db, legion=legion_service.LegionDependencies(store=db)
     )
+    forge = ForgeFake()
+    forge.add_repo("test-vault")
+    officers = project_officers.ProjectOfficersDependencies(
+        store=db,
+        create_thread=AsyncMock(),
+        require_project_member=access.require_project_member,
+        require_project_owner=access.require_project_owner,
+        memory=PersonalMemoryDependencies(store=db, forge=forge, enabled=lambda: False),
+    )
     return mount_router(
+        project_officers.router,
         manifest_routes.router,
         identity_routes.router,
         version_routes.router,
@@ -215,6 +229,7 @@ def _application(db):
         legion_routes.router,
         factories={
             "manifest_dependencies_factory": lambda: manifests,
+            "project_officers_dependencies_factory": lambda: officers,
             "run_record_dependencies_factory": lambda: run_records,
             "me_legion_dependencies_factory": lambda: legion,
             "identity_dependencies_factory": lambda: (

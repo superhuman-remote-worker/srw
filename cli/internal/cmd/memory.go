@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -44,11 +45,12 @@ type memoryNote struct {
 func (a *App) memoryCommand() *cobra.Command {
 	command := &cobra.Command{
 		Use:   "memory",
-		Short: "Read and change your personal memory note",
+		Short: "Read and change personal or officer memory",
 		Long: "Your sessions keep a short note about you: who you are, how you want things\n" +
 			"done, what is at stake now, and where things are. It lives in your personal\n" +
 			"vault as memory/MEMORY.md, and these commands change it line by line, the same\n" +
 			"way your sessions do. A line is named by a few words that occur in it.\n\n" +
+			"Use --officer PROJECT/NAME with list, add, edit or rm to select an officer's shared file.\n" +
 			"The token needs memory:read to read and memory:write to change.",
 	}
 	var section string
@@ -241,6 +243,9 @@ func (a *App) memoryCommand() *cobra.Command {
 		},
 	}
 	review.Flags().BoolVar(&noWait, "no-wait", false, "Queue the review and return")
+	for _, action := range []*cobra.Command{list, add, edit, remove} {
+		action.Flags().String("officer", "", "Select the shared memory of PROJECT/NAME. A project name requires jobs:read")
+	}
 	command.AddCommand(list, add, edit, remove, pause, unpause, history, restore, clear, project, review)
 	return command
 }
@@ -373,12 +378,32 @@ func (a *App) memoryPause(command *cobra.Command, paused bool) error {
 	return nil
 }
 
+var officerName = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
 // memoryShow calls a route that answers with the note and prints it: the
 // result text of a change first, then the note, its size and its state.
 func (a *App) memoryShow(command *cobra.Command, route routes.Route, body any) error {
 	_, client, err := a.connect(true)
 	if err != nil {
 		return err
+	}
+	officer := command.Flags().Lookup("officer")
+	selected := officer != nil && officer.Changed
+	if selected {
+		project, name, ok := strings.Cut(officer.Value.String(), "/")
+		if !ok || strings.TrimSpace(project) == "" || !officerName.MatchString(name) {
+			return exit.Usagef("use --officer PROJECT/NAME with a valid officer name")
+		}
+		id, err := a.projectID(command.Context(), client, project)
+		if err != nil {
+			return err
+		}
+		if route == routes.MemoryGet {
+			route = routes.OfficerMemoryGet
+		} else {
+			route = routes.OfficerMemoryEdits
+		}
+		route.Path = strings.NewReplacer("{project_id}", id, "{name}", name).Replace(route.Path)
 	}
 	response, err := client.Send(command.Context(), api.Request{
 		Method: route.Method, Path: route.Path, Body: body, Known: true,
@@ -412,7 +437,11 @@ func (a *App) memoryShow(command *cobra.Command, route routes.Route, body any) e
 		fmt.Fprintln(a.Out, "Memory is paused: your sessions neither see nor change this note.")
 	}
 	if strings.TrimSpace(note.Content) == "" {
-		fmt.Fprintln(a.Out, "Your note is empty.")
+		if selected {
+			fmt.Fprintln(a.Out, "The officer's memory is empty.")
+		} else {
+			fmt.Fprintln(a.Out, "Your note is empty.")
+		}
 		return nil
 	}
 	fmt.Fprint(a.Out, note.Content)

@@ -294,3 +294,29 @@ func TestMemoryReviewRefusalShowsTheReason(t *testing.T) {
 		t.Fatalf("%d %s", code, errOut)
 	}
 }
+
+func TestOfficerMemoryTargetsOnlyTheRequestedFile(t *testing.T) {
+	h := newHarness(t)
+	h.login()
+	sent := memoryServer(h)
+	const project = "22222222-2222-2222-2222-222222222222"
+	const path = "/api/projects/" + project + "/officers/night-shift/memory"
+	h.routes["GET "+path] = h.routes["GET /api/me/memory"]
+	h.routes["POST "+path+"/edits"] = h.routes["POST /api/me/memory/edits"]
+	delete(h.routes, "GET /api/me/memory")
+	delete(h.routes, "POST /api/me/memory/edits")
+	for _, args := range [][]string{{"list"}, {"add", "Check invoices"}, {"edit", "invoices", "Check orders"}, {"rm", "orders"}} {
+		args = append(append([]string{"memory"}, args...), "--officer", project+"/night-shift")
+		if _, errOut, code := h.run("", args...); code != exit.OK {
+			t.Fatalf("%v: %s", args, errOut)
+		}
+	}
+	if len(*sent) != 3 {
+		t.Fatalf("sent %v", *sent)
+	}
+	for _, bad := range []string{"", "missing-name", project + "/../assistant", project + "/two/slashes"} {
+		if _, _, code := h.run("", "memory", "add", "not sent", "--officer", bad); code != exit.Usage {
+			t.Errorf("accepted %q", bad)
+		}
+	}
+}

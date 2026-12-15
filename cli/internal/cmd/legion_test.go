@@ -111,7 +111,7 @@ e e f
 
 Ops
 d
-D D C D d c f
+D D C D d c f a
 
 Platform
 A
@@ -124,22 +124,22 @@ A C A A A b a d
 No project
 f f
 
-39 units, 3 officers, 6 projects (all data)
+40 units, 3 officers, 6 projects (all data)
 
 Dots by model
-a Claude Opus 5.5 · Anthropic                  9
+a Claude Opus 5.5 · Anthropic                 10
 b claude-opus-4-1 — no longer in the catalog   1
 c DeepSeek V4.1 Flash · DeepSeek               6
 d GPT-6.2 · OpenAI                            11
 e Muse Spark 1.3 · Meta                        2
 f model not known                              4
 Upper case: working, or waiting for you
-Alone in a block's first row: the officer
+Officers appear above the other dots
 
 Units by state
 waiting for you                                8
 working                                        7
-standing by                                   20
+standing by                                   21
 paused                                         4
 `
 
@@ -161,6 +161,25 @@ func TestLegionInAPipeIsLettersWithTheLegendBelow(t *testing.T) {
 	}
 	if len(*views) != 1 || (*views)[0] != "" {
 		t.Errorf("a view header was sent: %q", *views)
+	}
+}
+
+func TestLegionDrawsNamedOfficersTogether(t *testing.T) {
+	h := newHarness(t)
+	h.login()
+	body := legionVariant(t, func(read map[string]any) {
+		for _, frame := range read["centuries"].([]any) {
+			c := frame.(map[string]any)
+			if c["project_name"] == "Platform" {
+				c["officers"] = []any{c["officer"], c["officer"]}
+				c["officer"] = nil
+			}
+		}
+	})
+	legionServer(h, body)
+	out, errOut, code := h.run("", "legion")
+	if code != exit.OK || !strings.Contains(out, "Platform\nA A\nC A D") {
+		t.Errorf("%d %s %s", code, errOut, out)
 	}
 }
 
@@ -192,7 +211,7 @@ func TestLegionDrawsDotsInTheModelsColours(t *testing.T) {
 		"⊙ working, or waiting for you",
 	)
 	// The legend stands to the right of the grid.
-	if line := lineOf(t, out, "Ada's Project"); !strings.HasSuffix(line, "39 units, 3 officers, 6 projects (all data)") {
+	if line := lineOf(t, out, "Ada's Project"); !strings.HasSuffix(line, "40 units, 3 officers, 6 projects (all data)") {
 		t.Errorf("the legend is not beside the grid: %q", line)
 	}
 	// The officer of Platform is awake: a ring in its own first row.
@@ -351,7 +370,7 @@ func TestLegionUnder80ColumnsPutsTheLegendBelow(t *testing.T) {
 	if line := lineOf(t, out, "Quarterly"); line != "Quarterly infrastructure revi…" {
 		t.Errorf("the long name: %q", line)
 	}
-	if !strings.Contains(visible(out), "No project\n● ●\n\n39 units, 3 officers, 6 projects (all data)\n") {
+	if !strings.Contains(visible(out), "No project\n● ●\n\n40 units, 3 officers, 6 projects (all data)\n") {
 		t.Errorf("the legend does not follow the grid:\n%s", visible(out))
 	}
 	if columns := widest(out); columns > 60 {
@@ -373,7 +392,7 @@ e e f
 
 Ops
 d
-D D C D d c f
+D D C D d c f a
 
 Personal project
 A

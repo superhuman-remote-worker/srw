@@ -589,10 +589,10 @@ srw legion [flags]
 ```
 
 ```text
-Show your legion, as the Cockpit does: one block per project, its officer alone
-in a first row, then one dot per job, automation or session in the colour of
+Show your legion, as the Cockpit does: one block per project, its officers
+first, then one dot per job, automation or session in the colour of
 its model. A ringed dot (⊙) is working or waiting for you. A block shows at
-most 13 dots; +N counts the rest. The legend names the models with the dots
+most 13 unit dots. +N counts the rest. The legend names the models with the dots
 of each, and counts all units by state.
 
 Models can share a colour (a maker's, the same default pick, or an admin's
@@ -691,7 +691,7 @@ Examples:
 
 ## srw memory
 
-Read and change your personal memory note.
+Read and change personal or officer memory.
 
 ```text
 Your sessions keep a short note about you: who you are, how you want things
@@ -699,6 +699,7 @@ done, what is at stake now, and where things are. It lives in your personal
 vault as memory/MEMORY.md, and these commands change it line by line, the same
 way your sessions do. A line is named by a few words that occur in it.
 
+Use --officer PROJECT/NAME with list, add, edit or rm to select an officer's shared file.
 The token needs memory:read to read and memory:write to change.
 ```
 
@@ -712,6 +713,7 @@ srw memory add TEXT [flags]
 
 | Flag | Meaning |
 |---|---|
+| `--officer string` | Select the shared memory of PROJECT/NAME. A project name requires jobs:read |
 | `--section string` | The heading: about, how, stakes or where (default how) |
 
 ## srw memory clear
@@ -736,8 +738,12 @@ in the history of your vault.
 Replace the line that contains WORDS with TEXT.
 
 ```text
-srw memory edit WORDS TEXT
+srw memory edit WORDS TEXT [flags]
 ```
+
+| Flag | Meaning |
+|---|---|
+| `--officer string` | Select the shared memory of PROJECT/NAME. A project name requires jobs:read |
 
 ## srw memory history
 
@@ -756,8 +762,12 @@ srw memory history [COMMIT] [flags]
 Show your note.
 
 ```text
-srw memory list
+srw memory list [flags]
 ```
+
+| Flag | Meaning |
+|---|---|
+| `--officer string` | Select the shared memory of PROJECT/NAME. A project name requires jobs:read |
 
 ## srw memory pause
 
@@ -821,13 +831,17 @@ session's id.
 Remove the line that contains WORDS.
 
 ```text
-srw memory rm WORDS
+srw memory rm WORDS [flags]
 ```
 
 ```text
 Remove the line that contains WORDS. It is gone from future sessions; earlier
 versions stay in the history of your vault.
 ```
+
+| Flag | Meaning |
+|---|---|
+| `--officer string` | Select the shared memory of PROJECT/NAME. A project name requires jobs:read |
 
 ## srw memory unpause
 
