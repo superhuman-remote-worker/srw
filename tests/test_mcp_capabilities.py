@@ -98,8 +98,8 @@ def test_every_registered_tool_has_exactly_one_capability_contract() -> None:
     # 115 existing tools, seven native manifest/resource operations, the
     # connector driver capability matrix, the four officer lifecycle tools and
     # the project-folder diff decision (accept_job_diff, reject_job_diff) and
-    # the run record summary (get_job_run_record).
-    assert len(TOOL_CAPABILITIES) == 130
+    # the run record summary and get_officer.
+    assert len(TOOL_CAPABILITIES) == 131
 
 
 def test_capability_contract_records_required_risk_and_transport_fields() -> None:
@@ -162,11 +162,11 @@ def test_health_build_info_reports_digest_provenance_and_artifact_match(
 
     info = _build_info(artifact)
 
-    assert info["tool_schema_revision"] == "20"
+    assert info["tool_schema_revision"] == "21"
     assert info["tool_schema_digest"] == schema["digest"]
     assert info["schema_artifact_digest"] == schema["digest"]
     assert info["schema_artifact_status"] == "match"
-    assert info["tool_count"] == 130
+    assert info["tool_count"] == 131
     assert info["source_revision"] == "source-test-revision"
     assert info["release_version"] == "test-release"
     assert info["artifact_digest"] == "sha256:image-test-digest"

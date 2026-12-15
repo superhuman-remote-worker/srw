@@ -309,12 +309,17 @@ class TestRefusals:
             {"enabled": True},
             {"enabled": False, "conference": True},
             "lineage",
+            "talk",
         ],
     )
     async def test_officer_and_conference_threads_are_refused(self, review, officer):
         await _granted(review)
         if officer == "lineage":
             review.store.lineage = [THREAD]
+        elif officer == "talk":
+            review.store.threads[THREAD]["metadata"] = {
+                "officer_talk": {"automation_id": OTHER}
+            }
         else:
             review.store.threads[THREAD]["metadata"] = {
                 "config_override": {"officer": officer}

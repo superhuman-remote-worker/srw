@@ -408,6 +408,7 @@ async def admit_job(
                 requested_workspace_backend=config.requested_workspace_backend,
                 workspace_selection=workspace_selection,
                 root_creation=config.root_creation,
+                creator_grant_id=scope.creator_grant_id,
                 effective_user_id=scope.user_id,
                 project_id=config.project_id,
                 datasource_ids=datasources.datasource_ids,

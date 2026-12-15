@@ -242,6 +242,8 @@ def project_document(
                     "config": {"config": config, "communicationPolicy": policy},
                 },
             }
+    if previous and "officers" in previous["document"]["spec"]:
+        doc["spec"]["officers"] = deepcopy(previous["document"]["spec"]["officers"])
     validate_documents([doc])
     return doc, recipe
 
@@ -839,6 +841,12 @@ async def persist_officer_controller(db, project_id, post):
                 "communicationPolicy": _object(post.get("communication_policy")),
             },
         }
+    return await save_project_edit(db, project_id, resource, document, resolved)
+
+
+async def save_project_edit(db, project_id, resource, document, resolved):
+    """Publish an authorized edit under the existing catalog transaction."""
+    store = ManifestStore(db)
     validate_documents([document])
     await store.lock_identity(document)
     saved, _ = await store.save(

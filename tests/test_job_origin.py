@@ -13,6 +13,7 @@ See knowledge-base/knowledge/features/job_origin_provenance.md.
 from __future__ import annotations
 
 import ast
+import re
 from pathlib import Path
 
 import pytest
@@ -30,6 +31,8 @@ class TestVocabulary:
             "user",
             "session",
             "automation",
+            "wake_check",
+            "job",
             "telephony",
             "loop",
             "officer",
@@ -218,3 +221,47 @@ class TestEveryCreationPathStamps:
             "raw INSERT INTO jobs bypasses create_job() and its origin stamp: "
             + ", ".join(offenders)
         )
+
+
+class TestOnlyAnAutomationsFireLinksAJobToIt:
+    """``jobs.automation_id`` and ``jobs.officer_role`` are facts the officer
+    loop decides on (which job is an officer's wake check, whether its worker
+    still runs). They are worth that only while one function writes them: a
+    second writer, or a caller's value reaching the parameter, would let a
+    job pose as an officer's."""
+
+    SERVER_WRITTEN = {"automation_id", "officer_role"}
+
+    def test_one_call_site_passes_the_two_columns(self):
+        writers: list[str] = []
+        for path in sorted(ORCHESTRATOR.rglob("*.py")):
+            for call in _create_job_calls(ast.parse(path.read_text())):
+                if self.SERVER_WRITTEN & {kw.arg for kw in call.keywords}:
+                    writers.append(str(path.relative_to(ORCHESTRATOR)))
+        assert writers == ["services/automations.py"]
+
+    def test_no_statement_but_the_insert_writes_them_on_jobs(self):
+        """No UPDATE of jobs sets either column in application code. (The
+        migrations' replay step may take a role away; it never gives one.)"""
+        setter = re.compile(
+            r"UPDATE\s+jobs\b[^;]*?\bSET\b[^;]*?\b(automation_id|officer_role)\s*=",
+            re.IGNORECASE | re.DOTALL,
+        )
+        offenders = [
+            str(path.relative_to(ROOT))
+            for root in (ORCHESTRATOR, ROOT / "src" / "agent", ROOT / "src" / "shared")
+            for path in sorted(root.rglob("*.py"))
+            if setter.search(path.read_text())
+        ]
+        assert offenders == []
+
+    def test_the_public_job_body_cannot_carry_them(self):
+        from orchestrator.services.job_create_ingress import (
+            PUBLIC_JOB_CONTEXT_RESERVED_KEYS,
+        )
+
+        assert {
+            "automation_id",
+            "automation_fired_by",
+            "automation_prompt_source",
+        } <= set(PUBLIC_JOB_CONTEXT_RESERVED_KEYS)

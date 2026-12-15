@@ -29,6 +29,7 @@ from agent.core.context import ContextConfig, ContextManager
 from agent.core.summarizer import load_summarizer_prompt
 from shared.permission_modes import DEFAULT_PERMISSION_MODE
 from shared.personal_memory import past_sessions_granted, personal_memory_granted
+from agent.tools.officer_memory import talk_mode
 from shared.runtime.core.loader import (
     AgentConfig,
     FileResolver,
@@ -733,6 +734,7 @@ class PersistentSession:
             model=self.config.llm.model or "",
             tool_names=[t.name for t in self.tools] if self.tools else None,
             prompt_type="interactive",
+            officer_talk=bool(talk_mode(self.personal_memory_grant)),
             # A stateless session cannot run a background child; the
             # delegation floor must not offer one (same test as the lane).
             delegation_background_available=self.shell_owner_token is None,
@@ -2732,6 +2734,11 @@ class PersistentSession:
             knowledge_store=self.knowledge_store,
             knowledge_bindings=list(self.knowledge_bindings),
             runtime_actor=self.runtime_actor,
+            officer_memory=talk_mode(self.personal_memory_grant),
+            personal_memory_in_talk=bool(
+                talk_mode(self.personal_memory_grant)
+                and personal_memory_granted(self.personal_memory_grant)
+            ),
             orchestrator_client=self.orchestrator_client,
         )
         # Mark the parent before factories close over this context.  Even if a
@@ -3216,7 +3223,9 @@ class PersistentSession:
 
         for granted, names in (
             (
-                personal_memory_granted(self.personal_memory_grant),
+                talk_mode(self.personal_memory_grant) == "write"
+                if talk_mode(self.personal_memory_grant)
+                else personal_memory_granted(self.personal_memory_grant),
                 PERSONAL_MEMORY_TOOL_NAMES,
             ),
             (
@@ -3590,6 +3599,7 @@ class PersistentSession:
                 model=self.config.llm.model or "",
                 tool_names=[tool.name for tool in self.tools],
                 prompt_type="interactive",
+                officer_talk=bool(talk_mode(self.personal_memory_grant)),
                 delegation_background_available=self.shell_owner_token is None,
             )
         backend_name = type(getattr(self.workspace_manager, "backend", None)).__name__

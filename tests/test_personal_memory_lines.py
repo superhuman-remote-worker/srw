@@ -233,3 +233,22 @@ class TestCaps:
             "are under 70 %."
         )
         assert "of their size" not in saved_text(run(note, remove("b")))
+
+
+def test_officer_headings_keep_order_and_accept_the_cli_section_names():
+    edit = apply(
+        "",
+        [
+            add("Read the charter", "References"),
+            add("Handled through 43"),
+            add("Waiting for review", "What is at stake now"),
+        ],
+        today=TODAY,
+        officer=True,
+    )
+    assert [line for line in edit.content.splitlines() if line.startswith("##")] == [
+        "## Handled work",
+        "## Open work",
+        "## References",
+    ]
+    assert refused("", add("For the worker", "Open work")).case == "unknown_section"

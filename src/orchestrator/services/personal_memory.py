@@ -14,8 +14,8 @@ read without waiting for the forge.
   forge is not asked: it is needed to save, to show the history, to restore
   and to repair, never to read.
 * **The write path.** The orchestrator is the only writer, and the forge
-  orders the writers with compare-and-swap on the file's blob id. No database
-  lock is held across a forge call. A refused commit is read again and the
+  orders the writers with compare-and-swap on the file's blob id. An officer commit pins the worker row until the forge answers.
+  Personal saves take no such lock. A refused commit is read again and the
   change applied to what is there; a lost answer is decided by reading the
   file; a collision with another commit to the repository (the forge answers
   500, and the file is unchanged) is retried after a short random pause. Four
@@ -33,6 +33,7 @@ read without waiting for the forge.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import random
 import re
@@ -43,6 +44,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 import shared.personal_memory as lines
+from orchestrator.database.repositories import officer_memory as officer_store
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +99,27 @@ class Vault:
     repository_id: str
     name: str
     branch: str
+    path: str = MEMORY_PATH
+
+
+@dataclass(frozen=True)
+class OfficerSubject:
+    """Selected by the server, only after it authorizes the caller."""
+
+    worker_id: str
+    project_id: str
+    name: str
+    writable: bool
+    job_id: str | None = None
+
+    @property
+    def path(self) -> str:
+        from uuid import UUID
+
+        return f"memory/officers/{UUID(self.worker_id)}/MEMORY.md"
+
+
+Subject = str | OfficerSubject
 
 
 @dataclass(frozen=True)
@@ -149,8 +172,26 @@ class PersonalMemoryDependencies:
 # -- eligibility ---------------------------------------------------------------
 
 
-async def eligibility(user_id: str, deps: PersonalMemoryDependencies) -> Eligibility:
+async def eligibility(
+    user_id: Subject, deps: PersonalMemoryDependencies
+) -> Eligibility:
     """Whether this user has personal memory, from the database alone (§4.1)."""
+    if isinstance(user_id, OfficerSubject):
+        from orchestrator.services.kb_reindex import resolve_kb_repo
+
+        ref = await resolve_kb_repo(deps.store, user_id.project_id)
+        if ref is None or ref.role != "knowledge":
+            return Eligibility("no_vault")
+        if ref.forge != "gitea" or not ref.is_managed or not ref.repository_id:
+            return Eligibility("foreign_vault")
+        return Eligibility(
+            vault=Vault(
+                ref.repository_id,
+                ref.name or ref.repo,
+                ref.branch or "main",
+                user_id.path,
+            )
+        )
     if not deps.enabled():
         return Eligibility("switched_off")
     row = await deps.store.personal_memory_eligibility(user_id)
@@ -234,7 +275,20 @@ async def session_grant(
     if stored is None:
         memory, past = await _decide(thread, caller_kind, project_ids, deps)
         stored = await deps.store.store_session_memory_grant(thread_id, memory, past)
-    return {"memory": stored[0], "past_sessions": stored[1]}
+    grant = {"memory": stored[0], "past_sessions": stored[1]}
+    metadata = thread.get("metadata") or {}
+    if isinstance(metadata, str):
+        metadata = json.loads(metadata)
+    if caller_kind == "human" and "officer_talk" in metadata:
+        from orchestrator.services import officer_memory
+
+        subject = await officer_memory.for_talk(
+            deps.store, thread_id, thread.get("user_id"), thread.get("project_id")
+        )
+        grant["officer_talk"] = True
+        grant["officer_read"] = subject is not None
+        grant["officer_write"] = bool(subject and subject.writable)
+    return grant
 
 
 @dataclass(frozen=True)
@@ -247,7 +301,7 @@ class SessionCaller:
 
 
 async def session_refusal(
-    caller: SessionCaller, deps: PersonalMemoryDependencies
+    caller: SessionCaller, deps: PersonalMemoryDependencies, *, writing: bool = False
 ) -> str | None:
     """Why a running session may not read or change the note now, as the
     result text it reads (Appendix A.3), or None. Checked on every read and
@@ -256,6 +310,16 @@ async def session_refusal(
     stored = await deps.store.get_session_memory_grant(caller.thread_id)
     if not stored or not stored[0]:
         return lines.NOT_AVAILABLE
+    if writing:
+        # Use the server seed even for a direct call from a session runtime.
+        thread = await deps.store.get_thread(caller.thread_id)
+        if not thread:
+            return lines.NOT_AVAILABLE
+        metadata = thread.get("metadata") or {}
+        if isinstance(metadata, str):
+            metadata = json.loads(metadata)
+        if "officer_talk" in metadata:
+            return "Personal memory is read-only while talking to an officer."
     if not deps.enabled():
         return lines.NOT_AVAILABLE
     row = await deps.store.get_user_memory(caller.user_id)
@@ -287,6 +351,12 @@ async def past_sessions_refusal(
 # -- the mirror ----------------------------------------------------------------
 
 
+async def _get_note(deps, subject: Subject):
+    if isinstance(subject, OfficerSubject):
+        return await officer_store.read(deps.store, subject.worker_id)
+    return await deps.store.get_user_memory(subject)
+
+
 def _note(row: dict | None, *, vault: Vault | None = None) -> Note:
     if not row:
         return Note(vault=vault)
@@ -303,7 +373,7 @@ def _note(row: dict | None, *, vault: Vault | None = None) -> Note:
 
 async def _mirror(
     deps: PersonalMemoryDependencies,
-    user_id: str,
+    user_id: Subject,
     *,
     expected: str | None,
     content: str,
@@ -313,8 +383,7 @@ async def _mirror(
     writer: str | None,
 ) -> bool:
     """Write the mirror if it still holds ``expected``; True when written."""
-    return await deps.store.write_user_memory(
-        user_id,
+    fields = dict(
         expected_blob=expected,
         content=content,
         blob_sha=blob,
@@ -323,6 +392,9 @@ async def _mirror(
         branch=vault.branch,
         last_writer=writer,
     )
+    if isinstance(user_id, OfficerSubject):
+        return await officer_store.write(deps.store, user_id.worker_id, **fields)
+    return await deps.store.write_user_memory(user_id, **fields)
 
 
 async def _ensure_forge(deps: PersonalMemoryDependencies) -> bool:
@@ -360,40 +432,49 @@ def action_of(operations: Sequence[lines.Operation]) -> str:
 # -- reading -------------------------------------------------------------------
 
 
-async def read(user_id: str, deps: PersonalMemoryDependencies) -> Note:
+async def read(user_id: Subject, deps: PersonalMemoryDependencies) -> Note:
     """The note as the mirror holds it, with the user's eligibility.
 
     No forge call: sessions read this way, and the page too when the forge
     does not answer. An unavailable user still sees what the mirror holds.
     """
     found = await eligibility(user_id, deps)
-    row = await deps.store.get_user_memory(user_id)
+    row = await _get_note(deps, user_id)
     note = _note(row, vault=found.vault)
     if not found.ok:
         return replace(note, available=False, reason=found.reason)
     return note
 
 
-async def open_page(user_id: str, deps: PersonalMemoryDependencies) -> Note:
+async def open_page(user_id: Subject, deps: PersonalMemoryDependencies) -> Note:
     """The note for the Memory page, after repair (§4.1 "Repair and recovery")."""
     found = await eligibility(user_id, deps)
     if not found.ok or found.vault is None:
-        row = await deps.store.get_user_memory(user_id)
+        row = await _get_note(deps, user_id)
         return replace(_note(row), available=False, reason=found.reason)
     return await repair(user_id, found.vault, deps)
 
 
-async def repair(user_id: str, vault: Vault, deps: PersonalMemoryDependencies) -> Note:
+async def repair(
+    user_id: Subject, vault: Vault, deps: PersonalMemoryDependencies
+) -> Note:
     """Compare the file with the mirror and settle which one is right."""
-    row = await deps.store.get_user_memory(user_id)
+    row = await _get_note(deps, user_id)
     note = _note(row, vault=vault)
+    # A worker or wake check could repeat external work if a failed read
+    # looked like a new file. Personal sessions retain their cached view.
+    unavailable = (
+        replace(note, available=False, reason="file_unreadable")
+        if isinstance(user_id, OfficerSubject)
+        else note
+    )
     if not await _ensure_forge(deps):
-        return note
+        return unavailable
     state = await deps.forge.read_text_file(
-        vault.name, MEMORY_PATH, ref=vault.branch, timeout=CALL_TIMEOUT
+        vault.name, vault.path, ref=vault.branch, timeout=CALL_TIMEOUT
     )
     if state.status == "unavailable":
-        return note
+        return unavailable
     same_place = row is not None and (
         str(row.get("repository_id") or "") == vault.repository_id
         and (row.get("branch") or vault.branch) == vault.branch
@@ -413,7 +494,7 @@ async def repair(user_id: str, vault: Vault, deps: PersonalMemoryDependencies) -
             vault=vault,
             writer=note.last_writer,
         )
-        return _note(await deps.store.get_user_memory(user_id), vault=vault)
+        return _note(await _get_note(deps, user_id), vault=vault)
     mirror_has_text = bool(note.content.strip())
     lost_history = False
     if row is not None and row.get("blob_sha"):
@@ -424,9 +505,11 @@ async def repair(user_id: str, vault: Vault, deps: PersonalMemoryDependencies) -
                 vault.name, note.commit, timeout=CALL_TIMEOUT
             )
             if exists is None:
-                return note
+                return unavailable
             lost_history = not exists
     if lost_history and mirror_has_text:
+        if isinstance(user_id, OfficerSubject) and not user_id.writable:
+            return replace(note, available=False, reason="file_unreadable")
         # The repository lost history (recreated, restored older, branch
         # repointed) or is another one: the mirror wins and is committed back,
         # so a restore of the forge cannot bring removed lines back and an
@@ -438,6 +521,7 @@ async def repair(user_id: str, vault: Vault, deps: PersonalMemoryDependencies) -
             note.content,
             current_blob,
             commit_message("system", "restore"),
+            subject=user_id,
         )
         if result.status == "committed":
             await _mirror(
@@ -450,11 +534,9 @@ async def repair(user_id: str, vault: Vault, deps: PersonalMemoryDependencies) -
                 vault=vault,
                 writer="system",
             )
-            deps.log.info(
-                "Personal memory of user %s restored from the mirror", user_id
-            )
-            return _note(await deps.store.get_user_memory(user_id), vault=vault)
-        return note
+            deps.log.info("Memory of %s restored from the mirror", user_id)
+            return _note(await _get_note(deps, user_id), vault=vault)
+        return unavailable
     if state.status == "found":
         # Git wins: changed in the forge, or the database is older.
         await _mirror(
@@ -467,8 +549,10 @@ async def repair(user_id: str, vault: Vault, deps: PersonalMemoryDependencies) -
             vault=vault,
             writer=note.last_writer,
         )
-        return _note(await deps.store.get_user_memory(user_id), vault=vault)
-    if mirror_has_text:
+        return _note(await _get_note(deps, user_id), vault=vault)
+    if mirror_has_text or (
+        isinstance(user_id, OfficerSubject) and state.status != "missing"
+    ):
         reason = "file_missing" if state.status == "missing" else "file_unreadable"
         return replace(note, available=False, reason=reason)
     return note
@@ -484,11 +568,24 @@ async def _commit(
     blob: str | None,
     message: str,
     timeout: float = CALL_TIMEOUT,
+    *,
+    subject: Subject,
 ):
+    if isinstance(subject, OfficerSubject):
+        async with deps.store.transaction_scope() as conn:
+            if not await officer_store.lock_writer(
+                conn, subject.worker_id, subject.project_id
+            ):
+                raise MemoryUnavailable("no_vault")
+            return await _commit_file(deps, vault, text, blob, message, timeout)
+    return await _commit_file(deps, vault, text, blob, message, timeout)
+
+
+async def _commit_file(deps, vault, text, blob, message, timeout):
     return await deps.forge.commit_text_file(
         vault.name,
         vault.branch,
-        MEMORY_PATH,
+        vault.path,
         text,
         message=message,
         blob_sha=blob,
@@ -504,11 +601,11 @@ class _Current:
 
 
 async def _current(
-    user_id: str, vault: Vault, deps: PersonalMemoryDependencies
+    user_id: Subject, vault: Vault, deps: PersonalMemoryDependencies
 ) -> _Current:
     """What the next commit is based on: the mirror, or the file when the
     mirror holds no version of it (first use, after "Delete all")."""
-    row = await deps.store.get_user_memory(user_id)
+    row = await _get_note(deps, user_id)
     if row is not None and row.get("blob_sha"):
         same_place = (
             str(row.get("repository_id") or "") == vault.repository_id
@@ -519,12 +616,12 @@ async def _current(
             note = await repair(user_id, vault, deps)
             if not note.available:
                 raise MemoryUnavailable(note.reason or "file_unreadable")
-            row = await deps.store.get_user_memory(user_id) or {}
+            row = await _get_note(deps, user_id) or {}
         return _Current(
             row.get("content") or "", row.get("blob_sha"), row.get("blob_sha")
         )
     state = await deps.forge.read_text_file(
-        vault.name, MEMORY_PATH, ref=vault.branch, timeout=CALL_TIMEOUT
+        vault.name, vault.path, ref=vault.branch, timeout=CALL_TIMEOUT
     )
     if state.status == "found":
         return _Current(state.text, state.blob_sha, None)
@@ -536,7 +633,7 @@ async def _current(
 
 
 async def _write(
-    user_id: str,
+    user_id: Subject,
     vault: Vault,
     target: Callable[[str], tuple[str | None, Any]],
     *,
@@ -556,26 +653,32 @@ async def _write(
     Raises :class:`NotSaved`, :class:`StaleBase`, :class:`MemoryUnavailable`
     or whatever ``target`` raises.
     """
+    if isinstance(user_id, OfficerSubject) and not user_id.writable:
+        raise MemoryUnavailable("read_only")
     if not await _ensure_forge(deps):
         raise NotSaved()
     deadline = deps.monotonic() + SAVE_BUDGET
     current = await _current(user_id, vault, deps)
     if check_base and (base_blob or None) != (current.mirror_blob or None):
-        raise StaleBase(_note(await deps.store.get_user_memory(user_id), vault=vault))
+        raise StaleBase(_note(await _get_note(deps, user_id), vault=vault))
     attempts = 0
     while attempts < ATTEMPTS and deps.monotonic() < deadline:
         attempts += 1
         text, payload = target(current.content)
         if text == current.content or (text is None and current.blob is None):
             return (
-                _note(await deps.store.get_user_memory(user_id), vault=vault),
+                _note(await _get_note(deps, user_id), vault=vault),
                 payload,
                 False,
             )
         name = action(payload) if callable(action) else action
         message = commit_message(writer, name, session_id=session_id, seq=seq)
+        if isinstance(user_id, OfficerSubject) and user_id.job_id:
+            message += f"\n\nJob: {user_id.job_id}"
         remaining = max(0.5, min(CALL_TIMEOUT, deadline - deps.monotonic()))
-        result = await _commit(deps, vault, text, current.blob, message, remaining)
+        result = await _commit(
+            deps, vault, text, current.blob, message, remaining, subject=user_id
+        )
         if result.status == "committed":
             await _mirror(
                 deps,
@@ -588,12 +691,12 @@ async def _write(
                 writer=writer,
             )
             return (
-                _note(await deps.store.get_user_memory(user_id), vault=vault),
+                _note(await _get_note(deps, user_id), vault=vault),
                 payload,
                 True,
             )
         state = await deps.forge.read_text_file(
-            vault.name, MEMORY_PATH, ref=vault.branch, timeout=CALL_TIMEOUT
+            vault.name, vault.path, ref=vault.branch, timeout=CALL_TIMEOUT
         )
         if result.status == "unknown":
             landed = (
@@ -614,7 +717,7 @@ async def _write(
                     writer=writer,
                 )
                 return (
-                    _note(await deps.store.get_user_memory(user_id), vault=vault),
+                    _note(await _get_note(deps, user_id), vault=vault),
                     payload,
                     True,
                 )
@@ -656,7 +759,7 @@ async def _write(
 
 
 async def edit(
-    user_id: str,
+    user_id: Subject,
     operations: Sequence[lines.Operation],
     *,
     writer: str,
@@ -683,7 +786,9 @@ async def edit(
     today = deps.today()
 
     def target(content: str) -> tuple[str, lines.Edit]:
-        result = lines.apply(content, ops, today=today)
+        result = lines.apply(
+            content, ops, today=today, officer=isinstance(user_id, OfficerSubject)
+        )
         if guard is not None:
             guard(result)
         return result.content, result
@@ -703,7 +808,7 @@ async def edit(
     return Saved(note=note, edit=result, text=lines.saved_text(result))
 
 
-async def clear(user_id: str, *, deps: PersonalMemoryDependencies) -> Note:
+async def clear(user_id: Subject, *, deps: PersonalMemoryDependencies) -> Note:
     """ "Delete all": a commit that removes the file, and an empty mirror."""
     found = await eligibility(user_id, deps)
     if not found.ok or found.vault is None:
@@ -720,7 +825,7 @@ async def clear(user_id: str, *, deps: PersonalMemoryDependencies) -> Note:
 
 
 async def restore(
-    user_id: str,
+    user_id: Subject,
     commit: str | None,
     *,
     deps: PersonalMemoryDependencies,
@@ -746,12 +851,14 @@ async def restore(
             deps=deps,
         )
         return note
-    row = await deps.store.get_user_memory(user_id)
+    row = await _get_note(deps, user_id)
     text = (row or {}).get("content") or ""
+    if isinstance(user_id, OfficerSubject) and not user_id.writable:
+        raise MemoryUnavailable("read_only")
     if not await _ensure_forge(deps):
         raise NotSaved()
     state = await deps.forge.read_text_file(
-        vault.name, MEMORY_PATH, ref=vault.branch, timeout=CALL_TIMEOUT
+        vault.name, vault.path, ref=vault.branch, timeout=CALL_TIMEOUT
     )
     if state.status == "unavailable":
         raise NotSaved()
@@ -765,6 +872,7 @@ async def restore(
         text,
         state.blob_sha if state.status != "missing" else None,
         commit_message("system", "restore"),
+        subject=user_id,
     )
     if result.status != "committed":
         raise NotSaved()
@@ -778,7 +886,7 @@ async def restore(
         vault=vault,
         writer="system",
     )
-    return _note(await deps.store.get_user_memory(user_id), vault=vault)
+    return _note(await _get_note(deps, user_id), vault=vault)
 
 
 async def set_paused(

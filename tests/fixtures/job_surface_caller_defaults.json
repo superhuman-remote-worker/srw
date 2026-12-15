@@ -1,4 +1,40 @@
 {
+  "job": {
+    "job_control": [
+      "accept_job_diff",
+      "approve_job",
+      "cancel_job",
+      "create_job",
+      "pause_job",
+      "reject_job_diff",
+      "resume_job_with_feedback",
+      "send_message_to_job",
+      "steer_job"
+    ],
+    "job_inspection": [
+      "get_audit_trail",
+      "get_chat_history",
+      "get_current_todos",
+      "get_frozen_job",
+      "get_job",
+      "get_job_completion_report",
+      "get_job_log",
+      "get_job_progress",
+      "get_job_summary",
+      "get_llm_request",
+      "get_message_thread",
+      "get_stuck_jobs",
+      "get_todo_archive",
+      "get_todos",
+      "list_job_evidence",
+      "list_jobs",
+      "list_llm_requests",
+      "list_message_threads",
+      "list_todo_archives",
+      "read_job_evidence",
+      "search_audit"
+    ]
+  },
   "mcp": {
     "job_control": [
       "accept_job_diff",

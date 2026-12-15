@@ -563,6 +563,7 @@ async def provision_project_knowledge_repo(
     project: dict[str, Any],
     owner_id: str | None,
     *,
+    reserved_connector: dict[str, Any] | None = None,
     dependencies: ProjectProvisioningDependencies,
 ) -> dict[str, Any] | None:
     """Create the project's knowledge repo and attach it as its own KB.
@@ -591,8 +592,6 @@ async def provision_project_knowledge_repo(
 
     Returns the created datasource row, or None when Gitea refused the repo.
     """
-    from orchestrator.services.kb_datasources import NATIVE_PROJECT_CONFIG_KEY
-
     store = dependencies.store
     logger = dependencies.logger
 
@@ -644,9 +643,30 @@ async def provision_project_knowledge_repo(
                 f"knowledge repo: {e}"
             )
 
+    # Manifest officer setup reserves the connector in the same revision as
+    # the officer, so attaching the vault cannot invalidate the apply result.
+    datasource = reserved_connector or await create_knowledge_connector(
+        store, project, owner_id
+    )
+    logger.info(
+        "Provisioned knowledge repo '%s' + KB connector %s for project %s",
+        repo_name,
+        datasource["id"],
+        project_id,
+    )
+    return datasource
+
+
+async def create_knowledge_connector(store, project, owner_id):
+    """The native vault's project link, independent of forge provisioning."""
+    from orchestrator.services.kb_datasources import NATIVE_PROJECT_CONFIG_KEY
+
+    project_id = str(project["id"])
+    id8 = project_id[:8]
+    repo_name = f"project-{id8}-knowledge"
     # Names are unique per (name, type, owner), so the id8 keeps two projects
     # with the same title from colliding on their KB connectors.
-    datasource = await store.create_datasource(
+    return await store.create_datasource(
         name=f"{project['name']} Knowledge ({id8})",
         ds_type="kb",
         connection_url=None,
@@ -661,13 +681,6 @@ async def provision_project_knowledge_repo(
         auto_attach=True,
         project_ids=[project_id],
     )
-    logger.info(
-        "Provisioned knowledge repo '%s' + KB connector %s for project %s",
-        repo_name,
-        datasource["id"],
-        project_id,
-    )
-    return datasource
 
 
 @dataclass(frozen=True, repr=False)

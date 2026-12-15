@@ -24,6 +24,7 @@ from orchestrator.routers import (
     datasources as datasources_routes,
     knowledge as knowledge_routes,
     media as media_routes,
+    project_officers as project_officers_routes,
     projects as projects_routes,
 )
 from orchestrator.security import access, auth
@@ -183,6 +184,28 @@ def projects_dependencies(
         require_project_member=access.require_project_member,
         require_project_owner=access.require_project_owner,
         require_job_access=access.require_job_access,
+    )
+
+
+def project_officers_dependencies(
+    resources: ApplicationResources,
+) -> project_officers_routes.ProjectOfficersDependencies:
+    """The officers of a project (two automations each): the store and the
+    two project gates, read for members and write for the owner."""
+    from orchestrator.application.sessions import thread_admission_dependencies
+    from orchestrator.application.personal_memory import personal_memory_dependencies
+    from orchestrator.services import thread_admission
+
+    return project_officers_routes.ProjectOfficersDependencies(
+        provisioning=project_provisioning_dependencies(resources),
+        memory=personal_memory_dependencies(resources),
+        create_thread=functools.partial(
+            thread_admission.create_thread,
+            dependencies=thread_admission_dependencies(resources),
+        ),
+        store=resources.postgres_db,
+        require_project_member=access.require_project_member,
+        require_project_owner=access.require_project_owner,
     )
 
 

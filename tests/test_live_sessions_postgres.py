@@ -872,6 +872,77 @@ class TestLiveAutomations:
         assert refused["last_fired_at"] >= fired["last_fired_at"]
 
     @pytest.mark.asyncio
+    async def test_a_run_by_hand_is_counted_by_the_same_rule(self, db):
+        """Run now and an officer's worker start count through the same
+        function as a live session; only they may fire a switched-off row."""
+        owner = await _user(db)
+        row = await db.create_automation(
+            owner_id=owner,
+            name="on demand",
+            trigger_type="manual",
+            expert="developer",
+            prompt="p",
+            max_fires_per_day=2,
+            enabled=False,
+        )
+        automation = str(row["id"])
+        assert row["cron_expr"] is None and row["next_run_at"] is None
+
+        assert (
+            await db.count_automation_fire(automation, require_enabled=True) == "paused"
+        )
+        assert (await db.get_automation(automation))["fires_today_count"] == 0
+        for expected in ("counted", "counted", "at_cap", "at_cap"):
+            assert (
+                await db.count_automation_fire(automation, require_enabled=False)
+                == expected
+            )
+        counted = await db.get_automation(automation)
+        assert counted["fires_today_count"] == 2
+        assert counted["enabled"] is False
+        assert (
+            await db.count_automation_fire(str(uuid4()), require_enabled=False)
+            == "missing"
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_count_and_its_record_join_the_callers_transaction(self, db):
+        owner = await _user(db)
+        row = await db.create_automation(
+            owner_id=owner,
+            name="worker",
+            trigger_type="manual",
+            expert="developer",
+            prompt="p",
+        )
+        automation = str(row["id"])
+        job = await _job(db, owner)
+
+        class Abandon(Exception):
+            pass
+
+        with pytest.raises(Abandon):
+            async with db.acquire() as conn, conn.transaction():
+                assert (
+                    await db.count_automation_fire(
+                        automation, require_enabled=True, conn=conn
+                    )
+                    == "counted"
+                )
+                await db.record_automation_fire(automation, job_id=job, conn=conn)
+                raise Abandon
+        untouched = await db.get_automation(automation)
+        assert untouched["fires_today_count"] == 0
+        assert untouched["run_count"] == 0 and untouched["last_job_id"] is None
+
+        async with db.acquire() as conn, conn.transaction():
+            await db.count_automation_fire(automation, require_enabled=True, conn=conn)
+            await db.record_automation_fire(automation, job_id=job, conn=conn)
+        kept = await db.get_automation(automation)
+        assert kept["fires_today_count"] == 1 and kept["run_count"] == 1
+        assert str(kept["last_job_id"]) == job and kept["last_status"] is None
+
+    @pytest.mark.asyncio
     async def test_the_shape_and_connector_are_updatable(self, db):
         owner, connector = await _user(db), await _connector(db)
         moved = await _connector(db)

@@ -42,6 +42,7 @@ SECTIONS = (
     "Where things are",
 )
 DEFAULT_SECTION = "How they want things done"
+OFFICER_SECTIONS = ("About the officer", "Handled work", "Open work", "References")
 
 #: The key a session's grant travels under, from the orchestrator's attach
 #: payload to the agent: ``{"memory": bool, "past_sessions": bool}``,
@@ -78,7 +79,6 @@ HISTORY_KEEPS = "Earlier versions stay in the history of the user's vault."
 _HEADING_RE = re.compile(r"^#{1,6}\s+(.*?)\s*#*\s*$")
 _DATE_RE = re.compile(r"\s*\(\d{4}-\d{2}-\d{2}\)\s*$")
 _BULLET_RE = re.compile(r"^\s*[-*+]\s+")
-_SECTION_KEYS = {section.lower(): section for section in SECTIONS}
 
 
 class Refused(Exception):
@@ -213,15 +213,18 @@ def _fact(text: str | None) -> str:
     return fact
 
 
-def _section(section: str | None) -> str:
+def _section(section: str | None, sections: tuple[str, ...]) -> str:
     name = " ".join((section or "").split()).lstrip("#").strip()
     if not name:
-        return DEFAULT_SECTION
-    found = _SECTION_KEYS.get(name.lower())
+        return sections[1]
+    # The CLI and earlier tool clients send the original long section names.
+    keys = {key.lower(): value for key, value in zip(SECTIONS, sections, strict=True)}
+    keys.update((value.lower(), value) for value in sections)
+    found = keys.get(name.lower())
     if found is None:
         raise Refused(
             "unknown_section",
-            f'Not saved: "{name}" is not a section. Use one of: {", ".join(SECTIONS)}.',
+            f'Not saved: "{name}" is not a section. Use one of: {", ".join(sections)}.',
         )
     return found
 
@@ -265,9 +268,11 @@ def _find(lines: list[str], words: str | None) -> int:
     return found[0]
 
 
-def _insert(lines: list[str], line: str, section: str) -> list[str]:
+def _insert(
+    lines: list[str], line: str, section: str, sections: tuple[str, ...]
+) -> list[str]:
     """``line`` at the end of ``section``; a missing section is made in the
-    order of :data:`SECTIONS`, before the first known section after it."""
+    order of the selected headings, before the first known section after it."""
     start = next(
         (
             i
@@ -277,13 +282,13 @@ def _insert(lines: list[str], line: str, section: str) -> list[str]:
         None,
     )
     if start is None:
-        rank = SECTIONS.index(section)
+        rank = sections.index(section)
+        later = {title.lower() for title in sections[rank + 1 :]}
         before = next(
             (
                 i
                 for i, other in enumerate(lines)
-                if (heading(other) or "").lower() in _SECTION_KEYS
-                and SECTIONS.index(_SECTION_KEYS[heading(other).lower()]) > rank
+                if (heading(other) or "").lower() in later
             ),
             None,
         )
@@ -327,16 +332,17 @@ def _apply_one(
     stamp: str,
     added: list[str],
     removed: list[str],
+    sections: tuple[str, ...],
 ) -> list[str]:
     keys = {_key(line) for line in lines if line.strip() and heading(line) is None}
     if operation.op == "add":
         fact = _fact(operation.text)
-        section = _section(operation.section)
+        section = _section(operation.section, sections)
         if fact.lower() in keys:
             return lines
         line = f"- {fact} ({stamp})"
         added.append(line)
-        return _insert(lines, line, section)
+        return _insert(lines, line, section, sections)
     index = _find(lines, operation.line)
     old = lines[index]
     if operation.op == "remove":
@@ -361,7 +367,9 @@ def _reason(refusal: Refused) -> str:
     return first.rstrip(".:")
 
 
-def apply(content: str, operations: Sequence[Operation], *, today: date) -> Edit:
+def apply(
+    content: str, operations: Sequence[Operation], *, today: date, officer: bool = False
+) -> Edit:
     """Apply ``operations`` to the note, together or not at all.
 
     The caps are checked against the final size. A note that is over them
@@ -375,13 +383,14 @@ def apply(content: str, operations: Sequence[Operation], *, today: date) -> Edit
         raise Refused(
             "invalid", f"Not saved: at most {MAX_OPERATIONS} changes at once."
         )
+    sections = OFFICER_SECTIONS if officer else SECTIONS
     stamp = today.isoformat()
     lines = content.splitlines()
     added: list[str] = []
     removed: list[str] = []
     for number, operation in enumerate(operations, start=1):
         try:
-            lines = _apply_one(lines, operation, stamp, added, removed)
+            lines = _apply_one(lines, operation, stamp, added, removed, sections)
         except Refused as refusal:
             if len(operations) == 1:
                 raise
@@ -576,6 +585,7 @@ __all__ = [
     "PROJECT_SWITCHED_OFF",
     "Refused",
     "SECTIONS",
+    "OFFICER_SECTIONS",
     "STOP_TRYING",
     "TARGET_SHARE",
     "USER_PAUSED",

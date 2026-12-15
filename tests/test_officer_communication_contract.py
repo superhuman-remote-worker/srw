@@ -7,7 +7,7 @@ from pathlib import Path
 
 from agent.tools.core.officer import OFFICER_TOOLS_METADATA
 
-PERSONA = Path("config/experts/centurion/persona.txt")
+PERSONA = Path("config/experts/centurion/legacy_persona.txt")
 
 
 def _contract() -> str:

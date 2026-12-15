@@ -139,12 +139,14 @@ MAPPED_JOB_STATUSES: frozenset[str] = frozenset(JOB_STATUS_STATES) | {"paused"}
 #: A job whose workspace restore is held, whatever its status.
 WORKSPACE_HELD = (WAITING, "workspace_held")
 
-#: An automation at rest, by ``trigger_type`` (the CHECK allows these three);
-#: a switched-off one is ``off`` whatever its trigger.
+#: An automation at rest, by ``trigger_type`` (every value the CHECK allows;
+#: a test compares the two); a switched-off one is ``off`` whatever its
+#: trigger.
 AUTOMATION_REST_DETAILS: dict[str, str] = {
     "cron": "scheduled",
     "live": "listening",
     "event": "event",
+    "manual": "on_demand",
 }
 AUTOMATION_OFF = (PAUSED, "off")
 
@@ -472,7 +474,8 @@ class _Frame:
     job_counts: list[LegionJobCount] = field(default_factory=list)
     automations: list[_Unit] = field(default_factory=list)
     sessions: list[_Unit] = field(default_factory=list)
-    officer: LegionOfficer | None = None
+    officer: LegionOfficer | None = None  # Legacy commissioned session
+    officers: list[LegionOfficer] = field(default_factory=list)
     states: Counter[str] = field(default_factory=Counter)
     ring_at: datetime | None = None
     active_at: datetime | None = None
@@ -673,7 +676,10 @@ async def read_legion(
         "view": VIEW_ALL if viewer.all_data else VIEW_MINE,
         "totals": {
             "units": sum(frame.total for frame in by_id.values()),
-            "officers": sum(1 for frame in by_id.values() if frame.officer),
+            "officers": sum(
+                len(frame.officers) + int(frame.officer is not None)
+                for frame in by_id.values()
+            ),
             **{
                 state: totals[state]
                 for state in (WORKING, WAITING, STANDING_BY, PAUSED)
@@ -721,7 +727,10 @@ def _frames(
         frame.note(unit.state, unit.since, now)
     for officer in officers:
         frame = _frame_of(frames, officer.project_id)
-        frame.officer = officer
+        if officer.worker_id is None:
+            frame.officer = officer
+        else:
+            frame.officers.append(officer)
         state, _detail, since = officer_look(officer)
         frame.note(state, since, now)
     return frames
@@ -798,6 +807,11 @@ def _century(
         "project_name": project.name if project is not None else None,
         "owner_name": _owner_name(project, caller),
         "officer": _officer_wire(frame.officer),
+        **(
+            {"officers": [_officer_wire(o) for o in frame.officers]}
+            if frame.officers
+            else {}
+        ),
         "units": [unit.wire() for unit in drawn],
         "more": {"count": max(frame.total - len(drawn), 0), "by_state": by_state},
     }
@@ -825,6 +839,11 @@ def _officer_wire(officer: LegionOfficer | None) -> dict[str, Any] | None:
         return None
     state, detail, since = officer_look(officer)
     return {
+        **(
+            {"name": officer.name, "worker_id": officer.worker_id}
+            if officer.worker_id
+            else {}
+        ),
         "thread_id": officer.thread_id,
         "state": state,
         "detail": detail,
@@ -840,6 +859,8 @@ def _century_models(century: Mapping[str, Any]) -> Iterable[str | None]:
         yield unit["model"]
     if century["officer"] is not None:
         yield century["officer"]["model"]
+    for officer in century.get("officers", ()):
+        yield officer["model"]
 
 
 __all__ = [

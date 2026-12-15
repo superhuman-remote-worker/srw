@@ -3,6 +3,7 @@
 from copy import deepcopy
 import json
 from pathlib import Path
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import asyncpg
@@ -28,7 +29,7 @@ from orchestrator.services.manifest_projects import (
     validate_project_activation,
 )
 from orchestrator.services.manifest_resources import ManifestResourceService
-from orchestrator.services.manifest_store import ManifestStore
+from orchestrator.services.manifest_store import ManifestStore, resource_key
 from orchestrator.services.project_workspace_defaults import read_project_defaults
 from shared.manifests import validate_documents
 from shared.manifests.resolution import content_revision
@@ -968,3 +969,195 @@ async def test_named_roster_uses_canonical_catalog_and_cannot_restore_a_retired_
         {"llm": {"model": "claude-opus-4-1"}, **layer}, db_refs=retired
     )
     assert "lookup" not in result["subagents"]["roster"]
+
+
+def _officer_project(**officers):
+    return {
+        "apiVersion": "srw/v1alpha1",
+        "kind": "Project",
+        "metadata": {"name": "night-shift"},
+        "spec": {"resources": {}, "officers": officers},
+    }
+
+
+@pytest.mark.parametrize(
+    "binding",
+    [{"expert": "missing"}, {"workspace": "missing"}, {"connectors": ["missing"]}],
+)
+def test_officer_bindings_require_declared_resources(binding):
+    from shared.manifests import ManifestError
+
+    with pytest.raises(ManifestError) as exc:
+        validate_documents([_officer_project(assistant={"worker": binding})])
+    assert exc.value.issue.code == "UnknownAlias"
+
+
+@pytest.mark.asyncio
+async def test_officer_manifest_apply_reapply_and_remove(db):
+    from orchestrator.services.officer_setup import list_officers
+
+    owner, _ = await db.create_user_with_default_project("Officer admin")
+    actor = {**owner, "is_admin": True, "is_approved": True}
+    await seed_bundled_expert_manifests(db, ROOT / "config", image="trusted/srw:v1")
+    doc = _officer_project(
+        assistant={
+            "state": "Held",
+            "notices": {"woken": False, "stillRunningHours": 5},
+            "wake": {"schedule": {"cron": "5 * * * *"}, "workspace": "none"},
+            "worker": {
+                "expert": "builder",
+                "workspace": "virtual",
+                "connectors": [],
+                "prompt": "Run the checks.",
+            },
+        },
+        monitor={},
+    )
+    doc["spec"]["resources"]["experts"] = {
+        "builder": {
+            "ref": {"name": "developer", "scope": {"kind": "Catalog", "name": "shared"}}
+        }
+    }
+    svc = ManifestResourceService(db)
+    result = await svc.apply(json.dumps([doc]), actor, format="json")
+    resource = await ManifestStore(db).by_id(result["resources"][0]["uid"])
+    pid = str(resource["linked_id"])
+    assistant, monitor = await list_officers(db, pid)
+    assert assistant["state"] == "Held"
+    assert assistant["worker"]["expert"] == "developer"
+    assert assistant["wake"]["schedule"]["cron"] == "5 * * * *"
+    assert assistant["wake"]["connectors"] == {}
+    assert assistant["notices"] == {"woken": False, "still_running_hours": 5}
+    assert monitor["state"] == "Active"
+    assert resource["document"]["spec"]["officers"] == doc["spec"]["officers"]
+    again = await svc.apply(json.dumps([doc]), actor, format="json")
+    assert not again["resources"][0]["changed"]
+    assert await list_officers(db, pid) == [assistant, monitor]
+    # A direct action must not flatten a reference into a raw selector.
+    from orchestrator.services.officer_setup import hold_officer
+
+    await hold_officer(db, pid, "assistant", held=False)
+    resource = await ManifestStore(db).by_id(resource["id"])
+    live = resource["document"]["spec"]["officers"]["assistant"]
+    assert live["state"] == "Active"
+    assert live["worker"] == doc["spec"]["officers"]["assistant"]["worker"]
+    assert live["wake"] == doc["spec"]["officers"]["assistant"]["wake"]
+    doc["spec"]["officers"] = {"assistant": {"worker": {"prompt": "Updated"}}}
+    expected = {resource_key(resource["document"]): resource["resource_version"]}
+    await svc.apply(json.dumps([doc]), actor, format="json", expected_versions=expected)
+    (updated,) = await list_officers(db, pid)
+    assert updated["worker"]["automation_id"] == assistant["worker"]["automation_id"]
+    assert updated["worker"]["prompt"] == "Updated"
+
+
+@pytest.mark.asyncio
+async def test_project_with_officers_needs_a_grant_and_invalid_setup_rolls_back(
+    db, monkeypatch
+):
+    user, _ = await db.create_user_with_default_project("Officer owner")
+    svc = ManifestResourceService(db)
+    doc = _officer_project(
+        assistant={}, other={"wake": {"schedule": {"cron": "* * * * * *"}}}
+    )
+    monkeypatch.setattr(
+        db, "user_can_run_unattended_operations", AsyncMock(return_value=False)
+    )
+    with pytest.raises(HTTPException) as exc:
+        await svc.apply(json.dumps([doc]), user, format="json")
+    assert exc.value.status_code == 403
+    monkeypatch.setattr(
+        db, "user_can_run_unattended_operations", AsyncMock(return_value=True)
+    )
+    with pytest.raises(HTTPException) as exc:
+        await svc.apply(json.dumps([doc]), user, format="json")
+    assert exc.value.status_code in {400, 422}
+    assert (
+        await db.fetchval("SELECT count(*) FROM automations WHERE officer IS NOT NULL")
+        == 0
+    )
+    assert not await db.fetchval("SELECT 1 FROM projects WHERE name = 'night-shift'")
+
+
+@pytest.mark.asyncio
+async def test_officer_manifest_vault_tracks_the_applied_version_and_rolls_back(
+    db, monkeypatch
+):
+    from types import SimpleNamespace
+    import logging
+    from tests._forge_fake import ForgeFake
+    from orchestrator.services import (
+        project_provisioning,
+        personal_memory,
+        officer_memory,
+    )
+
+    owner, _ = await db.create_user_with_default_project("Officer admin")
+    actor = {**owner, "is_admin": True, "is_approved": True}
+    await seed_bundled_expert_manifests(db, ROOT / "config", image="trusted/srw:v1")
+    forge = ForgeFake()
+    forge.grant_user_repo_access = AsyncMock()
+
+    async def create(store, client, *, repo_name, **kwargs):
+        client.add_repo(repo_name)
+        return f"https://forge.invalid/srw/{repo_name}.git", None
+
+    create_repo = AsyncMock(side_effect=create)
+    monkeypatch.setattr(project_provisioning, "create_managed_repository", create_repo)
+    ports = SimpleNamespace(
+        store=db,
+        forge=forge,
+        logger=logging.getLogger(__name__),
+        repair=project_provisioning.ProjectRepairState(),
+        knowledge_index=SimpleNamespace(
+            vector_db=SimpleNamespace(fetchval=AsyncMock(return_value=False))
+        ),
+    )
+    svc = ManifestResourceService(db, provisioning=ports)
+    doc = _officer_project(assistant={"state": "Held"})
+    doc["metadata"]["name"] = "officer-storage"
+    result = await svc.apply(
+        json.dumps([doc]), actor, format="json", idempotency_key="new-vault"
+    )
+    applied = result["resources"][0]
+    pid = applied["linkedId"]
+    current = await ManifestStore(db).by_id(applied["uid"])
+    assert applied["resourceVersion"] == current["resource_version"]
+    assert applied["resource"] == current["document"]
+    assert len(current["document"]["spec"]["resources"]["connectors"]) == 1
+    assert (
+        await svc.apply(
+            json.dumps([doc]), actor, format="json", idempotency_key="new-vault"
+        )
+    )["resources"] == result["resources"]
+    create_repo.assert_awaited_once()
+    subject = await officer_memory.for_member(db, actor, pid, "assistant", writing=True)
+    deps = personal_memory.PersonalMemoryDependencies(
+        store=db, forge=forge, enabled=lambda: False
+    )
+    await officer_memory.edit(
+        subject,
+        SimpleNamespace(
+            operations=[{"op": "add", "text": "remember"}],
+            base_blob=None,
+            model_fields_set=set(),
+        ),
+        deps,
+    )
+    name = f"project-{pid[:8]}-knowledge"
+    doc = deepcopy(applied["resource"])
+    expected = {resource_key(doc): applied["resourceVersion"]}
+    doc["spec"]["officers"] = {
+        "broken": {"wake": {"schedule": {"cron": "* * * * * *"}}}
+    }
+    with pytest.raises(HTTPException):
+        await svc.apply(
+            json.dumps([doc]), actor, format="json", expected_versions=expected
+        )
+    assert "remember" in forge.text(name, subject.path)
+    assert not await db.fetchval(
+        "SELECT 1 FROM officer_memory_tasks WHERE project_id=$1", UUID(pid)
+    )
+    doc["spec"].pop("officers")
+    await svc.apply(json.dumps([doc]), actor, format="json", expected_versions=expected)
+    assert forge.text(name, subject.path) is None
+    assert len(forge.log(name, subject.path)) == 2

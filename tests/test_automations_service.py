@@ -491,6 +491,8 @@ class TestRunNowSaysWhyAFireCannotRun:
         db.get_automation = AsyncMock(
             return_value={**_make_automation_row(), "trigger_type": "cron"}
         )
+        db.count_automation_fire = AsyncMock(return_value="counted")
+        db.record_automation_fire = AsyncMock()
         monkeypatch.setattr(
             routes,
             "require_approved_user",
@@ -610,6 +612,8 @@ def test_run_now_answers_the_projected_job(monkeypatch, as_text):
     db.get_automation = AsyncMock(
         return_value={**_make_automation_row(), "trigger_type": "cron"}
     )
+    db.count_automation_fire = AsyncMock(return_value="counted")
+    db.record_automation_fire = AsyncMock()
     monkeypatch.setattr(
         routes,
         "require_approved_user",
@@ -661,3 +665,493 @@ def test_run_now_answers_the_projected_job(monkeypatch, as_text):
     assert provision.await_args.kwargs["job_row"] is job
     assert job == stored
     dependencies.trigger_dispatch.assert_called_once_with()
+
+
+class TestExtraContextOfAFire:
+    @pytest.mark.asyncio
+    async def test_the_callers_facts_are_added_to_the_jobs_context(self) -> None:
+        db = _mock_db_returning_job()
+        row = _make_automation_row()
+
+        await create_job_from_automation(
+            db,
+            row,
+            trigger_kind="manual",
+            extra_context={"automation_fired_by": "u1"},
+        )
+
+        context = db.create_job.await_args.kwargs["context"]
+        assert context["automation_fired_by"] == "u1"
+        assert context["automation_trigger"] == "manual"
+
+    @pytest.mark.asyncio
+    async def test_they_cannot_replace_the_link_to_the_automation(self) -> None:
+        db = _mock_db_returning_job()
+        row = _make_automation_row()
+
+        await create_job_from_automation(
+            db,
+            row,
+            extra_context={
+                "automation_id": "another",
+                "automation_name": "another",
+                "automation_trigger": "forged",
+            },
+        )
+
+        context = db.create_job.await_args.kwargs["context"]
+        assert context["automation_id"] == row["id"]
+        assert context["automation_name"] == row["name"]
+        assert context["automation_trigger"] == "cron"
+
+
+class TestRunNowWithAPrompt:
+    """Run now may carry one prompt for this one job; the fire is recorded."""
+
+    STORED_PROMPT = _make_automation_row()["prompt"]
+
+    def _app(self, monkeypatch, *, record=None, counted="counted"):
+        import dataclasses
+        from types import SimpleNamespace
+
+        from fastapi.testclient import TestClient
+
+        from orchestrator.application import workflows
+        from orchestrator.routers import automations as routes
+        from orchestrator.services import job_provisioning
+
+        from ._mounted_router import mount_router
+
+        job = {
+            "id": RUN_NOW_JOB_ID,
+            "status": "created",
+            "description": "x",
+            "origin": "automation",
+            "context": {"automation_id": RUN_NOW_AUTOMATION_ID},
+            "config_override": {},
+        }
+        db = MagicMock()
+        db.get_automation = AsyncMock(
+            return_value={
+                **_make_automation_row(),
+                "trigger_type": "cron",
+                "max_fires_per_day": 100,
+            }
+        )
+        db.count_automation_fire = AsyncMock(return_value=counted)
+        db.record_automation_fire = record or AsyncMock()
+        db.update_automation = AsyncMock()
+        monkeypatch.setattr(
+            routes,
+            "require_approved_user",
+            AsyncMock(return_value={"id": "caller-1", "is_admin": True}),
+        )
+        fire = AsyncMock(return_value=job)
+        monkeypatch.setattr(routes, "create_job_from_automation", fire)
+        monkeypatch.setattr(job_provisioning, "provision_job_repo", AsyncMock())
+        resources = SimpleNamespace(
+            postgres_db=db,
+            audit_reader=MagicMock(),
+            gitea_client=MagicMock(),
+            main_cloud_router=MagicMock(),
+        )
+        dependencies = dataclasses.replace(
+            workflows.automations_dependencies(resources), trigger_dispatch=MagicMock()
+        )
+        app = mount_router(
+            routes.router,
+            factories={"automations_dependencies_factory": lambda: dependencies},
+        )
+        return TestClient(app), db, fire
+
+    URL = f"/api/automations/{RUN_NOW_AUTOMATION_ID}/run-now"
+
+    def test_a_prompt_in_the_body_is_this_jobs_prompt(self, monkeypatch):
+        client, db, fire = self._app(monkeypatch)
+
+        response = client.post(self.URL, json={"prompt": "Mail from the bank arrived."})
+
+        assert response.status_code == 200
+        row = fire.await_args.args[1]
+        assert row["prompt"] == "Mail from the bank arrived."
+        assert fire.await_args.kwargs["trigger_kind"] == "manual"
+        assert fire.await_args.kwargs["extra_context"] == {
+            "automation_fired_by": "caller-1",
+            "automation_prompt_source": "request",
+        }
+        # The stored automation keeps its own prompt.
+        db.update_automation.assert_not_awaited()
+        assert db.get_automation.return_value["prompt"] == self.STORED_PROMPT
+
+    @pytest.mark.parametrize("body", [None, {}, {"prompt": None}])
+    def test_without_a_prompt_the_stored_one_is_used(self, monkeypatch, body):
+        client, _db, fire = self._app(monkeypatch)
+
+        response = (
+            client.post(self.URL) if body is None else client.post(self.URL, json=body)
+        )
+
+        assert response.status_code == 200
+        assert fire.await_args.args[1]["prompt"] == self.STORED_PROMPT
+        assert fire.await_args.kwargs["extra_context"] == {
+            "automation_fired_by": "caller-1"
+        }
+
+    @pytest.mark.parametrize("body", [{"prompt": ""}, {"message": "x"}, {"prompt": 3}])
+    def test_a_body_that_is_not_one_prompt_is_refused(self, monkeypatch, body):
+        client, _db, fire = self._app(monkeypatch)
+
+        response = client.post(self.URL, json=body)
+
+        assert response.status_code == 422
+        fire.assert_not_awaited()
+
+    def test_the_fire_is_recorded_on_the_automations_row(self, monkeypatch):
+        client, db, _fire = self._app(monkeypatch)
+
+        client.post(self.URL)
+
+        db.record_automation_fire.assert_awaited_once_with(
+            RUN_NOW_AUTOMATION_ID, job_id=RUN_NOW_JOB_ID
+        )
+
+    def test_the_run_is_counted_before_its_job_exists(self, monkeypatch):
+        client, db, fire = self._app(monkeypatch)
+        order: list[str] = []
+        db.count_automation_fire.side_effect = lambda *a, **k: (
+            order.append("count") or "counted"
+        )
+        fire.side_effect = lambda *a, **k: order.append("create") or fire.return_value
+        db.record_automation_fire.side_effect = lambda *a, **k: order.append("record")
+
+        assert client.post(self.URL).status_code == 200
+
+        assert order == ["count", "create", "record"]
+        # A switched-off automation still runs by hand.
+        db.count_automation_fire.assert_awaited_once_with(
+            RUN_NOW_AUTOMATION_ID, require_enabled=False
+        )
+
+    def test_at_the_daily_limit_nothing_is_created(self, monkeypatch):
+        client, db, fire = self._app(monkeypatch, counted="at_cap")
+
+        response = client.post(self.URL, json={"prompt": "again"})
+
+        assert response.status_code == 409
+        assert "daily limit of 100 runs" in response.json()["detail"]
+        fire.assert_not_awaited()
+        db.record_automation_fire.assert_not_awaited()
+        db.update_automation.assert_not_awaited()
+
+    def test_an_automation_deleted_under_the_click_is_not_found(self, monkeypatch):
+        client, _db, fire = self._app(monkeypatch, counted="missing")
+
+        assert client.post(self.URL).status_code == 404
+        fire.assert_not_awaited()
+
+    def _officer_row(self, db, role):
+        db.get_automation.return_value = {
+            **db.get_automation.return_value,
+            "officer": "assistant",
+            "officer_role": role,
+        }
+
+    @pytest.mark.parametrize("role", ["worker", "wake"])
+    def test_an_officers_automation_runs_under_the_officers_rules(
+        self, monkeypatch, role
+    ):
+        from orchestrator.routers import automations as routes
+
+        client, db, fire = self._app(monkeypatch)
+        self._officer_row(db, role)
+        job = fire.return_value
+        officer_fire = AsyncMock(return_value=job)
+        monkeypatch.setattr(routes, "_fire_officer_automation_now", officer_fire)
+
+        response = client.post(self.URL, json={"prompt": "The cellar is flooded."})
+
+        assert response.status_code == 200
+        assert response.json()["job"]["id"] == RUN_NOW_JOB_ID
+        officer_fire.assert_awaited_once_with(
+            db,
+            RUN_NOW_AUTOMATION_ID,
+            prompt="The cellar is flooded.",
+            fire_context={
+                "automation_fired_by": "caller-1",
+                "automation_prompt_source": "request",
+            },
+        )
+        # Not the ordinary path: the officer's start counts for itself.
+        db.count_automation_fire.assert_not_awaited()
+        fire.assert_not_awaited()
+
+    def test_a_run_kept_until_the_worker_job_ends_answers_202(self, monkeypatch):
+        from orchestrator.routers import automations as routes
+        from orchestrator.services import job_provisioning
+
+        client, db, _fire = self._app(monkeypatch)
+        self._officer_row(db, "worker")
+        monkeypatch.setattr(
+            routes, "_fire_officer_automation_now", AsyncMock(return_value=None)
+        )
+
+        response = client.post(self.URL)
+
+        assert response.status_code == 202
+        assert response.json() == {
+            "automation_id": RUN_NOW_AUTOMATION_ID,
+            "queued": True,
+        }
+        job_provisioning.provision_job_repo.assert_not_awaited()
+
+    def test_an_officers_refusal_is_the_answer(self, monkeypatch):
+        from fastapi import HTTPException
+
+        from orchestrator.routers import automations as routes
+
+        client, db, _fire = self._app(monkeypatch)
+        self._officer_row(db, "wake")
+        monkeypatch.setattr(
+            routes,
+            "_fire_officer_automation_now",
+            AsyncMock(side_effect=HTTPException(409, routes.OFFICER_ON_HOLD)),
+        )
+
+        response = client.post(self.URL)
+
+        assert response.status_code == 409
+        assert response.json()["detail"] == routes.OFFICER_ON_HOLD
+
+    def test_a_failed_record_does_not_fail_the_fire(self, monkeypatch):
+        client, _db, _fire = self._app(
+            monkeypatch, record=AsyncMock(side_effect=RuntimeError("db down"))
+        )
+
+        response = client.post(self.URL)
+
+        assert response.status_code == 200
+        assert response.json()["job"]["id"] == RUN_NOW_JOB_ID
+
+
+class TestTheJobsLinkToItsAutomation:
+    """Two facts only this function writes on a job (migration 0600): the
+    automation that fired it, and its role when that automation is one half
+    of an officer. The officer loop reads them; a job's context is not
+    trusted for either."""
+
+    @pytest.mark.asyncio
+    async def test_an_ordinary_automations_job(self) -> None:
+        db = _mock_db_returning_job()
+        row = _make_automation_row()
+
+        await create_job_from_automation(db, row)
+
+        kwargs = db.create_job.await_args.kwargs
+        assert kwargs["automation_id"] == row["id"]
+        assert kwargs["officer_role"] is None
+        assert kwargs["origin"] == "automation"
+        assert "conn" not in kwargs
+
+    @pytest.mark.asyncio
+    async def test_a_wake_check_has_its_own_origin(self) -> None:
+        db = _mock_db_returning_job()
+        row = {**_make_automation_row(), "officer": "assistant", "officer_role": "wake"}
+
+        await create_job_from_automation(db, row)
+
+        kwargs = db.create_job.await_args.kwargs
+        assert kwargs["officer_role"] == "wake"
+        assert kwargs["origin"] == "wake_check"
+
+    @pytest.mark.asyncio
+    async def test_a_workers_job_is_an_automation_job_with_the_role(self) -> None:
+        db = _mock_db_returning_job()
+        row = {
+            **_make_automation_row(),
+            "officer": "assistant",
+            "officer_role": "worker",
+        }
+
+        await create_job_from_automation(db, row, trigger_kind="officer_wake")
+
+        kwargs = db.create_job.await_args.kwargs
+        assert kwargs["officer_role"] == "worker"
+        assert kwargs["origin"] == "automation"
+        assert kwargs["context"]["automation_trigger"] == "officer_wake"
+
+    @pytest.mark.asyncio
+    async def test_a_callers_transaction_carries_the_insert(self) -> None:
+        db = _mock_db_returning_job()
+        conn = object()
+
+        await create_job_from_automation(db, _make_automation_row(), conn=conn)
+
+        assert db.create_job.await_args.kwargs["conn"] is conn
+
+
+class TestAnAutomationsOwnConnectorsAndWorkspace:
+    """``job_shape`` on a scheduled or on-demand automation
+    (officer_wake_gate_and_worker.md §2.2): the connectors it names are the
+    fired job's whole selection, resolved and authorized as the owner at
+    every fire; its workspace is selected as a job request's is. Without a
+    shape the fire keeps the owner's connector defaults and the project's
+    workspace default."""
+
+    CONNECTORS = {"mail": {"ref": {"name": "my-mailbox"}}}
+    MAIL_ID = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+
+    @pytest.fixture
+    def seams(self, monkeypatch, _empty_datasource_selection):
+        from orchestrator.services import (
+            connector_refs,
+            datasource_policy,
+            manifest_workspace_selection,
+        )
+
+        resolve = AsyncMock(return_value=[self.MAIL_ID])
+        authorize = AsyncMock(return_value=([self.MAIL_ID], {self.MAIL_ID: 3}))
+        defaults = _empty_datasource_selection
+        select = AsyncMock(
+            return_value=(
+                {"backend": "virtual"},
+                {"sources": {"tier": "explicit"}},
+            )
+        )
+        chain = AsyncMock(side_effect=lambda db, owner, project, cfg: (cfg, None))
+        monkeypatch.setattr(connector_refs, "resolve_execution_connectors", resolve)
+        monkeypatch.setattr(
+            datasource_policy, "authorize_datasource_selection", authorize
+        )
+        monkeypatch.setattr(
+            manifest_workspace_selection, "select_execution_workspace", select
+        )
+        monkeypatch.setattr(
+            manifest_workspace_selection, "select_project_workspace_default", chain
+        )
+        return {
+            "resolve": resolve,
+            "authorize": authorize,
+            "defaults": defaults,
+            "select": select,
+            "chain": chain,
+        }
+
+    @pytest.mark.asyncio
+    async def test_named_connectors_are_the_jobs_whole_selection(self, seams) -> None:
+        db = _mock_db_returning_job()
+        row = _make_automation_row(
+            project_id="cccccccc-cccc-cccc-cccc-cccccccccccc",
+            job_shape={"execution": {"connectors": self.CONNECTORS}},
+        )
+
+        await create_job_from_automation(db, row)
+
+        selection = seams["resolve"].await_args.args[1]
+        assert set(selection.connectors) == {"mail"}
+        assert seams["resolve"].await_args.kwargs == {
+            "owner_id": row["owner_id"],
+            "project_id": row["project_id"],
+        }
+        authorized = seams["authorize"].await_args
+        assert authorized.args[2] == row["owner_id"]
+        assert authorized.args[3] == [self.MAIL_ID]
+        assert authorized.args[4] == [row["project_id"]]
+        assert authorized.kwargs == {"execution_kind": "job"}
+        seams["defaults"].assert_not_awaited()
+        created = db.create_job.await_args.kwargs
+        assert created["datasource_ids"] == [self.MAIL_ID]
+        assert created["datasource_policy_revisions"] == {self.MAIL_ID: 3}
+        assert created["datasource_selection_provenance"]["origin"] == "explicit"
+
+    @pytest.mark.asyncio
+    async def test_an_empty_connector_list_attaches_nothing(self, seams) -> None:
+        seams["resolve"].return_value = []
+        seams["authorize"].return_value = ([], {})
+        db = _mock_db_returning_job()
+        row = _make_automation_row(job_shape={"execution": {"connectors": {}}})
+
+        await create_job_from_automation(db, row)
+
+        seams["defaults"].assert_not_awaited()
+        assert db.create_job.await_args.kwargs["datasource_ids"] == []
+
+    @pytest.mark.asyncio
+    async def test_without_a_shape_the_owners_defaults_attach(self, seams) -> None:
+        db = _mock_db_returning_job()
+
+        await create_job_from_automation(db, _make_automation_row())
+
+        seams["defaults"].assert_awaited_once()
+        seams["resolve"].assert_not_awaited()
+        seams["authorize"].assert_not_awaited()
+        seams["select"].assert_not_awaited()
+        seams["chain"].assert_awaited_once()
+        created = db.create_job.await_args.kwargs
+        assert created["datasource_selection_provenance"]["origin"] == "default"
+        assert "workspace_selection" not in created
+
+    @pytest.mark.asyncio
+    async def test_a_connector_the_owner_lost_refuses_the_fire(self, seams) -> None:
+        from orchestrator.services.automations import (
+            OWNER_CONNECTORS_UNAVAILABLE,
+            classify_fire_error,
+        )
+        from orchestrator.services.datasource_policy import DatasourceUnavailableError
+
+        seams["authorize"].side_effect = DatasourceUnavailableError()
+        db = _mock_db_returning_job()
+        row = _make_automation_row(
+            job_shape={"execution": {"connectors": self.CONNECTORS}}
+        )
+
+        with pytest.raises(DatasourceUnavailableError) as refused:
+            await create_job_from_automation(db, row)
+
+        # The scheduler records it as the automation's last status and moves
+        # on; Run now answers 409 with the same text.
+        assert classify_fire_error(refused.value) == (
+            "refused",
+            OWNER_CONNECTORS_UNAVAILABLE,
+        )
+        db.create_job.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("workspace", [{"template": {"ref": {"name": "t"}}}, None])
+    async def test_its_workspace_is_selected_as_a_job_requests_is(
+        self, seams, workspace
+    ) -> None:
+        db = _mock_db_returning_job()
+        row = _make_automation_row(
+            config_override={"llm": {"model": "m"}}, job_shape={"workspace": workspace}
+        )
+
+        await create_job_from_automation(db, row)
+
+        selected = seams["select"].await_args
+        assert selected.kwargs["workspace"] == workspace
+        assert selected.kwargs["supplied"] is True
+        assert selected.kwargs["role"] == "worker"
+        seams["chain"].assert_not_awaited()
+        created = db.create_job.await_args.kwargs
+        assert created["workspace_selection"] == {"sources": {"tier": "explicit"}}
+        # The chosen workspace is bound into the job's override, beside what
+        # the automation stored there.
+        assert created["config_override"]["llm"] == {"model": "m"}
+        assert created["config_override"]["workspace"]["backend"] == "virtual"
+
+    @pytest.mark.asyncio
+    async def test_a_refused_workspace_is_the_fires_refusal(self, seams) -> None:
+        from fastapi import HTTPException
+
+        from orchestrator.services.automations import AutomationWorkspaceRefused
+
+        seams["select"].side_effect = HTTPException(422, "No VM tier here")
+        db = _mock_db_returning_job()
+        row = _make_automation_row(job_shape={"workspace": {"tier": "vm"}})
+
+        with pytest.raises(AutomationWorkspaceRefused) as refused:
+            await create_job_from_automation(db, row)
+
+        assert refused.value.status_code == 422
+        assert refused.value.detail == "No VM tier here"
+        db.create_job.assert_not_awaited()

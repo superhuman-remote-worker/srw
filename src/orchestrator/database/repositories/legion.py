@@ -68,8 +68,10 @@ LIVE_JOB_STATUSES: tuple[str, ...] = (
 )
 
 #: Origins whose jobs are not job units: benchmark and lifecycle work, and an
-#: automation's runs, which fold into the automation's own dot.
-EXCLUDED_JOB_ORIGINS: tuple[str, ...] = ("bench", "lifecycle", "automation")
+#: automation's runs (an officer's wake checks among them), which fold into
+#: the automation's own dot.
+AUTOMATION_RUN_ORIGINS: tuple[str, ...] = ("automation", "wake_check")
+EXCLUDED_JOB_ORIGINS: tuple[str, ...] = ("bench", "lifecycle", *AUTOMATION_RUN_ORIGINS)
 
 #: What a paused job is, by the first rule that holds (the spec's three-way
 #: split, with the hold's two sources told apart for the ``detail`` code):
@@ -109,6 +111,7 @@ def sql_list(values: Iterable[str]) -> str:
 _LIVE_SQL = sql_list(LIVE_JOB_STATUSES)
 _LIVE_NOT_PAUSED_SQL = sql_list(s for s in LIVE_JOB_STATUSES if s != "paused")
 _EXCLUDED_ORIGINS_SQL = sql_list(EXCLUDED_JOB_ORIGINS)
+_AUTOMATION_RUN_ORIGINS_SQL = sql_list(AUTOMATION_RUN_ORIGINS)
 
 
 def job_rank_sql(alias: str = "") -> str:
@@ -684,10 +687,10 @@ def automations_statement(viewer: LegionViewer) -> tuple[str, list[Any]]:
 
     Own, or in a member project; everything on "All data"; archived and
     deleting projects out; the MCP scope narrows. The live runs are the live
-    top-level ``origin = 'automation'`` jobs (literal lists; no index on the
-    JSON key: live rows only), one per automation by urgency, then newest
-    (``DISTINCT ON``, one sort over the live runs, rather than one scan of
-    them per automation).
+    top-level jobs an automation fired (``AUTOMATION_RUN_ORIGINS``; literal
+    lists; no index on the JSON key: live rows only), one per automation by
+    urgency, then newest (``DISTINCT ON``, one sort over the live runs,
+    rather than one scan of them per automation).
     """
     params = StatementParams()
     terms = ""
@@ -706,7 +709,7 @@ def automations_statement(viewer: LegionViewer) -> tuple[str, list[Any]]:
                    a.created_at, a.config_override #>> '{{llm,model}}' AS override_model
               FROM automations a
               LEFT JOIN projects proj ON proj.id = a.project_id
-             WHERE {visible_project_sql("proj")}{terms}
+             WHERE a.officer IS NULL AND {visible_project_sql("proj")}{terms}
         ),
         live AS (
             SELECT DISTINCT ON (j.context->>'automation_id')
@@ -714,7 +717,7 @@ def automations_statement(viewer: LegionViewer) -> tuple[str, list[Any]]:
               FROM jobs j
              WHERE j.parent_job_id IS NULL
                AND j.status IN {_LIVE_SQL}
-               AND j.origin = 'automation'
+               AND j.origin IN {_AUTOMATION_RUN_ORIGINS_SQL}
                AND j.context->>'automation_id' IN (SELECT v.id::text FROM visible v)
              ORDER BY j.context->>'automation_id', {_urgency_sql("j")},
                       j.created_at DESC, j.id DESC

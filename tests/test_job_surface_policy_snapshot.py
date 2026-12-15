@@ -28,7 +28,7 @@ from shared.orch_surface.jobs import JOB_DESCRIPTORS, caller_default_names
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _SNAPSHOT = Path(__file__).parent / "fixtures" / "job_surface_caller_defaults.json"
 
-_CALLER_KINDS = ("mcp", "officer", "session")
+_CALLER_KINDS = ("mcp", "officer", "session", "job")
 _GROUPS = ("job_control", "job_inspection")
 
 _UPDATE = os.environ.get("UPDATE_JOB_SURFACE_POLICY_SNAPSHOT") == "1"

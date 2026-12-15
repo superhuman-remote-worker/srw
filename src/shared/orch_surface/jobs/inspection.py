@@ -33,9 +33,9 @@ from shared.orch_surface.jobs.envelope import (
     observe,
 )
 
-_ALL = frozenset({"mcp", "session", "officer"})
+_ALL = frozenset({"mcp", "session", "officer", "job"})
 _MCP = frozenset({"mcp"})
-_MCP_OFFICER = frozenset({"mcp", "officer"})
+_MCP_OFFICER = frozenset({"mcp", "officer", "job"})
 #: job_workspace-plane reads: the background officer never gets these by
 #: default (officer_supervision_surface §3.4) — sessions and MCP keep them.
 _MCP_SESSION = frozenset({"mcp", "session"})

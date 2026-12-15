@@ -1,0 +1,1567 @@
+"""An officer's loop on a migrated PostgreSQL.
+
+knowledge-base/knowledge/features/officer_wake_gate_and_worker.md §2.3-§2.5.
+An officer is two automations of one project: a scheduled wake check and a
+worker. These tests run the real pass (``officer_loop.officer_pass``), the
+real scheduler tick (``cron_dispatcher._tick``), Run now's officer branch and
+the real job creation (``create_job_from_automation``) against real rows: the
+two server-written job columns, the unique index that allows one unfinished
+worker job per officer, the ``last_job_id`` foreign key, and the row locks
+the three paths take.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock
+from uuid import UUID, uuid4
+
+import asyncpg
+import pytest
+import pytest_asyncio
+from fastapi import HTTPException
+
+from orchestrator.database.migrate import run_migrations
+from orchestrator.database.postgres import PostgresDB
+from orchestrator.database.repositories import officers as store
+from orchestrator.routers import automations as routes
+from orchestrator.services import cron_dispatcher, officer_loop
+from orchestrator.services.default_experts import ExpertSelectionError
+
+ROOT = Path(__file__).resolve().parents[1]
+MIGRATIONS = ROOT / "src/orchestrator/database/migrations/app"
+OUTCOMES = {"completion": {"outcomes": ["wake", "no_wake"]}}
+
+
+@pytest.fixture(scope="module")
+def pg():
+    from testcontainers.postgres import PostgresContainer
+
+    container = None
+    try:
+        container = PostgresContainer("pgvector/pgvector:pg15")
+        container.start()
+    except Exception as exc:
+        pytest.skip(f"No disposable PostgreSQL runtime: {type(exc).__name__}")
+    try:
+        yield {
+            "dsn": container.get_connection_url().replace(
+                "postgresql+psycopg2://", "postgresql://"
+            ),
+            "initialized": False,
+        }
+    finally:
+        container.stop()
+
+
+@pytest_asyncio.fixture
+async def db(pg):
+    db = PostgresDB(pg["dsn"], min_connections=1, max_connections=12)
+    await db.connect()
+    try:
+        if not pg["initialized"]:
+            await run_migrations(db.pool, MIGRATIONS)
+            pg["initialized"] = True
+        async with db.acquire() as conn:
+            await conn.execute("DELETE FROM automations")
+        officer_loop._start_retries.clear()
+        cron_dispatcher._fire_retries.clear()
+        yield db
+    finally:
+        await db.close()
+
+
+# --------------------------------------------------------------------------
+# Rows
+# --------------------------------------------------------------------------
+
+
+async def _owner(db) -> str:
+    user = await db.create_user(f"Officer owner {uuid4().hex[:6]}")
+    async with db.acquire() as conn:
+        await conn.execute(
+            "UPDATE users SET is_approved = true WHERE id = $1", user["id"]
+        )
+    return str(user["id"])
+
+
+async def _project(db, owner: str) -> str:
+    project = await db.create_project(f"Officer project {uuid4().hex[:6]}")
+    await db.add_project_member(str(project["id"]), owner, "owner")
+    return str(project["id"])
+
+
+@pytest_asyncio.fixture
+async def home(db):
+    owner = await _owner(db)
+    return SimpleNamespace(owner=owner, project=await _project(db, owner))
+
+
+async def _officer(
+    db,
+    home,
+    *,
+    name: str = "assistant",
+    wake_cron: str = "*/15 * * * *",
+    worker_cron: str | None = None,
+    worker_owner: str | None = None,
+    with_worker: bool = True,
+    **worker_fields: Any,
+) -> SimpleNamespace:
+    """The two automations of an officer, as a set-up will write them."""
+    wake = await db.create_automation(
+        owner_id=home.owner,
+        project_id=home.project,
+        name=f"{name}: wake check",
+        trigger_type="cron",
+        cron_expr=wake_cron,
+        expert="developer",
+        prompt="Look at what is there. Wake the officer if it must act.",
+        autonomy="full",
+        config_override=OUTCOMES,
+        next_run_at=datetime.now(timezone.utc) + timedelta(hours=1),
+    )
+    rows = [(wake["id"], "wake")]
+    worker = None
+    if with_worker:
+        worker = await db.create_automation(
+            owner_id=worker_owner or home.owner,
+            project_id=home.project,
+            name=f"{name}: worker",
+            trigger_type="cron" if worker_cron else "manual",
+            cron_expr=worker_cron,
+            expert="developer",
+            prompt="Do what is due.",
+            autonomy="full",
+            next_run_at=(
+                datetime.now(timezone.utc) + timedelta(hours=1) if worker_cron else None
+            ),
+            **worker_fields,
+        )
+        rows.append((worker["id"], "worker"))
+    async with db.acquire() as conn:
+        for automation_id, role in rows:
+            await conn.execute(
+                "UPDATE automations SET officer = $2, officer_role = $3 WHERE id = $1",
+                automation_id,
+                name,
+                role,
+            )
+    return SimpleNamespace(
+        wake=str(wake["id"]), worker=str(worker["id"]) if worker else None
+    )
+
+
+async def _row(db, automation_id: str) -> dict[str, Any]:
+    return await db.get_automation(automation_id)
+
+
+async def _due(db, automation_id: str) -> None:
+    async with db.acquire() as conn:
+        await conn.execute(
+            "UPDATE automations SET next_run_at = now() - interval '1 second' "
+            "WHERE id = $1",
+            UUID(automation_id),
+        )
+
+
+async def _jobs(db, automation_id: str) -> list[dict[str, Any]]:
+    async with db.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT id, status, origin, officer_role, automation_id, description, "
+            "context FROM jobs WHERE automation_id = $1 ORDER BY created_at, id",
+            UUID(automation_id),
+        )
+    return [{**dict(row), "context": json.loads(row["context"])} for row in rows]
+
+
+async def _end(db, job_id: Any, status: str, freeze: dict | None = None) -> None:
+    async with db.acquire() as conn:
+        await conn.execute(
+            "UPDATE jobs SET status = $2, freeze_data = $3::jsonb WHERE id = $1",
+            UUID(str(job_id)),
+            status,
+            json.dumps(freeze) if freeze is not None else None,
+        )
+
+
+async def _answer(db, job_id: Any, outcome: str | None) -> None:
+    """The wake job called ``job_complete`` (autonomy full)."""
+    freeze: dict[str, Any] = {"status": "job_completed"}
+    if outcome is not None:
+        freeze["outcome"] = outcome
+    await _end(db, job_id, "completed", freeze)
+
+
+async def _wake_check(db, officer) -> str:
+    """The scheduler fires the officer's wake check; returns the job's id."""
+    before = {job["id"] for job in await _jobs(db, officer.wake)}
+    await _due(db, officer.wake)
+    assert await cron_dispatcher._process_one_due_automation(db) is True
+    new = [job for job in await _jobs(db, officer.wake) if job["id"] not in before]
+    assert len(new) == 1, "the wake check did not fire"
+    return str(new[0]["id"])
+
+
+async def _state(db, automation_id: str) -> dict[str, Any]:
+    return store.officer_state(await _row(db, automation_id))
+
+
+async def _with_work(db) -> list[str]:
+    async with db.acquire() as conn:
+        return await store.officers_with_work(conn)
+
+
+# --------------------------------------------------------------------------
+# The pass: reading a wake check
+# --------------------------------------------------------------------------
+
+
+class TestReadingAWakeCheck:
+    @pytest.mark.asyncio
+    async def test_the_wake_check_is_an_ordinary_job_with_two_server_facts(
+        self, db, home
+    ):
+        officer = await _officer(db, home)
+
+        job_id = await _wake_check(db, officer)
+
+        (job,) = await _jobs(db, officer.wake)
+        assert job["officer_role"] == "wake"
+        assert job["origin"] == "wake_check"
+        assert str(job["automation_id"]) == officer.wake
+        wake = await _row(db, officer.wake)
+        assert str(wake["last_job_id"]) == job_id
+        assert await _with_work(db) == [officer.wake]
+
+    @pytest.mark.asyncio
+    async def test_no_wake_starts_nothing_and_is_read_once(self, db, home):
+        officer = await _officer(db, home)
+        job_id = await _wake_check(db, officer)
+        await _answer(db, job_id, "no_wake")
+
+        assert await officer_loop.officer_pass(db) == 0
+
+        assert await _jobs(db, officer.worker) == []
+        assert (await _state(db, officer.wake))[
+            store.STATE_LAST_READ_WAKE_JOB
+        ] == job_id
+        # At rest: the officer is no longer among those with work.
+        assert await _with_work(db) == []
+
+    @pytest.mark.asyncio
+    async def test_wake_starts_the_worker_exactly_once(self, db, home):
+        officer = await _officer(db, home)
+        job_id = await _wake_check(db, officer)
+        await _answer(db, job_id, "wake")
+        provisioned: list[str] = []
+
+        async def provision(job, _db):
+            provisioned.append(str(job["id"]))
+
+        assert await officer_loop.officer_pass(db, provision_repo=provision) == 1
+        assert await officer_loop.officer_pass(db, provision_repo=provision) == 0
+
+        (job,) = await _jobs(db, officer.worker)
+        assert job["officer_role"] == "worker"
+        assert job["origin"] == "automation"
+        assert job["status"] == "created"
+        assert job["description"] == "Do what is due."
+        assert job["context"]["automation_trigger"] == "officer"
+        assert job["context"]["officer_wake_job_id"] == job_id
+        assert provisioned == [str(job["id"])]
+        worker = await _row(db, officer.worker)
+        assert str(worker["last_job_id"]) == str(job["id"])
+        assert worker["run_count"] == 1 and worker["fires_today_count"] == 1
+        assert worker["last_status"] is None
+        assert (await _state(db, officer.wake))[
+            store.STATE_LAST_READ_WAKE_JOB
+        ] == job_id
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("status", "freeze", "wakes"),
+        [
+            ("completed", {"status": "job_completed"}, True),
+            ("completed", {"status": "job_completed", "outcome": "later"}, True),
+            ("failed", None, True),
+            ("cancelled", None, True),
+            (
+                "pending_review",
+                {"freeze_type": "job_complete", "outcome": "no_wake"},
+                False,
+            ),
+            (
+                "pending_review",
+                {"freeze_type": "job_complete", "outcome": "wake"},
+                True,
+            ),
+            (
+                "pending_review",
+                {"freeze_type": "phase_boundary", "outcome": "no_wake"},
+                True,
+            ),
+        ],
+    )
+    async def test_everything_but_a_completed_no_wake_wakes(
+        self, db, home, status, freeze, wakes
+    ):
+        officer = await _officer(db, home)
+        job_id = await _wake_check(db, officer)
+        await _end(db, job_id, status, freeze)
+
+        assert await officer_loop.officer_pass(db) == (1 if wakes else 0)
+
+        assert len(await _jobs(db, officer.worker)) == (1 if wakes else 0)
+        assert (await _state(db, officer.wake))[
+            store.STATE_LAST_READ_WAKE_JOB
+        ] == job_id
+
+    @pytest.mark.asyncio
+    async def test_a_running_wake_check_is_left_alone(self, db, home):
+        officer = await _officer(db, home)
+        job_id = await _wake_check(db, officer)
+        await _end(db, job_id, "processing")
+        cancel = AsyncMock()
+
+        assert await officer_loop.officer_pass(db, cancel_job=cancel) == 0
+
+        cancel.assert_not_awaited()
+        assert await _jobs(db, officer.worker) == []
+        assert store.STATE_LAST_READ_WAKE_JOB not in await _state(db, officer.wake)
+
+    @pytest.mark.asyncio
+    async def test_a_hung_wake_check_is_cancelled_and_then_wakes(self, db, home):
+        officer = await _officer(db, home)
+        job_id = await _wake_check(db, officer)
+        await _end(db, job_id, "processing")
+        cancelled: list[tuple[str, str]] = []
+
+        async def cancel(cancel_id, *, job):
+            cancelled.append((cancel_id, str(job["id"])))
+            await _end(db, cancel_id, "cancelled")
+
+        # Two intervals on: not yet. Past the third slot: cancelled.
+        soon = datetime.now(timezone.utc) + timedelta(minutes=29)
+        assert await officer_loop.officer_pass(db, now=soon, cancel_job=cancel) == 0
+        assert cancelled == []
+        late = datetime.now(timezone.utc) + timedelta(minutes=46)
+        assert await officer_loop.officer_pass(db, now=late, cancel_job=cancel) == 0
+        assert cancelled == [(job_id, job_id)]
+        assert await _jobs(db, officer.worker) == []
+
+        # The next pass reads the cancelled job as wake.
+        assert await officer_loop.officer_pass(db, now=late, cancel_job=cancel) == 1
+        assert len(await _jobs(db, officer.worker)) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_cancel_that_fails_is_tried_again(self, db, home):
+        officer = await _officer(db, home)
+        job_id = await _wake_check(db, officer)
+        await _end(db, job_id, "processing")
+        cancel = AsyncMock(side_effect=HTTPException(409, "completion claimed"))
+        late = datetime.now(timezone.utc) + timedelta(hours=2)
+
+        assert await officer_loop.officer_pass(db, now=late, cancel_job=cancel) == 0
+        assert await officer_loop.officer_pass(db, now=late, cancel_job=cancel) == 0
+
+        assert cancel.await_count == 2
+        assert store.STATE_LAST_READ_WAKE_JOB not in await _state(db, officer.wake)
+
+
+# --------------------------------------------------------------------------
+# The pass: a start that is refused
+# --------------------------------------------------------------------------
+
+
+class TestAStartThatIsRefused:
+    async def _woken(self, db, home, **officer_fields):
+        officer = await _officer(db, home, **officer_fields)
+        job_id = await _wake_check(db, officer)
+        await _answer(db, job_id, "wake")
+        return officer, job_id
+
+    async def _read(self, db, officer, job_id) -> None:
+        assert (await _state(db, officer.wake))[
+            store.STATE_LAST_READ_WAKE_JOB
+        ] == job_id
+
+    @pytest.mark.asyncio
+    async def test_a_worker_job_that_still_runs_is_not_joined_by_a_second(
+        self, db, home
+    ):
+        officer, first = await self._woken(db, home)
+        assert await officer_loop.officer_pass(db) == 1
+        (running,) = await _jobs(db, officer.worker)
+        await _end(db, running["id"], "processing")
+        # The worker is at work; a later wake check that says wake is read
+        # and starts nothing. (The scheduler would not have fired it: see
+        # TestTheRuleForADueWakeCheck. Here it is fired by force.)
+        async with db.acquire() as conn:
+            second = await db.create_job(
+                "forced wake check",
+                user_id=home.owner,
+                project_id=home.project,
+                origin="wake_check",
+                config_override={"autonomy": "full", **OUTCOMES},
+            )
+            await conn.execute(
+                "UPDATE automations SET last_job_id = $2 WHERE id = $1",
+                UUID(officer.wake),
+                second["id"],
+            )
+        await _answer(db, second["id"], "wake")
+
+        assert await officer_loop.officer_pass(db) == 0
+
+        assert len(await _jobs(db, officer.worker)) == 1
+        await self._read(db, officer, str(second["id"]))
+        assert (await _row(db, officer.worker))["last_status"] is None
+
+    @pytest.mark.asyncio
+    async def test_a_worker_that_is_switched_off_is_not_started(self, db, home):
+        officer, job_id = await self._woken(db, home, enabled=False)
+
+        assert await officer_loop.officer_pass(db) == 0
+
+        assert await _jobs(db, officer.worker) == []
+        await self._read(db, officer, job_id)
+        worker = await _row(db, officer.worker)
+        assert worker["last_status"] == officer_loop.NOT_RUN_HELD
+        assert worker["fires_today_count"] == 0
+
+    @pytest.mark.asyncio
+    async def test_at_the_daily_limit_the_worker_is_switched_off_and_the_owner_told(
+        self, db, home, monkeypatch
+    ):
+        officer, job_id = await self._woken(db, home, max_fires_per_day=1)
+        async with db.acquire() as conn:
+            await conn.execute(
+                "UPDATE automations SET fires_today_count = 1, "
+                "fires_today_date = CURRENT_DATE WHERE id = $1",
+                UUID(officer.worker),
+            )
+        notices = SimpleNamespace(
+            is_available=True, record_automation_disabled=AsyncMock()
+        )
+        monkeypatch.setattr(officer_loop, "notification_service", notices)
+
+        assert await officer_loop.officer_pass(db) == 0
+
+        assert await _jobs(db, officer.worker) == []
+        await self._read(db, officer, job_id)
+        worker = await _row(db, officer.worker)
+        assert worker["enabled"] is False
+        assert worker["last_status"] == officer_loop.NOT_RUN_AT_CAP.format(limit=1)
+        assert worker["fires_today_count"] == 1
+        notices.record_automation_disabled.assert_awaited_once()
+        told = notices.record_automation_disabled.await_args.kwargs
+        assert told["user_id"] == home.owner
+        assert told["automation_id"] == officer.worker
+        assert "max_fires_per_day=1" in told["reason"]
+
+    @pytest.mark.asyncio
+    async def test_an_officer_without_a_worker_says_so(self, db, home):
+        officer, job_id = await self._woken(db, home, with_worker=False)
+
+        assert await officer_loop.officer_pass(db) == 0
+
+        await self._read(db, officer, job_id)
+        wake = await _row(db, officer.wake)
+        assert wake["last_status"] == officer_loop.NOT_RUN_NO_WORKER
+
+    @pytest.mark.asyncio
+    async def test_two_automations_of_different_owners_do_not_run(self, db, home):
+        other = await _owner(db)
+        await db.add_project_member(home.project, other, "editor")
+        officer, job_id = await self._woken(db, home, worker_owner=other)
+
+        assert await officer_loop.officer_pass(db) == 0
+
+        assert await _jobs(db, officer.worker) == []
+        await self._read(db, officer, job_id)
+        wake = await _row(db, officer.wake)
+        assert wake["last_status"] == officer_loop.NOT_RUN_OTHER_OWNER
+
+    @pytest.mark.asyncio
+    async def test_a_refused_start_keeps_the_mark_and_counts_nothing(
+        self, db, home, monkeypatch
+    ):
+        """Without the savepoint the mark would roll back with the job, and
+        the unread wake job would hold every later wake check back."""
+        officer, job_id = await self._woken(db, home)
+        monkeypatch.setattr(
+            officer_loop,
+            "create_job_from_automation",
+            AsyncMock(side_effect=ExpertSelectionError("the expert is gone")),
+        )
+
+        assert await officer_loop.officer_pass(db) == 0
+
+        await self._read(db, officer, job_id)
+        worker = await _row(db, officer.worker)
+        assert worker["last_status"] == "Not run: the expert is gone"
+        assert worker["fires_today_count"] == 0 and worker["run_count"] == 0
+        assert worker["enabled"] is True
+
+    @pytest.mark.asyncio
+    async def test_a_transient_error_is_retried_a_few_times_then_recorded(
+        self, db, home, monkeypatch
+    ):
+        officer, job_id = await self._woken(db, home)
+        monkeypatch.setattr(
+            officer_loop,
+            "create_job_from_automation",
+            AsyncMock(side_effect=asyncpg.DeadlockDetectedError("deadlock")),
+        )
+
+        for _ in range(officer_loop.MAX_START_RETRIES):
+            assert await officer_loop.officer_pass(db) == 0
+            # Rolled back: unread, nothing recorded.
+            assert store.STATE_LAST_READ_WAKE_JOB not in await _state(db, officer.wake)
+            assert (await _row(db, officer.worker))["last_status"] is None
+
+        assert await officer_loop.officer_pass(db) == 0
+        await self._read(db, officer, job_id)
+        worker = await _row(db, officer.worker)
+        assert "DeadlockDetectedError" in worker["last_status"]
+        assert worker["fires_today_count"] == 0
+
+    @pytest.mark.asyncio
+    async def test_a_transient_error_that_passes_starts_the_worker(
+        self, db, home, monkeypatch
+    ):
+        officer, _job_id = await self._woken(db, home)
+        real = officer_loop.create_job_from_automation
+        calls = {"n": 0}
+
+        async def flaky(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise TimeoutError("pool acquire")
+            return await real(*args, **kwargs)
+
+        monkeypatch.setattr(officer_loop, "create_job_from_automation", flaky)
+
+        assert await officer_loop.officer_pass(db) == 0
+        assert await officer_loop.officer_pass(db) == 1
+
+        assert len(await _jobs(db, officer.worker)) == 1
+        assert (await _row(db, officer.worker))["fires_today_count"] == 1
+
+    @pytest.mark.asyncio
+    async def test_one_officers_error_does_not_stop_the_next(
+        self, db, home, monkeypatch
+    ):
+        first, _ = await self._woken(db, home, name="first")
+        second, _ = await self._woken(db, home, name="second")
+        real = store.lock_wake_automation
+        broken = min(first.wake, second.wake)
+
+        async def lock(conn, automation_id):
+            if str(automation_id) == broken:
+                raise RuntimeError("boom")
+            return await real(conn, automation_id)
+
+        monkeypatch.setattr(store, "lock_wake_automation", lock)
+
+        assert await officer_loop.officer_pass(db) == 1
+
+        healthy = second if broken == first.wake else first
+        assert len(await _jobs(db, healthy.worker)) == 1
+
+
+# --------------------------------------------------------------------------
+# Exactly once
+# --------------------------------------------------------------------------
+
+
+class TestExactlyOnce:
+    @pytest.mark.asyncio
+    async def test_wake_insert_rolls_back_with_the_schedule(
+        self, db, home, monkeypatch
+    ):
+        officer = await _officer(db, home)
+        await _due(db, officer.wake)
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                db,
+                "advance_automation_after_fire",
+                AsyncMock(side_effect=RuntimeError("interrupted before advance")),
+            )
+            with pytest.raises(RuntimeError, match="interrupted before advance"):
+                await cron_dispatcher._process_one_due_automation(db)
+
+        assert not await _jobs(db, officer.wake)
+        assert (await _row(db, officer.wake))["last_job_id"] is None
+        assert await cron_dispatcher._process_one_due_automation(db)
+        (job,) = await _jobs(db, officer.wake)
+        wake = await _row(db, officer.wake)
+        assert wake["last_job_id"] == job["id"]
+        assert wake["fires_today_count"] == 1
+        await _answer(db, job["id"], "wake")
+        assert await officer_loop.officer_pass(db) == 1
+        assert len(await _jobs(db, officer.worker)) == 1
+
+    @pytest.mark.asyncio
+    async def test_two_passes_at_once_start_one_worker(self, db, home):
+        officer = await _officer(db, home)
+        job_id = await _wake_check(db, officer)
+        await _answer(db, job_id, "wake")
+
+        started = await asyncio.gather(
+            *(officer_loop.officer_pass(db) for _ in range(4))
+        )
+
+        assert sum(started) == 1
+        assert len(await _jobs(db, officer.worker)) == 1
+        assert (await _row(db, officer.worker))["fires_today_count"] == 1
+
+    @pytest.mark.asyncio
+    async def test_the_index_refuses_what_the_probe_missed(self, db, home, monkeypatch):
+        """Another path starts the worker between the pass's probe and its
+        insert. The unique index is the second fence; the pass takes the
+        refusal, keeps its mark and counts nothing."""
+        officer = await _officer(db, home)
+        job_id = await _wake_check(db, officer)
+        await _answer(db, job_id, "wake")
+        worker = await _row(db, officer.worker)
+        await db.create_job(
+            "started by another path",
+            user_id=home.owner,
+            project_id=home.project,
+            origin="automation",
+            automation_id=officer.worker,
+            officer_role="worker",
+        )
+        real = store.unfinished_worker_job
+        blind = {"once": True}
+
+        async def probe(conn, automation_id):
+            if blind.pop("once", False):
+                return None
+            return await real(conn, automation_id)
+
+        monkeypatch.setattr(store, "unfinished_worker_job", probe)
+
+        assert await officer_loop.officer_pass(db) == 0
+
+        assert len(await _jobs(db, officer.worker)) == 1
+        assert (await _state(db, officer.wake))[
+            store.STATE_LAST_READ_WAKE_JOB
+        ] == job_id
+        after = await _row(db, officer.worker)
+        assert after["fires_today_count"] == worker["fires_today_count"] == 0
+        assert after["last_status"] is None
+
+    @pytest.mark.asyncio
+    async def test_a_worker_job_in_review_does_not_hold_the_officer(self, db, home):
+        officer = await _officer(db, home)
+        first = await _wake_check(db, officer)
+        await _answer(db, first, "wake")
+        assert await officer_loop.officer_pass(db) == 1
+        (job,) = await _jobs(db, officer.worker)
+        await _end(db, job["id"], "pending_review", {"freeze_type": "job_complete"})
+
+        second = await _wake_check(db, officer)
+        await _answer(db, second, "wake")
+        assert await officer_loop.officer_pass(db) == 1
+
+        assert len(await _jobs(db, officer.worker)) == 2
+
+
+# --------------------------------------------------------------------------
+# The rule for a due wake check
+# --------------------------------------------------------------------------
+
+
+class TestTheRuleForADueWakeCheck:
+    async def _rule(self, db, officer) -> str | None:
+        async with db.acquire() as conn:
+            return await officer_loop.wake_check_may_fire(
+                conn, await _row(db, officer.wake)
+            )
+
+    @pytest.mark.asyncio
+    async def test_an_idle_officers_wake_check_fires(self, db, home):
+        officer = await _officer(db, home)
+        assert await self._rule(db, officer) is None
+
+    @pytest.mark.asyncio
+    async def test_an_idle_decision_holds_the_worker_until_commit(self, db, home):
+        officer = await _officer(db, home)
+        async with db.acquire() as wake_conn, db.acquire() as other:
+            async with wake_conn.transaction():
+                wake = await store.lock_wake_automation(wake_conn, officer.wake)
+                assert await officer_loop.wake_check_may_fire(wake_conn, wake) is None
+                # Both Run now and a scheduled worker must claim this row.
+                # Probe from a second connection without depending on timing.
+                with pytest.raises(asyncpg.LockNotAvailableError):
+                    await other.fetchval(
+                        "SELECT id FROM automations WHERE id=$1 FOR UPDATE NOWAIT",
+                        UUID(officer.worker),
+                    )
+            assert await store.lock_automation(other, officer.worker)
+
+    @pytest.mark.asyncio
+    async def test_it_does_not_fire_while_the_previous_one_runs_or_is_unread(
+        self, db, home
+    ):
+        officer = await _officer(db, home)
+        job_id = await _wake_check(db, officer)
+
+        assert await self._rule(db, officer) == (
+            officer_loop.SKIP_WAKE_UNFINISHED.format(job=job_id[:8])
+        )
+        await _answer(db, job_id, "no_wake")
+        assert await self._rule(db, officer) == (
+            officer_loop.SKIP_WAKE_UNREAD.format(job=job_id[:8])
+        )
+        await officer_loop.officer_pass(db)
+        assert await self._rule(db, officer) is None
+
+    @pytest.mark.asyncio
+    async def test_it_does_not_fire_while_the_worker_is_at_work(self, db, home):
+        officer = await _officer(db, home)
+        job_id = await _wake_check(db, officer)
+        await _answer(db, job_id, "wake")
+        await officer_loop.officer_pass(db)
+        (job,) = await _jobs(db, officer.worker)
+
+        for status in store.UNFINISHED_STATUSES:
+            await _end(db, job["id"], status)
+            assert await self._rule(db, officer) == (
+                officer_loop.SKIP_WORKER_UNFINISHED.format(job=str(job["id"])[:8])
+            ), status
+        for status in ("completed", "failed", "cancelled", "pending_review"):
+            await _end(db, job["id"], status)
+            assert await self._rule(db, officer) is None, status
+
+    @pytest.mark.asyncio
+    async def test_it_does_not_fire_while_a_run_from_outside_waits(self, db, home):
+        officer = await _officer(db, home)
+        async with db.acquire() as conn:
+            await store.set_waiting_trigger(conn, officer.worker, {"prompt": "now"})
+
+        assert await self._rule(db, officer) == officer_loop.SKIP_TRIGGER_WAITING
+
+    @pytest.mark.asyncio
+    async def test_a_wake_job_deleted_before_it_was_read_holds_nothing(self, db, home):
+        officer = await _officer(db, home)
+        job_id = await _wake_check(db, officer)
+        async with db.acquire() as conn:
+            await conn.execute("DELETE FROM jobs WHERE id = $1", UUID(job_id))
+
+        assert (await _row(db, officer.wake))["last_job_id"] is None
+        assert await _with_work(db) == []
+        assert await self._rule(db, officer) is None
+
+
+# --------------------------------------------------------------------------
+# The scheduler's tick
+# --------------------------------------------------------------------------
+
+
+class TestTheTick:
+    @pytest.mark.asyncio
+    async def test_a_whole_round(self, db, home):
+        """Wake check, wake, worker, skipped wake check, worker ends, next
+        wake check: the officer's life in four ticks."""
+        officer = await _officer(db, home)
+
+        await _due(db, officer.wake)
+        assert await cron_dispatcher._tick(db) == 1
+        (check,) = await _jobs(db, officer.wake)
+        await _answer(db, check["id"], "wake")
+
+        # The pass reads it and starts the worker; nothing else is due.
+        assert await cron_dispatcher._tick(db) == 1
+        (work,) = await _jobs(db, officer.worker)
+
+        # The next wake check comes due while the worker is at work.
+        await _due(db, officer.wake)
+        before = datetime.now(timezone.utc)
+        assert await cron_dispatcher._tick(db) == 1
+        assert len(await _jobs(db, officer.wake)) == 1
+        wake = await _row(db, officer.wake)
+        assert wake["last_status"] == officer_loop.SKIP_WORKER_UNFINISHED.format(
+            job=str(work["id"])[:8]
+        )
+        assert wake["next_run_at"] > before
+        assert wake["fires_today_count"] == 1 and wake["run_count"] == 1
+        assert wake["enabled"] is True
+
+        # The worker ends; the next due wake check fires again.
+        await _end(db, work["id"], "completed", {"status": "job_completed"})
+        await _due(db, officer.wake)
+        assert await cron_dispatcher._tick(db) == 1
+        assert len(await _jobs(db, officer.wake)) == 2
+        wake = await _row(db, officer.wake)
+        assert wake["last_status"] is None and wake["run_count"] == 2
+
+    @pytest.mark.asyncio
+    async def test_the_pass_runs_before_due_automations_fire(self, db, home):
+        """A wake check that ended since the last tick is read first, so the
+        officer's next wake check, due in the same tick, finds the worker."""
+        officer = await _officer(db, home)
+        job_id = await _wake_check(db, officer)
+        await _answer(db, job_id, "wake")
+        await _due(db, officer.wake)
+
+        assert await cron_dispatcher._tick(db) == 2
+
+        assert len(await _jobs(db, officer.worker)) == 1
+        assert len(await _jobs(db, officer.wake)) == 1
+        assert (await _row(db, officer.wake))["last_status"].startswith(
+            "Skipped: the officer's worker job"
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_worker_with_a_schedule_of_its_own_fires_once(self, db, home):
+        officer = await _officer(db, home, worker_cron="0 7 * * *")
+        await _due(db, officer.worker)
+
+        assert await cron_dispatcher._tick(db) == 1
+
+        (job,) = await _jobs(db, officer.worker)
+        assert job["officer_role"] == "worker"
+        assert job["context"]["automation_trigger"] == "cron"
+        worker = await _row(db, officer.worker)
+        assert str(worker["last_job_id"]) == str(job["id"])
+        # Counted once: by the tick, not by the start as well.
+        assert worker["fires_today_count"] == 1 and worker["run_count"] == 1
+        assert worker["next_run_at"] > datetime.now(timezone.utc)
+
+    @pytest.mark.asyncio
+    async def test_its_schedule_does_not_start_a_second_worker_job(self, db, home):
+        officer = await _officer(db, home, worker_cron="0 7 * * *")
+        await _due(db, officer.worker)
+        await cron_dispatcher._tick(db)
+        (job,) = await _jobs(db, officer.worker)
+        await _due(db, officer.worker)
+
+        assert await cron_dispatcher._tick(db) == 1
+
+        assert len(await _jobs(db, officer.worker)) == 1
+        worker = await _row(db, officer.worker)
+        assert worker["last_status"] == officer_loop.NOT_RUN_UNFINISHED.format(
+            job=str(job["id"])[:8]
+        )
+        assert worker["fires_today_count"] == 1
+        assert worker["next_run_at"] > datetime.now(timezone.utc)
+
+    @pytest.mark.asyncio
+    async def test_an_ordinary_automation_fires_as_before(self, db, home):
+        await _officer(db, home)
+        plain = await db.create_automation(
+            owner_id=home.owner,
+            project_id=home.project,
+            name="nightly",
+            trigger_type="cron",
+            cron_expr="0 3 * * *",
+            expert="developer",
+            prompt="Audit.",
+        )
+        await _due(db, str(plain["id"]))
+
+        assert await cron_dispatcher._tick(db) == 1
+
+        (job,) = await _jobs(db, str(plain["id"]))
+        assert job["officer_role"] is None and job["origin"] == "automation"
+        assert str(job["automation_id"]) == str(plain["id"])
+
+
+# --------------------------------------------------------------------------
+# Run now on an officer's automations
+# --------------------------------------------------------------------------
+
+
+class TestRunNow:
+    CALLER = "11111111-1111-4111-8111-111111111111"
+
+    async def _run(self, db, automation_id: str, prompt: str | None = None):
+        context = {"automation_fired_by": self.CALLER}
+        if prompt is not None:
+            context["automation_prompt_source"] = "request"
+        return await routes._fire_officer_automation_now(
+            db, automation_id, prompt=prompt, fire_context=context
+        )
+
+    @pytest.mark.asyncio
+    async def test_an_idle_worker_starts_with_the_callers_prompt(self, db, home):
+        officer = await _officer(db, home)
+
+        job = await self._run(db, officer.worker, "The boiler is leaking.")
+
+        (stored,) = await _jobs(db, officer.worker)
+        assert str(stored["id"]) == str(job["id"])
+        assert stored["description"] == "The boiler is leaking."
+        assert stored["officer_role"] == "worker"
+        assert stored["context"]["automation_trigger"] == "manual"
+        assert stored["context"]["automation_fired_by"] == self.CALLER
+        assert stored["context"]["automation_prompt_source"] == "request"
+        worker = await _row(db, officer.worker)
+        assert worker["prompt"] == "Do what is due."
+        assert worker["fires_today_count"] == 1
+        assert str(worker["last_job_id"]) == str(job["id"])
+
+    @pytest.mark.asyncio
+    async def test_a_run_asked_for_while_the_worker_runs_waits_for_its_end(
+        self, db, home
+    ):
+        officer = await _officer(db, home)
+        first = await self._run(db, officer.worker)
+
+        assert await self._run(db, officer.worker, "And the cellar.") is None
+
+        waiting = (await _state(db, officer.worker))[store.STATE_WAITING_TRIGGER]
+        assert waiting["prompt"] == "And the cellar."
+        assert waiting["fired_by"] == self.CALLER
+        assert datetime.fromisoformat(waiting["at"]).tzinfo is not None
+        assert len(await _jobs(db, officer.worker)) == 1
+        # A second one is refused, and nothing is replaced.
+        with pytest.raises(HTTPException) as refused:
+            await self._run(db, officer.worker, "And the attic.")
+        assert refused.value.status_code == 409
+        assert refused.value.detail == routes.OFFICER_TRIGGER_ALREADY_WAITING
+        assert (await _state(db, officer.worker))[store.STATE_WAITING_TRIGGER][
+            "prompt"
+        ] == "And the cellar."
+
+        # Nothing starts while the first job runs.
+        assert await officer_loop.officer_pass(db) == 0
+        await _end(db, first["id"], "completed", {"status": "job_completed"})
+        # A later request cannot overtake the accepted one between completion
+        # and the scheduler's next pass.
+        with pytest.raises(HTTPException) as refused:
+            await self._run(db, officer.worker, "And the attic.")
+        assert refused.value.status_code == 409
+        assert refused.value.detail == routes.OFFICER_TRIGGER_ALREADY_WAITING
+        assert await officer_loop.officer_pass(db) == 1
+
+        jobs = await _jobs(db, officer.worker)
+        assert [job["description"] for job in jobs] == [
+            "Do what is due.",
+            "And the cellar.",
+        ]
+        assert jobs[1]["context"]["automation_fired_by"] == self.CALLER
+        assert jobs[1]["context"]["automation_prompt_source"] == "request"
+        assert jobs[1]["context"]["automation_trigger"] == "manual"
+        assert store.STATE_WAITING_TRIGGER not in await _state(db, officer.worker)
+        assert (await _row(db, officer.worker))["fires_today_count"] == 2
+
+    @pytest.mark.asyncio
+    async def test_a_waiting_run_without_a_prompt_uses_the_stored_one(self, db, home):
+        officer = await _officer(db, home)
+        first = await self._run(db, officer.worker)
+        assert await self._run(db, officer.worker) is None
+        await _end(db, first["id"], "failed")
+
+        assert await officer_loop.officer_pass(db) == 1
+
+        jobs = await _jobs(db, officer.worker)
+        assert jobs[1]["description"] == "Do what is due."
+        assert "automation_prompt_source" not in jobs[1]["context"]
+
+    @pytest.mark.asyncio
+    async def test_an_officer_on_hold_does_not_run_by_hand(self, db, home):
+        officer = await _officer(db, home)
+        await db.update_automation(officer.worker, enabled=False)
+        await db.update_automation(officer.wake, enabled=False, next_run_at=None)
+
+        for automation_id in (officer.worker, officer.wake):
+            with pytest.raises(HTTPException) as held:
+                await self._run(db, automation_id)
+            assert held.value.status_code == 409
+            assert held.value.detail == routes.OFFICER_ON_HOLD
+        assert await _jobs(db, officer.worker) == []
+        assert await _jobs(db, officer.wake) == []
+
+    @pytest.mark.asyncio
+    async def test_a_waiting_run_of_a_held_officer_keeps_waiting(self, db, home):
+        officer = await _officer(db, home)
+        first = await self._run(db, officer.worker)
+        assert await self._run(db, officer.worker, "later") is None
+        await _end(db, first["id"], "completed", {"status": "job_completed"})
+        await db.update_automation(officer.worker, enabled=False)
+
+        assert await _with_work(db) == []
+        assert await officer_loop.officer_pass(db) == 0
+        assert len(await _jobs(db, officer.worker)) == 1
+
+        await db.update_automation(officer.worker, enabled=True)
+        assert await officer_loop.officer_pass(db) == 1
+        assert (await _jobs(db, officer.worker))[1]["description"] == "later"
+
+    @pytest.mark.asyncio
+    async def test_at_the_daily_limit_a_run_by_hand_is_refused_not_switched_off(
+        self, db, home
+    ):
+        officer = await _officer(db, home, max_fires_per_day=1)
+        first = await self._run(db, officer.worker)
+        await _end(db, first["id"], "completed", {"status": "job_completed"})
+
+        with pytest.raises(HTTPException) as refused:
+            await self._run(db, officer.worker)
+
+        assert refused.value.status_code == 409
+        assert "daily limit of 1 runs" in refused.value.detail
+        assert (await _row(db, officer.worker))["enabled"] is True
+        assert len(await _jobs(db, officer.worker)) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_wake_check_by_hand_is_read_like_a_scheduled_one(self, db, home):
+        officer = await _officer(db, home)
+
+        job = await self._run(db, officer.wake)
+
+        (stored,) = await _jobs(db, officer.wake)
+        assert stored["officer_role"] == "wake" and stored["origin"] == "wake_check"
+        wake = await _row(db, officer.wake)
+        assert str(wake["last_job_id"]) == str(job["id"])
+        assert wake["fires_today_count"] == 1
+        await _answer(db, job["id"], "wake")
+        assert await officer_loop.officer_pass(db) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_wake_check_by_hand_does_not_run_beside_the_worker(self, db, home):
+        officer = await _officer(db, home)
+        work = await self._run(db, officer.worker)
+
+        with pytest.raises(HTTPException) as refused:
+            await self._run(db, officer.wake)
+
+        assert refused.value.status_code == 409
+        assert refused.value.detail == officer_loop.SKIP_WORKER_UNFINISHED.format(
+            job=str(work["id"])[:8]
+        )
+        assert await _jobs(db, officer.wake) == []
+        assert (await _row(db, officer.wake))["fires_today_count"] == 0
+
+
+# --------------------------------------------------------------------------
+# The three paths together
+# --------------------------------------------------------------------------
+
+
+class TestThePathsTogether:
+    @pytest.mark.asyncio
+    async def test_no_deadlock_and_never_two_worker_jobs(self, db, home):
+        """The pass, Run now on both rows and the scheduler's fires of both
+        rows, all at once, round after round. Lock order: the pass takes
+        wake then worker, every other path one row only."""
+        officer = await _officer(db, home, worker_cron="0 7 * * *")
+        run = TestRunNow()
+
+        async def by_hand(automation_id):
+            try:
+                await run._run(db, automation_id, "from outside")
+            except HTTPException as refused:
+                assert refused.status_code == 409
+
+        for round_number in range(6):
+            last = (await _row(db, officer.wake))["last_job_id"]
+            if last is not None:
+                async with db.acquire() as conn:
+                    status = await store.job_status(conn, last)
+                if status in store.UNFINISHED_STATUSES:
+                    await _answer(db, last, "wake")
+            await _due(db, officer.wake)
+            await _due(db, officer.worker)
+
+            results = await asyncio.gather(
+                officer_loop.officer_pass(db),
+                cron_dispatcher._tick(db),
+                by_hand(officer.worker),
+                by_hand(officer.wake),
+                officer_loop.officer_pass(db),
+                cron_dispatcher._tick(db),
+                return_exceptions=True,
+            )
+
+            errors = [result for result in results if isinstance(result, Exception)]
+            assert errors == [], (round_number, errors)
+            unfinished = [
+                job
+                for job in await _jobs(db, officer.worker)
+                if job["status"] in store.UNFINISHED_STATUSES
+            ]
+            assert len(unfinished) <= 1, round_number
+            for job in unfinished:
+                await _end(db, job["id"], "completed", {"status": "job_completed"})
+
+        assert len(await _jobs(db, officer.worker)) >= 2
+
+
+# --------------------------------------------------------------------------
+# The schema's own rules (migrations 0599-0608)
+# --------------------------------------------------------------------------
+
+
+class TestTheOfficerColumns:
+    """What the database refuses whatever the application does: an officer
+    is exactly one pair, in a project, a wake check on a schedule and a
+    worker that is not live."""
+
+    async def _set(self, db, automation_id, **columns) -> None:
+        sets = ", ".join(f"{name} = ${n}" for n, name in enumerate(columns, 2))
+        async with db.acquire() as conn:
+            await conn.execute(
+                f"UPDATE automations SET {sets} WHERE id = $1",
+                UUID(automation_id),
+                *columns.values(),
+            )
+
+    async def _plain(self, db, home, **fields):
+        row = await db.create_automation(
+            owner_id=home.owner,
+            name=f"plain {uuid4().hex[:6]}",
+            expert="developer",
+            prompt="p",
+            **{"trigger_type": "manual", "project_id": home.project, **fields},
+        )
+        return str(row["id"])
+
+    @pytest.mark.asyncio
+    async def test_an_ordinary_automation_has_no_officer_and_two_empty_objects(
+        self, db, home
+    ):
+        row = await _row(db, await self._plain(db, home))
+        assert row["officer"] is None and row["officer_role"] is None
+        assert row["officer_settings"] == {} and row["officer_state"] == {}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("columns", "constraint"),
+        [
+            ({"officer": "assistant"}, "automations_officer_pair_check"),
+            ({"officer_role": "wake"}, "automations_officer_pair_check"),
+            (
+                {"officer": "assistant", "officer_role": "boss"},
+                "automations_officer_role_check",
+            ),
+            (
+                {"officer": "Assistant", "officer_role": "worker"},
+                "automations_officer_name_check",
+            ),
+            (
+                {"officer": "-assistant", "officer_role": "worker"},
+                "automations_officer_name_check",
+            ),
+            (
+                {"officer": "a" * 64, "officer_role": "worker"},
+                "automations_officer_name_check",
+            ),
+            # A wake check runs on a schedule: an on-demand row cannot be one.
+            (
+                {"officer": "assistant", "officer_role": "wake"},
+                "automations_officer_wake_is_cron",
+            ),
+        ],
+    )
+    async def test_what_a_row_cannot_be(self, db, home, columns, constraint):
+        automation_id = await self._plain(db, home)
+
+        with pytest.raises(asyncpg.CheckViolationError) as refused:
+            await self._set(db, automation_id, **columns)
+
+        assert refused.value.constraint_name == constraint
+
+    @pytest.mark.asyncio
+    async def test_an_officer_belongs_to_a_project(self, db, home):
+        automation_id = await self._plain(db, home, project_id=None)
+
+        with pytest.raises(asyncpg.CheckViolationError) as refused:
+            await self._set(
+                db, automation_id, officer="assistant", officer_role="worker"
+            )
+
+        assert refused.value.constraint_name == "automations_officer_has_project"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("state", ["[]", '"text"', "3"])
+    async def test_settings_and_state_are_objects(self, db, home, state):
+        automation_id = await self._plain(db, home)
+        for column in ("officer_settings", "officer_state"):
+            async with db.acquire() as conn:
+                with pytest.raises(asyncpg.CheckViolationError):
+                    await conn.execute(
+                        f"UPDATE automations SET {column} = $2::jsonb WHERE id = $1",
+                        UUID(automation_id),
+                        state,
+                    )
+
+    @pytest.mark.asyncio
+    async def test_an_officer_is_one_pair_and_a_project_may_have_several(
+        self, db, home
+    ):
+        await _officer(db, home, name="assistant")
+        await _officer(db, home, name="bookkeeper")
+        extra = await self._plain(db, home)
+
+        with pytest.raises(asyncpg.UniqueViolationError) as refused:
+            await self._set(db, extra, officer="assistant", officer_role="worker")
+        assert refused.value.constraint_name == "uq_automations_officer_role"
+
+        # The same name in another project is another officer.
+        elsewhere = SimpleNamespace(
+            owner=home.owner, project=await _project(db, home.owner)
+        )
+        await _officer(db, elsewhere, name="assistant")
+
+    @pytest.mark.asyncio
+    async def test_a_worker_may_have_a_schedule_but_cannot_be_live(self, db, home):
+        scheduled = await self._plain(
+            db,
+            home,
+            trigger_type="cron",
+            cron_expr="0 7 * * *",
+            next_run_at=datetime.now(timezone.utc) + timedelta(hours=1),
+        )
+        await self._set(db, scheduled, officer="early", officer_role="worker")
+
+        # A live automation needs its connector, and an officer's worker may
+        # not be live: whichever check answers first, the row is refused.
+        with pytest.raises(asyncpg.CheckViolationError) as refused:
+            await self._set(db, scheduled, trigger_type="live")
+        assert refused.value.constraint_name.startswith("automations_")
+
+    @pytest.mark.asyncio
+    async def test_a_wake_row_cannot_lose_its_schedule(self, db, home):
+        officer = await _officer(db, home)
+
+        with pytest.raises(asyncpg.CheckViolationError) as refused:
+            await self._set(db, officer.wake, trigger_type="manual")
+
+        assert refused.value.constraint_name == "automations_officer_wake_is_cron"
+
+
+# --------------------------------------------------------------------------
+# After an outage
+# --------------------------------------------------------------------------
+
+
+class TestAfterAnOutage:
+    """The scheduler fires every missed slot inside an automation's catch-up
+    window. A wake check's window is one interval, so after an outage the
+    older slots are skipped and one check fires: not a burst of them."""
+
+    async def _missed(self, db, officer, *, hours: float, window_seconds: int):
+        async with db.acquire() as conn:
+            await conn.execute(
+                "UPDATE automations SET next_run_at = date_trunc('hour', now()) "
+                "- make_interval(hours => $2), catchup_window_seconds = $3 "
+                "WHERE id = $1",
+                UUID(officer.wake),
+                hours,
+                window_seconds,
+            )
+
+    @pytest.mark.asyncio
+    async def test_a_window_of_one_interval_fires_one_check(self, db, home):
+        officer = await _officer(db, home, wake_cron="*/15 * * * *")
+        await self._missed(db, officer, hours=3, window_seconds=900)
+
+        processed = await cron_dispatcher._tick(db)
+
+        # Every missed slot was looked at, one fired.
+        assert processed >= 12
+        assert len(await _jobs(db, officer.wake)) == 1
+        wake = await _row(db, officer.wake)
+        assert wake["run_count"] == 1 and wake["fires_today_count"] == 1
+        assert wake["next_run_at"] > datetime.now(timezone.utc)
+        assert wake["enabled"] is True
+
+    @pytest.mark.asyncio
+    async def test_a_day_long_window_fires_once_and_skips_the_rest(self, db, home):
+        """With the automation default (24 hours) the first missed slot
+        fires. Every later one finds the officer busy with that check and is
+        skipped by the officer's rule, without a count: still no burst."""
+        officer = await _officer(db, home, wake_cron="*/15 * * * *")
+        await self._missed(db, officer, hours=3, window_seconds=86400)
+
+        await cron_dispatcher._tick(db)
+
+        assert len(await _jobs(db, officer.wake)) == 1
+        wake = await _row(db, officer.wake)
+        assert wake["run_count"] == 1 and wake["fires_today_count"] == 1
+        assert wake["last_status"].startswith("Skipped: the previous wake check")
+        # The skip planned the next run from now, so one skip ended the burst.
+        assert wake["next_run_at"] > datetime.now(timezone.utc)
+
+    @pytest.mark.asyncio
+    async def test_an_ordinary_automation_keeps_its_catch_up(self, db, home):
+        """The officer's rule changes nothing for other automations: a day
+        long window still fires each missed slot of an hourly automation."""
+        plain = await db.create_automation(
+            owner_id=home.owner,
+            project_id=home.project,
+            name="hourly",
+            trigger_type="cron",
+            cron_expr="0 * * * *",
+            expert="developer",
+            prompt="Audit.",
+        )
+        async with db.acquire() as conn:
+            await conn.execute(
+                "UPDATE automations SET next_run_at = date_trunc('hour', now()) "
+                "- interval '3 hours' WHERE id = $1",
+                plain["id"],
+            )
+
+        await cron_dispatcher._tick(db)
+
+        assert len(await _jobs(db, str(plain["id"]))) == 4
+
+
+# --------------------------------------------------------------------------
+# An automation's own connectors (job_shape on a scheduled or on-demand one)
+# --------------------------------------------------------------------------
+
+
+class TestAnAutomationsOwnConnectors:
+    """What an automation names is its jobs' whole connector selection,
+    resolved and authorized as its owner at every fire. The officer's two
+    halves are such automations: its wake check reads the mailbox its
+    worker works on."""
+
+    async def _mailbox(self, db, home, *, owner: str | None = None) -> str:
+        row = await db.create_datasource(
+            f"mailbox-{uuid4().hex[:8]}",
+            "mcp",
+            connection_url="http://mailbox.invalid:8000/mcp",
+            credentials={"transport": "http"},
+            created_by=owner or home.owner,
+            scope_mode="projects",
+            project_ids=[home.project],
+            tool_name="mailbox",
+        )
+        return str(row["id"])
+
+    async def _fire(self, db, home, shape, **fields):
+        row = await db.create_automation(
+            owner_id=home.owner,
+            project_id=home.project,
+            name=f"shaped {uuid4().hex[:6]}",
+            trigger_type="manual",
+            expert="developer",
+            prompt="p",
+            autonomy="full",
+            job_shape=shape,
+            **fields,
+        )
+        from orchestrator.services.automations import create_job_from_automation
+
+        return await create_job_from_automation(
+            db, await db.get_automation(str(row["id"])), trigger_kind="manual"
+        )
+
+    async def _attached(self, db, job) -> set[str]:
+        async with db.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT datasource_id FROM job_datasources WHERE job_id = $1", job["id"]
+            )
+        return {str(row["datasource_id"]) for row in rows}
+
+    @pytest.mark.asyncio
+    async def test_a_named_connector_is_the_jobs_whole_selection(self, db, home):
+        mailbox = await self._mailbox(db, home)
+        other = await self._mailbox(db, home)
+        shape = {"execution": {"connectors": {"mail": {"ref": {"uid": mailbox}}}}}
+
+        job = await self._fire(db, home, shape)
+
+        assert await self._attached(db, job) == {mailbox}
+        assert other not in await self._attached(db, job)
+        stored = await db.get_job(str(job["id"]))
+        selection = json.loads(stored["context"])["datasource_selection"]
+        assert selection["origin"] == "explicit"
+        assert selection["creation_path"] == "automation"
+        assert selection["datasource_ids"] == [mailbox]
+
+    @pytest.mark.asyncio
+    async def test_an_empty_selection_attaches_nothing(self, db, home):
+        await self._mailbox(db, home)
+
+        job = await self._fire(db, home, {"execution": {"connectors": {}}})
+
+        assert await self._attached(db, job) == set()
+
+    @pytest.mark.asyncio
+    async def test_a_connector_of_another_project_refuses_the_fire(self, db, home):
+        from orchestrator.services.automations import classify_fire_error
+
+        elsewhere = SimpleNamespace(owner=await _owner(db), project=None)
+        elsewhere.project = await _project(db, elsewhere.owner)
+        foreign = await self._mailbox(db, elsewhere, owner=elsewhere.owner)
+        shape = {"execution": {"connectors": {"mail": {"ref": {"uid": foreign}}}}}
+
+        with pytest.raises(Exception) as refused:
+            await self._fire(db, home, shape)
+
+        kind, reason = classify_fire_error(refused.value)
+        assert kind == "refused", (kind, reason, refused.value)
+        assert await _jobs_of_project(db, home.project) == 0
+
+    @pytest.mark.asyncio
+    async def test_an_officers_two_halves_carry_their_connector_into_their_jobs(
+        self, db, home
+    ):
+        mailbox = await self._mailbox(db, home)
+        officer = await _officer(db, home)
+        shape = json.dumps(
+            {"execution": {"connectors": {"mail": {"ref": {"uid": mailbox}}}}}
+        )
+        async with db.acquire() as conn:
+            await conn.execute(
+                "UPDATE automations SET job_shape = $2::jsonb WHERE id = ANY($1)",
+                [UUID(officer.wake), UUID(officer.worker)],
+                shape,
+            )
+
+        check = await _wake_check(db, officer)
+        await _answer(db, check, "wake")
+        assert await officer_loop.officer_pass(db) == 1
+
+        (work,) = await _jobs(db, officer.worker)
+        assert await self._attached(db, {"id": UUID(check)}) == {mailbox}
+        assert await self._attached(db, work) == {mailbox}
+
+
+async def _jobs_of_project(db, project_id: str) -> int:
+    async with db.acquire() as conn:
+        return await conn.fetchval(
+            "SELECT count(*) FROM jobs WHERE project_id = $1", UUID(project_id)
+        )
+
+
+@pytest.fixture
+def feed(db, monkeypatch):
+    from orchestrator.services.notification_service import NotificationService
+
+    service = NotificationService()
+    service.connect(db, email_service=None)
+    monkeypatch.setattr(officer_loop, "notification_service", service)
+    return service
+
+
+async def _notices(db, home, category):
+    async with db.acquire() as conn:
+        return await conn.fetch(
+            """SELECT n.*, (SELECT count(*) FROM notification_steps s
+                            WHERE s.notification_id = n.id) AS steps
+                 FROM notifications n WHERE recipient_id = $1 AND category = $2
+                ORDER BY created_at""",
+            UUID(home.owner),
+            category,
+        )
+
+
+class TestOfficerNotices:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("enabled", [True, False])
+    async def test_woken_inbox_only_and_optional(self, db, home, feed, enabled):
+        officer = await _officer(db, home)
+        if not enabled:
+            await db.execute(
+                "UPDATE automations SET officer_settings = '{\"woken\": false}' WHERE id=$1",
+                UUID(officer.worker),
+            )
+        await _answer(db, await _wake_check(db, officer), "wake")
+        assert await officer_loop.officer_pass(db) == 1
+        assert await officer_loop.officer_pass(db) == 0
+        notices = await _notices(db, home, "officer_woken")
+        assert len(notices) == int(enabled)
+        if enabled:
+            job = (await _jobs(db, officer.worker))[0]
+            assert notices[0]["steps"] == 0
+            assert notices[0]["source_kind"] == "job"
+            assert notices[0]["source_id"] == str(job["id"])
+            assert json.loads(notices[0]["actions"])[0]["params"]["job_id"] == str(
+                job["id"]
+            )
+
+    @pytest.mark.asyncio
+    async def test_scheduled_manual_and_queued_starts_each_record_once(
+        self, db, home, feed
+    ):
+        officer = await _officer(db, home, worker_cron="0 * * * *")
+        await _due(db, officer.worker)
+        await cron_dispatcher._tick(db)
+        (first,) = await _jobs(db, officer.worker)
+        await _end(db, first["id"], "completed")
+        second = await TestRunNow()._run(db, officer.worker)
+        assert await TestRunNow()._run(db, officer.worker) is None
+        assert len(await _notices(db, home, "officer_woken")) == 2
+        await _end(db, second["id"], "completed")
+        assert await officer_loop.officer_pass(db) == 1
+        notices = await _notices(db, home, "officer_woken")
+        assert len(notices) == 3
+        assert {n["source_id"] for n in notices} == {
+            str(j["id"]) for j in await _jobs(db, officer.worker)
+        }
+
+    @pytest.mark.asyncio
+    async def test_overdue_even_when_held_without_new_work(self, db, home, feed):
+        officer = await _officer(db, home)
+        job = await TestRunNow()._run(db, officer.worker)
+        await db.execute(
+            """UPDATE automations SET enabled = false,
+                         officer_settings = '{"still_running_hours": 2}' WHERE project_id = $1""",
+            UUID(home.project),
+        )
+        now = datetime.now(timezone.utc)
+        await officer_loop.officer_pass(db, now=now + timedelta(minutes=119))
+        assert not await _notices(db, home, "officer_still_running")
+        for _ in range(2):
+            await officer_loop.officer_pass(db, now=now + timedelta(hours=2))
+        (notice,) = await _notices(db, home, "officer_still_running")
+        assert notice["source_kind"] == "automation"
+        assert notice["source_id"] == officer.worker
+        assert notice["steps"] > 0
+        assert json.loads(notice["actions"])[0]["params"]["job_id"] == str(job["id"])
+
+    @pytest.mark.asyncio
+    async def test_failed_streak_resets_and_is_reported_once(self, db, home, feed):
+        officer = await _officer(db, home)
+        for status, expected in (
+            ("failed", 0),
+            ("failed", 0),
+            ("failed", 1),
+            ("failed", 1),
+            ("cancelled", 1),
+            ("failed", 1),
+            ("failed", 1),
+            ("failed", 2),
+        ):
+            job = await TestRunNow()._run(db, officer.worker)
+            await _end(db, job["id"], status)
+            for _ in range(2):
+                await officer_loop.officer_pass(db)
+            notices = await _notices(db, home, "officer_failing")
+            assert len(notices) == expected
+            if notices:
+                assert notices[-1]["source_kind"] == "automation"
+                assert notices[-1]["steps"] > 0
+
+    @pytest.mark.asyncio
+    async def test_notice_failure_cannot_undo_a_start(
+        self, db, home, feed, monkeypatch
+    ):
+        officer = await _officer(db, home)
+        await _answer(db, await _wake_check(db, officer), "wake")
+
+        async def broken(**kwargs):
+            assert (await _jobs(db, officer.worker))[0]["id"] == UUID(kwargs["job_id"])
+            raise RuntimeError("feed down")
+
+        record = AsyncMock(side_effect=broken)
+        monkeypatch.setattr(feed, "record_officer_woken", record)
+        assert await officer_loop.officer_pass(db) == 1
+        assert await officer_loop.officer_pass(db) == 0
+        record.assert_awaited_once()

@@ -2904,7 +2904,12 @@ async def _execute_turn(
     # bound. None (not granted now, a switch off, the read failed) adds
     # nothing to the context this turn.
     personal_memory_note = None
-    if "memory_add" in tool_map:
+    from agent.tools.officer_memory import officer_memory_exchange, with_officer_memory
+
+    officer_notes = await officer_memory_exchange(tool_context)
+    if (not officer_notes and "memory_add" in tool_map) or getattr(
+        tool_context, "personal_memory_in_talk", False
+    ) is True:
         if _provider_admission_closed():
             return _closed_result()
         from agent.tools.personal_memory import read_personal_memory
@@ -3201,7 +3206,9 @@ async def _execute_turn(
             provider_messages = list(prepared)
             provider_attempt_history = provider_messages
             # Typed context entries ride their carriers (D27).
-            provider_messages = fold_context_entries(provider_messages)
+            provider_messages = with_officer_memory(
+                fold_context_entries(provider_messages), officer_notes
+            )
             provider_attempt_input = provider_messages
             provider_attempt_started_at = time.monotonic()
             return provider_messages

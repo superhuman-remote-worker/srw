@@ -997,6 +997,8 @@ async def build_job_start_request(
             postgres_db,
             project_id=str(job["project_id"]) if job.get("project_id") else None,
             user_id=str(job["user_id"]) if job.get("user_id") else None,
+            job_id=str(job["id"]),
+            job_lease_token=job.get("_worker_job_lease"),
         )
         resolved_config, config_override = with_delivered_network(
             resolved_config, config_override, network

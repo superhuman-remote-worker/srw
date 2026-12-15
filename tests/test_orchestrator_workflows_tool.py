@@ -211,3 +211,12 @@ async def test_explain_project_loop_includes_current_jobs(monkeypatch):
     assert "Project loop loop-1 is running." in result
     assert "Current job: job-1" in result
     assert "Loop developer pass" in result
+
+
+def test_automation_tools_refuse_cron_seconds_and_years():
+    from agent.tools.orchestrator.workflows import _validate_automation_bundle
+
+    for expr in ["* * * * * *", "0 9 * * * 30 2027"]:
+        assert _validate_automation_bundle(
+            {"cron_expr": expr}, require_create_fields=False
+        )

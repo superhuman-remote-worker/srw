@@ -43,6 +43,10 @@ class GrantStore(Store):
         self.switches: dict[str, bool] = {PROJECT: True}
         self.seq = 41
         self.decisions = 0
+        self.metadata = {}
+
+    async def get_thread(self, thread_id):
+        return {"id": thread_id, "metadata": self.metadata}
 
     async def get_session_memory_grant(self, thread_id):
         return self.grants.get(thread_id)
@@ -211,6 +215,18 @@ ADD = {"operations": [{"op": "add", "text": "Uses pnpm"}]}
 
 
 class TestAgentRoutes:
+    @pytest.mark.asyncio
+    async def test_officer_talk_can_read_but_cannot_edit_personal_memory(self, world):
+        await _grant(world)
+        world.store.metadata = {"officer_talk": {"automation_id": "worker"}}
+        client, _deps = _client(world)
+        assert client.get("/api/session-runtime/personal-memory").json()["granted"]
+        body = client.post(
+            "/api/session-runtime/personal-memory/edits", json=ADD
+        ).json()
+        assert not body["saved"] and "read-only" in body["text"]
+        assert world.forge.commit_calls == []
+
     @pytest.mark.asyncio
     async def test_a_save_commits_as_the_agent_with_session_and_seq(self, world):
         await _grant(world)

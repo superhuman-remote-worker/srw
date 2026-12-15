@@ -31,7 +31,7 @@ from collections.abc import Iterable
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import asyncpg
 import pytest
@@ -712,3 +712,76 @@ async def test_a_frame_read_and_a_capped_read_agree_with_the_full_one(db, scene)
     nothing = await _read(db, member, project=root_home)
     assert nothing["centuries"] == []
     assert "Root's" not in json.dumps(nothing)
+
+
+@pytest.mark.asyncio
+async def test_named_officers_share_a_row_without_counting_automation_halves(db):
+    async with db.acquire() as conn:
+        user = await _user(conn, "One")
+        outsider = await _user(conn, "Two")
+        project = await _project(conn, "Roster")
+        await _member(conn, project, user, "owner")
+        ordinary = await _automation(conn, owner=user, project=project, name="Ordinary")
+        for name in ("resting", "busy", "held", "dry"):
+            for role in ("wake", "worker"):
+                aid = await _automation(
+                    conn,
+                    owner=user,
+                    project=project,
+                    name=f"{name}-{role}",
+                    enabled=name != "held" and (name != "dry" or role == "wake"),
+                    trigger_type="cron" if role == "wake" else "manual",
+                )
+                await conn.execute(
+                    """
+                    UPDATE automations SET officer=$2, officer_role=$3,
+                        next_run_at=now()+interval '20 minutes',
+                        config_override='{"llm":{"model":"configured"}}' WHERE id=$1
+                """,
+                    aid,
+                    name,
+                    role,
+                )
+                if (name, role) in (
+                    ("busy", "worker"),
+                    ("resting", "wake"),
+                    ("dry", "worker"),
+                ):
+                    job = await _job(
+                        conn,
+                        user=user,
+                        project=project,
+                        status="pending_review" if name == "dry" else "processing",
+                        origin="wake_check" if role == "wake" else "automation",
+                        model="actual",
+                    )
+                    await conn.execute(
+                        "UPDATE jobs SET automation_id=$2, officer_role=$3 WHERE id=$1",
+                        job,
+                        aid,
+                        role,
+                    )
+    answer = await _read(db, {"id": str(user), "is_admin": False})
+    (frame,) = answer["centuries"]
+    assert answer["totals"]["officers"] == 4
+    assert [unit["id"] for unit in frame["units"]] == [str(ordinary)]
+    officers = {o["name"]: o for o in frame["officers"]}
+    assert list(officers) == ["busy", "dry", "held", "resting"]
+    assert officers["busy"]["detail"] == "awake"
+    assert officers["busy"]["model"] == "actual"
+    assert officers["busy"]["since"]
+    assert officers["held"]["detail"] == "held"
+    assert officers["held"]["next_wake_at"] is None
+    for name in ("resting", "dry"):
+        assert officers[name]["detail"] == "asleep"
+        assert officers[name]["next_wake_at"]
+        assert officers[name]["model"] == "configured"
+    assert all(
+        not o["can_open_session"] and not o["thread_id"] for o in officers.values()
+    )
+    for viewer in (
+        {"id": str(outsider)},
+        {"id": str(user), "auth_method": "mcp", "scopes": [f"project:{uuid4()}"]},
+    ):
+        scoped = await _read(db, {**viewer, "is_admin": False})
+        assert scoped["totals"]["officers"] == 0

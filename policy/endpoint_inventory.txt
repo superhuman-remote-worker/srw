@@ -523,6 +523,15 @@ POST   /api/projects/{project_id}/officer/hold                                  
 POST   /api/projects/{project_id}/officer/note                                          pat=admin           gated:require_project_owner
 POST   /api/projects/{project_id}/officer/recycle                                       pat=admin           gated:require_project_owner
 POST   /api/projects/{project_id}/officer/release                                       pat=admin           gated:require_project_owner
+GET    /api/projects/{project_id}/officers                                              pat=jobs:read       gated:require_project_member
+DELETE /api/projects/{project_id}/officers/{name}                                       pat=admin           gated:require_project_owner
+GET    /api/projects/{project_id}/officers/{name}                                       pat=jobs:read       gated:require_project_member
+PUT    /api/projects/{project_id}/officers/{name}                                       pat=admin           gated:require_project_owner
+POST   /api/projects/{project_id}/officers/{name}/hold                                  pat=admin           gated:require_project_owner
+GET    /api/projects/{project_id}/officers/{name}/memory                                pat=memory:read     gated:require_project_member
+POST   /api/projects/{project_id}/officers/{name}/memory/edits                          pat=memory:write    gated:require_project_owner
+POST   /api/projects/{project_id}/officers/{name}/release                               pat=admin           gated:require_project_owner
+POST   /api/projects/{project_id}/officers/{name}/talk                                  pat=chat:write      gated:require_project_member
 PUT    /api/projects/{project_id}/personal-memory                                       pat=memory:write    gated:require_project_owner
 GET    /api/projects/{project_id}/repositories                                          pat=jobs:read       gated:require_project_member
 POST   /api/projects/{project_id}/repositories                                          pat=admin           gated:require_project_owner
@@ -539,6 +548,8 @@ GET    /api/resources/{resource_id}                                             
 POST   /api/resources/{resource_id}/outcome                                             pat=admin           gated:require_approved_user
 POST   /api/runtime-actors/authorize                                                    pat=refused         internal:require_internal
 POST   /api/runtime-actors/refresh                                                      pat=refused         internal:require_internal
+GET    /api/session-runtime/officer-memory                                              pat=refused         internal:require_internal_service
+POST   /api/session-runtime/officer-memory/edits                                        pat=refused         internal:require_internal_service
 POST   /api/session-runtime/past-sessions/list                                          pat=refused         internal:require_internal_service
 POST   /api/session-runtime/past-sessions/read                                          pat=refused         internal:require_internal_service
 POST   /api/session-runtime/past-sessions/search                                        pat=refused         internal:require_internal_service

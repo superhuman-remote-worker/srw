@@ -230,7 +230,10 @@ _READ_CAPABILITIES = (
     _read("list_sudo_requests", "GET /api/sudo/requests"),
     _read("list_message_threads", "GET /api/jobs/{job_id}/messages"),
     _read("get_message_thread", "GET /api/jobs/{job_id}/messages (client filter)"),
-    _read("list_officers", "GET /api/officers"),
+    _read(
+        "list_officers", "GET /api/officers or GET /api/projects/{project_id}/officers"
+    ),
+    _read("get_officer", "GET /api/projects/{project_id}/officers/{name}"),
     _read(
         "get_project_officer",
         "GET /api/projects/{project_id}/officer + "
@@ -537,14 +540,14 @@ _MUTATION_CAPABILITIES = (
     ),
     _mutation(
         "hold_officer",
-        "POST /api/projects/{project_id}/officer/hold",
+        "POST /api/projects/{project_id}/officer/hold or POST /api/projects/{project_id}/officers/{name}/hold",
         "pauses the officer: no wakes or dispatches until released",
         authorization=_OWNER_AUTH,
         idempotent=True,
     ),
     _mutation(
         "release_officer",
-        "POST /api/projects/{project_id}/officer/release",
+        "POST /api/projects/{project_id}/officer/release or POST /api/projects/{project_id}/officers/{name}/release",
         "lifts the officer's maintenance hold; queued events reach him",
         authorization=_OWNER_AUTH,
         idempotent=True,

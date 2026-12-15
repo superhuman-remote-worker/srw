@@ -118,6 +118,11 @@ PUBLIC_JOB_CONTEXT_RESERVED_KEYS = {
     "automation_id",
     "automation_name",
     "automation_trigger",
+    # Who fired an automation by hand, and that the prompt came with that
+    # request (routers.automations.run_now).
+    "automation_fired_by",
+    "automation_prompt_source",
+    "officer_wake_job_id",
     "cloud_baseline",
     # Admission's main-cloud decision and the completion copy's record
     # (services.job_cloud_checkout).

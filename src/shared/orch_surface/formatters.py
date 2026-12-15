@@ -278,6 +278,9 @@ def format_job_detail(job: dict[str, Any]) -> str:
     # the setting, or one on a custom harness, has no value and gets no line.
     if isinstance(job.get("phases"), bool):
         lines.append(f"Plans in phases: {'yes' if job['phases'] else 'no'}")
+    # A job whose expert declares outcomes says which one it ended with.
+    if isinstance(job.get("outcome"), str) and job["outcome"]:
+        lines.append(f"Outcome: {job['outcome']}")
     network = network_line(job.get("network_tier"), job.get("network_tier_source"))
     if network:
         lines.append(network)
@@ -3574,6 +3577,32 @@ def _officer_held_label(held: Any) -> str | None:
         return None
     kind = held.get("kind") or ("conference" if held.get("thread_id") else "hold")
     return f"HELD — {kind}"
+
+
+def format_named_officer(officer: dict[str, Any]) -> str:
+    lines = [f"{officer['name']} ({officer['state']})"]
+    for role, label in (("wake", "Wake check"), ("worker", "Worker")):
+        half = officer.get(role)
+        if not half:
+            lines.append(f"{label} missing")
+            continue
+        schedule = half.get("schedule")
+        timing = (
+            f"{schedule['cron']} ({schedule['timezone']})" if schedule else "on demand"
+        )
+        state = "on" if half["enabled"] else "off"
+        lines.append(f"{label} {half['automation_id']} · {state} · {timing}")
+        for key, title in (
+            ("expert", "Expert"),
+            ("next_run_at", "Next run"),
+            ("last_job_id", "Last job"),
+            ("last_status", "Status"),
+        ):
+            if value := half.get(key):
+                lines.append(f"  {title}  {value}")
+    if officer.get("waiting_run"):
+        lines.append("One worker run is queued.")
+    return "\n".join(lines)
 
 
 def format_officer_roster(data: dict[str, Any]) -> str:

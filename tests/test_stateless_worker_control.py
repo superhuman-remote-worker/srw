@@ -441,10 +441,11 @@ async def test_create_job_sql_inherits_omitted_parent_lane(monkeypatch):
     assert "SELECT parent.execution_lane FROM jobs parent" in normalized
     assert "FOR SHARE" in normalized
     assert "COALESCE(" in sql
-    # ... execution_lane, id, harness_image, network_tier
-    assert args[-4] is None
-    assert isinstance(args[-3], UUID)
-    assert args[-1] == "internet-only"
+    # Follow the SQL placeholders, independent of any later appended columns.
+    assert args[21] is None  # $22 execution_lane
+    assert isinstance(args[22], UUID)
+    assert args[24] == "internet-only"
+    assert args[25:28] == [None, None, None]  # automation, role, independent creator
     assert result["execution_lane"] == "stateless"
 
 
@@ -460,8 +461,9 @@ async def test_create_job_explicit_lane_is_bound_and_invalid_lane_rejected(monke
     db = _db_with_conn(conn)
 
     await db.create_job(description="root", execution_lane="stateless")
-    assert conn.fetchrow.await_args.args[-4] == "stateless"
-    assert isinstance(conn.fetchrow.await_args.args[-3], UUID)
+    sql, *args = conn.fetchrow.await_args.args
+    assert "$22::text" in sql and args[21] == "stateless"
+    assert isinstance(args[22], UUID)
 
     with pytest.raises(ValueError):
         await db.create_job(description="bad", execution_lane="future")

@@ -1451,7 +1451,7 @@ async def resolve_thread_creation_plan(
         # Keep this narrow and auditable. A future server-owned seed needs
         # an explicit design decision instead of acquiring an arbitrary
         # metadata write channel through this private attribute.
-        if set(trusted_seed.metadata) != {"review_delivery"}:
+        if set(trusted_seed.metadata) not in ({"review_delivery"}, {"officer_talk"}):
             raise RuntimeError("Unsupported trusted thread seed")
         metadata_patch.update(copy.deepcopy(trusted_seed.metadata))
 

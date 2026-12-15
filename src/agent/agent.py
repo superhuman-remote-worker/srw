@@ -4834,6 +4834,7 @@ class UniversalAgent:
             _job_metadata=job_metadata,
         )
         context.project_ids = native_project_ids
+        context.officer_memory = runtime_actor.officer_memory if runtime_actor else None
         # A live-session job's voice subagent authenticates to its connector's
         # pod with the job's lease, read from the payload here, in process: the
         # lease_token builder delivers nothing for a live driver.
@@ -5011,6 +5012,13 @@ class UniversalAgent:
         if not getattr(self._workspace_manager.backend, "supports_shell", False):
             if "request_workspace_upgrade" not in tool_names:
                 tool_names.append("request_workspace_upgrade")
+
+        if context.officer_memory == "write":
+            from shared.tool_catalog.definitions import PERSONAL_MEMORY_TOOL_NAMES
+
+            tool_names.extend(
+                name for name in PERSONAL_MEMORY_TOOL_NAMES if name not in tool_names
+            )
 
         try:
             self._tools = load_tools(tool_names, context)

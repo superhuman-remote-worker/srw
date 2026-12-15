@@ -33,6 +33,7 @@ from orchestrator.services.completion import (
     _parse_freeze_data,
     format_verification_instructions,
     get_autonomy_level,
+    get_declared_outcomes,
     get_verification_config,
     is_curation_enabled,
     is_job_completion_freeze,
@@ -50,6 +51,7 @@ from orchestrator.services.verification_ledger import (
     validate_dispositions,
     validate_verdict_call,
 )
+from shared.declared_outcomes import OUTCOME_KEY
 from shared.job_phases import PHASES_KEY
 from shared.run_queue import unpark_unit
 from shared.pinned_job_delivery import stamp_pinned_resume_input_ids
@@ -1524,8 +1526,15 @@ async def record_completion_decision(
     confidence: float,
     notes: str | None,
     dependencies: VerificationDependencies,
+    outcome: Any = None,
 ) -> dict[str, Any]:
-    """Validate and durably journal one worker completion decision."""
+    """Validate and durably journal one worker completion decision.
+
+    ``outcome`` is kept only when the job's frozen config declares it
+    (``completion.outcomes``, ``shared.declared_outcomes``). A value the
+    expert never declared is dropped, not refused: the decision itself is
+    still the agent's, and a reader treats a missing outcome as "none given".
+    """
 
     if not tool_call_id:
         raise HTTPException(status_code=400, detail="tool_call_id is required")
@@ -1557,6 +1566,8 @@ async def record_completion_decision(
     }
     if notes:
         decision["notes"] = str(notes)
+    if isinstance(outcome, str) and outcome in get_declared_outcomes(job):
+        decision[OUTCOME_KEY] = outcome
 
     try:
         journaled = await store.set_completion_decision(job_id, decision)

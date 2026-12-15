@@ -35,9 +35,12 @@ from pydantic import BaseModel, Field
 import shared.personal_memory as lines
 from orchestrator.database.repositories.past_sessions import PastSessionScope
 from orchestrator.security.access import require_internal_service
-from orchestrator.services import past_sessions
+from orchestrator.services import officer_memory, past_sessions
 from orchestrator.services import personal_memory as memory
-from orchestrator.services.runtime_actor import authorize_runtime_actor_session
+from orchestrator.services.runtime_actor import (
+    authorize_runtime_actor_session,
+    authorize_officer_memory,
+)
 
 router = APIRouter(prefix="/api/session-runtime")
 
@@ -46,6 +49,7 @@ router = APIRouter(prefix="/api/session-runtime")
 class SessionRuntimeMemoryDependencies:
     store: Any
     memory: memory.PersonalMemoryDependencies
+    authorize_officer: Callable[..., Awaitable[Any]] = authorize_officer_memory
     authorize: Callable[..., Awaitable[Any]] = authorize_runtime_actor_session
     require_internal_service: Callable[..., Awaitable[Any]] = require_internal_service
 
@@ -135,7 +139,7 @@ async def edit_personal_memory(
     authorized session: ``saved`` and ``text`` say what happened, in the
     words the tool returns to the model."""
     caller = await _caller(request, dependencies, "personal_memory_edit")
-    refusal = await memory.session_refusal(caller, dependencies.memory)
+    refusal = await memory.session_refusal(caller, dependencies.memory, writing=True)
     if refusal is not None:
         return {"saved": False, "text": refusal}
     try:
@@ -155,6 +159,70 @@ async def edit_personal_memory(
         return {"saved": False, "text": lines.NOT_AVAILABLE}
     except memory.NotSaved:
         return {"saved": False, "text": lines.VAULT_UNREACHABLE}
+    return {
+        "saved": True,
+        "changed": bool(saved.edit and saved.edit.changed),
+        "text": saved.text,
+        **_state(saved.note),
+    }
+
+
+@router.get("/officer-memory")
+async def read_officer_memory(
+    request: Request,
+    *,
+    dependencies: SessionRuntimeMemoryDependencies = Depends(
+        get_session_runtime_memory_dependencies
+    ),
+) -> dict[str, Any]:
+    """The current delivery chooses one file. No request parameter can select a file."""
+    await dependencies.require_internal_service(request)
+    actor = await dependencies.authorize_officer(
+        dependencies.store, request, action="officer_memory_read"
+    )
+    subject = await officer_memory.subject_for_actor(dependencies.store, actor)
+    note = await memory.open_page(subject, dependencies.memory)
+    if not note.available:
+        return {"granted": False, "reason": note.reason}
+    return {
+        "granted": True,
+        "officer": subject.name,
+        "source": subject.path,
+        "writer": note.last_writer,
+        "writable": subject.writable,
+        **_state(note),
+    }
+
+
+@router.post("/officer-memory/edits")
+async def edit_officer_memory(
+    body: MemoryToolEdits,
+    request: Request,
+    *,
+    dependencies: SessionRuntimeMemoryDependencies = Depends(
+        get_session_runtime_memory_dependencies
+    ),
+) -> dict[str, Any]:
+    """Only the worker or a project owner's or administrator's talk can save."""
+    await dependencies.require_internal_service(request)
+    actor = await dependencies.authorize_officer(
+        dependencies.store, request, action="officer_memory_edit"
+    )
+    subject = await officer_memory.subject_for_actor(
+        dependencies.store, actor, writing=True
+    )
+    try:
+        saved = await memory.edit(
+            subject,
+            lines.operations_from(body.operations),
+            writer="agent",
+            deps=dependencies.memory,
+            session_id=actor.thread_id,
+        )
+    except lines.Refused as refused:
+        return {"saved": False, "text": refused.text, "case": refused.case}
+    except (memory.MemoryUnavailable, memory.NotSaved):
+        return {"saved": False, "text": "Officer memory could not be saved."}
     return {
         "saved": True,
         "changed": bool(saved.edit and saved.edit.changed),

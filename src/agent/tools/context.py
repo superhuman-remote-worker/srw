@@ -325,6 +325,8 @@ class ToolContext:
     knowledge_bindings: List["KnowledgeBinding"] = field(
         default_factory=list
     )  # Native + selected external OKF KB scopes
+    officer_memory: Optional[str] = None  # server-selected read or write access
+    personal_memory_in_talk: bool = False
     runtime_actor: Optional[Any] = (
         None  # Hidden server-derived RuntimeActorContext; never a tool argument
     )

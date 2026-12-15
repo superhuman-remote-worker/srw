@@ -2,11 +2,11 @@
   "generated_at": "2026-12-03T08:00:00Z",
   "view": "all",
   "totals": {
-    "units": 39,
+    "units": 40,
     "officers": 3,
     "working": 7,
     "waiting": 8,
-    "standing_by": 20,
+    "standing_by": 21,
     "paused": 4
   },
   "projects_total": 6,
@@ -248,6 +248,19 @@
           "since": null,
           "next_run_at": null,
           "last_status": "Refused: the expert no longer exists",
+          "job_id": null,
+          "workspace": null
+        },
+        {
+          "kind": "automation",
+          "id": "00000004-0000-4000-8000-000000000007",
+          "title": "Release notes on request",
+          "state": "standing_by",
+          "detail": "on_demand",
+          "model": "claude-opus-5-5",
+          "since": null,
+          "next_run_at": null,
+          "last_status": null,
           "job_id": null,
           "workspace": null
         }

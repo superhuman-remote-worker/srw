@@ -136,6 +136,7 @@ from orchestrator.database.repositories.past_sessions import (
 )
 from orchestrator.database.repositories.memory_review import MemoryReviewRepository
 from orchestrator.database.repositories import legion as legion_store
+from orchestrator.database.repositories import officers as officers_store
 from orchestrator.database.repositories import (
     legion_sessions as legion_session_store,
 )
@@ -800,6 +801,11 @@ KNOWN_JOB_ORIGINS: frozenset[str] = frozenset(
         "user",
         "session",
         "automation",
+        # The scheduled check of an officer (an automation whose officer_role
+        # is 'wake'). Its own value, so a job list can hide these apart from
+        # other automation jobs: there are 96 a day at the default schedule.
+        "wake_check",
+        "job",
         "telephony",
         "loop",
         "officer",
@@ -4850,7 +4856,7 @@ class PostgresDB:
         async with self.acquire() as conn:
             row = await conn.fetchrow(
                 """
-                SELECT j.id, j.status, j.completion_outcome_kind,
+                SELECT j.id, j.status, j.completion_outcome_kind, j.origin, j.officer_role, j.creator_job_id,
                        j.config_name, j.expert_id, j.config_override,
                        execution.harness_adapter AS execution_harness_adapter,
                        workspace_binding.instance_id AS workspace_instance_id,
@@ -4973,6 +4979,9 @@ class PostgresDB:
         harness_image: str | None = None,
         requested_network_tier: str | None = None,
         caller_is_admin: bool = False,
+        automation_id: str | None = None,
+        officer_role: str | None = None,
+        creator_grant_id: str | None = None,
     ) -> Dict[str, Any]:
         """Create a new job.
 
@@ -5063,6 +5072,14 @@ class PostgresDB:
             caller_is_admin: The caller's shadow-aware ``is_admin``: an
                 administrator may choose a network wider than the project's
                 default, except for work that other work starts.
+
+            creator_grant_id: Current worker delivery requesting independent work.
+            automation_id: The automation that fired this job. Only
+                ``services.automations.create_job_from_automation`` passes it;
+                no request body or tool argument reaches this parameter.
+            officer_role: ``wake`` or ``worker`` when that automation is one
+                half of an officer, else None. Server-written, like
+                ``automation_id``.
 
         Returns:
             Created job dict with id
@@ -5261,6 +5278,23 @@ class PostgresDB:
             )
             from orchestrator.database.network_tiers import admit_network_tier
 
+            creator_uuid = None
+            job_origin = origin
+            if creator_grant_id is not None:
+                from orchestrator.database.repositories.job_creators import lock_creator
+
+                if parent_uuid or thread_uuid or automation_id or officer_role:
+                    raise ValueError("An independent job has only one creator")
+                creator = await lock_creator(
+                    active_conn, UUID(str(creator_grant_id)), project_uuid, user_uuid
+                )
+                if not creator:
+                    raise DatasourceMaterializationAuthorizationError(
+                        "The creating job is no longer authorized"
+                    )
+                creator_uuid = creator["id"]
+                job_origin = "officer" if creator["officer_role"] == "worker" else "job"
+
             # Written in the INSERT: a later UPDATE of a running job can be
             # refused (the open pinned idle guard).
             network_choice = await admit_network_tier(
@@ -5269,6 +5303,7 @@ class PostgresDB:
                 settings=network,
                 project_id=project_uuid,
                 parent_job_id=parent_uuid,
+                creator_job_id=creator_uuid,
                 created_by_thread_id=thread_uuid,
                 # Scholar and critic sub-jobs may run on their parent's pod.
                 same_workspace_as_creator=parent_uuid is not None
@@ -5288,7 +5323,7 @@ class PostgresDB:
             }
             written = await active_conn.fetchrow(
                 """
-                INSERT INTO jobs (description, document_path, config_name, config_override, context, status, user_id, project_id, branch_name, parent_job_id, priority, repo_name, creation_order, worktree_path, delegation_context, expert_id, runner_kind, freeze_data, created_by_thread_id, wake_on_complete, origin, execution_lane, id, harness_image, network_tier)
+                INSERT INTO jobs (description, document_path, config_name, config_override, context, status, user_id, project_id, branch_name, parent_job_id, priority, repo_name, creation_order, worktree_path, delegation_context, expert_id, runner_kind, freeze_data, created_by_thread_id, wake_on_complete, origin, execution_lane, id, harness_image, network_tier, automation_id, officer_role, creator_job_id)
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21,
                         COALESCE(
                             $22::text,
@@ -5298,8 +5333,8 @@ class PostgresDB:
                               FOR SHARE),
                             'pinned'
                         ),
-                        $23, NULLIF($24, ''), $25)
-                RETURNING id, status, config_name, assigned_agent_id, user_id, project_id, parent_job_id, priority, branch_name, repo_name, created_at, updated_at, description, creation_order, worktree_path, expert_id, runner_kind, created_by_thread_id, wake_on_complete, origin, execution_lane, network_tier
+                        $23, NULLIF($24, ''), $25, $26, $27, $28)
+                RETURNING id, status, config_name, assigned_agent_id, user_id, project_id, parent_job_id, priority, branch_name, repo_name, created_at, updated_at, description, creation_order, worktree_path, expert_id, runner_kind, created_by_thread_id, wake_on_complete, origin, execution_lane, network_tier, creator_job_id
                 """,
                 description,
                 document_path or document_dir,
@@ -5321,11 +5356,16 @@ class PostgresDB:
                 json.dumps(freeze_data) if freeze_data else None,
                 thread_uuid,
                 wake_on_complete,
-                origin,
+                job_origin,
                 execution_lane,
                 job_uuid,
                 harness_image,
                 network_choice.tier,
+                # Written here and nowhere else: which automation fired the
+                # job, and its role for an officer (migration 0600).
+                UUID(str(automation_id)) if automation_id else None,
+                officer_role,
+                creator_uuid,
             )
             if datasource_uuids:
                 await active_conn.executemany(
@@ -36195,6 +36235,14 @@ class PostgresDB:
                     "decommissioned_at": decommissioned_at.isoformat(),
                     "reason": reason,
                 }
+                from orchestrator.database.repositories import officer_transition
+
+                if reason == officer_transition.REASON:
+                    # Count the locked rows actually removed. The incarnation
+                    # survives a crash between the handoff and owner notice.
+                    entry["pending_notes"] = sum(
+                        wake["source"] in ("legate", "conference") for wake in wake_rows
+                    )
                 if not already_recorded:
                     await conn.execute(
                         """
@@ -70842,8 +70890,9 @@ class PostgresDB:
         connector ``trigger_connector_id``; ``job_shape`` carries the job's
         connectors and workspace (live_session_jobs.md §4.4).
 
-        v0 only stores cron rows from the API; ``event_filter`` is accepted
-        here so the v0.5 event dispatcher can land without a schema change.
+        A ``manual`` trigger has no schedule (no ``cron_expr``, no
+        ``next_run_at``): it runs when it is started. ``event_filter`` is
+        accepted here so an event dispatcher can land without a schema change.
         """
         async with self.acquire() as conn:
             row = await conn.fetchrow(
@@ -70934,6 +70983,9 @@ class PostgresDB:
         {
             "name",
             "description",
+            # cron <-> manual only; the router decides (a live automation
+            # stays live, an officer's wake check stays scheduled).
+            "trigger_type",
             "cron_expr",
             "timezone",
             "catchup_window_seconds",
@@ -71012,20 +71064,35 @@ class PostgresDB:
         *,
         limit: int = 50,
     ) -> List[Dict[str, Any]]:
-        """Return jobs spawned by this automation, newest first. Joins on the
-        ``context->>'automation_id'`` tag the dispatcher writes at fire time.
+        """Return the jobs this automation fired, newest first.
+
+        A job is the automation's by the ``automation_id`` column the server
+        writes when a cron, on-demand or officer fire creates it. Jobs from
+        before that column, and a live automation's jobs (admitted through
+        the job funnel), carry only the ``context->>'automation_id'`` tag,
+        so the tag is still read for rows without the column.
+
+        ``outcome`` is what the job ended with when its expert declares
+        outcomes (an officer's wake check: ``wake`` or ``no_wake``).
         """
+        try:
+            automation_uuid = UUID(str(automation_id))
+        except (ValueError, AttributeError, TypeError):
+            return []
         async with self.acquire() as conn:
             rows = await conn.fetch(
                 """
                 SELECT id, status, description, priority, created_at, updated_at,
-                       config_name, project_id, parent_job_id
+                       config_name, project_id, parent_job_id, origin,
+                       freeze_data->>'outcome' AS outcome
                 FROM jobs
-                WHERE context->>'automation_id' = $1
+                WHERE automation_id = $1
+                   OR (automation_id IS NULL AND context->>'automation_id' = $2)
                 ORDER BY created_at DESC
-                LIMIT $2
+                LIMIT $3
                 """,
-                automation_id,
+                automation_uuid,
+                str(automation_uuid),
                 limit,
             )
         return [dict(r) for r in rows]
@@ -71961,50 +72028,116 @@ class PostgresDB:
             )
         return self._automation_row_to_dict(row) if row else None
 
+    async def count_automation_fire(
+        self,
+        automation_id: str,
+        *,
+        require_enabled: bool,
+        conn: Any = None,
+    ) -> str:
+        """Count one fire against the automation's ``max_fires_per_day``.
+
+        One rule for every fire that is not the scheduler's own (a live
+        session, Run now, an officer's worker start): the fire is counted
+        before its job is created, and refused when the day's budget is
+        spent. The scheduler counts in ``advance_automation_after_fire`` and
+        switches the automation off at the cap.
+
+        Returns ``"counted"``, ``"at_cap"``, ``"paused"`` (only with
+        ``require_enabled``: the automation is switched off) or ``"missing"``.
+        With ``conn`` the count is part of the caller's transaction.
+        """
+        sql = """
+            WITH target AS (
+                SELECT id, enabled,
+                       (fires_today_date IS DISTINCT FROM CURRENT_DATE
+                        OR fires_today_count < max_fires_per_day) AS under_cap
+                FROM automations
+                WHERE id = $1
+                FOR UPDATE
+            ), counted AS (
+                UPDATE automations AS automation
+                SET fires_today_count = CASE
+                        WHEN automation.fires_today_date = CURRENT_DATE
+                            THEN automation.fires_today_count + 1
+                        ELSE 1
+                    END,
+                    fires_today_date = CURRENT_DATE,
+                    last_dispatched_at = now(),
+                    updated_at = now()
+                FROM target
+                WHERE automation.id = target.id
+                  AND target.under_cap
+                  AND (target.enabled OR NOT $2::boolean)
+                RETURNING automation.id
+            )
+            SELECT target.enabled, target.under_cap,
+                   EXISTS (SELECT 1 FROM counted) AS counted
+            FROM target
+        """
+        args = (UUID(str(automation_id)), require_enabled)
+        if conn is not None:
+            row = await conn.fetchrow(sql, *args)
+        else:
+            async with self.acquire() as own:
+                row = await own.fetchrow(sql, *args)
+        if row is None:
+            return "missing"
+        if row["counted"]:
+            return "counted"
+        if require_enabled and not row["enabled"]:
+            return "paused"
+        return "at_cap"
+
+    async def record_automation_fire(
+        self,
+        automation_id: str,
+        *,
+        job_id: str | None,
+        status: str | None = None,
+        conn: Any = None,
+    ) -> None:
+        """What became of a counted fire: the job it created, or why it
+        created none (``status``, shown as the automation's last status).
+
+        With ``conn`` the record is part of the caller's transaction; a
+        record that names a job must then share the transaction that
+        inserted the job (``automations.last_job_id`` references ``jobs``).
+        """
+        sql = """
+            UPDATE automations
+            SET last_fired_at = now(),
+                last_job_id = COALESCE($2, last_job_id),
+                last_status = $3,
+                run_count = run_count + CASE WHEN $2::uuid IS NULL THEN 0 ELSE 1 END,
+                updated_at = now()
+            WHERE id = $1
+        """
+        args = (
+            UUID(str(automation_id)),
+            UUID(str(job_id)) if job_id else None,
+            status,
+        )
+        if conn is not None:
+            await conn.execute(sql, *args)
+            return
+        async with self.acquire() as own:
+            await own.execute(sql, *args)
+
     async def claim_live_automation_fire(self, automation_id: str) -> bool:
         """Count one live fire against ``max_fires_per_day``; False when the
-        day's budget is spent (the session is then rejected)."""
-        async with self.acquire() as conn:
-            return bool(
-                await conn.fetchval(
-                    """
-                    UPDATE automations
-                    SET fires_today_count = CASE
-                            WHEN fires_today_date = CURRENT_DATE
-                                THEN fires_today_count + 1
-                            ELSE 1
-                        END,
-                        fires_today_date = CURRENT_DATE,
-                        last_dispatched_at = now(),
-                        updated_at = now()
-                    WHERE id = $1 AND enabled
-                      AND (fires_today_date IS DISTINCT FROM CURRENT_DATE
-                           OR fires_today_count < max_fires_per_day)
-                    RETURNING id
-                    """,
-                    UUID(automation_id),
-                )
-            )
+        day's budget is spent or the automation is switched off (the session
+        is then rejected)."""
+        return (
+            await self.count_automation_fire(automation_id, require_enabled=True)
+            == "counted"
+        )
 
     async def record_live_automation_fire(
         self, automation_id: str, *, job_id: str | None, status: str | None
     ) -> None:
         """A live fire's outcome: the job it created, or why it did not."""
-        async with self.acquire() as conn:
-            await conn.execute(
-                """
-                UPDATE automations
-                SET last_fired_at = now(),
-                    last_job_id = COALESCE($2, last_job_id),
-                    last_status = $3,
-                    run_count = run_count + CASE WHEN $2::uuid IS NULL THEN 0 ELSE 1 END,
-                    updated_at = now()
-                WHERE id = $1
-                """,
-                UUID(automation_id),
-                UUID(job_id) if job_id else None,
-                status,
-            )
+        await self.record_automation_fire(automation_id, job_id=job_id, status=status)
 
     async def auto_disable_automation(
         self,
@@ -72038,19 +72171,11 @@ class PostgresDB:
         """Normalize an asyncpg ``Record`` into a JSON-serializable dict.
 
         Decodes JSONB columns to dicts; everything else passes through.
-        Returns None on a None row so callers can chain ``or None``.
+        Returns None on a None row so callers can chain ``or None``. One
+        decoder for every reader of the table: the officer loop's statements
+        (``repositories.officers``) return rows of the same shape.
         """
-        if row is None:
-            return None
-        out = dict(row)
-        for jsonb_field in ("config_override", "event_filter", "job_shape"):
-            value = out.get(jsonb_field)
-            if isinstance(value, str):
-                try:
-                    out[jsonb_field] = json.loads(value)
-                except (TypeError, ValueError):
-                    pass
-        return out
+        return officers_store.decode_automation_row(row)
 
     # =========================================================================
     # SYNC WRAPPERS (for scripts and other sync contexts)

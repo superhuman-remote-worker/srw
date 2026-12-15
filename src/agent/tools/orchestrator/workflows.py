@@ -24,7 +24,11 @@ from shared.orch_surface.formatters import (
     truncate_text as _truncate,
 )
 
-from agent.tools.orchestrator.jobs import _get_client, _get_orchestrator_url
+from agent.tools.orchestrator.jobs import (
+    _get_client,
+    _get_orchestrator_url,
+    project_read_identity,
+)
 
 from shared.tool_catalog.definitions import (
     WORKFLOW_TOOLS_METADATA as WORKFLOW_TOOLS_METADATA,
@@ -99,6 +103,8 @@ def _validate_automation_bundle(
         errors.append("name cannot be empty.")
     if "cron_expr" in bundle and not str(bundle.get("cron_expr") or "").strip():
         errors.append("cron_expr cannot be empty.")
+    elif "cron_expr" in bundle and len(str(bundle["cron_expr"]).split()) != 5:
+        errors.append("cron_expr requires five fields (minute through weekday).")
     if "timezone" in bundle and not str(bundle.get("timezone") or "").strip():
         errors.append("timezone cannot be empty.")
     if bundle.get("autonomy") and bundle["autonomy"] not in _AUTONOMY_VALUES:
@@ -329,7 +335,10 @@ def create_workflow_tools(context: ToolContext) -> List[Any]:
         if project_id:
             params["project_id"] = project_id
         effective_limit = _safe_limit(limit, default=30, maximum=100)
-        async with _get_client(user_id=context.user_id) as client:
+        identity = project_read_identity(context, project_id)
+        if identity is None:
+            return "This job can only read its own project."
+        async with _get_client(**identity) as client:
             try:
                 resp = await client.get(f"{base_url}/api/automations", params=params)
                 resp.raise_for_status()
@@ -356,7 +365,10 @@ def create_workflow_tools(context: ToolContext) -> List[Any]:
         """Inspect an automation by id."""
         if not automation_id:
             return "automation_id is required."
-        async with _get_client(user_id=context.user_id) as client:
+        identity = project_read_identity(context, None)
+        if identity is None:
+            return "This job can only read its own project."
+        async with _get_client(**identity) as client:
             try:
                 resp = await client.get(
                     f"{base_url}/api/automations/{quote(str(automation_id), safe='')}"
@@ -381,7 +393,10 @@ def create_workflow_tools(context: ToolContext) -> List[Any]:
         if not automation_id:
             return "automation_id is required."
         effective_limit = _safe_limit(limit, default=30, maximum=100)
-        async with _get_client(user_id=context.user_id) as client:
+        identity = project_read_identity(context, None)
+        if identity is None:
+            return "This job can only read its own project."
+        async with _get_client(**identity) as client:
             try:
                 resp = await client.get(
                     f"{base_url}/api/automations/{quote(str(automation_id), safe='')}/runs",

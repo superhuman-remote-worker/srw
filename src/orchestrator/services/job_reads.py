@@ -17,6 +17,7 @@ from uuid import UUID
 
 from fastapi import HTTPException
 
+from orchestrator.services.completion import job_outcome
 from orchestrator.services.job_projection import (
     effective_phases,
     expert_template_reference,
@@ -130,6 +131,7 @@ async def read_job(
         # Read from the unredacted row: the frozen configuration says whether
         # the job plans in phases, the value admission wrote is the fallback.
         phases = effective_phases(job)
+        outcome = job_outcome(job)
         # Likewise what the job runs as: its Expert's name and its model.
         expert_name = await read_job_expert_name(job, dependencies)
         model, model_source = job_model(job)
@@ -139,6 +141,10 @@ async def read_job(
         network_tier_source = network_source(job.get("context"))
         result = dependencies.with_cloud_review_mode(dependencies.redact_job(job))
         result["phases"] = phases
+        # What the job ended with, for a job whose expert declares outcomes
+        # (shared.declared_outcomes). Every other job's read has no such key.
+        if outcome is not None:
+            result["outcome"] = outcome
         result["expert_display_name"] = expert_name
         result["model"] = model
         result["model_source"] = model_source
@@ -155,6 +161,7 @@ async def read_project_jobs(
     *,
     project_id: str,
     status: str | None,
+    origins: list[str] | None = None,
     limit: int,
     dependencies: JobReadDependencies,
 ) -> list[dict[str, Any]]:
@@ -202,6 +209,9 @@ async def read_project_jobs(
                     )
                 else:
                     query += " AND js.status = $2"
+            if origins:
+                params.append(origins)
+                query += f" AND j.origin = ANY(${len(params)}::text[])"
             query += " ORDER BY js.created_at DESC LIMIT $" + str(len(params) + 1)
             params.append(limit)
             rows = await conn.fetch(query, *params)

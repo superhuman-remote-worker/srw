@@ -1720,3 +1720,338 @@ async def test_a_same_name_journal_index_without_the_include_columns_is_rebuilt(
         rebuilt, expected, ledger = await _turn_lifecycle_state(conn)
     assert rebuilt != wrong and expected
     assert ledger["success"] is True
+
+
+# --------------------------------------------------------------------------
+# 0602-0608: an officer's two automations and its one unfinished worker job
+# --------------------------------------------------------------------------
+
+OFFICER_ROLE_DEDUPE = APP_MIGRATIONS / "0602_automations_officer_role_dedupe.sql"
+OFFICER_ROLE_DROP = APP_MIGRATIONS / "0603_drop_automations_officer_role_uniq.notx.sql"
+OFFICER_ROLE_INDEX = APP_MIGRATIONS / "0604_automations_officer_role_uniq.notx.sql"
+OFFICER_WORKER_DEDUPE = (
+    APP_MIGRATIONS / "0605_jobs_unfinished_officer_worker_dedupe.sql"
+)
+OFFICER_WORKER_DROP = (
+    APP_MIGRATIONS / "0606_drop_jobs_unfinished_officer_worker_uniq.notx.sql"
+)
+OFFICER_WORKER_INDEX = (
+    APP_MIGRATIONS / "0607_jobs_unfinished_officer_worker_uniq.notx.sql"
+)
+AUTOMATION_JOBS_INDEX = APP_MIGRATIONS / "0608_jobs_automation_created_idx.notx.sql"
+OFFICER_PROJECT = UUID("30000000-0000-4000-8000-000000000001")
+OFFICER_WORKER_AUTOMATION = UUID("30000000-0000-4000-8000-0000000000a3")
+
+
+def test_the_officer_indexes_are_registered_with_their_files() -> None:
+    for build, cleanup, replay, table in (
+        (OFFICER_ROLE_INDEX, OFFICER_ROLE_DROP, OFFICER_ROLE_DEDUPE, "automations"),
+        (OFFICER_WORKER_INDEX, OFFICER_WORKER_DROP, OFFICER_WORKER_DEDUPE, "jobs"),
+    ):
+        recovery = NOTX_RECOVERIES[build.name]
+        assert recovery.unique is True and recovery.required is True
+        assert recovery.table_name == table
+        assert recovery.cleanup_filename == cleanup.name
+        assert recovery.replay_filename == replay.name
+        # A fresh database applies the files in name order: the clean-up
+        # must come before the build, or it would drop the built index.
+        assert replay.name < cleanup.name < build.name
+        assert cleanup.is_file() and replay.is_file() and build.is_file()
+        drop = _sql_statements(cleanup.read_text())
+        assert drop == [f"DROP INDEX CONCURRENTLY IF EXISTS {recovery.index_name}"]
+
+    assert NOTX_RECOVERIES[OFFICER_ROLE_INDEX.name].key_definitions == (
+        "project_id",
+        "officer",
+        "officer_role",
+    )
+    assert NOTX_RECOVERIES[OFFICER_WORKER_INDEX.name].key_definitions == (
+        "automation_id",
+    )
+    runs = NOTX_RECOVERIES[AUTOMATION_JOBS_INDEX.name]
+    assert runs.unique is False and runs.required is False
+    assert runs.key_definitions == ("automation_id", "created_at")
+
+
+def test_the_worker_dedupe_and_its_index_name_the_same_statuses() -> None:
+    # 0605 retires what 0607 would refuse; a status in one list and not in
+    # the other would leave a duplicate the build fails on, or take the role
+    # from a job the index allows.
+    def statuses(path: Path) -> list[tuple[str, ...]]:
+        text = _without_sql_comments(path.read_text())
+        return [
+            tuple(re.findall(r"'([a-z_]+)'", listed))
+            for listed in re.findall(r"status IN \(([^)]*)\)", text)
+        ]
+
+    in_index = statuses(OFFICER_WORKER_INDEX)
+    in_dedupe = statuses(OFFICER_WORKER_DEDUPE)
+    assert len(in_index) == 1 and len(in_dedupe) == 2
+    assert set(in_dedupe) == set(in_index)
+    assert "pending_review" not in in_index[0]
+
+
+def _stage_officer_role_chain(tmp_path: Path) -> Path:
+    """The automations columns the dedupe and the index read, then the trio."""
+    migrations_dir = tmp_path / "officer-role"
+    migrations_dir.mkdir(exist_ok=True)
+    (migrations_dir / "0601_automations_table.sql").write_text(
+        "DROP TABLE IF EXISTS automations CASCADE;\n"
+        "CREATE TABLE automations (id uuid PRIMARY KEY, project_id uuid, "
+        "name text NOT NULL, officer text, officer_role text, "
+        "officer_state jsonb NOT NULL DEFAULT '{}'::jsonb, "
+        "enabled boolean NOT NULL DEFAULT true, next_run_at timestamptz, "
+        "last_status text, created_at timestamptz NOT NULL DEFAULT now(), "
+        "updated_at timestamptz NOT NULL DEFAULT now());\n"
+    )
+    for source in (OFFICER_ROLE_DEDUPE, OFFICER_ROLE_DROP, OFFICER_ROLE_INDEX):
+        (migrations_dir / source.name).write_bytes(source.read_bytes())
+    return migrations_dir
+
+
+def _stage_officer_worker_chain(tmp_path: Path) -> Path:
+    """The jobs columns with the production types, then the trio and 0608."""
+    migrations_dir = tmp_path / "officer-worker"
+    migrations_dir.mkdir(exist_ok=True)
+    (migrations_dir / "0600_jobs_automation_link.sql").write_text(
+        "ALTER TABLE jobs ALTER COLUMN status TYPE character varying(50), "
+        "ADD COLUMN automation_id uuid, ADD COLUMN officer_role text;\n"
+    )
+    for source in (
+        OFFICER_WORKER_DEDUPE,
+        OFFICER_WORKER_DROP,
+        OFFICER_WORKER_INDEX,
+        AUTOMATION_JOBS_INDEX,
+    ):
+        (migrations_dir / source.name).write_bytes(source.read_bytes())
+    return migrations_dir
+
+
+async def _race_rows_into_the_build(
+    conn: asyncpg.Connection, *, index_name: str, insert_sql: str
+) -> None:
+    """Rows that land after the replay step and before PostgreSQL scans the
+    table: the build itself fails and leaves an INVALID index behind."""
+    await conn.execute(
+        f"""
+        CREATE FUNCTION inject_officer_race() RETURNS event_trigger
+        LANGUAGE plpgsql AS $race$
+        BEGIN
+            IF current_query() LIKE
+               '%CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS {index_name}%'
+            THEN
+                {insert_sql}
+            END IF;
+        END
+        $race$;
+        CREATE EVENT TRIGGER inject_officer_race
+            ON ddl_command_start
+            WHEN TAG IN ('CREATE INDEX')
+            EXECUTE FUNCTION inject_officer_race();
+        """
+    )
+
+
+async def _stop_the_race(conn: asyncpg.Connection) -> None:
+    await conn.execute("DROP EVENT TRIGGER IF EXISTS inject_officer_race")
+    await conn.execute("DROP FUNCTION IF EXISTS inject_officer_race()")
+
+
+async def _built(conn: asyncpg.Connection, build: Path) -> tuple[bool, Any]:
+    recovery = NOTX_RECOVERIES[build.name]
+    state = await _concurrent_index_state(conn, recovery)
+    ledger = await conn.fetchrow(
+        "SELECT success, error FROM schema_migrations WHERE filename = $1",
+        build.name,
+    )
+    return _is_expected_concurrent_index(state, recovery), ledger
+
+
+@pytest.mark.asyncio
+async def test_a_second_row_for_an_officer_role_is_retired_and_the_index_built(
+    recovery_db: asyncpg.Pool,
+    tmp_path: Path,
+) -> None:
+    chain = _stage_officer_role_chain(tmp_path)
+    first = UUID("30000000-0000-4000-8000-0000000000a1")
+    second = UUID("30000000-0000-4000-8000-0000000000a2")
+    worker = UUID("30000000-0000-4000-8000-0000000000a4")
+    elsewhere = UUID("30000000-0000-4000-8000-0000000000a5")
+    ordinary = UUID("30000000-0000-4000-8000-0000000000a6")
+    other_project = UUID("30000000-0000-4000-8000-000000000002")
+    async with recovery_db.acquire() as conn:
+        try:
+            await _race_rows_into_the_build(
+                conn,
+                index_name="uq_automations_officer_role",
+                insert_sql=f"""
+                INSERT INTO automations
+                    (id, project_id, name, officer, officer_role, officer_state,
+                     next_run_at, created_at)
+                VALUES
+                    ('{first}', '{OFFICER_PROJECT}', 'wake', 'assistant', 'wake',
+                     '{{}}', now(), now() - interval '2 hours'),
+                    ('{second}', '{OFFICER_PROJECT}', 'wake again', 'assistant',
+                     'wake', '{{"last_wake_job": "kept"}}', now(),
+                     now() - interval '1 hour'),
+                    ('{worker}', '{OFFICER_PROJECT}', 'worker', 'assistant',
+                     'worker', '{{}}', NULL, now()),
+                    ('{elsewhere}', '{other_project}', 'wake', 'assistant', 'wake',
+                     '{{}}', now(), now()),
+                    ('{ordinary}', NULL, 'nightly', NULL, NULL, '{{}}', now(),
+                     now());
+                """,
+            )
+            with pytest.raises(asyncpg.UniqueViolationError):
+                await run_migrations(recovery_db, chain)
+            expected, ledger = await _built(conn, OFFICER_ROLE_INDEX)
+            assert not expected
+            assert ledger["success"] is False and "duplicated" in ledger["error"]
+        finally:
+            await _stop_the_race(conn)
+
+    await run_migrations(recovery_db, chain)
+    await run_migrations(recovery_db, chain)
+
+    async with recovery_db.acquire() as conn:
+        expected, ledger = await _built(conn, OFFICER_ROLE_INDEX)
+        assert expected
+        assert ledger["success"] is True and ledger["error"] is None
+        rows = {
+            row["id"]: row
+            for row in await conn.fetch(
+                "SELECT id, officer, officer_role, enabled, next_run_at, "
+                "last_status, officer_state FROM automations"
+            )
+        }
+        # The oldest row stays the officer's wake check; the worker, the same
+        # name in another project and an ordinary automation are untouched.
+        for kept, role in (
+            (first, "wake"),
+            (worker, "worker"),
+            (elsewhere, "wake"),
+            (ordinary, None),
+        ):
+            assert rows[kept]["officer_role"] == role, kept
+            assert rows[kept]["enabled"] is True
+            assert json.loads(rows[kept]["officer_state"]) == {}
+        retired = rows[second]
+        assert retired["officer"] is None and retired["officer_role"] is None
+        assert retired["enabled"] is False and retired["next_run_at"] is None
+        assert "second row" in retired["last_status"]
+        assert json.loads(retired["officer_state"]) == {
+            "last_wake_job": "kept",
+            "officer_dedupe": {
+                "migration": "0602_automations_officer_role_dedupe",
+                "officer": "assistant",
+                "officer_role": "wake",
+                "winner_automation_id": str(first),
+            },
+        }
+        with pytest.raises(asyncpg.UniqueViolationError):
+            await conn.execute(
+                "INSERT INTO automations (id, project_id, name, officer, "
+                "officer_role) VALUES ($1, $2, 'third', 'assistant', 'wake')",
+                uuid4(),
+                OFFICER_PROJECT,
+            )
+        await conn.execute("DROP TABLE automations CASCADE")
+
+
+@pytest.mark.asyncio
+async def test_a_second_unfinished_worker_job_loses_its_role_and_the_index_is_built(
+    recovery_db: asyncpg.Pool,
+    tmp_path: Path,
+) -> None:
+    chain = _stage_officer_worker_chain(tmp_path)
+    jobs = {
+        name: UUID(f"30000000-0000-4000-8000-0000000000c{number}")
+        for number, name in enumerate(
+            ("oldest", "later", "latest", "done", "in_review", "wake_a", "wake_b"), 1
+        )
+    }
+    wake_automation = UUID("30000000-0000-4000-8000-0000000000a1")
+    worker = OFFICER_WORKER_AUTOMATION
+    async with recovery_db.acquire() as conn:
+        try:
+            await _race_rows_into_the_build(
+                conn,
+                index_name="uq_jobs_unfinished_officer_worker",
+                insert_sql=f"""
+                INSERT INTO jobs
+                    (id, status, automation_id, officer_role, context, created_at)
+                VALUES
+                    ('{jobs["oldest"]}', 'processing', '{worker}', 'worker',
+                     '{{"n": 1}}', now() - interval '3 hours'),
+                    ('{jobs["later"]}', 'created', '{worker}', 'worker',
+                     '{{"n": 2}}', now() - interval '2 hours'),
+                    ('{jobs["latest"]}', 'waiting_for_reply', '{worker}', 'worker',
+                     '{{"n": 3}}', now() - interval '1 hour'),
+                    ('{jobs["done"]}', 'completed', '{worker}', 'worker',
+                     '{{"n": 4}}', now() - interval '5 hours'),
+                    ('{jobs["in_review"]}', 'pending_review', '{worker}', 'worker',
+                     '{{"n": 5}}', now() - interval '4 hours'),
+                    ('{jobs["wake_a"]}', 'processing', '{wake_automation}', 'wake',
+                     '{{"n": 6}}', now()),
+                    ('{jobs["wake_b"]}', 'processing', '{wake_automation}', 'wake',
+                     '{{"n": 7}}', now());
+                """,
+            )
+            with pytest.raises(asyncpg.UniqueViolationError):
+                await run_migrations(recovery_db, chain)
+            expected, ledger = await _built(conn, OFFICER_WORKER_INDEX)
+            assert not expected
+            assert ledger["success"] is False and "duplicated" in ledger["error"]
+        finally:
+            await _stop_the_race(conn)
+
+    await run_migrations(recovery_db, chain)
+    await run_migrations(recovery_db, chain)
+
+    async with recovery_db.acquire() as conn:
+        for build in (OFFICER_WORKER_INDEX, AUTOMATION_JOBS_INDEX):
+            expected, ledger = await _built(conn, build)
+            assert expected, build.name
+            assert ledger["success"] is True and ledger["error"] is None
+        rows = {
+            row["id"]: row
+            for row in await conn.fetch(
+                "SELECT id, status, automation_id, officer_role, context FROM jobs"
+            )
+        }
+        roles = {name: rows[job_id]["officer_role"] for name, job_id in jobs.items()}
+        assert roles == {
+            "oldest": "worker",
+            # Still running, as ordinary jobs of the same automation.
+            "later": None,
+            "latest": None,
+            # A finished job and one a person reviews are outside the index.
+            "done": "worker",
+            "in_review": "worker",
+            # Wake checks are not fenced by this index.
+            "wake_a": "wake",
+            "wake_b": "wake",
+        }
+        statuses = {name: rows[job_id]["status"] for name, job_id in jobs.items()}
+        assert statuses["later"] == "created"
+        assert statuses["latest"] == "waiting_for_reply"
+        for number, name in enumerate(jobs, 1):
+            assert json.loads(rows[jobs[name]]["context"]) == {"n": number}
+            assert rows[jobs[name]]["automation_id"] is not None
+        with pytest.raises(asyncpg.UniqueViolationError):
+            await conn.execute(
+                "INSERT INTO jobs (id, status, automation_id, officer_role) "
+                "VALUES ($1, 'created', $2, 'worker')",
+                uuid4(),
+                worker,
+            )
+        # Once the running job has ended, the next worker job is allowed.
+        await conn.execute(
+            "UPDATE jobs SET status = 'completed' WHERE id = $1", jobs["oldest"]
+        )
+        await conn.execute(
+            "INSERT INTO jobs (id, status, automation_id, officer_role) "
+            "VALUES ($1, 'created', $2, 'worker')",
+            uuid4(),
+            worker,
+        )

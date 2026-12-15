@@ -1,0 +1,123 @@
+apiVersion: srw/v1alpha1
+kind: Expert
+metadata:
+  name: centurion-wake
+  scope:
+    kind: Catalog
+    name: shared
+  annotations:
+    srw.io/display-name: Officer Wake Check
+    srw.io/description: 'The wake check of a project''s officer: a short job on a schedule
+
+      that looks at the officer''s sources and ends with the outcome wake or
+
+      no_wake. It reads and decides; it changes nothing. Started by the
+
+      officer''s wake automation, not by hand.'
+    srw.io/icon: notifications_active
+    srw.io/color: '#f9e2af'
+    srw.io/expert-type: worker
+    srw.io/bundled-selector: centurion-wake
+  tags:
+  - officer
+  - wake-check
+  - worker
+spec:
+  workspacePreference: {backend: none}
+  runtime:
+    adapter: srw/v1
+    config:
+      config_name: worker_base
+      asset_name: centurion-wake
+      config:
+        # Officer Wake Check — the scheduled half of an officer.
+        #
+        # An officer of a project is two ordinary automations: a wake check on
+        # a schedule and a worker (services/officer_loop.py). The wake
+        # automation fires a job with this expert every few minutes. The job
+        # looks at what is there and ends with one of the two outcomes declared
+        # below; the orchestrator reads the outcome and starts the worker when
+        # it is `wake`. A check that fails, is cancelled or ends without an
+        # outcome also wakes the worker, so this expert never has to be right
+        # about failing safely: only a clear `no_wake` lets the officer rest.
+        # Design: knowledge-base/knowledge/features/officer_wake_gate_and_worker.md
+        # §2.3, §2.8.
+        #
+        # What the check does is the automation's prompt, which the officer's
+        # owner can edit; this expert has no persona of its own. Its sources
+        # are the connectors on the automation: their tools are bound at each
+        # connector's own access level and cannot be narrowed here.
+        $extends: worker_base
+
+        agent_id: centurion-wake
+        display_name: Officer Wake Check
+        description: |
+          The wake check of a project's officer: a short job on a schedule that
+          looks at the officer's sources and ends with the outcome wake or
+          no_wake. It reads and decides; it changes nothing. Started by the
+          officer's wake automation, not by hand.
+        icon: notifications_active
+        color: "#f9e2af"
+        tags:
+          - officer
+          - wake-check
+          - worker
+
+        # One round of work, no plan: this expert sets no `phases`, so its jobs
+        # follow the default (shared/job_phases.py) and end with one
+        # job_complete.
+
+        # Nobody reviews a wake check. The automation's own autonomy setting
+        # decides at a fire; the officer's set-up writes `full` there too.
+        autonomy: full
+
+        # job_complete gets a required `outcome` argument with exactly these
+        # values (shared/declared_outcomes.py). The officer loop reads it from
+        # the job's freeze data.
+        completion:
+          outcomes:
+            - wake
+            - no_wake
+
+        # A check that runs away fails, and a failed check wakes the officer.
+        # The measured checks used three to eight model calls.
+        limits:
+          max_llm_calls_per_job: 12
+
+        verification:
+          enabled: false
+        scholar:
+          enabled: false
+        curator:
+          enabled: false
+        delegation:
+          enabled: false
+
+        # No skills: nothing to load, no use_skill tool.
+        skills: []
+
+        # It reads and decides. The knowledge tools are the four that read;
+        # list_project_jobs shows what the officer's jobs are doing. No
+        # workspace, web, browser, git, message or memory tools: a check has
+        # no files and tells nobody anything. `core` is the worker's own list:
+        # a job without phases is bound job_complete only, and the phase tools
+        # stay for a job whose override turns phases on. A job without phases
+        # is still given the request_workspace_upgrade tool by code.
+        tools:
+          knowledge:
+            - kb_read
+            - kb_list
+            - kb_search
+            - kb_grep
+          orchestrator:
+            - list_project_jobs
+          workspace: []
+          skills: []
+          research: []
+          image_generation: []
+          browser_direct: []
+          citation: []
+          communication: []
+          memory: []
+          git: []
+          delegation: []

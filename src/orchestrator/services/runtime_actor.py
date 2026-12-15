@@ -403,6 +403,8 @@ async def mint_runtime_actor(
     actor: RuntimeActorContext,
     *,
     agent_id: str | None = None,
+    job_id: str | None = None,
+    job_lease_token: int | None = None,
 ) -> RuntimeActorContext:
     """Mint opaque access/refresh credentials for a derived actor."""
 
@@ -460,6 +462,33 @@ async def mint_runtime_actor(
                 agent_id,
                 refresh_expires_at,
             )
+            if job_id and actor.caller_kind == "worker":
+                # One current grant per worker delivery. Only the server-written
+                # automation role can additionally grant officer memory.
+                role = await conn.fetchval(
+                    """WITH bound AS (
+                        INSERT INTO officer_job_grants(job_id, grant_id, lease_token)
+                        SELECT id, $2, $5::bigint FROM jobs
+                        WHERE id=$1 AND project_id=$3 AND user_id=$4
+                          AND ($5::bigint IS NULL OR EXISTS (
+                              SELECT 1 FROM run_queue q WHERE q.unit_id=$1
+                                AND q.unit_kind='worker_batch' AND q.state='leased'
+                                AND q.lease_token=$5 AND q.leased_until>now() FOR SHARE))
+                        ON CONFLICT (job_id) DO UPDATE SET grant_id = EXCLUDED.grant_id,
+                            lease_token = EXCLUDED.lease_token
+                        WHERE officer_job_grants.lease_token IS NULL
+                           OR EXCLUDED.lease_token >= officer_job_grants.lease_token
+                        RETURNING job_id
+                    ) SELECT officer_role FROM jobs JOIN bound ON jobs.id = bound.job_id
+                      WHERE automation_id IS NOT NULL AND officer_role IN ('wake','worker')""",
+                    job_id,
+                    row["id"],
+                    actor.project_id,
+                    actor.user_id,
+                    job_lease_token,
+                )
+                if role:
+                    actor.officer_memory = "write" if role == "worker" else "read"
             access_token, access_expires_at = await _insert_access_token(
                 conn, row["id"], now=now
             )
@@ -490,10 +519,18 @@ async def mint_thread_runtime_actor(
 
 
 async def mint_worker_runtime_actor(
-    db: Any, *, project_id: str | None, user_id: str | None = None
+    db: Any,
+    *,
+    project_id: str | None,
+    user_id: str | None = None,
+    job_id: str | None = None,
+    job_lease_token: int | None = None,
 ) -> RuntimeActorContext:
     return await mint_runtime_actor(
-        db, worker_runtime_actor(project_id=project_id, user_id=user_id)
+        db,
+        worker_runtime_actor(project_id=project_id, user_id=user_id),
+        job_id=job_id,
+        job_lease_token=job_lease_token,
     )
 
 
@@ -708,6 +745,7 @@ def _required_request_token(request: Any, name: str, prefix: str) -> str:
 def _actor_from_row(row: Any) -> RuntimeActorContext:
     return RuntimeActorContext(
         caller_kind=str(row["caller_kind"]),
+        grant_id=str(row["grant_id"]) if row.get("grant_id") else None,
         project_id=str(row["project_id"]) if row.get("project_id") else None,
         project_role=str(row["project_role"]) if row.get("project_role") else None,
         thread_id=str(row["thread_id"]) if row.get("thread_id") else None,
@@ -724,7 +762,7 @@ async def _actor_for_access(db: Any, token: str) -> RuntimeActorContext:
             """
             SELECT g.caller_kind, g.user_id, g.project_id, g.project_role,
                    g.thread_id, g.officer_incarnation, g.refresh_expires_at,
-                   g.revoked_at, g.agent_id,
+                   g.revoked_at, g.agent_id, g.id AS grant_id,
                    a.expires_at AS access_expires_at,
                    t.agent_id AS current_thread_agent_id,
                    t.execution_lane AS current_thread_execution_lane,
@@ -916,6 +954,52 @@ async def authorize_runtime_actor_request(
         return actor
     except RuntimeActorCredentialError as error:
         await _audit_denial(db, request, error, action=action, project_id=project_id)
+        raise _http_denial(error, action=action) from error
+
+
+async def job_creator_grant(db: Any, request: Any) -> str:
+    """Authenticate an independent job request. The INSERT rechecks delivery."""
+    try:
+        token = _required_request_token(request, RUNTIME_ACTOR_HEADER, "sra")
+        actor = await _actor_for_access(db, token)
+        if (
+            actor.caller_kind != "worker"
+            or not actor.grant_id
+            or not actor.project_id
+            or not actor.user_id
+            or request.headers.get("X-MCP-User-Id") != actor.user_id
+            or request.headers.get("X-MCP-Scope") != f"project:{actor.project_id}"
+        ):
+            raise RuntimeActorCredentialError(
+                "project_scope_mismatch",
+                "The job creator does not match the authorized project.",
+                actor=actor,
+            )
+        return actor.grant_id
+    except RuntimeActorCredentialError as error:
+        await _audit_denial(db, request, error, action="create_job", project_id=None)
+        raise _http_denial(error, action="create_job") from error
+
+
+async def authorize_officer_memory(
+    db: Any, request: Any, *, action: str
+) -> RuntimeActorContext:
+    """Authenticate before looking up the job or trusted talk seed in the store."""
+    try:
+        token = _required_request_token(request, RUNTIME_ACTOR_HEADER, "sra")
+        actor = await _actor_for_access(db, token)
+        if (
+            actor.caller_kind not in {"human", "worker"}
+            or not actor.project_id
+            or not actor.user_id
+        ):
+            raise RuntimeActorCredentialError(
+                "project_role_denied", "Officer memory is unavailable.", actor=actor
+            )
+        await _current_actor(db, actor)
+        return actor
+    except RuntimeActorCredentialError as error:
+        await _audit_denial(db, request, error, action=action, project_id=None)
         raise _http_denial(error, action=action) from error
 
 

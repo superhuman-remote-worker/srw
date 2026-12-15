@@ -10,7 +10,7 @@ from datetime import datetime
 from typing import Any, Awaitable, Callable
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from orchestrator.schemas.job_list import JOB_LIST_RESPONSES
 from orchestrator.security.access import require_job_access, require_project_member
@@ -54,7 +54,8 @@ async def list_jobs(
         default=None,
         description=(
             "Where the job came from (repeatable): user, session, automation, "
-            "loop, officer, subjob, lifecycle, bench. No server-side default — "
+            "wake_check (an officer's scheduled check), telephony, loop, "
+            "officer, subjob, lifecycle, bench. No server-side default — "
             "omit it and every origin is returned."
         ),
     ),
@@ -259,13 +260,20 @@ async def list_project_jobs(
     request: Request,
     project_id: str,
     status: str | None = Query(default=None),
+    origin: list[str] | None = Query(default=None),
     limit: int = Query(default=100, ge=1, le=500),
     *,
     dependencies: JobReadsDependencies = Depends(get_job_reads_dependencies),
 ) -> list[dict[str, Any]]:
     """List jobs belonging to a project."""
     await dependencies.require_project_member(request, dependencies.store, project_id)
+    origins = list(dict.fromkeys(origin)) if isinstance(origin, list) else None
+    if origins and any(
+        value not in dependencies.queries.known_origins for value in origins
+    ):
+        raise HTTPException(422, "Unknown job origin")
     return await job_reads.read_project_jobs(
+        origins=origins,
         project_id=project_id,
         status=status,
         limit=limit,

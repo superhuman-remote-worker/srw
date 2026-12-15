@@ -60,9 +60,14 @@ async def _schema_applied(pg_dsn, tmp_path_factory):  # noqa: F811
     )
     stage = tmp_path_factory.mktemp("ready-purge-pre0340")
     for path in migrations.glob("*.sql"):
-        # Today's delete revokes credential leases (C2), so the old head
-        # carries the lease tables the code it runs needs.
-        if path.name.split("_", 1)[0] <= "0339" or is_lease_table_migration(path.name):
+        # Current delete revokes credential leases, and get_job reads
+        # officer_role and creator_job_id. Stage the nullable columns only in this
+        # fixture so order-sensitive upgrade tests retain the real history.
+        if (
+            path.name.split("_", 1)[0] <= "0339"
+            or is_lease_table_migration(path.name)
+            or path.name in ("0600_jobs_automation_link.sql", "0611_job_creator.sql")
+        ):
             (stage / path.name).write_bytes(path.read_bytes())
     pool = await asyncpg.create_pool(pg_dsn, min_size=1, max_size=3)
     try:

@@ -23,6 +23,7 @@ from datetime import datetime
 import yaml
 from langchain_core.messages import HumanMessage
 
+from shared.declared_outcomes import OUTCOME_KEY
 from shared.deliverable_contract import (
     KB_DELIVERABLE_PREFIX,
     PR_DELIVERABLE_PREFIX,
@@ -1509,6 +1510,10 @@ def finalize_job(
         }
         if "notes" in final_data:
             completion_data["notes"] = final_data["notes"]
+        if OUTCOME_KEY in final_data:
+            # The outcome a job with declared outcomes ended with
+            # (shared.declared_outcomes); the orchestrator reads it from here.
+            completion_data[OUTCOME_KEY] = final_data[OUTCOME_KEY]
         if "citations" in final_data:
             completion_data["citations"] = final_data["citations"]
         if "evidence" in final_data:
@@ -1603,6 +1608,8 @@ def finalize_job(
 
     if "notes" in final_data:
         freeze_data["notes"] = final_data["notes"]
+    if OUTCOME_KEY in final_data:
+        freeze_data[OUTCOME_KEY] = final_data[OUTCOME_KEY]
     if "citations" in final_data:
         freeze_data["citations"] = final_data["citations"]
     if "evidence" in final_data:

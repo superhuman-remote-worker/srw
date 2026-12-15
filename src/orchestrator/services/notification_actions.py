@@ -384,6 +384,9 @@ def register_notification_actions(
         )
 
     register_action("agent_message", "open")(_open_job)
+    register_action("officer_woken", "open")(_open_job)
+    register_action("officer_still_running", "open")(_open_job)
+    register_action("officer_failing", "open")(_open_job)
 
     async def _open_session(ctx: ActionContext) -> ActionResult:
         return _navigate(f"/sessions/{ctx.params.get('thread_id')}")

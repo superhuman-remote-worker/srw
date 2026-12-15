@@ -861,6 +861,92 @@
         }
       }
     },
+    "OfficerAutomation": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schedule": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["cron"],
+          "properties": {
+            "cron": {"type": "string", "minLength": 1, "maxLength": 200},
+            "timezone": {"type": "string", "maxLength": 64}
+          }
+        },
+        "enabled": {"type": "boolean"},
+        "expert": {"$ref": "#/$defs/Name"},
+        "expertName": {"$ref": "#/$defs/NonemptyString"},
+        "expertId": {"$ref": "#/$defs/NonemptyString"},
+        "workspace": {
+          "oneOf": [
+            {"$ref": "#/$defs/NullableAlias"},
+            {"$ref": "#/$defs/WorkspaceBinding"}
+          ]
+        },
+        "connectors": {
+          "oneOf": [
+            {"$ref": "#/$defs/AliasList"},
+            {
+              "type": "object",
+              "propertyNames": {"$ref": "#/$defs/Name"},
+              "additionalProperties": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["ref"],
+                "properties": {
+                  "ref": {
+                    "oneOf": [
+                      {"$ref": "#/$defs/Ref"},
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["uid"],
+                        "properties": {"uid": {"$ref": "#/$defs/NonemptyString"}}
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "prompt": {"$ref": "#/$defs/NonemptyString"},
+        "config": {"type": "object"},
+        "network": {"enum": ["no-internet", "internet-only", "home-allowed"]},
+        "maxFiresPerDay": {"type": "integer", "minimum": 1, "maximum": 10000},
+        "catchupWindowSeconds": {"type": "integer", "minimum": 0, "maximum": 604800},
+        "name": {"type": "string", "minLength": 1, "maxLength": 200},
+        "description": {"type": "string", "maxLength": 2000},
+        "autonomy": {"enum": ["full", "review", "partial", "guided", "dependent"]},
+        "priority": {"type": "integer", "minimum": 0, "maximum": 10},
+        "maxChainDepth": {"type": "integer", "minimum": 1, "maximum": 100}
+      },
+      "not": {
+        "anyOf": [
+          {"required": ["expert", "expertName"]},
+          {"required": ["expert", "expertId"]},
+          {"required": ["expertName", "expertId"]}
+        ]
+      }
+    },
+    "ProjectOfficer": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "state": {"enum": ["Active", "Held"]},
+        "notices": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "woken": {"type": "boolean"},
+            "stillRunningHours": {"type": "integer", "minimum": 1, "maximum": 720}
+          }
+        },
+        "wake": {"$ref": "#/$defs/OfficerAutomation"},
+        "worker": {"$ref": "#/$defs/OfficerAutomation"}
+      }
+    },
     "ProjectSpec": {
       "type": "object",
       "additionalProperties": false,
@@ -900,6 +986,11 @@
         },
         "defaults": {
           "$ref": "#/$defs/ProjectDefaults"
+        },
+        "officers": {
+          "type": "object",
+          "propertyNames": {"$ref": "#/$defs/Name"},
+          "additionalProperties": {"$ref": "#/$defs/ProjectOfficer"}
         },
         "team": {
           "type": "object",

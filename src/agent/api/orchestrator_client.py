@@ -3974,6 +3974,7 @@ class OrchestratorClient:
         deliverables: list,
         confidence: float,
         notes: Optional[str] = None,
+        outcome: Optional[str] = None,
     ) -> dict[str, Any]:
         """Durably journal the job_complete decision before the tool returns.
 
@@ -3995,6 +3996,10 @@ class OrchestratorClient:
             "confidence": confidence,
             "notes": notes,
         }
+        if outcome is not None:
+            # Only a job whose expert declares outcomes sends one
+            # (shared.declared_outcomes); every other body is unchanged.
+            payload["outcome"] = outcome
         try:
             response = await self._client.post(url, json=payload)
         except httpx.RequestError as e:

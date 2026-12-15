@@ -596,6 +596,13 @@ def fixture_store() -> FakeLegionStore:
             last_status="Refused: the expert no longer exists",
         ),
         automation(
+            _id(4, 7),
+            project=P_OPS,
+            name="Release notes on request",
+            trigger_type="manual",
+            rest_model=OPUS,
+        ),
+        automation(
             _id(4, 5),
             project=None,
             name="Morning brief",

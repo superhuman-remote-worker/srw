@@ -179,6 +179,8 @@ def _officer_actor(project_id: str) -> RuntimeActorContext:
 def _worker_actor(user_id: str) -> RuntimeActorContext:
     return RuntimeActorContext(
         caller_kind="worker",
+        project_id="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+        access_expires_at=datetime.now(timezone.utc) + timedelta(minutes=4),
         user_id=user_id,
         access_credential="sra_abcdefghijklmnopqrstuvwxyzABCDEFG123456789",
     )
@@ -227,6 +229,9 @@ async def test_worker_runtime_actor_forwards_job_owner_identity(
         await client.close()
 
     request = recorder.requests[-1]
+    assert (
+        request.headers["X-MCP-Scope"] == "project:aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    )
     assert request.headers["X-MCP-User-Id"] == "user-1"
     assert request.headers[RUNTIME_ACTOR_HEADER].startswith("sra_")
     assert request.headers["X-Internal-Key"] == "internal-test-key"
@@ -593,3 +598,80 @@ async def test_session_context_without_a_project_lists_the_save_scope(
     await _tool(create_orchestrator_tools(context), "get_session_context").ainvoke({})
 
     assert sent == [None]
+
+
+@pytest.mark.asyncio
+async def test_job_lane_is_bound_to_runtime_project_and_creates_independent_work(
+    monkeypatch,
+):
+    monkeypatch.setenv("MCP_INTERNAL_KEY", "internal-test-key")
+    recorder = Recorder()
+    client = _install_surface_client(monkeypatch, recorder)
+    actor = _worker_actor("user-1")
+    project = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    actor.project_id = project
+    actor.access_expires_at = datetime.now(timezone.utc) + timedelta(minutes=4)
+    context = ToolContext(
+        runtime_actor=actor, _job_metadata={"job_id": JOB_ID}, _project_id=project
+    )
+    tools = create_orchestrator_tools(context)
+    try:
+        assert jobs_module._caller_ctx(context).kind == "job"
+        await _tool(tools, "create_job").ainvoke(
+            {
+                "description": "Process items",
+                "workspace": "none",
+                "context": {"creator_job_id": PARENT_ID},
+            }
+        )
+        request = recorder.requests[-1]
+        assert request.headers["X-MCP-Scope"] == "project:" + project
+        assert request.headers[RUNTIME_ACTOR_HEADER] == actor.access_credential
+        body = _json_body(request)
+        assert not {"parent_job_id", "thread_id", "creator_job_id"} & body.keys()
+        assert "creator_job_id" not in body.get("context", {})
+        assert (
+            body["use_datasource_defaults"]
+            and body["project_id"] == project
+            and body["workspace"] is None
+        )
+        await _tool(tools, "create_job").ainvoke(
+            {"description": "Refuse", "project_id": PARENT_ID}
+        )
+        context.project_ids = [PARENT_ID]
+        await _tool(tools, "get_job").ainvoke({"job_id": JOB_ID})
+        context.project_ids = []
+        actor.project_id = None
+        await _tool(tools, "cancel_job").ainvoke({"job_id": JOB_ID})
+        assert len(recorder.requests) == 1
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_worker_project_and_automation_reads_share_job_scope(monkeypatch):
+    from agent.tools.orchestrator import projects, workflows
+
+    actor = _worker_actor("user-1")
+    ctx = ToolContext(runtime_actor=actor, _project_id=actor.project_id)
+    captured = []
+
+    def factory(**kwargs):
+        captured.append(kwargs)
+        return httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda req: httpx.Response(200, json=[]))
+        )
+
+    for module in (projects, workflows):
+        monkeypatch.setattr(module, "_get_client", factory)
+    tools = projects.create_project_tools(ctx) + workflows.create_workflow_tools(ctx)
+    for name in ("list_project_jobs", "list_automations"):
+        await _tool(tools, name).ainvoke({"project_id": PARENT_ID})
+        assert not captured
+    for name, args in [
+        ("list_project_jobs", {}),
+        ("list_automations", {}),
+        ("list_automation_runs", {"automation_id": JOB_ID}),
+    ]:
+        await _tool(tools, name).ainvoke(args)
+    assert captured == [{"user_id": "user-1", "project_scope": actor.project_id}] * 3

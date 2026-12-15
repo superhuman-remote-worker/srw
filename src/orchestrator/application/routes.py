@@ -91,6 +91,7 @@ from orchestrator.routers import (
     product_capabilities_router,
     project_jobs as project_jobs_routes,
     project_loops_router,
+    project_officers as project_officers_routes,
     projects as projects_routes,
     provider_catalog as provider_catalog_routes,
     run_queue_admin as run_queue_admin_routes,
@@ -363,6 +364,9 @@ def bind_router_dependencies(app: FastAPI, resources: ApplicationResources) -> N
     app.state.project_loops_dependencies_factory = (
         lambda: workflows_composition.project_loops_dependencies(resources)
     )
+    app.state.project_officers_dependencies_factory = (
+        lambda: projects_composition.project_officers_dependencies(resources)
+    )
     app.state.job_control_dependencies_factory = (
         lambda: controls_composition.job_control_route_dependencies(resources)
     )
@@ -475,6 +479,7 @@ def include_routers(app: FastAPI) -> None:
     app.include_router(internal_canvases_router)
     app.include_router(wopi_router)
     app.include_router(project_loops_router)
+    app.include_router(project_officers_routes.router)
     app.include_router(product_capabilities_router)
     app.include_router(shared_browser_router)
     app.include_router(vm_guest_router)

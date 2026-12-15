@@ -396,6 +396,7 @@ class TestAutomationFireOnAnArchivedProject:
         db.get_project = AsyncMock(
             return_value={"id": PROJECT_ID, "status": "archived"}
         )
+        db.count_automation_fire = AsyncMock(return_value="counted")
         request = MagicMock()
         # The route takes its store on a dependency object; a ``sys.modules``
         # stub of ``orchestrator.main`` no longer reaches it.

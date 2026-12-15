@@ -246,6 +246,7 @@ _RULES: tuple[_Rule, ...] = (
     # -- Personal memory (features/personal_memory.md §4.11) ----------------
     _prefix("/api/me/memory", _MEMORY),
     _exact(f"{_PROJECT}/personal-memory", _MEMORY),
+    _prefix(f"{_PROJECT}/officers/{{name}}/memory", _MEMORY),
     # -- Knowledge ----------------------------------------------------------
     _exact(f"{_PROJECT}/knowledge/search", _KNOWLEDGE_READ),
     _exact(f"{_PROJECT}/knowledge/export", _KNOWLEDGE_READ),
@@ -264,6 +265,7 @@ _RULES: tuple[_Rule, ...] = (
     # The memory review of a session (personal_memory.md §4.11) changes the
     # user's note, so it needs the memory scopes, not the chat ones.
     _prefix("/api/persistent/threads/{thread_id}/memory-review", _MEMORY),
+    _exact(f"{_PROJECT}/officers/{{name}}/talk", _CHAT),
     _prefix("/api/persistent", _CHAT),
     _prefix("/api/sessions", _CHAT),
     # That review's deprecated alias under the agent prefix (one release):

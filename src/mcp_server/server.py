@@ -270,7 +270,9 @@ def _format_action_error(
 # update_project takes it as the project's default ("" clears it).
 # "20": get_job_run_record, a summary of a job's run record (digest, starts
 # with image digests and connectors, model-input hashes, not_recorded).
-MCP_TOOL_SCHEMA_REVISION = "20"
+# "21": named project officers built from two automations and ordinary
+# Centurion sessions.
+MCP_TOOL_SCHEMA_REVISION = "21"
 _tool_schema_cache: tuple[list[dict[str, Any]], str] | None = None
 
 
@@ -2560,22 +2562,42 @@ async def deny_sudo_request(
 
 
 @mcp_tool
-async def list_officers() -> str:
-    """List every project officer (centurion) you can see, vacant posts included.
+async def list_officers(project_id: str | None = None) -> str:
+    """List a project's officers and their wake and worker automations.
 
-    The roster answers "which of my projects has an officer, and is anything
-    waiting on him" in one call: commissioned / vacant / held, when he next
-    wakes, jobs in flight, events pending on him, pages he sent today.
-
-    Returns:
-        One block per post, or a note that no project you can see has one.
+    Args:
+        project_id: Project UUID. Omit for the legacy roster of standing posts.
     """
     client = _get_client()
     try:
+        if project_id is not None:
+            rows = await client.list_project_officers(project_id)
+            return (
+                "\n\n".join(fmt.format_named_officer(row) for row in rows)
+                or "No officers in this project."
+            )
         data = await client.list_officers()
     except Exception as e:
         return _format_action_error("list_officers", "N/A", e)
     return fmt.format_officer_roster(data)
+
+
+@mcp_tool
+async def get_officer(project_id: str, name: str) -> str:
+    """Read a named officer's wake check, worker and any queued run.
+
+    Args:
+        project_id: Project UUID.
+        name: Officer name from list_officers(project_id).
+    """
+    try:
+        return fmt.format_named_officer(
+            await _get_client().get_officer(project_id, name)
+        )
+    except Exception as exc:
+        return _format_action_error(
+            "get_officer", project_id, exc, target_kind="project"
+        )
 
 
 @mcp_tool
@@ -2753,21 +2775,24 @@ async def decommission_officer(
 
 
 @mcp_tool
-async def hold_officer(project_id: str, note: str | None = None) -> str:
-    """Put the project's officer on a maintenance hold (pause, not retire).
-
-    MUTATION: while held he gets no wakes and can dispatch nothing; events
-    queue for him. Only release_officer lifts it.
+async def hold_officer(
+    project_id: str, note: str | None = None, name: str | None = None
+) -> str:
+    """MUTATION. Pause both automations. A running job continues.
 
     Args:
-        project_id: Project UUID whose officer to hold
-        note: Shown on his card as the reason
-
-    Returns:
-        The hold, and whether he was told.
+        project_id: Project UUID.
+        note: Optional reason for a legacy post only.
+        name: Officer name. Omit only to target the legacy standing post.
     """
     client = _get_client()
     try:
+        if name is not None:
+            if note:
+                raise ValueError("Only a legacy post accepts a hold note.")
+            return fmt.format_named_officer(
+                await client.set_officer_hold(project_id, name, held=True)
+            )
         result = await client.hold_officer(project_id, note)
     except Exception as e:
         return _format_action_error(
@@ -2777,19 +2802,19 @@ async def hold_officer(project_id: str, note: str | None = None) -> str:
 
 
 @mcp_tool
-async def release_officer(project_id: str) -> str:
-    """Release the project officer's maintenance hold.
-
-    MUTATION: he resumes; events queued during the hold reach him at once.
+async def release_officer(project_id: str, name: str | None = None) -> str:
+    """MUTATION. Enable both automations and schedule the next wake check.
 
     Args:
-        project_id: Project UUID whose officer to release
-
-    Returns:
-        The release, and whether he was told.
+        project_id: Project UUID.
+        name: Officer name. Omit only to target the legacy standing post.
     """
     client = _get_client()
     try:
+        if name is not None:
+            return fmt.format_named_officer(
+                await client.set_officer_hold(project_id, name, held=False)
+            )
         result = await client.release_officer(project_id)
     except Exception as e:
         return _format_action_error(
@@ -2873,14 +2898,6 @@ async def create_persistent_thread(
     Returns:
         Created thread ID and status
     """
-    if config_name.strip().lower().rsplit("/", 1)[-1] == "centurion":
-        # Seen on dev 2026-11-06: a GPT supervisor asked for a Centurion this
-        # way and got a plain stateless chat with the officer switched off.
-        return (
-            "Refusing to create the session: the Centurion runs only as a "
-            "commissioned project officer. Use commission_officer(project_id) "
-            "to start him and send_officer_note to give him orders."
-        )
     client = _get_client()
     # Same rule and words as the orchestrator's 422, checked here first so the
     # workspace lookup below never searches without the session's project.

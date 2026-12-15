@@ -59,9 +59,16 @@ def _for_reader(view, full_fidelity):
 
 class ManifestResourceService:
     def __init__(
-        self, db, *, admit_job=None, project_activation=None, delete_project=None
+        self,
+        db,
+        *,
+        admit_job=None,
+        project_activation=None,
+        delete_project=None,
+        provisioning=None,
     ):
         self.db = db
+        self.provisioning = provisioning
         self.store = ManifestStore(db)
         self.admit_job = admit_job
         self.project_activation = project_activation
@@ -179,6 +186,7 @@ class ManifestResourceService:
                 "planRevision": plan_revision,
             }
         )
+        storage_projects = []
         async with self.db.transaction_scope():
             await self.store.lock_catalog()
             if idempotency_key:
@@ -406,6 +414,24 @@ class ManifestResourceService:
                     self.db, row, author=str(user["id"])
                 )
 
+                from orchestrator.services.manifest_officers import reconcile_officers
+
+                await reconcile_officers(self.db, row, old_rows[key], user, request)
+                if self.provisioning is not None:
+                    from orchestrator.services import officer_storage
+
+                    old = old_rows[key]
+                    if row["document"]["spec"].get("officers"):
+                        if await officer_storage.prepare(
+                            self.provisioning, str(project_id)
+                        ):
+                            # The connector write publishes its Project revision under
+                            # this same catalog lock. Save it in the operation receipt.
+                            saved[key] = (await self.store.by_id(row["id"]), True)
+                        storage_projects.append(project_id)
+                    elif old and old["document"]["spec"].get("officers"):
+                        storage_projects.append(project_id)
+
             executions = {}
             for key, (row, _) in saved.items():
                 if row["kind"] != "Job":
@@ -467,13 +493,17 @@ class ManifestResourceService:
                 request_revision,
                 json.dumps(result),
             )
-            return {
+            response = {
                 **result,
                 "resources": [
                     await self.reader_view(row, user, changed=changed)
                     for row, changed in saved.values()
                 ],
             }
+
+        for project_id in storage_projects:
+            await officer_storage.drain(self.provisioning, project_id=project_id)
+        return response
 
     async def get(self, resource_id, user, *, request=None):
         row = await self.store.by_id(resource_id)

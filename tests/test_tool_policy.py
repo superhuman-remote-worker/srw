@@ -150,7 +150,8 @@ class TestPopulation:
         files = {rel for rel, _, _ in _DECLARATIONS}
         # 24 with the General Worker's shell group, 25 with the assistant's
         # (both 2026-11-11).
-        assert len(files) == 25, f"expected 25 configs declaring tools:, got {files}"
+        # 26 with the officer's wake check, which declares what it reads with.
+        assert len(files) == 26, f"expected 26 configs declaring tools:, got {files}"
         assert "config/expert_base.yaml" in files
         assert "config/overlays/worker.yaml" in files
         assert "config/overlays/session.yaml" in files
@@ -190,8 +191,11 @@ class TestPopulation:
         # 231 with the image_generation group (2026-11-17): expert_base
         # grants it, the subagent overlay and the seven library entries
         # restate it empty.
-        assert len(_DECLARATIONS) == 231, (
-            f"expected 231 raw declarations, got {len(_DECLARATIONS)}"
+        # 243 with the officer's wake check (2026-12-14): two groups it reads
+        # with and ten it empties.
+        # Centurion adds ten explicit groups, including the empty shell.
+        assert len(_DECLARATIONS) == 253, (
+            f"expected 253 raw declarations, got {len(_DECLARATIONS)}"
         )
 
     def test_every_shipped_declaration_is_already_a_list(self):
@@ -399,13 +403,13 @@ class TestShellMustEnumerate:
         ]
 
     def test_every_shipped_shell_declaration_is_still_accepted(self):
-        """Nineteen configs declare ``tools.shell`` (the prior ten, all six
+        """Twenty configs declare ``tools.shell`` (the prior ten, all six
         U3 WP5 library entries including reader's explicit empty override, the
-        engineer expert, the General Worker and the assistant); all are bare
+        engineer expert, the General Worker, Centurion and the assistant); all are bare
         lists or ``[]``, the legacy spellings of ``only`` and ``false``. None is
         affected."""
         decls = [(rel, v) for rel, cat, v in _DECLARATIONS if cat == "shell"]
-        assert len(decls) == 19, decls
+        assert len(decls) == 20, decls
         for rel, value in decls:
             assert (
                 normalize_tool_policy({"tools": {"shell": value}})["tools"]["shell"]

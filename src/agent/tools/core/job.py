@@ -22,7 +22,7 @@ import json
 import logging
 import uuid as _uuid
 from datetime import datetime, timezone
-from typing import Annotated, Any, Dict, List, Optional
+from typing import Annotated, Any, Dict, List, Literal, Optional, Sequence
 
 from langchain_core.tools import InjectedToolCallId, tool
 
@@ -32,6 +32,7 @@ from agent.managers.todo import todo_headline
 from agent.tools.context import ToolContext
 from agent.tools.core.todo import close_last_pending_todo
 
+from shared.declared_outcomes import OUTCOME_KEY, declared_outcomes
 from shared.tool_catalog.definitions import (
     JOB_TOOLS_METADATA as JOB_TOOLS_METADATA,
 )
@@ -45,6 +46,9 @@ logger = logging.getLogger(__name__)
 # before the tool returns); this dict only saves the common no-restart case a
 # DB round-trip. Re-seeded on resume by agent-side hydration.
 _final_phase_data: Dict[str, Dict[str, Any]] = {}
+
+#: Where the tool built for declared outcomes names them (``BaseTool.metadata``).
+OUTCOMES_METADATA_KEY = "completion_outcomes"
 
 # Jobs that already received their one corrective refusal for a listed
 # deliverable that does not exist. Only jobs without ``todo_complete`` get
@@ -161,39 +165,19 @@ def create_job_tools(context: ToolContext) -> List[Any]:
             logger.error(f"Failed to mark complete: {e}")
             return f"Error marking complete: {str(e)}"
 
-    @tool
-    async def job_complete(
+    async def _complete(
         summary: str,
         deliverables: List[str],
         confidence: float = 1.0,
         notes: Optional[str] = None,
         evidence: Optional[List[Dict[str, str]]] = None,
-        tool_call_id: Annotated[Optional[str], InjectedToolCallId] = None,
+        tool_call_id: Optional[str] = None,
+        outcome: Optional[str] = None,
     ) -> str:
-        """Signal that the job is complete and ready for human review.
+        """What ``job_complete`` does, for every variant of the tool.
 
-        This tool marks the current strategic phase as "final". The job will
-        complete after all remaining strategic todos are done. When the todo
-        you are working on is the only one still pending, this call completes
-        it and the job finishes; no `todo_complete` is needed.
-
-        IMPORTANT: This tool can only be called during a strategic phase.
-        If called from tactical phase, it will be rejected.
-
-        Args:
-            summary: Brief description of what was accomplished across all phases (2-5 sentences)
-            deliverables: List of ALL output files created during the job
-            confidence: Overall confidence the job is truly complete (0.0-1.0, default 1.0)
-            notes: Optional notes about limitations, edge cases, or recommendations
-            evidence: Optional declared evidence entries for supervision review.
-                Each entry: {"kind": "test_report"|"screenshot"|"change_summary",
-                "label": "<short label>", "media_type": "<MIME type>",
-                "source": "<workspace-relative committed file path>"}. The
-                orchestrator resolves each path at the completion commit and
-                publishes it in the job's bounded evidence manifest.
-
-        Returns:
-            Confirmation that phase is marked as final, or error if in tactical phase
+        ``outcome`` is set only by the variant an expert with declared
+        outcomes gets (``shared.declared_outcomes``).
         """
         try:
             # A job without todo_complete closes its one task with this call:
@@ -400,6 +384,8 @@ def create_job_tools(context: ToolContext) -> List[Any]:
             }
             if notes:
                 final_data["notes"] = notes
+            if outcome is not None:
+                final_data[OUTCOME_KEY] = outcome
             if citation_delivery and citation_delivery["citations"]["total"]:
                 final_data["citations"] = citation_delivery["citations"]
             # E4: declared evidence rides the freeze into the completion
@@ -422,6 +408,9 @@ def create_job_tools(context: ToolContext) -> List[Any]:
             if client is not None:
                 from agent.api.orchestrator_client import CompletionDecisionError
 
+                # The outcome is sent only when the expert declares outcomes,
+                # so every other job's journal call is what it always was.
+                outcome_fields = {OUTCOME_KEY: outcome} if outcome is not None else {}
                 try:
                     journal = await client.record_completion_decision(
                         job_id=context.job_id,
@@ -430,6 +419,7 @@ def create_job_tools(context: ToolContext) -> List[Any]:
                         deliverables=deliverables,
                         confidence=confidence,
                         notes=notes,
+                        **outcome_fields,
                     )
                     if journal.get("replay"):
                         logger.info(
@@ -475,6 +465,8 @@ def create_job_tools(context: ToolContext) -> List[Any]:
                 pending_count = len(context.todo_manager.list_pending())
 
             citation_line = _citation_delivery_line(citation_delivery)
+            if outcome is not None:
+                citation_line += f"\nOutcome: {outcome}"
             if not todo_tool_bound:
                 warning_line = ""
                 if validation_warnings:
@@ -530,7 +522,114 @@ def create_job_tools(context: ToolContext) -> List[Any]:
             logger.error(f"Failed to mark job as final: {e}")
             return f"Error marking job as final: {str(e)}"
 
+    @tool
+    async def job_complete(
+        summary: str,
+        deliverables: List[str],
+        confidence: float = 1.0,
+        notes: Optional[str] = None,
+        evidence: Optional[List[Dict[str, str]]] = None,
+        tool_call_id: Annotated[Optional[str], InjectedToolCallId] = None,
+    ) -> str:
+        """Signal that the job is complete and ready for human review.
+
+        This tool marks the current strategic phase as "final". The job will
+        complete after all remaining strategic todos are done. When the todo
+        you are working on is the only one still pending, this call completes
+        it and the job finishes; no `todo_complete` is needed.
+
+        IMPORTANT: This tool can only be called during a strategic phase.
+        If called from tactical phase, it will be rejected.
+
+        Args:
+            summary: Brief description of what was accomplished across all phases (2-5 sentences)
+            deliverables: List of ALL output files created during the job
+            confidence: Overall confidence the job is truly complete (0.0-1.0, default 1.0)
+            notes: Optional notes about limitations, edge cases, or recommendations
+            evidence: Optional declared evidence entries for supervision review.
+                Each entry: {"kind": "test_report"|"screenshot"|"change_summary",
+                "label": "<short label>", "media_type": "<MIME type>",
+                "source": "<workspace-relative committed file path>"}. The
+                orchestrator resolves each path at the completion commit and
+                publishes it in the job's bounded evidence manifest.
+
+        Returns:
+            Confirmation that phase is marked as final, or error if in tactical phase
+        """
+        return await _complete(
+            summary, deliverables, confidence, notes, evidence, tool_call_id
+        )
+
+    outcomes = declared_outcomes(getattr(context, "config", None))
+    if outcomes:
+        job_complete = _job_complete_with_outcome(job_complete, _complete, outcomes)
+
     return [mark_complete, job_complete]
+
+
+def _outcome_argument_line(outcomes: Sequence[str]) -> str:
+    """The ``Args`` line that tells the model which outcomes exist."""
+    return (
+        "    outcome: The result of this job. Required. One of: "
+        + ", ".join(outcomes)
+        + "."
+    )
+
+
+def with_outcome_argument(description: str, outcomes: Sequence[str]) -> str:
+    """``description`` with the outcome's line added to its ``Args`` block.
+
+    The line goes before ``Returns:`` so it reads as one more argument; a
+    description without that heading gets it at the end.
+    """
+    line = _outcome_argument_line(outcomes)
+    marker = "\n\nReturns:"
+    if marker in description:
+        head, tail = description.split(marker, 1)
+        return f"{head}\n{line}{marker}{tail}"
+    return f"{description}\n\n{line.strip()}"
+
+
+def _job_complete_with_outcome(
+    plain: Any, complete: Any, outcomes: Sequence[str]
+) -> Any:
+    """``job_complete`` for a job whose expert declares outcomes.
+
+    The same tool with one more required argument, ``outcome``, whose values
+    are exactly the declared ones. Its description is the plain tool's with
+    the argument's line added, and it names the outcomes in its metadata so
+    the bind-time description for a job without ``todo_complete`` can add the
+    same line (``job_complete_description``).
+    """
+    outcome_type = Literal[tuple(outcomes)]  # type: ignore[valid-type]
+
+    @tool(
+        "job_complete", description=with_outcome_argument(plain.description, outcomes)
+    )
+    async def job_complete(
+        summary: str,
+        deliverables: List[str],
+        outcome: outcome_type,  # type: ignore[valid-type]
+        confidence: float = 1.0,
+        notes: Optional[str] = None,
+        evidence: Optional[List[Dict[str, str]]] = None,
+        tool_call_id: Annotated[Optional[str], InjectedToolCallId] = None,
+    ) -> str:
+        return await complete(
+            summary,
+            deliverables,
+            confidence,
+            notes,
+            evidence,
+            tool_call_id,
+            outcome=outcome,
+        )
+
+    job_complete.metadata = {
+        **(job_complete.metadata or {}),
+        OUTCOMES_METADATA_KEY: list(outcomes),
+    }
+    return job_complete
 
 
 async def _deliver_citations(
@@ -581,15 +680,23 @@ def _citation_delivery_line(delivery: Optional[Dict[str, Any]]) -> str:
     return line
 
 
-def job_complete_description(loaded_tool_names: Any) -> Optional[str]:
+def job_complete_description(
+    loaded_tool_names: Any, outcomes: Sequence[str] = ()
+) -> Optional[str]:
     """The bound description ``job_complete`` needs, or None to keep its own.
 
     A job whose loaded tools do not include ``todo_complete`` gets
     :data:`JOB_COMPLETE_DESCRIPTION_WITHOUT_TODO_TOOL`; every other job keeps
-    the docstring (None).
+    the description the tool was built with (None). ``outcomes`` are the
+    outcomes the bound tool was built with (its metadata): the replacement
+    text gets the same argument line the tool's own description has.
     """
     if binds_todo_tool(loaded_tool_names):
         return None
+    if outcomes:
+        return with_outcome_argument(
+            JOB_COMPLETE_DESCRIPTION_WITHOUT_TODO_TOOL, outcomes
+        )
     return JOB_COMPLETE_DESCRIPTION_WITHOUT_TODO_TOOL
 
 

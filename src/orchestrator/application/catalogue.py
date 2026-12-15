@@ -159,6 +159,7 @@ def config_catalog_dependencies(
 def manifest_dependencies(
     resources: ApplicationResources,
 ) -> manifest_routes.ManifestDependencies:
+    from orchestrator.application.projects import project_provisioning_dependencies
     from orchestrator.services.manifest_resources import ManifestResourceService
     from orchestrator.services.manifests import ManifestService
 
@@ -215,6 +216,7 @@ def manifest_dependencies(
         require_approved_user=approved_user,
         resources=ManifestResourceService(
             resources.postgres_db,
+            provisioning=project_provisioning_dependencies(resources),
             admit_job=admit_manifest,
             project_activation=activate_project,
             delete_project=delete_project,

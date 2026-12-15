@@ -362,3 +362,30 @@ async def test_the_lifecycle_clients_post_to_the_officer_routes():
         ("POST", f"{base}/hold", {"note": "window"}),
         ("POST", f"{base}/release", {}),
     ]
+
+
+@pytest.mark.asyncio
+async def test_named_officer_client_uses_only_the_project_routes():
+    seen = []
+
+    async def handler(request):
+        seen.append((request.method, request.url.path))
+        return httpx.Response(200, json={"name": "assistant"})
+
+    client = _client(handler)
+    try:
+        await client.list_project_officers(PROJECT_ID)
+        await client.get_officer(PROJECT_ID, "assistant")
+        await client.set_officer_hold(PROJECT_ID, "assistant", held=True)
+        await client.set_officer_hold(PROJECT_ID, "assistant", held=False)
+        with pytest.raises(ValueError):
+            await client.get_officer(PROJECT_ID, "../another")
+    finally:
+        await client.close()
+    base = f"/api/projects/{PROJECT_ID}/officers"
+    assert seen == [
+        ("GET", base),
+        ("GET", base + "/assistant"),
+        ("POST", base + "/assistant/hold"),
+        ("POST", base + "/assistant/release"),
+    ]

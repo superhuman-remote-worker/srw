@@ -40,7 +40,9 @@ def _get_orchestrator_url() -> str:
     return url.rstrip("/")
 
 
-def _get_client(*, user_id: Optional[str] = None) -> httpx.AsyncClient:
+def _get_client(
+    *, user_id: Optional[str] = None, project_scope: str | None = None
+) -> httpx.AsyncClient:
     """Create an httpx client for orchestrator calls.
 
     Attaches ``X-Internal-Key`` when ``MCP_INTERNAL_KEY`` is set so the
@@ -62,6 +64,8 @@ def _get_client(*, user_id: Optional[str] = None) -> httpx.AsyncClient:
         headers["X-Internal-Key"] = internal_key
     if user_id:
         headers["X-MCP-User-Id"] = user_id
+    if project_scope:
+        headers["X-MCP-Scope"] = f"project:{project_scope}"
     return httpx.AsyncClient(timeout=30.0, headers=headers)
 
 
@@ -76,6 +80,17 @@ def _get_surface_client() -> AsyncCockpitClient:
     return _surface_client
 
 
+def _job_lane(context: ToolContext) -> bool:
+    actor = getattr(context, "runtime_actor", None)
+    if actor is not None:
+        return actor.caller_kind == "worker"
+    # Missing credentials must not let a batch tool use a session's wider access.
+    return not getattr(context, "thread_id", None) and bool(
+        getattr(context, "job_id", None)
+        or getattr(context, "_job_metadata", {}).get("job_id")
+    )
+
+
 def _caller_ctx(context: ToolContext) -> CallerCtx:
     """Translate trusted ToolContext lineage without adding public arguments.
 
@@ -83,7 +98,7 @@ def _caller_ctx(context: ToolContext) -> CallerCtx:
     config still controls the tool ceiling, but never grants actor authority.
     """
     parent_job_id: str | None = None
-    candidate = context._job_metadata.get("job_id")
+    candidate = getattr(context, "_job_metadata", {}).get("job_id")
     try:
         if candidate:
             parent_job_id = str(UUID(str(candidate)))
@@ -92,6 +107,19 @@ def _caller_ctx(context: ToolContext) -> CallerCtx:
 
     project_ids = tuple(str(project_id) for project_id in context.project_ids)
     runtime_actor = getattr(context, "runtime_actor", None)
+    if _job_lane(context):
+        # A job has exactly one server-issued project. Stale workspace
+        # metadata must never widen it or move it to the session lane.
+        project = runtime_actor.project_id if runtime_actor else None
+        return CallerCtx(
+            kind="job",
+            user_id=context.user_id,
+            project_ids=project_ids or ((project,) if project else ()),
+            lineage_project_id=project,
+            resolve_job_id_prefixes=True,
+            runtime_actor=runtime_actor,
+            supports_multimodal=context.get_phase_multimodal(),
+        )
     officer_session = bool(
         runtime_actor is not None and runtime_actor.caller_kind == "officer"
     )
@@ -106,6 +134,19 @@ def _caller_ctx(context: ToolContext) -> CallerCtx:
         runtime_actor=runtime_actor,
         supports_multimodal=context.get_phase_multimodal(),
     )
+
+
+def project_read_identity(
+    context: ToolContext, project_id: str | None = None
+) -> dict | None:
+    """Use the same worker scope on project and automation reads as on job tools."""
+    if not _job_lane(context):
+        return {"user_id": context.user_id}
+    caller = _caller_ctx(context)
+    project = caller.job_project
+    if not project or (project_id and project_id != project):
+        return None
+    return {"user_id": caller.user_id, "project_scope": project}
 
 
 def _agent_tool_result(result: str | JobToolResult) -> str:

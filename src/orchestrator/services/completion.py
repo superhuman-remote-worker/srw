@@ -110,6 +110,39 @@ def get_verification_config(job: dict[str, Any]) -> dict[str, Any]:
     return _get_subjob_config(job, "verification")
 
 
+def get_declared_outcomes(job: dict[str, Any]) -> tuple[str, ...]:
+    """The outcomes the job's frozen config declares (``completion.outcomes``).
+
+    Empty for every job whose expert declares none. The agent builds
+    ``job_complete`` from the same declaration (``shared.declared_outcomes``).
+    """
+    from shared.declared_outcomes import CONFIG_SECTION, declared_outcomes
+
+    return declared_outcomes({CONFIG_SECTION: _get_subjob_config(job, CONFIG_SECTION)})
+
+
+def job_outcome(job: dict[str, Any]) -> str | None:
+    """The outcome the job ended with, or None.
+
+    Read from the job's freeze data, which holds the reported completion in
+    both completion modes; the decision journal in ``context`` is removed by
+    the final status write when completion commands are on. A value the job's
+    expert does not declare is not an outcome.
+    """
+    from shared.declared_outcomes import OUTCOME_KEY
+
+    freeze = job.get("freeze_data")
+    if isinstance(freeze, str):
+        try:
+            freeze = json.loads(freeze)
+        except (json.JSONDecodeError, ValueError):
+            return None
+    if not isinstance(freeze, dict):
+        return None
+    value = freeze.get(OUTCOME_KEY)
+    return value if value in get_declared_outcomes(job) else None
+
+
 def is_verification_enabled(job: dict[str, Any]) -> bool:
     """Check if verification is enabled for a job.
 

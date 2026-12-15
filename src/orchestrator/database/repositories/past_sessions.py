@@ -54,6 +54,7 @@ _SCOPE = """
           NOT IN ('true', '1')
       AND lower(coalesce(t.metadata #>> '{config_override,officer,conference}', 'false'))
           NOT IN ('true', '1')
+      AND t.metadata->'former_officer' IS DISTINCT FROM 'true'::jsonb
       AND NOT EXISTS (
           SELECT 1 FROM project_officers po
            WHERE po.thread_id = t.id

@@ -2638,6 +2638,20 @@
       "default": false,
       "description": "Whether a job plans in phases. false (the default): the job gets a kickoff prompt, works with its tools and ends with job_complete. true: the planned procedure in phases (plan, work through todos, review), for long work. An expert sets it; a project default or a job's override can change it. Frozen into the job's configuration when it is created."
     },
+    "completion": {
+      "type": "object",
+      "description": "How a job of this expert ends. Absent: job_complete is the plain tool.",
+      "properties": {
+        "outcomes": {
+          "type": "array",
+          "items": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$"},
+          "maxItems": 8,
+          "uniqueItems": true,
+          "description": "A closed set of outcomes a job may end with, for example [wake, no_wake]. When set, job_complete takes a required argument 'outcome' with exactly these values; the value is stored with the job's completion and shown in the job read. Code that starts work from a job's result reads it. An expert that sets nothing keeps job_complete unchanged."
+        }
+      },
+      "additionalProperties": false
+    },
     "image_quality": {
       "type": "string",
       "enum": ["economy", "standard", "high"],

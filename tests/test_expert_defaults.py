@@ -356,6 +356,7 @@ def test_scan_experts_lists_exactly_the_bundled_experts_with_unchanged_roles():
         "assistant": "session",
         "bughunter": "worker",
         "centurion": "session",
+        "centurion-wake": "worker",
         "critic": "worker",
         "curator": "worker",
         "designer": "worker",

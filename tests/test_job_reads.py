@@ -647,3 +647,42 @@ async def test_read_dependencies_do_not_share_audit_or_projection_state(reads):
     assert first["audit_count"] == 7 and "other" not in first
     assert second["audit_count"] is None and second["other"] is True
     other_audit.get_audit_count.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_detail_shows_the_outcome_of_a_job_whose_expert_declares_outcomes(reads):
+    row = {
+        "id": JOB,
+        "resolved_config": {"agent": {"completion": {"outcomes": ["wake", "no_wake"]}}},
+        "freeze_data": {"outcome": "no_wake"},
+    }
+
+    result = await read_job(job_id=JOB, authorized_job=row, dependencies=reads.deps)
+
+    assert result["outcome"] == "no_wake"
+
+
+@pytest.mark.asyncio
+async def test_detail_has_no_outcome_key_for_an_undeclared_value(reads):
+    row = {"id": JOB, "resolved_config": {"agent": {}}, "freeze_data": {"outcome": "x"}}
+
+    result = await read_job(job_id=JOB, authorized_job=row, dependencies=reads.deps)
+
+    assert "outcome" not in result
+
+
+@pytest.mark.asyncio
+async def test_project_origin_filter_precedes_limit_and_combines_with_status(reads):
+    await read_project_jobs(
+        project_id=PROJECT,
+        status="completed",
+        origins=["user", "wake_check"],
+        limit=17,
+        dependencies=reads.deps,
+    )
+    query, *params = reads.conn.fetch.await_args.args
+    assert (
+        "AND js.status = $2 AND j.origin = ANY($3::text[]) ORDER BY js.created_at DESC LIMIT $4"
+        in query
+    )
+    assert params == [PROJECT, "completed", ["user", "wake_check"], 17]

@@ -181,12 +181,16 @@ def build_job(
     tool_names: Sequence[str] = DIRECT_TASK_TOOLS,
     limits: Optional[Dict[str, int]] = None,
     phase_skill_body: Optional[str] = None,
+    tool_config: Optional[Dict[str, Any]] = None,
 ) -> Job:
     """A job with one predefined to-do (and one resume to-do).
 
     ``phase_skill_body``: bind one skill (``PHASE_SKILL``) at the strategic
     phase start and seed its file, as the agent's instruction deployment
     would; by default no phase-start skill is bound.
+
+    ``tool_config``: what the tools see as the job's config
+    (``ToolContext.config``), for example an expert's declared outcomes.
     """
     workspace = WorkspaceManager(
         job_id=JOB_ID, base_path=tmp_path, backend=FilesystemTestBackend(tmp_path)
@@ -222,7 +226,11 @@ def build_job(
     }
 
     todo = TodoManager(workspace, model_name=config.llm.model)
-    ctx = ToolContext(workspace_manager=workspace, todo_manager=todo)
+    ctx = ToolContext(
+        workspace_manager=workspace,
+        todo_manager=todo,
+        config=dict(tool_config or {}),
+    )
     ctx._instruction_files = list(config.instruction_files)
     tools = load_tools(list(tool_names), ctx)
     loaded = [t.name for t in tools]

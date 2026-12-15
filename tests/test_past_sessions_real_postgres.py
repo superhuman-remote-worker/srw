@@ -175,6 +175,8 @@ async def world(store):
     await w.say(w.post, "human", "Lisbon to the current post", at(3, 1))
     w.retired = await w.thread(w.ann, w.p, "Retired officer")
     await w.say(w.retired, "human", "Lisbon to a retired officer", at(3, 2))
+    marked = await w.thread(w.ann, w.p, "Past", meta={"former_officer": True})
+    await w.say(marked, "human", "Lisbon after the post is removed", at(3, 5))
     w.conference = await w.thread(
         w.ann,
         w.p,
@@ -232,6 +234,7 @@ class TestScope:
             "enabled officer",
             "current post",
             "retired officer",
+            "after the post is removed",
             "conference",
             "subagent",
             "another user",

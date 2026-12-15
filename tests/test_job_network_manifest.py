@@ -13,7 +13,6 @@ from __future__ import annotations
 import json
 from copy import deepcopy
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
@@ -171,9 +170,7 @@ async def test_the_manifest_dependencies_hand_the_network_to_admission(
     monkeypatch.setattr(
         catalogue, "manifest_execution_service", lambda resources: Execution()
     )
-    dependencies = catalogue.manifest_dependencies(
-        SimpleNamespace(postgres_db=MagicMock())
-    )
+    dependencies = catalogue.manifest_dependencies(MagicMock(postgres_db=MagicMock()))
     prepared = _prepared(... if value is None else value)
     request = object()
 
@@ -267,7 +264,7 @@ def _apply_service(monkeypatch, db):
     monkeypatch.setattr(
         catalogue, "manifest_execution_service", lambda resources: execution
     )
-    return catalogue.manifest_dependencies(SimpleNamespace(postgres_db=db)).resources
+    return catalogue.manifest_dependencies(MagicMock(postgres_db=db)).resources
 
 
 def _srw_job(network: Any = ...) -> dict:

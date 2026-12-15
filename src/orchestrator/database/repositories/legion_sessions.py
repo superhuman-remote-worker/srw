@@ -48,6 +48,7 @@ from orchestrator.database.repositories.legion import (
     LegionViewer,
     StatementParams,
     frozen_model_sql,
+    job_frozen_model_sql,
     json_object,
     member_projects_sql,
     require_snapshot,
@@ -55,6 +56,7 @@ from orchestrator.database.repositories.legion import (
     text_id,
     visible_project_sql,
 )
+from orchestrator.database.repositories.officers import UNFINISHED_STATUSES
 from orchestrator.services.session_state_snapshot import (
     TURN_END_KINDS,
     TURN_LIFECYCLE_KINDS,
@@ -177,7 +179,7 @@ class LegionSession:
 
 @dataclass(frozen=True)
 class LegionOfficer:
-    """One commissioned officer post the caller may see, as facts.
+    """One named pair or commissioned post the caller may see, as facts.
 
     ``held``: ``officer.hold`` is set (maintenance, a conference, an archived
     project). ``agent_bound``: an agent is bound to the thread.
@@ -190,7 +192,7 @@ class LegionOfficer:
     """
 
     project_id: str
-    thread_id: str
+    thread_id: str | None
     owner_id: str | None
     thread_status: str
     agent_bound: bool
@@ -200,6 +202,8 @@ class LegionOfficer:
     next_wake_at: datetime | None
     can_open_session: bool
     model: str | None
+    name: str | None = None
+    worker_id: str | None = None
 
 
 # --------------------------------------------------------------------------
@@ -214,6 +218,7 @@ def _not_officer_thread_sql(thread: str) -> str:
     return (
         f"lower(COALESCE({thread}.metadata #>> '{{config_override,officer,enabled}}', "
         "'false')) NOT IN ('true', '1') "
+        f"AND {thread}.metadata->'former_officer' IS DISTINCT FROM 'true'::jsonb "
         "AND NOT EXISTS (SELECT 1 FROM project_officers po "
         f"WHERE po.thread_id = {thread}.id "
         "OR po.incarnations @> jsonb_build_array("
@@ -419,7 +424,10 @@ def sessions_statement(
 def officers_statement(viewer: LegionViewer) -> tuple[str, list[Any]]:
     """Every commissioned post the caller may see, with its facts.
 
-    Commissioned: ``project_officers.thread_id`` set and that thread not
+    Named officers use the worker's server-written link and the scheduler's
+    unfinished states. The two halves share a project and name. An active
+    wake check alone does not wake the dot. Legacy commissioned posts have
+    ``project_officers.thread_id`` set and that thread not
     ``ended`` (``roster_officer_view``'s ``commissioned``). Member projects,
     or every post on "All data"; the MCP scope narrows; archived and
     deleting projects out. One probe of the index per post; the pending
@@ -446,7 +454,7 @@ def officers_statement(viewer: LegionViewer) -> tuple[str, list[Any]]:
                  WHERE w.thread_id = t.id AND w.source = 'timer'
                    AND w.state = 'pending') AS next_wake_at,
                {frozen_model_sql("spec", "t.metadata #>> '{config_override,llm,model}'")}
-                   AS model
+                   AS model, NULL::text AS name, NULL::uuid AS worker_id
           FROM project_officers po
           JOIN projects proj ON proj.id = po.project_id
           JOIN threads t ON t.id = po.thread_id
@@ -457,7 +465,29 @@ def officers_statement(viewer: LegionViewer) -> tuple[str, list[Any]]:
             ON spec.work_kind = 'Session' AND spec.work_id = t.id
          WHERE t.status <> 'ended'
            AND {visible_project_sql("proj")}{terms}
-         ORDER BY po.project_id
+         UNION ALL
+        SELECT po.project_id, NULL, NULL, NULL, TRUE,
+               to_jsonb(NOT po.enabled AND NOT wake.enabled),
+               live.id IS NOT NULL, live.created_at,
+               CASE WHEN wake.enabled THEN wake.next_run_at END,
+               COALESCE({job_frozen_model_sql("live", "live_spec")},
+                        po.config_override #>> '{{llm,model}}',
+                        {job_frozen_model_sql("last_run", "last_spec")}),
+               po.officer, po.id
+          FROM automations po
+          JOIN projects proj ON proj.id = po.project_id
+          JOIN automations wake ON wake.project_id = po.project_id
+           AND wake.officer = po.officer AND wake.officer_role = 'wake'
+          LEFT JOIN jobs live ON live.automation_id = po.id
+           AND live.officer_role = 'worker' AND live.status IN {sql_list(UNFINISHED_STATUSES)}
+          LEFT JOIN srw_execution_specs live_spec
+            ON live_spec.work_kind = 'Job' AND live_spec.work_id = live.id
+          LEFT JOIN jobs last_run ON last_run.id = po.last_job_id
+          LEFT JOIN srw_execution_specs last_spec
+            ON last_spec.work_kind = 'Job' AND last_spec.work_id = last_run.id
+         WHERE po.officer_role = 'worker'
+           AND {visible_project_sql("proj")}{terms}
+         ORDER BY project_id, name NULLS FIRST
     """
     return sql, params.values
 
@@ -511,7 +541,9 @@ async def fetch_officers(conn: Any, viewer: LegionViewer) -> list[LegionOfficer]
         officers.append(
             LegionOfficer(
                 project_id=str(row["project_id"]),
-                thread_id=str(row["thread_id"]),
+                thread_id=text_id(row["thread_id"]),
+                name=row["name"],
+                worker_id=text_id(row["worker_id"]),
                 owner_id=owner_id,
                 thread_status=row["thread_status"],
                 agent_bound=bool(row["agent_bound"]),
@@ -519,7 +551,8 @@ async def fetch_officers(conn: Any, viewer: LegionViewer) -> list[LegionOfficer]
                 turn_open=bool(row["turn_open"]),
                 turn_started_at=row["turn_started_at"],
                 next_wake_at=row["next_wake_at"],
-                can_open_session=viewer.project_scope is None
+                can_open_session=row["thread_id"] is not None
+                and viewer.project_scope is None
                 and (viewer.all_data or owner_id == caller),
                 model=row["model"],
             )

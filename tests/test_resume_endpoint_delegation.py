@@ -324,7 +324,8 @@ def resume_collaborators(monkeypatch, fake_conn, injector):
         AsyncMock(return_value=True),
     )
 
-    async def _mint_worker(_db, *, project_id, user_id):
+    async def _mint_worker(_db, *, project_id, user_id, job_id):
+        assert job_id == JOB_ID
         return RuntimeActorContext(
             caller_kind="worker",
             project_id=project_id,

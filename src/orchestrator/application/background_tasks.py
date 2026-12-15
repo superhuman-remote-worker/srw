@@ -42,6 +42,7 @@ from orchestrator.services import (
     container_provisioner as container_provisioner_module,
     cron_dispatcher,
     default_project_knowledge,
+    officer_storage,
     dispatch_watchdog,
     ide_session,
     ide_settings,
@@ -160,6 +161,7 @@ BACKGROUND_TASK_SHUTDOWN_ORDER: tuple[str, ...] = (
     "project_loop_sweeper",
     "stale_verification_sweeper",
     "session_wake_sweeper",
+    "officer_storage",
     "default_project_knowledge_backfill",
     "kb_reindex_sweeper",
     "knowledge_graph_orphan_sweep",
@@ -873,6 +875,14 @@ async def start_background_tasks(
             provision_repo=functools.partial(
                 workflows_composition.provision_cron_job_repo, resources
             ),
+            # An officer's wake check that hangs is cancelled by the pass in
+            # this loop (services.officer_loop), with the application's own
+            # job cancel.
+            cancel_job=lambda job_id, **guard: (
+                controls_composition.job_mutation_operations(resources).cancel(
+                    job_id, **guard
+                )
+            ),
         ),
     )
     # Safety-net for project self-improvement loops: recover any loop whose
@@ -935,6 +945,15 @@ async def start_background_tasks(
         ),
     )
 
+    tasks.start_leader_gated(
+        "officer_storage",
+        lambda stop: officer_storage.officer_storage_loop(
+            stop,
+            dependencies=projects_composition.project_provisioning_dependencies(
+                resources
+            ),
+        ),
+    )
     # Every approved user's default project has its knowledge vault (a bare
     # kb_write lands there): one pass per leadership tenure once the forge
     # answers, then the loop parks. Leader-gated so only one replica creates.

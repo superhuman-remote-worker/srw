@@ -25,9 +25,10 @@ from shared.orch_surface.workspace_choice import (
     workspace_field,
 )
 
-_ALL = frozenset({"mcp", "session", "officer"})
+_ALL = frozenset({"mcp", "session", "officer", "job"})
 _MCP = frozenset({"mcp"})
 _MCP_OFFICER = frozenset({"mcp", "officer"})
+_SUPERVISORS = _MCP_OFFICER | {"job"}
 _EXPLICIT_GATE = (
     "named explicitly by the caller configuration; lane defaults come from the "
     "descriptor caller-default policy (officer_supervision_surface E2)"
@@ -45,6 +46,7 @@ _SERVER_OWNED_OFFICER_CONTEXT_KEYS = frozenset(
     }
 )
 _SERVER_OWNED_CREATE_CONTEXT_KEYS = _SERVER_OWNED_OFFICER_CONTEXT_KEYS | {
+    "creator_job_id",
     "evidence_manifest",
     "pull_request",
     "required_deliverables",
@@ -84,7 +86,7 @@ async def approve_job(
     effect="external",
     group="job_control",
     plane="job_control",
-    caller_defaults=_MCP_OFFICER,
+    caller_defaults=_SUPERVISORS,
     grant="explicit",
     gate=_EXPLICIT_GATE,
 )
@@ -123,7 +125,7 @@ async def accept_job_diff(
     effect="external",
     group="job_control",
     plane="job_control",
-    caller_defaults=_MCP_OFFICER,
+    caller_defaults=_SUPERVISORS,
     grant="explicit",
     gate=_EXPLICIT_GATE,
 )
@@ -347,6 +349,8 @@ async def create_job(
     Returns:
         Created job details with ID
     """
+    if caller.kind == "job" and project_id and project_id != caller.lineage_project_id:
+        return "Refusing to create job outside the issuing job's project."
     offending = transport_key_paths(config_override)
     if offending:
         return (
@@ -401,13 +405,13 @@ async def create_job(
             kickoff_message=kickoff_message,
             config_override=config_override,
             context=merged_context,
-            parent_job_id=caller.parent_job_id,
+            parent_job_id=None if caller.kind == "job" else caller.parent_job_id,
             # An explicitly passed project wins over the hidden lineage
             # default (the pre-unification agent-lane create tool accepted it
             # too); the orchestrator validates membership server-side.
             project_id=project_id or caller.lineage_project_id,
             user_id=caller.user_id,
-            thread_id=caller.thread_id,
+            thread_id=None if caller.kind == "job" else caller.thread_id,
             priority=priority,
             required_deliverables=required_deliverables,
             ticket=ticket,
@@ -552,7 +556,7 @@ async def promote_job(
     plane="job_control",
     # Officer default per officer_supervision_surface §3.1: replying on a
     # worker's message thread is a bounded orchestrator action.
-    caller_defaults=_MCP_OFFICER,
+    caller_defaults=_SUPERVISORS,
     grant="explicit",
     gate=_EXPLICIT_GATE,
 )
@@ -778,7 +782,7 @@ async def acknowledge_job_message(
     effect="external",
     group="job_control",
     plane="job_control",
-    caller_defaults=_MCP_OFFICER,
+    caller_defaults=_SUPERVISORS,
     grant="explicit",
     gate=_EXPLICIT_GATE,
 )

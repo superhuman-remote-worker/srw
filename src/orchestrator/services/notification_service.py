@@ -1162,6 +1162,59 @@ class NotificationService:
             },
         )
 
+    async def record_officer_woken(
+        self, *, user_id: str, officer: str, automation_id: str, job_id: str
+    ) -> RecordResult:
+        """One inbox item per worker start, regardless of how it was triggered."""
+        return await self.record(
+            recipient_id=user_id,
+            category="officer_woken",
+            dedup_key=f"officer_woken:{job_id}",
+            subject=f"Officer {officer} started a job",
+            source_kind="job",
+            source_id=job_id,
+            action_params={"job_id": job_id},
+            payload={
+                "officer": officer,
+                "automation_id": automation_id,
+                "job_id": job_id,
+            },
+        )
+
+    async def record_officer_still_running(
+        self, *, user_id: str, officer: str, automation_id: str, job_id: str, hours: int
+    ) -> RecordResult:
+        # The job resolution probe considers a processing job settled. Keep
+        # the automation as the source so the deferred channels can run.
+        unit = "hour" if hours == 1 else "hours"
+        return await self.record(
+            recipient_id=user_id,
+            category="officer_still_running",
+            dedup_key=f"officer_still_running:{job_id}",
+            subject=f"Officer {officer} still has an unfinished job after {hours} {unit}",
+            body="The next wake check will wait until this job ends.",
+            source_kind="automation",
+            source_id=automation_id,
+            action_params={"job_id": job_id},
+            payload={"officer": officer, "job_id": job_id, "hours": hours},
+        )
+
+    async def record_officer_failing(
+        self, *, user_id: str, officer: str, automation_id: str, job_id: str
+    ) -> RecordResult:
+        """The third failed job identifies the streak even after further failures."""
+        return await self.record(
+            recipient_id=user_id,
+            category="officer_failing",
+            dedup_key=f"officer_failing:{job_id}",
+            subject=f"Three jobs in a row failed for officer {officer}",
+            body="Open the third failed job to review the error.",
+            source_kind="automation",
+            source_id=automation_id,
+            action_params={"job_id": job_id},
+            payload={"officer": officer, "job_id": job_id},
+        )
+
     async def record_automation_disabled(
         self,
         *,

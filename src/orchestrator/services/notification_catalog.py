@@ -301,6 +301,9 @@ CATEGORIES: dict[str, CategorySpec] = {
             "officer_question", "high", (ACTION_REPLY, ACTION_OPEN_CONFERENCE)
         ),
         CategorySpec("officer_runtime", "high", (ACTION_OPEN_CONFERENCE,)),
+        CategorySpec("officer_woken", "low", (ACTION_OPEN_JOB,), steps=()),
+        CategorySpec("officer_still_running", "normal", (ACTION_OPEN_JOB,)),
+        CategorySpec("officer_failing", "normal", (ACTION_OPEN_JOB,)),
         # A worker's message to its owner (blocking sends record as `high`).
         CategorySpec("agent_message", "normal", (ACTION_REPLY, ACTION_OPEN_JOB)),
         # A job launched from a session finished while the tab was closed.

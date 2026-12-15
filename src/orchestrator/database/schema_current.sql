@@ -27644,9 +27644,21 @@ CREATE TABLE public.automations (
     expert_id uuid,
     trigger_connector_id uuid,
     job_shape jsonb DEFAULT '{}'::jsonb NOT NULL,
+    officer text,
+    officer_role text,
+    officer_settings jsonb DEFAULT '{}'::jsonb NOT NULL,
+    officer_state jsonb DEFAULT '{}'::jsonb NOT NULL,
     CONSTRAINT automations_expert_source_check CHECK (((expert_id IS NULL) OR (expert = 'worker_base'::text))),
     CONSTRAINT automations_job_shape_object CHECK ((jsonb_typeof(job_shape) = 'object'::text)),
-    CONSTRAINT automations_trigger_type_check CHECK ((trigger_type = ANY (ARRAY['cron'::text, 'event'::text, 'live'::text]))),
+    CONSTRAINT automations_officer_has_project CHECK (((officer IS NULL) OR (project_id IS NOT NULL))),
+    CONSTRAINT automations_officer_name_check CHECK (((officer IS NULL) OR (officer ~ '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'::text))),
+    CONSTRAINT automations_officer_pair_check CHECK (((officer IS NULL) = (officer_role IS NULL))),
+    CONSTRAINT automations_officer_role_check CHECK (((officer_role IS NULL) OR (officer_role = ANY (ARRAY['wake'::text, 'worker'::text])))),
+    CONSTRAINT automations_officer_settings_object CHECK ((jsonb_typeof(officer_settings) = 'object'::text)),
+    CONSTRAINT automations_officer_state_object CHECK ((jsonb_typeof(officer_state) = 'object'::text)),
+    CONSTRAINT automations_officer_wake_is_cron CHECK (((officer_role IS DISTINCT FROM 'wake'::text) OR (trigger_type = 'cron'::text))),
+    CONSTRAINT automations_officer_worker_trigger CHECK (((officer_role IS DISTINCT FROM 'worker'::text) OR (trigger_type = ANY (ARRAY['manual'::text, 'cron'::text])))),
+    CONSTRAINT automations_trigger_type_check CHECK ((trigger_type = ANY (ARRAY['cron'::text, 'event'::text, 'live'::text, 'manual'::text]))),
     CONSTRAINT cron_trigger_has_expr CHECK (((trigger_type <> 'cron'::text) OR (cron_expr IS NOT NULL))),
     CONSTRAINT event_trigger_has_filter CHECK (((trigger_type <> 'event'::text) OR (event_filter IS NOT NULL))),
     CONSTRAINT live_trigger_has_connector CHECK (((trigger_type <> 'live'::text) OR (trigger_connector_id IS NOT NULL)))
@@ -27707,6 +27719,34 @@ COMMENT ON COLUMN public.automations.last_dispatched_at IS 'Wall-clock time the 
 --
 
 COMMENT ON COLUMN public.automations.expert_id IS 'Pinned DB-backed worker expert. NULL means `expert` is a bundled config name, or worker_base should resolve the owner''s effective default at fire time.';
+
+
+--
+-- Name: COLUMN automations.officer; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.automations.officer IS 'The name of the officer this automation is one half of, unique in its project; NULL for an ordinary automation.';
+
+
+--
+-- Name: COLUMN automations.officer_role; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.automations.officer_role IS 'Which half: ''wake'' (the scheduled check) or ''worker''. NULL for an ordinary automation.';
+
+
+--
+-- Name: COLUMN automations.officer_settings; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.automations.officer_settings IS 'The officer''s own settings (its notices). Kept on the worker row.';
+
+
+--
+-- Name: COLUMN automations.officer_state; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.automations.officer_state IS 'What the officer loop keeps: on the wake row the last wake job it read, on the worker row a trigger from outside that waits for the running job to end.';
 
 
 --
@@ -29683,6 +29723,9 @@ CREATE TABLE public.jobs (
     harness_image text,
     title text,
     network_tier text,
+    automation_id uuid,
+    officer_role text,
+    creator_job_id uuid,
     CONSTRAINT jobs_diff_status_check CHECK (((diff_status IS NULL) OR (diff_status = ANY (ARRAY['pending'::text, 'accepted'::text, 'rejected'::text])))),
     CONSTRAINT jobs_runner_kind_check CHECK ((runner_kind = ANY (ARRAY['user'::text, 'lifecycle'::text, 'service'::text]))),
     CONSTRAINT jobs_wake_delivery_claim_attempt_check CHECK (((wake_delivery_claim_attempt IS NULL) OR (wake_delivery_claim_attempt >= 0))),
@@ -29808,6 +29851,27 @@ COMMENT ON COLUMN public.jobs.title IS 'Display name a person gave the job after
 --
 
 COMMENT ON COLUMN public.jobs.network_tier IS 'Network of the job''s workspace (no-internet, internet-only or home-allowed): the value admission resolved for the job, written once in the INSERT that creates it. NULL only for jobs admitted before this column existed; those follow the project''s network and then the installation''s default.';
+
+
+--
+-- Name: COLUMN jobs.automation_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.jobs.automation_id IS 'The automation that fired this job; NULL for every other job. Written only by the server when an automation fires.';
+
+
+--
+-- Name: COLUMN jobs.officer_role; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.jobs.officer_role IS 'Set when the firing automation is one half of an officer: ''wake'' or ''worker''. Written only by the server; app-validated.';
+
+
+--
+-- Name: COLUMN jobs.creator_job_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.jobs.creator_job_id IS 'Independent root work started by this job. Never a subjob or cancellation edge.';
 
 
 --
@@ -31053,6 +31117,47 @@ CREATE TABLE public.officer_floor_wake_episodes (
 --
 
 COMMENT ON TABLE public.officer_floor_wake_episodes IS 'BP-10 durable backlog-floor wake policy outcomes. Policy debounce starts at last_queued_at; transient retry timing is next_retry_at.';
+
+
+--
+-- Name: officer_job_grants; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.officer_job_grants (
+    job_id uuid NOT NULL,
+    grant_id uuid NOT NULL,
+    lease_token bigint
+);
+
+
+--
+-- Name: officer_memories; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.officer_memories (
+    worker_id uuid NOT NULL,
+    content text DEFAULT ''::text NOT NULL,
+    blob_sha text,
+    commit_sha text,
+    repository_id uuid,
+    branch text,
+    last_writer text,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: officer_memory_tasks; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.officer_memory_tasks (
+    id uuid NOT NULL,
+    project_id uuid NOT NULL,
+    repository_id uuid,
+    branch text,
+    retry_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT officer_memory_task_target CHECK ((((repository_id IS NULL) AND (branch IS NULL) AND (id = project_id)) OR ((repository_id IS NOT NULL) AND (branch IS NOT NULL) AND (id <> project_id))))
+);
 
 
 --
@@ -36992,6 +37097,38 @@ ALTER TABLE ONLY public.officer_floor_wake_episodes
 
 
 --
+-- Name: officer_job_grants officer_job_grants_grant_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.officer_job_grants
+    ADD CONSTRAINT officer_job_grants_grant_id_key UNIQUE (grant_id);
+
+
+--
+-- Name: officer_job_grants officer_job_grants_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.officer_job_grants
+    ADD CONSTRAINT officer_job_grants_pkey PRIMARY KEY (job_id);
+
+
+--
+-- Name: officer_memories officer_memories_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.officer_memories
+    ADD CONSTRAINT officer_memories_pkey PRIMARY KEY (worker_id);
+
+
+--
+-- Name: officer_memory_tasks officer_memory_tasks_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.officer_memory_tasks
+    ADD CONSTRAINT officer_memory_tasks_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: officer_ticket_claims officer_ticket_claim_delete_outcome_kind; Type: CHECK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -39926,6 +40063,13 @@ CREATE INDEX idx_jobs_assigned_agent ON public.jobs USING btree (assigned_agent_
 
 
 --
+-- Name: idx_jobs_automation_created; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_jobs_automation_created ON public.jobs USING btree (automation_id, created_at DESC) WHERE (automation_id IS NOT NULL);
+
+
+--
 -- Name: idx_jobs_config_name; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -41367,6 +41511,13 @@ CREATE UNIQUE INDEX uq_automations_live_primary ON public.automations USING btre
 
 
 --
+-- Name: uq_automations_officer_role; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_automations_officer_role ON public.automations USING btree (project_id, officer, officer_role) WHERE (officer IS NOT NULL);
+
+
+--
 -- Name: uq_canvases_origin_generation; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -41511,6 +41662,13 @@ CREATE UNIQUE INDEX uq_grants_scope_key ON public.capability_grants USING btree 
 --
 
 CREATE UNIQUE INDEX uq_jobs_active_ticket_claim ON public.jobs USING btree (project_id, ((context ->> 'ticket_note_id'::text))) WHERE ((context ? 'ticket_note_id'::text) AND ((status)::text <> ALL ((ARRAY['completed'::character varying, 'failed'::character varying, 'cancelled'::character varying])::text[])));
+
+
+--
+-- Name: uq_jobs_unfinished_officer_worker; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_jobs_unfinished_officer_worker ON public.jobs USING btree (automation_id) WHERE ((officer_role = 'worker'::text) AND ((status)::text = ANY ((ARRAY['created'::character varying, 'processing'::character varying, 'paused'::character varying, 'reviewing'::character varying, 'waiting'::character varying, 'waiting_for_reply'::character varying])::text[])));
 
 
 --
@@ -45296,6 +45454,46 @@ ALTER TABLE ONLY public.officer_floor_wake_episodes
 
 ALTER TABLE ONLY public.officer_floor_wake_episodes
     ADD CONSTRAINT officer_floor_wake_episodes_wake_event_id_fkey FOREIGN KEY (wake_event_id) REFERENCES public.session_wake_events(id) ON DELETE SET NULL;
+
+
+--
+-- Name: officer_job_grants officer_job_grants_grant_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.officer_job_grants
+    ADD CONSTRAINT officer_job_grants_grant_id_fkey FOREIGN KEY (grant_id) REFERENCES public.runtime_actor_grants(id) ON DELETE CASCADE;
+
+
+--
+-- Name: officer_job_grants officer_job_grants_job_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.officer_job_grants
+    ADD CONSTRAINT officer_job_grants_job_id_fkey FOREIGN KEY (job_id) REFERENCES public.jobs(id) ON DELETE CASCADE;
+
+
+--
+-- Name: officer_memories officer_memories_worker_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.officer_memories
+    ADD CONSTRAINT officer_memories_worker_id_fkey FOREIGN KEY (worker_id) REFERENCES public.automations(id) ON DELETE CASCADE;
+
+
+--
+-- Name: officer_memory_tasks officer_memory_tasks_project_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.officer_memory_tasks
+    ADD CONSTRAINT officer_memory_tasks_project_id_fkey FOREIGN KEY (project_id) REFERENCES public.projects(id) ON DELETE CASCADE;
+
+
+--
+-- Name: officer_memory_tasks officer_memory_tasks_repository_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.officer_memory_tasks
+    ADD CONSTRAINT officer_memory_tasks_repository_id_fkey FOREIGN KEY (repository_id) REFERENCES public.project_repositories(id) ON DELETE CASCADE;
 
 
 --

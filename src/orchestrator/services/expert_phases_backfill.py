@@ -62,7 +62,12 @@ _MARKER_ACTOR = "startup:phases-backfill"
 #: Bundled experts this release ships without ``phases``. Their copies in the
 #: shared catalogue are not marked: they follow the default, as on a fresh
 #: installation.
-SHIPPED_WITHOUT_PHASES: tuple[str, ...] = ("general-worker", "engineer", "writer")
+SHIPPED_WITHOUT_PHASES: tuple[str, ...] = (
+    "general-worker",
+    "engineer",
+    "writer",
+    "centurion-wake",
+)
 
 _CANDIDATES = """
 SELECT id FROM srw_resources

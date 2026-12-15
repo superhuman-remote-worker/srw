@@ -7,6 +7,7 @@ import base64
 import functools
 import inspect
 from typing import Any, Awaitable, Callable, Literal
+from uuid import UUID
 
 from shared.orch_surface.client import AsyncCockpitClient
 from shared.permission_modes import TOOL_EFFECTS
@@ -20,7 +21,7 @@ JobGroup = Literal["job_control", "job_inspection"]
 #: material (job_evidence), and the object plane (job_workspace) which the
 #: background officer never receives by default.
 JobPlane = Literal["job_control", "job_observability", "job_evidence", "job_workspace"]
-CallerKind = Literal["mcp", "session", "officer"]
+CallerKind = Literal["mcp", "session", "officer", "job"]
 GrantKind = Literal["explicit"]
 
 
@@ -87,6 +88,27 @@ class CallerCtx:
         if len(projects) == 1:
             return f"project:{projects[0]}"
         return None
+
+    @property
+    def job_project(self) -> str | None:
+        """One project, agreed by the verified runtime identity and the tool context."""
+        actor = self.runtime_actor
+        try:
+            project = str(UUID(str(actor.project_id))) if actor else None
+        except ValueError:
+            project = None
+        if (
+            not project
+            or not actor
+            or actor.caller_kind != "worker"
+            or not actor.user_id
+            or self.user_id != actor.user_id
+            or not actor.access_credential
+            or self.project_scope != f"project:{project}"
+            or self.lineage_project_id != project
+        ):
+            return None
+        return project
 
     @property
     def scope_header(self) -> str | None:
@@ -240,6 +262,8 @@ def make_bound_handler(
         #   server fences every read/write to the commissioned project. A
         #   missing or multiple project binding is an attach error, not an
         #   unscoped fleet view — fail closed before any request is sent.
+        if caller.kind == "job" and not caller.job_project:
+            return "Job project binding error: a current worker identity and one matching project are required."
         if caller.kind == "officer" and caller.project_scope is None:
             bound = len(tuple(p for p in caller.project_ids if p))
             return (
@@ -248,11 +272,15 @@ def make_bound_handler(
                 "required for scoped supervision reads. Re-attach the officer "
                 "post to a single project."
             )
-        if caller.kind == "officer":
+        if caller.kind in ("job", "officer"):
             refreshed, reason = await client.ensure_runtime_actor(caller.runtime_actor)
             if not refreshed:
-                return f"Officer runtime authorization failed: {reason}"
-        scope = caller.scope_header if caller.kind in ("mcp", "officer") else None
+                return (
+                    f"{caller.kind.capitalize()} runtime authorization failed: {reason}"
+                )
+        scope = (
+            caller.scope_header if caller.kind in ("mcp", "officer", "job") else None
+        )
         with client.invocation_scope(
             user_id=caller.user_id,
             scope=scope,

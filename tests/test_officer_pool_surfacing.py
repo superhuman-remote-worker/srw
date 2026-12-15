@@ -570,7 +570,7 @@ class TestBacklogDoctrineMatchesTheMachinery:
     def _doctrine(self):
         from pathlib import Path
 
-        text = Path("config/experts/centurion/persona.txt").read_text()
+        text = Path("config/experts/centurion/legacy_persona.txt").read_text()
         assert "<backlog_doctrine>" in text, "backlog doctrine block is missing"
         return text.split("<backlog_doctrine>")[1].split("</backlog_doctrine>")[0]
 

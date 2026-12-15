@@ -149,6 +149,7 @@ class JobAdmissionCreationInputs:
     # INSERT's transaction decides the network (PostgresDB.create_job).
     requested_network_tier: str | None = None
     caller_is_admin: bool = False
+    creator_grant_id: str | None = None
 
 
 async def create_admitted_job(
@@ -223,6 +224,9 @@ async def create_admitted_job(
         ),
         "delivery_contract": inputs.delivery_contract,
     }
+    if inputs.creator_grant_id:
+        create_kwargs["creator_grant_id"] = inputs.creator_grant_id
+        create_kwargs["origin"] = "job"  # refined from the locked creator at INSERT
     if inputs.workspace_selection is not None:
         create_kwargs["workspace_selection"] = inputs.workspace_selection
     if inputs.requested_network_tier is not None:

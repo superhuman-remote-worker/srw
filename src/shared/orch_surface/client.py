@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 import functools
 import os
+import re
 import ssl
 from types import MappingProxyType
 from typing import Any, Iterator, Literal, Mapping
@@ -3330,6 +3331,32 @@ class AsyncCockpitClient:
     async def list_officers(self) -> dict[str, Any]:
         """Every post the caller can see, vacant ones included."""
         resp = await self._client.get("/api/officers")
+        resp.raise_for_status()
+        return resp.json()
+
+    async def list_project_officers(self, project_id: str) -> list[dict[str, Any]]:
+        resp = await self._client.get(f"/api/projects/{UUID(project_id)}/officers")
+        resp.raise_for_status()
+        return resp.json()
+
+    @staticmethod
+    def _officer_path(project_id: str, name: str) -> str:
+        if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", name):
+            raise ValueError("Invalid officer name")
+        return f"/api/projects/{UUID(project_id)}/officers/{name}"
+
+    async def get_officer(self, project_id: str, name: str) -> dict[str, Any]:
+        resp = await self._client.get(self._officer_path(project_id, name))
+        resp.raise_for_status()
+        return resp.json()
+
+    async def set_officer_hold(
+        self, project_id: str, name: str, *, held: bool
+    ) -> dict[str, Any]:
+        action = "hold" if held else "release"
+        resp = await self._mutation_request(
+            "POST", f"{self._officer_path(project_id, name)}/{action}"
+        )
         resp.raise_for_status()
         return resp.json()
 

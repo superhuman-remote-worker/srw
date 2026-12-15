@@ -828,6 +828,8 @@ async def _assemble_claim_bundle(
         # any stale copied/persisted host in this in-memory bundle only.
         workspace_owner = stateless_worker_workspace_owner(job)
         attested_job = dict(job)
+        # Only the claim handler supplies this fence, never the job context.
+        attested_job["_worker_job_lease"] = lease_token
         raw_context = job.get("context") or {}
         if isinstance(raw_context, str):
             try:

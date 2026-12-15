@@ -80,6 +80,7 @@ async def record_completion_decision(request: Request, job_id: str) -> dict[str,
         deliverables=body.get("deliverables") or [],
         confidence=confidence,
         notes=body.get("notes"),
+        outcome=body.get("outcome"),
         dependencies=dependencies.workflow,
     )
 

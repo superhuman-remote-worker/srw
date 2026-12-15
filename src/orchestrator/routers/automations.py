@@ -20,14 +20,27 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, Callable, Literal
 
 import asyncpg
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 
-from orchestrator.security.access import PROJECT_ARCHIVED_DETAIL, require_project_member
+from orchestrator.database.repositories import officers as officers_store
+from orchestrator.security.access import (
+    PROJECT_ARCHIVED_DETAIL,
+    require_project_member,
+    mcp_scope_project_id,
+)
 from orchestrator.security.auth import require_approved_user
+from orchestrator.services import manifest_officers, officer_loop
+from orchestrator.services.automation_templates import (
+    NETWORK_TIER_KEY,
+    check_job_shape as _check_job_shape,
+    check_phases as _check_phases,
+)
 from orchestrator.services.automations import (
     classify_fire_error,
     create_job_from_automation,
@@ -46,7 +59,6 @@ from orchestrator.services.config_overrides import (
 from orchestrator.services.default_experts import ExpertSelectionError
 from orchestrator.services.session_tool_policy import with_validated_tool_overrides
 from orchestrator.services.workspace_defaults_resolution import check_network_choice
-from shared.job_phases import PHASES_KEY, normalize_phases
 from shared.network_tiers import NetworkTier
 from shared.runtime.core.loader import canonical_config_name
 
@@ -87,7 +99,12 @@ class AutomationJobShape(BaseModel):
     """The job shape an automation fires with beyond its expert and prompt:
     its connectors by alias (``execution.connectors``, as a job request names
     them) and its workspace. A missing ``workspace`` key is the default; an
-    explicit ``null`` is no workspace (the job request's tri-state)."""
+    explicit ``null`` is no workspace (the job request's tri-state).
+
+    Every trigger type takes one. Connectors named here are the job's whole
+    selection, as on a job request; an automation without ``execution``
+    fires with its owner's defaults.
+    """
 
     model_config = {"extra": "forbid"}
 
@@ -130,14 +147,16 @@ class AutomationJobShape(BaseModel):
 class AutomationCreate(BaseModel):
     """Request body for ``POST /api/automations``.
 
-    ``trigger_type`` is ``cron`` (a schedule; ``cron_expr`` required) or
+    ``trigger_type`` is ``cron`` (a schedule; ``cron_expr`` required),
+    ``manual`` (no schedule: it runs when someone, or the officer loop, starts
+    it) or
     ``live`` (an incoming live session on the ``primary_connector``, an
     alias in ``job_shape.execution.connectors``).
     """
 
     name: str = Field(..., min_length=1, max_length=200)
     description: str | None = Field(None, max_length=2000)
-    trigger_type: Literal["cron", "live"] = "cron"
+    trigger_type: Literal["cron", "live", "manual"] = "cron"
     cron_expr: str | None = Field(None, min_length=1, max_length=200)
     timezone: str = Field("UTC", max_length=64)
     catchup_window_seconds: int = Field(86400, ge=0, le=7 * 86400)
@@ -167,16 +186,34 @@ class AutomationCreate(BaseModel):
     )
 
 
+class AutomationRunNow(BaseModel):
+    """Optional request body for ``POST /api/automations/{id}/run-now``.
+
+    ``prompt`` replaces the automation's stored prompt for this one job. The
+    caller writes the whole text; nothing is filled in. The stored prompt is
+    not changed.
+    """
+
+    model_config = {"extra": "forbid"}
+
+    prompt: str | None = Field(None, min_length=1)
+
+
 class AutomationUpdate(BaseModel):
     """Request body for ``PATCH /api/automations/{id}``.
 
     All fields optional. Server recomputes ``next_run_at`` when
     ``cron_expr`` / ``timezone`` / ``enabled`` changes so a pause-then-resume
     or a cron edit lands atomically.
+
+    ``trigger_type`` switches an automation between a schedule (``cron``,
+    with ``cron_expr`` in the same request) and running on demand
+    (``manual``, which drops the schedule). A live automation stays live.
     """
 
     name: str | None = Field(None, min_length=1, max_length=200)
     description: str | None = Field(None, max_length=2000)
+    trigger_type: Literal["cron", "manual"] | None = None
     cron_expr: str | None = Field(None, min_length=1, max_length=200)
     timezone: str | None = Field(None, max_length=64)
     catchup_window_seconds: int | None = Field(None, ge=0, le=7 * 86400)
@@ -195,11 +232,6 @@ class AutomationUpdate(BaseModel):
     job_shape: AutomationJobShape | None = None
     #: An explicit null clears the choice: the jobs get the project's default.
     network_tier: NetworkTier | None = None
-
-
-#: Where an automation keeps its jobs' network: in its job shape, which is
-#: what its fires are built from, for every trigger type.
-NETWORK_TIER_KEY = "network_tier"
 
 
 # ---------------------------------------------------------------------------
@@ -223,7 +255,8 @@ async def _resolve_automation_or_404(
     existence to non-members) and 403 on access denied.
     """
     row = await db.get_automation(automation_id)
-    if row is None:
+    scope = mcp_scope_project_id(caller)
+    if row is None or (scope is not None and str(scope) != str(row.get("project_id"))):
         raise HTTPException(status_code=404, detail="Automation not found")
 
     if caller.get("is_admin"):
@@ -239,30 +272,23 @@ async def _resolve_automation_or_404(
     raise HTTPException(status_code=404, detail="Automation not found")
 
 
-def _check_phases(override: dict[str, Any] | None, *, live: bool) -> None:
-    """Check whether an automation's jobs plan in phases (``phases`` in its
-    ``config_override``): true or false, and never false on a live automation,
-    whose jobs start inside a live session. The value is stored normalized, so
-    a fire never meets a value admission would refuse; a null value is dropped,
-    so the automation's jobs follow their expert."""
-    if not override or PHASES_KEY not in override:
+#: Deleting one half of an officer through this door.
+OFFICER_HALF_DELETE = (
+    "This automation is one half of the officer {name!r}. Remove the officer "
+    "instead: DELETE /api/projects/{project}/officers/{name}."
+)
+
+
+async def _officer_row_bar(
+    request: Request, db: Any, row: dict[str, Any], caller: dict[str, Any]
+) -> None:
+    """An officer's two rows are changed by the project's owner or an
+    administrator, here as on the officer's own routes
+    (``routers.project_officers``); otherwise this door would be a way round
+    that one. An ordinary automation keeps the editor rule."""
+    if not row.get("officer") or caller.get("is_admin"):
         return
-    if override[PHASES_KEY] in (None, ""):
-        # Null means "what the expert says". Stored, it would delete the
-        # expert's own value when the job's configuration is merged.
-        del override[PHASES_KEY]
-        return
-    try:
-        phases = normalize_phases(override[PHASES_KEY])
-    except ValueError as exc:
-        raise HTTPException(422, f"config_override.{exc}") from None
-    if live and not phases:
-        raise HTTPException(
-            422,
-            "A live automation starts its jobs inside a live session, and such "
-            "a job always plans in phases. Remove phases or set it to true.",
-        )
-    override[PHASES_KEY] = phases
+    await require_project_member(request, db, str(row["project_id"]), min_role="owner")
 
 
 LIVE_TAKEN = "live_connector_taken"
@@ -355,25 +381,29 @@ async def create_automation(
     *,
     dependencies: AutomationsDependencies = Depends(get_automations_dependencies),
 ) -> dict[str, Any]:
-    """Create a new automation (cron-only in v0).
+    """Create a new automation: scheduled (``cron``), fired by a live session
+    on its connector (``live``), or run on demand (``manual``).
 
     The caller becomes ``owner_id``. If ``project_id`` is set the caller
-    must be at least an editor of that project. ``next_run_at`` is seeded
-    here from the cron expression so the first dispatcher tick after
-    create can fire it without an extra round-trip.
+    must be at least an editor of that project. For a scheduled automation
+    ``next_run_at`` is seeded here from the cron expression so the first
+    dispatcher tick after create can fire it without an extra round-trip.
     """
     caller = await require_approved_user(request, dependencies.store)
     live = body.trigger_type == "live"
+    scheduled = body.trigger_type == "cron"
     if live and body.cron_expr is not None:
         raise HTTPException(
             422, "A live automation fires on an incoming session; it has no cron_expr"
         )
-    if not live and body.cron_expr is None:
+    if body.trigger_type == "manual" and body.cron_expr is not None:
+        raise HTTPException(422, "An automation that runs on demand has no cron_expr")
+    if scheduled and body.cron_expr is None:
         raise HTTPException(422, "A scheduled automation needs a cron_expr")
 
     # Boundary validation — surface bad cron / tz as 400s rather than 500s
     try:
-        if not live:
+        if scheduled:
             validate_cron_expr(body.cron_expr)
         validate_timezone(body.timezone)
     except ValueError as exc:
@@ -431,11 +461,18 @@ async def create_automation(
         )
         if body.enabled:
             await _refuse_second_live(dependencies.store, trigger_connector_id)
-    elif body.primary_connector is not None or body.job_shape is not None:
-        # A scheduled fire attaches its owner's connector defaults
-        # (services/automations.py); a shape it would ignore is refused.
+    elif body.primary_connector is not None:
         raise HTTPException(
-            422, "primary_connector and job_shape belong to a live automation"
+            422,
+            "primary_connector belongs to a live automation (the line it answers)",
+        )
+    else:
+        await _check_job_shape(
+            dependencies.store,
+            owner_id=str(caller["id"]),
+            project_id=body.project_id,
+            shape=shape,
+            config_override=validated_override,
         )
     if body.network_tier is not None:
         await check_network_choice(
@@ -448,7 +485,7 @@ async def create_automation(
 
     next_run = (
         compute_initial_next_run(body.cron_expr, body.timezone)
-        if body.enabled and not live
+        if body.enabled and scheduled
         else None
     )
 
@@ -498,6 +535,11 @@ async def list_automations(
     """
     caller = await require_approved_user(request, dependencies.store)
 
+    scope = mcp_scope_project_id(caller)
+    if scope is not None:
+        if project_id is not None and project_id != str(scope):
+            raise HTTPException(403, "This request is bound to a different project.")
+        project_id = str(scope)
     if project_id is not None:
         # Membership check enforces visibility for cross-owner project view.
         await require_project_member(
@@ -537,6 +579,7 @@ async def update_automation(
     row = await _resolve_automation_or_404(
         dependencies.store, automation_id, caller, request, min_project_role="editor"
     )
+    await _officer_row_bar(request, dependencies.store, row, caller)
 
     fields = body.model_dump(exclude_unset=True)
     if not fields:
@@ -546,9 +589,30 @@ async def update_automation(
         raise HTTPException(
             422, "A live automation fires on an incoming session; it has no schedule"
         )
-    if not live and {"primary_connector", "job_shape"} & set(fields):
+    # A schedule can be given or taken away; a live automation stays live.
+    trigger_after = fields.pop("trigger_type", None) or row.get("trigger_type")
+    trigger_changed = trigger_after != row.get("trigger_type")
+    if trigger_changed and live:
         raise HTTPException(
-            422, "primary_connector and job_shape belong to a live automation"
+            422, "A live automation cannot become a scheduled or on-demand one"
+        )
+    scheduled = trigger_after == "cron"
+    if trigger_after == "manual" and (
+        {"cron_expr", "catchup_window_seconds"} & set(fields)
+    ):
+        raise HTTPException(422, "An automation that runs on demand has no schedule")
+    if trigger_changed and scheduled and not fields.get("cron_expr"):
+        raise HTTPException(422, "A scheduled automation needs cron_expr")
+    if trigger_changed and not scheduled and row.get("officer_role") == "wake":
+        raise HTTPException(422, "An officer's wake check runs on a schedule")
+    if trigger_changed:
+        fields["trigger_type"] = trigger_after
+        if not scheduled:
+            fields["cron_expr"] = None
+    if not live and "primary_connector" in fields:
+        raise HTTPException(
+            422,
+            "primary_connector belongs to a live automation (the line it answers)",
         )
     trigger_connector_id = (
         str(row["trigger_connector_id"]) if row.get("trigger_connector_id") else None
@@ -589,6 +653,14 @@ async def update_automation(
                 shape=shape,
             )
             fields["trigger_connector_id"] = trigger_connector_id
+    if not live and ({"job_shape", "config_override"} & set(fields)):
+        await _check_job_shape(
+            dependencies.store,
+            owner_id=str(row["owner_id"]),
+            project_id=str(row["project_id"]) if row.get("project_id") else None,
+            shape=fields.get("job_shape", dict(row.get("job_shape") or {})),
+            config_override=fields.get("config_override", row.get("config_override")),
+        )
     if "job_shape" in fields:
         fields["job_shape"].pop(NETWORK_TIER_KEY, None)
         if network_tier is not None:
@@ -605,7 +677,7 @@ async def update_automation(
             fields["config_override"]
         )
 
-    if "cron_expr" in fields:
+    if fields.get("cron_expr") is not None:
         try:
             validate_cron_expr(fields["cron_expr"])
         except ValueError as exc:
@@ -642,7 +714,9 @@ async def update_automation(
     # Recompute next_run_at when the schedule shape or enable state changes.
     # Pull the effective post-patch values from `fields` falling back to row.
     # A live automation has no schedule: it fires on its connector's sessions.
-    schedule_changed = bool({"cron_expr", "timezone", "enabled"} & set(fields))
+    schedule_changed = trigger_changed or bool(
+        {"cron_expr", "timezone", "enabled"} & set(fields)
+    )
     if live:
         if fields.get("enabled", row["enabled"]) and trigger_connector_id:
             await _refuse_second_live(
@@ -656,7 +730,10 @@ async def update_automation(
             )
             or row
         )
-    if schedule_changed:
+    if schedule_changed and not scheduled:
+        # Nothing to plan: it runs when it is started.
+        fields["next_run_at"] = None
+    elif schedule_changed:
         enabled_after = fields.get("enabled", row["enabled"])
         if enabled_after:
             cron_after = fields.get("cron_expr", row["cron_expr"])
@@ -665,7 +742,9 @@ async def update_automation(
         else:
             fields["next_run_at"] = None
 
-    updated = await dependencies.store.update_automation(automation_id, **fields)
+    updated = await manifest_officers.edit_automation(
+        dependencies.store, row, automation_id, **fields
+    )
     return updated or row
 
 
@@ -682,9 +761,17 @@ async def delete_automation(
     ``jobs.context['automation_id']`` becomes orphaned, intentional.
     """
     caller = await require_approved_user(request, dependencies.store)
-    await _resolve_automation_or_404(
+    row = await _resolve_automation_or_404(
         dependencies.store, automation_id, caller, request, min_project_role="editor"
     )
+    if row.get("officer"):
+        # An officer is both automations or neither.
+        raise HTTPException(
+            status_code=409,
+            detail=OFFICER_HALF_DELETE.format(
+                name=row["officer"], project=row.get("project_id")
+            ),
+        )
     await dependencies.store.delete_automation(automation_id)
 
 
@@ -693,33 +780,41 @@ async def delete_automation(
 # ---------------------------------------------------------------------------
 
 
-@router.post("/{automation_id}/run-now")
-async def run_now(
-    request: Request,
+async def _fire_automation_now(
+    store: Any,
     automation_id: str,
+    row: dict[str, Any],
+    fire_context: dict[str, Any],
     *,
-    dependencies: AutomationsDependencies = Depends(get_automations_dependencies),
+    conn: Any = None,
 ) -> dict[str, Any]:
-    """Fire the automation immediately, regardless of schedule.
-
-    Does NOT touch ``next_run_at`` — the next scheduled fire still happens
-    on time. Useful for "test this thing I just edited" and for the
-    cockpit's Run-now button.
-    """
-    from orchestrator.services.job_provisioning import provision_job_repo
-
-    caller = await require_approved_user(request, dependencies.store)
-    row = await _resolve_automation_or_404(
-        dependencies.store, automation_id, caller, request, min_project_role="editor"
+    """Count, create and record one run by hand. Raises the HTTP answer when
+    nothing is created. With ``conn`` all three are part of the caller's
+    transaction (an officer's wake check, whose row the caller holds)."""
+    in_transaction: dict[str, Any] = {"conn": conn} if conn is not None else {}
+    # The daily limit is one rule for every way an automation fires. The run
+    # is counted before its job exists, as a live session is; a switched-off
+    # automation still runs here, because Run now is how a person tries one.
+    counted = await store.count_automation_fire(
+        automation_id, require_enabled=False, **in_transaction
     )
-    if row.get("trigger_type") == "live":
+    if counted == "missing":
+        raise HTTPException(status_code=404, detail="Automation not found")
+    if counted != "counted":
         raise HTTPException(
-            409, "A live automation fires on an incoming session on its connector"
+            status_code=409,
+            detail=RUN_NOW_AT_DAILY_LIMIT.format(
+                limit=int(row.get("max_fires_per_day") or 0)
+            ),
         )
 
     try:
         job = await create_job_from_automation(
-            dependencies.store, row, trigger_kind="manual"
+            store,
+            row,
+            trigger_kind="manual",
+            extra_context=fire_context,
+            **in_transaction,
         )
     except HTTPException:
         # A workspace refusal or a selection race answers for itself.
@@ -740,6 +835,188 @@ async def run_now(
         # caller, and an owner clicking a button that silently does nothing
         # is worse than a 409 naming the one lever that fixes it.
         raise HTTPException(status_code=409, detail=PROJECT_ARCHIVED_DETAIL)
+
+    if conn is not None:
+        # One transaction with the job: both are kept, or neither.
+        await store.record_automation_fire(
+            automation_id, job_id=str(job["id"]), conn=conn
+        )
+        return job
+    # The row shows this job as the automation's last one. Best-effort: the
+    # job exists either way.
+    try:
+        await store.record_automation_fire(automation_id, job_id=str(job["id"]))
+    except Exception:
+        logger.exception(
+            "run-now: recording the fire failed for automation %s (non-fatal)",
+            automation_id,
+        )
+    return job
+
+
+#: Run now on a held officer. Holding an officer pauses both automations;
+#: unlike an ordinary automation, a paused half does not run by hand.
+OFFICER_ON_HOLD = (
+    "The officer is on hold. Release it (resume its automations) to run it."
+)
+#: A second run asked for while one already waits behind the running job.
+OFFICER_TRIGGER_ALREADY_WAITING = (
+    "A run of this officer's worker is already waiting for the running job "
+    "to end. Try again when it has started."
+)
+
+
+async def _fire_officer_automation_now(
+    store: Any,
+    automation_id: str,
+    *,
+    prompt: str | None,
+    fire_context: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Run now on one half of an officer, under the officer's rules.
+
+    The worker starts through ``officer_loop.start_officer_worker``. While a
+    worker job is unfinished the request is kept as the one waiting run and
+    None is returned (202); a second one is refused. A wake check runs only
+    when the rule for a due wake check lets it, so a click cannot run a
+    check beside the worker. Returns the created job, or raises the answer.
+    """
+    async with store.acquire() as conn:
+        async with conn.transaction():
+            row = await officers_store.lock_automation(conn, automation_id)
+            if row is None or not row.get("officer_role"):
+                raise HTTPException(status_code=404, detail="Automation not found")
+            if not row.get("enabled"):
+                raise HTTPException(status_code=409, detail=OFFICER_ON_HOLD)
+            if row["officer_role"] == officer_loop.ROLE_WAKE:
+                skipped = await officer_loop.wake_check_may_fire(conn, row)
+                if skipped is not None:
+                    raise HTTPException(status_code=409, detail=skipped)
+                if prompt is not None:
+                    row = {**row, "prompt": prompt}
+                return await _fire_automation_now(
+                    store, automation_id, row, fire_context, conn=conn
+                )
+
+            # The worker may have finished since a prompt was accepted. The
+            # queued run keeps its place until the scheduler consumes it.
+            state = officers_store.officer_state(row)
+            if state.get(officers_store.STATE_WAITING_TRIGGER):
+                raise HTTPException(
+                    status_code=409, detail=OFFICER_TRIGGER_ALREADY_WAITING
+                )
+            try:
+                result = await officer_loop.start_officer_worker(
+                    store,
+                    conn,
+                    row,
+                    trigger_kind="manual",
+                    prompt=prompt,
+                    fired_by=fire_context.get("automation_fired_by"),
+                )
+            except HTTPException:
+                raise
+            except Exception as exc:
+                kind, reason = classify_fire_error(exc)
+                if kind == "retry" and reason:
+                    raise HTTPException(status_code=409, detail=reason) from exc
+                raise
+            if result.refusal == officer_loop.REFUSED_UNFINISHED:
+                await officers_store.set_waiting_trigger(
+                    conn,
+                    automation_id,
+                    {
+                        "prompt": prompt,
+                        "fired_by": fire_context.get("automation_fired_by"),
+                        "at": datetime.now(timezone.utc).isoformat(),
+                    },
+                )
+                return None
+            if result.refusal == officer_loop.REFUSED_AT_CAP:
+                raise HTTPException(
+                    status_code=409,
+                    detail=RUN_NOW_AT_DAILY_LIMIT.format(
+                        limit=int(row.get("max_fires_per_day") or 0)
+                    ),
+                )
+            if result.refusal == officer_loop.REFUSED_FAILED:
+                raise HTTPException(status_code=500, detail=result.detail)
+            if result.job is None:
+                raise HTTPException(status_code=409, detail=result.detail)
+    await officer_loop.notify_worker_started(row, result.job)
+    return result.job
+
+
+#: Run now at the daily limit. The automation stays as it is: the scheduler
+#: switches a scheduled one off at the limit, a run by hand only says so.
+RUN_NOW_AT_DAILY_LIMIT = (
+    "Not run: the automation reached its daily limit of {limit} runs. "
+    "Raise the limit (max_fires_per_day) or try again tomorrow."
+)
+
+
+@router.post("/{automation_id}/run-now")
+async def run_now(
+    request: Request,
+    automation_id: str,
+    body: AutomationRunNow | None = None,
+    *,
+    dependencies: AutomationsDependencies = Depends(get_automations_dependencies),
+) -> Any:
+    """Fire the automation immediately, regardless of schedule.
+
+    Does NOT touch ``next_run_at`` — the next scheduled fire still happens
+    on time. Useful for "test this thing I just edited", for the
+    cockpit's Run-now button, and for an outside system that starts the
+    automation when something happens.
+
+    An optional body ``{"prompt": "..."}`` replaces the stored prompt for
+    this one job. The job records who fired it and, when a prompt came with
+    the request, that it did. The run counts toward the automation's daily
+    limit (409 once that is reached, and nothing is created) and is written
+    on its row (last job, last fired, run count).
+
+    The two automations of an officer follow the officer's rules: its worker
+    never runs twice side by side (a run asked for while one is unfinished
+    is kept and answered 202 ``{"queued": true}``; a second one is 409), a
+    wake check does not run while the officer is busy, and neither runs
+    while the officer is on hold.
+    """
+    from orchestrator.services.job_provisioning import provision_job_repo
+
+    caller = await require_approved_user(request, dependencies.store)
+    row = await _resolve_automation_or_404(
+        dependencies.store, automation_id, caller, request, min_project_role="editor"
+    )
+    if row.get("trigger_type") == "live":
+        raise HTTPException(
+            409, "A live automation fires on an incoming session on its connector"
+        )
+
+    fire_context: dict[str, Any] = {"automation_fired_by": str(caller["id"])}
+    if body is not None and body.prompt is not None:
+        # This one job runs the caller's text. The stored row is untouched.
+        row = {**row, "prompt": body.prompt}
+        fire_context["automation_prompt_source"] = "request"
+
+    if row.get("officer_role"):
+        job = await _fire_officer_automation_now(
+            dependencies.store,
+            automation_id,
+            prompt=body.prompt if body is not None else None,
+            fire_context=fire_context,
+        )
+        if job is None:
+            # Kept as the one waiting run: the officer's loop starts it when
+            # the worker job that is running has ended.
+            return JSONResponse(
+                status_code=status.HTTP_202_ACCEPTED,
+                content={"automation_id": automation_id, "queued": True},
+            )
+    else:
+        job = await _fire_automation_now(
+            dependencies.store, automation_id, row, fire_context
+        )
 
     # Provision the job's Gitea repo/branch + creator access grant (parity
     # with the POST /api/jobs handler). Best-effort — a Gitea outage logs
@@ -780,10 +1057,13 @@ async def pause_automation(
     stops considering this automation. Reversible via ``resume``.
     """
     caller = await require_approved_user(request, dependencies.store)
-    await _resolve_automation_or_404(
+    row = await _resolve_automation_or_404(
         dependencies.store, automation_id, caller, request, min_project_role="editor"
     )
-    return await dependencies.store.update_automation(
+    await _officer_row_bar(request, dependencies.store, row, caller)
+    return await manifest_officers.edit_automation(
+        dependencies.store,
+        row,
         automation_id,
         enabled=False,
         next_run_at=None,
@@ -802,6 +1082,7 @@ async def resume_automation(
     row = await _resolve_automation_or_404(
         dependencies.store, automation_id, caller, request, min_project_role="editor"
     )
+    await _officer_row_bar(request, dependencies.store, row, caller)
     if row.get("trigger_type") == "live":
         connector_id = str(row.get("trigger_connector_id") or "")
         await _refuse_second_live(
@@ -812,8 +1093,15 @@ async def resume_automation(
             lambda: dependencies.store.update_automation(automation_id, enabled=True),
             connector_id,
         )
-    next_run = compute_initial_next_run(row["cron_expr"], row["timezone"])
-    return await dependencies.store.update_automation(
+    # Only a scheduled automation has a next run to plan.
+    next_run = (
+        compute_initial_next_run(row["cron_expr"], row["timezone"])
+        if row.get("trigger_type") == "cron"
+        else None
+    )
+    return await manifest_officers.edit_automation(
+        dependencies.store,
+        row,
         automation_id,
         enabled=True,
         next_run_at=next_run,
@@ -828,10 +1116,8 @@ async def list_runs(
     *,
     dependencies: AutomationsDependencies = Depends(get_automations_dependencies),
 ) -> list[dict[str, Any]]:
-    """List jobs spawned by this automation, newest first.
-
-    Joins on ``jobs.context->>'automation_id'`` which the dispatcher
-    writes at fire time (``services/automations.py``).
+    """List the jobs this automation fired, newest first, each with its
+    origin and, when its expert declares outcomes, the outcome it ended with.
     """
     caller = await require_approved_user(request, dependencies.store)
     await _resolve_automation_or_404(dependencies.store, automation_id, caller, request)

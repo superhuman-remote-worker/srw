@@ -16,6 +16,7 @@ from orchestrator.services.config_overrides import (
     refuse_execution_owned_workspace_keys,
 )
 from orchestrator.services.job_admission import JobAdmissionActor
+from shared.runtime_actor import RUNTIME_ACTOR_HEADER
 from orchestrator.services.job_mutation_controls import (
     JobCancelResponse,
     JobControlOperations,
@@ -124,10 +125,21 @@ async def admit_job_request(
     refuse_caller_transport_keys(job.config_override)
     refuse_execution_owned_workspace_keys(job.config_override)
     refuse_caller_network_key(job.config_override)
+    creator_grant_id = None
+    if (
+        internal_call
+        and RUNTIME_ACTOR_HEADER in request.headers
+        and not job.thread_id
+        and not job.parent_job_id
+    ):
+        from orchestrator.services.runtime_actor import job_creator_grant
+
+        creator_grant_id = await job_creator_grant(dependencies.store, request)
     return await dependencies.admit_job(
         command=job,
         actor=JobAdmissionActor(
             principal=caller,
+            creator_grant_id=creator_grant_id,
             forwarded_user_id=request.headers.get("X-MCP-User-Id"),
         ),
         origin="internal_rest" if internal_call else "user_rest",
