@@ -1209,6 +1209,8 @@ gpt-5.6:
 # deliberately unsupported here — a different API param with a much higher
 # token burn. Same call as the 5.6 block makes for `ultra`.
 gpt-6:
+  session:
+    default_follow_up: steer
   reasoning: { method: effort_enum, delivery: native, default: high, options: [low, medium, high, xhigh, max] }
   prompts:
     # Aliases the gpt-5 prompt set (identical Responses-API wire format) —
@@ -1246,6 +1248,8 @@ gpt-6:
 # controls are omitted by the factories even when a session override sets them.
 # https://developers.openai.com/api/docs/models/gpt-6.1-sol
 gpt-6.1-sol:
+  session:
+    default_follow_up: steer
   reasoning: { method: effort_enum, delivery: native, default: medium, options: [low, medium, high, xhigh, max] }
   prompts:
     systemprompt: systemprompt_gpt_6_1_sol.txt
@@ -1293,6 +1297,8 @@ gpt-6.1-sol:
 # family_of() matches only the astra and sol tiers: any other gpt-6.2 id stays
 # on gpt-6 until its own page is read.
 gpt-6.2:
+  session:
+    default_follow_up: steer
   reasoning: { method: effort_enum, delivery: native, default: medium, options: [low, medium, high, xhigh, max] }
   prompts:
     systemprompt: systemprompt_gpt_6_1_sol.txt
@@ -1335,6 +1341,8 @@ gpt-6.2:
 # family_of() matches only the astra tier: another 6.3 id stays on gpt-6
 # until its own page is read.
 gpt-6.3:
+  session:
+    default_follow_up: steer
   reasoning: { method: effort_enum, delivery: native, default: medium, options: [low, medium, high, xhigh, max] }
   prompts:
     systemprompt: systemprompt_gpt_6_1_sol.txt

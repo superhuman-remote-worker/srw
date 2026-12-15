@@ -200,6 +200,7 @@ def thread_transport_dependencies(
         forwarding=pinned_forwarding_dependencies(resources),
         stateless_input=stateless_input_dependencies(resources),
         turn_locks=resources.thread_turn_locks,
+        composer=resources.settings.session_composer,
     )
 
 

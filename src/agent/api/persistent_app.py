@@ -17,7 +17,7 @@ import socket
 import time
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import (
     Any,
     Awaitable,
@@ -29,13 +29,14 @@ from typing import (
     Set,
     Tuple,
 )
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 from fastapi import FastAPI, Request, WebSocket
 from fastapi.responses import JSONResponse
 
 from agent.api import session_transport as _session_transport
+from agent.api.session_steering import SessionSteering
 from agent.api._session_auth import SessionAuthBindings
 from agent.api.session_canvas_control import CanvasControlChannel
 from agent.api.session_termination import (
@@ -139,6 +140,8 @@ from shared.thread_presence import (
     mark_stateless_natural_pause,
 )
 from shared.session_retirement import update_stateless_claim_status
+from shared.session_activation import activation_owner
+from shared.row_identity import _coerce_row_id
 from shared.workspace_upgrade import (
     UPGRADE_ALREADY_RUNNING,
     UPGRADE_FAILED,
@@ -1295,6 +1298,8 @@ def _ensure_persistent_loop_started(
             current_permission_mode=_loop_current_permission_mode,
             on_turn_start=_loop_on_turn_start,
             on_turn_complete=_loop_on_turn_complete,
+            session_composer=True,
+            current_turn_count=lambda: _session.turn_count,
             on_error=_loop_on_error,
             check_interrupt=_session_input.check_interrupt,
             peek_interrupt_cause=_session_input.peek_interrupt_cause,
@@ -3015,12 +3020,17 @@ class _OrderedPersistentEventWriter:
         inserted AS (
             INSERT INTO thread_events (
                 thread_id, epoch, seq, kind, payload, control_request_id,
-                interrupt_request_id
+                interrupt_request_id, created_at
             )
             SELECT $1, queued_rows.epoch, queued_rows.seq,
                    queued_rows.kind, queued_rows.payload,
                    queued_rows.control_request_id,
-                   queued_rows.interrupt_request_id
+                   queued_rows.interrupt_request_id,
+                   -- The start can wait in a batch. Keep Legion, replay and
+                   -- the live frame on the same clock, including quiet turns.
+                   CASE WHEN queued_rows.kind = 'turn.started'
+                       THEN COALESCE((queued_rows.payload->>'started_at')::timestamptz, now())
+                       ELSE now() END
             FROM queued_rows
             WHERE EXISTS (
                     SELECT 1 FROM threads
@@ -8239,7 +8249,9 @@ async def _retry_cloud_sync_start(turn_id: int) -> None:
     _broadcast("workspace_sync.recovered", {"turn_id": turn_id})
 
 
-async def _loop_on_turn_start(turn_id: int) -> None:
+async def _loop_on_turn_start(
+    turn_id: int, *, input_message_id: Optional[str] = None, human: bool = False
+) -> Optional[SessionSteering]:
     global _turn_event_open, _turn_tool_execution_identity, _tool_inflight
     # No call crosses a turn boundary: a call whose result callback never ran
     # (a tool that raised WorkspaceUnavailableError, a failed persist) must
@@ -8265,7 +8277,42 @@ async def _loop_on_turn_start(turn_id: int) -> None:
             _turn_event_open = False
             _session_input.clear_interrupt(target_turn_id=turn_id)
             raise
-    _broadcast("turn.started", {"turn_id": turn_id})
+    opening = {"turn_id": turn_id, "started_at": datetime.now(timezone.utc).isoformat()}
+    steering = None
+    if human and input_message_id and _officer_cfg() is None:
+        opening["input_id"] = _coerce_row_id(input_message_id)
+        if _event_writer is not None and _session.postgres_conn is not None:
+            try:
+                activation = SessionSteering(
+                    db=_session.postgres_conn,
+                    authority=_session_identity.parent_authority(),
+                    turn_id=turn_id,
+                    input_id=UUID(opening["input_id"]),
+                    epoch=_events_epoch,
+                    emit=_broadcast,
+                    process_generation=_session_identity.process_generation,
+                )
+                if await activation.open():
+                    steering = activation
+            except Exception as exc:
+                # Older attaches and rolling upgrades can still run an
+                # ordinary turn without advertising a steering target.
+                logger.warning("Session steering unavailable (%s)", type(exc).__name__)
+    if steering is not None:
+        opening["activation_id"] = str(steering.activation_id)
+        opening["conversation_revision"] = steering.revision
+        owner = steering.authority
+        opening["activation_owner"] = activation_owner(
+            owner.parent_thread_id,
+            lease_token=owner.lease_token,
+            agent_id=owner.agent_id,
+            pod_uid=owner.pod_uid,
+            runtime_generation=owner.session_runtime_generation,
+            runtime_attach_token=owner.runtime_attach_token,
+        )
+        await _broadcast_event_durable("turn.started", opening)
+    else:
+        _broadcast("turn.started", opening)
 
     # Cloud sync never started for this session (lost the race against
     # session-folder provisioning, or the initial pull failed). Retry before
@@ -8314,6 +8361,7 @@ async def _loop_on_turn_start(turn_id: int) -> None:
     # that lived here read the *most recent* content global for every queued
     # turn, so multiple queued inputs all persisted the last message's text
     # (session_silent_failure_audit.md #1).
+    return steering
 
 
 async def _loop_on_usage(payload: Dict[str, Any]) -> None:
@@ -8447,13 +8495,17 @@ async def _loop_on_turn_complete(
     memory_scope_id: Optional[str] = None,
     *,
     skip_message_reconcile: bool = False,
+    steering: Optional[SessionSteering] = None,
+    composer_outcome: str = "failed",
 ) -> None:
     global _turn_event_open
     # This is the transcript terminal edge. Clear before any awaited cleanup so
     # a reattach during turn-end persistence never reopens an already-completed
     # assistant bubble merely because the broader loop is not parked yet.
     _turn_event_open = False
-    _session_input.clear_interrupt(target_turn_id=turn_id)
+    if _session_input.clear_interrupt(target_turn_id=turn_id):
+        # Stop may have landed during the final answer write.
+        composer_outcome = "interrupted"
     await _loop_on_turn_complete_body(
         turn_id,
         metrics,
@@ -8461,6 +8513,8 @@ async def _loop_on_turn_complete(
         memory_scope_kind=memory_scope_kind,
         memory_scope_id=memory_scope_id,
         skip_message_reconcile=skip_message_reconcile,
+        steering=steering,
+        composer_outcome=composer_outcome,
     )
 
 
@@ -8599,6 +8653,7 @@ async def _reconcile_turn_with_retry(
     turn_input_message_id: Optional[str],
     memory_scope_kind: Optional[str],
     memory_scope_id: Optional[str],
+    strict_reconcile: bool = False,
 ) -> None:
     """Run ``_save_turn_ai_messages`` with bounded retries on transient errors.
 
@@ -8623,6 +8678,7 @@ async def _reconcile_turn_with_retry(
                     turn_input_message_id=turn_input_message_id,
                     memory_scope_kind=memory_scope_kind,
                     memory_scope_id=memory_scope_id,
+                    strict_reconcile=strict_reconcile,
                 ),
                 timeout=_TURN_RECONCILE_TIMEOUT_S,
             )
@@ -8630,7 +8686,7 @@ async def _reconcile_turn_with_retry(
         except Exception as exc:
             if not _is_transient_db_error(exc):
                 raise
-            if not authoritative_turn_boundary:
+            if not authoritative_turn_boundary and not strict_reconcile:
                 logger.warning(
                     "AI message save failed transiently (%s) — proceeding",
                     exc if not isinstance(exc, asyncio.TimeoutError) else "timeout",
@@ -8662,6 +8718,8 @@ async def _loop_on_turn_complete_body(
     memory_scope_kind: Optional[str] = None,
     memory_scope_id: Optional[str] = None,
     skip_message_reconcile: bool = False,
+    steering: Optional[SessionSteering] = None,
+    composer_outcome: str = "failed",
 ) -> None:
     # Runs on EVERY turn exit — completed, parked on an unanswered gate,
     # interrupted, or errored (run_persistent_loop catches and still calls
@@ -8675,15 +8733,30 @@ async def _loop_on_turn_complete_body(
         raise RuntimeError(
             "stateless turn cannot skip its authoritative transcript boundary"
         )
-    if not authoritative_turn_boundary:
+    terminal = {
+        "turn_id": turn_id,
+        "metrics": metrics or {},
+        "composer_outcome": (
+            "failed"
+            if skip_message_reconcile and composer_outcome == "completed"
+            else composer_outcome
+        ),
+    }
+    if steering is not None:
+        terminal.update(
+            activation_id=str(steering.activation_id), input_id=str(steering.input_id)
+        )
+    if not authoritative_turn_boundary and steering is None:
         # Preserve the pinned lane's historical UI ordering. Stateless moves
         # this terminal edge below its authoritative transaction: publishing a
         # completed frame before a fence loss would make a retry look complete.
-        _broadcast("turn.completed", {"turn_id": turn_id, "metrics": metrics or {}})
+        _broadcast("turn.completed", terminal)
     if skip_message_reconcile:
         # A cancelled/deferred/unresolved input did no admitted work. Close the
         # live UI turn but run no transcript walk, title model, cloud push, or
         # protected-stage side effect against a previous turn's state.
+        if steering is not None:
+            await _broadcast_event_durable("turn.completed", terminal)
         _session.tool_decisions.clear()
         return
     # Ensure the (shared) session aux LLM logs to llm_requests — covers the
@@ -8693,7 +8766,8 @@ async def _loop_on_turn_complete_body(
     # write via the agent's own pool — the orchestrator REST hop is bypassed.
     # On the stateless lane this exact transaction also mints the durable memory
     # effect, so failure must abort settlement and leave the queue generation
-    # retryable. Pinned sessions retain the historical best-effort behavior.
+    # retryable. A steerable pinned turn must also have a durable transcript
+    # before its success can release any waiting corrections to the queue.
     if _session.postgres_conn:
         await _reconcile_turn_with_retry(
             turn_id,
@@ -8702,13 +8776,16 @@ async def _loop_on_turn_complete_body(
             turn_input_message_id=turn_input_message_id,
             memory_scope_kind=memory_scope_kind,
             memory_scope_id=memory_scope_id,
+            strict_reconcile=steering is not None,
         )
-    elif authoritative_turn_boundary:
+    elif authoritative_turn_boundary or steering is not None:
         raise RuntimeError(
             "authoritative stateless turn persist requires a Postgres connection"
         )
-    if authoritative_turn_boundary:
-        _broadcast("turn.completed", {"turn_id": turn_id, "metrics": metrics or {}})
+    if steering is not None:
+        await _broadcast_event_durable("turn.completed", terminal)
+    elif authoritative_turn_boundary:
+        _broadcast("turn.completed", terminal)
     _session.tool_decisions.clear()
 
     # Auto-generate title after first few turns. Awaited (not fire-and-forget)
@@ -9018,6 +9095,18 @@ def _compaction_frame_params(
     return params
 
 
+def _compacting_steered_turn(trigger: str) -> bool:
+    from shared.runtime.core.message_markers import (
+        CORRECTION_ID_KEY,
+        is_protected_message,
+    )
+
+    return trigger == "auto" and any(
+        is_protected_message(m) and m.additional_kwargs.get(CORRECTION_ID_KEY)
+        for m in getattr(_session, "messages", ())
+    )
+
+
 async def _persist_compaction_checkpoint(
     summary_text: str,
     before: int,
@@ -9046,31 +9135,38 @@ async def _persist_compaction_checkpoint(
     # protects test mocks where a bare MagicMock attribute slips through.
     turn_int = turn if isinstance(turn, int) else 0
     boundary_turn = max(turn_int - 1, 0)
-    # Resolve the message-granular boundary the summarizer just set (the id
-    # of the last message its summary covers) into a seq, so resume loads
-    # `summary + (seq > boundary_seq)` — the exact live tail — instead of the
-    # whole post-boundary turn(s). None ⇒ resume falls back to boundary_turn
-    # (e.g. resume-time compaction, whose restored messages carry fresh ids
-    # that don't resolve to a persisted row).
+    # Keep both the row identity and its seq. Restore resolves the consuming
+    # turn through the same delivery ledger used to order the live history.
+    from shared.row_identity import _coerce_row_id
+
     boundary_seq = None
     ctx_mgr = getattr(_session, "context_manager", None)
     if ctx_mgr is not None:
         # Where the live context now starts, for the memory take-in (P4).
         ctx_mgr.compaction_boundary_turn = boundary_turn
     boundary_id = getattr(ctx_mgr, "_last_compaction_boundary_id", None)
-    if boundary_id:
+    if isinstance(boundary_id, str) and boundary_id:
         try:
             boundary_seq = await _session.postgres_conn.get_seq_for_message_id(
                 _session_identity.thread_id, boundary_id
             )
         except Exception as e:
+            if _compacting_steered_turn(trigger):
+                raise
             logger.debug(f"boundary_seq lookup failed (non-fatal): {e}")
+    if boundary_seq is None and _compacting_steered_turn(trigger):
+        raise RuntimeError("Cannot locate the steered turn's compaction boundary")
+    pins = getattr(ctx_mgr, "_last_compaction_protected_ids", ())
     metrics: Dict[str, Any] = {
         "before": before,
         "after": after,
         "trigger": trigger,
         "boundary_turn": boundary_turn,
         "boundary_seq": boundary_seq,
+        "boundary_id": _coerce_row_id(boundary_id)
+        if boundary_seq is not None
+        else None,
+        "protected_ids": [_coerce_row_id(mid) for mid in pins],
     }
     if control_request_id is not None:
         metrics["control_request_id"] = control_request_id
@@ -9094,22 +9190,9 @@ async def _record_compaction(
     """Notify the client of a context compaction and persist a restorable
     checkpoint row.
 
-    The ``role='summary'`` row drives two things: (1) the "Context summarized"
-    banner survives reload, and (2) it's a restore checkpoint — resume reads
-    ``metrics.boundary_turn`` and loads ``[summary] + history(since_turn=B)``
-    instead of the full pre-compaction history (see
-    ``_restore_session_messages``). The agent's history query excludes
-    ``role='summary'`` (``src/agent/database/postgres_db.py``) so the row never
-    re-enters the LLM context.
-
-    Boundary semantics: ``boundary_turn = turn_count - 1`` is the last
-    *fully-saved* turn. At auto-compaction (mid-turn) the current turn's user
-    message is saved but its AI/tool messages save only at turn-complete; on
-    resume reloading ``turn_number > boundary_turn`` recaptures the whole
-    current turn once it's persisted — lossless, with at most minor in-turn
-    overlap that ``_repair_tool_pairing`` and re-bounding clean. The same rule
-    is safe for manual ``/compact`` and resume-time compaction (where all turns
-    are already fully saved).
+    The summary row serves the banner and the restore checkpoint. During
+    steering the loop must get a durable checkpoint before it replaces its
+    history. Its callback runs with the original protected messages intact.
 
     A non-None ``ws`` sends the live event over that socket only; the manual
     (pinned), auto and resume paths pass ``ws=None`` to use the broadcast/SSE
@@ -9120,6 +9203,18 @@ async def _record_compaction(
     global _resume_compaction_receipt
 
     params = _compaction_frame_params(summary_text, before, after, trigger)
+    guarded = _compacting_steered_turn(trigger)
+    persisted = False
+    try:
+        persisted = await _persist_compaction_checkpoint(
+            summary_text or "", before, after, trigger
+        )
+    except Exception as e:
+        if guarded:
+            raise
+        logger.warning(f"Failed to persist compaction marker (non-fatal): {e}")
+    if guarded and not persisted:
+        raise RuntimeError("Cannot persist the steered turn's checkpoint")
     try:
         if ws is not None:
             await _ws_send(ws, "context.compacted", params)
@@ -9128,13 +9223,6 @@ async def _record_compaction(
     except Exception as e:
         logger.debug(f"Failed to emit context.compacted (non-fatal): {e}")
 
-    try:
-        persisted = await _persist_compaction_checkpoint(
-            summary_text or "", before, after, trigger
-        )
-    except Exception as e:
-        logger.warning(f"Failed to persist compaction marker (non-fatal): {e}")
-        return
     if persisted and trigger == "resume":
         lease_token = _session_identity.stateless_lease_token()
         if lease_token is not None:
@@ -9242,13 +9330,20 @@ def _conversation_order(db_messages: list) -> list:
     See knowledge-base/knowledge/features/parallel_subagents.md §10.2 (F19).
     """
     keyed = []
+    seen = set()
     turn = 0
-    for db_msg in db_messages:
+    for index, db_msg in enumerate(db_messages):
+        row_id = db_msg.get("id")
+        if row_id:
+            if str(row_id) in seen:
+                continue
+            seen.add(str(row_id))
         row_turn = _row_turn(db_msg)
         if row_turn is not None:
             turn = row_turn
-        keyed.append((turn, db_msg))
-    return [db_msg for _, db_msg in sorted(keyed, key=lambda item: item[0])]
+        seq = db_msg.get("seq")
+        keyed.append((turn, int(seq) if seq is not None else index, db_msg))
+    return [row for _, _, row in sorted(keyed, key=lambda item: item[:2])]
 
 
 def _db_rows_to_lc_messages(db_messages: list) -> list:
@@ -9278,7 +9373,9 @@ def _db_rows_to_lc_messages(db_messages: list) -> list:
     )
     from shared.runtime.core.context_entries import context_entry_from_row
     from shared.runtime.core.message_markers import (
+        CORRECTION_ID_KEY,
         PERSIST_ROLE_CONTEXT,
+        PERSIST_ROLE_CORRECTION,
         PERSIST_ROLE_EVENT,
         PERSIST_ROLE_KEY,
     )
@@ -9300,6 +9397,19 @@ def _db_rows_to_lc_messages(db_messages: list) -> list:
         if role in ("human", "user"):
             restored.append(
                 HumanMessage(content=restored_human_content(db_msg), id=msg_id)
+            )
+
+        elif role == PERSIST_ROLE_CORRECTION:
+            # The history reader admits only confirmed submissions. A
+            # correction remains user text, with no tool or event wrapper.
+            if not db_msg.get("id") or db_msg.get("state", "included") != "included":
+                continue
+            restored.append(
+                HumanMessage(
+                    content=content,
+                    id=msg_id,
+                    additional_kwargs={CORRECTION_ID_KEY: msg_id},
+                )
             )
 
         elif role == "event":
@@ -9416,6 +9526,10 @@ def _note_restored_compaction_boundary(
     ctx_mgr.compaction_boundary_turn = max(checkpoint_turn, first_turn - 1, 0)
 
 
+class _SessionHistoryUnavailable(RuntimeError):
+    """Continuation would lose or replay part of a protected turn."""
+
+
 async def _restore_session_messages() -> None:
     """Restore LangChain message history from DB into session.messages.
 
@@ -9425,10 +9539,8 @@ async def _restore_session_messages() -> None:
 
     Two paths:
 
-    * **Path A — checkpoint resume:** if a ``role='summary'`` row exists with
-      a ``metrics.boundary_turn`` set, restore
-      ``[summary hand-back] + history(since_turn=boundary_turn)``. The
-      summary covers turns ≤ boundary_turn; the tail covers everything after.
+    * **Path A — checkpoint resume:** restore a verified summary plus
+      protected rows excluded from it and the exact conversation tail.
       This avoids re-loading the full pre-checkpoint history and
       re-summarizing on every resume — the fix for the OOM observed on a
       793-message / 395k-token thread. If the tail itself has outgrown the
@@ -9436,8 +9548,8 @@ async def _restore_session_messages() -> None:
       as a fresh checkpoint (counter-gated, same as Path B) so the cost is
       paid once, not on every subsequent resume.
 
-    * **Path B — full load (back-compat):** no checkpoint, or
-      ``boundary_turn`` missing (rows that predate this feature). Load the
+    * **Path B — full load (back-compat):** no checkpoint, or a cursor
+      that cannot prove which protected rows survived. Load the
       full log and let ``ensure_within_limits`` bound it the same way a live
       turn would. If that re-summarization actually compacts, persist a
       fresh checkpoint via ``_record_compaction(trigger="resume")`` so
@@ -9456,6 +9568,7 @@ async def _restore_session_messages() -> None:
     ):
         return
 
+    guarded = False
     try:
         import uuid as _uuid
 
@@ -9472,32 +9585,57 @@ async def _restore_session_messages() -> None:
         )
         boundary_turn = ckpt.get("boundary_turn") if ckpt else None
         boundary_seq = ckpt.get("boundary_seq") if ckpt else None
+        protected_ids: tuple[str, ...] = ()
+        guarded = bool(ckpt)
+        if ckpt:
+            boundary_id = ckpt.get("boundary_id")
+            pins = ckpt.get("protected_ids")
+            # Older checkpoints have no manifest. A seq-only checkpoint is
+            # safe for a transcript with no corrections. A turn-only cursor
+            # does not locate a cut through a long turn.
+            if boundary_seq is None or (
+                ckpt.get("has_corrections") and (not boundary_id or pins is None)
+            ):
+                boundary_seq = None
+            elif boundary_id or pins is not None:
+                try:
+                    if not boundary_id or not isinstance(pins, (list, tuple)):
+                        raise ValueError("Incomplete checkpoint cursor")
+                    protected_ids = tuple(
+                        dict.fromkeys(str(_uuid.UUID(p)) for p in pins)
+                    )
+                    actual = await _agent.postgres_conn.get_seq_for_message_id(
+                        _session_identity.thread_id, str(_uuid.UUID(boundary_id))
+                    )
+                    if actual != boundary_seq:
+                        boundary_seq = None
+                except (TypeError, AttributeError, ValueError):
+                    boundary_seq = None
+            else:
+                guarded = False
 
         # ============================================================
         # Path A — checkpoint resume
         # ============================================================
-        if ckpt is not None and (boundary_seq is not None or boundary_turn is not None):
-            if boundary_seq is not None:
-                # Message-granular cursor: load exactly the tail the summary does
-                # not cover (seq > boundary_seq), independent of turn size — the
-                # fix for the 793-message-turn OOM. Capped by the resume floor.
-                db_messages = await _agent.postgres_conn.get_thread_messages_history(
-                    thread_id=_session_identity.thread_id,
-                    limit=_resume_message_limit,
-                    seq_gt=boundary_seq,
-                    newest_first=True,
-                    include_provider_raw=True,
+        if ckpt is not None and boundary_seq is not None:
+            db_messages = await _agent.postgres_conn.get_thread_messages_history(
+                thread_id=_session_identity.thread_id,
+                limit=_resume_message_limit + int(guarded),
+                seq_gt=boundary_seq,
+                newest_first=True,
+                include_provider_raw=True,
+                protected_ids=protected_ids,
+            )
+            if set(protected_ids) - {str(row.get("id")) for row in db_messages}:
+                # A tentative row may have been held after the compaction.
+                # Reconstruct from the confirmed transcript alone.
+                boundary_seq = None
+            elif len(db_messages) > _resume_message_limit:
+                raise _SessionHistoryUnavailable(
+                    "Checkpoint tail exceeds safe restore limit"
                 )
-            else:
-                # Back-compat: summary rows written before boundary_seq shipped
-                # carry only boundary_turn — fall back to the turn cursor.
-                db_messages = await _agent.postgres_conn.get_thread_messages_history(
-                    thread_id=_session_identity.thread_id,
-                    limit=_resume_message_limit,
-                    since_turn=boundary_turn,
-                    newest_first=True,
-                    include_provider_raw=True,
-                )
+
+        if ckpt is not None and boundary_seq is not None:
             if len(db_messages) >= _resume_message_limit:
                 logger.warning(
                     f"Resume floor hit on thread {_session_identity.thread_id}: post-boundary tail "
@@ -9546,7 +9684,7 @@ async def _restore_session_messages() -> None:
                 _session.messages.extend(restored)
                 _bturn = boundary_turn or 0
                 tail_turn_max = max(
-                    (m.get("turn_number") or 0 for m in db_messages),
+                    (_row_turn(m) or 0 for m in db_messages),
                     default=_bturn,
                 )
                 _session.turn_count = max(tail_turn_max, _bturn)
@@ -9599,10 +9737,14 @@ async def _restore_session_messages() -> None:
         # writes a checkpoint so the next resume hits Path A.
         db_messages = await _agent.postgres_conn.get_thread_messages_history(
             thread_id=_session_identity.thread_id,
-            limit=_resume_message_limit,
+            limit=_resume_message_limit + int(guarded),
             newest_first=True,
             include_provider_raw=True,
         )
+        if guarded and len(db_messages) > _resume_message_limit:
+            raise _SessionHistoryUnavailable(
+                "Cannot safely rebuild ambiguous checkpoint"
+            )
         if len(db_messages) >= _resume_message_limit:
             logger.warning(
                 f"Resume floor hit on thread {_session_identity.thread_id} (no checkpoint): loaded "
@@ -9649,7 +9791,7 @@ async def _restore_session_messages() -> None:
         if restored:
             _session.messages.extend(restored)
             # Set turn_count from the last stored message's turn_number
-            last_turn = max((m.get("turn_number") or 0 for m in db_messages), default=0)
+            last_turn = max((_row_turn(m) or 0 for m in db_messages), default=0)
             _session.turn_count = last_turn
             _note_restored_compaction_boundary(ctx_mgr, db_messages, 0)
             logger.info(
@@ -9682,7 +9824,11 @@ async def _restore_session_messages() -> None:
                             f"Resume compaction checkpoint failed (non-fatal): {e}"
                         )
 
+    except _SessionHistoryUnavailable:
+        raise
     except Exception as e:
+        if guarded:
+            raise _SessionHistoryUnavailable("Checkpoint restore failed") from e
         logger.warning(f"Failed to restore session messages (non-fatal): {e}")
 
 
@@ -9748,7 +9894,12 @@ def _select_turn_messages(
     walk saves it with the turn's rows and walks on to the input.
     """
     from shared.runtime.core.context_entries import is_context_entry
-    from shared.runtime.core.message_markers import is_compaction_summary
+    from shared.runtime.core.message_markers import (
+        CORRECTION_ID_KEY,
+        PERSIST_ROLE_EVENT,
+        PERSIST_ROLE_KEY,
+        is_compaction_summary,
+    )
 
     input_id = str(turn_input_message_id) if turn_input_message_id else None
     if authoritative_turn_boundary and any(
@@ -9772,10 +9923,20 @@ def _select_turn_messages(
             if str(getattr(msg, "id", "")) == input_id:
                 boundary_found = True
                 break
-        elif getattr(msg, "type", None) in (
-            "human",
-            "HumanMessageChunk",
-        ) and not is_context_entry(msg):
+        elif (
+            getattr(msg, "type", None)
+            in (
+                "human",
+                "HumanMessageChunk",
+            )
+            and not is_context_entry(msg)
+            and not getattr(msg, "additional_kwargs", {}).get(CORRECTION_ID_KEY)
+            and not (
+                isinstance(getattr(msg, "content", None), list)
+                and getattr(msg, "additional_kwargs", {}).get(PERSIST_ROLE_KEY)
+                == PERSIST_ROLE_EVENT
+            )
+        ):
             boundary_found = True
             break
         to_save.append(msg)
@@ -9804,6 +9965,7 @@ async def _save_turn_ai_messages(
     turn_input_message_id: Optional[str] = None,
     memory_scope_kind: Optional[str] = None,
     memory_scope_id: Optional[str] = None,
+    strict_reconcile: bool = False,
 ) -> None:
     """Reconcile the most recent turn by direct DB write.
 
@@ -9878,7 +10040,7 @@ async def _save_turn_ai_messages(
         else:
             await client.save_thread_messages(thread_id, rows)
     except Exception as e:
-        if authoritative_turn_boundary:
+        if authoritative_turn_boundary or strict_reconcile:
             raise
         logger.warning(f"Failed to save turn messages (non-fatal): {e}")
 
@@ -9888,8 +10050,8 @@ async def _handle_rewind(ws: WebSocket, data: Dict[str, Any]) -> None:
 
     knowledge-base/knowledge/features/session_rewind.md §Flow — attached. Order is load-bearing:
     resolve+validate target (a pure validation error must not disturb an
-    in-flight turn or queued input) → interrupt+wait → drain queue → git
-    forward-restore (fallible, gates everything) → DB sweep+ledger →
+    in-flight turn or queued input) → interrupt+wait → git
+    forward-restore (fallible, gates everything) → DB sweep+ledger → drain →
     in-memory truncate/rehydrate → narrow resweep (mops up any straggler
     written during the interrupt wait) → events-epoch bump → acks. Bash side
     effects and non-git sessions degrade exactly like Claude Code:
@@ -9925,6 +10087,8 @@ async def _handle_rewind(ws: WebSocket, data: Dict[str, Any]) -> None:
         return
     async with _rewind_lock:
         conn = _session.postgres_conn
+        rewinding_session = _session
+        thread_id = _session_identity.thread_id
 
         # 1. Resolve + validate the target FIRST. A pure validation error must
         #    not kill the in-flight turn or discard queued inputs — cheap to do
@@ -9937,8 +10101,36 @@ async def _handle_rewind(ws: WebSocket, data: Dict[str, Any]) -> None:
         if row["role"] != "human":
             await _err("Rewind targets must be user messages")
             return
+        if row.get("rewind_refusal"):
+            await _err(
+                "Rewind unavailable. Resolve pending work and verify the turn first."
+            )
+            return
+        if row.get("interleaved") and mode in ("both", "code"):
+            await _err(
+                "No exact file checkpoint for this turn. Use conversation rewind."
+            )
+            return
         from_seq = row["seq"]
         prompt = row["content"] or ""
+        if mode in ("both", "code"):
+            ws_mgr = _session.workspace_manager
+            git_mgr = getattr(ws_mgr, "git_manager", None) if ws_mgr else None
+            if not (git_mgr and git_mgr.is_active):
+                await _err(
+                    "This session has no version history — file restore is "
+                    "unavailable (conversation-only rewind still works)"
+                )
+                return
+            restored_to_sha = await conn.resolve_restore_commit(thread_id, from_seq)
+            if not restored_to_sha:
+                await _err(
+                    "No workspace checkpoint exists before this message — "
+                    "file restore is unavailable for this target"
+                )
+                return
+        else:
+            restored_to_sha = None
 
         # 2. Interrupt any in-flight turn (same policy as the interrupt verb:
         #    graceful while a tool is mid-invoke, hard otherwise) and wait for
@@ -9960,40 +10152,22 @@ async def _handle_rewind(ws: WebSocket, data: Dict[str, Any]) -> None:
         # session down underneath us. Re-validate before touching anything
         # that assumes it's still alive.
         if (
-            _session is None
-            or _session.postgres_conn is None
-            or _session_identity.thread_id is None
+            _session is not rewinding_session
+            or _session.postgres_conn is not conn
+            or _session_identity.thread_id != thread_id
         ):
             await _err("Session no longer active")
             return
 
-        # 3. Drain queued inputs: their rows sit past the sweep boundary and
-        #    are about to be tombstoned; processing them post-rewind would
-        #    resurrect the abandoned timeline.
-        _session_input.drain_queue()
-
-        # 4. Workspace forward-restore — fallible, so it gates the sweep.
+        # 3. Check again after any interrupt wait before changing files.
         abandoned_sha = None
-        restored_to_sha = None
         restore_commit_sha = None
         if mode in ("both", "code"):
-            ws_mgr = _session.workspace_manager
-            git_mgr = getattr(ws_mgr, "git_manager", None) if ws_mgr else None
-            if not (git_mgr and git_mgr.is_active):
-                await _err(
-                    "This session has no version history — file restore is "
-                    "unavailable (conversation-only rewind still works)"
-                )
+            latest = await conn.get_live_message(thread_id, message_id)
+            if not latest or latest.get("rewind_refusal") or latest.get("interleaved"):
+                await _err("The turn changed during rewind. Review it and try again.")
                 return
-            restored_to_sha = await conn.resolve_restore_commit(
-                _session_identity.thread_id, from_seq
-            )
-            if not restored_to_sha:
-                await _err(
-                    "No workspace checkpoint exists before this message — "
-                    "file restore is unavailable for this target"
-                )
-                return
+            # 4. Workspace forward-restore — fallible, so it gates the sweep.
             # Snapshot the abandoned state first: nothing is ever lost in git.
             if not git_mgr.commit("Rewind: pre-rewind snapshot"):
                 await _err("Could not snapshot the current workspace state")
@@ -10032,6 +10206,11 @@ async def _handle_rewind(ws: WebSocket, data: Dict[str, Any]) -> None:
                         exc_info=True,
                     )
 
+        # A newly accepted input may commit immediately after our sweep.
+        # Keep it out of the RAM queue until the old queue is drained and
+        # the loop context and journal belong to the new revision.
+        reclaim_lock = _session_input.reclaim_lock
+        await reclaim_lock.acquire()
         # From here on the DB sweep is one await away from being committed and
         # durable — an unexpected exception (e.g. the session detaching mid-op)
         # must not leave the initiator hanging with no terminal frame at all.
@@ -10048,13 +10227,16 @@ async def _handle_rewind(ws: WebSocket, data: Dict[str, Any]) -> None:
             )
 
             # 6. Fix in-memory state (transcript-changing modes only).
-            # _coerce_row_id maps in-memory `msg_…` ids to the row UUIDs the
-            # frontend sends; restored-prefix messages carry no id (the HF-7
-            # resume diet drops the column) and correctly fall through to the
-            # deep-rewind path.
+            # Delay draining until the locked DB checks have succeeded.
             rehydrate_failed = False
             if mode in ("both", "conversation"):
-                from agent.database.postgres_db import _coerce_row_id
+                from shared.row_identity import _coerce_row_id
+                from shared.runtime.core.message_markers import is_compaction_summary
+
+                _session_input.drain_queue()
+                manager = getattr(_session, "context_manager", None)
+                if manager is not None:
+                    manager.invalidate_rewound_context()
 
                 target_uuid = str(_coerce_row_id(message_id))
                 cut_index = None
@@ -10063,7 +10245,15 @@ async def _handle_rewind(ws: WebSocket, data: Dict[str, Any]) -> None:
                     if mid and str(_coerce_row_id(mid)) == target_uuid:
                         cut_index = i
                         break
-                if cut_index is not None:
+                # A summary can precede its own reseated human pin. Keeping
+                # that prefix would preserve material from the removed turn.
+                if (
+                    cut_index is not None
+                    and not row.get("interleaved")
+                    and not any(
+                        is_compaction_summary(m) for m in _session.messages[:cut_index]
+                    )
+                ):
                     # Shallow rewind: fidelity-preserving in-place truncate.
                     del _session.messages[cut_index:]
                 else:
@@ -10075,13 +10265,25 @@ async def _handle_rewind(ws: WebSocket, data: Dict[str, Any]) -> None:
                     # an empty result is only legitimate when nothing
                     # survives the rewind, so retry once and otherwise treat
                     # it as a failure rather than falsely acking amnesia.
+                    # The running loop installs the system prompt only once
+                    # at startup. It is not part of the durable transcript.
+                    first = _session.messages[0] if _session.messages else None
+                    keep_prompt = getattr(
+                        first, "type", None
+                    ) == "system" and not is_compaction_summary(first)
                     _session.messages.clear()
-                    await _restore_session_messages()
-                    if not _session.messages and result["surviving_turn"] > 0:
+                    try:
                         await _restore_session_messages()
-                        rehydrate_failed = (
-                            not _session.messages and result["surviving_turn"] > 0
-                        )
+                        if not _session.messages and result["surviving_turn"] > 0:
+                            await _restore_session_messages()
+                            rehydrate_failed = not _session.messages
+                    except _SessionHistoryUnavailable:
+                        logger.warning("Cannot restore rewind history", exc_info=True)
+                        _session.messages.clear()
+                        rehydrate_failed = True
+                    finally:
+                        if keep_prompt:
+                            _session.messages.insert(0, first)
                 _session.turn_count = result["surviving_turn"]
 
                 # 6b. Narrow resweep: step 2's interrupt-wait can run for up
@@ -10221,6 +10423,8 @@ async def _handle_rewind(ws: WebSocket, data: Dict[str, Any]) -> None:
             )
             await _err(f"Rewind failed: {e}")
             return
+        finally:
+            reclaim_lock.release()
         logger.info(
             "Rewind applied: thread=%s mode=%s from_seq=%s swept=%s",
             _session_identity.thread_id,

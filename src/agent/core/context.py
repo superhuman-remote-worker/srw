@@ -59,6 +59,7 @@ from shared.runtime.core.image_tokens import (
 )
 from shared.runtime.core.message_markers import (
     COMPACTION_SUMMARY_KEY,
+    CORRECTION_ID_KEY,
     LEGACY_SUMMARY_PREFIX,
     PERSIST_ROLE_EVENT,
     PERSIST_ROLE_KEY,
@@ -186,6 +187,8 @@ def select_pinned_for_reseat(
     """
     present = {protected_identity(m) for m in kept if is_protected_message(m)}
     pinned: List[BaseMessage] = []
+    # Iterate the original slice, never the identity set. A series of
+    # corrections must keep acceptance order even if all have the same text.
     for msg in summarized:
         if not is_pinned_for_phase(msg, current_phase_key):
             continue
@@ -1404,6 +1407,7 @@ class ContextManager:
         # instead of whole post-boundary turns. None when the last call did not
         # actually compact. See knowledge-base/knowledge/issues/persistent_session_midturn_message_loss.md.
         self._last_compaction_boundary_id: Optional[str] = None
+        self._last_compaction_protected_ids: tuple[str, ...] = ()
         # The last conversation turn the newest summary covers, in the
         # persistent-session transport's turn numbering: the compaction
         # checkpoint's `boundary_turn`, set where the transport writes the
@@ -1479,6 +1483,14 @@ class ContextManager:
     def clear_last_request(self) -> None:
         """Forget the kept main request (the next compaction folds)."""
         self._last_request = None
+
+    def invalidate_rewound_context(self) -> None:
+        """A rewound session must never fork a request from the abandoned turn."""
+        self.clear_last_request()
+        self._state.last_provider_input_tokens = None
+        self._last_compaction_boundary_id = None
+        self._last_compaction_protected_ids = ()
+        self.compaction_boundary_turn = None
 
     def _as_compaction_view(
         self, original: BaseMessage, view: BaseMessage
@@ -2082,6 +2094,13 @@ class ContextManager:
         settings = compaction_settings(self.config.compaction)
         if not settings.native:
             return None, None
+        if any(
+            is_protected_message(m) and m.additional_kwargs.get(CORRECTION_ID_KEY)
+            for m in conversation
+        ):
+            # A native fork replays the prior request verbatim. It cannot
+            # omit already-sent pins or safely send a tentative correction.
+            return None, "protected_correction"
         instruction = recipe_instruction(settings.recipe)
         if instruction is None:
             return None, "unknown_recipe"
@@ -2385,6 +2404,7 @@ class ContextManager:
         # sets it. A no-op / skipped compaction leaves it None so the transport
         # falls back to boundary_turn rather than recording a stale boundary_seq.
         self._last_compaction_boundary_id = None
+        self._last_compaction_protected_ids = ()
         self.last_compaction_failed = False
 
         # Filter out the legacy transient injections BEFORE processing: they
@@ -2755,6 +2775,13 @@ class ContextManager:
             self._current_phase_key,
             preserve_identity=self.preserve_message_identity,
         )
+        # These rows were inside the cut, yet excluded from the summary.
+        # Capture their ordered identities before restatements or unpinning.
+        if self.preserve_message_identity:
+            end = len(compacted_tail) - len(fresh_recent)
+            self._last_compaction_protected_ids = tuple(
+                str(msg.id) for msg in compacted_tail[1:end] if msg.id
+            )
         if restate_after_summary is not None:
             try:
                 restated = list(restate_after_summary(system_msgs + compacted_tail))
@@ -2780,16 +2807,18 @@ class ContextManager:
         # call" signal; see __init__) and drop the now-stale provider anchor.
         self._note_compaction_success()
 
-        # Record the summarized/kept boundary for the persistent transport: the
-        # newest message the summary covers is original_conversation[safe_start-1]
-        # (original, not sanitized, so the id matches the persisted row). Its seq
-        # becomes boundary_seq, so resume loads exactly the messages after it
-        # (seq > boundary_seq), never whole post-boundary turns.
-        self._last_compaction_boundary_id = (
-            getattr(original_conversation[safe_start - 1], "id", None)
-            if safe_start >= 1
-            else None
+        # A pin at the cut is excluded from the summary and may not even
+        # have a row yet (pickup before provider confirmation). Anchor the
+        # cursor on the last row covered, using its original durable id.
+        boundary = next(
+            (
+                m
+                for m in reversed(original_conversation[:safe_start])
+                if not is_protected_message(m)
+            ),
+            None,
         )
+        self._last_compaction_boundary_id = getattr(boundary, "id", None)
 
         # Completion stats for the context.compacted event (read by the
         # persistent transport's _record_compaction).

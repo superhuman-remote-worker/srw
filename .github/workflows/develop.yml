@@ -3423,6 +3423,8 @@ jobs:
           bash scripts/helm-dependency-build.sh helm/
           # Override chart name for dev channel
           yq -i '.name = "srw-dev"' helm/Chart.yaml
+          # Only the development channel enables the tested Sessions rollout.
+          yq -i '.orchestrator.sessionComposer = "steer"' helm/values.yaml
 
           # -- Bake component image tags into the chart itself --
           # The chart version has to fully determine which images run: a Fleet

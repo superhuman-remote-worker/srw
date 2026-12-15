@@ -735,7 +735,7 @@ class TestRestoreFromCheckpoint:
 
     @pytest.mark.asyncio
     async def test_path_a_restores_summary_and_tail_only(self):
-        """Checkpoint with ``boundary_turn`` → ``[SystemMessage(summary)] +
+        """Checkpoint with ``boundary_seq`` → ``[SystemMessage(summary)] +
         tail rows``; the pre-boundary history is never re-loaded."""
         from agent.api import persistent_app as pa
 
@@ -748,6 +748,7 @@ class TestRestoreFromCheckpoint:
             return_value={
                 "summary": "We did A, B, C.",
                 "boundary_turn": 5,
+                "boundary_seq": 40,
                 "turn_number": 6,
             }
         )
@@ -776,12 +777,11 @@ class TestRestoreFromCheckpoint:
         ):
             await pa._restore_session_messages()
 
-        # The tail loader must be called with since_turn=boundary_turn.
+        # A turn-only cursor cannot safely resume a mid-turn compaction.
         get_history.assert_awaited_once()
         kwargs = get_history.await_args.kwargs
-        assert kwargs.get("since_turn") == 5, (
-            f"Path A must pass since_turn=boundary_turn; kwargs={kwargs}"
-        )
+        assert kwargs.get("seq_gt") == 40
+        assert kwargs.get("since_turn") is None
 
         # First in-memory message is the summary hand-back (a marked
         # HumanMessage); the marker lets a later live compaction merge this
@@ -865,7 +865,7 @@ class TestRestoreFromCheckpoint:
         kwargs = get_history.await_args.kwargs
         assert kwargs.get("since_turn") is None
         assert kwargs.get("newest_first") is True
-        assert kwargs.get("limit") == pa._resume_message_limit
+        assert kwargs.get("limit") == pa._resume_message_limit + 1
 
     @pytest.mark.asyncio
     async def test_path_b_records_resume_checkpoint_when_compacted(self):
@@ -991,7 +991,7 @@ class TestRestoreFromCheckpoint:
             return_value={
                 "summary": "old recap of q1-q5",
                 "boundary_turn": 5,
-                "boundary_seq": None,
+                "boundary_seq": 40,
                 "turn_number": 5,
             }
         )
@@ -1995,8 +1995,7 @@ class TestRecordCompactionBoundarySeq:
 
 
 class TestRestorePathACursor:
-    """Path A prefers the message-granular seq cursor, falling back to the turn
-    cursor only for old summary rows that predate boundary_seq."""
+    """Path A requires a message-granular cursor."""
 
     def _restore_env(self, ckpt):
         from agent.api import persistent_app as pa
@@ -2033,7 +2032,7 @@ class TestRestorePathACursor:
         assert kwargs.get("since_turn") is None, "must not use the turn cursor"
 
     @pytest.mark.asyncio
-    async def test_falls_back_to_turn_cursor_without_boundary_seq(self):
+    async def test_rebuilds_without_ambiguous_turn_cursor(self):
         ckpt = {
             "summary": "S",
             "boundary_turn": 3,
@@ -2048,7 +2047,9 @@ class TestRestorePathACursor:
         ):
             await pa._restore_session_messages()
         kwargs = mock_agent.postgres_conn.get_thread_messages_history.call_args.kwargs
-        assert kwargs.get("since_turn") == 3, "old rows resume on the turn cursor"
+        assert kwargs.get("since_turn") is None
+        assert kwargs.get("limit") == pa._resume_message_limit + 1
+        assert not mock_session.messages
         assert kwargs.get("seq_gt") is None
 
     @pytest.mark.asyncio

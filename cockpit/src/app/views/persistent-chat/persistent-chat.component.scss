@@ -1626,7 +1626,32 @@
         font-size: 14px;
       }
 
-      /* Send button — round, morphs to stop/spinner during streaming */
+      .follow-up-hint {
+        padding: 0 12px 6px;
+        color: var(--text-secondary);
+        font-size: 12px;
+        line-height: 1.4;
+      }
+
+      .turn-correction {
+        width: fit-content;
+        max-width: 90%;
+        margin: 10px 0 10px auto;
+        padding: 8px 12px;
+        border-radius: var(--radius-surface);
+        background: var(--user-bubble);
+        color: var(--user-bubble-text);
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+
+      .turn-correction strong {
+        display: block;
+        margin-bottom: 3px;
+        font-size: 12px;
+        font-weight: 600;
+      }
+
 
       .send {
         width: 30px;
@@ -1652,19 +1677,95 @@
         background: var(--accent-hover, var(--accent-color));
       }
 
+      // Keep the two actions together if voice and attachments need
+      // their own line on narrow screens or with longer translations.
+      .send-actions {
+        display: flex;
+        flex-shrink: 0;
+        gap: inherit;
+        margin-left: auto;
+      }
+
+      .send.queue {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        width: auto;
+        padding-inline: 10px;
+        border-radius: var(--radius-control);
+        font: inherit;
+        font-size: 13px;
+      }
+
+      .send.queue.secondary {
+        border: 1px solid var(--border-color);
+        background: var(--panel-bg);
+        color: var(--text-primary);
+      }
+      .send.queue.secondary:hover:not(:disabled) {
+        background: var(--surface-1);
+      }
+      .send.queue.secondary:disabled {
+        background: transparent;
+        color: var(--text-muted);
+      }
+      .send:focus-visible, .turn-clock:focus-visible {
+        outline: 2px solid var(--accent-color);
+        outline-offset: 3px;
+      }
+
+      .composer.has-stop :is(.composer-row, .recording-strip) {
+        padding-right: 52px;
+      }
+
+      .composer.has-stop .composer-row {
+        flex-wrap: wrap;
+      }
+
       .send.stop {
+        position: absolute;
+        bottom: 8px;
+        right: 8px;
         background: var(--danger);
+        color: var(--on-danger, var(--timeline-bg));
         opacity: 1;
       }
 
-      .send.pending,
-      .send.interrupting {
+      .send.stop:hover:not(:disabled) {
+        background: color-mix(in srgb, var(--danger) 90%, var(--text-primary));
+      }
+
+      .stop-square {
+        width: 12px;
+        height: 12px;
+        background: currentColor;
+        pointer-events: none;
+      }
+
+      .send.stop.rotating::after {
+        content: '';
+        position: absolute;
+        inset: -4px;
+        border: 2px solid color-mix(in srgb, var(--danger) 22%, transparent);
+        border-top-color: var(--danger);
+        border-radius: 50%;
+        pointer-events: none;
+      }
+
+      @media (prefers-reduced-motion: no-preference) {
+        .send.stop.rotating::after { animation: spin 1.15s linear infinite; }
+      }
+
+      .send.pending, .send.stop:disabled {
         opacity: 0.7;
         cursor: wait;
       }
 
-      .send.interrupting {
-        background: var(--danger);
+      @media (max-width: 768px) {
+        .composer.has-stop :is(.composer-row, .recording-strip) { padding-right: 64px; }
+        .composer.has-stop .composer-row { gap: 4px; padding-right: 60px; }
+        .send.queue { padding-inline: 7px; }
+        .send.stop { bottom: 6px; }
       }
 
       .action-spinner {
@@ -2636,6 +2737,53 @@
 // Hierarchy: secondary token chips (input/output/reasoning) on the left; the
 // context-window fill — the actionable metric — promoted to a colour-ramped
 // hero gauge on the right. Aligned to the composer's centered reading column.
+.turn-strip {
+  display: flex;
+  align-items: center;
+  max-width: var(--chat-content-width);
+  margin: 0 auto;
+  gap: 6px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  container-type: inline-size;
+
+  &.has-turn { margin-bottom: 5px; }
+  .turn-phase { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .turn-elapsed {
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
+    margin-left: -6px;
+    white-space: nowrap;
+  }
+  .turn-clock {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 30px;
+    min-height: 28px;
+    padding: 0 5px;
+    border: 0;
+    border-radius: var(--radius-control);
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
+    font: inherit;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    &:hover { background: var(--surface-1); }
+  }
+  .usage-panel { margin: 0 0 0 auto; min-width: 0; }
+  &:not(.has-turn) .usage-panel { margin-bottom: 4px; }
+  @container (max-width: 640px) {
+    .usage-panel .usage-tokens { display: none; }
+    .usage-panel .usage-ctx { border: none; padding: 0; }
+  }
+  @container (max-width: 420px) {
+    .usage-panel .usage-ctx-label { display: none; }
+    .usage-panel .usage-gauge { min-width: 30px; }
+  }
+}
+
 .usage-panel {
   display: flex;
   justify-content: flex-end;

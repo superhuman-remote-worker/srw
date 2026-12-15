@@ -146,7 +146,8 @@ function createService(
 ) {
   const mockHttp: any = {
     get: vi.fn().mockReturnValue(of({ messages: [], total: 0 })),
-    post: vi.fn().mockReturnValue(of({})),
+    post: vi.fn().mockImplementation((url: string) =>
+      of(url.endsWith('/input') ? {accepted: true} : {})),
     patch: vi.fn().mockReturnValue(of({ status: 'updated' })),
     delete: vi.fn().mockReturnValue(of({})),
   };
@@ -3686,6 +3687,218 @@ describe('PersistentChatService — REST sends', () => {
     return ctx;
   }
 
+  async function runningSession() {
+    const ctx = await readySession();
+    const projection = {
+      cursor: 0, reset: true, conversation_revision: 0, queue_enabled: true, can_queue: true, can_steer: true,
+      steer_enabled: true, activation_id: 'a', turn_id: 7, items: [] as any[],
+    };
+    Object.assign(ctx.mockCache, {
+      getSubmissions: vi.fn(async () => undefined), saveSubmissions: vi.fn(async () => {}),
+      clearSubmissions: vi.fn(async () => {}),
+    });
+    ctx.mockHttp.get.mockImplementation((url: string) =>
+      url.endsWith('/submissions') ? of({...projection}) : activeSessionGet(url));
+    fireSseMessage(ctx.sseInstances[0], {method: 'turn.started', params: {
+      activation_id: 'a', turn_id: 7, started_at: '2026-12-01T10:00:00Z', server_time: '2026-12-01T10:02:14Z',
+    }}, '1:2');
+    await ctx.service.submissions.attach('thread-r', 'account');
+    return {...ctx, projection};
+  }
+
+  it('restores a peer’s opening prompt by input ID while its answer is already streaming', async () => {
+    const {service, mockHttp, projection, sseInstances} = await runningSession();
+    const history = new Subject<any>();
+    mockHttp.get.mockImplementation((url: string) => url.endsWith('/messages')
+      ? history : url.endsWith('/submissions') ? of({...projection}) : activeSessionGet(url));
+    const opening = {turn_id: 8, input_id: 'peer-id', activation_id: 'b',
+      started_at: '2026-12-01T10:01:00Z', server_time: '2026-12-01T10:01:08Z'};
+    fireSseMessage(sseInstances[0], {method: 'turn.started', params: opening}, '1:3');
+    fireSseMessage(sseInstances[0], {method: 'token', params: {content: 'answer'}}, '1:4');
+    const clock = service.turnClock();
+    await vi.waitFor(() => expect(history.observed).toBe(true));
+    expect(mockHttp.get).toHaveBeenCalledWith(expect.stringMatching(/\/messages$/),
+      expect.objectContaining({params: {before: opening.started_at, limit: 16}}));
+    history.next({conversation_revision: 0, messages: [
+      {id: 'same-text', role: 'human', turn_number: 8, content: 'essay'},
+      {id: 'peer-id', role: 'human', turn_number: 8, content: 'essay'},
+    ]});
+    await vi.waitFor(() => expect(service.turns().filter(isUserTurn)).toHaveLength(1));
+    expect(service.turns().slice(-2)).toMatchObject([
+      {kind: 'user', id: 'peer-id', content: 'essay'},
+      {kind: 'assistant', id: '8', status: 'streaming', events: [{kind: 'text', content: 'answer'}]},
+    ]);
+    expect(service.turnClock()).toBe(clock);
+  });
+
+  it.each(['queue', 'agent'])('binds a delayed %s receipt without reading or duplicating the initiating prompt', async lane => {
+    const {service, mockHttp, sseInstances} = await runningSession();
+    fireSseMessage(sseInstances[0], {method: 'turn.completed', params: {turn_id: 7}}, '1:3');
+    const receipt = new Subject<any>();
+    mockHttp.post.mockReturnValueOnce(receipt);
+    mockHttp.get.mockClear();
+    await service.sendMessage('essay');
+    await vi.waitFor(() => expect(receipt.observed).toBe(true));
+    fireSseMessage(sseInstances[0], {method: 'turn.started', params: {
+      turn_id: 8, input_id: 'original', activation_id: 'b',
+    }}, '1:4');
+    await service.submissions.refresh();
+    receipt.next({accepted: true, turn_id: 8, [lane]: lane === 'queue'
+      ? {message_id: 'msg_legacy', input_id: 'original'} : {message_id: 'original'}});
+    await vi.waitFor(() => expect(service.outbox()).toHaveLength(0));
+    await service.submissions.refresh();
+    expect(service.turns().filter(isUserTurn)).toMatchObject([{id: 'original', content: 'essay'}]);
+    expect(service.pendingTurnCount()).toBe(0);
+    expect(mockHttp.get.mock.calls.some(([url]) => url.endsWith('/messages'))).toBe(false);
+  });
+
+  it('skips the history lookup for a known staged prompt and rejects a delayed peer read after switching', async () => {
+    const {service, mockHttp, projection, sseInstances} = await runningSession();
+    projection.items = [{id: 'q', message_id: 'staged-id', turn_id: 8, ordinal: 1,
+      version: 3, state: 'started', content: 'staged', created_at: '2026-12-01T10:01:00Z'}];
+    projection.cursor = 3;
+    const history = new Subject<any>();
+    mockHttp.get.mockImplementation((url: string) => url.endsWith('/messages')
+      ? history : url.endsWith('/submissions') ? of({...projection}) : activeSessionGet(url));
+    fireSseMessage(sseInstances[0], {method: 'turn.started', params: {
+      turn_id: 8, input_id: 'staged-id', activation_id: 'b',
+    }}, '1:3');
+    await vi.waitFor(() => expect(service.turns().filter(isUserTurn)).toHaveLength(1));
+    expect(history.observed).toBe(false);
+    fireSseMessage(sseInstances[0], {method: 'turn.started', params: {
+      turn_id: 9, input_id: 'late-id', activation_id: 'c',
+    }}, '1:4');
+    await vi.waitFor(() => expect(history.observed).toBe(true));
+    service.disconnect();
+    history.next({conversation_revision: 0, messages: [
+      {id: 'late-id', role: 'human', turn_number: 9, content: 'late'},
+    ]});
+    await Promise.resolve();
+    expect(service.turns().filter(isUserTurn)).toHaveLength(0);
+  });
+
+  it('stages Queue even before the queue-only capability read has caught up to turn.started', async () => {
+    const {service, mockHttp, projection} = await runningSession();
+    Object.assign(projection, {turn_id: null, activation_id: null, can_queue: false,
+      steer_enabled: false, can_steer: false});
+    await service.submissions.refresh();
+    mockHttp.post.mockImplementationOnce((_url: string, body: Record<string, unknown>) => {
+      const row = {...body, id: 'later', version: 1, ordinal: 1, state: 'waiting'};
+      projection.items = [row];
+      projection.cursor = 1;
+      return of({accepted: true, item: row});
+    });
+    await service.sendMessage('afterwards');
+    expect(mockHttp.post.mock.calls[0][0]).toMatch(/\/submissions$/);
+    expect(mockHttp.post.mock.calls[0][1]).toMatchObject({action: 'queue', target_turn_id: 7});
+    await vi.waitFor(() => expect(service.submissions.queued()).toHaveLength(1));
+    expect(service.pendingTurnCount()).toBe(0);
+  });
+
+  it('uses the original request and target on transport retry without another turn or clock', async () => {
+    const {service, mockHttp, projection, sseInstances} = await runningSession();
+    const clock = service.turnClock();
+    expect(clock).toMatchObject({turnId: '7', elapsed: 134000});
+    mockHttp.post.mockReturnValueOnce(throwError(() => ({status: 0})));
+    await service.sendMessage('focus', {action: 'steer'});
+    await vi.waitFor(() => expect(service.outboxStalled()).toBe(true));
+    const [url, original] = mockHttp.post.mock.calls[0];
+    expect(url).toMatch(/\/submissions$/);
+    expect(original).toMatchObject({
+      action: 'steer', content: 'focus', target_turn_id: 7, activation_id: 'a', expected_conversation_revision: 0,
+    });
+    const row = {...original, id: 'correction-1', turn_id: 7, state: 'held', version: 1, ordinal: 1};
+    projection.activation_id = 'successor';
+    projection.turn_id = 8;
+    mockHttp.post.mockImplementationOnce(() => {
+      projection.items = [row];
+      projection.cursor = 1;
+      return of({accepted: true, item: row});
+    });
+    service.retryQueuedSends();
+    await vi.waitFor(() => expect(service.outbox()).toHaveLength(0));
+    expect(mockHttp.post.mock.calls[1]).toEqual([url, original]);
+    expect(service.submissions.corrections()).toHaveLength(1);
+    expect(service.submissions.queued()).toHaveLength(0);
+    expect(service.pendingTurnCount()).toBe(0);
+    expect(service.turns().filter(isUserTurn)).toHaveLength(0);
+    expect(service.turnClock()).toBe(clock);
+    projection.items = [{...row, version: 2, state: 'included'}];
+    projection.cursor = 2;
+    const frame = {method: 'turn.correction', params: {turn_id: 7, id: row.id, content: 'focus'}};
+    fireSseMessage(sseInstances[0], frame, '1:3');
+    fireSseMessage(sseInstances[0], frame, '1:3');
+    await vi.waitFor(() => expect(service.submissions.corrections()).toHaveLength(0));
+    expect(service.currentStreamingTurn()?.events).toEqual([
+      expect.objectContaining({kind: 'correction', content: 'focus'}),
+    ]);
+    expect(service.turnClock()).toBe(clock);
+    fireSseMessage(sseInstances[0], {method: 'turn.completed', params: {turn_id: 7}}, '1:4');
+    expect(service.turnClock()).toBeNull();
+  });
+
+  it('retires the exact optimistic send from a change read even if the POST never answers', async () => {
+    const {service, mockHttp, projection, sseInstances} = await runningSession();
+    const response = new Subject<any>();
+    mockHttp.post.mockReturnValueOnce(response);
+    await service.sendMessage('later', {action: 'queue'});
+    const [, body] = mockHttp.post.mock.calls[0];
+    projection.items = [{...body, id: 'queue-1', state: 'waiting', version: 1, ordinal: 1}];
+    projection.cursor = 1;
+    fireSseNamedEvent(sseInstances[0], 'transcript.changed', {});
+    await vi.waitFor(() => expect(service.outbox()).toHaveLength(0));
+    expect(service.submissions.queued()).toHaveLength(1);
+    expect(service.turns().filter(isUserTurn)).toHaveLength(0);
+    response.error({status: 0});
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(service.outboxStalled()).toBe(false);
+    expect(service.error()).toBeNull();
+  });
+
+  it.each(['review', 'uncertain'])('keeps a copied draft out of /input while %s blocks a fresh turn', async state => {
+    const {service, mockHttp, projection, sseInstances} = await runningSession();
+    projection.items = [{id: 'correction-1', turn_id: 7, state, action: 'steer',
+      version: 2, ordinal: 1, content: 'focus'}];
+    projection.cursor = 2;
+    fireSseMessage(sseInstances[0], {method: 'turn.completed', params: {turn_id: 7}}, '1:3');
+    await vi.waitFor(() => expect(service.submissions.corrections()).toHaveLength(1));
+    expect(await service.sendMessage('focus')).toBe(false);
+    expect(mockHttp.post).not.toHaveBeenCalled();
+    expect(service.outbox()).toHaveLength(0);
+    expect(service.error()).toBe('chat.followUp.pending');
+    projection.items.push({id: 'task', state: 'waiting', action: 'queue', version: 1, ordinal: 2});
+    projection.cursor = 3;
+    await service.submissions.refresh();
+    await vi.waitFor(() => expect(service.submissions.queued()).toHaveLength(1));
+    expect(service.submissions.paused()).toBe(state === 'uncertain');
+    expect(service.isAwaitingTurn()).toBe(state !== 'uncertain');
+  });
+
+  it('does not convert a stale Steer into a new request on the next readiness signal', async () => {
+    const {service, mockHttp, sseInstances} = await runningSession();
+    mockHttp.post.mockReturnValueOnce(throwError(() => ({status: 409, error: {detail: {code: 'stale_target'}}})));
+    await service.sendMessage('focus', {action: 'steer'});
+    await vi.waitFor(() => expect(service.outboxStalled()).toBe(true));
+    expect(service.outbox()[0]).toMatchObject({requiresReview: true, displayContent: 'focus'});
+    fireSseMessage(sseInstances[0], {method: 'ready'}, '1:4');
+    expect(mockHttp.post).toHaveBeenCalledOnce();
+    expect(service.takeQueuedSendForReview(service.outbox()[0].localId)).toBe('focus');
+    expect(service.outbox()).toHaveLength(0);
+  });
+
+  it('never sends Steer to a legacy server or treats an empty reply as an input receipt', async () => {
+    const {service, mockHttp} = await readySession();
+    expect(await service.sendMessage('correction', {action: 'steer'})).toBe(false);
+    expect(mockHttp.post).not.toHaveBeenCalled();
+    mockHttp.post.mockReturnValueOnce(of({}));
+    await service.sendMessage('ordinary');
+    await vi.waitFor(() => expect(service.outboxStalled()).toBe(true));
+    expect(service.outbox()).toHaveLength(1);
+    expect(service.pendingTurnCount()).toBe(0);
+    expect((service as any).sendKickstartTimer).toBeNull();
+  });
+
   it('sendMessage POSTs to /input with the user content', async () => {
     const ctx = await readySession();
     await ctx.service.sendMessage('hello');
@@ -3897,7 +4110,7 @@ describe('PersistentChatService — REST sends', () => {
   async function acceptedSendToAsleepSession(
     threadId: string,
     answer: () => Record<string, unknown>,
-    { lane = 'stateless', accepted = {} }: { lane?: 'stateless' | 'pinned'; accepted?: unknown } = {},
+    { lane = 'stateless', accepted = {accepted: true} }: { lane?: 'stateless' | 'pinned'; accepted?: unknown } = {},
   ) {
     const ctx = createService();
     ctx.service.threadId.set(threadId);
@@ -4273,6 +4486,9 @@ describe('PersistentChatService — REST sends', () => {
       expect(ctx.reads()).toBe(1);
       expect(ctx.service.threadStatus()).toBe('suspended');
       expect(ctx.service.workspaceLifecycle()).toEqual(vmWaking);
+      expect(ctx.service.outbox()).toHaveLength(1);
+      expect(ctx.service.pendingTurnCount()).toBe(0);
+      expect(ctx.service.isAwaitingTurn()).toBe(false);
       expect(ctx.service.containerLifecycle()).toBeNull();
       await vi.advanceTimersByTimeAsync(3 * WATCHDOG_INTERVAL_MS);
       expect(ctx.reads()).toBe(1);

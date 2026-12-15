@@ -124,6 +124,7 @@ export interface CachedThreadMessage {
       }[]
     | null;
   turn_number: number | null;
+  seq?: string | null;
   tool_call_id?: string | null;
   thinking?: string | null;
   /** The row's `metrics` JSON (carries the subagent recovery marker). */

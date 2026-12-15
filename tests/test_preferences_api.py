@@ -286,6 +286,10 @@ async def test_empty_role_defaults_preserve_none_and_platform_fallbacks(
                 }
             },
         ),
+        *[
+            ({"session_enter_action": mode}, {"session_enter_action": mode})
+            for mode in ("model_default", "steer", "queue", None)
+        ],
         (
             {"read_aloud": {"reasoning_level": "HIGH", "custom_prompt": "read this"}},
             {"read_aloud": {"reasoning_level": "high", "custom_prompt": "read this"}},
@@ -338,6 +342,7 @@ async def test_empty_or_only_unknown_patch_remains_400_after_auth(
 @pytest.mark.parametrize(
     "body,field",
     [
+        ({"session_enter_action": "send"}, "session_enter_action"),
         ({"read_aloud": {"reasoning_level": "ultra"}}, "read_aloud"),
         ({"read_aloud": {"custom_prompt": "x" * 1001}}, "read_aloud"),
         ({"communication": {"channels": {"email": "false"}}}, "communication"),

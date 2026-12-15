@@ -50,6 +50,7 @@ spec:
         # The session subagent fan-out switch is read once at startup and is
         # the rollback lever (parallel_subagents.md §12): clearing it must
         # replace every replica even when the optional Reloader is disabled.
+        checksum/session-composer: {{ .Values.orchestrator.sessionComposer | default "off" | sha256sum | quote }}
         checksum/session-subagent-fanout-lanes: {{ dict "sessionSubagentFanoutLanes" (.Values.orchestrator.sessionSubagentFanoutLanes | default "") | toJson | sha256sum | quote }}
         # Completion/control policy is read once at process startup. Hash the
         # exact ConfigMap inputs so mode and finalizer changes replace every
@@ -1708,6 +1709,11 @@ spec:
                 configMapKeyRef:
                   name: {{ include "srw.configMapName" . }}
                   key: OFFICER_AUTO_PULL_RELEASE_ENABLED
+            - name: SESSION_COMPOSER
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "srw.configMapName" . }}
+                  key: SESSION_COMPOSER
             - name: SESSION_SUBAGENT_FANOUT_LANES
               valueFrom:
                 configMapKeyRef:

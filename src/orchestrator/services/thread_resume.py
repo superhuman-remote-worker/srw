@@ -53,6 +53,7 @@ from orchestrator.services.session_runtime_admission import (
 from orchestrator.services.stateless_workspace_gate import thread_metadata_object
 from orchestrator.services.thread_retirement import ThreadRetirementOperations
 from shared.runtime.core.loader import canonical_config_name
+from shared.thread_rewind import UnsafeRewind
 
 
 @dataclass(frozen=True, slots=True)
@@ -1151,9 +1152,12 @@ async def rewind_thread_detached(
         raise HTTPException(
             status_code=400, detail="Rewind targets must be user messages"
         )
-    result = await postgres_db.apply_thread_rewind(
-        thread_id, from_seq=row["seq"], actor=str(user["id"])
-    )
+    try:
+        result = await postgres_db.apply_thread_rewind(
+            thread_id, from_seq=row["seq"], actor=str(user["id"])
+        )
+    except UnsafeRewind as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {
         "rewind_id": result["rewind_id"],
         "swept": result["swept"],

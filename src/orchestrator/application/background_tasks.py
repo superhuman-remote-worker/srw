@@ -116,6 +116,7 @@ BACKGROUND_TASK_SHUTDOWN_ORDER: tuple[str, ...] = (
     "sudo_sweeper",
     "thread_events_prune",
     "run_queue_reaper",
+    "session_submissions",
     "stateless_deletion_cost",
     "session_memory_effect",
     "memory_review",
@@ -410,6 +411,15 @@ async def start_background_tasks(
     tasks.start(
         "run_queue_reaper",
         run_queue_reaper_loop(resources.postgres_db, resources.shutdown_event),
+    )
+    from orchestrator.services.session_submissions import reconcile_submissions
+
+    tasks.start(
+        "session_submissions",
+        reconcile_submissions(
+            transport_composition.stateless_input_dependencies(resources),
+            resources.shutdown_event,
+        ),
     )
     # Pod-deletion-cost reconciler (capacity_ux_and_queue_autoscaling.md §2):
     # leader-gated on its OWN advisory lock (STATELESS_DELETION_COST_ID), it

@@ -459,6 +459,11 @@ GET    /api/persistent/threads/{thread_id}/run-record                           
 GET    /api/persistent/threads/{thread_id}/state                                        pat=chat:read       gated:require_thread_owner
 GET    /api/persistent/threads/{thread_id}/stream                                       pat=chat:read       gated:require_thread_owner
 GET    /api/persistent/threads/{thread_id}/subagents                                    pat=chat:read       gated:require_thread_owner
+GET    /api/persistent/threads/{thread_id}/submissions                                  pat=chat:read       gated:require_thread_owner
+POST   /api/persistent/threads/{thread_id}/submissions                                  pat=chat:write      gated:require_thread_owner
+POST   /api/persistent/threads/{thread_id}/submissions/resume                           pat=chat:write      gated:require_thread_owner
+DELETE /api/persistent/threads/{thread_id}/submissions/{item_id}                        pat=chat:write      gated:require_thread_owner
+PATCH  /api/persistent/threads/{thread_id}/submissions/{item_id}                        pat=chat:write      gated:require_thread_owner
 GET    /api/persistent/threads/{thread_id}/tool-groups                                  pat=chat:read       gated:require_thread_owner
 POST   /api/persistent/threads/{thread_id}/transcribe                                   pat=chat:write      gated:require_thread_owner
 POST   /api/persistent/threads/{thread_id}/tts                                          pat=chat:write      gated:require_thread_owner

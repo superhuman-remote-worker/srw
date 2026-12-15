@@ -105,7 +105,16 @@ export interface CompactionEvent {
     startedAt: number;
 }
 
-export type TurnEvent = ThoughtEvent | TextEvent | ToolCallEvent | CompactionEvent;
+/** A user correction already included in this turn's model request. It is
+ * never a scheduled user turn or an independent rewind target. */
+export interface CorrectionEvent {
+    kind: 'correction';
+    id: string;
+    content: string;
+    startedAt: number;
+}
+
+export type TurnEvent = ThoughtEvent | TextEvent | ToolCallEvent | CompactionEvent | CorrectionEvent;
 
 export type AssistantTurnStatus = 'streaming' | 'done' | 'interrupted' | 'error';
 
@@ -345,7 +354,7 @@ export function collapsedAnswer(turn: AssistantTurn): string {
             continue;
         }
         if (parts.length > 0) break; // reached the lead-up before the answer run
-        if (isEventInFlight(e)) break; // still working → no final answer yet
+        if (e.kind === 'correction' || isEventInFlight(e)) break; // still working → no final answer yet
         // else: a completed tool call / finished thought / compaction marker
         // trailing the answer — skip it and keep looking back for the prose.
     }

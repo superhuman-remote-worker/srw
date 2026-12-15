@@ -58,6 +58,23 @@ afterEach(async () => {
 });
 
 describe('IndexedDbService session history storage', () => {
+  it('keeps submission changes and cursor atomic across two tabs and reload', async () => {
+    const first = await openService();
+    const second = await openService();
+    const key = 'user:thread:1';
+    const recent = {key, conversation_revision: 0, cursor: 6, items: []};
+    await second.saveSubmissions(recent);
+    await first.saveSubmissions({...recent, cursor: 2});
+    expect(await first.getSubmissions(key)).toEqual(recent);
+    await second.saveSubmissions({...recent, conversation_revision: 1, cursor: 1});
+    await first.saveSubmissions({...recent, cursor: 12});
+    closeService(first);
+    const reloaded = await openService();
+    expect(await reloaded.getSubmissions(key)).toMatchObject({conversation_revision: 1, cursor: 1});
+    await reloaded.clearSubmissions(key);
+    expect(await second.getSubmissions(key)).toBeUndefined();
+  });
+
   it('reads REST-shaped versioned messages chronologically on cold load and reopen', async () => {
     const service = await openService();
     const result = await service.applyThreadHistoryPage(threadId, 0, 0, [late, early]);

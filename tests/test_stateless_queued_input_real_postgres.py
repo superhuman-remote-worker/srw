@@ -477,6 +477,8 @@ async def test_input_admitted_while_a_turn_runs_is_executed_after_it(
         )
     assert a_answer_seq > humans[1]["seq"]
     assert a["turn_id"] == 1
+    assert a["queue"]["message_id"].startswith("msg_")
+    assert a["queue"]["input_id"] == str(humans[0]["id"])
     assert [row[2] for row in turns.executed] == ["input A", "input B"]
     assert await _answers(store, thread_id) == [
         (1, "answer to input A"),

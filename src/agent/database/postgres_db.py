@@ -33,6 +33,16 @@ from shared.row_identity import (
     _coerce_row_id as _coerce_row_id,
 )
 from shared.runtime.core.message_markers import PERSIST_ROLE_CONTEXT
+from shared.thread_conversation import INCLUDED_CORRECTION_SQL
+from shared.thread_rewind import (
+    LIVE_USER_TARGET_SQL,
+    REWIND_PREVIEW_SQL,
+    REWIND_RESWEEP_SQL,
+    REWIND_SWEEP_SQL,
+    SESSION_MEMORY_REWIND_GUARD_SQL,
+    SURVIVING_TURN_SQL,
+    UnsafeRewind,
+)
 
 try:
     import asyncpg
@@ -1411,6 +1421,7 @@ class PostgresDB:
         newest_first: bool = False,
         include_provider_raw: bool = False,
         order_by_seq: bool = False,
+        protected_ids: tuple[str, ...] = (),
     ) -> List[Dict[str, Any]]:
         """Load thread message history. Ordered by turn_number, created_at ASC.
 
@@ -1431,11 +1442,11 @@ class PostgresDB:
         cursor: a compaction records ``boundary_seq`` = the seq of the last
         message its summary covers, and resume loads the summary plus the rows
         after that message — the agent's real live tail — instead of whole
-        post-boundary turns. "After" is ``seq > S`` or a later turn than row
-        ``S``'s: input typed during a tool call has a lower ``seq`` than the rest
-        of its turn and belongs to the next one, so the summary may never have
-        seen it. Preferred over ``since_turn`` when the checkpoint carries a
-        ``boundary_seq``.
+        post-boundary turns. The cursor is (consuming turn, seq). Input
+        accepted during a tool call belongs to a later turn even though its
+        seq is lower. The earlier turn's results stay covered by a later
+        cursor. Include protected rows from the checkpoint even inside the
+        covered prefix. A single predicate returns each matching id once.
 
         Pass ``newest_first=True`` (with a ``limit``) for the resume backstop:
         the rows are selected ``seq DESC LIMIT N`` (the **newest** N, not the
@@ -1473,12 +1484,6 @@ class PostgresDB:
         if seq_gt is not None:
             params.append(seq_gt)
             boundary = f"${len(params)}"
-            # The summary covers a prefix of the conversation, which is ordered
-            # by turn and then seq. Input typed during a tool call has a lower
-            # seq than the rest of that turn, so a bare `seq > S` cursor drops
-            # it when the summary did not cover it. Load every row written
-            # after the boundary row, as before, plus every row of a later turn
-            # than the boundary row's.
             boundary_join = f"""
             LEFT JOIN (
                 SELECT COALESCE(
@@ -1490,10 +1495,17 @@ class PostgresDB:
                   ON boundary_delivery.message_id = boundary_message.id
                 WHERE boundary_message.thread_id = $1
                   AND boundary_message.seq = {boundary}
+                  AND boundary_message.rewound_at IS NULL
                 LIMIT 1
             ) AS boundary ON TRUE"""
-            seq_cursor = f"""
-              AND (seq > {boundary} OR {row_turn} > boundary.turn)"""
+            after = f"""({row_turn} > boundary.turn OR
+                     (seq > {boundary} AND (
+                         {row_turn} = boundary.turn OR {row_turn} IS NULL
+                         OR boundary.turn IS NULL)))"""
+            if protected_ids:
+                params.append(list(protected_ids))
+                after = f"({after} OR message.id = ANY(${len(params)}::uuid[]))"
+            seq_cursor = f" AND {after}"
         query = f"""
             SELECT message.id, message.role, message.content,
                    message.tool_calls, message.tool_call_id,
@@ -1506,6 +1518,7 @@ class PostgresDB:
             WHERE message.thread_id = $1
               AND message.role NOT IN ('summary', 'error')
               AND message.rewound_at IS NULL
+              AND {INCLUDED_CORRECTION_SQL}
               AND (
                     delivery.state IS NULL
                     OR delivery.state NOT IN (
@@ -1576,24 +1589,27 @@ class PostgresDB:
         """Return the latest compaction checkpoint for this thread, if any.
 
         Reads the newest ``role='summary'`` row (which the main history query
-        excludes). Used by the resume path: if a checkpoint exists, restore
-        ``[summary] + history(since_turn=boundary_turn)`` instead of the full
-        log — avoids re-loading hundreds of messages and re-summarizing from
-        scratch.
+        excludes). A verified checkpoint restores the summary, the ordered
+        protected rows and the exact conversation tail. This avoids
+        re-loading hundreds of messages and re-summarizing from scratch.
 
         Rolling compactions merge prior summaries into a single new row, so the
         newest row always carries the cumulative summary. Returns ``None`` when
         no compaction has been persisted yet (back-compat: fall back to full
-        load). ``boundary_turn`` may be ``None`` on rows written before the
-        checkpoint feature shipped — caller must also fall back in that case.
+        load). A checkpoint lacking an exact cursor requires a guarded
+        rebuild from raw history.
         """
         query = """
-            SELECT content, metrics, turn_number
+            SELECT content, metrics, turn_number,
+                   EXISTS (
+                       SELECT 1 FROM thread_messages AS correction
+                       WHERE correction.thread_id = $1
+                         AND correction.role = 'correction'
+                         AND correction.rewound_at IS NULL
+                   ) AS has_corrections
             FROM thread_messages
-            WHERE thread_id = $1
-              AND role = 'summary'
-              AND rewound_at IS NULL
-            ORDER BY turn_number DESC NULLS LAST, created_at DESC
+            WHERE thread_id = $1 AND role = 'summary' AND rewound_at IS NULL
+            ORDER BY turn_number DESC NULLS LAST, seq DESC
             LIMIT 1
         """
         row = await self.fetchrow(query, thread_id)
@@ -1610,6 +1626,9 @@ class PostgresDB:
             "summary": row["content"] or "",
             "boundary_turn": metrics.get("boundary_turn"),
             "boundary_seq": metrics.get("boundary_seq"),
+            "boundary_id": metrics.get("boundary_id"),
+            "protected_ids": metrics.get("protected_ids"),
+            "has_corrections": row.get("has_corrections", False),
             "turn_number": row["turn_number"],
             "before": metrics.get("before"),
             "after": metrics.get("after"),
@@ -1630,8 +1649,8 @@ class PostgresDB:
         for the summary row. The in-memory id is coerced the same way it was on
         write (``_coerce_row_id``), so a provider/minted id resolves to its row.
         Returns ``None`` when the message isn't persisted (a transient injection,
-        or a resume-time fresh-id message) — the caller then leaves
-        ``boundary_seq`` unset and falls back to ``boundary_turn``.
+        or a resume-time fresh-id message). A checkpoint without an exact
+        cursor cannot be used to skip raw rows on resume.
         """
         row = await self.fetchrow(
             "SELECT seq FROM thread_messages "
@@ -1651,14 +1670,23 @@ class PostgresDB:
         is not a valid rewind target.
         """
         row = await self.fetchrow(
-            "SELECT seq, role, content FROM thread_messages "
-            "WHERE thread_id = $1 AND id = $2 AND rewound_at IS NULL",
-            thread_id,
-            _coerce_row_id(msg_id),
+            LIVE_USER_TARGET_SQL, thread_id, _coerce_row_id(msg_id)
         )
         if row is None:
             return None
-        return {"seq": row["seq"], "role": row["role"], "content": row["content"]}
+        cut = await self.fetchrow(REWIND_PREVIEW_SQL, thread_id, row["seq"])
+        refusal = cut["refusal"]
+        if not refusal and await self.fetchrow(
+            SESSION_MEMORY_REWIND_GUARD_SQL, thread_id, row["seq"]
+        ):
+            refusal = "pending_final_memory"
+        return {
+            "seq": row["seq"],
+            "role": row["role"],
+            "content": row["content"],
+            "rewind_refusal": refusal,
+            "interleaved": cut["interleaved"],
+        }
 
     async def apply_rewind(
         self,
@@ -1670,7 +1698,7 @@ class PostgresDB:
         restored_to_sha: Optional[str] = None,
         restore_commit_sha: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Tombstone the tail at ``seq >= from_seq`` and ledger the rewind.
+        """Tombstone whole turns from the selected input and ledger the rewind.
 
         One transaction: the sweep (skipped for mode='code' — files-only
         rewinds leave the transcript untouched), the ``thread_rewinds``
@@ -1678,9 +1706,8 @@ class PostgresDB:
         ``turn_count``, and a clamp of the durable memory-extraction cursor to
         that surviving turn. The clamp updates an existing cursor only: a
         thread that has never extracted memory must retain the implicit zero
-        baseline. Idempotent re-run sweeps 0 rows (the ``rewound_at IS NULL``
-        guard) but does append a second ledger row — callers serialize
-        (session loop / advisory lock).
+        baseline. The sweep rechecks eligibility under the thread lock. A
+        stale, ambiguous or busy target can never create a ledger entry.
         """
         if mode not in ("both", "conversation", "code"):
             raise ValueError(f"invalid rewind mode: {mode}")
@@ -1702,29 +1729,25 @@ class PostgresDB:
                     raise ValueError("session thread no longer exists")
                 if lease is not None:
                     await _require_run_queue_fence(conn, lease)
+                elif (identity := _active_pinned_write_identity()) is not None:
+                    await _require_pinned_write_fence(conn, thread_id, identity)
+                if mode in ("both", "code"):
+                    cut = await conn.fetchrow(REWIND_PREVIEW_SQL, thread_id, from_seq)
+                    if cut["refusal"] or cut["interleaved"]:
+                        raise UnsafeRewind(
+                            "Workspace checkpoint no longer matches this turn"
+                        )
                 if mode in ("both", "conversation"):
                     unfinished = await conn.fetch(
-                        self._SESSION_MEMORY_REWIND_GUARD_SQL,
+                        SESSION_MEMORY_REWIND_GUARD_SQL + " FOR UPDATE OF effect",
                         thread_id,
                         from_seq,
                     )
                     if unfinished:
-                        raise RuntimeError("rewind waits for final-memory extraction")
-                    swept = await conn.fetchval(
-                        """
-                        WITH swept AS (
-                            UPDATE thread_messages
-                            SET rewound_at = now()
-                            WHERE thread_id = $1
-                              AND seq >= $2
-                              AND rewound_at IS NULL
-                            RETURNING 1
-                        )
-                        SELECT COUNT(*) FROM swept
-                        """,
-                        thread_id,
-                        from_seq,
-                    )
+                        raise UnsafeRewind("rewind waits for final-memory extraction")
+                    swept = await conn.fetchval(REWIND_SWEEP_SQL, thread_id, from_seq)
+                    if not swept:
+                        raise UnsafeRewind("Rewind target changed or has pending work")
                 row = await conn.fetchrow(
                     """
                     INSERT INTO thread_rewinds
@@ -1742,17 +1765,14 @@ class PostgresDB:
                     restored_to_sha,
                     restore_commit_sha,
                 )
-                surviving_turn = await conn.fetchval(
-                    """
-                    SELECT COALESCE(MAX(turn_number), 0)
-                    FROM thread_messages
-                    WHERE thread_id = $1
-                      AND rewound_at IS NULL
-                      AND role NOT IN ('summary', 'error')
-                    """,
-                    thread_id,
-                )
+                surviving_turn = await conn.fetchval(SURVIVING_TURN_SQL, thread_id)
                 if mode in ("both", "conversation"):
+                    await conn.execute(
+                        "UPDATE threads SET conversation_revision=conversation_revision+1, "
+                        "total_turns=$2 WHERE id=$1",
+                        thread_id,
+                        int(surviving_turn or 0),
+                    )
                     # Rewind and cursor movement are one commit. Without this,
                     # a cursor from the abandoned future (for example 10 after
                     # rewinding to turn 5) suppresses extraction on the rebuilt
@@ -1791,21 +1811,7 @@ class PostgresDB:
         the *same* rewind, not a new one.
         """
         async with self.acquire() as conn:
-            swept = await conn.fetchval(
-                """
-                WITH swept AS (
-                    UPDATE thread_messages
-                    SET rewound_at = now()
-                    WHERE thread_id = $1
-                      AND seq >= $2
-                      AND rewound_at IS NULL
-                    RETURNING 1
-                )
-                SELECT COUNT(*) FROM swept
-                """,
-                thread_id,
-                from_seq,
-            )
+            swept = await conn.fetchval(REWIND_RESWEEP_SQL, thread_id, from_seq)
         return int(swept or 0)
 
     async def record_turn_commit(self, thread_id: str, commit_sha: str) -> None:
@@ -2512,20 +2518,6 @@ class PostgresDB:
               'end_seq', $8::bigint
           )
         LIMIT 1
-    """
-    _SESSION_MEMORY_REWIND_GUARD_SQL = """
-        SELECT effect.producer_id
-        FROM completion_effects AS effect
-        JOIN thread_messages AS boundary
-          ON boundary.thread_id = effect.scope_id
-         AND boundary.turn_execution_id = effect.producer_id
-        WHERE effect.producer_kind = 'session_turn'
-          AND effect.effect_name = 'final_memory_extraction'
-          AND effect.scope_id = $1::uuid
-          AND effect.state = 'pending'
-          AND boundary.seq >= $2::bigint
-        ORDER BY boundary.seq, effect.producer_id
-        FOR UPDATE OF effect
     """
 
     async def save_thread_message(

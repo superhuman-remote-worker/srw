@@ -112,6 +112,10 @@ import type {SessionUnknownToolCall, SessionUnknownToolResultDecision} from '../
 import {ErrorMessageService} from '../../core/services/error-message.service';
 import {ExternalImageDirective} from '../../ui/external-image';
 import {AttachmentThumbComponent, canThumbnail} from './attachment-thumb.component';
+import {SessionFollowupsComponent} from './session-followups.component';
+import {FollowUpAction, resolveFollowUp} from '../../core/models/session-submission.model';
+import {SettingsService} from '../../core/services/settings.service';
+import {ModelService} from '../../core/services/model.service';
 import {SessionListService} from '../../core/services/session-list.service';
 
 interface SlashCommand {
@@ -1206,6 +1210,7 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
         McpQuestionCardComponent,
         SshConnectPanelComponent,
         ChatEmptyStateComponent,
+        SessionFollowupsComponent,
     ],
     template: `
     <div class="chat-container"
@@ -1271,9 +1276,6 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
 
             <!-- Transient conditions: conditional and usually absent, so they cost
                  nothing when nothing is wrong. -->
-            @if (chat.agentSilenceSeconds() >= 30 && !chat.compaction()) {
-              <app-badge tone="warning" size="sm">{{ 'chat.status.agentQuiet' | transloco:{ seconds: chat.agentSilenceSeconds() } }}</app-badge>
-            }
             @if (chat.compaction(); as comp) {
               <app-badge tone="warning" size="sm">{{ 'chat.compactionLive.footer' | transloco:{ current: comp.currentPass > 0 ? comp.currentPass : 1, total: comp.nPasses, elapsed: compactionElapsed() } }}</app-badge>
             }
@@ -1862,7 +1864,9 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
                   @if (stalled) {
                     @let requiresReview = chat.outboxItem(turn.id)?.requiresReview;
                     <div class="queued-actions">
-                      <span class="queued-note">{{ (requiresReview ? 'chat.rewind.staleOutbox' : 'chat.queued.notSent') | transloco }}</span>
+                      <span class="queued-note">{{ (chat.outboxItem(turn.id)?.submission
+                        ? (requiresReview ? 'chat.followUp.unavailable' : 'chat.followUp.unconfirmed')
+                        : (requiresReview ? 'chat.rewind.staleOutbox' : 'chat.queued.notSent')) | transloco }}</span>
                       @if (requiresReview) {
                         <button type="button" class="queued-action"
                                 (click)="reviewQueuedSend(turn.id)">{{ 'chat.rewind.reviewDraft' | transloco }}</button>
@@ -1944,6 +1948,14 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
                       <div class="event-tool">
                         <ng-container [ngTemplateOutlet]="toolDetails" [ngTemplateOutletContext]="{ $implicit: [nc], turn: turn }"></ng-container>
                       </div>
+                    }
+                    @for (event of turn.events; track event.id) {
+                      @if (event.kind === 'correction') {
+                        <div class="turn-correction" data-testid="chat-correction">
+                          <strong>{{ 'chat.followUp.included' | transloco }}</strong>
+                          <span>{{ event.content }}</span>
+                        </div>
+                      }
                     }
                     @let answer = finalAnswer(turn);
                     @if (answer) {
@@ -2040,6 +2052,12 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
                                         [citationScope]="citationScopeFor(turn)"
                                         [katexDefer]="group.event.status === 'streaming'"
                                         (workspaceFileOpen)="workspaceFileRequested.emit($event)"></markdown>
+                            </div>
+                          }
+                          @case ('correction') {
+                            <div class="turn-correction" data-testid="chat-correction">
+                              <strong>{{ 'chat.followUp.included' | transloco }}</strong>
+                              <span>{{ group.event.content }}</span>
                             </div>
                           }
                           @case ('compaction') {
@@ -2522,6 +2540,20 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
            This block used to be removed entirely on 'ended', which stranded a
            half-typed message as unreadable, uneditable state. -->
       <div class="composer-wrap">
+        <app-session-followups (reviewDraft)="restoreFollowUp($event)" />
+        <div class="turn-strip" [class.has-turn]="showStop()">
+          <span class="turn-phase" role="status" aria-atomic="true">{{ turnPhase() }}</span>
+          @if (showStop()) {
+            <button type="button" class="turn-clock" (click)="chatPrefs.setShowTurnActivity(!chatPrefs.showTurnActivity())"
+                    [title]="(chatPrefs.showTurnActivity() ? 'chat.status.hideTimer' : 'chat.status.showTimer') | transloco"
+                    [attr.aria-label]="(chatPrefs.showTurnActivity() ? 'chat.status.hideTimer' : 'chat.status.showTimer') | transloco"
+                    [attr.aria-pressed]="chatPrefs.showTurnActivity()">
+              <app-icon size="sm" aria-hidden="true">schedule</app-icon>
+            </button>
+            @if (turnElapsed(); as elapsed) {
+              <span class="turn-elapsed" role="timer" aria-live="off">{{ elapsed }}</span>
+            }
+          }
         <!-- Live token telemetry (usage.updated frames): latest context fill
              + cumulative output/reasoning for the running turn. -->
         @if (chat.currentUsage(); as u) {
@@ -2550,8 +2582,10 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
             }
           </div>
         }
+        </div>
         <div
           class="composer"
+          [class.has-stop]="showStop()"
           [class.focused]="inputFocused()"
           [class.disabled]="!canCompose()"
           [class.recording]="voiceStripShown()"
@@ -2718,6 +2752,9 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
           }
 
           @if (!voiceStripShown()) {
+          @if (showSteer() && (inputText.trim() || visibleComposerAttachments().length)) {
+            <div class="follow-up-hint" id="chat-follow-up-hint">{{ steerHint() | transloco }}</div>
+          }
           <div class="composer-row">
             <!-- Attach button + popover menu. Open whenever the composer is:
                  a chip rides the outbox with the text, so on the landing
@@ -2753,7 +2790,7 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
             </div>
 
             <!-- Direct camera shortcut on mobile devices -->
-            @if (hasCamera() && isMobileDevice()) {
+            @if (hasCamera() && isMobileDevice() && !showSteer()) {
               <button
                 type="button"
                 class="ctrl"
@@ -2783,33 +2820,49 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
                 <app-icon size="sm" class="action-icon">mic</app-icon>
               </button>
             }
-            <!-- Send: stop/spinner while a turn is in flight.
-                 pointerdown.preventDefault keeps the textarea focused through the
-                 tap, so the on-screen keyboard doesn't reflow the whole column
-                 mid-tap; on mobile send() then blurs deliberately, dismissing the
-                 keyboard so the reply gets the reclaimed height. -->
-            <button
-              type="button"
-              class="send"
-              data-testid="chat-send"
-              [class.stop]="chat.isStreaming() && !chat.isInterrupting()"
-              [class.interrupting]="chat.isInterrupting()"
-              [class.pending]="isPendingSend()"
-              [title]="sendTitleKey() | transloco"
-              [attr.aria-label]="(chat.isStreaming() ? 'chat.composer.stop' : 'chat.composer.send') | transloco"
-              (pointerdown)="$event.preventDefault()"
-              (click)="chat.isStreaming() ? chat.interrupt() : send()"
-              [disabled]="chat.isInterrupting() || (!chat.isStreaming() && !canSend())"
-            >
-              @if (isPendingSend() || chat.isInterrupting() || chat.isAwaitingTurn()) {
-                <span class="action-spinner"></span>
-              } @else if (chat.isStreaming()) {
-                <app-icon size="sm" class="action-icon">stop</app-icon>
-              } @else {
-                <app-icon size="sm" class="action-icon">arrow_upward</app-icon>
+            <div class="send-actions">
+              @if (showSteer()) {
+                <button type="button" class="send queue" data-testid="chat-steer"
+                        [class.secondary]="defaultAction() !== 'steer'"
+                        [attr.aria-keyshortcuts]="shortcut('steer')"
+                        [title]="steerHint() | transloco"
+                        [attr.aria-label]="'chat.composer.steer' | transloco"
+                        [attr.aria-describedby]="inputText.trim() ? 'chat-follow-up-hint' : null"
+                        (pointerdown)="$event.preventDefault()"
+                        (click)="send('steer')" [disabled]="!canSend() || !canSteer()">
+                  {{ 'chat.composer.steer' | transloco }}
+                  @if (shortcut('steer')) { <span aria-hidden="true">↵</span> }
+                </button>
               }
-            </button>
+              <button type="button" class="send" data-testid="chat-send"
+                      [class.pending]="isPendingSend() && !showQueue()"
+                      [class.queue]="showQueue()"
+                      [class.secondary]="showSteer() && defaultAction() !== 'queue'"
+                      [attr.aria-keyshortcuts]="shortcut('queue')"
+                      [title]="(showQueue() ? 'chat.followUp.queueHint' : sendTitleKey()) | transloco"
+                      [attr.aria-label]="(showQueue() ? 'chat.composer.queue' : 'chat.composer.send') | transloco"
+                      (pointerdown)="$event.preventDefault()"
+                      (click)="send(showQueue() ? 'queue' : undefined)" [disabled]="!canSend()">
+                @if (showQueue()) {
+                  {{ 'chat.composer.queue' | transloco }}
+                  @if (shortcut('queue')) { <span aria-hidden="true">↵</span> }
+                } @else if (isPendingSend() || chat.isAwaitingTurn()) {
+                  <span class="action-spinner" aria-hidden="true"></span>
+                } @else {
+                  <app-icon size="sm" class="action-icon">arrow_upward</app-icon>
+                }
+              </button>
+            </div>
           </div>
+          }
+          @if (showStop()) {
+            <button type="button" class="send stop" data-testid="chat-stop"
+                    [class.rotating]="animateStop()" [disabled]="chat.isInterrupting()"
+                    [title]="'chat.composer.stop' | transloco"
+                    [attr.aria-label]="'chat.composer.stop' | transloco"
+                    (pointerdown)="$event.preventDefault()" (click)="chat.interrupt()">
+              <span class="stop-square" aria-hidden="true"></span>
+            </button>
           }
         </div>
 
@@ -2984,6 +3037,8 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
     private readonly http = inject(HttpClient);
     private readonly fileHandling = inject(FileHandlingService);
     readonly chatPrefs = inject(ChatPreferencesService);
+    private readonly settings = inject(SettingsService);
+    private readonly models = inject(ModelService);
 
     /** `--chat-content-width` / `--chat-body-font-size` bound on `.chat-container`,
      *  derived from the per-device preferences (see readingWidthToCss/textSizeToCss). */
@@ -3068,6 +3123,69 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
             this.decidingUnknown.set(false);
         }
     }
+
+    readonly showStop = computed(() => this.chat.isStreaming() && !this.chat.isParked());
+    readonly showQueue = computed(() => this.showStop() || this.chat.submissions.queued().length > 0);
+    readonly showSteer = computed(() => this.showStop() && !this.chat.isOfficerThread() &&
+        this.chat.submissions.steerEnabled());
+    readonly canSteer = computed(() => this.showSteer() && this.chat.isConnected() &&
+        !this.chat.isInterrupting() && !this.visibleComposerAttachments().length &&
+        this.chat.submissions.canSteer(this.chat.currentStreamingTurn()?.turnNumber));
+    readonly steerHint = computed(() => this.visibleComposerAttachments().length
+        ? 'chat.followUp.textOnly' : this.canSteer() ? 'chat.followUp.steerHint' : 'chat.followUp.unavailable');
+    readonly defaultAction = computed<FollowUpAction>(() => {
+        if (!this.showSteer()) return 'queue';
+        const model = this.chat.modelName() ?? this.chat.currentStreamingTurn()?.model ?? '';
+        return resolveFollowUp(this.settings.preferences().session_enter_action, this.models.followUpByModel()[model]);
+    });
+
+    shortcut(action: FollowUpAction): string | null {
+        return this.showSteer() && !this.isMobileDevice() && this.settings.preferencesLoad() === 'answered' &&
+            action === this.defaultAction() ? 'Enter' : null;
+    }
+
+    @HostListener('document:visibilitychange')
+    refreshOnReturn(): void {
+        if (document.visibilityState !== 'visible') return;
+        this.settings.loadPreferences();
+        this.clockTick.set(performance.now());
+    }
+
+    readonly animateStop = computed(() => this.showStop() && this.chat.isConnected() &&
+        this.chatPrefs.showTurnActivity() && !this.chat.isInterrupting() &&
+        !this.chat.pendingPermissions().length && !this.chat.pendingQuestions().length);
+
+    readonly turnPhase = computed(() => {
+        if (!this.showStop()) return '';
+        this.i18n.activeLang();
+        const label = (name: string) => this.transloco.translate('chat.status.' + name);
+        if (!this.chat.isConnected()) return label('reconnecting');
+        if (this.chat.isInterrupting()) return label('stopping');
+        if (this.chat.pendingPermissions().length) return label('approval');
+        if (this.chat.pendingQuestions().length) return label('question');
+        if (!this.chatPrefs.showTurnActivity()) return label('working');
+        if (this.chat.compaction()) return label('compacting');
+        const events = this.chat.currentStreamingTurn()?.events ?? [];
+        const tools = new Set(this.chat.runningTools().map(tool => tool.id));
+        for (const event of events) {
+            if (event.kind === 'tool_call' && event.status === 'running') tools.add(event.id);
+        }
+        if (tools.size > 1) return this.transloco.translate('chat.status.tools', {count: tools.size});
+        if (tools.size === 1) return label('tool');
+        const last = events.at(-1);
+        if (last?.kind === 'thought' && last.status === 'streaming') return label('thinking');
+        if (last?.kind === 'text' && last.status === 'streaming') return label('writing');
+        return label('working');
+    });
+
+    private readonly clockTick = signal(performance.now());
+    readonly turnElapsed = computed(() => {
+        if (!this.showStop() || !this.chat.isConnected() || !this.chatPrefs.showTurnActivity()) return '';
+        const clock = this.chat.turnClock();
+        if (!clock || clock.turnId !== this.chat.currentStreamingTurn()?.id) return '';
+        return formatTurnTime(clock.elapsed + Math.max(0, this.clockTick() - clock.sampledAt),
+            this.i18n.activeLang().startsWith('de'));
+    });
 
     private readonly compactionNow = signal(Date.now());
     private compactionTimer: ReturnType<typeof setInterval> | null = null;
@@ -3476,6 +3594,7 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
     private isRestoringScroll = false;
 
     constructor() {
+        if (!this.models.loaded() && !this.models.loading()) this.models.load();
         // A chip popover's "show in citations list" opens the panel on it.
         effect(() => {
             if (this.chat.citationFocus() !== null) this.showCitations.set(true);
@@ -3528,15 +3647,27 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
             });
         });
 
-        // Elapsed-timer tick, only while a compaction is in flight.
+        // A stale Steer remains editable. Don't replace a newer draft or
+        // silently attach files that were selected for a different send.
         effect(() => {
-            const active = this.chat.compaction() !== null;
+            const first = this.chat.outbox()[0];
+            if (first?.submission?.action === 'steer' && first.requiresReview &&
+                !this.inputText.trim() && !this.chat.pendingAttachments().length) {
+                this.reviewQueuedSend(first.localId);
+            }
+        });
+
+        // Share one ticker between compaction and the turn clock.
+        effect(() => {
+            const active = this.chat.compaction() !== null || (this.showStop() &&
+                this.chat.isConnected() && this.chatPrefs.showTurnActivity() && !!this.chat.turnClock());
             if (active && this.compactionTimer === null) {
-                this.compactionNow.set(Date.now());
-                this.compactionTimer = setInterval(
-                    () => this.compactionNow.set(Date.now()),
-                    1000,
-                );
+                const tick = () => {
+                    this.clockTick.set(performance.now());
+                    this.compactionNow.set(Date.now());
+                };
+                tick();
+                this.compactionTimer = setInterval(tick, 1000);
             } else if (!active && this.compactionTimer !== null) {
                 clearInterval(this.compactionTimer);
                 this.compactionTimer = null;
@@ -3947,7 +4078,7 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
         }
     }
 
-    send(): void {
+    send(override?: FollowUpAction): void {
         if (!this.canSend()) return;
         const text = this.inputText.trim();
         if (!text && this.chat.pendingAttachments().length === 0) return;
@@ -3969,6 +4100,16 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
             this.openRewindPicker();
             return;
         }
+        // Resolve once, before the canvas flush or any file upload. A
+        // temporarily unavailable default never silently becomes Queue.
+        const action = override ?? (this.showQueue() ? this.defaultAction() : undefined);
+        if (action === 'steer' && !this.canSteer() && !text.startsWith('/')) {
+            this.chat.error.set(this.transloco.translate(this.steerHint()));
+            return;
+        }
+        // On deployments without submission support, preserve legacy Send
+        // (including the old Queue behavior). A Steer never goes to /input.
+        const durable = action === 'steer' || (action === 'queue' && this.chat.submissions.stagesQueue());
         // Mobile: dismiss the on-screen keyboard now the message is on its way,
         // so the reply renders into the reclaimed height. The keyboard collapse
         // grows .messages, which the ResizeObserver catches and re-pins
@@ -3987,8 +4128,9 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
         // they've already started typing a new one). The error banner set by
         // the service explains why. Re-persist explicitly — a programmatic
         // inputText assignment does not fire ngModelChange.
-        void this.chat.sendMessage(text).then((ok) => {
-            if (ok === false && !this.inputText.trim()) {
+        const posted = durable ? this.chat.sendMessage(text, {action}) : this.chat.sendMessage(text);
+        void posted.then((ok) => {
+            if (ok === false && draftSlot === this.composerDraftSlot() && !this.inputText.trim()) {
                 this.inputText = text;
                 saveDraft(draftSlot, text);
             }
@@ -4648,8 +4790,19 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
     }
 
     reviewQueuedSend(localId: string): void {
+        if (this.inputText.trim()) {
+            this.chat.error.set(this.transloco.translate('chat.followUp.keepDraft'));
+            return;
+        }
         const text = this.chat.takeQueuedSendForReview(localId);
-        if (text === null) return;
+        if (text !== null) this.restoreFollowUp(text);
+    }
+
+    restoreFollowUp(text: string): void {
+        if (this.inputText.trim()) {
+            this.chat.error.set(this.transloco.translate('chat.followUp.keepDraft'));
+            return;
+        }
         this.inputText = text;
         this.composerDraftRevision++;
         saveDraft(this.composerDraftSlot(), text);
@@ -4674,6 +4827,7 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
     }
 
     onKeydown(event: KeyboardEvent): void {
+        if (event.isComposing || event.keyCode === 229 || this.voiceStripShown()) return;
         // Slash menu navigation
         if (this.showSlashMenu() && this.filteredCommands().length > 0) {
             const cmds = this.filteredCommands();
@@ -4716,6 +4870,14 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
             // button is the send affordance there (see shouldSendOnEnter).
             if (!shouldSendOnEnter(event.shiftKey, this.isMobileDevice())) return;
             event.preventDefault();
+            // A failed preference read must never reinterpret Enter. Both
+            // named buttons still express an unambiguous choice.
+            if (this.showSteer() && this.settings.preferencesLoad() !== 'answered' &&
+                this.inputText.trim() && !this.inputText.trim().startsWith('/')) {
+                this.chat.error.set(this.transloco.translate('chat.followUp.enterUnavailable'));
+                if (this.settings.preferencesLoad() === 'failed') this.settings.loadPreferences();
+                return;
+            }
             this.send();
         }
     }
@@ -5079,7 +5241,7 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
     isTurnCollapsed(turn: AssistantTurn): boolean {
         const explicit = this.userTurnCollapsed()[turn.id];
         if (explicit !== undefined) return explicit;
-        if (turn.status === 'streaming') return false;
+        if (turn.status === 'streaming' || turn.events.some(event => event.kind === 'correction')) return false;
         return turn.events.length > this.AUTO_COLLAPSE_THRESHOLD;
     }
 
@@ -5585,4 +5747,15 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
         const line = result.trim().split('\n')[0];
         return line.length > 120 ? line.substring(0, 120) + '...' : line;
     }
+}
+
+
+export function formatTurnTime(elapsedMs: number, german = false): string {
+    const seconds = Math.max(0, Math.floor(elapsedMs / 1000));
+    const [h, m, s] = german ? [' Std.', ' Min.', ' Sek.'] : ['h', 'm', 's'];
+    const pad = (n: number) => String(n).padStart(2, '0');
+    if (seconds < 60) return `${seconds}${s}`;
+    const minutes = Math.floor(seconds / 60);
+    return minutes < 60 ? `${minutes}${m} ${pad(seconds % 60)}${s}`
+        : `${Math.floor(minutes / 60)}${h} ${pad(minutes % 60)}${m}`;
 }

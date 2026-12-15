@@ -109,6 +109,7 @@ class UserSettingsUpdate(BaseModel):
     # settings provided", which is the honest answer.
     default_embedding_model: str | None = None
     embedding_provider: str | None = None
+    session_enter_action: Literal["model_default", "steer", "queue"] | None = None
     # Admin "View as" preference: 'all' = fleet-wide visibility (default),
     # 'me' = shadow regular-user visibility. Read by the cockpit's
     # ViewModeService; the live request narrowing rides the X-Admin-View-As

@@ -16,7 +16,12 @@ from typing import Any, Dict, Mapping, Optional
 
 from shared.runtime.llm.reasoning_chat import extract_reasoning_text_from_block
 from shared.runtime.core.context_entries import SRW_INJECTION_KEY
-from shared.runtime.core.message_markers import PERSIST_ROLE_CONTEXT, PERSIST_ROLE_EVENT
+from shared.runtime.core.message_markers import (
+    CORRECTION_ID_KEY,
+    PERSIST_ROLE_CONTEXT,
+    PERSIST_ROLE_CORRECTION,
+    PERSIST_ROLE_EVENT,
+)
 from shared.runtime.core.message_markers import PERSIST_ROLE_KEY as _PERSIST_ROLE_KEY
 from shared.tool_result_state import (
     TOOL_RESULT_STATE_KEY,
@@ -348,9 +353,8 @@ def _serialize_message_row(
     same row. ``seq`` is assigned once on first insert and preserved across the
     update, so it stays a stable cursor.
 
-    Only a ``role='context'`` row (a typed context entry) carries
-    ``additional_kwargs``, and only its ``srw_injection`` schema; every other
-    row leaves the column to the upsert, which keeps what is stored.
+    Context entries retain their injection schema and corrections their
+    submission identity. Runtime-only markers stay out of storage.
     """
     raw_type = getattr(msg, "type", "unknown")
     role = _ROLE_MAP.get(raw_type, raw_type)
@@ -363,6 +367,18 @@ def _serialize_message_row(
     override = getattr(msg, "additional_kwargs", {}).get(_PERSIST_ROLE_KEY)
     if isinstance(override, str) and override:
         role = override
+    correction_id = getattr(msg, "additional_kwargs", {}).get(CORRECTION_ID_KEY)
+    if correction_id or role == PERSIST_ROLE_CORRECTION:
+        if (
+            _ROLE_MAP.get(raw_type) != "human"
+            or not correction_id
+            or str(correction_id) != str(getattr(msg, "id", None))
+            or not isinstance(msg.content, str)
+        ):
+            raise ValueError(
+                "A correction must carry its stable submission id and text"
+            )
+        role = PERSIST_ROLE_CORRECTION
     content = msg.content if hasattr(msg, "content") else None
     tc = None
     if hasattr(msg, "tool_calls") and msg.tool_calls:
@@ -412,6 +428,8 @@ def _serialize_message_row(
     }
     if provider_raw is not None:
         row["provider_raw"] = provider_raw
+    if role == PERSIST_ROLE_CORRECTION:
+        row["additional_kwargs"] = {CORRECTION_ID_KEY: str(correction_id)}
     if role == PERSIST_ROLE_CONTEXT:
         # A typed context entry: restore rebuilds it from its schema, so that
         # one key is persisted (and read back for 'context' rows only). The

@@ -2223,6 +2223,11 @@
         "manifestContractCutoverEnabled": {
           "type": "boolean"
         },
+        "sessionComposer": {
+          "type": "string",
+          "enum": ["off", "queue", "steer"],
+          "description": "Allow regular session follow-ups with compatible runtime openings."
+        },
         "sessionSubagentFanoutLanes": {
           "type": "string",
           "enum": ["", "stateless", "stateless,pinned"],

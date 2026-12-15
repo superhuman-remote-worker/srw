@@ -2,12 +2,14 @@ import {
     AssistantTurn,
     CompactionEvent,
     ConversationState,
+    CorrectionEvent,
     EMPTY_CONVERSATION,
     TextEvent,
     ThoughtEvent,
     ToolCallEvent,
     Turn,
     TurnEvent,
+    UserTurn,
 } from '../models/turn.model';
 import type {MarkedToolResultState} from '../models/tool-result-state.model';
 import {ChatAttachment} from './persistent-chat.service';
@@ -98,7 +100,10 @@ export type ReducerAction =
         timestamp: number;
     }
     | { type: 'remove_turn'; id: string }
+    | { type: 'accept_input'; localId: string; messageId: string }
+    | { type: 'restore_input'; turnNumber: number; prompt: UserTurn }
     | { type: 'update_attachments'; id: string; attachments: ChatAttachment[] }
+    | { type: 'correction'; turnNumber: number; event: CorrectionEvent; afterToolId?: string }
     | { type: 'add_compaction'; id: string; summary: string; timestamp: number };
 
 export function reduce(state: ConversationState, action: ReducerAction): ConversationState {
@@ -161,6 +166,29 @@ export function reduce(state: ConversationState, action: ReducerAction): Convers
                 ),
             };
 
+        case 'accept_input': {
+            // An in-flight POST can race a history refresh. Keep exactly
+            // one bubble and preserve the local upload metadata otherwise.
+            const loaded = state.turns.some(t => t.id === action.messageId);
+            return {
+                ...state,
+                turns: loaded
+                    ? state.turns.filter(t => t.id !== action.localId)
+                    : state.turns.map(t => t.kind === 'user' && t.id === action.localId
+                        ? {...t, id: action.messageId} : t),
+            };
+        }
+
+        case 'restore_input': {
+            if (state.turns.some(t => t.id === action.prompt.id)) return state;
+            const at = state.turns.findIndex(t =>
+                t.kind === 'assistant' && t.turnNumber === action.turnNumber);
+            if (at < 0) return state;
+            const turns = [...state.turns];
+            turns.splice(at, 0, action.prompt);
+            return {...state, turns};
+        }
+
         case 'remove_turn':
             // Roll back an optimistic turn (e.g. a user message whose POST
             // hard-failed) by id. Safe: every Turn carries a unique id and
@@ -170,6 +198,15 @@ export function reduce(state: ConversationState, action: ReducerAction): Convers
                 ...state,
                 turns: state.turns.filter((t) => t.id !== action.id),
             };
+
+        case 'correction': {
+            const index = state.turns.findIndex(t =>
+                t.kind === 'assistant' && t.turnNumber === action.turnNumber);
+            if (index < 0) return state;
+            const turn = state.turns[index] as AssistantTurn;
+            const updated = insertCorrection(turn, action.event, action.afterToolId);
+            return updated === turn ? state : {...state, turns: replaceAt(state.turns, index, updated)};
+        }
 
         case 'add_compaction': {
             // A compaction boundary banner. Idempotent by id (stable
@@ -700,6 +737,24 @@ function reattachTurn(
             .filter((_turn, index) => !removed.has(index)),
         activeAssistantTurnId: turnId,
     };
+}
+
+export function insertCorrection(
+    turn: AssistantTurn,
+    event: CorrectionEvent,
+    afterToolId?: string | null,
+): AssistantTurn {
+    if (turn.events.some(e => e.kind === 'correction' && e.id === event.id)) return turn;
+    let position = turn.events.length;
+    if (afterToolId) {
+        const anchor = turn.events.findIndex(e => e.kind === 'tool_call' && e.id === afterToolId);
+        if (anchor < 0) return turn; // replay hasn't reached this batch yet
+        position = anchor + 1;
+        while (turn.events[position]?.kind === 'correction') position++;
+    }
+    const events = [...turn.events];
+    events.splice(position, 0, event);
+    return {...turn, events};
 }
 
 function numericTurnNumber(turnId: string): number | undefined {

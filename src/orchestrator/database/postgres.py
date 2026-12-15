@@ -49,6 +49,13 @@ if TYPE_CHECKING:
 
 
 from shared.helm_provenance import provenance_from_breadcrumb
+from shared.thread_conversation import INCLUDED_CORRECTION_SQL
+from shared.thread_rewind import (
+    REWIND_SWEEP_SQL,
+    SESSION_MEMORY_REWIND_GUARD_SQL,
+    SURVIVING_TURN_SQL,
+    UnsafeRewind,
+)
 from shared.credential_connectors import CredentialConnectorAttachedError
 from shared.connectors.builtin import (
     legacy_types_where,
@@ -55255,6 +55262,7 @@ class PostgresDB:
         """Map a ``thread_messages`` row to the cockpit display shape."""
         return {
             "id": str(row["id"]),
+            **({"seq": str(row["seq"])} if "seq" in row else {}),
             "role": row["role"],
             "content": row["content"],
             "tool_calls": json.loads(row["tool_calls"]) if row["tool_calls"] else None,
@@ -55264,6 +55272,17 @@ class PostgresDB:
             "thinking": row["thinking"],
             "created_at": row["created_at"].isoformat() if row["created_at"] else None,
         }
+
+    # Keep timestamp cursors for paging. Expose the actual consuming turn
+    # and a lossless seq so two pages can be merged in conversation order.
+    _THREAD_HISTORY_SELECT = """
+        SELECT message.id, role, content, tool_calls,
+               COALESCE(delivery.admitted_turn_number, message.turn_number)
+                    AS turn_number,
+               metrics, tool_call_id, thinking, created_at, seq
+        FROM thread_messages AS message
+        LEFT JOIN thread_input_deliveries AS delivery ON delivery.message_id = message.id
+    """
 
     async def get_thread_messages_history(
         self,
@@ -55286,14 +55305,13 @@ class PostgresDB:
         read still used by the MCP inspection tool. For backfill / reconnect
         catch-up use ``get_thread_messages_page``.
 
-        Ordering is ``created_at ASC`` with ``turn_number, id`` tiebreakers so
-        parallel tool calls written in the same instant stay deterministic.
+        Timestamp ties use seq, including corrections picked up in one batch.
         """
         query = (
-            "SELECT id, role, content, tool_calls, turn_number, metrics, "
-            "tool_call_id, thinking, created_at FROM thread_messages "
-            "WHERE thread_id = $1 AND rewound_at IS NULL "
-            "ORDER BY created_at ASC, turn_number ASC, id ASC"
+            f"{self._THREAD_HISTORY_SELECT} "
+            "WHERE message.thread_id = $1 AND rewound_at IS NULL "
+            f"AND {INCLUDED_CORRECTION_SQL} "
+            "ORDER BY created_at ASC, seq ASC"
         )
         params: List[Any] = [thread_id]
         if limit is not None:
@@ -55367,21 +55385,25 @@ class PostgresDB:
                     "SELECT pg_advisory_xact_lock(hashtext($1))",
                     f"thread_rewind:{thread_id}",
                 )
-                swept = await conn.fetchval(
-                    """
-                    WITH swept AS (
-                        UPDATE thread_messages
-                        SET rewound_at = now()
-                        WHERE thread_id = $1
-                          AND seq >= $2
-                          AND rewound_at IS NULL
-                        RETURNING 1
-                    )
-                    SELECT COUNT(*) FROM swept
-                    """,
+                # Revalidate detached ownership after taking the same thread
+                # lock used by admission, attach and both live rewind paths.
+                if not await conn.fetchval(
+                    "SELECT 1 FROM threads WHERE id=$1 AND execution_lane='pinned' "
+                    "AND (agent_id IS NULL OR status IN ('suspended','ended')) "
+                    "AND runtime_attach_token IS NULL AND runtime_retirement_token IS NULL "
+                    "FOR UPDATE",
+                    thread_id,
+                ):
+                    raise UnsafeRewind("Session is no longer detached")
+                if await conn.fetchval(
+                    SESSION_MEMORY_REWIND_GUARD_SQL + " FOR UPDATE OF effect",
                     thread_id,
                     from_seq,
-                )
+                ):
+                    raise UnsafeRewind("Rewind waits for final-memory extraction")
+                swept = await conn.fetchval(REWIND_SWEEP_SQL, thread_id, from_seq)
+                if not swept:
+                    raise UnsafeRewind("Rewind target changed or has pending work")
                 row = await conn.fetchrow(
                     """
                     INSERT INTO thread_rewinds
@@ -55394,15 +55416,12 @@ class PostgresDB:
                     actor,
                     swept or 0,
                 )
-                surviving_turn = await conn.fetchval(
-                    """
-                    SELECT COALESCE(MAX(turn_number), 0)
-                    FROM thread_messages
-                    WHERE thread_id = $1
-                      AND rewound_at IS NULL
-                      AND role NOT IN ('summary', 'error')
-                    """,
+                surviving_turn = await conn.fetchval(SURVIVING_TURN_SQL, thread_id)
+                await conn.execute(
+                    "UPDATE threads SET conversation_revision=conversation_revision+1, "
+                    "total_turns=$2 WHERE id=$1",
                     thread_id,
+                    int(surviving_turn or 0),
                 )
                 # Keep the durable extraction cursor on the surviving
                 # transcript in this same commit. An absent row means no
@@ -55457,7 +55476,11 @@ class PostgresDB:
         rows exist beyond the window in the paging direction (older for
         ``before``, newer for ``after``).
         """
-        clauses = ["thread_id = $1", "rewound_at IS NULL"]
+        clauses = [
+            "message.thread_id = $1",
+            "rewound_at IS NULL",
+            INCLUDED_CORRECTION_SQL,
+        ]
         params: List[Any] = [thread_id]
         if before is not None:
             params.append(before)
@@ -55470,16 +55493,8 @@ class PostgresDB:
         else:
             descending = False
 
-        order = (
-            "created_at DESC, turn_number DESC, id DESC"
-            if descending
-            else "created_at ASC, turn_number ASC, id ASC"
-        )
-        query = (
-            "SELECT id, role, content, tool_calls, turn_number, metrics, "
-            "tool_call_id, thinking, created_at FROM thread_messages "
-            f"WHERE {' AND '.join(clauses)} ORDER BY {order}"
-        )
+        order = "created_at DESC, seq DESC" if descending else "created_at ASC, seq ASC"
+        query = f"{self._THREAD_HISTORY_SELECT} WHERE {' AND '.join(clauses)} ORDER BY {order}"
         if limit is not None:
             params.append(limit + 1)  # probe one extra row to detect has_more
             query += f" LIMIT ${len(params)}"
@@ -55502,18 +55517,15 @@ class PostgresDB:
         self, thread_id: str, *, conn: Any | None = None
     ) -> int:
         """Get total message count for a thread."""
+        query = (
+            "SELECT COUNT(*) FROM thread_messages AS message "
+            "WHERE thread_id = $1 AND rewound_at IS NULL "
+            f"AND {INCLUDED_CORRECTION_SQL}"
+        )
         if conn is None:
             async with self.acquire() as acquired:
-                return await acquired.fetchval(
-                    "SELECT COUNT(*) FROM thread_messages "
-                    "WHERE thread_id = $1 AND rewound_at IS NULL",
-                    thread_id,
-                )
-        return await conn.fetchval(
-            "SELECT COUNT(*) FROM thread_messages "
-            "WHERE thread_id = $1 AND rewound_at IS NULL",
-            thread_id,
-        )
+                return await acquired.fetchval(query, thread_id)
+        return await conn.fetchval(query, thread_id)
 
     async def update_thread_tokens(self, thread_id: str, tokens: int) -> None:
         """Increment total token usage for a thread."""

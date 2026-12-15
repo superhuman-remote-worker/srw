@@ -835,6 +835,11 @@ async def persist_input_delivery(
     # Stable delivery identity owns the immutable transcript row. A retry may
     # be rendered after the session's turn counter advanced, or may carry a
     # newly derived turn hint; neither is allowed to reinterpret that row.
+    if has_identity and role == "human":
+        from shared.session_submission_guard import pending_humans
+
+        if await pending_humans(conn, thread_uuid):
+            raise InputDeliveryConflict("Use the session queue for pending follow-ups")
     existing_turn_number = await conn.fetchval(
         "SELECT turn_number FROM thread_messages WHERE id=$1 AND thread_id=$2",
         row_id,

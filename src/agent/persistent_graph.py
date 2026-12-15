@@ -19,7 +19,17 @@ import time
 import uuid as _uuid
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Awaitable,
+    Callable,
+    Dict,
+    List,
+    Optional,
+    Sequence,
+    Union,
+)
 
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import (
@@ -93,6 +103,9 @@ from agent.unrun_tool_calls import (
     gated_call_text,
     interrupted_call_text,
 )
+
+if TYPE_CHECKING:
+    from agent.api.session_steering import SessionSteering
 
 logger = logging.getLogger(__name__)
 
@@ -426,6 +439,9 @@ class TurnResult:
     # batch (centurion.md §4). The transport consumes the parked sleep request
     # and files the durable wake with the orchestrator.
     ended_by_sleep: bool = False
+    # Positive proof of a real final answer. A parked approval, forced limit,
+    # empty response or interruption can all return without raising an error.
+    completed_answer: bool = False
 
 
 class PermissionOutcome(str, Enum):
@@ -492,7 +508,7 @@ class PersistentLoopCallbacks:
     ]
 
     # Notify client of turn lifecycle events
-    on_turn_start: Callable[[int], Awaitable[None]]
+    on_turn_start: Callable[..., Awaitable[Optional["SessionSteering"]]]
     # The trailing values are the exact accepted input row and immutable
     # memory destination captured before execution. Transports that persist an
     # authoritative turn/outbox must use them instead of rediscovering either
@@ -725,6 +741,12 @@ class PersistentLoopCallbacks:
     save_pending_memory: Optional[
         Callable[[Optional[Dict[str, Any]], Optional[str]], Awaitable[bool]]
     ] = None
+
+    # Session transport only. Child, worker and legacy callbacks have no
+    # activation contract and retain their original positional signatures.
+    session_composer: bool = False
+    # A pinned rewind can change the predecessor while waiting for input.
+    current_turn_count: Optional[Callable[[], int]] = None
 
     def __post_init__(self) -> None:
         # Back-compat: callers that still pass the deprecated on_vm_upgrade_needed
@@ -1407,6 +1429,8 @@ async def run_persistent_loop(
                     "System prompt refreshed live (%d chars)", len(current_prompt)
                 )
 
+        if callbacks.current_turn_count is not None:
+            turn_count = callbacks.current_turn_count()
         turn_count += 1
         turn_id = turn_count
         user_msg = HumanMessage(content=user_input)
@@ -1517,8 +1541,17 @@ async def run_persistent_loop(
                 turn_id=turn_id,
             )
 
+        steering = None
         try:
-            await callbacks.on_turn_start(turn_id)
+            if callbacks.session_composer:
+                steering = await callbacks.on_turn_start(
+                    turn_id,
+                    input_message_id=input_msg_id,
+                    human=input_persist_role in (None, "human")
+                    and input_delivery_source in (None, "direct_human"),
+                )
+            else:
+                await callbacks.on_turn_start(turn_id)
             # Reconcile the accept-time row (turn_number was a guess there) — or
             # create it for inputs that bypassed the REST/WS accept path. Upsert
             # by message id either way.
@@ -1701,8 +1734,13 @@ async def run_persistent_loop(
                     defer_memory_capture_to_outbox=(defer_memory_extraction_to_outbox),
                     before_first_provider_admission=_admit_current_delivery,
                     turn_id=turn_id,
+                    steering=steering,
                 )
             finally:
+                if steering is not None:
+                    # Strip provisional text before the reconcile, any memory
+                    # capture or a warm successor can observe it, even on Stop.
+                    steering.release(messages)
                 if tool_context is not None:
                     tool_context._stateless_subagent_recovery_active = False
                     tool_context._current_input_message_id = None
@@ -1909,23 +1947,35 @@ async def run_persistent_loop(
         # survive a summary verbatim (the next turn pins its own).
         unpin_turn_input(user_msg)
         turn_metrics = result.metrics if result else None
+        terminal = {}
         if input_delivery_removed_from_context:
-            await callbacks.on_turn_complete(
-                turn_id,
-                turn_metrics,
-                str(user_msg.id),
-                memory_scope_kind,
-                memory_scope_id,
-                skip_message_reconcile=True,
-            )
-        else:
-            await callbacks.on_turn_complete(
-                turn_id,
-                turn_metrics,
-                str(user_msg.id),
-                memory_scope_kind,
-                memory_scope_id,
-            )
+            terminal["skip_message_reconcile"] = True
+        if callbacks.session_composer:
+            outcome = "failed"
+            if (
+                result is not None
+                and result.interrupted
+                and not result.admission_closed
+            ):
+                outcome = "interrupted"
+            elif (
+                result is not None
+                and result.completed_answer
+                and not result.error
+                and not halt_after_turn
+                and not deferred_errors
+                and not input_delivery_removed_from_context
+            ):
+                outcome = "completed"
+            terminal.update(composer_outcome=outcome, steering=steering)
+        await callbacks.on_turn_complete(
+            turn_id,
+            turn_metrics,
+            str(user_msg.id),
+            memory_scope_kind,
+            memory_scope_id,
+            **terminal,
+        )
         for error_args, error_kwargs in deferred_errors:
             # _execute_turn's timeout callback predates turn correlation and
             # supplies only the message. The outer loop owns the exact id.
@@ -2409,6 +2459,7 @@ async def _execute_turn(
     defer_memory_capture_to_outbox: bool = False,
     before_first_provider_admission: Optional[Callable[[], Awaitable[bool]]] = None,
     turn_id: int = 0,
+    steering: Optional["SessionSteering"] = None,
 ) -> TurnResult:
     """Execute a single turn: LLM call -> tool calls -> repeat until done.
 
@@ -2954,6 +3005,8 @@ async def _execute_turn(
     guard_fingerprints: dict[tuple, int] = {}
     guard_warned = False
     guard_force_end_reason = None
+    batch_start = None
+    completed_answer = False
 
     while True:
         if _provider_admission_closed():
@@ -2966,6 +3019,19 @@ async def _execute_turn(
                 tool_calls_made=tool_calls_made,
                 interrupted=True,
             )
+
+        # A continuation is the sole pickup edge. Inspect the actual batch
+        # before any pairing repair can hide a missing call. Delegation joins,
+        # handled rejections and all image rows have already finished here.
+        if steering is not None and batch_start is not None:
+            corrections = await steering.pickup(messages[batch_start:])
+            if corrections:
+                messages.extend(_adopt(msg) for msg in corrections)
+                messages_added += len(corrections)
+                if callbacks.check_interrupt():
+                    return TurnResult(
+                        0, messages_added, tool_calls_made, interrupted=True
+                    )
 
         # Repair the actual mutable session state before compaction and again
         # at each concrete provider invocation below. The earlier guard only
@@ -3017,6 +3083,8 @@ async def _execute_turn(
             # non-entries, as compaction does (keep_window_start).
             keep_recent = context_manager.config.keep_recent_messages
             evicted = list(messages[: keep_window_start(messages, keep_recent)])
+            if steering is not None:
+                evicted = steering.without_provisional(evicted)
             if evicted:
                 memory_service.capture_nowait(
                     CaptureEvent(kind="pre_compaction", messages=evicted, phase=0)
@@ -3066,15 +3134,17 @@ async def _execute_turn(
         ):
             # Adopt the compacted history durably, surface it for display,
             # then commit + push the workspace to Gitea as a checkpoint.
-            messages[:] = bounded
-            summary_text = extract_summary_text(messages)
+            summary_text = extract_summary_text(bounded)
             if summary_text and callbacks.on_context_compacted:
                 try:
                     await callbacks.on_context_compacted(
-                        summary_text, pre_compact_len, len(messages)
+                        summary_text, pre_compact_len, len(bounded)
                     )
                 except Exception as e:
+                    if steering is not None and steering.active:
+                        raise
                     logger.debug(f"on_context_compacted failed (non-fatal): {e}")
+            messages[:] = bounded
             if tool_context:
                 ws_mgr = getattr(tool_context, "workspace_manager", None)
                 git_mgr = getattr(ws_mgr, "git_manager", None) if ws_mgr else None
@@ -3168,7 +3238,12 @@ async def _execute_turn(
             messages.append(entry)
             prepared.append(entry)
             messages_added += 1
-            await _persist(entry)
+            if steering is not None and steering.pending:
+                # This entry will fold into the provisional carrier. They
+                # enter durable history together, only on provider evidence.
+                steering.pending_context.append(entry)
+            else:
+                await _persist(entry)
 
         # Repair tool-call pairing before the LLM call. Compaction thrash, an
         # interrupted turn, or streamed parallel-tool corruption (langchain
@@ -3397,6 +3472,9 @@ async def _execute_turn(
             _reasoning_tasks.add(task)
             task.add_done_callback(_reasoning_tasks.discard)
 
+        # A request bearing a correction has exactly one transport attempt.
+        # An ambiguous stream exit can never silently invoke the model again.
+        steered = steering is not None and steering.active
         _sink_token = _STREAM_REASONING_SINK.set(_on_reasoning_delta)
         try:
             try:
@@ -3420,7 +3498,29 @@ async def _execute_turn(
                     return _closed_result()
                 if not await _admit_provider_execution():
                     return _closed_result()
-                _stream = llm_with_tools.astream(_provider_input())
+                request = _provider_input()
+                provider = llm_with_tools
+                if steered:
+                    if callbacks.check_interrupt():
+                        return TurnResult(
+                            0, messages_added, tool_calls_made, interrupted=True
+                        )
+                    provider = await steering.dispatch(
+                        request,
+                        llm_with_tools,
+                        context_manager,
+                        config,
+                        binding_archive_fields,
+                    )
+                    if _provider_admission_closed():
+                        await steering.failed(None, not_sent=True)
+                        return _closed_result()
+                    if callbacks.check_interrupt():
+                        await steering.failed(None, not_sent=True)
+                        return TurnResult(
+                            0, messages_added, tool_calls_made, interrupted=True
+                        )
+                _stream = provider.astream(request)
                 _aiter = _stream.__aiter__()
                 _llm_attempt = 0
                 while True:
@@ -3445,7 +3545,8 @@ async def _execute_turn(
                         )
                         _max_attempts = _resolve_session_llm_max_attempts(config)
                         if (
-                            _llm_attempt + 1 < _max_attempts
+                            not steered
+                            and _llm_attempt + 1 < _max_attempts
                             and _nothing_shown
                             and _is_retryable_llm_error(chunk_err)
                         ):
@@ -3482,6 +3583,8 @@ async def _execute_turn(
                         break
                     if _stream_status == "stop":
                         break
+                    if steered:
+                        await steering.observe(chunk)
                     chunks.append(chunk)
                     _chunk_meta = getattr(chunk, "response_metadata", None) or {}
                     # Anthropic reports stop_reason ("max_tokens" when capped).
@@ -3556,7 +3659,8 @@ async def _execute_turn(
                 # this and retry with ainvoke to get correct args.
                 # Only applies to Responses API models (reasoning attr).
                 if (
-                    response
+                    not steered
+                    and response
                     and getattr(llm_with_tools, "reasoning", None)
                     and getattr(response, "tool_calls", None)
                     and any(not tc.get("args") for tc in response.tool_calls)
@@ -3681,6 +3785,9 @@ async def _execute_turn(
                     )
 
             except Exception as stream_err:
+                if steered:
+                    await steering.failed(stream_err)
+                    raise
                 # Fallback to ainvoke when streaming fails
                 # (e.g. ReasoningCapturingClient can't handle stream=True)
                 err_name = type(stream_err).__name__
@@ -3788,6 +3895,10 @@ async def _execute_turn(
             # path (return, raise, fall-through) must clear it so a stale
             # closure can't fire on the next turn's stream.
             _STREAM_REASONING_SINK.reset(_sink_token)
+            if steered:
+                # Cancellation or an empty stream before any response
+                # evidence. An attempt with evidence is already settled.
+                await steering.failed(None)
 
         # Extract per-turn metrics from response metadata. Streaming providers
         # often leave response_metadata.token_usage empty — the aggregated
@@ -3869,7 +3980,7 @@ async def _execute_turn(
                     "model's output cap."
                 )
                 await callbacks.on_token(response_content)
-            elif getattr(llm_with_tools, "reasoning", None):
+            elif not steered and getattr(llm_with_tools, "reasoning", None):
                 # Bounded auto-retry for reasoning/codex models. A gpt-5.x turn
                 # via the Codex proxy occasionally streams finish_reason=stop with
                 # zero content deltas and no tool call — a rare (~0.7 %),
@@ -3977,6 +4088,7 @@ async def _execute_turn(
         # history (the next turn's request serialization rejects raw chunk
         # types), then sanitize for Responses API compatibility (null IDs
         # from OpenRouter).
+        real_answer = _visible_content_len(getattr(response, "content", None)) > 0
         response = _sanitize_ai_response(coerce_to_ai_message(response))
 
         # Reasoning delivered via additional_kwargs.reasoning_content comes from
@@ -4027,6 +4139,7 @@ async def _execute_turn(
         response = repair_tool_call_arguments(response)
 
         # Add AI response to message history
+        batch_start = len(messages)
         messages.append(_adopt(response))
         messages_added += 1
         # Persist the LLM step immediately — it carries the reasoning + tool
@@ -4055,6 +4168,12 @@ async def _execute_turn(
 
         # No tool calls? Turn is done.
         if not response_tool_calls:
+            completed_answer = bool(
+                real_answer
+                and not _is_length
+                and not getattr(response, "invalid_tool_calls", None)
+                and not _extra.get("refusal")
+            )
             break
 
         if callbacks.after_assistant_tool_calls_persisted is not None:
@@ -4817,4 +4936,5 @@ async def _execute_turn(
         tool_calls_made=tool_calls_made,
         metrics=turn_metrics,
         ended_by_sleep=ended_by_sleep,
+        completed_answer=completed_answer,
     )

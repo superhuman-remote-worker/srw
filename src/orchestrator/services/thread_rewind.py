@@ -25,7 +25,10 @@ from shared.session_retirement import STATELESS_STOP_KEYS
 from shared.thread_rewind import (
     LIVE_SESSION_CHILD_EXISTS_SQL,
     LIVE_USER_TARGET_SQL,
+    REWIND_PREVIEW_SQL,
+    REWIND_SWEEP_SQL,
     SESSION_MEMORY_REWIND_GUARD_SQL,
+    SURVIVING_TURN_SQL,
 )
 
 
@@ -123,13 +126,6 @@ async def _unsettled_reason(
         thread_id,
     ):
         return "pending_permission"
-    if await conn.fetchval(
-        "SELECT EXISTS (SELECT 1 FROM thread_input_deliveries "
-        "WHERE thread_id=$1 AND state NOT IN ('settled','cancelled'))",
-        thread_id,
-    ):
-        return "pending_input_delivery"
-
     jobs_lock = " FOR UPDATE" if lock else ""
     jobs = await conn.fetch(
         "SELECT id, status, wake_state, wake_notified_status "
@@ -235,15 +231,9 @@ async def _evaluate(
     if target is None:
         return queue, None, "target_invalid", None, 0
 
-    swept_count = int(
-        await conn.fetchval(
-            "SELECT COUNT(*) FROM thread_messages WHERE thread_id=$1 "
-            "AND seq >= $2 AND rewound_at IS NULL",
-            thread_id,
-            target["seq"],
-        )
-        or 0
-    )
+    cut = await conn.fetchrow(REWIND_PREVIEW_SQL, thread_id, target["seq"])
+    swept_count = int(cut["swept_count"])
+    refusal = refusal or cut["refusal"]
     if refusal is None:
         refusal = await _unsettled_reason(
             conn,
@@ -430,16 +420,7 @@ class ThreadRewindService:
                 rewind_id = uuid4()
                 swept = int(
                     await conn.fetchval(
-                        """
-                        WITH swept AS (
-                            UPDATE thread_messages
-                            SET rewound_at=now()
-                            WHERE thread_id=$1 AND seq >= $2
-                              AND rewound_at IS NULL
-                            RETURNING 1
-                        )
-                        SELECT COUNT(*) FROM swept
-                        """,
+                        REWIND_SWEEP_SQL,
                         tid,
                         target["seq"],
                     )
@@ -449,9 +430,7 @@ class ThreadRewindService:
                     raise RuntimeError("rewind sweep changed after locked validation")
                 surviving_turn = int(
                     await conn.fetchval(
-                        "SELECT COALESCE(MAX(turn_number), 0) FROM thread_messages "
-                        "WHERE thread_id=$1 AND rewound_at IS NULL "
-                        "AND role NOT IN ('summary','error')",
+                        SURVIVING_TURN_SQL,
                         tid,
                     )
                     or 0

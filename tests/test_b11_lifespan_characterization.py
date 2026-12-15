@@ -518,6 +518,7 @@ DEFAULT_CREATION = [
     ("sudo_expiration_sweeper", False, None),
     ("thread_events_prune_sweeper", False, None),
     ("run_queue_reaper_loop", False, None),
+    ("reconcile_submissions", False, None),
     ("stateless_pod_deletion_cost_loop", False, "stateless-pod-deletion-cost"),
     ("SessionMemoryEffectDrain.run_drain", False, "session-memory-effect-drain"),
     # The personal memory review reuses that drain loop for its own rows.
@@ -586,6 +587,7 @@ DEFAULT_SHUTDOWN = [
     "sudo_expiration_sweeper",
     "thread_events_prune_sweeper",
     "run_queue_reaper_loop",
+    "reconcile_submissions",
     "stateless_pod_deletion_cost_loop",
     "SessionMemoryEffectDrain.run_drain",
     "MemoryReviewRuntime.run_drain",

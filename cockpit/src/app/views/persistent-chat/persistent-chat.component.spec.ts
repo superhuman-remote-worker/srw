@@ -20,6 +20,7 @@ import {
     LANDING_DRAFT_ID,
     moveLandingDraft,
     sendButtonTitleKey,
+    formatTurnTime,
     extractClipboardFiles,
     filterRewindCandidates,
     formatPermissionArgs,
@@ -1661,5 +1662,17 @@ describe('focusComposerOnLanding', () => {
         filter.focus();
         PersistentChatComponent.prototype.focusComposerOnLanding.call(ctx);
         expect(document.activeElement).toBe(filter);
+    });
+});
+
+
+describe('turn time', () => {
+    it('uses the full elapsed duration and localized units', () => {
+        expect(formatTurnTime(-10)).toBe('0s');
+        expect(formatTurnTime(59999)).toBe('59s');
+        expect(formatTurnTime(60000)).toBe('1m 00s');
+        expect(formatTurnTime(215000)).toBe('3m 35s');
+        expect(formatTurnTime(3600000)).toBe('1h 00m');
+        expect(formatTurnTime(215000, true)).toBe('3 Min. 35 Sek.');
     });
 });

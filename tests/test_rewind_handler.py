@@ -4,7 +4,7 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 import pytest
 
 from agent.persistent_graph import PersistentLoopCallbacks
@@ -252,6 +252,91 @@ def test_rewind_validates_target_before_interrupting(monkeypatch):
     assert errors
     assert pa._session_input.interrupt_mode is None  # interrupt path never entered
     assert pa._session_input.queue.qsize() == 1  # drain never ran — item still queued
+
+
+@pytest.mark.parametrize(
+    ("mode", "guard"),
+    [
+        ("conversation", {"rewind_refusal": "pending_submission"}),
+        ("conversation", {"rewind_refusal": "pending_submission_attempt"}),
+        ("conversation", {"rewind_refusal": "ambiguous_turn"}),
+        ("both", {"interleaved": True}),
+        ("code", {"interleaved": True}),
+    ],
+)
+def test_unsafe_rewind_keeps_turn_queue_and_workspace(monkeypatch, mode, guard):
+    session, conn, git = _mk_session([_human("m", "x")], git_active=True)
+    conn.get_live_message.return_value = {
+        "seq": 3,
+        "role": "human",
+        "content": "x",
+        **guard,
+    }
+    app_mod, ws_sent = _patched_app(monkeypatch, session, turn_open=True)
+    app_mod._session_input.queue.put_nowait("queued-input")
+    interrupt = MagicMock(return_value=None)
+    monkeypatch.setattr(app_mod._session_input, "signal_interrupt_for_turn", interrupt)
+    _run_rewind(
+        app_mod, MagicMock(), {"message_id": "m", "mode": mode, "request_id": "r"}
+    )
+    assert [payload for method, payload in ws_sent if method == "error"]
+    interrupt.assert_not_called()
+    git.restore_tree.assert_not_called()
+    conn.apply_rewind.assert_not_awaited()
+    assert app_mod._session_input.queue.qsize() == 1
+
+
+def test_rewind_rehydrates_instead_of_retaining_a_summary_behind_the_input(monkeypatch):
+    from agent.core.context import make_summary_message
+
+    messages = [make_summary_message("abandoned"), _human("m", "x")]
+    session, conn, _ = _mk_session(messages)
+    session.context_manager = MagicMock()
+    conn.get_live_message.return_value = {"seq": 3, "role": "human", "content": "x"}
+    conn.apply_rewind.return_value = {"rewind_id": "r", "swept": 3, "surviving_turn": 0}
+    app_mod, ws_sent = _patched_app(monkeypatch, session)
+    _run_rewind(
+        app_mod,
+        MagicMock(),
+        {"message_id": "m", "mode": "conversation", "request_id": "r"},
+    )
+    session.context_manager.invalidate_rewound_context.assert_called_once()
+    app_mod._restore_session_messages.assert_awaited_once()
+    assert not session.messages
+    assert [payload for method, payload in ws_sent if method == "rewind.ack"]
+
+
+@pytest.mark.parametrize("unavailable", [False, True])
+def test_deep_rewind_retains_loop_prompt_and_repaints_even_on_guard_failure(
+    monkeypatch, unavailable
+):
+    system = SystemMessage(content="session policy")
+    session, conn, _ = _mk_session([system, _human("m", "x")])
+    conn.get_live_message.return_value = {
+        "seq": 3,
+        "role": "human",
+        "content": "x",
+        "interleaved": True,
+    }
+    app_mod, ws_sent = _patched_app(monkeypatch, session)
+    if unavailable:
+        app_mod._restore_session_messages.side_effect = (
+            app_mod._SessionHistoryUnavailable("ambiguous checkpoint")
+        )
+    else:
+        app_mod._restore_session_messages.side_effect = lambda: session.messages.append(
+            _human("earlier", "a")
+        )
+    _run_rewind(
+        app_mod,
+        MagicMock(),
+        {"message_id": "m", "mode": "conversation", "request_id": "r"},
+    )
+    assert session.messages[0] is system
+    expected = "error" if unavailable else "rewind.ack"
+    assert [payload for method, payload in ws_sent if method == expected]
+    app_mod._broadcast.assert_called_once()
+    assert app_mod._broadcast.call_args.args[0] == "rewind.done"
 
 
 def test_rewind_interrupt_is_scoped_to_the_active_turn(monkeypatch):

@@ -83,7 +83,7 @@ function createService(opts: {
                     ? throwError(() => opts.createError ?? new Error('create failed'))
                     : of({thread_id: 't-new'});
             }
-            return of({});
+            return of(isInput(url) ? {accepted: true} : {});
         }),
         patch: vi.fn().mockReturnValue(of({status: 'updated'})),
         delete: vi.fn().mockReturnValue(of({})),

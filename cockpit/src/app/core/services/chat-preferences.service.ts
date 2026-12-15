@@ -1,6 +1,7 @@
 import {inject, Injectable, PLATFORM_ID, signal} from '@angular/core';
 import {isPlatformBrowser} from '@angular/common';
 
+const SHOW_TURN_ACTIVITY_KEY = 'cockpit:chat:showTurnActivity';
 const REASONING_EXPANDED_KEY = 'cockpit:chat:reasoningExpanded';
 const TOOL_CALLS_EXPANDED_KEY = 'cockpit:chat:toolCallsExpanded';
 const READING_WIDTH_KEY = 'cockpit:chat:readingWidth';
@@ -40,6 +41,12 @@ export const PLAYBACK_SPEEDS: readonly PlaybackSpeed[] = ['0.75', '1', '1.25', '
 @Injectable({providedIn: 'root'})
 export class ChatPreferencesService {
   private readonly isBrowser = isPlatformBrowser(inject(PLATFORM_ID));
+  readonly showTurnActivity = signal(this.readBool(SHOW_TURN_ACTIVITY_KEY, true));
+
+  setShowTurnActivity(show: boolean): void {
+    this.showTurnActivity.set(show);
+    this.writeBool(SHOW_TURN_ACTIVITY_KEY, show);
+  }
 
   /**
    * Whether agent reasoning ("thinking") blocks render expanded by default.

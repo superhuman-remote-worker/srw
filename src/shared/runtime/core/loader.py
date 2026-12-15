@@ -886,6 +886,7 @@ def _load_model_config_matrix_file(path: Path) -> Dict[str, Dict[str, Any]]:
                     "settings",
                     "guardrails",
                     "reasoning",
+                    "session",
                 ):
                     if isinstance(payload, dict):
                         normalized[section] = payload
@@ -1126,6 +1127,15 @@ def replays_current_turn_reasoning_only(model: str) -> bool:
         )
     except Exception:  # an unreadable matrix must not fail a client or a count
         return False
+
+
+def session_follow_up_for_family(family: str) -> str:
+    """Composer policy only. Unknown families and invalid entries queue."""
+    matrix = _load_model_config_matrix_file(
+        get_project_root() / "config" / "model_config_matrix.yaml"
+    )
+    choice = matrix.get(family, {}).get("session", {}).get("default_follow_up")
+    return "steer" if choice == "steer" else "queue"
 
 
 def bundled_settings_for_family(family: str, name: str) -> Any:

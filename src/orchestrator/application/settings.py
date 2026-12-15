@@ -327,6 +327,7 @@ class DeploymentSettings:
     #: a lane off reaches every stateless session at its next claim, while
     #: batches already in flight are still settled by the recovery path.
     session_subagent_fanout_lanes: frozenset[str] = frozenset()
+    session_composer: str = "off"
     #: The deployment's default SSH host-key pins
     #: (``orchestrator.workspaceSshKnownHosts``): known_hosts lines
     #: an SSH connector without a pin of its own is checked against.
@@ -498,6 +499,7 @@ class DeploymentSettings:
                 0.0,
                 float(os.environ.get("COMPLETION_FINALIZER_INLINE_DELAY_SECONDS", "0")),
             ),
+            session_composer=os.environ.get("SESSION_COMPOSER", "off"),
             session_subagent_fanout_lanes=parse_session_subagent_fanout_lanes(
                 os.environ.get(SESSION_SUBAGENT_FANOUT_LANES_ENV)
             ),

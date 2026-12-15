@@ -1200,7 +1200,10 @@ export interface ResolvedDefaults {
 /**
  * User preference settings.
  */
+export type SessionEnterAction = 'model_default' | 'steer' | 'queue';
+
 export interface UserSettings {
+  session_enter_action?: SessionEnterAction;
   default_model?: string | null;
   default_autonomy?: string | null;
   default_reasoning_level?: string | null;

@@ -18,6 +18,9 @@ import {DeviceCapabilitiesService} from '../../core/services/device-capabilities
 import {ErrorMessageService} from '../../core/services/error-message.service';
 import {FileHandlingService} from '../../core/services/file-handling.service';
 import {I18nService} from '../../core/services/i18n.service';
+import {SessionFollowupsComponent} from './session-followups.component';
+import {SettingsService} from '../../core/services/settings.service';
+import {ModelService} from '../../core/services/model.service';
 import {SessionListService} from '../../core/services/session-list.service';
 import {ViewportService} from '../../core/services/viewport.service';
 import {VoiceCapabilitiesService} from '../../core/services/voice-capabilities.service';
@@ -49,11 +52,14 @@ function sessionState() {
     'pendingQuestions', 'tasks',
     'outbox', 'outboxIds', 'draftDatasourceIds', 'runningTools', 'cloudFolderProblems',
     'cloudFolders']) state[key] = signal([]);
-  for (const key of ['compaction', 'rewindPrefill', 'rewindPreview', 'pendingWorkspaceOffer',
+  for (const key of ['turnClock', 'currentStreamingTurn', 'compaction', 'rewindPrefill', 'rewindPreview', 'pendingWorkspaceOffer',
     'currentUsage', 'queueState', 'verifiedProjectFolder', 'cloudSessionUrl', 'ncSessionFolder',
     'cloudDiffProbe', 'cloudStagedAt', 'attachmentError', 'error', 'endedAt', 'draftDefaultsError',
     'draftDefaultsErrorText', 'workspaceCreation', 'workspaceUpgradeProgress', 'containerLifecycle']) state[key] = signal(null);
-  return {...state, isConnected: signal(true), sessionReady: signal(true), threadId: signal('test-thread'),
+  const submissions = {
+    queued: signal([]), steerEnabled: signal(false), stagesQueue: signal(false), canSteer: vi.fn(() => false),
+  };
+  return {...state, submissions, isConnected: signal(true), sessionReady: signal(true), threadId: signal('test-thread'),
     threadStatus: signal('active'), sessionTitle: signal('Test session'), connectionState: signal('connected'),
     modelName: signal('Test model'), permissionMode: signal('read_only'), narrationMode: signal('off'),
     questionUi: signal({}),
@@ -92,7 +98,7 @@ async function mountChat(
     {provide: TranslocoService, useValue: {translate: (key: string) => key}},
     {provide: I18nService, useValue: {activeLang: signal('en')}},
     {provide: ViewportService, useValue: {isMobile: signal(false)}},
-    {provide: ChatPreferencesService, useValue: {readingWidth: signal('comfortable'), textSize: signal('medium'), officerLensFolded: signal(false)}},
+    {provide: ChatPreferencesService, useValue: {readingWidth: signal('comfortable'), textSize: signal('medium'), officerLensFolded: signal(false), showTurnActivity: signal(true)}},
     {provide: DeviceCapabilitiesService, useValue: {getCapabilities: () => of({hasCamera: false, hasAudioInput: false, isMobile: false})}},
     {provide: VoiceRecordingService, useValue: {
       getRecordingState: () => of({isRecording: false, duration: 0}),
@@ -1700,6 +1706,195 @@ describe('the header and the input', () => {
       chat.draftDefaultsLoading.set(false);
       await rerender(fixture);
       expect(send().title).toBe('chat.composer.send');
+    } finally {
+      fixture.destroy();
+      TestBed.resetTestingModule();
+    }
+  });
+});
+
+describe('running session follow-ups', () => {
+  beforeAll(async () => {
+    HTMLElement.prototype.scrollTo = vi.fn();
+    await ɵresolveComponentResources(() => Promise.resolve(''));
+  });
+
+  async function running() {
+    const chat = sessionState() as any;
+    chat.sendMessage = vi.fn(async () => true);
+    chat.interrupt = vi.fn();
+    chat.isStreaming.set(true);
+    chat.turnClock.set({turnId: '4', elapsed: 134000, sampledAt: performance.now()});
+    chat.currentStreamingTurn.set({id: '4', turnNumber: 4, events: []});
+    chat.submissions.steerEnabled.set(true);
+    chat.submissions.canSteer.mockReturnValue(true);
+    chat.submissions.stagesQueue.set(true);
+    chat.modelName.set('vendor/gpt-6');
+    const fixture = await mountChat(chat, {
+      getMyCapabilities: () => of(null), getThreadIdeStatus: () => of(null),
+      getSshHostKeys: () => of(null),
+    }, false);
+    TestBed.inject(SettingsService).preferencesLoad.set('answered');
+    TestBed.inject(ModelService).followUpByModel.set({'vendor/gpt-6': 'steer', 'deepseek': 'queue'});
+    const component = fixture.componentInstance;
+    component.inputText = 'Focus on Safari';
+    fixture.detectChanges();
+    const el = fixture.nativeElement as HTMLElement;
+    const button = (testId: string) => el.querySelector<HTMLButtonElement>('[data-testid="chat-' + testId + '"]')!;
+    return {chat, fixture, component, button, el};
+  }
+
+  it('marks Enter on the resolved action and keeps explicit overrides local to one send', async () => {
+    const {fixture, component, chat, button} = await running();
+    try {
+      expect(button('steer').getAttribute('aria-keyshortcuts')).toBe('Enter');
+      expect(button('send').getAttribute('aria-keyshortcuts')).toBeNull();
+      button('send').click();
+      expect(chat.sendMessage).toHaveBeenLastCalledWith('Focus on Safari', {action: 'queue'});
+      component.inputText = 'Safari again';
+      component.onKeydown(new KeyboardEvent('keydown', {key: 'Enter'}));
+      expect(chat.sendMessage).toHaveBeenLastCalledWith('Safari again', {action: 'steer'});
+      chat.modelName.set('deepseek');
+      expect(component.defaultAction()).toBe('queue');
+      chat.modelName.set('unknown');
+      expect(component.defaultAction()).toBe('queue');
+      TestBed.inject(SettingsService).preferences.set({session_enter_action: 'steer'});
+      expect(component.defaultAction()).toBe('steer');
+      TestBed.inject(SettingsService).preferences.set({session_enter_action: 'queue'});
+      expect(component.defaultAction()).toBe('queue');
+    } finally {
+      fixture.destroy();
+      TestBed.resetTestingModule();
+    }
+  });
+
+  it('keeps the draft and both explicit actions while the Enter preference is unavailable', async () => {
+    const {fixture, component, chat, button} = await running();
+    try {
+      const settings = TestBed.inject(SettingsService);
+      const reload = vi.spyOn(settings, 'loadPreferences').mockImplementation(() => {});
+      for (const state of ['pending', 'failed'] as const) {
+        settings.preferencesLoad.set(state);
+        fixture.detectChanges();
+        expect(button('steer').hasAttribute('aria-keyshortcuts')).toBe(false);
+        component.onKeydown(new KeyboardEvent('keydown', {key: 'Enter'}));
+        expect(chat.sendMessage).not.toHaveBeenCalled();
+        expect(component.inputText).toBe('Focus on Safari');
+      }
+      expect(reload).toHaveBeenCalledOnce();
+      button('send').click();
+      expect(chat.sendMessage).toHaveBeenCalledWith('Focus on Safari', {action: 'queue'});
+    } finally {
+      fixture.destroy();
+      TestBed.resetTestingModule();
+    }
+  });
+
+  it('preserves composition, Shift+Enter and mobile newlines with both tap actions', async () => {
+    const {fixture, component, chat, button} = await running();
+    try {
+      component.onKeydown(new KeyboardEvent('keydown', {key: 'Enter', isComposing: true}));
+      component.onKeydown(new KeyboardEvent('keydown', {key: 'Enter', shiftKey: true}));
+      component.onKeydown({key: 'Enter', keyCode: 229} as KeyboardEvent);
+      component.isMobileDevice.set(true);
+      fixture.detectChanges();
+      const enter = new KeyboardEvent('keydown', {key: 'Enter', cancelable: true});
+      component.onKeydown(enter);
+      expect(enter.defaultPrevented).toBe(false);
+      expect(chat.sendMessage).not.toHaveBeenCalled();
+      expect(button('steer').getAttribute('aria-keyshortcuts')).toBeNull();
+      expect(button('send').disabled).toBe(false);
+      button('steer').click();
+      expect(chat.sendMessage).toHaveBeenCalledWith('Focus on Safari', {action: 'steer'});
+    } finally {
+      fixture.destroy();
+      TestBed.resetTestingModule();
+    }
+  });
+
+  it('keeps an unavailable Steer draft intact and accepts explicit Queue with files', async () => {
+    const {fixture, component, chat, button} = await running();
+    try {
+      chat.pendingAttachments.set([{id: 'file', name: 'file.txt', mimeType: 'text/plain'}]);
+      fixture.detectChanges();
+      expect(button('steer').disabled).toBe(true);
+      component.onKeydown(new KeyboardEvent('keydown', {key: 'Enter'}));
+      expect(chat.sendMessage).not.toHaveBeenCalled();
+      expect(component.inputText).toBe('Focus on Safari');
+      expect(chat.error()).toBe('chat.followUp.textOnly');
+      button('send').click();
+      expect(chat.sendMessage).toHaveBeenCalledWith('Focus on Safari', {action: 'queue'});
+    } finally {
+      fixture.destroy();
+      TestBed.resetTestingModule();
+    }
+  });
+
+  it('keeps one accessible timer outside the live region, with a stationary Stop while pending', async () => {
+    const {fixture, component, chat, button, el} = await running();
+    try {
+      const stop = button('stop');
+      expect(stop.querySelector('.stop-square')).toBeTruthy();
+      expect(stop.classList.contains('rotating')).toBe(true);
+      expect(el.querySelectorAll('[role=timer]')).toHaveLength(1);
+      expect(el.querySelector('[role=timer]')?.closest('[aria-hidden=true],[role=status],button')).toBeNull();
+      chat.outbox.set([{localId: 'pending'}]);
+      chat.pendingPermissions.set([{tool: 'read'}]);
+      fixture.detectChanges();
+      expect(button('stop')).toBe(stop);
+      expect(stop.classList.contains('rotating')).toBe(false);
+      chat.pendingPermissions.set([]);
+      (component.chatPrefs.showTurnActivity as ReturnType<typeof signal<boolean>>).set(false);
+      fixture.detectChanges();
+      expect(el.querySelector('[role=timer]')).toBeNull();
+      expect(stop.classList.contains('rotating')).toBe(false);
+      stop.click();
+      expect(chat.interrupt).toHaveBeenCalledOnce();
+    } finally {
+      fixture.destroy();
+      TestBed.resetTestingModule();
+    }
+  });
+});
+
+describe('the shared waiting list', () => {
+  it('keeps a losing edit separate from a newer draft when another client picks up the item', async () => {
+    await ɵresolveComponentResources(() => Promise.resolve(''));
+    const original = {id: 'task', content: 'Review the guide', state: 'waiting', version: 1, action: 'queue'};
+    const queued = signal([original]);
+    const submissions = {
+      queued, pending: queued, corrections: signal([]), paused: signal(true), uncertain: signal(false),
+      busy: signal(false), error: signal(null), mutate: vi.fn(),
+    };
+    const chat = {...sessionState(), submissions};
+    TestBed.resetTestingModule();
+    TestBed.configureTestingModule({imports: [SessionFollowupsComponent], providers: [
+      {provide: PersistentChatService, useValue: chat},
+    ]});
+    TestBed.overrideComponent(SessionFollowupsComponent, {set: {
+      imports: [CommonModule, FormsModule, TestTranslocoPipe],
+      schemas: [CUSTOM_ELEMENTS_SCHEMA],
+    }});
+    const fixture = TestBed.createComponent(SessionFollowupsComponent);
+    try {
+      fixture.detectChanges();
+      const el = fixture.nativeElement as HTMLElement;
+      expect(el.querySelector('[data-testid="chat-resume-queue"]')).toBeTruthy();
+      el.querySelector('[data-testid="chat-edit-submission"]')!.dispatchEvent(new Event('clicked'));
+      fixture.detectChanges();
+      const editor = el.querySelector('textarea')!;
+      editor.value = 'Update the guide too';
+      editor.dispatchEvent(new Event('input'));
+      queued.set([]);
+      fixture.detectChanges();
+      expect(fixture.componentInstance.editText).toBe('Update the guide too');
+      expect(el.querySelector('[data-testid="chat-save-submission"]')).toBeNull();
+      expect(el.textContent).toContain('chat.followUp.conflict');
+      expect(submissions.mutate).not.toHaveBeenCalled();
+      chat.threadId.set('other-session');
+      fixture.detectChanges();
+      expect(fixture.componentInstance.editText).toBe('');
+      expect(el.querySelector('textarea')).toBeNull();
     } finally {
       fixture.destroy();
       TestBed.resetTestingModule();

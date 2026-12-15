@@ -905,6 +905,15 @@ const EXPIRY_OPTIONS = [
                   />
                 </app-form-field>
                 <app-form-field
+                  [label]="'settings.persistent.enterAction' | transloco"
+                  [hint]="(enterAction() === 'steer' ? 'settings.persistent.steerWarning' : 'settings.persistent.enterHint') | transloco">
+                  <app-select [value]="enterAction()" (changed)="setEnterAction($event)">
+                    <option value="model_default">{{ 'settings.persistent.modelDefault' | transloco }}</option>
+                    <option value="steer">{{ 'settings.persistent.alwaysSteer' | transloco }}</option>
+                    <option value="queue">{{ 'settings.persistent.alwaysQueue' | transloco }}</option>
+                  </app-select>
+                </app-form-field>
+                <app-form-field
                   [label]="'settings.persistent.permissionMode' | transloco"
                   [hint]="
                     capabilities.permissionRestricted()
@@ -2824,6 +2833,13 @@ export class SettingsComponent implements OnInit, OnDestroy {
   });
 
   // Persistent Agent form state — null = use resolved default
+  readonly enterAction = signal<'model_default' | 'queue' | 'steer'>('model_default');
+
+  setEnterAction(value: string | null): void {
+    this.enterAction.set(value === 'queue' || value === 'steer' ? value : 'model_default');
+    this.paSaved.set(false);
+  }
+
   readonly paModel = signal<string | null>(null);
   readonly paPermissionMode = signal<string | null>(null);
   /** The resolved default mode; a stored preference may still say `supervised`. */
@@ -2905,6 +2921,7 @@ export class SettingsComponent implements OnInit, OnDestroy {
         this.readAloudReasoning.set((ra?.reasoning_level as ReadAloudReasoningLevel) ?? 'off');
         this.readAloudPromptDraft.set(ra?.custom_prompt ?? '');
 
+        this.enterAction.set(prefs.session_enter_action ?? 'model_default');
         // Sync persistent agent preferences
         const pa = prefs.persistent_agent;
         if (pa) {
@@ -3360,6 +3377,7 @@ export class SettingsComponent implements OnInit, OnDestroy {
     this.paSaved.set(false);
 
     const settings: Record<string, unknown> = {
+      session_enter_action: this.enterAction(),
       persistent_agent: {
         model: this.paModel()?.trim() || null,
         permission_mode: this.paPermissionMode() || null,

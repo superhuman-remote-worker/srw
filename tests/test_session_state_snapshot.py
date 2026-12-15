@@ -251,6 +251,7 @@ async def test_snapshot_has_full_lane_free_shape_and_normalizes_durable_rows():
         },
     )
 
+    assert result.pop("server_time").endswith("+00:00")
     assert result == {
         "thread_id": "thread-1",
         "conversation_revision": 6,
@@ -259,6 +260,7 @@ async def test_snapshot_has_full_lane_free_shape_and_normalizes_durable_rows():
         "narration_mode": "verbose",
         "turn_count": 7,
         "turn_in_flight": True,
+        "turn_started_at": None,
         "message_count": 12,
         "model": "effective-model",
         "temperature": 0.25,

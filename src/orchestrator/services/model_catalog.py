@@ -931,6 +931,10 @@ class ModelCatalogService:
 
         configured_providers: set[str] = set()
 
+        from shared.runtime.core.loader import session_follow_up_for_family
+        from shared.runtime.core.model_registry import family_of
+
+        follow_up_by_model: dict[str, str] = {}
         for row in catalog_rows:
             kind = row["provider_kind"]
             ref = row["provider_ref"]
@@ -1005,6 +1009,10 @@ class ModelCatalogService:
                     }
                 groups_by_key[key] = group
             group["models"].append(row["model_id"])
+            mid = row["model_id"]
+            follow_up_by_model[mid] = session_follow_up_for_family(
+                row.get("family") or family_of(mid)
+            )
             # The picker's option text; `models` stays a list of ids for the
             # API and MCP callers that read it.
             group["labels"][row["model_id"]] = row["display_label"]
@@ -1043,6 +1051,7 @@ class ModelCatalogService:
             "configured_providers": sorted(configured_providers),
             "filtered": hidden,
             "reasoning_by_model": reasoning_by_model,
+            "follow_up_by_model": follow_up_by_model,
         }
 
     async def reload_model_catalog(self) -> dict[str, str]:

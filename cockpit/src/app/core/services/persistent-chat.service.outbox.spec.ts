@@ -62,7 +62,7 @@ const isInput = (url: unknown) => String(url).endsWith(INPUT);
 function createService() {
     const mockHttp: any = {
         get: vi.fn().mockReturnValue(of({status: 'active', total_turns: 0, messages: [], total: 0})),
-        post: vi.fn().mockReturnValue(of({})),
+        post: vi.fn().mockImplementation((url: string) => of(isInput(url) ? {accepted: true} : {})),
         patch: vi.fn().mockReturnValue(of({status: 'updated'})),
         delete: vi.fn().mockReturnValue(of({})),
     };
@@ -284,16 +284,16 @@ describe('PersistentChatService — Phase 3 outbox', () => {
         expect(ctx.service.outbox().length).toBe(3);
         expect(subjects.length).toBe(1); // only the head is in flight
 
-        subjects[0].next({});
+        subjects[0].next({accepted: true});
         subjects[0].complete();
         await flushTick();
         expect(subjects.length).toBe(2);
         expect(ctx.service.outbox().map((i) => i.displayContent)).toEqual(['b', 'c']);
 
-        subjects[1].next({});
+        subjects[1].next({accepted: true});
         subjects[1].complete();
         await flushTick();
-        subjects[2].next({});
+        subjects[2].next({accepted: true});
         subjects[2].complete();
         await flushTick();
         expect(ctx.service.outbox().length).toBe(0);
@@ -365,7 +365,7 @@ describe('PersistentChatService — Phase 3 outbox', () => {
         expect(inputPosts(ctx).length).toBe(before);
 
         // Next send retriggers the flush (POST succeeds now) → both drain FIFO.
-        ctx.mockHttp.post.mockReturnValue(of({}));
+        ctx.mockHttp.post.mockReturnValue(of({accepted: true}));
         await ctx.service.sendMessage('again');
         await flushTick();
         expect(ctx.service.outbox().length).toBe(0);
@@ -397,7 +397,7 @@ describe('PersistentChatService — Phase 3 outbox', () => {
         expect(t2Len).toBe(1);
 
         // The stale t1 POST resolves now — must NOT touch t2's queue.
-        s.next({});
+        s.next({accepted: true});
         s.complete();
         await flushTick();
         expect(ctx.service.outbox().length).toBe(t2Len);
@@ -861,7 +861,7 @@ describe('PersistentChatService — Phase 3 outbox', () => {
             expect(posts.length).toBe(2);
 
             const t2LocalId = ctx.service.outbox()[0].localId;
-            posts[0].next({}); // t1's stale POST resolves
+            posts[0].next({accepted: true}); // t1's stale POST resolves
             posts[0].complete();
             await flushTick();
 

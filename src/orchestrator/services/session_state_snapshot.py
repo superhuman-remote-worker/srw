@@ -24,6 +24,7 @@ frame over their WebSocket.
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, Awaitable, Callable
 
@@ -274,15 +275,18 @@ async def build_session_state_snapshot(
                         ORDER BY event.seq DESC
                         LIMIT 1
                     ) AS latest_turn_id,
-                    (
-                        SELECT event.seq
-                        FROM thread_events AS event
-                        WHERE event.thread_id = $1
-                          AND event.epoch = $2
-                          AND event.kind = 'turn.started'
-                        ORDER BY event.seq DESC
-                        LIMIT 1
-                    ) AS latest_turn_start_seq
+                    opening.seq AS latest_turn_start_seq,
+                    opening.created_at AS turn_started_at
+                FROM (VALUES (1)) AS seed(dummy)
+                LEFT JOIN LATERAL (
+                    SELECT event.seq, event.created_at
+                    FROM thread_events AS event
+                    WHERE event.thread_id = $1
+                      AND event.epoch = $2
+                      AND event.kind = 'turn.started'
+                    ORDER BY event.seq DESC
+                    LIMIT 1
+                ) AS opening ON TRUE
                 """,
                 thread_id,
                 epoch,
@@ -526,15 +530,17 @@ async def build_session_state_snapshot(
         else (max(0, latest_turn_start_seq - 1) if latest_turn_start_seq else hwm)
     )
 
+    turn_open = latest_kind == "turn.started" and not runtime_proves_idle
+    started_at = lifecycle.get("turn_started_at") if turn_open else None
     return {
         "thread_id": str(thread_source["id"]),
         "conversation_revision": int(thread_source.get("conversation_revision") or 0),
         "permission_mode": str(permission_mode),
         "narration_mode": str(narration_mode),
         "turn_count": turn_count,
-        "turn_in_flight": bool(
-            latest_kind == "turn.started" and not runtime_proves_idle
-        ),
+        "turn_in_flight": turn_open,
+        "turn_started_at": started_at.isoformat() if started_at else None,
+        "server_time": datetime.now(timezone.utc).isoformat(),
         "message_count": message_count,
         "model": str(model) if model is not None else None,
         "temperature": temperature,

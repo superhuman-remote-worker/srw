@@ -33,7 +33,6 @@ import {
   SystemTurn,
   ToolCallEvent,
   Turn,
-  UserTurn,
 } from '../models/turn.model';
 import {
   parseSubagentRecoveryContinuation,
@@ -63,6 +62,9 @@ import { choiceBackend, choiceRequestFields } from '../../views/workspaces/works
 import { ApiService } from './api.service';
 import type { SessionQueueState, SessionUnknownToolResultDecision } from '../models/api.model';
 import { ErrorMessageService } from './error-message.service';
+import { SessionSubmissions } from './session-submissions';
+import { projectSubmissions, restoredPrompt } from './submission-history';
+import type { FollowUpAction, SessionSubmission, SubmissionIntent } from '../models/session-submission.model';
 import { IndexedDbService } from './indexed-db.service';
 import { NotificationService } from './notification.service';
 import { classifySseProbeFailure, sseRetryDelayMs } from './sse-recovery';
@@ -70,10 +72,8 @@ import { classifyResumeError, ConfigDriftItem } from './resume-error';
 import { reduce, ReducerAction } from './turn-reducer';
 import {
   attachmentDedupeKey,
-  attachmentTypeFromName,
   classifyUploadFailure,
   composeAgentContent,
-  parseAttachmentHint,
   PendingUpload,
   progressWriteDue,
 } from './upload-stage';
@@ -285,6 +285,9 @@ export interface OutboxItem {
   attempts: number;
   /** Transcript revision captured when the user committed this send. */
   expectedConversationRevision?: number;
+  /** Captured before any await. The outbox retries the original action and
+   * activation even if the user has since changed the Enter preference. */
+  submission?: SubmissionIntent;
   /** Rewind moved the transcript past this send's captured revision. */
   requiresReview?: boolean;
   /** Sent by the Cockpit itself, not typed: the continuation after a
@@ -763,6 +766,8 @@ interface SessionStateSnapshot extends Record<string, unknown> {
   narration_mode: NarrationMode;
   turn_count: number;
   turn_in_flight: boolean;
+  turn_started_at?: string | null;
+  server_time?: string;
   message_count: number;
   model: string | null;
   temperature: number | null;
@@ -1170,6 +1175,7 @@ export class PersistentChatService {
     this.destroyRef.onDestroy(() => this._stopQueuePoll());
     this.destroyRef.onDestroy(() => {
       this.connectGeneration++;
+      this.submissions.detach();
       this._stopSseWatchdog();
     });
 
@@ -1204,6 +1210,7 @@ export class PersistentChatService {
           // revalidate in that case; otherwise the cheap check.
           const hiddenFor = this.hiddenAt ? Date.now() - this.hiddenAt : 0;
           this.hiddenAt = 0;
+          void this.submissions.refresh();
           revalidate(hiddenFor > SSE_WATCHDOG_TIMEOUT_MS);
         } else {
           this.hiddenAt = Date.now();
@@ -1318,7 +1325,75 @@ export class PersistentChatService {
   //
   // See `knowledge-base/knowledge/features/session_turn_rendering.md` for the design.
   readonly conversation = signal<ConversationState>(EMPTY_CONVERSATION);
-  readonly turns = computed(() => this.conversation().turns);
+  // The journal can announce an ordinary /input before the sender knows its
+  // message ID. Wait for the receipt and the submissions page before reading
+  // a missing prompt from another client.
+  private readonly openingInputs = new Map<string, {
+    turn: number; before: string; revision: number; reading: boolean;
+  }>();
+  readonly submissions = new SessionSubmissions(
+    this.http, this.cache,
+    () => this.conversationRevision(),
+    revision => {
+      this.conversationRevision.set(revision);
+      void this._reloadAfterRewind();
+    },
+    items => {
+      // A committed change can beat a slow/lost POST reply. The original
+      // request id is proof of acceptance even after pickup or removal.
+      for (const queued of this.outbox()) {
+        const intent = queued.submission;
+        if (!intent || !items.some(item => item.request_id === intent.request_id)) continue;
+        this._removeFromOutbox(queued.localId);
+        this.dispatch({type: 'remove_turn', id: queued.localId});
+        this.outboxStalled.set(false);
+        this.error.set(null);
+        void this._flushOutbox();
+      }
+      this._repairOpeningInputs(items);
+    },
+  );
+
+  private _repairOpeningInputs(items: SessionSubmission[]): void {
+    const tid = this.threadId();
+    if (!tid || !this.openingInputs.size ||
+        this.outbox().some(o => !o.submission && this.postingLocalIds.has(o.localId))) return;
+    for (const [id, opening] of this.openingInputs) {
+      if (opening.revision !== this.conversationRevision() ||
+          this.conversation().turns.some(t => t.id === id) ||
+          items.some(item => item.message_id === id)) {
+        this.openingInputs.delete(id);
+        continue;
+      }
+      if (opening.reading) continue;
+      opening.reading = true;
+      // Only a peer's ordinary Send is absent from both projections. Read
+      // a small history window and insert that exact ID before its answer.
+      // Never replace live tokens, tool events or the active turn clock.
+      const read = (full: boolean) => firstValueFrom(this.http.get<{
+        messages: HistoryMessage[]; conversation_revision: number; has_more: boolean;
+      }>(`${environment.apiUrl}/persistent/threads/${tid}/messages`, {
+        params: full ? {} : {before: opening.before, limit: 16},
+        headers: {'ngsw-bypass': 'true'},
+      }).pipe(timeout(15000)));
+      const current = () => this.openingInputs.get(id) === opening &&
+        this.threadId() === tid && this.conversationRevision() === opening.revision;
+      void read(false).then(async page => {
+        if (!current() || page.conversation_revision !== opening.revision) return;
+        if (page.has_more && !page.messages.some(m => m.id === id)) page = await read(true);
+        if (!current() || page.conversation_revision !== opening.revision) return;
+        const row = page.messages.find(m => m.id === id && m.role === 'human' &&
+          m.turn_number === opening.turn);
+        if (row) this.dispatch({type: 'restore_input', turnNumber: opening.turn,
+          prompt: restoredPrompt(id, row.content ?? '', Date.parse(row.created_at ?? '') || Date.now())});
+        this.openingInputs.delete(id);
+      }).catch(() => {
+        // The next successful submissions poll retries a transient read.
+        opening.reading = false;
+      });
+    }
+  }
+  readonly turns = computed(() => projectSubmissions(this.conversation().turns, this.submissions.items()));
   readonly currentStreamingTurn = computed<AssistantTurn | null>(() => {
     const state = this.conversation();
     if (!state.activeAssistantTurnId) return null;
@@ -1330,6 +1405,18 @@ export class PersistentChatService {
   });
   readonly isStreaming = computed(() => this.conversation().activeAssistantTurnId !== null);
   readonly isInterrupting = signal(false);
+
+  // The server anchors elapsed time. The local monotonic clock only measures
+  // time since the sample, so wall-clock corrections cannot restart a turn.
+  readonly turnClock = signal<{turnId: string; elapsed: number; sampledAt: number} | null>(null);
+
+  private sampleTurnClock(turnId: string, start: unknown, server: unknown): void {
+    const started = typeof start === 'string' ? Date.parse(start) : NaN;
+    const sampled = typeof server === 'string' ? Date.parse(server) : Date.now();
+    this.turnClock.set(Number.isFinite(started) && Number.isFinite(sampled)
+      ? {turnId, elapsed: Math.max(0, sampled - started), sampledAt: performance.now()}
+      : null);
+  }
   readonly historyLoaded = signal(false);
 
   // --- Render windowing (display-only) ---
@@ -1677,7 +1764,9 @@ export class PersistentChatService {
   /** A send is accepted and durably queued, but no agent has claimed it and
    *  the unit is not parked — the only state that shows the waiting bubble. */
   readonly isAwaitingTurn = computed(
-    () => this.pendingTurnCount() > 0 && !this.isStreaming() && !this.isParked(),
+    () => (this.pendingTurnCount() > 0 || (!this.submissions.paused() &&
+      this.submissions.queued().length > 0)) &&
+      !this.isStreaming() && !this.isParked(),
   );
   /**
    * When the current awaiting stretch began (ms epoch); null while not
@@ -2833,6 +2922,8 @@ export class PersistentChatService {
     await this.loadThreadMeta(threadId, generation);
     if (!this._isCurrentConnect(threadId, generation)) return;
     void this.loadCitations(threadId);
+    const accountId = this.userService.currentUser()?.id;
+    if (accountId && !this.isOfficerThread()) void this.submissions.attach(threadId, accountId);
 
     // Ending/ended sessions have no admissible runtime/control plane, but
     // their durable event and protected-review plane remains live. Hydrate
@@ -3889,6 +3980,7 @@ export class PersistentChatService {
         this.reconnectAttempt.set(0);
         this.reconnectGaveUp.set(false);
         this._startSseWatchdog(threadId);
+        void this.submissions.refresh();
         // On a reconnect (not the initial open), refetch thread meta
         // so any title.updated / status frame that crossed the wire
         // while we were disconnected is reconciled. Without this the
@@ -3915,6 +4007,11 @@ export class PersistentChatService {
     es.addEventListener('ping', () => {
       if (this.sse !== es) return;
       this.sseLastEventAt = Date.now();
+    });
+
+    es.addEventListener('transcript.changed', () => {
+      if (this.sse !== es) return;
+      this.zone.run(() => void this.submissions.refresh());
     });
 
     es.addEventListener('gone_beyond_horizon', (event) => {
@@ -4280,6 +4377,7 @@ export class PersistentChatService {
     await this.cache.clearThreadMessages(tid);
     await this.cache.deleteThreadCursor(tid);
     if (!this._isCurrentConnect(tid, generation)) return;
+    void this.submissions.refresh();
     await this.loadHistory(tid, generation);
     if (!this._isCurrentConnect(tid, generation)) return;
     this._redispatchOutboxBubbles(true);
@@ -5747,6 +5845,8 @@ export class PersistentChatService {
 
   /** Disconnect from the session. */
   disconnect(opts: { preserveReviewPlane?: boolean } = {}): void {
+    this.openingInputs.clear();
+    this.submissions.detach();
     const preserveReviewPlane = opts.preserveReviewPlane === true;
     // Invalidates cache/REST continuations from any in-flight connect even
     // when no transport has been installed yet.
@@ -5780,6 +5880,7 @@ export class PersistentChatService {
     // connection used to lose it while "will start after the current
     // response" stayed on screen). connect() keeps or swaps it per thread.
     this.snapshotTurnInFlight.set(false);
+    this.turnClock.set(null);
     this._clearAutomaticSendRetry();
     if (this.controlWsReconnectTimer) {
       clearTimeout(this.controlWsReconnectTimer);
@@ -6267,7 +6368,9 @@ export class PersistentChatService {
    *  continuation after a workspace upgrade): it takes nothing from the
    *  composer and retries by itself (OutboxItem.automatic).
    */
-  async sendMessage(content: string, opts: { automatic?: boolean } = {}): Promise<boolean> {
+  async sendMessage(
+    content: string, opts: { automatic?: boolean; action?: FollowUpAction } = {},
+  ): Promise<boolean> {
     const automatic = opts.automatic === true;
     const trimmed = content.trim();
     const queued = automatic ? [] : this.pendingAttachments();
@@ -6302,15 +6405,43 @@ export class PersistentChatService {
 
     if (!trimmed && queued.length === 0) return true;
 
+    const thread = this.threadId();
+    const revision = this.conversationRevision();
+    const stage = !automatic && !this.isOfficerThread() && this.submissions.stagesQueue() &&
+      (this.isStreaming() || this.submissions.queued().length > 0);
+    const action = opts.action ?? (stage ? 'queue' : undefined);
+    // A stopped or interrupted turn may have unresolved corrections. The
+    // input endpoint will refuse these sessions until review is complete.
+    // Keep an idle new message (including any copied text) in the editor.
+    if (!action && !automatic && this.submissions.corrections().length) {
+      void this.submissions.refresh();
+      this.error.set(this.transloco.translate('chat.followUp.pending'));
+      return false;
+    }
+    const submission = action && !automatic && !this.isOfficerThread()
+      ? this.submissions.intent(action, this.currentStreamingTurn()?.turnNumber) : null;
+    // Explicit follow-ups must not fall through to the legacy input route.
+    // The dictation transcript is plain user text. Its audio is not part
+    // of a correction and is never detached from an ordinary queued send.
+    if (action && (!submission ||
+        (action === 'steer' && (!trimmed || queued.some(file => !file.dictation))))) {
+      void this.submissions.refresh();
+      this.error.set(this.transloco.translate('chat.followUp.unavailable'));
+      return false;
+    }
+
     // An editable Office frame owns its current in-memory document. Flush
     // that turn first so the agent's next read observes the coordinator-
     // committed revision rather than an older workspace snapshot.
-    if (!(await this.canvas.prepareOfficeForUserMessage())) return false;
+    if (!(await this.canvas.prepareOfficeForUserMessage()) || thread !== this.threadId()) return false;
+    if (submission?.action === 'steer') {
+      for (const file of queued) this.removeAttachment(file.id);
+    }
 
     // Local descriptors for the bubble. These exist BEFORE any byte moves —
     // that is the entire point of this design. `path` fills in per file as
     // the upload stage resolves it.
-    const pendingFiles: PendingUpload[] = queued
+    const pendingFiles: PendingUpload[] = (submission?.action === 'steer' ? [] : queued)
       .filter((p) => p.file)
       .map((p) => ({
         id: p.id,
@@ -6368,7 +6499,8 @@ export class PersistentChatService {
         // pins it to the real id before the first upload.
         threadId: this.threadId() ?? '',
         attempts: 0,
-        expectedConversationRevision: this.conversationRevision(),
+        expectedConversationRevision: revision,
+        ...(submission ? {submission} : {}),
         ...(automatic ? { automatic: { turnsBefore: null, unconfirmed: false } } : {}),
       },
     ]);
@@ -6438,6 +6570,10 @@ export class PersistentChatService {
     try {
       while (this._controlPlaneAllowed(lockKey) && this.sessionReady() && this.outbox().length > 0) {
         const head = this.outbox()[0];
+        if (head.requiresReview) {
+          this.outboxStalled.set(true);
+          return;
+        }
         const tidAtPost = this.threadId();
         if (!tidAtPost) break;
         const connectAtPost = this.connectGeneration;
@@ -6571,9 +6707,11 @@ export class PersistentChatService {
           return;
         }
         this.postingLocalIds.add(head.localId);
-        let result: { ok: boolean; status: number; stale?: boolean };
+        let result: { ok: boolean; status: number; stale?: boolean; messageId?: string };
         try {
-          result = await this._postInput(content, expectedRevision);
+          result = item.submission
+            ? await this.submissions.submit(item.submission, content, expectedRevision)
+            : await this._postInput(content, expectedRevision);
         } finally {
           this.postingLocalIds.delete(head.localId);
         }
@@ -6588,13 +6726,30 @@ export class PersistentChatService {
           queueMicrotask(() => void this._flushOutbox());
           return;
         }
+        if (!this.outboxIds().has(item.localId)) continue;
+        if (item.submission) {
+          if (result.ok) {
+            this._removeFromOutbox(item.localId);
+            this.dispatch({type: 'remove_turn', id: item.localId});
+            this.outboxStalled.set(false);
+            this.error.set(null);
+            continue;
+          }
+          this.error.set(this.transloco.translate(result.stale
+            ? 'chat.followUp.unavailable' : 'chat.followUp.unconfirmed'));
+        }
         if (result.ok) {
           // The server durably accepted this exact input. Remove by
           // localId (never positionally: the head may have shifted)
           // and keep the bubble; SSE renders the turn.
           // Accepted-and-queued: keep the send visibly alive until its
           // turn.started lands.
-          this.pendingTurnCount.update((c) => c + 1);
+          if (result.messageId) {
+            this.dispatch({type: 'accept_input', localId: item.localId, messageId: result.messageId});
+          }
+          if (!result.messageId || !this.openingInputs.delete(result.messageId)) {
+            this.pendingTurnCount.update((c) => c + 1);
+          }
           this._removeFromOutbox(head.localId);
           if (item.automatic) this._clearAutomaticSendRetry();
           // The send that produced any stall banner just landed, so
@@ -6611,7 +6766,7 @@ export class PersistentChatService {
           }
           continue;
         }
-        if (result.status === 404 || result.status === 410) {
+        if (!item.submission && (result.status === 404 || result.status === 410)) {
           // Thread gone — draining is correct; roll back the bubbles.
           this.outboxStalled.set(false);
           this._drainOutboxWithRollback();
@@ -7012,8 +7167,11 @@ export class PersistentChatService {
     if (this.postingLocalIds.has(localId) || this.uploadingLocalIds.has(localId)) return null;
     this._removeFromOutbox(localId);
     this.dispatch({ type: 'remove_turn', id: localId });
-    if (this.outbox().length === 0) this.outboxStalled.set(false);
-    return item.displayContent;
+    this.outboxStalled.set(false);
+    if (this.outbox().length) void this._flushOutbox();
+    // Already-uploaded references belong to this reviewed draft. Keep
+    // them visible without uploading a second copy of the same files.
+    return item.attachments?.length && item.content ? item.content : item.displayContent;
   }
 
   /** Drop the whole outbox and remove its optimistic bubbles (thread gone). */
@@ -7058,7 +7216,7 @@ export class PersistentChatService {
   private async _postInput(
     content: string,
     expectedConversationRevision: number,
-  ): Promise<{ ok: boolean; status: number; stale?: boolean }> {
+  ): Promise<{ ok: boolean; status: number; stale?: boolean; messageId?: string }> {
     const tid = this.threadId();
     if (!tid) return { ok: false, status: 0 };
     const sentGeneration = this.sessionRuntimeGeneration;
@@ -7069,16 +7227,33 @@ export class PersistentChatService {
           accepted: boolean;
           turn_id: number;
           conversation_revision?: number;
-          queue?: SessionQueueState | null;
+          queue?: (SessionQueueState & {message_id?: string; input_id?: string}) | null;
+          agent?: {message_id?: string};
         }>(
           `${environment.apiUrl}/persistent/threads/${tid}/input`,
           { content, expected_conversation_revision: expectedConversationRevision },
         ),
       );
+      if (tid !== this.threadId()) return {ok: false, status: 0};
+      if (accepted?.accepted !== true) {
+        // A pinned 202 can acknowledge only the wake. Keep the draft and
+        // re-read readiness without claiming a pending turn or arming SSE.
+        this.error.set(this.transloco.translate('chat.followUp.notAccepted'));
+        if (this.threadStatus() === 'suspended') {
+          this._followAsleepSession(tid, {readNow: true});
+        }
+        return {ok: false, status: 202};
+      }
       if (Number.isInteger(accepted?.conversation_revision)) {
         this.conversationRevision.update((current) =>
           Math.max(current, accepted.conversation_revision as number),
         );
+      }
+      const messageId = accepted.queue?.input_id ?? accepted.queue?.message_id ?? accepted.agent?.message_id;
+      if (messageId && this.openingInputs.has(messageId)) {
+        // The current turn already consumed it. Do not revive a stale
+        // queue block, pending counter or receive watchdog from its ACK.
+        return {ok: true, status: 200, messageId};
       }
       // The accept carries the unit's durable state: a `parked` unit took the
       // input but nothing can claim it — render that, never "waiting".
@@ -7087,10 +7262,15 @@ export class PersistentChatService {
       // kickstart so a dead receive path self-heals (covers the direct
       // send and the queued-flush path, both of which route through here).
       this._armSendKickstart(tid);
-      return { ok: true, status: 200 };
+      return {ok: true, status: 200, messageId};
     } catch (err: any) {
       const status = err?.status ?? 0;
       if (status === 409) {
+        if (err?.error?.detail?.code === 'follow_ups_pending' && tid === this.threadId()) {
+          void this.submissions.refresh();
+          this.error.set(this.transloco.translate('chat.followUp.pending'));
+          return {ok: false, status};
+        }
         if (err?.error?.detail?.code === 'session_view_stale') {
           const currentRevision = err?.error?.detail?.conversation_revision;
           if (Number.isInteger(currentRevision)) {
@@ -8591,7 +8771,14 @@ export class PersistentChatService {
 
     // A turn frame takes over from the snapshot's "a turn is running": the
     // conversation's own turn state is the authority from here on.
-    if (TURN_BOUNDARY_FRAMES.has(data.method)) this.snapshotTurnInFlight.set(false);
+    if (TURN_BOUNDARY_FRAMES.has(data.method)) {
+      if (!coveredBySnapshot) void this.submissions.refresh();
+      this.snapshotTurnInFlight.set(false);
+      if (!coveredBySnapshot && data.method !== 'turn.started' &&
+          (params['turn_id'] == null || String(params['turn_id']) === this.turnClock()?.turnId)) {
+        this.turnClock.set(null);
+      }
+    }
 
     // Agent-liveness tracking (session_silent_failure_audit.md #8):
     // "Connected" only proves the orchestrator SSE is up. Every frame
@@ -8662,6 +8849,11 @@ export class PersistentChatService {
           // Until a turn frame arrives, the snapshot is what says a turn is
           // running (a reload reopens it only on the replayed turn.started).
           this.snapshotTurnInFlight.set(params['turn_in_flight'] === true);
+          if (params['turn_in_flight']) {
+            this.sampleTurnClock(String(params['turn_count']), params['turn_started_at'], params['server_time']);
+          } else {
+            this.turnClock.set(null);
+          }
         }
         if (
           durableSnapshot &&
@@ -8764,6 +8956,23 @@ export class PersistentChatService {
         if (!coveredBySnapshot) this.markSessionReady();
         break;
 
+      case 'transcript.changed':
+        void this.submissions.refresh();
+        break;
+
+      case 'turn.correction': {
+        const id = params['id'];
+        const content = params['content'];
+        if (typeof id !== 'string' || typeof content !== 'string') break;
+        this.dispatch({
+          type: 'correction', turnNumber: Number(params['turn_id']),
+          event: {kind: 'correction', id, content, startedAt: now},
+          afterToolId: typeof params['after_tool_id'] === 'string' ? params['after_tool_id'] : undefined,
+        });
+        this.submissions.observeCorrection(id);
+        break;
+      }
+
       case 'turn.started': {
         // The awaited turn is live — isStreaming takes over from the
         // awaiting state. Clamped: a turn can start without a tracked
@@ -8789,10 +8998,24 @@ export class PersistentChatService {
         this.turnCount.update((c) =>
           Number.isFinite(reportedTurn) ? Math.max(c, reportedTurn) : c + 1,
         );
+        if (!coveredBySnapshot) {
+          this.submissions.observeOpening(reportedTurn, params['activation_id']);
+          this.sampleTurnClock(turnId, params['started_at'], params['server_time']);
+        }
+        const start = Date.parse(String(params['started_at'] ?? ''));
+        const input = params['input_id'];
+        if (typeof input === 'string' && Number.isFinite(reportedTurn) &&
+            !this.isOfficerThread() && !this.openingInputs.has(input)) {
+          this.openingInputs.set(input, {
+            turn: reportedTurn, revision: this.conversationRevision(), reading: false,
+            before: Number.isFinite(start) ? String(params['started_at']) : new Date().toISOString(),
+          });
+          if (coveredBySnapshot) void this.submissions.refresh();
+        }
         this.dispatch({
           type: 'turn_started',
           turnId,
-          startedAt: now,
+          startedAt: Number.isFinite(start) ? start : now,
           model: (params['model'] as string) || undefined,
         });
         // A new numeric turn superseding the exact locally-targeted
@@ -10161,7 +10384,15 @@ export function historyToTurns(messages: HistoryMessage[]): Turn[] {
   const toolCallById = new Map<string, ToolCallEvent>();
   let lastCompactionSummary: string | null = null;
 
-  for (const m of messages) {
+  // IndexedDB's index is timestamp-based. A queued input can be written
+  // before the preceding answer, so use consuming turn and the durable
+  // sequence when supplied. Keep legacy rows and unowned notices in place.
+  const ordered = messages.filter(m => m.turn_number !== null && m.seq && /^\d+$/.test(m.seq));
+  ordered.sort((a, b) => a.turn_number! - b.turn_number! ||
+    a.seq!.length - b.seq!.length || a.seq!.localeCompare(b.seq!));
+  let index = 0;
+  for (const row of messages) {
+    const m = row.turn_number !== null && row.seq && /^\d+$/.test(row.seq) ? ordered[index++] : row;
     const isUser = ['human', 'user', 'HumanMessageChunk'].includes(m.role);
     const isAssistant = ['ai', 'assistant', 'AIMessageChunk'].includes(m.role);
     const isTool = m.role === 'tool' || m.role === 'ToolMessageChunk';
@@ -10250,32 +10481,21 @@ export function historyToTurns(messages: HistoryMessage[]): Turn[] {
       continue;
     }
 
+    if (m.role === 'correction') {
+      const owner = m.turn_number != null ? turnByNumber.get(m.turn_number) : undefined;
+      if (owner && !owner.events.some(e => e.id === m.id && e.kind === 'correction')) {
+        owner.events.push({kind: 'correction', id: m.id, content: m.content ?? '', startedAt: ts});
+      }
+      continue;
+    }
+
     if (!isUser && !isAssistant && !isTool) continue;
 
     if (isUser) {
       // The stored content carries the attachment hint the agent read; the
       // bubble shows the user's text and the files as chips again, as it
       // did before the reload (image_generation.md WP5).
-      const {text, names} = parseAttachmentHint(m.content || '');
-      const u: UserTurn = {
-        kind: 'user',
-        id: m.id,
-        content: text,
-        timestamp: ts,
-        historical: true,
-        ...(names.length
-          ? {
-              attachments: names.map((name, index) => ({
-                id: `${m.id}:attachment:${index}`,
-                name: name.split('/').pop() || name,
-                size: 0,
-                mimeType: attachmentTypeFromName(name),
-                path: `uploads/${name}`,
-              })),
-            }
-          : {}),
-      };
-      turns.push(u);
+      turns.push(restoredPrompt(m.id, m.content ?? '', ts));
       continue;
     }
 
@@ -10401,6 +10621,7 @@ export function historyToTurns(messages: HistoryMessage[]): Turn[] {
 /** Shape of a message from the REST history endpoint. */
 interface HistoryMessage {
   id: string;
+  seq?: string | null;
   role: string;
   content: string | null;
   /**

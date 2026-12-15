@@ -24,6 +24,7 @@ import os
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 from fastapi import HTTPException, Request
@@ -77,6 +78,7 @@ class ThreadEventStreamDependencies:
     require_thread_owner: Callable[
         [Request, Any, str], Awaitable[tuple[dict[str, Any], dict[str, Any]]]
     ]
+    follow_up_hints: bool = False
 
 
 async def no_cursor_replay_start(conn, thread_id: str, epoch: int) -> int:
@@ -260,6 +262,8 @@ async def open_thread_event_stream(
                 last_sent_seq = await no_cursor_replay_start(
                     conn, thread_id, server_epoch
                 )
+        next_hint_check = 0.0
+        submission_cursor = 0
         empty_polls = 0
         idle_keepalive_at = 0.0
         epoch_idle = 0.0
@@ -293,9 +297,26 @@ async def open_thread_event_stream(
                     next_presence_renew = (
                         time.monotonic() + THREAD_CLIENT_PRESENCE_RENEW_S
                     )
+                changed = False
                 async with store.acquire() as conn:
+                    # An id-less hint never advances the event replay cursor.
+                    # Readers repair missed hints from their own durable cursor.
+                    if (
+                        dependencies.follow_up_hints
+                        and time.monotonic() >= next_hint_check
+                    ):
+                        next_hint_check = time.monotonic() + 1
+                        head = (
+                            await conn.fetchval(
+                                "SELECT cursor FROM thread_submission_heads WHERE thread_id=$1",
+                                thread_id,
+                            )
+                            or 0
+                        )
+                        changed = head != submission_cursor
+                        submission_cursor = head
                     rows = await conn.fetch(
-                        "SELECT seq, kind, payload "
+                        "SELECT seq, kind, payload, created_at "
                         "FROM thread_events "
                         "WHERE thread_id = $1 AND epoch = $2 AND seq > $3 "
                         "ORDER BY seq ASC "
@@ -359,6 +380,8 @@ async def open_thread_event_stream(
                                 f"data: {payload}\n\n"
                             )
                             return
+                if changed:
+                    yield "event: transcript.changed\ndata: {}\n\n"
                 if rows:
                     empty_polls = 0
                     epoch_idle = 0.0
@@ -372,6 +395,12 @@ async def open_thread_event_stream(
                             payload_obj = json.loads(raw_payload)
                         else:
                             payload_obj = raw_payload
+                        if row["kind"] == "turn.started" and row.get("created_at"):
+                            payload_obj = {
+                                **payload_obj,
+                                "started_at": row["created_at"].isoformat(),
+                                "server_time": datetime.now(timezone.utc).isoformat(),
+                            }
                         frame = {
                             "method": row["kind"],
                             "params": payload_obj,

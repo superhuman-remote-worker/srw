@@ -271,15 +271,15 @@ async def test_history_seq_gt_filters_and_orders_by_seq():
 async def test_history_seq_gt_follows_the_conversation_order_of_the_boundary():
     """Input typed during a tool call has a lower seq than the rest of its turn
     and belongs to the next one, so a summary that covered that turn never saw
-    it. The cursor keeps every row written after the boundary row and adds
-    every row of a later turn than the boundary row's."""
+    it. A later boundary cannot reintroduce the earlier turn's results."""
     db = PostgresDB.__new__(PostgresDB)
     db.fetch = AsyncMock(return_value=[])
     await db.get_thread_messages_history("t1", limit=None, seq_gt=42)
     sql = " ".join(db.fetch.call_args[0][0].split())
     row_turn = "COALESCE(delivery.admitted_turn_number, message.turn_number)"
     assert "boundary_message.seq = $2" in sql
-    assert f"AND (seq > $2 OR {row_turn} > boundary.turn)" in sql
+    assert f"{row_turn} > boundary.turn" in sql
+    assert f"seq > $2 AND ( {row_turn} = boundary.turn" in sql
 
 
 @pytest.mark.asyncio

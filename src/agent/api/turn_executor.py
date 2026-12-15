@@ -156,6 +156,7 @@ from shared.cloud_push_tasks import (
 )
 from shared.subagent_lifecycle import SubagentLifecycleError
 from shared.runtime.core.context_entries import is_context_entry
+from shared.runtime.core.message_markers import CORRECTION_ID_KEY
 from shared.runtime.core.workspace_backend import WorkspaceUnavailableError
 from shared.worker_errors import worker_error_cause, worker_workspace_exhaustion_cause
 from shared.workspace_recovery import (
@@ -905,7 +906,9 @@ def strip_restored_pending_humans(
         if not end:
             break
         msg = messages[end - 1]
-        if getattr(msg, "type", None) != "human":
+        if getattr(msg, "type", None) != "human" or getattr(
+            msg, "additional_kwargs", {}
+        ).get(CORRECTION_ID_KEY):
             break
         if _message_text(msg) != (remaining[-1].get("content") or ""):
             break

@@ -779,6 +779,10 @@ orchestrator:
   # (SESSION_SUBAGENT_FANOUT_LANES unset) is off, so a run outside this chart
   # stays opt-in.
   sessionSubagentFanoutLanes: "stateless,pinned"
+
+  # Admission only. Reads, queued delivery and recovery stay active on rollback.
+  # Use "queue" before enabling steering on a newly upgraded executor pool.
+  sessionComposer: "off"
   # -- Extra exact Git host or host:port endpoints trusted for external OKF KB
   # datasources, comma-separated. github.com, gitlab.com, bitbucket.org and
   # codeberg.org are always trusted. While gitea.enabled, the chart also

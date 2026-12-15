@@ -87,6 +87,10 @@ secrets:
     VIRTUAL_WORKSPACE_S3_ACCESS_KEY_ID: ""
     VIRTUAL_WORKSPACE_S3_SECRET_ACCESS_KEY: ""
 
+# Exercise the dev-channel Sessions rollout locally.
+orchestrator:
+  sessionComposer: "steer"
+
 # Cockpit dev image runs `ng serve`, which serves files from the Angular
 # source tree at /app/src/assets/. Land the chart-rendered env.js there so
 # Tilt-mode browsers get correct (Traefik-routed) URLs without having to

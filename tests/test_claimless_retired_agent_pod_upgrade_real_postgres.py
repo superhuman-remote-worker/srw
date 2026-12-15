@@ -90,8 +90,14 @@ def is_lease_table_migration(name: str) -> bool:
     positions included. 0586 adds ``threads.network_tier``; staged early it
     would land before the ``threads`` columns the histories still lack. No
     fixture here creates or attests a workspace, so none reads the column.
+
+    The claimed life persists an input using today's submission guard.
+    Stage 0612 with the other prerequisites. It adds only new objects and
+    its foreign keys reference the existing threads table.
     """
 
+    if name == "0612_session_submissions.sql":
+        return True
     return _staged_for_todays_code(name) and not name.startswith(
         NETWORK_COLUMN_MIGRATIONS
     )
