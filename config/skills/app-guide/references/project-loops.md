@@ -103,16 +103,12 @@ Officer scheduling is the one exception (below).
 
 ## Officer scheduling
 
-**Officer** hands the loop's scheduling judgment to the project's Centurion
-(see the projects guide's Centurion tab). Each concluded turn wakes him
-instead of auto-spawning the next job: he decides what runs next from the
-backlog, his sitreps, and the project charter — and a run of failures never
-stops the loop mechanically; he judges whether to press on, change approach,
-or escalate. Officer loops need no iteration or deadline budget (the officer
-and his own daily limits are the brake), and they require the project to have
-an enabled Centurion first. A live Standard or Campaign loop can be converted
-to Officer scheduling once — while no campaign is in flight — via the loop
-API; converting back means stopping and starting a fresh loop with a budget.
+**Officer** scheduling requires a legacy commissioned session. A named
+officer on the **Officers** tab runs two automations independently of project
+loops. The legacy scheduler asks the old officer to choose work after each
+turn. It uses that officer's limits and requires no iteration or deadline
+budget. To leave this mode, stop the loop and start a fresh Standard or
+Campaign loop with a budget.
 
 ## Monitor, pause, resume, and stop
 

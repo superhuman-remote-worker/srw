@@ -197,12 +197,11 @@ of room, the button shows only its icon. On a running session, the same
 button opens the session's settings beside the conversation.
 
 Above the message box, the new chat shows your **legion**: what you have
-running and standing by. Each project is a frame, with the project's officer
-alone in its first row. Each job and automation of your projects, and each of
-your own sessions, is a dot in the colour of its model, and a ring around a
-dot means that it is working or waiting for you. Point at a dot to see what
-it is, and click it to open it; from the keyboard, the legion is one Tab stop
-and the arrow keys move between the dots. On a touch screen, tap a frame to
+running and standing by. Each project is a frame with one dot per officer
+at the top. Below them, each job, ordinary automation and session of yours
+has a dot in the colour of its model. A ring means it is working or waiting
+for you. Point at a dot to see what it represents and click to open it.
+The legion is one Tab stop. Use the arrow keys to move between dots. On a touch screen, tap a frame to
 see its work as a list. The round **i** button at the top right names the
 colours. Until you have work, it says "No one in the field yet. Your
 sessions, jobs and automations fall in here." with a link, **Set up an

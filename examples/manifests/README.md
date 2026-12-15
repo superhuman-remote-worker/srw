@@ -1078,3 +1078,50 @@ virtual Jobs, existing Job API selection, Session configuration updates and
 End/Resume, and sandbox/virtual/no-workspace Sessions, including exact cleanup.
 
 The [readiness page](v1-readiness.md) lists the later local acceptance records.
+
+## Project officers
+
+A Project can declare several officers. Each key under `spec.officers`
+names a wake check and a worker. The example creates the pair on hold.
+Review the worker's prompt and connector selection before releasing it.
+
+```yaml
+apiVersion: srw/v1alpha1
+kind: Project
+metadata:
+  name: night-shift
+spec:
+  resources: {}
+  officers:
+    assistant:
+      state: Held
+      notices:
+        woken: true
+        stillRunningHours: 6
+      wake:
+        schedule:
+          cron: "5 * * * *"
+          timezone: UTC
+        workspace: none
+      worker:
+        workspace: virtual
+        connectors: []
+        maxFiresPerDay: 12
+        prompt: Review outstanding project work and report what needs attention.
+```
+
+Apply with `srw apply -f night-shift.yaml`. The caller must be a project
+owner or administrator with the unattended operations grant and a token
+with the `admin` scope. A half can select an `expert` by project alias,
+a bundled `expertName` or a stored `expertId`. A `workspace` can also
+name a project workspace template. List connector aliases in `connectors`.
+An empty list selects none. By default the worker uses its owner's
+defaults and the check inherits the worker's selection.
+
+An officer edit in the [API](../../docs/api.md#project-officers) publishes
+a new Project revision. Export the current Project before editing it.
+Removing a name from the applied mapping removes both automations and
+queues removal of the shared memory file. The job and Git histories stay.
+A new project receives a managed knowledge repository for the file.
+The example selects no connectors, so the worker can use officer memory
+but cannot read a charter through the knowledge tools.

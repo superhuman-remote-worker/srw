@@ -122,6 +122,27 @@ Their data is gone, as the deleted claims asked for. Watch the count of
 `Released` volumes fall. Editing `local-path-config` by hand does not last:
 K3s writes its own manifest again at every start.
 
+## An officer is waiting for its knowledge repository
+
+Both automations wait while the project creates its managed knowledge
+repository. A manual start during setup returns `409`. Check the project's
+**Repos** and **Connectors** tabs. The orchestrator retries incomplete
+provisioning. If it keeps retrying, check the forge connection and the
+project owner's access.
+
+If setup reports existing notes without files, adopt those notes before
+retrying. Keep any existing knowledge repository intact. For a memory edit
+that returns `stale`, reload the file and apply the edit to the new version.
+
+## An officer checks for work but the worker stays idle
+
+Open **Officers** and inspect the latest check, the worker's status and its
+daily limit. A completed `no_wake` skips the worker. A worker that reaches
+its daily limit switches off while checks continue. Review recent runs and
+the limit before resuming it. Use **Hold** to stop new starts on both halves.
+Existing jobs can finish. A busy worker accepts one waiting request. If
+another returns `409`, check the queued request before sending it again.
+
 ## Jobs stay in `created` and nothing is dispatched
 
 **Symptom.** New jobs stay in `created` although agents and workspaces are
@@ -638,7 +659,7 @@ is on, a Job has waited for a review, a reply or a Resume longer than
 its person that long, and its workspace pod is still there.
 
 **Cause.** Some workspaces are never released: one with a volume
-(`workspace.pvcEnabled`), a VM workspace, a pinned Session, an officer or
+(`workspace.pvcEnabled`), a VM workspace, a pinned Session, a legacy commissioned officer or
 conference Session, and a Session whose page is open in a browser. For the
 others the orchestrator logs each try:
 

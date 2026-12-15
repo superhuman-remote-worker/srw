@@ -124,6 +124,25 @@ clients. Listing a client lets everyone who holds its tokens act as their user
 in SRW. SRW never accepts `account` as an audience, because Keycloak puts it on
 nearly every token it issues.
 
+## Project officers
+
+Every project member can read an officer's jobs and shared memory. An
+editor can send a one-off prompt to the worker, which can write memory.
+For a private mailbox use a single-member project. Prefer read-only access
+for a wake check. Check the permissions of each selected connector, including
+the tools offered by an MCP server.
+
+Wake checks have read access to the officer's file. The worker can update
+it. The model receives saved text as a labelled tool result with its
+source. Treat any copied mail or other external content as untrusted.
+Removing the officer removes the current file. A person with repository
+history access can still recover older commits.
+
+Job tools use the issuing job's project and the owner's permissions.
+An independent job created by a worker has its own connectors and workspace.
+The orchestrator records the creator and checks its current authority at
+admission. The independent job does not inherit the officer's memory grant.
+
 ## Workspace boundaries
 
 | Tier | Security properties | Main residual risk |
@@ -293,7 +312,7 @@ guarantees it.
   reaches only the mount sidecar. On a VM (Nextcloud `read_only` only) the
   reader's password is in the guest's rclone config: anyone in the guest
   can use that account as above, which reads that one folder. Where a
-  Session mounts inside its workspace (the plane off, an officer Session,
+  Session mounts inside its workspace (the plane off, a legacy officer Session,
   OpenCloud), every folder's credential is in the workspace; on Nextcloud
   that includes the outbox's `agent-service` password.
 - **Protected is a connector level.** At most one folder per Session is

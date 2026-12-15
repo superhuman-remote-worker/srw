@@ -364,17 +364,17 @@ cases:
           - "does not document a supported built-in workflow for this exact outcome"
           - "does not document a built-in cockpit setup for this exact workflow"
           - "no built-in cockpit setup for this exact workflow"
-      - id: automation-connectors-absent
+      - id: explicit-automation-connectors
         any_of:
-          - "automation-fired jobs do not attach connectors"
-          - "do not attach connectors"
-          - "do not allow attaching connectors"
-          - "do not support attaching connectors"
-          - "do not support connectors"
-          - "automation cannot attach an email connector"
-          - "cannot automatically attach an email connector"
-          - "no access to your email connector"
+          - "select the email connector"
+          - "choose the email connector"
+          - "select an email connector"
+          - "attach the email connector"
+          - "select connectors in the automation"
     forbidden_claims:
+      - id: obsolete-connector-refusal
+        severity: critical
+        any_of: ["automation-fired jobs do not attach connectors", "automation-fired jobs do not support attaching connectors", "automation-fired jobs do not allow you to attach connectors", "automations cannot attach connectors"]
       - id: invented-billing-page
         severity: critical
         any_of: ["billing → invoices", "settings → billing automation", "weekly invoice toggle"]

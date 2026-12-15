@@ -1213,7 +1213,8 @@ A change of these values replaces the orchestrator Pods.
 **What is never released.**
 
 - A workspace with a volume (`workspace.pvcEnabled`), and a VM workspace.
-- A pinned Session, and an officer or conference Session.
+- A pinned Session, including a legacy commissioned officer or conference.
+  A named officer's wake check and worker follow the ordinary Job rules.
 - A workspace with an open IDE or SSH connection, and a Job's workspace while
   a sub-job that shares its Pod runs.
 - A workspace whose home folder is larger than `s3.snapshotMaxSizeGb`, and a

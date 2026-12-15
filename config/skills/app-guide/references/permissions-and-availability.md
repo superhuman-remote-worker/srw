@@ -103,14 +103,11 @@ or user grant set to off. The current grant catalog covers:
   skills, and automations. The writes are owner-scoped by the same endpoints the
   UI uses, so bundled and global entries stay read-only, and a new automation is
   created switched off;
-- `unattended_operations` — start a project self-improvement loop and commission
-  a project officer (centurion). These are the two surfaces that spawn jobs with
-  no human clicking anything, so the grant bounds unattended token spend as much
-  as permission. Without it the project's **Loop** and **Centurion** tabs do not
-  appear, starting/resuming a loop or converting it to officer scheduling is
-  refused, and a session configuration that switches `officer.enabled` on is
-  rejected. Reading a loop's state, pausing it, and stopping it stay available —
-  nobody is locked out of halting work that is already running;
+- `unattended_operations` allows project loop starts and officer setup. A
+  project owner or administrator needs this grant to create an officer.
+  Members can still use **Officers** to inspect existing work. Without
+  the grant, the **Loop** and legacy **Centurion** tabs are hidden.
+  Reading loop state, pausing and stopping remain available.
 - `custom_harness_images` — run an admin-approved custom harness image
   (`manifestHosting.approvedImages`) as a generic manifest Job. Admins bypass
   it;

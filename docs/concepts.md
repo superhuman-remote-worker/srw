@@ -245,9 +245,26 @@ empty history. A session is also given up to five notes from it on each turn,
 without asking; a job is not, unless the project's **Feed knowledge-base notes
 to jobs** setting (Project → Settings) or the job's own configuration turns
 that on. With a main cloud installed, a project also gets a cloud folder.
-A project can have a standing officer — a session that looks after it — and
-can run [project loops](project-loops.md): bounded sequences of autonomous
-jobs against one goal.
+A project can run [project loops](project-loops.md), bounded sequences of
+autonomous jobs against one goal.
+
+### Officers
+
+An [officer](api.md#project-officers) looks after recurring work. For example,
+a wake check can read a mailbox every 15 minutes. A worker then handles new
+requests and saves the message IDs it has processed. A quiet check ends
+without starting a worker. Checks wait while a worker has unfinished work.
+
+Open **Officers** in the project to see both automations, hold or release
+them, run the worker with a request or open **Talk**. An editor can give the
+worker a one-off prompt. Everyone in the project can read the jobs and the
+shared memory file. For a private mailbox, use a project with only that
+person as a member. Review the connectors before enabling either automation.
+
+An expert with knowledge access can consult the project's active charter.
+The [charter template](../config/experts/centurion/charter_template.md)
+offers starting questions for the owner. The officer keeps short reminders
+in its shared file and can refer to larger project notes by ID.
 
 A viewer reads. Everyone in a project sees its jobs, but only a job's owner, a
 project editor or owner, or an administrator can rename, pause, resume, cancel

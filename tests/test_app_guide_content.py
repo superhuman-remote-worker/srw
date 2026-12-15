@@ -61,7 +61,7 @@ def test_guide_requires_outcome_level_coverage_and_honest_combination_gaps():
     assert "the currently proven path requires a **container workspace**" in body
     assert "virtual and none cannot host it" in body
     assert "the guide does not document this exact workflow" in body
-    assert "is covered by the `automations` limitation row" in body
+    assert "is covered by the `automations` row" in body
     assert "load `automations` and explain the connector boundary" in body
     assert "connector, prompt, expert, or permission documented separately" in body
 
@@ -232,7 +232,7 @@ def test_jobs_guide_keeps_current_workspace_review_and_pause_boundaries():
     _, body = _focused_topic("jobs")
 
     assert "loading this app guide does not grant those tools" in body
-    assert "worker expert; session experts are not eligible for jobs" in body
+    assert "**show all experts** also offers session profiles for a job" in body
     for label in (
         "**container**",
         "**vm (qemu)**",
@@ -337,13 +337,16 @@ def test_okf_guide_separates_source_validation_from_index_readiness():
 def test_automation_guide_keeps_current_safety_and_actionability_boundaries():
     _, body = _focused_topic("automations")
 
-    assert "current built-in automation surface is schedule-only" in body
+    assert "**on demand** saves the template without a schedule" in body
     assert "related features are not proof of a supported combined workflow" in body
     assert "scheduled work that reads a mailbox or database" in body
-    assert "automation-fired jobs attach no connectors" in body
+    assert "**use default connectors** uses the owner's defaults" in body
+    assert "an empty selection then attaches none" in body
     assert "do not invent a connector attachment through project linkage" in body
     assert "run now" in body and "does not move the next scheduled run" in body
-    assert "automation-fired jobs do not attach connectors" in body
+    assert "checks the owner's access at save time and again" in body
+    assert "**run now** counts toward the daily limit" in body
+    assert "held project officer refuses manual starts" in body
     assert "automatically pauses the automation" in body
     assert "catchup window" in body and "does not backfill every missed" in body
     assert "scheduled delivery is at-least-once" in body

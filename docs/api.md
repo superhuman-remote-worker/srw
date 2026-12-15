@@ -272,10 +272,10 @@ is useful for setting automations up from a script or keeping a copy of them.
 | `GET /api/automations/{id}` | Returns one automation. |
 | `PATCH /api/automations/{id}` | Changes the fields you send. |
 | `DELETE /api/automations/{id}` | Deletes the automation. Jobs it already started are kept. Returns `204`. |
-| `POST /api/automations/{id}/run-now` | Starts a job now. The schedule is not changed. |
+| `POST /api/automations/{id}/run-now` | Starts a job now. The schedule is not changed. An optional body `{"prompt": "..."}` replaces the stored prompt for this one job. The run counts toward `max_fires_per_day`; once that limit is reached the answer is `409` and nothing is started. |
 | `POST /api/automations/{id}/pause` | Stops the schedule. |
 | `POST /api/automations/{id}/resume` | Starts the schedule again from now. |
-| `GET /api/automations/{id}/runs` | Lists the jobs the automation started, newest first. |
+| `GET /api/automations/{id}/runs` | Lists the jobs the automation started, newest first, each with its `origin` and, when its expert declares outcomes, the `outcome` it ended with. |
 
 When a scheduled run cannot start, for example because the automation's owner
 left its project or its expert no longer exists, the automation keeps its
@@ -301,13 +301,15 @@ curl -sS -X POST "https://api.example.com/api/automations" \
 | Field | Meaning |
 |---|---|
 | `name` | Required. Up to 200 characters. |
-| `cron_expr` | Required for a schedule. A standard cron expression, for example `0 8 * * MON`. An invalid expression returns `400`. |
+| `trigger_type` | `cron` (default): a schedule. `manual`: no schedule; the automation runs when you call `run-now`, which is how another system starts it. `live`: it answers live sessions on a connector. A `PATCH` can switch between `cron` and `manual`. |
+| `cron_expr` | Required for a schedule, refused for `manual`. A five-field cron expression, for example `0 8 * * MON`. An invalid expression returns `400`. |
 | `timezone` | IANA time zone for the schedule. Default `UTC`. |
 | `expert` | Required. A bundled expert name such as `scholar`. |
 | `expert_id` | To use an expert you created in the Cockpit, set `expert` to `worker_base` and `expert_id` to its ID. Other combinations are refused with `422`. |
 | `prompt` | Required. What each job should do. |
 | `autonomy` | `full`, `review` (default), `partial`, `guided` or `dependent`. |
 | `config_override` | Settings for each job the automation starts. `{"phases": true}` makes each job plan in phases, for long work; without the key each job follows its expert. A value that is neither true nor false is refused with `422`, and so is `false` on an automation that answers live sessions (`trigger_type: live`). |
+| `job_shape` | The connectors and the workspace of each job, for every trigger type: `{"execution": {"connectors": {"<alias>": {"ref": {"name": "…"}}}}, "workspace": …}`, written as on a [job request](#create-a-job). The connectors you name are the job's whole selection; without `execution` each job gets your default connectors. Leave `workspace` out for the project's default, or send `null` for no workspace. A connector you cannot use is refused with `422` when you save, and a run whose connectors you have lost since is not started (`last_status` says why). |
 | `project_id` | Runs the jobs in a project. You need at least the editor role on it. |
 | `network_tier` | The network of each job the automation starts (see [Network](#network)). Leave it out for the project's default at each run. It is checked when you save the automation and again each time it starts a job; a `PATCH` with `null` removes it. |
 | `enabled` | `false` creates the automation paused. |
@@ -317,6 +319,90 @@ An automation with an expert from the Cockpit checks each time it fires that
 you can still use that expert. If you cannot, the run fails instead of
 falling back to another expert. To switch a `PATCH` back to a bundled expert,
 send `"expert_id": null` with the new `expert`.
+
+## Project officers
+
+An officer has two automations. A scheduled wake check reads the project's
+sources and records `wake` or `no_wake`. Only a completed `no_wake` leaves
+the worker asleep. A failed or cancelled check also asks the worker to run.
+While the worker has an unfinished job, new scheduled checks wait.
+
+Use `/api/projects/{project_id}/officers` as the base for these routes.
+For a list with the caller's effective `create`, `manage`, `run` and `talk`
+permissions, send `GET` with `?include_permissions=true`. The response has
+`officers` and `permissions` fields. Omitting the query returns the array alone.
+Names have 1–63 lowercase letters, digits or hyphens and start and end with
+a letter or digit.
+
+| Request | Result |
+|---|---|
+| `GET` on the base or `GET /{name}` | List the project's officers or read one, including both automation IDs, latest jobs, next run times and the waiting-run flag. Members with `jobs:read` can read. |
+| `PUT /{name}` | Create or replace both configurations in one transaction. Send `If-None-Match: *` for creation only. A duplicate then returns `412`. |
+| `POST /{name}/hold` | Pause both automations. Jobs already running continue. |
+| `POST /{name}/release` | Enable both automations and schedule their next runs. |
+| `POST /{name}/talk` | Open a session as the calling member with the worker's expert, connectors, model, workspace and network. Returns a `thread_id` and requires `chat:write`. Personal memory is read-only here. |
+| `GET /{name}/memory` | Read the shared note, its source path, availability, limits and current blob. Requires project membership and `memory:read`. |
+| `POST /{name}/memory/edits` | Add, replace or remove lines. Requires project ownership or administrator access and `memory:write` for a token. |
+| `DELETE /{name}` | Remove the pair and keep job history. Deleting a single half returns `409`. |
+
+Setup, changes, hold, release and removal require project ownership or an
+administrator. A personal access token needs `admin` for those actions.
+Setup also requires the `unattended_operations` capability. A body of
+`{}` schedules a check every 15 minutes using `centurion-wake` without a
+workspace. Its worker uses `general-worker` on demand with a virtual
+workspace and a daily limit of 48 starts. For a held officer with a custom
+schedule and notices, use a body like this one.
+
+```json
+{
+  "state": "Held",
+  "wake": {"schedule": {"cron": "5 * * * *", "timezone": "UTC"}},
+  "worker": {"prompt": "Review incoming requests and report what needs attention."},
+  "notices": {"woken": false, "still_running_hours": 6}
+}
+```
+
+Use a half's `automation_id` with the [automation routes](#automations).
+A busy worker accepts one waiting run with `202`. A second returns `409`.
+The default catch-up window for a check is one interval, capped at seven days.
+The worker's daily limit disables the worker and leaves the wake check
+enabled. Holding the officer blocks manual runs on both halves.
+
+Editors can supply a one-off prompt to the worker. A worker can record
+what it handled. The wake check can only read that record. During Talk,
+members can read the shared note and owners can change it. The model
+receives a labelled tool result with the source path and writer. Saved
+text can come from mail and must be treated as untrusted data.
+
+The officer uses the project's managed knowledge repository. Setup can
+provision one for a new project, including a Project created by a manifest.
+Both automations wait until it is ready. If the project already uses an
+incompatible repository or has older notes awaiting adoption, resolve that
+conflict before setting up the officer.
+
+The file at `memory/officers/{worker_automation_id}/MEMORY.md` survives
+edits and holds. Removing the officer removes its current file after the
+database change commits. If the forge is unavailable, the service retries.
+Git history remains. A replacement with the same name starts with an empty
+file at a new path. Check `available` before treating an empty result as an empty file.
+For an edit, send the `blob` from the last read as `base_blob` (use
+`null` for a new file). A concurrent change returns `409` with code
+`stale`. Refresh the note before retrying.
+
+```json
+{"base_blob": null, "operations": [{"op": "add", "text": "Processed mail through message 43."}]}
+```
+
+A worker with the `create_job` tool can start an independent job in its
+own project. That job uses the project's defaults, can select its own
+workspace and connectors, and stays within the network access of both the
+project and its creator. Its `creator_job_id` records the issuing job.
+Its `parent_job_id` is empty. The origin is `officer` when the officer
+worker created it and `job` for another job. Ending the creator leaves
+the new job running. It needs its own review when configured for review.
+
+See [Project manifests](../examples/manifests/README.md#project-officers)
+for the corresponding `spec.officers` mapping.
 
 ## Your legion
 
@@ -346,7 +432,8 @@ The answer:
 
 - `centuries` has one entry per project: `project_id` and `project_name`
   (both `null` for work without a project), `owner_name` for another user's
-  personal project, `officer` (or `null`), `units`, and `more` (`count` and
+  personal project, `officer` for a legacy session (or `null`), optional
+  `officers` for named pairs, `units`, and `more` (`count` and
   `by_state` of the units not listed). Projects with work that is running or
   waiting for you come first, then the most recently active.
 - Each unit has `kind` (`job`, `automation` or `session`), `id`, `title`,
@@ -355,7 +442,11 @@ The answer:
   job, or `null` when none runs. An automation adds `next_run_at`,
   `last_status` and `job_id`, its running job. An officer has
   `thread_id`, `state`, `detail`, `model`, `since`, `next_wake_at` and
-  `can_open_session`.
+  `can_open_session`. Named officers also have `name` and `worker_id`.
+  They have no session to open. Their two automations appear together as
+  one officer, excluded from the unit count. A worker with unfinished work
+  shows `awake`. A resting officer shows `asleep` and its next scheduled
+  check if available. Disabling both automations shows `held`.
 - `state` is one of `working`, `waiting` (for you: a review, a reply, an
   approval), `standing_by` (queued, scheduled, resting between turns) and
   `paused`. `detail` is a code that says more, such as `processing`,

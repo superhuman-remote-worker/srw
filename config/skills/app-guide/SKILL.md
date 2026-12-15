@@ -61,9 +61,8 @@ a supported end-to-end setup. Questions that explicitly
 ask about several individually documented topics may still need those focused
 topics, but never claim the combination works unless a reference says it does.
 A scheduled or recurring outcome that reads from or writes through a connector
-is covered by the `automations` limitation row: load `automations` and explain
-the connector boundary rather than treating the outcome as an unknown guide
-gap.
+is covered by the `automations` row. Load `automations` and explain the
+connector boundary, including the owner's access and the actual selection.
 `permissions-and-availability` explains a known SRW session feature's current
 gates; it is not a catch-all place to search for a feature absent from the
 index.
@@ -204,10 +203,10 @@ that does not depend on the missing fact.
 | This chat: files, models, skills, its network, changing live settings, interrupting, lifecycle | `sessions` | `references/sessions.md` |
 | Autonomous work: creating jobs, choosing a workspace or network (No internet, Internet only, Home LAN allowed), autonomy levels, statuses, approving/resuming, watching progress, results | `jobs` | `references/jobs.md` |
 | Sending background work from a session, Fleet Management, parallel jobs, worker subagent delegation | `fleet-and-delegation` | `references/fleet-and-delegation.md` |
-| Scheduled jobs: creating, testing, pausing, catchup, safety limits, current trigger and connector limits | `automations` | `references/automations.md` |
+| Scheduled and on-demand jobs, connector selection, testing, pausing, catchup and safety limits | `automations` | `references/automations.md` |
 | Canvas files, editable previews, enabling direct browser tools, shared browser, taking/releasing control | `canvas-and-browser` | `references/canvas-and-browser.md` |
 | The agent roster: which expert for which task, custom experts | `experts` | `references/experts.md` |
-| Projects, members, shared context, settings | `projects-and-loops` | `references/projects-and-loops.md` |
+| Projects, officers, wake checks, shared officer memory, members, shared context, settings | `projects-and-loops` | `references/projects-and-loops.md` |
 | Project loops: Standard/parallel stages, Campaign scheduling, budgets, pause/resume/stop | `project-loops` | `references/project-loops.md` |
 | Connector overview: supported types, access, attachment, databases, WebDAV, repositories, MCP (server questions and files), credential files | `datasources` | `references/datasources.md` |
 | Connecting Email: providers, app passwords, access tiers, folder and recipient limits, attaching a mailbox | `datasources-email` | `references/datasources-email.md` |

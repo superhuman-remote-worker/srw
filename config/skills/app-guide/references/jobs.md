@@ -39,7 +39,8 @@ those tools. The form includes:
   so Partial, Guided and Dependent act like Review there.
 - **Priority** — **Low (backfill)**, **Normal (default)**, or **High (preempts
   lower)**.
-- **Expert** — a worker expert; session experts are not eligible for jobs.
+- **Expert** — worker experts appear by default. **Show all experts** also
+  offers session profiles for a job.
 - Project cloud access, when the selected project has cloud storage.
 - **Agent Settings** — autonomy, models, tool categories, selected connectors,
   custom instructions, memory, quality helpers, and limits.

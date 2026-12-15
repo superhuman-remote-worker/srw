@@ -61,11 +61,13 @@ deadline, stop request, or failure condition is reached.
 
 ### Officer
 
-Officer scheduling delegates the next-work decision to the project's enabled
-Centurion. It does not use the normal iteration/deadline requirement; the
-officer's judgment and configured daily limits become the brake. This is the
-most autonomous mode and should be enabled only after the ordinary bounded
-workflow is understood.
+Officer scheduling belongs to the legacy commissioned session. It lets that
+officer choose the next job without an iteration budget or deadline. Review
+the officer's limits before using this mode.
+
+A named [project officer](concepts.md#officers) uses two automations. It can
+run without a loop. Holding those automations leaves any existing project
+loop unchanged. Pause the loop separately if you want to stop new stages.
 
 ## Operations and safety
 

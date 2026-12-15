@@ -7,28 +7,29 @@ journey_ids:
   - automations.create
 ---
 
-# Schedule recurring jobs with Automations
+# Schedule jobs or run them on demand
 
-An **automation** is a saved schedule and job template. At each scheduled
-time, SRW creates an ordinary worker job from the selected expert and prompt.
-The current built-in automation surface is schedule-only: it does not provide
-event triggers, inbound-email triggers, webhooks, branching, or a workflow
-graph.
+An **automation** saves a job template. A schedule creates a job at each due
+time. **On demand** saves the template without a schedule. Use **Run now**
+or the run-now API to start it. A live automation answers incoming live
+sessions on its selected connector. For a mailbox, use a scheduled check
+or let an external service request a run.
 
-## Coverage boundary: a schedule does not attach other features
+## Connectors and access
 
-An automation can schedule a worker job with a prompt, expert, autonomy, job
-mode, priority, and optional project. Mentioning a connector or product
-feature in the prompt does not attach it to the resulting job. Related
-features are not proof of a supported combined workflow.
+For scheduled work that reads a mailbox or database, select the connectors
+in the editor. **Use default connectors** uses the owner's defaults. Turn
+it off to select the complete set for the job. An empty selection then
+attaches none. SRW checks the owner's access at save time and again when
+the job starts. Do not invent a connector attachment through project linkage,
+prompt wording, or a review setting. Check the connector's available tools,
+access level and recipient restrictions before promising a delivery.
 
-In particular, an exact recurring flow that needs any connector—for example,
-scheduled work that reads a mailbox or database, or sends through
-email—is not a supported built-in Automation setup today because
-automation-fired jobs attach no connectors. Say that the guide does not
-document or support that exact built-in flow. Do not invent a connector
-attachment through project linkage, **Review** autonomy, the Inbox, or prompt
-wording. Those controls do not make the connector available to the fired job.
+Related features are not proof of a supported combined workflow. For example,
+the guide documents no built-in invoice generator or finance delivery
+template. You can schedule a Friday job, select an Email connector and test
+a draft. Confirm the source of the usage data, PDF creation, attachment
+support and approval to send before enabling unattended delivery.
 
 ## Create and test one
 
@@ -36,21 +37,21 @@ wording. Those controls do not make the connector available to the fired job.
    project, use **Manage automations** on that project's page; the resulting
    Automations view is scoped to the project.
 2. Enter a name and optional description.
-3. Pick a schedule preset—daily, weekdays, Mondays, monthly, or hourly—or
-   enter a custom five-field cron expression.
-4. Choose the timezone and check the schedule preview. Timezones use IANA
-   names and follow daylight-saving changes.
-5. Select the worker expert and write the prompt that should run every time.
-   Make the prompt self-contained and state what a successful run should
-   produce.
+3. Choose **On demand** or pick a schedule preset. A custom schedule takes a
+   five-field cron expression.
+4. For a schedule, choose an IANA timezone and check the preview.
+5. Choose the expert, model, connectors and workspace. Write a self-contained
+   prompt that states what a successful run should produce.
 6. Start with **Review** autonomy unless unattended completion is genuinely
    safe. Under **Advanced options**, you can also set priority, the maximum
-   scheduled fires per day, and the catchup window.
+   fires per day and the catchup window.
 7. Choose **Create automation**, then use **Run now** once and inspect the
    spawned job under **Jobs** before trusting the schedule.
 
-**Run now** fires immediately even when the automation is paused. It does not
-move the next scheduled run.
+**Run now** counts toward the daily limit. It does not move the next scheduled run.
+The run-now API accepts a one-off prompt. At the limit it returns 409. A held
+project officer refuses manual starts on both automations. A busy officer
+worker can keep one waiting run. A second request returns 409.
 
 ## What the schedule creates
 
@@ -58,12 +59,8 @@ Each fire creates a normal job with the automation's current prompt, expert,
 autonomy, priority, and optional project. Whether the job plans in phases
 follows its expert: most experts do the task directly, without a plan or
 phases, which suits one step with an obvious end. An expert meant for long,
-open-ended work has **Plans in phases** on. Project scope
-supplies the project's context and knowledge, but automation-fired jobs do
-not attach connectors: there is no connector selector on an automation today.
-If recurring work needs a mailbox, database, MCP server, cloud folder, or
-other connector, use another workflow until per-automation connector
-selection is implemented.
+open-ended work has **Plans in phases** on. The project supplies its context and knowledge.
+Check which connectors the job actually received before using it as a template.
 
 Each fired job gets the project's default network, or the installation's
 (see **Choosing a network** in the jobs guide), unless the automation names
@@ -73,7 +70,7 @@ or `home-allowed`). SRW checks it when the automation is saved and again at
 each fire, as the automation's owner, so a fire is refused when the project
 has since been narrowed below it.
 
-An expert selected from the database-backed worker roster is pinned by its
+An expert selected from the database-backed roster is pinned by its
 stable ID, so renaming it does not silently repoint the schedule; later edits
 to that same expert do affect future fires, and SRW blocks deleting it while
 the automation still references it. Bundled experts remain name-based. An API
@@ -103,7 +100,7 @@ access.
 
 ## Safety and missed runs
 
-- **Max fires per day** is the scheduled-run circuit breaker. Reaching it
+- **Max fires per day** limits scheduled and manual starts together. Reaching it
   automatically pauses the automation so a bad schedule cannot continue
   launching jobs.
 - The **catchup window** controls an overdue scheduled fire after an

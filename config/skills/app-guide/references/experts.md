@@ -11,10 +11,10 @@ journey_ids:
 
 # Experts — which agent for which task
 
-An **expert** is a reusable agent profile: it fixes whether the profile is for
-an autonomous **worker job** or an interactive **session**, then supplies a
-persona, instructions, tools, and configuration. The type matters: a worker
-expert cannot start a session, and a session expert cannot run a job.
+An **expert** supplies a persona, instructions, tools and configuration.
+Its type determines where it appears by default. **Show all experts** also
+offers session profiles for a job. SRW applies the runtime settings for
+the role in which the expert runs.
 
 ## Bundled roster
 
@@ -22,7 +22,7 @@ expert cannot start a session, and a session expert cannot run a job.
 |---|---|---|
 | **General Worker** | Worker | General-purpose research, writing, analysis, planning, and file deliverables. It runs commands in its workspace, so it can convert documents (for example to PDF), run scripts and process data. This is the initial application worker default. |
 | **Assistant** | Session | General turn-by-turn research, writing, analysis, planning, and light coding. It runs commands on a Container or VM workspace; a session that starts on Virtual asks you to upgrade when the work needs a shell. This is the initial application session default. |
-| **Centurion** | Session | The standing officer of a project: supervises its worker jobs, owns the backlog, and briefs the user. Runs as an always-on wake/sleep session when a project enables its officer; the same profile dresses interactive conferences with him. |
+| **Centurion** | Session | The officer expert. With the new profile, an officer can use it for worker jobs and Talk. It reads a charter when knowledge is connected, follows up on jobs and records progress in officer memory. Check the installed version before choosing it. |
 | **Scholar** | Worker | Broad exploration: web/codebase research, experiments, and high-volume findings for later evaluation. |
 | **Critic** | Worker | Evidence-based review of diffs, proposals, tests, and quality. It is also used by the optional job verification workflow. |
 | **Developer** | Worker | Strict test-first implementation (specification, red, green, refactor phases) for briefs that explicitly ask for TDD. Several times slower than Engineer on ordinary work. |
@@ -34,6 +34,7 @@ expert cannot start a session, and a session expert cannot run a job.
 | **Product QA Tester** | Worker | Product-level usability and integration auditing with evidence-backed issue candidates; it does not fix them. |
 | **Writer** | Worker | User-facing prose — reports, documentation, guides, release notes, and copy — written for a named reader from the brief, the knowledge base, and cited sources. |
 | **Receptionist** | Worker | A friendly receptionist for live conversations, such as calls on a phone line: answers from the project knowledge base, looks up simple things on the web and takes messages, then records the conversation for review and notes the questions it could not answer as open questions in the knowledge base. Started by its live connector, not chosen by hand. |
+| **Officer Wake Check** | Worker | The scheduled half of a project's officer: a short job that looks at the officer's sources and ends with the outcome `wake` or `no_wake`. It reads and decides and changes nothing. Started by the officer's wake automation, not by hand. |
 
 Choose **General Worker** or **Assistant** when the task does not need a
 specialized role. Choose the role from the work you want performed, not from
