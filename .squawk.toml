@@ -287,6 +287,13 @@ excluded_rules = [
 #                that turns the old default into NULL and the column comment,
 #                so the exclusion covers nothing else; every other rule stays
 #                enabled for every other migration.
+#        - app/0612: frozen after applying to k3d. The four indexes are on
+#                empty tables created in the same transaction. No other session
+#                can write them before commit, and CONCURRENTLY cannot run in
+#                that transaction. A failure rolls back the entire file. IF
+#                NOT EXISTS would silently accept an incompatible object.
+#                test_session_submissions_real_postgres.py pins the applied
+#                checksum and exercises rollback and retry of the exact DDL.
 excluded_paths = [
     "src/orchestrator/database/migrations/app/0001_initial.sql",
     "src/orchestrator/database/migrations/vector/0001_initial.sql",
@@ -323,5 +330,6 @@ excluded_paths = [
     "src/orchestrator/database/migrations/app/0280_vm_thread_cancel_carrier.sql",
     "src/orchestrator/database/migrations/app/0323_nonquota_retained_vm_resume.sql",
     "src/orchestrator/database/migrations/app/0587_project_network_tier_follows_the_installation.sql",
+    "src/orchestrator/database/migrations/app/0612_session_submissions.sql",
     "src/orchestrator/database/migrations/vector/0008_kb_index_chunking.sql",
 ]

@@ -1,9 +1,12 @@
 """Dual-lane composer contract with independent writers and a real PostgreSQL."""
 
 import asyncio
+import hashlib
 import json
+from pathlib import Path
 from uuid import UUID, uuid4
 
+import asyncpg
 import pytest
 from fastapi import HTTPException
 from pydantic import ValidationError
@@ -29,6 +32,36 @@ from tests import test_session_state_snapshot_real_postgres as pg
 pg_dsn = pg.pg_dsn
 _schema_applied = pg._schema_applied
 db = pg.db
+
+
+@pytest.mark.asyncio
+async def test_frozen_submission_migration_rolls_back_and_retries(db):
+    """The Squawk exception for 0612 covers only this atomic, new-table DDL."""
+    ddl = (
+        Path(__file__).resolve().parents[1]
+        / "src/orchestrator/database/migrations/app/0612_session_submissions.sql"
+    ).read_bytes()
+    assert hashlib.sha256(ddl).hexdigest() == (
+        "f468ad1c9217c55cbed6e927f4559ae6901f1be90613aab3778c73fcafd57f47"
+    )
+    async with db.acquire() as conn, conn.transaction():
+        # Isolate the retry from the already installed snapshot in public.
+        await conn.execute("CREATE SCHEMA composer_install")
+        await conn.execute("SET LOCAL search_path = composer_install, public")
+        with pytest.raises(asyncpg.DivisionByZeroError):
+            async with conn.transaction():
+                await conn.execute(ddl.decode())
+                await conn.execute("SELECT 1 / 0")
+        assert await conn.fetchval(
+            "SELECT to_regclass('composer_install.thread_submissions') IS NULL"
+        )
+        await conn.execute(ddl.decode())
+        assert (
+            await conn.fetchval(
+                "SELECT count(*) FROM pg_tables WHERE schemaname = 'composer_install'"
+            )
+            == 4
+        )
 
 
 def request(action="queue", text="later", target=None):

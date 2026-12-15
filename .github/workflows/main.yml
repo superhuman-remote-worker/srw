@@ -610,8 +610,9 @@ jobs:
         # pip-licenses call passed --no-license-path/--with-notice-file without
         # --with-license-file, so pip-licenses exited 2, the collector returned
         # [], and the gate scanned ZERO Python packages while reporting a pass.
+        # 6.0.2 raises KeyError('license_text') with our license and notice flags.
         run: >-
-          uv pip install --system pip-licenses
+          uv pip install --system pip-licenses==6.0.1
           -r requirements.txt
           -r src/orchestrator/requirements.txt
           -r src/mcp_server/requirements.txt
