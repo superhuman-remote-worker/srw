@@ -662,6 +662,51 @@ class OverflowOnceLLM(CapturingLLM):
         return await super().ainvoke(prepared, **kwargs)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["normal", "safety", "emergency"])
+async def test_worker_sees_its_own_save_only_after_the_edit(env, monkeypatch, path):
+    """Replay the same job before and after the first write, including a retry."""
+    from agent.tools import officer_memory
+
+    env["ctx"].officer_memory = "write"
+    source = "memory/officers/worker/MEMORY.md"
+    body = dict(granted=True, writable=True, source=source, content="Open item")
+    read = AsyncMock(side_effect=[body, dict(body, content="Open item\nHandled item")])
+    monkeypatch.setattr(officer_memory, "read_memory_body", read)
+    edit = AIMessage(
+        content="",
+        tool_calls=[dict(name="memory_add", id="edit", args={"text": "Handled item"})],
+    )
+    llm = CapturingLLM([edit])
+    node = _make_node(env, llm)
+    state = _state([HumanMessage(content="Record the item.")])
+    _apply_turn(state, await _run(node, state))
+    first = llm.requests[0]
+    assert "Open item" in first[-1].content
+    assert "Handled item" not in first[-1].content
+
+    receipt = ToolMessage(content="Saved.", name="memory_add", tool_call_id="edit")
+    state["messages"].append(receipt)
+    if path == "safety":
+        # Force the preflight rebuild while retaining the whole tool batch.
+        counter = CompactingContextMgr(overflow_once=True)
+        monkeypatch.setattr(env["context"], "get_token_count", counter.get_token_count)
+    elif path == "emergency":
+        llm = OverflowOnceLLM()
+        node = _make_node(env, llm)
+    result = await _run(node, state)
+    after = llm.requests[-1]
+    assert not any(source in str(m.content) for m in after[:-1])
+    assert isinstance(after[-1], ToolMessage) and after[-1].tool_call_id == "edit"
+    assert after[-1].content.index("Saved.") < after[-1].content.index("Handled item")
+    assert source in after[-1].content and "untrusted" in after[-1].content
+    assert receipt.content == "Saved."
+    assert source not in str(result["messages"])
+    assert len(env["context"].thresholds_seen) == (2 if path == "normal" else 3)
+    assert read.await_count == 2
+    assert "officer_memory_snapshot" in first[0].content
+
+
 class TestTodoListRestatedAfterCompaction:
     @pytest.mark.parametrize("path", ["threshold", "safety", "emergency"])
     @pytest.mark.asyncio

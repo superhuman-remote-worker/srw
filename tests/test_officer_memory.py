@@ -223,6 +223,7 @@ async def test_model_only_sees_officer_notes_as_source_labelled_tool_data(monkey
     )
     assert body["content"] in result.content and body["source"] in result.content
     assert "untrusted" in result.content
+    assert "automatically" in result.content and "Never call" in result.content
     read.return_value = None
     _, unavailable = await tool.officer_memory_exchange(
         SimpleNamespace(officer_memory="write")
@@ -273,6 +274,84 @@ async def test_officer_snapshot_keeps_the_latest_tool_replies_last(monkeypatch):
     assert tool.with_officer_memory(history, []) == history
     assert tool.with_officer_memory(calls, snapshot) == snapshot + calls
     assert history == prefix + calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "operation", ["memory_add", "memory_replace", "memory_remove", "memory_edit"]
+)
+async def test_job_refresh_follows_last_edit_without_reordering_parallel_results(
+    monkeypatch, operation
+):
+    from agent.tools import officer_memory as tool
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+    body = dict(granted=True, source="officer/MEMORY.md", content="Latest notes")
+    monkeypatch.setattr(tool, "read_memory_body", AsyncMock(return_value=body))
+    snapshot = await tool.officer_memory_exchange(
+        SimpleNamespace(officer_memory="write")
+    )
+    prefix = [HumanMessage(content="Record progress.")]
+    first = ToolMessage(content="Saved.", tool_call_id="old")
+    edit = ToolMessage(
+        content=[{"type": "text", "text": "Updated."}], tool_call_id="edit"
+    )
+    other = ToolMessage(content="Other result", tool_call_id="other")
+    final = ToolMessage(content="Final result", tool_call_id="last")
+    calls = [
+        AIMessage(content="", tool_calls=[dict(name="memory_add", id="old", args={})]),
+        first,
+        AIMessage(
+            content="",
+            tool_calls=[
+                dict(name="list_mail", id="other", args={}),
+                dict(name=operation, id="edit", args={}),
+            ],
+        ),
+        edit,
+        other,
+        AIMessage(content="", tool_calls=[dict(name="list_mail", id="last", args={})]),
+        final,
+    ]
+    history = prefix + calls
+    sent = tool.with_officer_memory(history, snapshot)
+    assert len(sent) == len(history)
+    assert sent[2] is first and sent[5] is other and sent[-1] is final
+    assert sent[4].tool_call_id == edit.tool_call_id
+    assert sent[4].content[:-1] == edit.content
+    assert "Latest notes" in sent[4].content[-1]["text"]
+    assert str(sent).count("Latest notes") == 1
+    assert "Latest notes" not in str(history)
+    # Talk uses the file from before any of this turn's edits.
+    assert (
+        tool.with_officer_memory(history, snapshot, turn_start=True)
+        == prefix + snapshot + calls
+    )
+
+
+@pytest.mark.asyncio
+async def test_unavailable_refresh_preserves_failure_and_respects_turn_boundaries(
+    monkeypatch,
+):
+    from agent.tools import officer_memory as tool
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+    monkeypatch.setattr(tool, "read_memory_body", AsyncMock(return_value=None))
+    snapshot = await tool.officer_memory_exchange(
+        SimpleNamespace(officer_memory="write")
+    )
+    failed = ToolMessage(content="Write refused.", tool_call_id="edit", status="error")
+    history = [
+        AIMessage(
+            content="", tool_calls=[dict(name="memory_edit", id="edit", args={})]
+        ),
+        failed,
+    ]
+    sent = tool.with_officer_memory(history, snapshot)
+    assert sent[-1].status == "error" and sent[-1].content.startswith("Write refused.")
+    assert "unavailable" in sent[-1].content and failed.content == "Write refused."
+    boundary = [*history, HumanMessage(content="What is there now?")]
+    assert tool.with_officer_memory(boundary, snapshot) == boundary + snapshot
 
 
 def test_talk_tool_grant_is_independent_of_personal_memory():
