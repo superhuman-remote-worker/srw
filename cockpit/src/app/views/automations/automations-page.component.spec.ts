@@ -161,10 +161,10 @@ describe('inferPresetFromCron', () => {
     });
   });
 
-  it('recognizes every_hour and zeroes the time slot', () => {
+  it('recognizes every_hour and keeps the minute', () => {
     expect(inferPresetFromCron('15 * * * *')).toEqual({
       preset: 'every_hour',
-      time: '00:00',
+      time: '00:15',
     });
   });
 
@@ -189,7 +189,7 @@ describe('AutomationsPageComponent', () => {
       component.ngOnInit();
       expect(automationsServiceMock.loadMine).toHaveBeenCalledTimes(1);
       expect(automationsServiceMock.loadByProject).not.toHaveBeenCalled();
-      expect(apiServiceMock.getExperts).toHaveBeenCalledWith('worker');
+      expect(apiServiceMock.getExperts).toHaveBeenCalledWith();
       expect(component.projectFilter()).toBeNull();
     });
 
@@ -556,13 +556,13 @@ describe('automation network', () => {
     expect(body.job_shape).not.toHaveProperty('network_tier');
   });
 
-  it('a schedule offers no Network, so a choice made on the live trigger is not sent', () => {
+  it('a schedule keeps a network selected before changing the trigger', () => {
     const {component, automationsServiceMock} = setup();
     newLive(component);
     component.updateEditor('networkTier', 'no-internet');
     component.updateEditor('triggerType', 'cron');
     component.saveEditor();
-    expect(automationsServiceMock.create.mock.calls[0][0]).not.toHaveProperty('network_tier');
+    expect(automationsServiceMock.create.mock.calls[0][0].network_tier).toBe('no-internet');
   });
 
   it("an edit shows the automation's own network and a save that leaves it sends nothing", () => {
@@ -622,7 +622,7 @@ describe('automation network', () => {
     const {component, apiServiceMock} = setup();
     apiServiceMock.previewToolGroups.mockReturnValue(of({network: NETWORK}));
     component.openNewEditor();
-    expect(apiServiceMock.previewToolGroups).not.toHaveBeenCalled();
+    expect(apiServiceMock.previewToolGroups).toHaveBeenCalledOnce();
     component.updateEditor('triggerType', 'live');
     component.updateEditor('name', 'Incoming');
     expect(apiServiceMock.previewToolGroups).toHaveBeenCalledOnce();
@@ -633,8 +633,7 @@ describe('automation network', () => {
   it("does not read it with a project: the picker reads that project's own", () => {
     const {component, apiServiceMock} = setup();
     component.openEditor(live('no-internet', 'p1'));
-    component.openNewEditor();
-    component.onProjectChange('p1');
+    component.openEditor(null, 'p1');
     component.updateEditor('triggerType', 'live');
     expect(apiServiceMock.previewToolGroups).not.toHaveBeenCalled();
   });
@@ -788,6 +787,82 @@ describe('live automation rendering', () => {
     service.automations.set([{id: 'a-2', name: 'Scheduled', trigger_type: 'cron', cron_expr: '0 9 * * *', enabled: true}]);
     fixture.detectChanges();
     expect(host.querySelector('.row-actions')?.textContent).toContain(en.automations.list.runNow);
+  });
+
+  it('an on-demand automation has no schedule fields and says how it runs', () => {
+    const {fixture, component, host} = mount();
+    component.openNewEditor();
+    component.updateEditor('triggerType', 'manual');
+    component.updateEditor('showAdvanced', true);
+    fixture.detectChanges();
+    expect(host.querySelector('app-cron-preview')).toBeNull();
+    expect(host.querySelector('input[type="time"]')).toBeNull();
+    expect(host.textContent).toContain(en.automations.editor.onDemandNote);
+    expect(host.textContent).not.toContain(en.automations.editor.timezone);
+    expect(host.textContent).not.toContain(en.automations.editor.catchupHours);
+    expect(host.querySelector('app-datasources-group')).not.toBeNull();
+    expect(host.querySelector('app-workspace-picker')).not.toBeNull();
+  });
+
+  it('creates an on-demand automation without any schedule field', () => {
+    const {component, service} = mount();
+    component.openNewEditor();
+    component.updateEditor('triggerType', 'manual');
+    component.updateEditor('name', 'Release notes on request');
+    component.updateEditor('prompt', 'Write the release notes.');
+
+    component.saveEditor();
+
+    const body = service.create.mock.calls[0][0];
+    expect(body.trigger_type).toBe('manual');
+    expect(body).not.toHaveProperty('cron_expr');
+    expect(body).not.toHaveProperty('timezone');
+    expect(body).not.toHaveProperty('catchup_window_seconds');
+    expect(body).not.toHaveProperty('job_shape');
+  });
+
+  it('saves an edited on-demand automation without schedule fields, which the server would refuse', () => {
+    const {component, service} = mount();
+    component.openEditor({
+      id: 'a-5', name: 'On request', trigger_type: 'manual', cron_expr: null, timezone: 'UTC',
+      expert: 'scholar', prompt: 'Do it', enabled: true, autonomy: 'full', priority: 5, max_fires_per_day: 48,
+      catchup_window_seconds: 86400, project_id: null, config_override: {},
+    } as unknown as Automation);
+    component.updateEditor('name', 'On request, renamed');
+
+    component.saveEditor();
+
+    const [id, body] = service.update.mock.calls[0];
+    expect(id).toBe('a-5');
+    expect(body.name).toBe('On request, renamed');
+    expect(body).not.toHaveProperty('cron_expr');
+    expect(body).not.toHaveProperty('catchup_window_seconds');
+    expect(body).not.toHaveProperty('trigger_type');
+  });
+
+  it('an on-demand row reads On demand, shows no cron expression and can be run now', () => {
+    const {fixture, host, service} = mount();
+    service.automations.set([{id: 'a-3', name: 'On request', trigger_type: 'manual', cron_expr: null, timezone: 'UTC', enabled: true}]);
+    fixture.detectChanges();
+    const meta = host.querySelector('.row-meta')?.textContent ?? '';
+    expect(meta).toContain(en.automations.list.onDemand);
+    expect(meta).not.toContain('UTC');
+    expect(host.querySelector('.row-actions')?.textContent).toContain(en.automations.list.runNow);
+  });
+
+  it('the two automations of an officer say which half they are', () => {
+    const {fixture, host, service} = mount();
+    service.automations.set([
+      {id: 'a-4', name: 'assistant: wake check', trigger_type: 'cron', cron_expr: '7-59/15 * * * *', timezone: 'UTC', enabled: true, officer: 'assistant', officer_role: 'wake'},
+      {id: 'a-5', name: 'assistant: worker', trigger_type: 'manual', cron_expr: null, timezone: 'UTC', enabled: true, officer: 'assistant', officer_role: 'worker'},
+      {id: 'a-6', name: 'nightly', trigger_type: 'cron', cron_expr: '0 3 * * *', timezone: 'UTC', enabled: true},
+    ]);
+    fixture.detectChanges();
+    const rows = [...host.querySelectorAll('.row-meta')].map((row) => row.textContent ?? '');
+    expect(rows[0]).toContain('Officer assistant: wake check');
+    expect(rows[1]).toContain('Officer assistant: worker');
+    expect(rows[1]).toContain(en.automations.list.onDemand);
+    expect(rows[2]).not.toContain('Officer');
   });
 
   it('labels a live row with its line found among the caller\'s phone lines', () => {
@@ -1105,5 +1180,59 @@ describe('a linked automation, rendered', () => {
     expect(host.querySelector('[data-testid="automation-read-only"]')).toBeNull();
     expect(buttons(host)).toContain(en.automations.editor.save);
     expect(disabled(host.querySelector('.editor-grid app-input'))).toBe(false);
+  });
+});
+
+
+describe('automation editor across triggers', () => {
+  it('keeps the staggered wake schedule and sub-hour catch-up during a model edit', () => {
+    const {component, automationsServiceMock} = createComponent();
+    component.ngOnInit();
+    component.openEditor({...scheduled, officer_role: 'wake', cron_expr: '7-59/15 * * * *',
+      catchup_window_seconds: 900, config_override: {llm: {model: 'old', temperature: 0.2}, phases: false}});
+    expect(component.editor()?.model).toBe('old');
+    component.updateEditor('model', 'new');
+    component.saveEditor();
+    expect(automationsServiceMock.update.mock.calls[0][1]).toMatchObject({
+      cron_expr: '7-59/15 * * * *', catchup_window_seconds: 900,
+      config_override: {llm: {model: 'new', temperature: 0.2}, phases: false},
+    });
+  });
+
+  it.each(['cron', 'manual'] as const)('binds only the chosen connectors and workspace for %s', trigger_type => {
+    const {component, automationsServiceMock} = createComponent();
+    component.ngOnInit();
+    component.openEditor({...scheduled, trigger_type,
+      config_override: {workspace: {backend: 'virtual'}, phases: false}});
+    component.setConnectorIds(['mail']);
+    component.updateEditor('workspaceChoice', {kind: 'none'});
+    component.saveEditor();
+    const body = automationsServiceMock.update.mock.calls[0][1];
+    expect(body.job_shape.workspace).toBeNull();
+    expect(Object.values(body.job_shape.execution.connectors)).toEqual([{ref: {uid: 'mail'}}]);
+    expect(body.config_override).toEqual({phases: false});
+  });
+
+  it('distinguishes no connectors from using defaults', () => {
+    const {component, automationsServiceMock} = createComponent();
+    component.ngOnInit();
+    component.openEditor(scheduled);
+    component.setConnectorIds([]);
+    component.saveEditor();
+    expect(automationsServiceMock.update.mock.calls[0][1].job_shape.execution.connectors).toEqual({});
+  });
+
+  it('switches a worker to on demand but keeps the wake check scheduled', () => {
+    const {component, automationsServiceMock} = createComponent();
+    component.ngOnInit();
+    component.openEditor({...scheduled, officer_role: 'wake'});
+    component.updateEditor('triggerType', 'manual');
+    expect(component.editor()?.triggerType).toBe('cron');
+    component.openEditor({...scheduled, officer_role: 'worker'});
+    component.updateEditor('triggerType', 'manual');
+    component.saveEditor();
+    const patch = automationsServiceMock.update.mock.calls[0][1];
+    expect(patch.trigger_type).toBe('manual');
+    expect(patch).not.toHaveProperty('cron_expr');
   });
 });

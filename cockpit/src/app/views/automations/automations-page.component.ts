@@ -66,7 +66,12 @@ interface EditorState {
   mode: 'create' | 'edit';
   /** Shown, not changed: fields disabled, no Save (`mayEditAutomation`). */
   readOnly: boolean;
-  triggerType: 'cron' | 'live';
+  triggerType: 'cron' | 'live' | 'manual';
+  original: Automation | null;
+  model: string;
+  connectorsChanged: boolean;
+  useDefaultConnectors: boolean;
+  workspaceChanged: boolean;
   connectorIds: string[];
   connectorAliases: Record<string, string>;
   primaryConnectorId: string;
@@ -112,12 +117,13 @@ const SOFT_CAP = 20;
  * may change it.
  */
 export function mayEditAutomation(
-  automation: Pick<Automation, 'project_id'> & {owner_id?: string | null},
+  automation: Pick<Automation, 'project_id' | 'officer'> & {owner_id?: string | null},
   caller: {id: string; admin: boolean} | null,
   roleInProject: (projectId: string) => ProjectMemberRole | null | undefined,
 ): boolean {
   if (!caller) return false;
   if (caller.admin) return true;
+  if (automation.officer && automation.project_id) return roleInProject(automation.project_id) === 'owner';
   if (automation.owner_id && automation.owner_id === caller.id) return true;
   if (!automation.project_id) return true;
   const role = roleInProject(automation.project_id);
@@ -238,7 +244,7 @@ export class AutomationsPageComponent implements OnInit {
     const selected = this.liveConnectors().filter((c) => ids.includes(c.id));
     const primary = selected.some((c) => c.id === current.primaryConnectorId)
       ? current.primaryConnectorId : selected[0]?.id ?? '';
-    this.editor.set({...current, connectorIds: [...new Set(ids)], primaryConnectorId: primary});
+    this.editor.set({...current, connectorsChanged: true, useDefaultConnectors: false, connectorIds: [...new Set(ids)], primaryConnectorId: primary});
   }
 
   connectorLabel(row: Automation): string {
@@ -248,11 +254,10 @@ export class AutomationsPageComponent implements OnInit {
     );
   }
 
-  /** Only a live trigger offers the Network (the workspace picker carries it),
-   *  and only one without a project needs this read; once per editor. */
+  /** The workspace picker reads its own project. Fetch the installation default once otherwise. */
   private loadNetworkPreview(): void {
     const current = this.editor();
-    if (!current || current.triggerType !== 'live' || current.projectId) return;
+    if (!current || current.projectId) return;
     const generation = this.editorGeneration;
     if (this.networkPreviewFor === generation) return;
     this.networkPreviewFor = generation;
@@ -414,7 +419,7 @@ export class AutomationsPageComponent implements OnInit {
     // otherwise the editor's `expert` field seeds to '' (this.experts() is
     // empty until the API resolves) and save-time validation rejects the
     // row even though the <select> shows the right native default.
-    this.api.getExperts('worker').subscribe({
+    this.api.getExperts().subscribe({
       next: (list) => {
         this.experts.set(list);
         this.expertsLoaded = true;
@@ -526,12 +531,17 @@ export class AutomationsPageComponent implements OnInit {
       const {preset, time} = inferPresetFromCron(automation.cron_expr ?? '');
       this.editor.set({
         mode: 'edit',
+        original: automation,
+        model: storedModel(automation),
+        connectorsChanged: false,
+        workspaceChanged: false,
+        useDefaultConnectors: !automation.job_shape?.execution,
         readOnly: opts.readOnly ?? false,
         triggerType: automation.trigger_type ?? 'cron',
         connectorIds: Object.values(automation.job_shape?.execution?.connectors ?? {}).map((c) => c.ref.uid),
         connectorAliases: Object.fromEntries(Object.entries(automation.job_shape?.execution?.connectors ?? {}).map(([alias, c]) => [c.ref.uid, alias])),
         primaryConnectorId: automation.trigger_connector_id ?? automation.job_shape?.execution?.connectors?.[automation.job_shape?.primary_connector ?? '']?.ref.uid ?? '',
-        workspaceChoice: workspaceChoiceOf(automation.job_shape?.workspace),
+        workspaceChoice: workspaceChoiceOf(automation.job_shape?.workspace, automation.config_override),
         networkTier: automation.job_shape?.network_tier ?? null,
         storedNetworkTier: automation.job_shape?.network_tier ?? null,
         id: automation.id,
@@ -547,13 +557,18 @@ export class AutomationsPageComponent implements OnInit {
         autonomy: automation.autonomy,
         priority: automation.priority,
         maxFiresPerDay: automation.max_fires_per_day,
-        catchupWindowHours: Math.round(automation.catchup_window_seconds / 3600),
+        catchupWindowHours: automation.catchup_window_seconds / 3600,
         projectId: automation.project_id,
         showAdvanced: false,
       });
     } else {
       this.editor.set({
         mode: 'create',
+        original: null,
+        model: '',
+        connectorsChanged: false,
+        workspaceChanged: false,
+        useDefaultConnectors: true,
         readOnly: false,
         triggerType: 'cron',
         connectorIds: [],
@@ -569,7 +584,7 @@ export class AutomationsPageComponent implements OnInit {
         time: '09:00',
         customCron: '',
         timezone: this._defaultTimezone(),
-        expert: this.experts()[0]?.id ?? '',
+        expert: this.experts().find(e => e.expert_type === 'worker')?.id ?? this.experts()[0]?.id ?? '',
         prompt: '',
         enabled: true,
         autonomy: 'review',
@@ -607,8 +622,12 @@ export class AutomationsPageComponent implements OnInit {
     if (!current) return;
     // A read-only editor may still fold its advanced options open.
     if (current.readOnly && field !== 'showAdvanced') return;
-    if (field === 'triggerType' && current.mode === 'edit') return;
-    this.editor.set({...current, [field]: value});
+    if (field === 'triggerType' && current.mode === 'edit'
+      && (current.original?.trigger_type === 'live' || value === 'live' || current.original?.officer_role === 'wake')) return;
+    this.editor.set({...current, [field]: value,
+      connectorsChanged: current.connectorsChanged || field === 'useDefaultConnectors',
+      workspaceChanged: current.workspaceChanged || field === 'workspaceChoice',
+    });
     if (field === 'triggerType') this.loadNetworkPreview();
   }
 
@@ -632,29 +651,64 @@ export class AutomationsPageComponent implements OnInit {
       enabled: e.enabled,
       max_fires_per_day: e.maxFiresPerDay,
     };
-    // No config_override: the editor offers none of its keys, and a PATCH
-    // replaces the stored one whole. Left out, every key an automation was
-    // given through the API (phases among them) stays as it is.
-    if (e.triggerType === 'live') {
-      if (this.connectorsLoading() || this.connectorsError() || !this.selectedLiveConnectors().some((c) => c.id === e.primaryConnectorId)) {
-        this.errorMessage.set(this.transloco.translate('automations.editor.liveConnectorRequired'));
+    const live = e.triggerType === 'live';
+    if (live && (this.connectorsLoading() || this.connectorsError() || !this.selectedLiveConnectors().some((c) => c.id === e.primaryConnectorId))) {
+      this.errorMessage.set(this.transloco.translate('automations.editor.liveConnectorRequired'));
+      return;
+    }
+    // A PATCH replaces the entire shape and override. Copy untouched fields,
+    // including explicit empty selections and API-authored connector aliases.
+    const original = e.original;
+    if (live || e.connectorsChanged || e.workspaceChanged) {
+      const shape = {...original?.job_shape};
+      delete shape.network_tier;
+      if (live || e.connectorsChanged) {
+        if (!live && e.useDefaultConnectors) {
+          delete shape.execution;
+        } else {
+          const ids = live ? e.connectorIds : e.connectorIds.filter(id => !this.liveConnectors().some(c => c.id === id));
+          const bindings = connectorBindings(ids, this.connectors(), e.connectorAliases);
+          if (live) body.primary_connector = bindings.aliases[e.primaryConnectorId];
+          shape.execution = {connectors: bindings.connectors};
+        }
+      }
+      delete shape.primary_connector;
+      if (e.workspaceChanged) {
+        delete shape.workspace;
+        Object.assign(shape, choiceRequestFields(e.workspaceChoice));
+      }
+      body.job_shape = shape;
+    }
+    const model = e.model.trim();
+    const config = {...original?.config_override};
+    if (model !== storedModel(original)) {
+      const llm = {...config['llm'] as Record<string, unknown>};
+      if (model) llm['model'] = model;
+      else delete llm['model'];
+      if (Object.keys(llm).length) config['llm'] = llm;
+      else delete config['llm'];
+      body.config_override = config;
+    }
+    if (e.workspaceChanged && config['workspace']) {
+      const workspace = {...config['workspace'] as Record<string, unknown>};
+      delete workspace['backend'];
+      if (Object.keys(workspace).length) config['workspace'] = workspace;
+      else delete config['workspace'];
+      body.config_override = config;
+    }
+    if (e.networkTier !== e.storedNetworkTier) body.network_tier = e.networkTier;
+    if (e.triggerType === 'cron') {
+      if (cron.split(/\s+/).length !== 5) {
+        this.errorMessage.set(this.transloco.translate('automations.preview.invalid'));
         return;
       }
-      const bindings = connectorBindings(e.connectorIds, this.connectors(), e.connectorAliases);
-      body.primary_connector = bindings.aliases[e.primaryConnectorId];
-      body.job_shape = {execution: {connectors: bindings.connectors}, ...choiceRequestFields(e.workspaceChoice)};
-      // A create sends a chosen network; an edit sends a changed one, null
-      // removing the automation's own (back to the project's default).
-      if (e.mode === 'create' ? e.networkTier !== null : e.networkTier !== e.storedNetworkTier) {
-        body.network_tier = e.networkTier;
-      }
-    } else {
       body.cron_expr = cron;
       body.timezone = e.timezone;
-      body.catchup_window_seconds = Math.max(0, e.catchupWindowHours * 3600);
+      body.catchup_window_seconds = Math.max(0, Math.round(e.catchupWindowHours * 3600));
     }
+    // On demand: no schedule fields. The server refuses them for such a row.
+    if (!original || original.trigger_type !== e.triggerType) body.trigger_type = e.triggerType;
     if (e.mode === 'create') {
-      body.trigger_type = e.triggerType;
       body.project_id = e.projectId;
     }
     this.errorMessage.set(null);
@@ -790,12 +844,13 @@ export function derivePresetCron(
 export function inferPresetFromCron(expr: string): {preset: CronPreset; time: string} {
   const parts = expr.trim().split(/\s+/);
   if (parts.length !== 5) return {preset: 'custom', time: '09:00'};
-  const [m, h, dom, _mon, dow] = parts;
+  const [m, h, dom, month, dow] = parts;
+  if (month !== '*' || !/^\d+$/.test(m)) return {preset: 'custom', time: '09:00'};
   const minute = m.padStart(2, '0');
   const hour = h.padStart(2, '0');
   const looksDaily = dom === '*' && dow === '*';
   if (m !== '*' && h === '*' && dom === '*' && dow === '*') {
-    return {preset: 'every_hour', time: '00:00'};
+    return {preset: 'every_hour', time: `00:${minute}`};
   }
   if (looksDaily && /^\d+$/.test(m) && /^\d+$/.test(h)) {
     return {preset: 'every_day', time: `${hour}:${minute}`};
@@ -846,7 +901,17 @@ export function connectorBindings(
   return {aliases, connectors: Object.fromEntries(ids.map((id) => [aliases[id], {ref: {uid: id}}]))};
 }
 
-function workspaceChoiceOf(binding: WorkspaceBinding | undefined): WorkspaceChoice {
+function storedModel(automation: Automation | null): string {
+  const model = (automation?.config_override?.['llm'] as {model?: unknown} | undefined)?.model;
+  return typeof model === 'string' ? model : '';
+}
+
+function workspaceChoiceOf(binding: WorkspaceBinding | undefined, config?: Record<string, unknown>): WorkspaceChoice {
+  if (binding === undefined) {
+    const backend = (config?.['workspace'] as {backend?: string} | undefined)?.backend;
+    if (backend === 'none') return {kind: 'none'};
+    if (backend === 'virtual' || backend === 'sandbox' || backend === 'vm') return {kind: 'inline', spec: {backend}};
+  }
   if (binding === undefined) return {kind: 'default'};
   if (binding === null) return {kind: 'none'};
   if ('inline' in binding.template) return {kind: 'inline', spec: binding.template.inline};

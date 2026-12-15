@@ -10,6 +10,7 @@
  * the frame's first or last cell, with Ctrl (or ⌘) to the formation's.
  */
 import {
+  frameOfficers,
   centuryKey,
   isRinged,
   type LegionCentury,
@@ -25,8 +26,8 @@ export function nameCell(key: string): string {
   return `n:${key}`;
 }
 
-export function officerCell(key: string): string {
-  return `o:${key}`;
+export function officerCell(key: string, officer?: LegionOfficer): string {
+  return officer?.worker_id ? `o:${key}:${officer.worker_id}` : `o:${key}`;
 }
 
 export function unitCell(unit: Pick<LegionUnit, 'kind' | 'id'>): string {
@@ -42,7 +43,7 @@ export function gridRows(layout: LegionLayout): string[][] {
   const rows = layout.frames
     .map((frame) => [
       ...(frame.century.project_id !== null ? [nameCell(frame.key)] : []),
-      ...(frame.century.officer !== null ? [officerCell(frame.key)] : []),
+      ...frameOfficers(frame.century).map((officer) => officerCell(frame.key, officer)),
       ...frame.units.map(unitCell),
       ...(frame.plus > 0 ? [plusCell(frame.key)] : []),
     ])
@@ -123,10 +124,11 @@ export function unitTarget(unit: LegionUnit): LegionTarget {
 
 /** The officer opens its session for whoever may open it, else its project. */
 export function officerTarget(officer: LegionOfficer, century: LegionCentury): LegionTarget {
-  if (officer.can_open_session || century.project_id === null) {
+  if (officer.thread_id && (officer.can_open_session || century.project_id === null)) {
     return {commands: ['/sessions', officer.thread_id], queryParams: null};
   }
-  return {commands: ['/projects', century.project_id], queryParams: null};
+  if (!century.project_id) return frameLegionTarget(century);
+  return {commands: ['/projects', century.project_id], queryParams: officer.worker_id ? {tab: 'officers'} : null};
 }
 
 /** The full view at one frame: `+N`, and a frame tapped on a touch screen. */
@@ -138,7 +140,9 @@ export function frameLegionTarget(century: Pick<LegionCentury, 'project_id'>): L
 export function ringedCells(read: LegionRead): Set<string> {
   const cells = new Set<string>();
   for (const century of read.centuries) {
-    if (century.officer && isRinged(century.officer.state)) cells.add(officerCell(centuryKey(century)));
+    for (const officer of frameOfficers(century)) {
+      if (isRinged(officer.state)) cells.add(officerCell(centuryKey(century), officer));
+    }
     for (const unit of century.units) if (isRinged(unit.state)) cells.add(unitCell(unit));
   }
   return cells;

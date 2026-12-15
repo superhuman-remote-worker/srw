@@ -60,9 +60,11 @@ export interface LegionSessionUnit extends LegionUnitBase {
 
 export type LegionUnit = LegionJobUnit | LegionAutomationUnit | LegionSessionUnit;
 
-/** A project's commissioned officer: the frame's first-row dot. */
+/** A named officer or a legacy session in the frame's officer row. */
 export interface LegionOfficer {
-  thread_id: string;
+  worker_id?: string;
+  name?: string;
+  thread_id: string | null;
   state: LegionState;
   detail: string;
   model: string | null;
@@ -85,8 +87,15 @@ export interface LegionCentury {
   /** Set only for another user's personal project: its owner's display name. */
   owner_name: string | null;
   officer: LegionOfficer | null;
+  officers?: LegionOfficer[];
   units: LegionUnit[];
   more: LegionMore;
+}
+
+/** Older servers only send the commissioned post. During transition both can exist. */
+export function frameOfficers(century: LegionCentury): LegionOfficer[] {
+  const named = century.officers ?? [];
+  return century.officer ? [century.officer, ...named] : named;
 }
 
 export interface LegionTotals {
@@ -153,6 +162,8 @@ export function isLegionRead(body: unknown): body is LegionRead {
       isRecord(century) &&
       Array.isArray(century['units']) &&
       isRecord(century['more']) &&
+      (century['officers'] === undefined ||
+        (Array.isArray(century['officers']) && century['officers'].every(isRecord))) &&
       (century['officer'] === null || isRecord(century['officer'])),
   );
 }

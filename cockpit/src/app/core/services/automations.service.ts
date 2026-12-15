@@ -1,3 +1,4 @@
+import type {MemoryOperation, PersonalMemoryNote} from './personal-memory.service';
 import {Injectable, inject, signal} from '@angular/core';
 import {HttpClient, HttpParams} from '@angular/common/http';
 import {Observable, catchError, of, tap} from 'rxjs';
@@ -17,7 +18,9 @@ export interface Automation {
 
   name: string;
   description: string | null;
-  trigger_type: 'cron' | 'live';
+  /** `manual` has no schedule: it runs when someone (Run now), another
+   *  system (the API) or an officer's loop starts it. */
+  trigger_type: 'cron' | 'live' | 'manual';
   trigger_connector_id?: string | null;
   job_shape?: AutomationJobShape | null;
 
@@ -50,6 +53,11 @@ export interface Automation {
   run_count: number;
   created_at: string;
   updated_at: string;
+
+  /** Set on the two automations of a project's officer: its name and which
+   *  half this row is. Absent or null for an ordinary automation. */
+  officer?: string | null;
+  officer_role?: 'wake' | 'worker' | null;
 }
 
 export interface AutomationJobShape {
@@ -67,7 +75,7 @@ export interface AutomationJobShape {
 export interface CreateAutomationRequest {
   name: string;
   description?: string | null;
-  trigger_type?: 'cron' | 'live';
+  trigger_type?: 'cron' | 'live' | 'manual';
   primary_connector?: string;
   job_shape?: AutomationJobShape;
   cron_expr?: string;
@@ -98,6 +106,8 @@ export type UpdateAutomationRequest = Partial<Omit<CreateAutomationRequest, 'tri
 /** Minimal job shape returned by the runs list — full job detail lives in
  *  the existing job-detail view we link to. */
 export interface AutomationRun {
+  outcome?: string | null;
+  origin?: string;
   id: string;
   status: string;
   description: string;
@@ -107,6 +117,33 @@ export interface AutomationRun {
   config_name: string;
   project_id: string | null;
   parent_job_id: string | null;
+}
+
+export interface OfficerHalf {
+  automation_id: string;
+  enabled: boolean;
+  schedule?: {cron: string; timezone: string} | null;
+  next_run_at?: string | null;
+  last_status?: string | null;
+  last_job_id?: string | null;
+  last_job_status?: string | null;
+  last_job_created_at?: string | null;
+  last_outcome?: string | null;
+}
+
+export type OfficerNote = Pick<PersonalMemoryNote, 'content' | 'blob' | 'available' | 'limits'> & {source: string};
+
+export interface ProjectOfficers {
+  officers: ProjectOfficer[];
+  permissions: {create: boolean; manage: boolean; run: boolean; talk: boolean};
+}
+
+export interface ProjectOfficer {
+  name: string;
+  state: 'Held' | 'Active';
+  waiting_run: boolean;
+  wake: OfficerHalf | null;
+  worker: OfficerHalf | null;
 }
 
 @Injectable({providedIn: 'root'})
@@ -171,10 +208,39 @@ export class AutomationsService {
       );
   }
 
-  /** Fire the automation immediately (in addition to its schedule).
-   *  Returns the newly-created job summary. */
-  runNow(id: string): Observable<{automation_id: string; job: {id: string}}> {
-    return this.http.post<{automation_id: string; job: {id: string}}>(
+  listOfficers(projectId: string): Observable<ProjectOfficers> {
+    return this.http.get<ProjectOfficers>(`${this.baseUrl}/projects/${projectId}/officers`, {
+      params: {include_permissions: true},
+    });
+  }
+
+  setupOfficer(projectId: string, name: string): Observable<ProjectOfficer> {
+    return this.http.put<ProjectOfficer>(`${this.baseUrl}/projects/${projectId}/officers/${encodeURIComponent(name)}`,
+      {}, {headers: {'If-None-Match': '*'}});
+  }
+
+  setOfficerHold(projectId: string, name: string, held: boolean): Observable<ProjectOfficer> {
+    const path = `${this.baseUrl}/projects/${projectId}/officers/${encodeURIComponent(name)}`;
+    return this.http.post<ProjectOfficer>(`${path}/${held ? 'hold' : 'release'}`, {});
+  }
+
+  readOfficerMemory(project: string, name: string): Observable<OfficerNote> {
+    return this.http.get<OfficerNote>(`${this.baseUrl}/projects/${project}/officers/${encodeURIComponent(name)}/memory`);
+  }
+
+  editOfficerMemory(project: string, name: string, op: MemoryOperation, blob: string | null): Observable<OfficerNote> {
+    const path = `${this.baseUrl}/projects/${project}/officers/${encodeURIComponent(name)}/memory/edits`;
+    return this.http.post<OfficerNote>(path, {operations: [op], base_blob: blob});
+  }
+
+  talkToOfficer(projectId: string, name: string): Observable<{thread_id: string}> {
+    const path = `${this.baseUrl}/projects/${projectId}/officers/${encodeURIComponent(name)}`;
+    return this.http.post<{thread_id: string}>(`${path}/talk`, {});
+  }
+
+  /** A busy officer keeps one waiting run. Its response has queued and no job. */
+  runNow(id: string): Observable<{automation_id: string; job?: {id: string}; queued?: boolean}> {
+    return this.http.post<{automation_id: string; job?: {id: string}; queued?: boolean}>(
       `${this.baseUrl}/automations/${id}/run-now`,
       {},
     );

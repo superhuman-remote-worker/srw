@@ -54,6 +54,8 @@ export const KNOWN_JOB_ORIGINS: readonly string[] = Object.freeze([
   'user',
   'session',
   'automation',
+  'wake_check',
+  'job',
   'telephony',
   'loop',
   'officer',

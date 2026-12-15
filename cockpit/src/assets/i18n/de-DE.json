@@ -725,7 +725,7 @@
   },
   "automations": {
     "title": "Automationen",
-    "subtitle": "Jobs nach Zeitplan oder bei eingehenden Live-Sessions starten.",
+    "subtitle": "Jobs nach Zeitplan, auf Abruf oder bei eingehenden Live-Sessions starten.",
     "new": "Neue Automation",
     "list": {
       "empty": "Noch keine Automationen",
@@ -747,7 +747,10 @@
         "fallbackName": "dieses Projekt",
         "clear": "Alle anzeigen"
       },
-      "live": "Live · {{name}}"
+      "live": "Live · {{name}}",
+      "onDemand": "Auf Abruf",
+      "officerWake": "Officer {{name}}: Weckprüfung",
+      "officerWorker": "Officer {{name}}: Worker"
     },
     "editor": {
       "titleCreate": "Neue Automation",
@@ -778,6 +781,12 @@
       "requiredMissing": "Name, Expert und Prompt sind erforderlich. Für zeitgesteuerte Automations ist außerdem ein gültiger Cron-Ausdruck erforderlich.",
       "trigger": "Trigger",
       "schedule": "Zeitplan",
+      "onDemand": "Auf Abruf",
+      "connectors": "Konnektoren",
+      "defaultConnectors": "Standardkonnektoren verwenden",
+      "model": "Modell",
+      "expertDefault": "Modell des Experten verwenden",
+      "onDemandNote": "Kein Zeitplan. Die Automation läuft, wenn du „Jetzt ausführen“ wählst oder ein anderes System sie über die API startet.",
       "incomingLive": "Eingehende Live-Session",
       "liveConnectors": "Live-Connectors",
       "primaryConnector": "Primärer Connector",
@@ -792,7 +801,7 @@
     },
     "preview": {
       "timezoneNote": "Zeiten in {{tz}}. Der Orchestrator speichert intern in UTC und beachtet Sommerzeit automatisch.",
-      "invalid": "Dieser Cron-Ausdruck ist ungültig."
+      "invalid": "Gib einen gültigen Cron-Ausdruck mit fünf Feldern ein."
     },
     "escapeHatch": {
       "title": "Mehr als nur Zeitpläne?",
@@ -983,6 +992,8 @@
       "user": "Von einer Person erstellt",
       "session": "Aus einer Sitzung gestartet",
       "automation": "Automatisierung",
+      "job": "Von einem Job erstellt",
+      "wake_check": "Weckprüfung eines Officers",
       "telephony": "Telefonanruf",
       "loop": "Schleife",
       "officer": "Officer",
@@ -2182,6 +2193,43 @@
       "timeMinutesAgo": "vor {{n}} Min.",
       "timeHoursAgo": "vor {{n}} Std."
     }
+  },
+  "projectOfficers": {
+    "memory": "Gedächtnis des Offiziers",
+    "shared": "Projektmitglieder können diese Datei lesen. Keine Zugangsdaten oder privaten Angaben eintragen.",
+    "unavailable": "Das Gedächtnis ist nicht verfügbar. Prüfe das Wissens-Repository des Projekts.",
+    "noNotes": "Noch keine Einträge.",
+    "words": "Wörter einer vorhandenen Zeile (optional)",
+    "newLine": "Neuer Text",
+    "replace": "Zeile ersetzen",
+    "add": "Zeile hinzufügen",
+    "remove": "Passende Zeile entfernen",
+    "stale": "Die Datei wurde geändert. Lade sie neu und prüfe deine Änderung.",
+    "saveFailed": "Speichern fehlgeschlagen. Prüfe, ob die Wörter genau eine Zeile treffen, und versuche es erneut.",
+    "talk": "Gespräch starten",
+    "loading": "Offiziere werden geladen…",
+    "retry": "Erneut versuchen",
+    "title": "Offiziere",
+    "name": "Name des Offiziers",
+    "example": "nachtschicht",
+    "setup": "Offizier einrichten",
+    "taken": "Dieser Name ist bereits vergeben.",
+    "defaults": "Verwende Kleinbuchstaben, Ziffern und Bindestriche. Der Offizier prüft alle 15 Minuten und kann bis zu 48 Arbeitsaufträge pro Tag starten.",
+    "empty": "In diesem Projekt gibt es noch keine Offiziere.",
+    "hold": "Anhalten",
+    "held": "Angehalten",
+    "release": "Fortsetzen",
+    "wake": "Weckprüfung",
+    "worker": "Worker",
+    "queued": "Ein Lauf wartet",
+    "woken": "Weckruf angefordert",
+    "noWake": "Kein Weckruf nötig",
+    "next": "Nächster Lauf",
+    "last": "Letzter Auftrag",
+    "never": "Noch keine Läufe",
+    "missing": "Automation fehlt",
+    "failed": "Die Aktion ist fehlgeschlagen. Versuche es erneut.",
+    "loadFailed": "Die Offiziere konnten nicht geladen werden."
   },
   "projectDetail": {
     "loading": "Projekt wird geladen...",
@@ -5795,6 +5843,9 @@
       "incident": "Vorfall",
       "officer_question": "Offizier",
       "officer_runtime": "Offizier-Laufzeit",
+      "officer_woken": "Offizier hat einen Auftrag gestartet",
+      "officer_still_running": "Auftrag des Offiziers läuft noch",
+      "officer_failing": "Wiederholte Fehler bei Aufträgen des Offiziers",
       "agent_message": "Agentennachricht",
       "session_wake": "Sitzung",
       "loop_event": "Loop",
@@ -5996,7 +6047,7 @@
       "button": "Legende",
       "title": "Was die Legion zeigt",
       "ring": "Ein Ring: arbeitet oder wartet auf Sie",
-      "officer": "Der Punkt allein in der ersten Reihe eines Rahmens ist der Offizier des Projekts.",
+      "officer": "Jeder Offizier hat einen eigenen Punkt oben im Projektrahmen.",
       "dots": "Ein Punkt ist ein Auftrag, eine Automation oder eine Sitzung. Klicken Sie auf einen Punkt, um ihn zu öffnen."
     },
     "summary": {
@@ -6012,6 +6063,7 @@
     },
     "card": {
       "officerOf": "Offizier von {{project}}",
+      "namedOfficer": "{{name}}, Offizier von {{project}}",
       "meta": "{{kind}} · {{model}}"
     },
     "kind": {
@@ -6099,6 +6151,7 @@
         "scheduledBare": "geplant",
         "listening": "nimmt Anrufe entgegen",
         "event": "wartet auf ein Ereignis",
+        "on_demand": "läuft auf Abruf",
         "off": "ausgeschaltet"
       },
       "session": {

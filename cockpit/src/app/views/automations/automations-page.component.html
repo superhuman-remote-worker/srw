@@ -118,10 +118,13 @@
 
           <label class="field field--full">
             <span class="field-label">{{ 'automations.editor.trigger' | transloco }}</span>
-            <app-select [value]="ed.triggerType" [disabled]="ed.mode === 'edit'"
+            <app-select [value]="ed.triggerType" [disabled]="ed.readOnly || ed.original?.trigger_type === 'live' || ed.original?.officer_role === 'wake'"
               (changed)="updateEditor('triggerType', $any($event))">
               <option value="cron">{{ 'automations.editor.schedule' | transloco }}</option>
-              <option value="live">{{ 'automations.editor.incomingLive' | transloco }}</option>
+              <option value="manual">{{ 'automations.editor.onDemand' | transloco }}</option>
+              @if (ed.mode === 'create' || ed.triggerType === 'live') {
+                <option value="live">{{ 'automations.editor.incomingLive' | transloco }}</option>
+              }
             </app-select>
           </label>
           @if (ed.triggerType === 'live') {
@@ -148,18 +151,10 @@
                   }
                 </app-select>
               </label>
-              <span class="field-label">{{ 'automations.editor.additionalConnectors' | transloco }}</span>
-              <app-datasources-group #additionalPicker [datasources]="additionalConnectors()"
-                [initialSelectedIds]="ed.connectorIds" [contextKey]="connectorContext()"
-                [showHeader]="false" [searchable]="true"
-                [loading]="connectorsLoading()" [error]="connectorsError()"
-                [disabled]="ed.readOnly"
-                (settingsChange)="onConnectorChange()" (retry)="retryConnectors()" />
-              <app-workspace-picker role="job" [projectId]="ed.projectId" [disabled]="ed.readOnly"
-                [choice]="ed.workspaceChoice" (choiceChange)="updateEditor('workspaceChoice', $event)"
-                [showNetwork]="true" [networkPreview]="ed.projectId ? null : networkPreview()"
-                [networkStored]="ed.storedNetworkTier"
-                [networkTier]="ed.networkTier" (networkTierChange)="updateEditor('networkTier', $event)" />
+            </div>
+          } @else if (ed.triggerType === 'manual') {
+            <div class="field field--full">
+              <span class="field-note">{{ 'automations.editor.onDemandNote' | transloco }}</span>
             </div>
           } @else {
             <label class="field">
@@ -242,6 +237,34 @@
             </app-select>
           </label>
 
+          <label class="field">
+            <span class="field-label">{{ 'automations.editor.model' | transloco }}</span>
+            <app-input [value]="ed.model" [disabled]="ed.readOnly"
+              [placeholder]="'automations.editor.expertDefault' | transloco"
+              (changed)="updateEditor('model', $event)" />
+          </label>
+          <div class="field field--full live-trigger">
+              <span class="field-label">{{ (ed.triggerType === 'live' ? 'automations.editor.additionalConnectors' : 'automations.editor.connectors') | transloco }}</span>
+              @if (ed.triggerType !== 'live') {
+                <div class="switch-row">
+                  <app-switch [checked]="ed.useDefaultConnectors" [disabled]="ed.readOnly"
+                    [ariaLabel]="'automations.editor.defaultConnectors' | transloco"
+                    (changed)="updateEditor('useDefaultConnectors', $event)" />
+                  <span>{{ 'automations.editor.defaultConnectors' | transloco }}</span>
+                </div>
+              }
+              <app-datasources-group #additionalPicker [datasources]="additionalConnectors()"
+                [initialSelectedIds]="ed.connectorIds" [contextKey]="connectorContext()"
+                [showHeader]="false" [searchable]="true"
+                [loading]="connectorsLoading()" [error]="connectorsError()"
+                [disabled]="ed.readOnly || (ed.triggerType !== 'live' && ed.useDefaultConnectors)"
+                (settingsChange)="onConnectorChange()" (retry)="retryConnectors()" />
+              <app-workspace-picker role="job" [projectId]="ed.projectId" [disabled]="ed.readOnly"
+                [choice]="ed.workspaceChoice" (choiceChange)="updateEditor('workspaceChoice', $event)"
+                [showNetwork]="true" [networkPreview]="ed.projectId ? null : networkPreview()"
+                [networkStored]="ed.storedNetworkTier"
+                [networkTier]="ed.networkTier" (networkTierChange)="updateEditor('networkTier', $event)" />
+          </div>
           <label class="field">
             <span class="field-label">{{ 'automations.editor.enabled' | transloco }}</span>
             <div class="switch-row">
@@ -362,8 +385,15 @@
                   </app-badge>
                 </div>
                 <div class="row-meta">
+                  @if (row.officer) {
+                    <span class="meta-item">
+                      {{ (row.officer_role === 'wake' ? 'automations.list.officerWake' : 'automations.list.officerWorker') | transloco: {name: row.officer} }}
+                    </span>
+                  }
                   @if (row.trigger_type === 'live') {
                     <span class="meta-item">{{ 'automations.list.live' | transloco: {name: connectorLabel(row)} }}</span>
+                  } @else if (row.trigger_type === 'manual') {
+                    <span class="meta-item">{{ 'automations.list.onDemand' | transloco }}</span>
                   } @else {
                     <span class="meta-item mono">{{ row.cron_expr }}</span>
                     <span class="meta-item">{{ row.timezone }}</span>
@@ -411,10 +441,12 @@
                     <app-icon size="inherit">edit</app-icon>
                     {{ 'common.edit' | transloco }}
                   </app-button>
+                  @if (!row.officer) {
                   <app-button variant="ghost" size="sm" (clicked)="remove(row)">
                     <app-icon size="inherit">delete</app-icon>
                     {{ 'common.delete' | transloco }}
                   </app-button>
+                  }
                 } @else {
                   <app-button variant="ghost" size="sm" (clicked)="openEditor(row, null, {readOnly: true})">
                     <app-icon size="inherit">visibility</app-icon>

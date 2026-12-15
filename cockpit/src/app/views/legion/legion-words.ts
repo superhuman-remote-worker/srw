@@ -10,6 +10,7 @@
  * wire state's word.
  */
 import {
+  frameOfficers,
   type LegionCentury,
   type LegionOfficer,
   type LegionRead,
@@ -51,6 +52,7 @@ export const DETAIL_WORDS: readonly DetailWords[] = [
   },
   {kind: 'automation', code: 'listening', key: 'legion.detail.automation.listening'},
   {kind: 'automation', code: 'event', key: 'legion.detail.automation.event'},
+  {kind: 'automation', code: 'on_demand', key: 'legion.detail.automation.on_demand'},
   {kind: 'automation', code: 'off', key: 'legion.detail.automation.off'},
   {kind: 'session', code: 'approval', key: 'legion.detail.session.approval'},
   {kind: 'session', code: 'question', key: 'legion.detail.session.question'},
@@ -198,7 +200,9 @@ export function officerCard(
   locale: string,
 ): LegionCard {
   return {
-    title: t('legion.card.officerOf', {project: frameName(century, t)}),
+    title: officer.name
+      ? t('legion.card.namedOfficer', {name: officer.name, project: frameName(century, t)})
+      : t('legion.card.officerOf', {project: frameName(century, t)}),
     kind: '',
     model: modelWords(officer.model, read, t),
     words: detailWords('officer', officer, read.generated_at, t, locale),
@@ -254,7 +258,7 @@ export function legendEntries(read: LegionRead, t: Translate): LegendEntry[] {
   });
   entries.sort((a, b) => a.label.localeCompare(b.label, undefined, {sensitivity: 'base'}));
   const unknown = read.centuries.some(
-    (c) => (c.officer !== null && c.officer.model === null) || c.units.some((u) => u.model === null),
+    (c) => frameOfficers(c).some((o) => o.model === null) || c.units.some((u) => u.model === null),
   );
   if (unknown) entries.push({id: 'none', label: t('legion.model.unknown'), maker: null, paint: modelPaint(null, read)});
   return entries;

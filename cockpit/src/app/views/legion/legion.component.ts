@@ -20,7 +20,7 @@ import {NgTemplateOutlet} from '@angular/common';
 import {toSignal} from '@angular/core/rxjs-interop';
 import {RouterLink} from '@angular/router';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
-import {isRinged, type LegionCentury, type LegionRead} from '../../core/models/legion.model';
+import {frameOfficers, isRinged, type LegionCentury, type LegionRead} from '../../core/models/legion.model';
 import {ViewportService} from '../../core/services/viewport.service';
 import {cardAnchor, foldLegion, type LegionFrameView, type LegionLayout, type LegionMode} from './legion-fold';
 import {
@@ -78,7 +78,7 @@ interface FrameView {
   legion: LegionTarget;
   /** Where its dots' cards are anchored (`cardAnchor`). */
   anchor: 'start' | 'middle' | 'end';
-  officer: DotView | null;
+  officers: DotView[];
   units: DotView[];
 }
 
@@ -86,7 +86,7 @@ let nextLegionId = 0;
 
 /**
  * The legion (legion_view_on_the_new_chat_landing.md § The design): one frame
- * per project with its name, the officer alone in the first row, one 14 px dot
+ * per project with its name, the officers in their own row, one 14 px dot
  * per unit coloured by its model, a ring on the units with open work, `+N` for
  * the units a frame does not draw, and on the landing a ninth frame that opens
  * the full view. The whole formation is one tab stop (an ARIA grid); a card at
@@ -158,9 +158,11 @@ let nextLegionId = 0;
                       <span role="gridcell" class="name-cell"><span class="name-text">{{ view.name }}</span></span>
                     }
                   </div>
-                  @if (view.officer; as officer) {
+                  @if (view.officers.length) {
                     <div class="officer-row" role="none">
-                      <ng-container *ngTemplateOutlet="dotCell; context: {$implicit: officer, anchor: view.anchor}" />
+                      @for (officer of view.officers; track officer.cell) {
+                        <ng-container *ngTemplateOutlet="dotCell; context: {$implicit: officer, anchor: view.anchor}" />
+                      }
                     </div>
                   }
                   @if (view.frame.dotRows > 0) {
@@ -312,12 +314,10 @@ export class LegionComponent {
     const columns = this.layout().columns;
     return this.layout().frames.map((frame) => {
       const name = frameName(frame.century, t);
-      const officer = frame.century.officer;
-      let officerDot: DotView | null = null;
-      if (officer) {
+      const officers = frameOfficers(frame.century).map((officer): DotView => {
         const card = officerCard(officer, frame.century, read, t, locale);
-        officerDot = {
-          cell: officerCell(frame.key),
+        return {
+          cell: officerCell(frame.key, officer),
           paint: modelPaint(officer.model, read),
           ringed: isRinged(officer.state),
           label: dotLabel(card, name, t),
@@ -325,7 +325,7 @@ export class LegionComponent {
           meta: cardMeta(card, t),
           target: officerTarget(officer, frame.century),
         };
-      }
+      });
       return {
         frame,
         name,
@@ -334,7 +334,7 @@ export class LegionComponent {
           : name,
         legion: frameLegionTarget(frame.century),
         anchor: cardAnchor(frame, columns),
-        officer: officerDot,
+        officers,
         units: frame.units.map((unit) => {
           const card = unitCard(unit, read, t, locale);
           return {

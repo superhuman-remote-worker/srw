@@ -725,7 +725,7 @@
   },
   "automations": {
     "title": "Automations",
-    "subtitle": "Run jobs on a schedule or when a live session arrives.",
+    "subtitle": "Run jobs on a schedule, on demand, or when a live session arrives.",
     "new": "New automation",
     "list": {
       "empty": "No automations yet",
@@ -747,7 +747,10 @@
         "fallbackName": "this project",
         "clear": "Show all"
       },
-      "live": "Live · {{name}}"
+      "live": "Live · {{name}}",
+      "onDemand": "On demand",
+      "officerWake": "Officer {{name}}: wake check",
+      "officerWorker": "Officer {{name}}: worker"
     },
     "editor": {
       "titleCreate": "New automation",
@@ -778,6 +781,12 @@
       "requiredMissing": "Name, expert, and prompt are required. Scheduled automations also need a valid cron expression.",
       "trigger": "Trigger",
       "schedule": "Schedule",
+      "onDemand": "On demand",
+      "connectors": "Connectors",
+      "defaultConnectors": "Use default connectors",
+      "model": "Model",
+      "expertDefault": "Use the expert’s model",
+      "onDemandNote": "No schedule. It runs when you choose Run now, or when another system starts it through the API.",
       "incomingLive": "Incoming live session",
       "liveConnectors": "Live connectors",
       "primaryConnector": "Primary connector",
@@ -792,7 +801,7 @@
     },
     "preview": {
       "timezoneNote": "Times are shown in {{tz}}. The orchestrator stores schedules in UTC and applies DST automatically.",
-      "invalid": "That cron expression isn't valid."
+      "invalid": "Enter a valid five-field cron expression."
     },
     "escapeHatch": {
       "title": "Need more than schedules?",
@@ -983,6 +992,8 @@
       "user": "Submitted by a person",
       "session": "Started from a session",
       "automation": "Automation",
+      "job": "Created by a job",
+      "wake_check": "Officer wake check",
       "telephony": "Phone call",
       "loop": "Loop",
       "officer": "Officer",
@@ -2182,6 +2193,43 @@
       "timeMinutesAgo": "{{n}}m ago",
       "timeHoursAgo": "{{n}}h ago"
     }
+  },
+  "projectOfficers": {
+    "memory": "Officer memory",
+    "shared": "Project members can read this file. Keep credentials and private details out of it.",
+    "unavailable": "Officer memory is unavailable. Check the project’s knowledge repository.",
+    "noNotes": "No saved lines yet.",
+    "words": "Words from an existing line (optional)",
+    "newLine": "New text",
+    "replace": "Replace line",
+    "add": "Add line",
+    "remove": "Remove matching line",
+    "stale": "Someone changed the file. Refresh it and review your edit.",
+    "saveFailed": "Could not save. Check that the words match one line and try again.",
+    "talk": "Talk",
+    "loading": "Loading officers…",
+    "retry": "Retry",
+    "title": "Officers",
+    "name": "Officer name",
+    "example": "night-shift",
+    "setup": "Set up officer",
+    "taken": "An officer already has this name.",
+    "defaults": "Use lowercase letters, digits and hyphens. The officer checks every 15 minutes and can start up to 48 worker jobs per day.",
+    "empty": "No officers in this project yet.",
+    "hold": "Hold",
+    "held": "On hold",
+    "release": "Release",
+    "wake": "Wake check",
+    "worker": "Worker",
+    "queued": "One run queued",
+    "woken": "Wake requested",
+    "noWake": "No wake needed",
+    "next": "Next check or run",
+    "last": "Last job",
+    "never": "No runs yet",
+    "missing": "Automation missing",
+    "failed": "The officer action failed. Try again.",
+    "loadFailed": "Could not load officers."
   },
   "projectDetail": {
     "loading": "Loading project...",
@@ -5795,6 +5843,9 @@
       "incident": "Incident",
       "officer_question": "Officer",
       "officer_runtime": "Officer runtime",
+      "officer_woken": "Officer started a job",
+      "officer_still_running": "Officer job still running",
+      "officer_failing": "Repeated officer job failures",
       "agent_message": "Agent message",
       "session_wake": "Session",
       "loop_event": "Loop",
@@ -5996,7 +6047,7 @@
       "button": "Legend",
       "title": "What the legion shows",
       "ring": "A ring: working, or waiting for you",
-      "officer": "The dot alone in a frame's first row is the project's officer.",
+      "officer": "Each officer has a dot at the top of the project’s frame.",
       "dots": "One dot is one job, automation or session. Click a dot to open it."
     },
     "summary": {
@@ -6012,6 +6063,7 @@
     },
     "card": {
       "officerOf": "Officer of {{project}}",
+      "namedOfficer": "{{name}}, officer of {{project}}",
       "meta": "{{kind}} · {{model}}"
     },
     "kind": {
@@ -6099,6 +6151,7 @@
         "scheduledBare": "scheduled",
         "listening": "listens for calls",
         "event": "waits for an event",
+        "on_demand": "runs on demand",
         "off": "switched off"
       },
       "session": {

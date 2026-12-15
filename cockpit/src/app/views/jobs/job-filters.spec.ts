@@ -53,6 +53,8 @@ describe('constants', () => {
       'user',
       'session',
       'automation',
+      'wake_check',
+      'job',
       'telephony',
       'loop',
       'officer',

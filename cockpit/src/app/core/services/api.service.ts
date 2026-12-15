@@ -3174,9 +3174,10 @@ export class ApiService {
     );
   }
 
-  getProjectJobs(id: string, status?: string, limit: number = 100): Observable<Job[]> {
+  getProjectJobs(id: string, status?: string, limit: number = 100, origins: readonly string[] = []): Observable<Job[]> {
     let params = new HttpParams().set('limit', limit.toString());
     if (status) params = params.set('status', status);
+    for (const origin of origins) params = params.append('origin', origin);
     return this.http.get<Job[]>(`${this.baseUrl}/projects/${id}/jobs`, { params }).pipe(
       catchError(() => of([])),
     );

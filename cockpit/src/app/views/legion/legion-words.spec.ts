@@ -212,7 +212,7 @@ describe('models', () => {
 
 describe('the hidden summary', () => {
   it('counts frames, units and the ringed ones', () => {
-    expect(legionSummary(READ, t)).toBe('Legion: 6 projects, 39 units, 15 working or waiting for you.');
+    expect(legionSummary(READ, t)).toBe('Legion: 6 projects, 40 units, 15 working or waiting for you.');
     const one = {...READ, projects_total: 1, totals: {...READ.totals, units: 1, working: 1, waiting: 0}};
     expect(legionSummary(one, t)).toBe('Legion: 1 project, 1 unit, 1 working or waiting for you.');
   });

@@ -29,6 +29,9 @@ export function computeCronSummary(
   let humanized: string;
   try {
     humanized = cronstrue.toString(expr, {use24HourTimeFormat: true});
+    if (expr.split(/\s+/).length !== 5) {
+      return {valid: false, humanized: '', nextRuns: [], error: null};
+    }
   } catch (err) {
     return {
       valid: false,

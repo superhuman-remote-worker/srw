@@ -50,6 +50,8 @@ import {AppCheckboxComponent} from '../../ui/checkbox';
 import {AppBadgeComponent} from '../../ui/badge';
 import {AppFormFieldComponent} from '../../ui/form-field';
 import {ProjectLoopComponent} from './project-loop.component';
+import {HUMAN_ORIGINS, KNOWN_JOB_ORIGINS} from '../jobs/job-filters';
+import {ProjectOfficersComponent} from './project-officers.component';
 import {ProjectOfficerComponent} from './project-officer.component';
 import {ProjectBacklogComponent} from './project-backlog.component';
 import {ExternalImageDirective} from '../../ui/external-image';
@@ -117,7 +119,7 @@ export interface ConnectorGroup {
   rows: ProjectDatasource[];
 }
 
-type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'experts' | 'members' | 'loop' | 'centurion' | 'settings';
+type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'experts' | 'members' | 'loop' | 'officers' | 'centurion' | 'settings';
 
 @Component({
   selector: 'app-project-detail-page',
@@ -143,6 +145,7 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
     ExternalImageDirective,
     ProjectLoopComponent,
     ProjectOfficerComponent,
+    ProjectOfficersComponent,
     ProjectBacklogComponent,
   ],
   template: `
@@ -314,6 +317,16 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
                   {{ 'projectDetail.jobs.new' | transloco }}
                 </app-button>
               </div>
+              <details class="origin-filter">
+                <summary>{{ 'jobs.filter.originLabel' | transloco }}</summary>
+                <p>{{ 'jobs.filter.originHint' | transloco }}</p>
+                <div>
+                  @for (origin of jobOrigins; track origin) {
+                    <app-checkbox size="sm" [checked]="selectedOrigins().includes(origin)"
+                      (changed)="toggleJobOrigin(origin)">{{ 'jobs.origin.' + origin | transloco }}</app-checkbox>
+                  }
+                </div>
+              </details>
               @if (jobs().length === 0) {
                 <div class="empty-inline">{{ 'projectDetail.jobs.empty' | transloco }}</div>
               } @else {
@@ -1161,6 +1174,10 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
             <app-project-backlog [projectId]="project()?.id ?? ''" />
           }
 
+          @if (activeTab() === 'officers') {
+            <app-project-officers [projectId]="proj.id" />
+          }
+
           @if (activeTab() === 'centurion' && canRunUnattendedOperations()) {
             <app-project-officer
               [projectId]="project()?.id ?? ''"
@@ -1730,6 +1747,9 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
     }
 
     /* Tables */
+    .origin-filter { margin-block: 0.75rem; }
+    .origin-filter summary { cursor: pointer; }
+    .origin-filter div { display: flex; flex-wrap: wrap; gap: 1rem; }
     .table-section { display: flex; flex-direction: column; gap: 12px; }
     .desc-cell { max-width: 250px; }
     .url-cell { max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -2918,6 +2938,7 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
     { id: 'experts', labelKey: 'projectDetail.tabs.experts' },
     { id: 'members', labelKey: 'projectDetail.tabs.members' },
     { id: 'loop', labelKey: 'projectDetail.tabs.loop' },
+    { id: 'officers', labelKey: 'projectOfficers.title' },
     { id: 'centurion', labelKey: 'projectDetail.tabs.centurion' },
     { id: 'settings', labelKey: 'projectDetail.tabs.settings' },
   ];
@@ -2953,6 +2974,7 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
       });
     this.route.paramMap.subscribe((params) => {
       this.projectId = params.get('id') ?? '';
+      if (this.route.snapshot?.queryParamMap?.get('tab') === 'officers') this.activeTab.set('officers');
       if (this.projectId) this.loadAll();
     });
     this.api.getUsers().subscribe((users) => this.allUsers.set(users));
@@ -3003,8 +3025,21 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
     this.api.ensureProjectRepoAccess(this.projectId).subscribe();
   }
 
+  readonly jobOrigins = KNOWN_JOB_ORIGINS;
+  readonly selectedOrigins = signal<readonly string[]>(HUMAN_ORIGINS);
+  private jobsRequest = 0;
+
+  toggleJobOrigin(origin: string): void {
+    this.selectedOrigins.update(selected => selected.includes(origin)
+      ? selected.filter(value => value !== origin) : [...selected, origin]);
+    this.loadJobs();
+  }
+
   loadJobs(): void {
-    this.api.getProjectJobs(this.projectId).subscribe((j) => this.jobs.set(j));
+    const request = ++this.jobsRequest;
+    this.api.getProjectJobs(this.projectId, undefined, 100, this.selectedOrigins()).subscribe(j => {
+      if (request === this.jobsRequest) this.jobs.set(j);
+    });
   }
 
   loadRepos(): void {

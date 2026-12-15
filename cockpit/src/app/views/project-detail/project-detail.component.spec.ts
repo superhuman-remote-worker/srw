@@ -1737,3 +1737,11 @@ describe('ProjectDetailPageComponent connectors tab', () => {
     expect(en.projectDetail.datasources.accessEnforcedBy).toBe('How SRW limits it:');
   });
 });
+
+it('filters project jobs at the server so wake checks cannot fill the first page', () => {
+  const {component, api} = createComponent();
+  component.loadJobs();
+  expect(api.getProjectJobs).toHaveBeenLastCalledWith('project-a', undefined, 100, ['user', 'session']);
+  component.toggleJobOrigin('wake_check');
+  expect(api.getProjectJobs).toHaveBeenLastCalledWith('project-a', undefined, 100, ['user', 'session', 'wake_check']);
+});
