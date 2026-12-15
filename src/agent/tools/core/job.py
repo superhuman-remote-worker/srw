@@ -18,6 +18,7 @@ knowledge-base/knowledge/issues/job_finalization_decisions_held_only_in_process_
    phase and freezes the job
 """
 
+import inspect
 import json
 import logging
 import uuid as _uuid
@@ -560,6 +561,9 @@ def create_job_tools(context: ToolContext) -> List[Any]:
             summary, deliverables, confidence, notes, evidence, tool_call_id
         )
 
+    # Python 3.12 retains docstring indentation that 3.13 strips. Keep
+    # Args and Returns aligned before inserting any declared outcome.
+    job_complete.description = inspect.cleandoc(job_complete.description)
     outcomes = declared_outcomes(getattr(context, "config", None))
     if outcomes:
         job_complete = _job_complete_with_outcome(job_complete, _complete, outcomes)
