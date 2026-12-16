@@ -534,3 +534,17 @@ def test_memory_row_checks_an_independent_answer_and_cleans_up(tmp_path, local, 
     assert ("POST", "/api/datasources") not in run.calls
     assert ("DELETE", "/api/projects/project-1") in run.calls
     assert gate.refusal(_args("--rows", "S,M"))
+
+
+def test_mail_replay_is_isolated_and_opt_in(no_cluster):
+    assert "T" not in gate.DEFAULT_ROWS
+    assert gate.refusal(_args("--rows", "T")) is None
+    for extra in (
+        ["--keep"],
+        ["--run-id", "ofg-00000000"],
+        ["--model", "other"],
+        ["--worker-expert", "other"],
+        ["--context", "main"],
+    ):
+        assert gate.refusal(_args("--rows", "T", *extra))
+    assert gate.refusal(_args("--rows", "S,T"))
