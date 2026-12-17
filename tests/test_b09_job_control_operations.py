@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from fastapi import HTTPException
 
+from orchestrator.database.postgres import JobCheckpointPruneNotReady
 from orchestrator.schemas.job_runtime import JobStartRequest
 from orchestrator.services import job_control_delivery as job_control_delivery_module
 from orchestrator.services import (
@@ -593,6 +594,57 @@ async def test_delete_answers_503_when_the_retry_fails_too():
 
     assert raised.value.status_code == 503
     assert cleanup.await_count == 2
+    store.delete_job.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_delete_answers_checkpoint_cleanup_incomplete_without_retrying_retirement():
+    # The workspace already reads deleted, so a wait would answer at once and
+    # run the whole retirement again, with a second strict checkpoint prune.
+    store = _delete_store(_job_row("completed", "deleted"))
+    store.delete_checkpoint_thread = AsyncMock(
+        side_effect=JobCheckpointPruneNotReady(
+            "checkpoint prune is still running; retry"
+        )
+    )
+    operations = _fast_wait(_controls(store))
+    operations._wait_for_completion_teardown = AsyncMock(return_value=True)
+
+    with pytest.raises(HTTPException) as raised:
+        await operations.delete(_JOB_ID, caller=_OWNER, job=_DELETE_JOB)
+
+    assert raised.value.status_code == 503
+    assert raised.value.detail == "Job checkpoint cleanup is incomplete; retry deletion"
+    store.delete_checkpoint_thread.assert_awaited_once_with(_JOB_ID, strict=True)
+    operations._wait_for_completion_teardown.assert_not_awaited()
+    store.delete_job.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_delete_retry_answers_checkpoint_cleanup_incomplete():
+    # The first retirement fails on the workspace; the retry after the
+    # teardown settled reaches the strict prune, which is not done yet.
+    store = _delete_store(_job_row("completed", "deleted"))
+    store.delete_checkpoint_thread = AsyncMock(
+        side_effect=JobCheckpointPruneNotReady(
+            "checkpoint prune is still running; retry"
+        )
+    )
+    cleanup = AsyncMock(
+        side_effect=[
+            RuntimeError("Kubernetes workspace exact teardown is incomplete"),
+            None,
+        ]
+    )
+    operations = _fast_wait(_controls(store, archive_and_cleanup_workspace=cleanup))
+
+    with pytest.raises(HTTPException) as raised:
+        await operations.delete(_JOB_ID, caller=_OWNER, job=_DELETE_JOB)
+
+    assert raised.value.status_code == 503
+    assert raised.value.detail == "Job checkpoint cleanup is incomplete; retry deletion"
+    assert cleanup.await_count == 2
+    store.delete_checkpoint_thread.assert_awaited_once_with(_JOB_ID, strict=True)
     store.delete_job.assert_not_awaited()
 
 

@@ -482,6 +482,8 @@ class JobControlOperations:
 
             try:
                 await retire_workspace_authority()
+            except JobCheckpointPruneNotReady:
+                raise
             except Exception as exc:
                 # A Delete that lands while the job's own completion teardown
                 # is deleting the workspace Pod finds it Terminating, without
@@ -506,6 +508,8 @@ class JobControlOperations:
                 )
                 try:
                     await retire_workspace_authority()
+                except JobCheckpointPruneNotReady:
+                    raise
                 except Exception as retry_exc:
                     d.logger.warning(
                         "Workspace cleanup is incomplete for job %s: %s",
