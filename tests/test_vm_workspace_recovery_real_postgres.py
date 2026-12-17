@@ -17,6 +17,7 @@ from uuid import UUID, uuid4
 import asyncpg
 import pytest
 import pytest_asyncio
+from langgraph.checkpoint.postgres.base import BasePostgresSaver
 from testcontainers.community.postgres import PostgresContainer
 
 import shared.worker_queue as worker_queue
@@ -103,7 +104,8 @@ def pg_dsn():
         yield dsn
         return
     try:
-        with PostgresContainer("postgres:15") as postgres:
+        image = os.getenv("VM_RECOVERY_TEST_PG_IMAGE", "postgres:15")
+        with PostgresContainer(image) as postgres:
             yield postgres.get_connection_url().replace(
                 "postgresql+psycopg2", "postgresql"
             )
@@ -233,48 +235,77 @@ async def insert_cleanup_owner_job(app_pg) -> UUID:
     return job_id
 
 
-async def prepare_checkpoint_rows(
-    app_pg, job_id: UUID, *, checkpoint_count: int
-) -> None:
-    """Create the minimal LangGraph tables needed by checkpoint-prune races."""
+async def ensure_langgraph_checkpoint_schema(app_pg) -> None:
+    """Create LangGraph's own checkpoint tables, as the saver's ``setup()`` does.
 
+    Each migration runs as its own statement outside a transaction, because
+    the index migrations use ``CREATE INDEX CONCURRENTLY``.
+    """
+
+    migrations = BasePostgresSaver.MIGRATIONS
     async with app_pg.acquire() as conn:
-        await conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS checkpoints (
-                thread_id text NOT NULL,
-                checkpoint_ns text NOT NULL DEFAULT '',
-                checkpoint_id text NOT NULL,
-                PRIMARY KEY (thread_id, checkpoint_ns, checkpoint_id)
-            );
-            CREATE TABLE IF NOT EXISTS checkpoint_writes (
-                thread_id text NOT NULL,
-                checkpoint_ns text NOT NULL DEFAULT '',
-                checkpoint_id text NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS checkpoint_blobs (
-                thread_id text NOT NULL,
-                checkpoint_ns text NOT NULL DEFAULT '',
-                channel text NOT NULL,
-                version text NOT NULL
-            );
-            TRUNCATE checkpoint_writes, checkpoint_blobs, checkpoints;
-            """
+        for migration in migrations:
+            await conn.execute(migration)
+        await conn.executemany(
+            "INSERT INTO checkpoint_migrations (v) VALUES ($1) ON CONFLICT DO NOTHING",
+            [(version,) for version in range(len(migrations))],
+        )
+
+
+async def prepare_checkpoint_rows(
+    app_pg,
+    job_id: UUID,
+    *,
+    checkpoint_count: int,
+    blob_bytes: int = 16,
+    channels: tuple[str, ...] = ("state",),
+    truncate: bool = True,
+) -> None:
+    """Write checkpoint rows with LangGraph's columns into its own tables.
+
+    Checkpoint ``i`` gets one checkpoint row, one write row and one blob row
+    per channel, all at version ``f"{i:04d}"``. A saver cannot load these
+    rows: its ``aget_tuple`` needs the full checkpoint body.
+    """
+
+    await ensure_langgraph_checkpoint_schema(app_pg)
+    thread_id = str(job_id)
+    versions = [f"{index:04d}" for index in range(1, checkpoint_count + 1)]
+    async with app_pg.acquire() as conn:
+        if truncate:
+            await conn.execute(
+                "TRUNCATE checkpoint_writes, checkpoint_blobs, checkpoints"
+            )
+        await conn.executemany(
+            "INSERT INTO checkpoints "
+            "(thread_id, checkpoint_ns, checkpoint_id, type, checkpoint, metadata) "
+            "VALUES ($1, '', $2, 'json', $3::jsonb, '{}')",
+            [
+                (
+                    thread_id,
+                    version,
+                    json.dumps(
+                        {"channel_versions": {channel: version for channel in channels}}
+                    ),
+                )
+                for version in versions
+            ],
         )
         await conn.executemany(
-            "INSERT INTO checkpoints (thread_id,checkpoint_ns,checkpoint_id) "
-            "VALUES ($1,'',$2)",
-            [(str(job_id), f"{index:04d}") for index in range(1, checkpoint_count + 1)],
-        )
-        await conn.executemany(
-            "INSERT INTO checkpoint_writes (thread_id,checkpoint_ns,checkpoint_id) "
-            "VALUES ($1,'',$2)",
-            [(str(job_id), f"{index:04d}") for index in range(1, checkpoint_count + 1)],
+            "INSERT INTO checkpoint_writes "
+            "(thread_id, checkpoint_ns, checkpoint_id, task_id, idx, channel, type, "
+            "blob) VALUES ($1, '', $2, 't', 0, 'state', 'msgpack', $3)",
+            [(thread_id, version, b"\x00") for version in versions],
         )
         await conn.executemany(
             "INSERT INTO checkpoint_blobs "
-            "(thread_id,checkpoint_ns,channel,version) VALUES ($1,'','state',$2)",
-            [(str(job_id), f"{index:04d}") for index in range(1, checkpoint_count + 1)],
+            "(thread_id, checkpoint_ns, channel, version, type, blob) "
+            "VALUES ($1, '', $2, $3, 'msgpack', $4)",
+            [
+                (thread_id, channel, version, os.urandom(blob_bytes))
+                for version in versions
+                for channel in channels
+            ],
         )
 
 
