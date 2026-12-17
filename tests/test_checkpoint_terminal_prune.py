@@ -233,6 +233,33 @@ class TestSteps:
         assert sum(slept) <= 1.0
 
     @pytest.mark.asyncio
+    async def test_strict_timeout_out_of_retries_answers_not_ready(
+        self, monkeypatch, caplog
+    ):
+        calls = _install_steps(
+            monkeypatch,
+            *[QueryCanceledError("canceling statement due to statement timeout")] * 10,
+        )
+        _strict_env(monkeypatch)
+        db = _db(monkeypatch, _conn_with_rows(3))
+
+        with caplog.at_level(logging.WARNING):
+            with pytest.raises(
+                JobCheckpointPruneNotReady,
+                match="checkpoint prune is still running; retry",
+            ):
+                await db.delete_checkpoint_thread("thread-1", strict=True)
+
+        # The first attempt and its three retries, each with half the cap.
+        assert len(calls) == 4
+        assert [call.byte_cap for call in calls] == [
+            checkpoint_prune_steps.DEFAULT_BATCH_BYTES >> shift for shift in range(4)
+        ]
+        messages = [r.getMessage() for r in caplog.records]
+        assert sum("a step timed out for thread" in m for m in messages) == 3
+        assert not any("authority lost" in m for m in messages)
+
+    @pytest.mark.asyncio
     async def test_non_strict_timeout_is_not_retried(self, monkeypatch, caplog):
         calls = _install_steps(
             monkeypatch,

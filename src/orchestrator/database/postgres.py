@@ -10313,8 +10313,10 @@ class PostgresDB:
         WAL archive is behind (never before a strict caller's first step) and
         sleeps after each step to keep to the pacer's rate, never past
         ``pace_deadline`` (``deadline`` when it is ``None``). A strict caller
-        raises on failure and does not sleep after the step that drains the
-        thread. Only ``Exception`` is caught, so cancellation propagates.
+        raises on failure, except a step timeout that is not retried, which
+        returns ``"timeouts"`` as for everyone else; it does not sleep after the
+        step that drains the thread. Only ``Exception`` is caught, so
+        cancellation propagates.
 
         With ``require_terminal_status`` the job must have ended
         (:meth:`_thread_job_status_prunes`) before each step, and the step's
@@ -10484,6 +10486,10 @@ class PostgresDB:
                     retrying = True
                     continue
                 if strict:
+                    # A timeout out of retries leaves its admission open for
+                    # the next call to replay; the caller answers "retry".
+                    if timed_out:
+                        return _outcome(stopped_on="timeouts")
                     raise
                 logger.warning(
                     "%s: authority lost for %s (%s: %s)",
