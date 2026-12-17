@@ -194,14 +194,15 @@ async def test_delete_mode_removes_the_thread(app_pg):
 
 @pytest.mark.asyncio
 async def test_server_side_timeout_is_a_prune_timeout(app_pg, monkeypatch):
-    monkeypatch.setattr(steps, "STEP_STATEMENT_TIMEOUT", "200ms")
+    # Keep 1 of 4: the blob batch deletes 3 rows, 3 x 0.3 s > 0.5 s.
+    monkeypatch.setattr(steps, "STEP_STATEMENT_TIMEOUT", "500ms")
     job_id = uuid4()
     await prepare_checkpoint_rows(app_pg, job_id, checkpoint_count=4)
     async with app_pg.acquire() as conn:
         await conn.execute(
             "CREATE OR REPLACE FUNCTION slow_checkpoint_blob_delete() "
             "RETURNS trigger LANGUAGE plpgsql AS "
-            "$$ BEGIN PERFORM pg_sleep(0.15); RETURN OLD; END $$"
+            "$$ BEGIN PERFORM pg_sleep(0.3); RETURN OLD; END $$"
         )
         await conn.execute(
             "CREATE TRIGGER slow_checkpoint_blob_delete "
@@ -482,7 +483,9 @@ async def test_recovery_hold_between_steps_refuses_the_next_step(app_pg, monkeyp
 @pytest.mark.asyncio
 async def test_step_timeout_halves_and_finishes(app_pg, monkeypatch, caplog):
     monkeypatch.setenv("CHECKPOINTER_BACKEND", "postgres")
-    monkeypatch.setattr(steps, "STEP_STATEMENT_TIMEOUT", "200ms")
+    # The first attempt's 128 KiB cap takes 2 of the 64 KiB blobs,
+    # 2 x 0.3 s > 0.5 s; halved to 64 KiB it takes 1, 0.3 s < 0.5 s.
+    monkeypatch.setattr(steps, "STEP_STATEMENT_TIMEOUT", "500ms")
     job_id, _ = await insert_leased_job(app_pg)
     await prepare_checkpoint_rows(
         app_pg, job_id, checkpoint_count=4, blob_bytes=_PASS_BLOB_BYTES
@@ -492,7 +495,7 @@ async def test_step_timeout_halves_and_finishes(app_pg, monkeypatch, caplog):
         await conn.execute(
             "CREATE OR REPLACE FUNCTION slow_checkpoint_blob_delete() "
             "RETURNS trigger LANGUAGE plpgsql AS "
-            "$$ BEGIN PERFORM pg_sleep(0.15); RETURN OLD; END $$"
+            "$$ BEGIN PERFORM pg_sleep(0.3); RETURN OLD; END $$"
         )
         await conn.execute(
             "CREATE TRIGGER slow_checkpoint_blob_delete "

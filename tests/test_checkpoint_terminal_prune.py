@@ -208,6 +208,34 @@ class TestSteps:
         env.archive.assert_not_awaited()
 
     @pytest.mark.asyncio
+    async def test_strict_archive_stop_after_the_first_step_answers_not_ready(
+        self, monkeypatch, caplog
+    ):
+        monkeypatch.setattr(postgres_module, "_STRICT_CHECKPOINT_PRUNE_BUDGET_S", 0.5)
+        calls = _install_steps(monkeypatch, _step(drained=False), _step(drained=True))
+        env = _strict_env(
+            monkeypatch,
+            archive=AsyncMock(return_value=_BLOCKED_ARCHIVE),
+            sleep=asyncio.sleep,
+        )
+        db = _db(monkeypatch, _conn_with_rows(3))
+
+        with caplog.at_level(logging.WARNING):
+            with pytest.raises(
+                JobCheckpointPruneNotReady,
+                match="checkpoint prune is still running; retry",
+            ):
+                await db.delete_checkpoint_thread("thread-1", strict=True)
+
+        # The first step never waits; before the second, the blocked archive
+        # holds the prune until its budget is spent.
+        assert len(calls) == 1
+        assert env.archive.await_count >= 2
+        env.pacers[0].wait.assert_awaited()
+        messages = [r.getMessage() for r in caplog.records]
+        assert sum("waits, the WAL archive is" in m for m in messages) == 1
+
+    @pytest.mark.asyncio
     async def test_strict_never_sleeps_after_the_drained_step(self, monkeypatch):
         _install_steps(monkeypatch, _step(drained=False), _step(drained=True))
         env = _strict_env(monkeypatch)
