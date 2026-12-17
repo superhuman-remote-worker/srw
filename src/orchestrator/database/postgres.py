@@ -22,6 +22,7 @@ import logging
 import math
 import os
 import re
+import time
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass
@@ -120,6 +121,11 @@ from orchestrator.database.container_startup_stage import (
 from orchestrator.database.job_end_snapshot_hold import (
     JobEndCleanupHoldWrite,
     job_end_snapshot_hold_sql,
+)
+from orchestrator.database import checkpoint_prune_steps
+from orchestrator.database.checkpoint_prune_steps import (
+    CheckpointPrunePacer,
+    CheckpointPruneStep,
 )
 
 from orchestrator.services.container_idle_settings import (
@@ -421,6 +427,41 @@ class _CheckpointPruneAuthority:
 class _CheckpointPruneResult:
     deleted: int
     boundary_complete: bool
+    step: CheckpointPruneStep | None = None
+    job_not_ended: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class CheckpointThreadPrune:
+    """What the step loop did to one checkpoint thread.
+
+    ``seconds`` is the wall time of the loop, pacing included; ``steps``
+    counts the steps that committed. ``stopped_on`` is ``None`` (drained or
+    refused), ``"budget"``, ``"timeouts"``, ``"error"``, ``"no_progress"``,
+    ``"status"`` or ``"archive"``. ``prunable_bytes`` comes from the first
+    step.
+    """
+
+    deleted: int
+    blob_bytes: int
+    steps: int
+    seconds: float
+    drained: bool
+    refused: bool
+    stopped_on: str | None
+    prunable_bytes: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class CheckpointRetentionPass:
+    """What one keep-last retention pass did, per thread and in total."""
+
+    deleted: int
+    threads: dict[str, CheckpointThreadPrune]
+    stale_open_admissions: int
+    oldest_open_admission: datetime | None
+    wal_rate_bytes_s: float
+    held_by_other_cleanup: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -10317,32 +10358,286 @@ class PostgresDB:
             drained=not bool(remains),
         )
 
-    async def prune_checkpoints_keep_last(self, keep_n: int) -> int:
-        """Keep only the newest ``keep_n`` checkpoints per (thread_id, checkpoint_ns)
-        across ALL threads, deleting older rows — the *in-flight* defense that
-        bounds a long-running job's checkpoint storage **while it runs**. The
-        terminal prune (:meth:`delete_checkpoint_thread`) only fires once a job
-        ends, so a job that runs for hours fills the checkpointer's PVC before it
-        is ever pruned; this method, run periodically, caps every live thread.
+    async def _prune_checkpoint_thread_steps(
+        self,
+        thread_id: str,
+        *,
+        keep_n: int,
+        source: str,
+        intent: Mapping[str, Any],
+        strict: bool,
+        resume_retention_generation: bool,
+        deadline: float | None,
+        max_steps: int | None,
+        batch_bytes: int,
+        pacer: CheckpointPrunePacer | None,
+        require_terminal_status: bool = False,
+        pace_deadline: float | None = None,
+    ) -> CheckpointThreadPrune:
+        """Prune one checkpoint thread in short steps, one cleanup admission each.
 
-        Safe because resume needs only the *latest* checkpoint, and LangGraph
-        writes ≤1 version per channel per super-step, so keeping the newest
-        ``keep_n`` versions per (thread, ns, channel) exactly covers the newest
-        ``keep_n`` checkpoints (no dangling blob refs). No-op unless
-        ``CHECKPOINTER_BACKEND=postgres``. Non-fatal and table-existence tolerant.
-        NOTE: like a plain DELETE this frees pages for reuse but does not shrink
-        the PVC — a full reclaim still needs ``VACUUM FULL``.
+        Each step takes its admission through
+        :meth:`_acquire_checkpoint_prune_authority`, runs one
+        ``checkpoint_prune_steps.run_checkpoint_prune_step`` in the owner-locked
+        transaction of :meth:`_run_checkpoint_prune_under_authority` (which
+        completes the admission), and verifies the completion. No admission is
+        held open across two transactions: one that a timed-out step left open
+        is replayed by the next acquisition, with half the byte cap.
 
-        Returns the number of rows deleted.
+        ``keep_n == 0`` deletes the whole thread. ``deadline`` and
+        ``pace_deadline`` are ``time.monotonic()`` values; ``max_steps`` counts
+        attempts, timeouts included. With a ``pacer`` the loop waits while the
+        WAL archive is behind (never before a strict caller's first step) and
+        sleeps after each step to keep to the pacer's rate, never past
+        ``pace_deadline`` (``deadline`` when it is ``None``). A strict caller
+        raises on failure and does not sleep after the step that drains the
+        thread. Only ``Exception`` is caught, so cancellation propagates.
         """
+
+        started = time.monotonic()
+        if pace_deadline is None:
+            pace_deadline = deadline
+        cap = max(1, int(batch_bytes))
+        attempts = 0
+        retries_in_a_row = 0
+        retrying = False
+        archive_warned = False
+        deleted = 0
+        blob_bytes = 0
+        steps = 0
+        prunable_bytes: int | None = None
+
+        def _outcome(
+            *,
+            drained: bool = False,
+            refused: bool = False,
+            stopped_on: str | None = None,
+        ) -> CheckpointThreadPrune:
+            return CheckpointThreadPrune(
+                deleted=deleted,
+                blob_bytes=blob_bytes,
+                steps=steps,
+                seconds=time.monotonic() - started,
+                drained=drained,
+                refused=refused,
+                stopped_on=stopped_on,
+                prunable_bytes=prunable_bytes,
+            )
+
+        def _passed(limit: float | None) -> bool:
+            return limit is not None and time.monotonic() >= limit
+
+        while True:
+            # The archive back-off runs before a paced step, but not before
+            # the retry of a timed-out step, nor before a strict caller's
+            # first step. The readers swallow errors without a savepoint, so
+            # each runs on its own pool connection, outside any transaction.
+            if pacer is not None and not retrying and not (strict and attempts == 0):
+                async with self.acquire() as conn:
+                    archive = await checkpoint_prune_steps.read_archive_state(conn)
+                while archive is not None and archive.blocks_prune:
+                    if _passed(deadline):
+                        return _outcome(stopped_on="archive")
+                    if not archive_warned:
+                        archive_warned = True
+                        logger.warning(
+                            "checkpoint prune: thread %s waits, the WAL archive is "
+                            "%d bytes behind%s",
+                            thread_id,
+                            archive.backlog_bytes,
+                            " and its last upload failed" if archive.failing else "",
+                        )
+                    wait_s = checkpoint_prune_steps.ARCHIVE_WAIT_SLICE_S
+                    if deadline is not None:
+                        wait_s = min(wait_s, deadline - time.monotonic())
+                    await pacer.wait(wait_s)
+                    async with self.acquire() as conn:
+                        archive = await checkpoint_prune_steps.read_archive_state(conn)
+            retrying = False
+
+            if require_terminal_status and not await self._thread_job_status_prunes(
+                thread_id
+            ):
+                return _outcome(stopped_on="status")
+
+            authority = await self._acquire_checkpoint_prune_authority(
+                thread_id,
+                source=source,
+                intent=intent,
+                strict=strict,
+                resume_retention_generation=resume_retention_generation,
+            )
+            if not authority.allowed:
+                return _outcome(refused=True)
+            # A replayed admission of an earlier keep-last generation is
+            # completed with its own keep first.
+            step_keep = 0 if keep_n == 0 else (authority.retention_keep_n or keep_n)
+
+            step_started = time.monotonic()
+            wal_start: str | None = None
+            if pacer is not None:
+                async with self.acquire() as conn:
+                    wal_start = await checkpoint_prune_steps.read_wal_insert_lsn(conn)
+
+            attempts += 1
+            step_cap = cap
+
+            async def _step(conn: Any) -> _CheckpointPruneResult:
+                step = await checkpoint_prune_steps.run_checkpoint_prune_step(
+                    conn, thread_id, keep_n=step_keep, byte_cap=step_cap
+                )
+                return _CheckpointPruneResult(
+                    deleted=step.deleted, boundary_complete=True, step=step
+                )
+
+            try:
+                result = await self._run_checkpoint_prune_under_authority(
+                    authority, thread_id, _step
+                )
+            except Exception as exc:
+                timed_out = checkpoint_prune_steps.is_prune_timeout(exc)
+                if (
+                    timed_out
+                    and retries_in_a_row < 3
+                    and (max_steps is None or attempts < max_steps)
+                    and not _passed(deadline)
+                ):
+                    retries_in_a_row += 1
+                    cap = max(1, step_cap // 2)
+                    logger.warning(
+                        "checkpoint prune: a step timed out for thread %s (cap %d "
+                        "bytes; admission %s stays open and is replayed with %d "
+                        "bytes)",
+                        thread_id,
+                        step_cap,
+                        authority.admission_id,
+                        cap,
+                    )
+                    retrying = True
+                    continue
+                if strict:
+                    raise
+                logger.warning(
+                    "prune_checkpoints_keep_last: authority lost for %s (%s: %s)",
+                    thread_id,
+                    type(exc).__name__,
+                    exc,
+                )
+                return _outcome(stopped_on="timeouts" if timed_out else "error")
+            retries_in_a_row = 0
+
+            try:
+                await self._complete_checkpoint_prune_authority(
+                    authority,
+                    boundary_complete=result.boundary_complete,
+                )
+            except Exception as exc:
+                if strict:
+                    raise
+                logger.warning(
+                    "prune_checkpoints_keep_last: cleanup completion verification "
+                    "failed for %s (%s: %s)",
+                    thread_id,
+                    type(exc).__name__,
+                    exc,
+                )
+
+            if result.job_not_ended:
+                return _outcome(stopped_on="status")
+            step = result.step
+            if step is None:
+                # The admission was already completed: nothing ran.
+                return _outcome(stopped_on="no_progress")
+
+            steps += 1
+            deleted += step.deleted
+            blob_bytes += step.blob_bytes
+            if prunable_bytes is None:
+                prunable_bytes = step.prunable_bytes
+
+            drained = step.drained and step_keep == keep_n
+            if drained and strict:
+                return _outcome(drained=True)
+
+            if pacer is not None:
+                written: int | None = None
+                if wal_start is not None:
+                    async with self.acquire() as conn:
+                        written = await checkpoint_prune_steps.wal_bytes_since(
+                            conn, wal_start
+                        )
+                if written is None:
+                    written = step.blob_bytes
+                await pacer.after_step(
+                    written,
+                    time.monotonic() - step_started,
+                    max_sleep_s=(
+                        None
+                        if pace_deadline is None
+                        else pace_deadline - time.monotonic()
+                    ),
+                )
+            if drained:
+                return _outcome(drained=True)
+
+            if step.deleted == 0 and step_keep == keep_n:
+                return _outcome(stopped_on="no_progress")
+            if (max_steps is not None and attempts >= max_steps) or _passed(deadline):
+                return _outcome(stopped_on="budget")
+
+    async def run_checkpoint_retention_pass(
+        self,
+        keep_n: int,
+        *,
+        batch_bytes: int | None = None,
+        pass_budget_s: float = 300.0,
+        wal_rate_bytes_s: float | None = None,
+        stale_admission_after_s: float = 600.0,
+        keep_going: Callable[[], bool] | None = None,
+    ) -> CheckpointRetentionPass:
+        """Run one keep-last retention pass over every candidate thread.
+
+        Each thread is pruned by :meth:`_prune_checkpoint_thread_steps` in
+        steps of at most ``batch_bytes`` stored blob bytes
+        (``checkpoint_prune_steps.DEFAULT_BATCH_BYTES`` when ``None``). The
+        sorted threads share ``pass_budget_s`` in fair slices: each gets the
+        time left divided by the threads left, and always one attempt. One
+        pacer paces the whole pass at ``wal_rate_bytes_s`` when it is
+        positive, else at ``WAL_RATE_SHARE`` of the server's checkpoint WAL
+        ceiling, else at ``FALLBACK_WAL_RATE_BYTES_S``; no sleep runs past the
+        pass deadline. Once a thread stops on the WAL archive, the remaining
+        threads are recorded as stopped on it, without a step. ``keep_going``
+        is asked before each thread; when it answers false the pass stops and
+        leaves the rest to the next pass.
+
+        The pass also counts the checkpoint cleanup admissions open for longer
+        than ``stale_admission_after_s``. A refused or gated pass reports a
+        rate of ``0.0``.
+        """
+
         if keep_n < 1:
             # keep_n<1 would delete the latest checkpoint (the resume state). Refuse.
             logger.warning(
                 "prune_checkpoints_keep_last: refusing keep_n=%s (<1)", keep_n
             )
-            return 0
+            return CheckpointRetentionPass(
+                deleted=0,
+                threads={},
+                stale_open_admissions=0,
+                oldest_open_admission=None,
+                wal_rate_bytes_s=0.0,
+            )
         if os.getenv("CHECKPOINTER_BACKEND", "sqlite").strip().lower() != "postgres":
-            return 0
+            return CheckpointRetentionPass(
+                deleted=0,
+                threads={},
+                stale_open_admissions=0,
+                oldest_open_admission=None,
+                wal_rate_bytes_s=0.0,
+            )
+        pass_deadline = time.monotonic() + pass_budget_s
+        if batch_bytes is None:
+            batch_bytes = checkpoint_prune_steps.DEFAULT_BATCH_BYTES
         candidate_queries = (
             (
                 "SELECT thread_id FROM checkpoints "
@@ -10350,11 +10645,17 @@ class PostgresDB:
                 (keep_n,),
             ),
             (
+                # A write ahead of the oldest kept checkpoint may belong to a
+                # checkpoint that has not committed yet; the step keeps it, so
+                # it must not make the thread a candidate on every pass.
                 "SELECT DISTINCT cw.thread_id FROM checkpoint_writes cw "
                 "WHERE NOT EXISTS ("
                 " SELECT 1 FROM checkpoints c WHERE c.thread_id = cw.thread_id"
                 " AND c.checkpoint_ns = cw.checkpoint_ns"
-                " AND c.checkpoint_id = cw.checkpoint_id)",
+                " AND c.checkpoint_id = cw.checkpoint_id)"
+                " AND cw.checkpoint_id < (SELECT min(k.checkpoint_id)"
+                " FROM checkpoints k WHERE k.thread_id = cw.thread_id"
+                " AND k.checkpoint_ns = cw.checkpoint_ns)",
                 (),
             ),
             (
@@ -10364,6 +10665,9 @@ class PostgresDB:
             ),
         )
         candidate_threads: set[str] = set()
+        stale_open_admissions = 0
+        oldest_open_admission: datetime | None = None
+        ceiling: float | None = None
         async with self.acquire() as conn:
             for sql, params in candidate_queries:
                 try:
@@ -10386,114 +10690,100 @@ class PostgresDB:
                     parsed = _parse_checkpoint_retention_source(admission["source"])
                     if parsed is not None:
                         candidate_threads.add(parsed[0])
+                stale = await conn.fetchrow(
+                    "SELECT count(*) AS open_admissions, min(admitted_at) AS oldest "
+                    "FROM vm_workspace_cleanup_admissions "
+                    "WHERE completed_at IS NULL "
+                    "AND (source LIKE $2 OR source = 'terminal_checkpoint_prune') "
+                    "AND admitted_at < clock_timestamp() - make_interval(secs => $1)",
+                    float(stale_admission_after_s),
+                    _CHECKPOINT_RETENTION_SOURCE_PREFIX + "%",
+                )
+                if stale is not None:
+                    stale_open_admissions = int(stale["open_admissions"])
+                    oldest_open_admission = stale["oldest"]
             except Exception as exc:
                 logger.debug("checkpoint admission scan skipped (%s)", exc)
+            if wal_rate_bytes_s is None or not wal_rate_bytes_s > 0:
+                ceiling = await checkpoint_prune_steps.checkpoint_wal_rate_ceiling(conn)
 
-        total = 0
-        # Order matters within each owner transaction: prune `checkpoints`
-        # first, then the `checkpoint_writes` rows orphaned by that delete.
-        for thread_id in sorted(candidate_threads):
-            # Complete the prior policy before applying a new generation.
-            for _generation in range(2):
-                try:
-                    source = _checkpoint_retention_source(thread_id, keep_n)
-                except (ValueError, TypeError, AttributeError):
-                    source = "checkpoint_retention_prune"
-                authority = await self._acquire_checkpoint_prune_authority(
-                    thread_id,
-                    source=source,
-                    intent={"mode": "keep_last", "keep_n": keep_n},
-                    resume_retention_generation=True,
+        # The pacer divides by the rate, so it is always positive.
+        rate = 0.0
+        if wal_rate_bytes_s is not None and wal_rate_bytes_s > 0:
+            rate = float(wal_rate_bytes_s)
+        elif ceiling is not None:
+            rate = checkpoint_prune_steps.WAL_RATE_SHARE * ceiling
+        if not rate > 0:
+            rate = float(checkpoint_prune_steps.FALLBACK_WAL_RATE_BYTES_S)
+        pacer = CheckpointPrunePacer(rate)
+
+        threads: dict[str, CheckpointThreadPrune] = {}
+        ordered = sorted(candidate_threads)
+        archive_stopped = False
+        for index, thread_id in enumerate(ordered):
+            if archive_stopped:
+                threads[thread_id] = CheckpointThreadPrune(
+                    deleted=0,
+                    blob_bytes=0,
+                    steps=0,
+                    seconds=0.0,
+                    drained=False,
+                    refused=False,
+                    stopped_on="archive",
+                    prunable_bytes=None,
                 )
-                if not authority.allowed:
-                    break
-                generation_keep_n = authority.retention_keep_n or keep_n
+                continue
+            if keep_going is not None and not keep_going():
+                break
+            now = time.monotonic()
+            deadline = now + (pass_deadline - now) / (len(ordered) - index)
+            try:
+                source = _checkpoint_retention_source(thread_id, keep_n)
+            except (ValueError, TypeError, AttributeError):
+                source = "checkpoint_retention_prune"
+            outcome = await self._prune_checkpoint_thread_steps(
+                thread_id,
+                keep_n=keep_n,
+                source=source,
+                intent={"mode": "keep_last", "keep_n": keep_n},
+                strict=False,
+                resume_retention_generation=True,
+                deadline=deadline,
+                max_steps=None,
+                batch_bytes=batch_bytes,
+                pacer=pacer,
+                pace_deadline=pass_deadline,
+            )
+            threads[thread_id] = outcome
+            if outcome.stopped_on == "archive":
+                archive_stopped = True
+        return CheckpointRetentionPass(
+            deleted=sum(outcome.deleted for outcome in threads.values()),
+            threads=threads,
+            stale_open_admissions=stale_open_admissions,
+            oldest_open_admission=oldest_open_admission,
+            wal_rate_bytes_s=rate,
+        )
 
-                statements = (
-                    (
-                        "DELETE FROM checkpoints c USING ("
-                        " SELECT checkpoint_ns,checkpoint_id,"
-                        " row_number() OVER (PARTITION BY checkpoint_ns"
-                        " ORDER BY checkpoint_id DESC) AS rn FROM checkpoints"
-                        " WHERE thread_id=$2) r"
-                        " WHERE c.thread_id=$2 AND c.checkpoint_ns=r.checkpoint_ns"
-                        " AND c.checkpoint_id=r.checkpoint_id AND r.rn > $1",
-                        (generation_keep_n, thread_id),
-                    ),
-                    (
-                        "DELETE FROM checkpoint_writes cw WHERE cw.thread_id=$1"
-                        " AND NOT EXISTS (SELECT 1 FROM checkpoints c"
-                        " WHERE c.thread_id=cw.thread_id"
-                        " AND c.checkpoint_ns=cw.checkpoint_ns"
-                        " AND c.checkpoint_id=cw.checkpoint_id)",
-                        (thread_id,),
-                    ),
-                    (
-                        "DELETE FROM checkpoint_blobs cb USING ("
-                        " SELECT checkpoint_ns,channel,version,"
-                        " row_number() OVER (PARTITION BY checkpoint_ns,channel"
-                        " ORDER BY version DESC) AS rn FROM checkpoint_blobs"
-                        " WHERE thread_id=$2) r"
-                        " WHERE cb.thread_id=$2 AND cb.checkpoint_ns=r.checkpoint_ns"
-                        " AND cb.channel=r.channel AND cb.version=r.version AND r.rn > $1",
-                        (generation_keep_n, thread_id),
-                    ),
-                )
+    async def prune_checkpoints_keep_last(self, keep_n: int) -> int:
+        """Keep only the newest ``keep_n`` checkpoints per (thread_id, checkpoint_ns)
+        across ALL threads, deleting older rows — the *in-flight* defense that
+        bounds a long-running job's checkpoint storage **while it runs**. The
+        terminal prune (:meth:`delete_checkpoint_thread`) only fires once a job
+        ends, so a job that runs for hours fills the checkpointer's PVC before it
+        is ever pruned; this method, run periodically, caps every live thread.
 
-                async def _prune(conn: Any) -> _CheckpointPruneResult:
-                    deleted = 0
-                    for sql, params in statements:
-                        try:
-                            async with conn.transaction():
-                                statement_result = await conn.execute(sql, *params)
-                        except Exception as exc:
-                            if type(exc).__name__ == "UndefinedTableError":
-                                logger.debug(
-                                    "prune_checkpoints_keep_last: thread %s missing "
-                                    "checkpoint table (%s)",
-                                    thread_id,
-                                    exc,
-                                )
-                                continue
-                            raise
-                        if isinstance(
-                            statement_result, str
-                        ) and statement_result.startswith("DELETE "):
-                            deleted += int(statement_result.split()[1])
-                    return _CheckpointPruneResult(
-                        deleted=deleted,
-                        boundary_complete=True,
-                    )
+        Safe because resume needs only the *latest* checkpoint, and a blob
+        version goes only when it ranks past ``keep_n`` in its channel and no
+        remaining checkpoint references it. Forks are protected once committed;
+        a fork committed during the step's statement is not. No-op unless
+        ``CHECKPOINTER_BACKEND=postgres``. Non-fatal and table-existence tolerant.
+        A DELETE makes the space reusable; it does not shrink the volume.
 
-                try:
-                    result = await self._run_checkpoint_prune_under_authority(
-                        authority, thread_id, _prune
-                    )
-                except Exception as exc:
-                    logger.warning(
-                        "prune_checkpoints_keep_last: authority lost for %s (%s: %s)",
-                        thread_id,
-                        type(exc).__name__,
-                        exc,
-                    )
-                    break
-                total += result.deleted
-                try:
-                    await self._complete_checkpoint_prune_authority(
-                        authority,
-                        boundary_complete=result.boundary_complete,
-                    )
-                except Exception as exc:
-                    logger.warning(
-                        "prune_checkpoints_keep_last: cleanup completion verification "
-                        "failed for %s (%s: %s)",
-                        thread_id,
-                        type(exc).__name__,
-                        exc,
-                    )
-                if generation_keep_n == keep_n:
-                    break
-        return total
+        Runs one :meth:`run_checkpoint_retention_pass` with its defaults and
+        returns the number of rows deleted.
+        """
+        return (await self.run_checkpoint_retention_pass(keep_n)).deleted
 
     async def create_job_change_record(
         self,
