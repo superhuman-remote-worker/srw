@@ -1107,6 +1107,36 @@ class TestRetentionTick:
             ]
         )
 
+    @pytest.mark.asyncio
+    async def test_no_per_thread_line_for_threads_skipped_on_the_archive(self, caplog):
+        """The pass's one archive warning already says why they were skipped."""
+        skipped = _thread_prune(
+            steps=0, seconds=0.0, drained=False, stopped_on="archive"
+        )
+        db = _sweep_db(
+            _retention_pass(
+                {
+                    _THREAD_A: _thread_prune(
+                        deleted=5, blob_bytes=4096, steps=2, seconds=1.5
+                    ),
+                    _THREAD_B: skipped,
+                    f"{_THREAD_B}:delete": skipped,
+                }
+            )
+        )
+
+        with caplog.at_level(logging.INFO, logger=checkpoint_retention.logger.name):
+            await checkpoint_retention.retention_tick(db, leader=True)
+
+        lines = [
+            record.getMessage()
+            for record in _records(caplog, logging.INFO, "checkpoint prune: thread")
+        ]
+        assert lines == [
+            f"checkpoint prune: thread {_THREAD_A} (keep): 5 rows, 4096 blob "
+            "bytes in 2 steps and 1.5 s, drained"
+        ]
+
 
 class TestPreservingCheckpointThreadLogLevel:
     """Another cleanup holding the thread is a warning; anything else that

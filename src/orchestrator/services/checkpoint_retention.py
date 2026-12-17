@@ -94,6 +94,10 @@ def _log_pass(result: Any, history: dict[str, int] | None) -> None:
     for key, outcome in result.threads.items():
         if outcome.deleted <= 0 and outcome.drained:
             continue
+        # Skipped because the WAL archive is behind: the pass's one archive
+        # warning already says so.
+        if outcome.steps == 0 and outcome.stopped_on == "archive":
+            continue
         if key.endswith(_DELETE_SUFFIX):
             thread_id, mode = key[: -len(_DELETE_SUFFIX)], "delete"
         else:
