@@ -13,6 +13,7 @@ import asyncio
 import logging
 import time
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -25,7 +26,13 @@ from orchestrator.database.checkpoint_prune_steps import (
     CheckpointPrunePacer,
     CheckpointPruneStep,
 )
-from orchestrator.database.postgres import PostgresDB, _CheckpointPruneAuthority
+from orchestrator.database.postgres import (
+    CheckpointRetentionPass,
+    CheckpointThreadPrune,
+    PostgresDB,
+    _CheckpointPruneAuthority,
+)
+from orchestrator.services import checkpoint_retention
 
 _JOB_ID = "11111111-1111-1111-1111-111111111111"
 
@@ -675,54 +682,403 @@ class TestPruneCheckpointsKeepLast:
         assert result.threads[_THREAD_A].drained is True
 
 
+def _thread_prune(
+    *,
+    deleted=0,
+    blob_bytes=0,
+    steps=1,
+    seconds=0.5,
+    drained=True,
+    refused=False,
+    stopped_on=None,
+    prunable_bytes=None,
+):
+    return CheckpointThreadPrune(
+        deleted=deleted,
+        blob_bytes=blob_bytes,
+        steps=steps,
+        seconds=seconds,
+        drained=drained,
+        refused=refused,
+        stopped_on=stopped_on,
+        prunable_bytes=prunable_bytes,
+    )
+
+
+def _retention_pass(threads=None, *, deleted=None, stale=0, oldest=None, held=0):
+    threads = threads or {}
+    return CheckpointRetentionPass(
+        deleted=(
+            deleted
+            if deleted is not None
+            else sum(outcome.deleted for outcome in threads.values())
+        ),
+        threads=threads,
+        stale_open_admissions=stale,
+        oldest_open_admission=oldest,
+        wal_rate_bytes_s=1048576.0,
+        held_by_other_cleanup=held,
+    )
+
+
+def _sweep_db(*passes):
+    db = MagicMock()
+    if not passes:
+        passes = (_retention_pass(),)
+    if len(passes) == 1:
+        db.run_checkpoint_retention_pass = AsyncMock(return_value=passes[0])
+    else:
+        db.run_checkpoint_retention_pass = AsyncMock(side_effect=list(passes))
+    return db
+
+
+_SWEEP_ENV = (
+    "CHECKPOINT_RETENTION_KEEP",
+    "CHECKPOINT_RETENTION_INTERVAL_S",
+    "CHECKPOINT_RETENTION_PASS_BUDGET_S",
+    "CHECKPOINT_PRUNE_BATCH_BYTES",
+    "CHECKPOINT_PRUNE_WAL_RATE_BYTES_S",
+)
+
+
+def _records(caplog, level, text):
+    return [
+        record
+        for record in caplog.records
+        if record.levelno == level and text in record.getMessage()
+    ]
+
+
 class TestRetentionTick:
     """The periodic sweeper's per-tick logic: prune only on the leader (so two
-    HA replicas don't run the global prune concurrently), with keep_n from env."""
+    HA replicas don't run the global prune concurrently), with its settings
+    from env, a line per thread it touched, and warnings."""
+
+    @pytest.fixture(autouse=True)
+    def _clean_env(self, monkeypatch):
+        for name in _SWEEP_ENV:
+            monkeypatch.delenv(name, raising=False)
 
     @pytest.mark.asyncio
     async def test_prunes_when_leader(self):
-        from orchestrator.services.checkpoint_retention import retention_tick
+        db = _sweep_db(_retention_pass(deleted=7))
 
-        db = MagicMock()
-        db.prune_checkpoints_keep_last = AsyncMock(return_value=7)
-
-        deleted = await retention_tick(db, leader=True)
+        deleted = await checkpoint_retention.retention_tick(db, leader=True)
 
         assert deleted == 7
-        db.prune_checkpoints_keep_last.assert_awaited_once()
+        db.run_checkpoint_retention_pass.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_skips_when_not_leader(self):
-        from orchestrator.services.checkpoint_retention import retention_tick
+        db = _sweep_db(_retention_pass(deleted=7))
 
-        db = MagicMock()
-        db.prune_checkpoints_keep_last = AsyncMock(return_value=7)
-
-        deleted = await retention_tick(db, leader=False)
+        deleted = await checkpoint_retention.retention_tick(db, leader=False)
 
         assert deleted == 0
-        db.prune_checkpoints_keep_last.assert_not_awaited()
+        db.run_checkpoint_retention_pass.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_keep_n_from_env_default_3(self, monkeypatch):
-        from orchestrator.services.checkpoint_retention import retention_tick
+    async def test_keep_n_from_env_default_3(self):
+        db = _sweep_db()
 
-        monkeypatch.delenv("CHECKPOINT_RETENTION_KEEP", raising=False)
-        db = MagicMock()
-        db.prune_checkpoints_keep_last = AsyncMock(return_value=0)
+        await checkpoint_retention.retention_tick(db, leader=True)
 
-        await retention_tick(db, leader=True)
-
-        db.prune_checkpoints_keep_last.assert_awaited_once_with(3)
+        assert db.run_checkpoint_retention_pass.await_args.args == (3,)
 
     @pytest.mark.asyncio
     async def test_keep_n_from_env_override(self, monkeypatch):
-        from orchestrator.services.checkpoint_retention import retention_tick
-
         monkeypatch.setenv("CHECKPOINT_RETENTION_KEEP", "5")
+        db = _sweep_db()
+
+        await checkpoint_retention.retention_tick(db, leader=True)
+
+        assert db.run_checkpoint_retention_pass.await_args.args == (5,)
+
+    @pytest.mark.asyncio
+    async def test_reads_the_new_env_with_defaults(self, monkeypatch):
+        db = _sweep_db()
+
+        await checkpoint_retention.retention_tick(db, leader=True)
+
+        kwargs = db.run_checkpoint_retention_pass.await_args.kwargs
+        assert kwargs["batch_bytes"] == 33554432
+        assert kwargs["pass_budget_s"] == 300
+        assert kwargs["wal_rate_bytes_s"] is None
+        assert kwargs["stale_admission_after_s"] == 600
+        assert kwargs["keep_going"] is None
+
+        monkeypatch.setenv("CHECKPOINT_PRUNE_BATCH_BYTES", "2097152")
+        monkeypatch.setenv("CHECKPOINT_RETENTION_PASS_BUDGET_S", "120")
+        monkeypatch.setenv("CHECKPOINT_PRUNE_WAL_RATE_BYTES_S", "4000000")
+        monkeypatch.setenv("CHECKPOINT_RETENTION_INTERVAL_S", "900")
+
+        def keep_going():
+            return True
+
+        await checkpoint_retention.retention_tick(
+            db, leader=True, keep_going=keep_going
+        )
+
+        kwargs = db.run_checkpoint_retention_pass.await_args.kwargs
+        assert kwargs["batch_bytes"] == 2097152
+        assert kwargs["pass_budget_s"] == 120
+        assert kwargs["wal_rate_bytes_s"] == 4000000
+        assert kwargs["stale_admission_after_s"] == 900
+        assert kwargs["keep_going"] is keep_going
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("batch", "budget", "rate"),
+        [("abc", "soon", "fast"), ("0", "0", "-1"), ("", "", "")],
+    )
+    async def test_invalid_env_falls_back(self, monkeypatch, batch, budget, rate):
+        monkeypatch.setenv("CHECKPOINT_PRUNE_BATCH_BYTES", batch)
+        monkeypatch.setenv("CHECKPOINT_RETENTION_PASS_BUDGET_S", budget)
+        monkeypatch.setenv("CHECKPOINT_PRUNE_WAL_RATE_BYTES_S", rate)
+        db = _sweep_db()
+
+        await checkpoint_retention.retention_tick(db, leader=True)
+
+        kwargs = db.run_checkpoint_retention_pass.await_args.kwargs
+        assert kwargs["batch_bytes"] == 33554432
+        assert kwargs["pass_budget_s"] == 300
+        assert kwargs["wal_rate_bytes_s"] is None
+
+    @pytest.mark.asyncio
+    async def test_stale_admissions_warn(self, caplog):
+        oldest = datetime(2026, 12, 16, 8, 30, tzinfo=timezone.utc)
+        db = _sweep_db(_retention_pass(stale=2, oldest=oldest))
+
+        with caplog.at_level(logging.INFO, logger=checkpoint_retention.logger.name):
+            await checkpoint_retention.retention_tick(db, leader=True)
+
+        (warning,) = _records(
+            caplog, logging.WARNING, "open longer than one sweep interval"
+        )
+        assert warning.getMessage() == (
+            "checkpoint retention: 2 checkpoint cleanup admissions have been "
+            f"open longer than one sweep interval (oldest since {oldest}); a "
+            "prune step keeps failing, or another cleanup holds the thread"
+        )
+
+    @pytest.mark.asyncio
+    async def test_no_stale_warning_without_stale_admissions(self, caplog):
+        db = _sweep_db(_retention_pass())
+
+        with caplog.at_level(logging.INFO, logger=checkpoint_retention.logger.name):
+            await checkpoint_retention.retention_tick(db, leader=True)
+
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+    @pytest.mark.asyncio
+    async def test_growth_warns_on_the_second_pass(self, caplog):
+        history = {_THREAD_A: 100}
+        db = _sweep_db(
+            _retention_pass(
+                {
+                    _THREAD_A: _thread_prune(
+                        deleted=2,
+                        drained=False,
+                        stopped_on="budget",
+                        prunable_bytes=200,
+                    )
+                }
+            )
+        )
+
+        with caplog.at_level(logging.INFO, logger=checkpoint_retention.logger.name):
+            await checkpoint_retention.retention_tick(db, leader=True, history=history)
+
+        (warning,) = _records(caplog, logging.WARNING, "grows faster")
+        assert warning.getMessage() == (
+            f"checkpoint retention: thread {_THREAD_A} grows faster than the "
+            "paced prune removes it (200 prunable bytes, 100 at the previous pass)"
+        )
+        assert history == {_THREAD_A: 200}
+
+    @pytest.mark.asyncio
+    async def test_no_growth_warning_after_a_drained_pass(self, caplog):
+        history = {_THREAD_A: 100, _THREAD_B: 70}
+        db = _sweep_db(
+            _retention_pass(
+                {_THREAD_A: _thread_prune(deleted=4, drained=True, prunable_bytes=50)}
+            ),
+            _retention_pass(
+                {
+                    _THREAD_A: _thread_prune(
+                        deleted=2,
+                        drained=False,
+                        stopped_on="budget",
+                        prunable_bytes=200,
+                    )
+                }
+            ),
+        )
+
+        with caplog.at_level(logging.INFO, logger=checkpoint_retention.logger.name):
+            await checkpoint_retention.retention_tick(db, leader=True, history=history)
+            # The drained thread and the vanished one are forgotten.
+            assert history == {}
+            await checkpoint_retention.retention_tick(db, leader=True, history=history)
+
+        assert not _records(caplog, logging.WARNING, "grows faster")
+        assert history == {_THREAD_A: 200}
+
+    @pytest.mark.asyncio
+    async def test_held_by_other_cleanup_info_line(self, caplog):
+        db = _sweep_db(_retention_pass(held=2))
+
+        with caplog.at_level(logging.INFO, logger=checkpoint_retention.logger.name):
+            await checkpoint_retention.retention_tick(db, leader=True)
+
+        lines = _records(caplog, logging.INFO, "another cleanup holds them")
+        assert [record.getMessage() for record in lines] == [
+            "checkpoint retention: 2 threads skipped because another cleanup holds them"
+        ]
+
+    @pytest.mark.asyncio
+    async def test_keep_going_reaches_the_pass(self, monkeypatch, caplog):
+        # Interval 0: the sweeper starts its next pass at once.
+        monkeypatch.setenv("CHECKPOINT_RETENTION_INTERVAL_S", "0")
+        shutdown = asyncio.Event()
+
+        def is_leader():
+            return True
+
+        passes = iter(
+            [
+                _retention_pass(
+                    {
+                        _THREAD_A: _thread_prune(
+                            deleted=1,
+                            drained=False,
+                            stopped_on="budget",
+                            prunable_bytes=100,
+                        )
+                    }
+                ),
+                _retention_pass(
+                    {
+                        _THREAD_A: _thread_prune(
+                            deleted=1,
+                            drained=False,
+                            stopped_on="budget",
+                            prunable_bytes=200,
+                        )
+                    }
+                ),
+            ]
+        )
         db = MagicMock()
-        db.prune_checkpoints_keep_last = AsyncMock(return_value=0)
 
-        await retention_tick(db, leader=True)
+        async def _pass(keep_n, **kwargs):
+            result = next(passes)
+            if db.run_checkpoint_retention_pass.await_count == 2:
+                shutdown.set()
+            return result
 
-        db.prune_checkpoints_keep_last.assert_awaited_once_with(5)
+        db.run_checkpoint_retention_pass = AsyncMock(side_effect=_pass)
+
+        with caplog.at_level(logging.INFO, logger=checkpoint_retention.logger.name):
+            await asyncio.wait_for(
+                checkpoint_retention.run_retention_sweeper(db, shutdown, is_leader),
+                timeout=5,
+            )
+
+        calls = db.run_checkpoint_retention_pass.await_args_list
+        assert len(calls) == 2
+        assert all(call.kwargs["keep_going"] is is_leader for call in calls)
+        # One history across passes: the second pass sees the first's bytes.
+        assert len(_records(caplog, logging.WARNING, "grows faster")) == 1
+
+    @pytest.mark.asyncio
+    async def test_per_thread_info_line(self, caplog):
+        db = _sweep_db(
+            _retention_pass(
+                {
+                    _THREAD_A: _thread_prune(
+                        deleted=5, blob_bytes=4096, steps=2, seconds=1.5
+                    ),
+                    f"{_THREAD_B}:delete": _thread_prune(
+                        deleted=3,
+                        blob_bytes=512,
+                        steps=1,
+                        seconds=0.5,
+                        drained=False,
+                        stopped_on="budget",
+                    ),
+                    _THREAD_C: _thread_prune(
+                        steps=0, seconds=0.0, drained=False, refused=True
+                    ),
+                    # Drained with nothing deleted: no line.
+                    _JOB_ID: _thread_prune(steps=1, seconds=0.1),
+                }
+            )
+        )
+
+        with caplog.at_level(logging.INFO, logger=checkpoint_retention.logger.name):
+            await checkpoint_retention.retention_tick(db, leader=True)
+
+        lines = [
+            record.getMessage()
+            for record in _records(caplog, logging.INFO, "checkpoint prune: thread")
+        ]
+        assert sorted(lines) == sorted(
+            [
+                f"checkpoint prune: thread {_THREAD_A} (keep): 5 rows, 4096 blob "
+                "bytes in 2 steps and 1.5 s, drained",
+                f"checkpoint prune: thread {_THREAD_B} (delete): 3 rows, 512 blob "
+                "bytes in 1 steps and 0.5 s, stopped: budget",
+                f"checkpoint prune: thread {_THREAD_C} (keep): 0 rows, 0 blob "
+                "bytes in 0 steps and 0.0 s, refused",
+            ]
+        )
+
+
+class TestPreservingCheckpointThreadLogLevel:
+    """Another cleanup holding the thread is a warning; anything else that
+    preserves it stays an info line. The text is unchanged."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("reason", "level"),
+        [
+            ("workspace_cleanup_already_admitted", logging.WARNING),
+            ("workspace_recovery_unresolved", logging.INFO),
+        ],
+    )
+    async def test_level_follows_the_permit_reason(
+        self, monkeypatch, caplog, reason, level
+    ):
+        from orchestrator.services import vm_workspace_recovery_store
+
+        class _Store:
+            def __init__(self, db):
+                pass
+
+            async def acquire_cleanup_permit(self, **kwargs):
+                return SimpleNamespace(allowed=False, reason=reason, admission_id=None)
+
+        monkeypatch.setattr(
+            vm_workspace_recovery_store, "VMWorkspaceRecoveryStore", _Store
+        )
+        db = PostgresDB.__new__(PostgresDB)
+
+        with caplog.at_level(logging.INFO, logger=postgres_module.logger.name):
+            authority = await db._acquire_checkpoint_prune_authority(
+                _JOB_ID,
+                source="checkpoint_retention_prune",
+                intent={"mode": "keep_last", "keep_n": 3},
+            )
+
+        assert authority.allowed is False
+        (record,) = [
+            r
+            for r in caplog.records
+            if "preserving checkpoint thread" in r.getMessage()
+        ]
+        assert record.getMessage() == (
+            f"checkpoint_retention_prune: preserving checkpoint thread {_JOB_ID} "
+            f"({reason})"
+        )
+        assert record.levelno == level

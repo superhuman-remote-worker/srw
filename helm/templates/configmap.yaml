@@ -360,6 +360,11 @@ data:
   # orchestrator/deployment.yaml). Default postgres (cross-pod resume on);
   # set checkpointer.backend=sqlite to fall back to the legacy pod-local store.
   CHECKPOINTER_BACKEND: {{ .Values.checkpointer.backend | default "postgres" | quote }}
+  CHECKPOINT_RETENTION_KEEP: {{ .Values.checkpointer.retention.keep | int64 | quote }}
+  CHECKPOINT_RETENTION_INTERVAL_S: {{ .Values.checkpointer.retention.intervalSeconds | int64 | quote }}
+  CHECKPOINT_RETENTION_PASS_BUDGET_S: {{ .Values.checkpointer.retention.passBudgetSeconds | int64 | quote }}
+  CHECKPOINT_PRUNE_BATCH_BYTES: {{ .Values.checkpointer.retention.batchBytes | int64 | quote }}
+  CHECKPOINT_PRUNE_WAL_RATE_BYTES_S: {{ .Values.checkpointer.retention.walRateBytesPerSecond | int64 | quote }}
 
   # The generic stateless executor gate is also the session-admission gate.
   # Keeping one rendered value prevents admission without an executor pool.

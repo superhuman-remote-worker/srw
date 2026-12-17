@@ -1497,6 +1497,36 @@
     "orchestratorId": {
       "type": "string"
     },
+    "checkpointer": {
+      "type": "object",
+      "properties": {
+        "retention": {
+          "type": "object",
+          "properties": {
+            "keep": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "intervalSeconds": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "passBudgetSeconds": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "batchBytes": {
+              "type": "integer",
+              "minimum": 1048576
+            },
+            "walRateBytesPerSecond": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
+      }
+    },
     "connectors": {
       "type": "object",
       "description": "Connector drivers: service-plane hosting (connector drivers D5).",

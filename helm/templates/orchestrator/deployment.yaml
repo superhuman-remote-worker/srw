@@ -539,6 +539,31 @@ spec:
                 configMapKeyRef:
                   name: {{ include "srw.configMapName" . }}
                   key: CHECKPOINTER_BACKEND
+            - name: CHECKPOINT_RETENTION_KEEP
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "srw.configMapName" . }}
+                  key: CHECKPOINT_RETENTION_KEEP
+            - name: CHECKPOINT_RETENTION_INTERVAL_S
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "srw.configMapName" . }}
+                  key: CHECKPOINT_RETENTION_INTERVAL_S
+            - name: CHECKPOINT_RETENTION_PASS_BUDGET_S
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "srw.configMapName" . }}
+                  key: CHECKPOINT_RETENTION_PASS_BUDGET_S
+            - name: CHECKPOINT_PRUNE_BATCH_BYTES
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "srw.configMapName" . }}
+                  key: CHECKPOINT_PRUNE_BATCH_BYTES
+            - name: CHECKPOINT_PRUNE_WAL_RATE_BYTES_S
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "srw.configMapName" . }}
+                  key: CHECKPOINT_PRUNE_WAL_RATE_BYTES_S
             # Session admission reads the exact gate that renders the generic
             # executor Deployment, so an admitted session always has a pool.
             # Worker-job admission remains independent. All values come from

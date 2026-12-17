@@ -9988,7 +9988,10 @@ class PostgresDB:
                 )
 
         if not permit.allowed or permit.admission_id is None:
-            logger.info(
+            logger.log(
+                logging.WARNING
+                if permit.reason == "workspace_cleanup_already_admitted"
+                else logging.INFO,
                 "%s: preserving checkpoint thread %s (%s)",
                 source,
                 thread_id,

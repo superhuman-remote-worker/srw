@@ -2046,6 +2046,20 @@ headscale:
 checkpointer:
   # -- Worker checkpointer backend: "postgres" (shared, cross-pod — default) or "sqlite" (pod-local, legacy)
   backend: "postgres"
+  # -- The orchestrator's sweep that keeps job checkpoint storage bounded while jobs run.
+  retention:
+    # -- Checkpoints kept per job thread. Resume needs only the newest one.
+    keep: 3
+    # -- Seconds from the end of one sweep to the start of the next.
+    intervalSeconds: 600
+    # -- Longest one sweep runs, in seconds. The next sweep continues where it stopped.
+    passBudgetSeconds: 300
+    # -- Most stored checkpoint bytes one delete transaction removes.
+    batchBytes: 33554432
+    # -- WAL bytes per second the sweep aims to stay under. 0 means half of what the
+    #    database's max_wal_size, checkpoint_completion_target and checkpoint_timeout
+    #    allow before a checkpoint is forced.
+    walRateBytesPerSecond: 0
 
 # LLM-outage / cooldown resilience.
 # This single ceiling is read by BOTH the orchestrator (give-up: fail a job
