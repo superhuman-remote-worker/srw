@@ -137,6 +137,15 @@ def test_custom_values_reach_the_configmap():
     }
 
 
+def test_missing_retention_block_renders_the_defaults():
+    """An upgrade that reuses values from a release without the block."""
+    documents = _render("checkpointer.retention=null")
+    data, env = _retention_data(documents)
+    assert {name: data[name] for name in DEFAULTS} == DEFAULTS
+    for name in SETTINGS.values():
+        assert env[name]["valueFrom"]["configMapKeyRef"]["key"] == name
+
+
 def test_schema_rejects_a_batch_below_one_mebibyte():
     result = subprocess.run(
         _command("checkpointer.retention.batchBytes=1048575"),

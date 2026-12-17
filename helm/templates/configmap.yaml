@@ -1,4 +1,5 @@
 {{- $remoteIngress := .Values.infrastructureMetering.remoteIngress | default dict -}}
+{{- $retention := .Values.checkpointer.retention | default dict -}}
 {{- if and (.Values.agent.stateless.worker.enabled | default false) (not (.Values.agent.stateless.enabled | default false)) }}
 {{- fail "agent.stateless.worker.enabled requires agent.stateless.enabled so worker_batch units have a stateless executor pool" }}
 {{- end }}
@@ -360,11 +361,11 @@ data:
   # orchestrator/deployment.yaml). Default postgres (cross-pod resume on);
   # set checkpointer.backend=sqlite to fall back to the legacy pod-local store.
   CHECKPOINTER_BACKEND: {{ .Values.checkpointer.backend | default "postgres" | quote }}
-  CHECKPOINT_RETENTION_KEEP: {{ .Values.checkpointer.retention.keep | int64 | quote }}
-  CHECKPOINT_RETENTION_INTERVAL_S: {{ .Values.checkpointer.retention.intervalSeconds | int64 | quote }}
-  CHECKPOINT_RETENTION_PASS_BUDGET_S: {{ .Values.checkpointer.retention.passBudgetSeconds | int64 | quote }}
-  CHECKPOINT_PRUNE_BATCH_BYTES: {{ .Values.checkpointer.retention.batchBytes | int64 | quote }}
-  CHECKPOINT_PRUNE_WAL_RATE_BYTES_S: {{ .Values.checkpointer.retention.walRateBytesPerSecond | int64 | quote }}
+  CHECKPOINT_RETENTION_KEEP: {{ $retention.keep | default 3 | int64 | quote }}
+  CHECKPOINT_RETENTION_INTERVAL_S: {{ $retention.intervalSeconds | default 600 | int64 | quote }}
+  CHECKPOINT_RETENTION_PASS_BUDGET_S: {{ $retention.passBudgetSeconds | default 300 | int64 | quote }}
+  CHECKPOINT_PRUNE_BATCH_BYTES: {{ $retention.batchBytes | default 33554432 | int64 | quote }}
+  CHECKPOINT_PRUNE_WAL_RATE_BYTES_S: {{ $retention.walRateBytesPerSecond | default 0 | int64 | quote }}
 
   # The generic stateless executor gate is also the session-admission gate.
   # Keeping one rendered value prevents admission without an executor pool.
