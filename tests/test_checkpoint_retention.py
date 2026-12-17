@@ -35,6 +35,7 @@ from orchestrator.database.postgres import (
 from orchestrator.services import checkpoint_retention
 
 _JOB_ID = "11111111-1111-1111-1111-111111111111"
+_CALLER_TIMEOUTS = {"statement_timeout": "0", "lock_timeout": "0"}
 
 
 def _make_db(mock_conn):
@@ -110,6 +111,7 @@ class TestDeleteCheckpointThread:
     async def test_one_step_deletes_the_thread(self, monkeypatch):
         monkeypatch.setenv("CHECKPOINTER_BACKEND", "postgres")
         conn = AsyncMock()
+        conn.fetchrow = AsyncMock(return_value=_CALLER_TIMEOUTS)
         db = _make_db(conn)
         calls = []
 
@@ -132,7 +134,11 @@ class TestDeleteCheckpointThread:
 
         assert deleted == 6  # 3 tables × 2 rows, in one step
         assert calls == [("job-1", 0, checkpoint_prune_steps.DEFAULT_BATCH_BYTES)]
-        conn.execute.assert_not_awaited()
+        # The loop's only statement of its own puts the caller's timeouts back.
+        executed = [call.args for call in conn.execute.await_args_list]
+        assert len(executed) == 1
+        assert executed[0][0].startswith("SELECT set_config('statement_timeout'")
+        assert executed[0][1:] == ("0", "0")
 
     @pytest.mark.asyncio
     async def test_missing_table_is_nonfatal(self, monkeypatch):
@@ -167,6 +173,7 @@ class TestUpdateJobStatusPrunes:
         monkeypatch.setenv("CHECKPOINTER_BACKEND", "postgres")
         conn = AsyncMock()
         conn.execute = AsyncMock(return_value="UPDATE 1")
+        conn.fetchrow = AsyncMock(return_value=_CALLER_TIMEOUTS)
         db = _make_db(conn)
         calls = []
 
@@ -181,8 +188,11 @@ class TestUpdateJobStatusPrunes:
         ok = await db.update_job_status(_JOB_ID, status="completed")
 
         assert ok is True
-        assert conn.execute.await_count == 1  # the UPDATE; the step is stubbed
-        assert conn.execute.await_args_list[0].args[0].startswith("UPDATE jobs")
+        # The UPDATE, then the caller's timeouts put back; the step is stubbed.
+        executed = [call.args[0] for call in conn.execute.await_args_list]
+        assert len(executed) == 2
+        assert executed[0].startswith("UPDATE jobs")
+        assert executed[1].startswith("SELECT set_config('statement_timeout'")
         assert calls == [(_JOB_ID, 0)]
 
     @pytest.mark.asyncio
@@ -270,8 +280,13 @@ def _retention_env(
             return [{"thread_id": thread_id} for thread_id in threads]
         return []
 
+    async def _fetchrow(sql, *args):
+        if "current_setting" in sql:
+            return _CALLER_TIMEOUTS
+        return None
+
     conn.fetch = AsyncMock(side_effect=_fetch)
-    conn.fetchrow = AsyncMock(return_value=None)
+    conn.fetchrow = AsyncMock(side_effect=_fetchrow)
     db = _make_db(conn)
 
     env = SimpleNamespace(
@@ -680,6 +695,64 @@ class TestPruneCheckpointsKeepLast:
         env.stub.wait.assert_not_awaited()
         assert len(env.step_calls) == 1
         assert result.threads[_THREAD_A].drained is True
+
+    @pytest.mark.asyncio
+    async def test_job_row_lock_waits_a_step_lock_timeout_then_timeouts_come_back(
+        self, monkeypatch
+    ):
+        """Delete mode's ``FOR SHARE`` on the job waits 5 s, not the pool's 60 s."""
+        monkeypatch.setenv("CHECKPOINTER_BACKEND", "postgres")
+        statements: list[tuple[str, tuple]] = []
+
+        async def _fetchrow(sql, *args):
+            statements.append((sql, args))
+            if "current_setting" in sql:
+                return {"statement_timeout": "37s", "lock_timeout": "11s"}
+            return {"status": "failed", "execution_lane": "pinned"}
+
+        async def _execute(sql, *args):
+            statements.append((sql, args))
+            return "SELECT 1"
+
+        async def _run_step(conn, thread_id, *, keep_n, byte_cap):
+            statements.append(("step", ()))
+            return _step(deleted=2, drained=True)
+
+        conn = AsyncMock()
+        conn.fetchrow = AsyncMock(side_effect=_fetchrow)
+        conn.execute = AsyncMock(side_effect=_execute)
+        db = _make_db(conn)
+        db._thread_job_status_prunes = AsyncMock(return_value=True)
+        monkeypatch.setattr(
+            checkpoint_prune_steps, "run_checkpoint_prune_step", _run_step
+        )
+
+        outcome = await db._prune_checkpoint_thread_steps(
+            _JOB_ID,
+            keep_n=0,
+            source="terminal_checkpoint_prune",
+            intent={"mode": "delete_thread"},
+            strict=False,
+            resume_retention_generation=False,
+            deadline=None,
+            max_steps=None,
+            batch_bytes=1024,
+            pacer=None,
+            require_terminal_status=True,
+        )
+
+        assert outcome.drained is True
+        assert len(statements) == 5
+        read, lock_timeout, job_lock, step, restore = statements
+        assert "current_setting('statement_timeout')" in read[0]
+        assert lock_timeout == (
+            "SELECT set_config('lock_timeout', $1, true)",
+            (checkpoint_prune_steps.STEP_LOCK_TIMEOUT,),
+        )
+        assert job_lock[0].endswith("FOR SHARE")
+        assert step[0] == "step"
+        assert restore[0].startswith("SELECT set_config('statement_timeout'")
+        assert restore[1] == ("37s", "11s")
 
 
 def _thread_prune(

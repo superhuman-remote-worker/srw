@@ -31,6 +31,7 @@ from orchestrator.database.checkpoint_prune_steps import (
 from orchestrator.database.postgres import JobCheckpointPruneNotReady, PostgresDB
 
 _TABLES = ("checkpoint_writes", "checkpoint_blobs", "checkpoints")
+_CALLER_TIMEOUTS = {"statement_timeout": "0", "lock_timeout": "0"}
 _BLOCKED_ARCHIVE = ArchiveState(backlog_bytes=2 * 1073741824, failing=True)
 
 
@@ -60,10 +61,12 @@ def _conn_with_rows(per_table: int):
     """Connection whose thread holds ``per_table`` rows in each table.
 
     The step itself is monkeypatched (:func:`_install_steps`); the connection
-    answers the strict path's ``SELECT EXISTS`` checks.
+    answers the loop's read of the caller's timeouts and the strict path's
+    ``SELECT EXISTS`` checks.
     """
     conn = MagicMock()
     conn.execute = AsyncMock(return_value="SELECT 1")
+    conn.fetchrow = AsyncMock(return_value=_CALLER_TIMEOUTS)
     conn.fetchval = AsyncMock(return_value=per_table > 0)
     return conn
 
@@ -186,7 +189,11 @@ class TestSteps:
 
         assert [call.keep_n for call in calls] == [0]
         assert calls[0].byte_cap == checkpoint_prune_steps.DEFAULT_BATCH_BYTES
-        conn.execute.assert_not_awaited()
+        # The loop's only statement of its own puts the caller's timeouts back.
+        executed = [call.args for call in conn.execute.await_args_list]
+        assert len(executed) == 1
+        assert executed[0][0].startswith("SELECT set_config('statement_timeout'")
+        assert executed[0][1:] == ("0", "0")
 
     @pytest.mark.asyncio
     async def test_strict_small_thread_ignores_a_blocked_archive(self, monkeypatch):
@@ -303,10 +310,15 @@ class TestFailureIsLoud:
                 return "SELECT 1"
             raise UndefinedTableError("no such table")
 
+        async def _fetchrow(sql, *args):
+            if "current_setting" in sql:
+                return _CALLER_TIMEOUTS
+            raise UndefinedTableError("no such table")
+
         conn = MagicMock()
         conn.execute = AsyncMock(side_effect=_execute)
         conn.fetch = AsyncMock(side_effect=UndefinedTableError("no such table"))
-        conn.fetchrow = AsyncMock(side_effect=UndefinedTableError("no such table"))
+        conn.fetchrow = AsyncMock(side_effect=_fetchrow)
         db = _db(monkeypatch, conn)
 
         with caplog.at_level(logging.WARNING):

@@ -31,6 +31,7 @@ from orchestrator.database.checkpoint_prune_steps import (
 )
 from orchestrator.database.postgres import (
     JobCheckpointPruneNotReady,
+    PostgresDB,
     _checkpoint_retention_source,
 )
 from orchestrator.services.vm_workspace_recovery_store import VMWorkspaceRecoveryStore
@@ -1042,3 +1043,72 @@ async def test_thread_held_by_another_cleanup_is_skipped_and_counted(
     assert await checkpoint_row_counts(app_pg, job_id) == (10, 10, 10)
     admissions = await checkpoint_cleanup_admissions(app_pg, job_id)
     assert [row["id"] for row in admissions] == [held.admission_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path", ["end_of_job_prune", "sweeper_delete_mode", "job_resumed_inside_the_step"]
+)
+async def test_step_timeouts_do_not_leak_into_the_callers_transaction(
+    app_pg, monkeypatch, path
+):
+    """A prune inside the caller's transaction leaves its timeouts as they were.
+
+    ``update_job_status`` runs its end-of-job prune inside a completion
+    effect's ``transaction_scope``, so each step runs in a savepoint of that
+    transaction, and a ``set_config(..., true)`` survives the savepoint's
+    release.
+    """
+
+    monkeypatch.setenv("CHECKPOINTER_BACKEND", "postgres")
+    if path == "end_of_job_prune":
+        job_id, _ = await insert_leased_job(app_pg)
+    else:
+        job_id = await _insert_job(app_pg, status="failed", execution_lane="pinned")
+    await prepare_checkpoint_rows(app_pg, job_id, checkpoint_count=3)
+    db = PostgresDB.__new__(PostgresDB)
+    db._pool = app_pg
+
+    async def _ended_then_resumed(thread_id: str) -> bool:
+        # Inside the caller's transaction, as its own status write would be.
+        async with db.acquire() as conn:
+            await conn.execute(
+                "UPDATE jobs SET status='processing' WHERE id=$1", job_id
+            )
+        return True
+
+    if path == "job_resumed_inside_the_step":
+        monkeypatch.setattr(db, "_thread_job_status_prunes", _ended_then_resumed)
+
+    async with db.transaction_scope() as conn:
+        await conn.execute("SET LOCAL statement_timeout = '37s'")
+        await conn.execute("SET LOCAL lock_timeout = '11s'")
+        if path == "end_of_job_prune":
+            assert await db.delete_checkpoint_thread(str(job_id)) == 9
+        else:
+            outcome = await db._prune_checkpoint_thread_steps(
+                str(job_id),
+                keep_n=0,
+                source="terminal_checkpoint_prune",
+                intent={"mode": "delete_thread"},
+                strict=False,
+                resume_retention_generation=False,
+                deadline=None,
+                max_steps=None,
+                batch_bytes=_LARGE_CAP,
+                pacer=None,
+                require_terminal_status=True,
+            )
+            if path == "sweeper_delete_mode":
+                assert outcome.drained is True
+            else:
+                assert outcome.stopped_on == "status"
+        timeouts = await conn.fetchrow(
+            "SELECT current_setting('statement_timeout') AS statement_timeout, "
+            "current_setting('lock_timeout') AS lock_timeout"
+        )
+        assert dict(timeouts) == {"statement_timeout": "37s", "lock_timeout": "11s"}
+
+    expected = (3, 3, 3) if path == "job_resumed_inside_the_step" else (0, 0, 0)
+    assert await checkpoint_row_counts(app_pg, job_id) == expected
+    assert await _open_checkpoint_admissions(app_pg) == 0

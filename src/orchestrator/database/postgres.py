@@ -10308,7 +10308,10 @@ class PostgresDB:
         transaction of :meth:`_run_checkpoint_prune_under_authority` (which
         completes the admission), and verifies the completion. No admission is
         held open across two transactions: one that a timed-out step left open
-        is replayed by the next acquisition, with half the byte cap.
+        is replayed by the next acquisition, with half the byte cap. A step
+        that succeeds puts back the statement and lock timeouts its
+        transaction had before it, so a prune inside a caller's transaction
+        leaves them as they were.
 
         ``keep_n == 0`` deletes the whole thread. ``deadline`` and
         ``pace_deadline`` are ``time.monotonic()`` values; ``max_steps`` counts
@@ -10419,9 +10422,31 @@ class PostgresDB:
             step_cap = cap
 
             async def _step(conn: Any) -> _CheckpointPruneResult:
+                # A set_config(..., true) outlives the release of a savepoint,
+                # so inside a caller's transaction (transaction_scope) the
+                # step's timeouts would bind the rest of it. The caller's
+                # values are put back at the end; a rollback reverts them.
+                caller_timeouts = await conn.fetchrow(
+                    "SELECT current_setting('statement_timeout') AS statement_timeout, "
+                    "current_setting('lock_timeout') AS lock_timeout"
+                )
+
+                async def _restore_caller_timeouts() -> None:
+                    await conn.execute(
+                        "SELECT set_config('statement_timeout', $1, true), "
+                        "set_config('lock_timeout', $2, true)",
+                        caller_timeouts["statement_timeout"],
+                        caller_timeouts["lock_timeout"],
+                    )
+
                 if require_terminal_status:
                     # The job may have resumed since the check above; its
-                    # first new checkpoint must not be deleted.
+                    # first new checkpoint must not be deleted. The row lock
+                    # waits no longer than a step's lock timeout.
+                    await conn.execute(
+                        "SELECT set_config('lock_timeout', $1, true)",
+                        checkpoint_prune_steps.STEP_LOCK_TIMEOUT,
+                    )
                     job = await conn.fetchrow(
                         "SELECT status, execution_lane FROM jobs "
                         "WHERE id = $1::uuid FOR SHARE",
@@ -10432,6 +10457,7 @@ class PostgresDB:
                             job["status"], job["execution_lane"]
                         )
                     ):
+                        await _restore_caller_timeouts()
                         return _CheckpointPruneResult(
                             deleted=0, boundary_complete=True, job_not_ended=True
                         )
@@ -10459,6 +10485,7 @@ class PostgresDB:
                                 "strict checkpoint prune left rows behind "
                                 f"(table={table}, thread_id={thread_id})"
                             )
+                await _restore_caller_timeouts()
                 return _CheckpointPruneResult(
                     deleted=step.deleted, boundary_complete=True, step=step
                 )
