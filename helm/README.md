@@ -309,6 +309,39 @@ cluster as the databases it would be backing up, so one node loss takes both.
 `NOTES.txt` warns on install in both cases — no backups at all, and backups
 aimed at this release's own object store.
 
+### WAL settings for write-heavy databases (opt-in)
+
+The chart sets no WAL or checkpoint settings. CloudNativePG keeps PostgreSQL's
+defaults: `max_wal_size` is 1GB and `checkpoint_timeout` is 5min.
+
+At these defaults, a database that writes in bursts forces a checkpoint about
+every 528 MB of WAL. After each checkpoint, the first change to each page
+writes the whole page again.
+
+On the `cnpg` engine, `databases.<name>.parameters` can change three settings:
+
+- raise `max_wal_size`;
+- cap the WAL kept for a lagging replica with `max_slot_wal_keep_size`. Set it
+  well below the free space of the volume;
+- turn on `wal_compression` (`lz4`).
+
+All three apply on reload, without a restart. `databases.backup.wal.maxParallel`
+lets the archive keep up. The `statefulset` engine ignores `parameters`.
+
+For example:
+
+```yaml
+databases:
+  postgres:
+    engine: cnpg
+    parameters:
+      max_wal_size: "4GB"
+      max_slot_wal_keep_size: "16GB"
+      wal_compression: "lz4"
+```
+
+These are examples to measure against, not recommendations for every install.
+
 ---
 
 ## Quick start (evaluation, single command)

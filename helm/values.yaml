@@ -2267,6 +2267,10 @@ databases:
     wal:
       # -- bzip2 | gzip | lz4 | snappy | xz | zstd
       compression: "gzip"
+      # -- WAL segments archived at once. Unset archives one at a time (the
+      #    plugin's default). Raise it when the archive falls behind a
+      #    write-heavy database.
+      maxParallel: null
     data:
       # -- bzip2 | gzip | lz4 | snappy. NOT xz or zstd -- those are WAL-only
       #    and the CRD rejects them here.

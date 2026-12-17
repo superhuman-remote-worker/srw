@@ -2575,6 +2575,13 @@
                     "xz",
                     "zstd"
                   ]
+                },
+                "maxParallel": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 1
                 }
               }
             },

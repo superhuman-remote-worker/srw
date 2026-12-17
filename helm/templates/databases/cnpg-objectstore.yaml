@@ -55,6 +55,9 @@ spec:
         key: {{ $backup.secretAccessKeyKey | quote }}
     wal:
       compression: {{ $backup.wal.compression | quote }}
+      {{- with $backup.wal.maxParallel }}
+      maxParallel: {{ . }}
+      {{- end }}
     data:
       compression: {{ $backup.data.compression | quote }}
 {{- end }}
