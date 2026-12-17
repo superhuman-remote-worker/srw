@@ -332,10 +332,10 @@ For example:
 
 ```yaml
 databases:
-  postgres:
-    engine: cnpg
+  <name>:
     parameters:
       max_wal_size: "4GB"
+      # Sized for a volume of about 96Gi; keep it well below your volume's free space.
       max_slot_wal_keep_size: "16GB"
       wal_compression: "lz4"
 ```
