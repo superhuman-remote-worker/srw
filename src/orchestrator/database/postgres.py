@@ -355,9 +355,6 @@ _DOCKER_WORKSPACE_TRANSITION_PRESERVED_FIELDS = _DOCKER_WORKSPACE_PRESERVED_FIEL
     "ide_host",
     "ide_port",
 }
-# Terminal checkpoint prune batch size. An unbounded single-statement DELETE is
-# what got cancelled under bloat on 2026-07-27 (Defect 6); batching makes the
-# prune insensitive to row count. The max-batches value is a runaway guard.
 # C2 (spec D3): a stateless -> VM lane switch leaves its upgrade request for
 # the first pinned owner. While no agent has taken it (no adoption, no receipt)
 # it has no consumer to strand, so ending that life passes it: Begin, and the
@@ -374,8 +371,9 @@ _UNTAKEN_REQUEST_SQL = (
 # (officer double-wake, 2026-11-05). Kept short so a genuine re-entry into the
 # same status (resume → pending_review again) is never swallowed.
 OFFICER_JOB_TRANSITION_REPEAT_SECONDS = 60.0
-_CHECKPOINT_DELETE_BATCH = 1000
-_CHECKPOINT_DELETE_MAX_BATCHES = 1000
+# Seconds a strict checkpoint prune (permanent Job deletion) steps before it
+# answers that checkpoint cleanup is still running. Read at call time.
+_STRICT_CHECKPOINT_PRUNE_BUDGET_S = 20.0
 _CHECKPOINT_RETENTION_SOURCE_PREFIX = "checkpoint_retention_prune:v1:"
 _CHECKPOINT_RETENTION_SOURCE_RE = re.compile(
     r"^checkpoint_retention_prune:v1:thread:"
@@ -462,12 +460,6 @@ class CheckpointRetentionPass:
     oldest_open_admission: datetime | None
     wal_rate_bytes_s: float
     held_by_other_cleanup: int = 0
-
-
-@dataclass(frozen=True, slots=True)
-class _CheckpointBatchDeleteResult:
-    deleted: int
-    drained: bool
 
 
 _DOCKER_WORKSPACE_GENERATION_KEY = "_canvas_workspace_generation"
@@ -9521,9 +9513,8 @@ class PostgresDB:
                 )
 
         updated = result == "UPDATE 1"
-        if updated and (
-            status == "completed"
-            or (status in ("failed", "cancelled") and terminal_lane != "stateless")
+        if updated and checkpoint_prune_steps.job_status_prunes_checkpoints(
+            status, terminal_lane
         ):
             # Terminal → the LangGraph checkpoint is dead; prune it. Self-gates on
             # CHECKPOINTER_BACKEND and is non-fatal — cleanup must never break a
@@ -10163,10 +10154,13 @@ class PostgresDB:
         across the 3 checkpoint tables. Non-fatal and table-existence tolerant so
         it is safe on a sqlite-backed deployment.
 
-        Deletes in bounded batches. A single unbounded ``DELETE ... WHERE
-        thread_id = $1`` is exactly the statement that cannot finish once
-        ``checkpoint_blobs`` is bloated — during the 2026-07-27 incident it was
-        cancelled mid-flight::
+        Deletes in short steps through :meth:`_prune_checkpoint_thread_steps`
+        with keep 0: each step deletes the thread's checkpoints, then their
+        writes, then one batch of blobs capped by stored bytes, in its own
+        short transaction with its own cleanup admission. A single unbounded
+        ``DELETE ... WHERE thread_id = $1`` is exactly the statement that
+        cannot finish once ``checkpoint_blobs`` is bloated — during the
+        2026-07-27 incident it was cancelled mid-flight::
 
             ERROR: canceling statement due to user request
             STATEMENT: DELETE FROM checkpoint_blobs WHERE thread_id = $1
@@ -10175,10 +10169,15 @@ class PostgresDB:
         scarce. Correctness never depended on it being one statement.
         knowledge-base/knowledge/issues/transient_db_error_hard_fails_job_and_destroys_vm.md (Defect 6).
 
-        ``strict=True`` is used by permanent Job deletion. It
-        raises on a real deletion failure and verifies that every surviving
+        The best-effort prune of an ordinary terminal transition runs one
+        step and never sleeps; the retention sweeper finishes the thread of an
+        ended job. ``strict=True`` is used by permanent Job deletion. It steps
+        for up to ``_STRICT_CHECKPOINT_PRUNE_BUDGET_S`` seconds, paced, and
+        never waits for the WAL archive before its first step. It raises
+        :class:`JobCheckpointPruneNotReady` when the thread needs longer,
+        raises on a real deletion failure, and verifies that every surviving
         checkpoint table is empty before its jobs-row cleanup anchor may be
-        removed. Ordinary terminal transitions retain best-effort behavior.
+        removed.
 
         Returns the number of rows deleted.
         """
@@ -10189,174 +10188,97 @@ class PostgresDB:
         ):
             return 0
 
-        authority = await self._acquire_checkpoint_prune_authority(
+        deadline: float | None = None
+        pacer: CheckpointPrunePacer | None = None
+        max_steps: int | None = 1
+        if strict:
+            deadline = time.monotonic() + _STRICT_CHECKPOINT_PRUNE_BUDGET_S
+            pacer = CheckpointPrunePacer(
+                await self._resolve_checkpoint_prune_rate(None)
+            )
+            max_steps = None
+        outcome = await self._prune_checkpoint_thread_steps(
             thread_id,
+            keep_n=0,
             source="terminal_checkpoint_prune",
             # Strictness changes verification/error policy, not the durable
             # destructive boundary. Either caller can resume the same prune.
             intent={"mode": "delete_thread"},
             strict=strict,
+            resume_retention_generation=False,
+            deadline=deadline,
+            max_steps=max_steps,
+            batch_bytes=checkpoint_prune_steps.DEFAULT_BATCH_BYTES,
+            pacer=pacer,
+            log_prefix="delete_checkpoint_thread",
         )
-        if not authority.allowed:
-            if strict:
-                raise RuntimeError("strict checkpoint prune authority unavailable")
-            return 0
-
-        async def _delete(conn: Any) -> _CheckpointPruneResult:
-            total = 0
+        if not strict:
+            return outcome.deleted
+        if outcome.refused:
+            raise RuntimeError("strict checkpoint prune authority unavailable")
+        if outcome.stopped_on in ("budget", "archive", "timeouts"):
+            raise JobCheckpointPruneNotReady("checkpoint prune is still running; retry")
+        # An earlier best-effort prune may already have completed its
+        # admission. A later owner Delete still has to prove that no
+        # checkpoint rows were written after that completion.
+        async with self.acquire() as conn:
             for table in ("checkpoint_writes", "checkpoint_blobs", "checkpoints"):
                 try:
-                    # A nested transaction is a PostgreSQL savepoint. A benign
-                    # pre-checkpointer missing table can be rolled back locally
-                    # without poisoning the owner-locked outer transaction.
-                    async with conn.transaction():
-                        batch = await self._delete_thread_rows_batched(
-                            conn, table, thread_id
-                        )
-                except Exception as e:
-                    # A missing table is benign (sqlite-backed deploy, pre-migration)
-                    # and stays quiet. Anything else — timeout, cancellation, lock
-                    # contention — means space reclamation has STOPPED WORKING, and
-                    # the old DEBUG level is why that was invisible for four days.
-                    if type(e).__name__ == "UndefinedTableError":
-                        logger.debug(
-                            "delete_checkpoint_thread: %s absent for %s (%s)",
-                            table,
-                            thread_id,
-                            e,
-                        )
-                    else:
-                        logger.warning(
-                            "delete_checkpoint_thread: %s prune FAILED for thread %s "
-                            "(%s: %s) — checkpoint rows retained; if this repeats, "
-                            "the checkpointer volume will grow unbounded",
-                            table,
-                            thread_id,
-                            type(e).__name__,
-                            e,
-                        )
-                        raise
-                    continue
-                if not batch.drained:
+                    remains = await conn.fetchval(
+                        f"SELECT EXISTS (SELECT 1 FROM {table} WHERE thread_id = $1)",
+                        thread_id,
+                    )
+                except Exception as exc:
+                    if type(exc).__name__ == "UndefinedTableError":
+                        continue
+                    raise
+                if remains:
                     raise RuntimeError(
-                        "checkpoint prune batch cap left rows behind "
+                        "strict checkpoint prune left rows behind "
                         f"(table={table}, thread_id={thread_id})"
                     )
-                total += batch.deleted
-            if strict:
-                for table in ("checkpoint_writes", "checkpoint_blobs", "checkpoints"):
-                    try:
-                        async with conn.transaction():
-                            remains = await conn.fetchval(
-                                f"SELECT EXISTS (SELECT 1 FROM {table} WHERE thread_id = $1)",
-                                thread_id,
-                            )
-                    except Exception as e:
-                        if type(e).__name__ == "UndefinedTableError":
-                            continue
-                        raise
-                    if remains:
-                        raise RuntimeError(
-                            "strict checkpoint prune left rows behind "
-                            f"(table={table}, thread_id={thread_id})"
-                        )
-            return _CheckpointPruneResult(
-                deleted=total,
-                boundary_complete=True,
-            )
+        return outcome.deleted
 
-        try:
-            result = await self._run_checkpoint_prune_under_authority(
-                authority, thread_id, _delete
-            )
-        except Exception as exc:
-            if strict:
-                raise
-            logger.warning(
-                "delete_checkpoint_thread: authority lost for %s (%s: %s); "
-                "checkpoint rows retained",
-                thread_id,
-                type(exc).__name__,
-                exc,
-            )
-            return 0
-        try:
-            await self._complete_checkpoint_prune_authority(
-                authority,
-                boundary_complete=result.boundary_complete,
-            )
-        except Exception as exc:
-            if strict:
-                raise
-            logger.warning(
-                "delete_checkpoint_thread: cleanup completion verification failed "
-                "for %s after prune (%s: %s)",
-                thread_id,
-                type(exc).__name__,
-                exc,
-            )
-        if strict:
-            # An earlier best-effort prune may already have completed its
-            # admission. A later owner Delete still has to prove that no
-            # checkpoint rows were written after that completion.
-            async with self.acquire() as conn:
-                for table in ("checkpoint_writes", "checkpoint_blobs", "checkpoints"):
-                    try:
-                        remains = await conn.fetchval(
-                            f"SELECT EXISTS (SELECT 1 FROM {table} WHERE thread_id = $1)",
-                            thread_id,
-                        )
-                    except Exception as exc:
-                        if type(exc).__name__ == "UndefinedTableError":
-                            continue
-                        raise
-                    if remains:
-                        raise RuntimeError(
-                            "strict checkpoint prune left rows behind "
-                            f"(table={table}, thread_id={thread_id})"
-                        )
-        return result.deleted
+    async def _thread_job_status_prunes(self, thread_id: str) -> bool:
+        """Whether the job that owns ``thread_id`` has ended for checkpoint pruning.
 
-    async def _delete_thread_rows_batched(
-        self, conn: Any, table: str, thread_id: str
-    ) -> _CheckpointBatchDeleteResult:
-        """Delete one thread's rows from ``table`` in bounded ctid batches.
-
-        Loops until a batch deletes nothing. ``_CHECKPOINT_DELETE_MAX_BATCHES``
-        is a runaway guard, not a functional limit — hitting it logs and returns
-        what was deleted rather than spinning.
+        :func:`checkpoint_prune_steps.job_status_prunes_checkpoints` of the
+        job's status and lane. A thread id that is not a UUID, or whose job row
+        is gone, gives ``False``.
         """
-        deleted = 0
-        for _ in range(_CHECKPOINT_DELETE_MAX_BATCHES):
-            result = await conn.execute(
-                f"DELETE FROM {table} WHERE ctid IN ("
-                f" SELECT ctid FROM {table} WHERE thread_id = $1 LIMIT $2)",
-                thread_id,
-                _CHECKPOINT_DELETE_BATCH,
+
+        try:
+            job_id = UUID(thread_id)
+        except (TypeError, ValueError, AttributeError):
+            return False
+        async with self.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT status, execution_lane FROM jobs WHERE id = $1", job_id
             )
-            batch = 0
-            if isinstance(result, str) and result.startswith("DELETE "):
-                batch = int(result.split()[1])
-            deleted += batch
-            if batch < _CHECKPOINT_DELETE_BATCH:
-                return _CheckpointBatchDeleteResult(deleted=deleted, drained=True)
-        remains = await conn.fetchval(
-            f"SELECT EXISTS (SELECT 1 FROM {table} WHERE thread_id=$1)",
-            thread_id,
+        if row is None:
+            return False
+        return checkpoint_prune_steps.job_status_prunes_checkpoints(
+            row["status"], row["execution_lane"]
         )
-        logger.warning(
-            "delete_checkpoint_thread: %s hit the %s-batch cap for thread %s "
-            "(%s rows deleted so far, remains=%s)",
-            table,
-            _CHECKPOINT_DELETE_MAX_BATCHES,
-            thread_id,
-            deleted,
-            bool(remains),
-        )
-        return _CheckpointBatchDeleteResult(
-            deleted=deleted,
-            drained=not bool(remains),
-        )
+
+    async def _resolve_checkpoint_prune_rate(self, explicit: float | None) -> float:
+        """The WAL rate, in bytes per second, a checkpoint prune paces to.
+
+        A positive ``explicit`` rate; else ``WAL_RATE_SHARE`` of the server's
+        checkpoint WAL ceiling, read on its own pool connection; else
+        ``FALLBACK_WAL_RATE_BYTES_S``. Always positive: the pacer divides by it.
+        """
+
+        if explicit is not None and explicit > 0:
+            return float(explicit)
+        async with self.acquire() as conn:
+            ceiling = await checkpoint_prune_steps.checkpoint_wal_rate_ceiling(conn)
+        rate = 0.0
+        if ceiling is not None:
+            rate = checkpoint_prune_steps.WAL_RATE_SHARE * ceiling
+        if not rate > 0:
+            rate = float(checkpoint_prune_steps.FALLBACK_WAL_RATE_BYTES_S)
+        return rate
 
     async def _prune_checkpoint_thread_steps(
         self,
@@ -10373,6 +10295,7 @@ class PostgresDB:
         pacer: CheckpointPrunePacer | None,
         require_terminal_status: bool = False,
         pace_deadline: float | None = None,
+        log_prefix: str = "prune_checkpoints_keep_last",
     ) -> CheckpointThreadPrune:
         """Prune one checkpoint thread in short steps, one cleanup admission each.
 
@@ -10392,6 +10315,14 @@ class PostgresDB:
         ``pace_deadline`` (``deadline`` when it is ``None``). A strict caller
         raises on failure and does not sleep after the step that drains the
         thread. Only ``Exception`` is caught, so cancellation propagates.
+
+        With ``require_terminal_status`` the job must have ended
+        (:meth:`_thread_job_status_prunes`) before each step, and the step's
+        transaction checks it again under ``FOR SHARE``; a job no longer ended
+        completes the step's admission with nothing deleted and stops the loop
+        with ``"status"``. A strict delete (``keep_n == 0``) checks inside the
+        drained step's transaction that the thread has no rows left.
+        ``log_prefix`` starts the loop's existing warnings.
         """
 
         started = time.monotonic()
@@ -10430,8 +10361,8 @@ class PostgresDB:
         while True:
             # The archive back-off runs before a paced step, but not before
             # the retry of a timed-out step, nor before a strict caller's
-            # first step. The readers swallow errors without a savepoint, so
-            # each runs on its own pool connection, outside any transaction.
+            # first step. Each reader runs on a pool connection, in its own
+            # savepoint or short transaction.
             if pacer is not None and not retrying and not (strict and attempts == 0):
                 async with self.acquire() as conn:
                     archive = await checkpoint_prune_steps.read_archive_state(conn)
@@ -10483,9 +10414,46 @@ class PostgresDB:
             step_cap = cap
 
             async def _step(conn: Any) -> _CheckpointPruneResult:
+                if require_terminal_status:
+                    # The job may have resumed since the check above; its
+                    # first new checkpoint must not be deleted.
+                    job = await conn.fetchrow(
+                        "SELECT status, execution_lane FROM jobs "
+                        "WHERE id = $1::uuid FOR SHARE",
+                        thread_id,
+                    )
+                    if job is None or not (
+                        checkpoint_prune_steps.job_status_prunes_checkpoints(
+                            job["status"], job["execution_lane"]
+                        )
+                    ):
+                        return _CheckpointPruneResult(
+                            deleted=0, boundary_complete=True, job_not_ended=True
+                        )
                 step = await checkpoint_prune_steps.run_checkpoint_prune_step(
                     conn, thread_id, keep_n=step_keep, byte_cap=step_cap
                 )
+                if strict and step_keep == 0 and step.drained:
+                    for table in (
+                        "checkpoint_writes",
+                        "checkpoint_blobs",
+                        "checkpoints",
+                    ):
+                        try:
+                            async with conn.transaction():
+                                remains = await conn.fetchval(
+                                    f"SELECT EXISTS (SELECT 1 FROM {table} WHERE thread_id = $1)",
+                                    thread_id,
+                                )
+                        except Exception as e:
+                            if type(e).__name__ == "UndefinedTableError":
+                                continue
+                            raise
+                        if remains:
+                            raise RuntimeError(
+                                "strict checkpoint prune left rows behind "
+                                f"(table={table}, thread_id={thread_id})"
+                            )
                 return _CheckpointPruneResult(
                     deleted=step.deleted, boundary_complete=True, step=step
                 )
@@ -10518,7 +10486,8 @@ class PostgresDB:
                 if strict:
                     raise
                 logger.warning(
-                    "prune_checkpoints_keep_last: authority lost for %s (%s: %s)",
+                    "%s: authority lost for %s (%s: %s)",
+                    log_prefix,
                     thread_id,
                     type(exc).__name__,
                     exc,
@@ -10535,8 +10504,8 @@ class PostgresDB:
                 if strict:
                     raise
                 logger.warning(
-                    "prune_checkpoints_keep_last: cleanup completion verification "
-                    "failed for %s (%s: %s)",
+                    "%s: cleanup completion verification failed for %s (%s: %s)",
+                    log_prefix,
                     thread_id,
                     type(exc).__name__,
                     exc,
@@ -10610,6 +10579,14 @@ class PostgresDB:
         is asked before each thread; when it answers false the pass stops and
         leaves the rest to the next pass.
 
+        The threads of ended jobs (``TERMINAL_PRUNE_STATUS_SQL``) are
+        candidates too. After keep mode, in the same slice, delete mode runs on
+        them: keep 0 under the end-of-job source and intent, stopping once the
+        job is no longer ended. Its outcome is kept under
+        ``f"{thread_id}:delete"``. A thread whose job has an open admission of
+        another cleanup is left out, since its steps would be refused, and
+        counted in ``held_by_other_cleanup``.
+
         The pass also counts the checkpoint cleanup admissions open for longer
         than ``stale_admission_after_s``. A refused or gated pass reports a
         rate of ``0.0``.
@@ -10665,9 +10642,10 @@ class PostgresDB:
             ),
         )
         candidate_threads: set[str] = set()
+        ended_threads: set[str] = set()
+        held_owners: set[str] = set()
         stale_open_admissions = 0
         oldest_open_admission: datetime | None = None
-        ceiling: float | None = None
         async with self.acquire() as conn:
             for sql, params in candidate_queries:
                 try:
@@ -10678,6 +10656,24 @@ class PostgresDB:
                         "prune_checkpoints_keep_last: candidate scan skipped (%s)",
                         exc,
                     )
+            # The end-of-job prune runs one step; the pass finishes the rest
+            # of an ended job's thread.
+            try:
+                rows = await conn.fetch(
+                    "SELECT DISTINCT t.thread_id FROM ("
+                    " SELECT thread_id FROM checkpoints"
+                    " UNION SELECT thread_id FROM checkpoint_writes"
+                    " UNION SELECT thread_id FROM checkpoint_blobs) t "
+                    "JOIN jobs j ON j.id::text = t.thread_id "
+                    f"WHERE {checkpoint_prune_steps.TERMINAL_PRUNE_STATUS_SQL}"
+                )
+                ended_threads.update(str(row["thread_id"]) for row in rows)
+            except Exception as exc:
+                logger.debug(
+                    "prune_checkpoints_keep_last: candidate scan skipped (%s)",
+                    exc,
+                )
+            candidate_threads |= ended_threads
             # An interrupted generation remains work even when a relaxed new
             # policy would not select any checkpoint rows on its own.
             try:
@@ -10704,34 +10700,43 @@ class PostgresDB:
                     oldest_open_admission = stale["oldest"]
             except Exception as exc:
                 logger.debug("checkpoint admission scan skipped (%s)", exc)
-            if wal_rate_bytes_s is None or not wal_rate_bytes_s > 0:
-                ceiling = await checkpoint_prune_steps.checkpoint_wal_rate_ceiling(conn)
+            # Another cleanup's open admission refuses every step on its
+            # thread, so the pass leaves those threads out.
+            try:
+                owners = await conn.fetch(
+                    "SELECT DISTINCT owner_id FROM vm_workspace_cleanup_admissions "
+                    "WHERE owner_kind = 'job' AND completed_at IS NULL "
+                    "AND source NOT LIKE 'checkpoint_retention_prune:%' "
+                    "AND source <> 'terminal_checkpoint_prune'"
+                )
+                held_owners.update(str(row["owner_id"]) for row in owners)
+            except Exception as exc:
+                logger.debug("checkpoint admission scan skipped (%s)", exc)
 
-        # The pacer divides by the rate, so it is always positive.
-        rate = 0.0
-        if wal_rate_bytes_s is not None and wal_rate_bytes_s > 0:
-            rate = float(wal_rate_bytes_s)
-        elif ceiling is not None:
-            rate = checkpoint_prune_steps.WAL_RATE_SHARE * ceiling
-        if not rate > 0:
-            rate = float(checkpoint_prune_steps.FALLBACK_WAL_RATE_BYTES_S)
+        rate = await self._resolve_checkpoint_prune_rate(wal_rate_bytes_s)
         pacer = CheckpointPrunePacer(rate)
+
+        held = candidate_threads & held_owners
+        candidate_threads -= held
 
         threads: dict[str, CheckpointThreadPrune] = {}
         ordered = sorted(candidate_threads)
         archive_stopped = False
+        archive_outcome = CheckpointThreadPrune(
+            deleted=0,
+            blob_bytes=0,
+            steps=0,
+            seconds=0.0,
+            drained=False,
+            refused=False,
+            stopped_on="archive",
+            prunable_bytes=None,
+        )
         for index, thread_id in enumerate(ordered):
             if archive_stopped:
-                threads[thread_id] = CheckpointThreadPrune(
-                    deleted=0,
-                    blob_bytes=0,
-                    steps=0,
-                    seconds=0.0,
-                    drained=False,
-                    refused=False,
-                    stopped_on="archive",
-                    prunable_bytes=None,
-                )
+                threads[thread_id] = archive_outcome
+                if thread_id in ended_threads:
+                    threads[f"{thread_id}:delete"] = archive_outcome
                 continue
             if keep_going is not None and not keep_going():
                 break
@@ -10757,12 +10762,38 @@ class PostgresDB:
             threads[thread_id] = outcome
             if outcome.stopped_on == "archive":
                 archive_stopped = True
+            if thread_id not in ended_threads:
+                continue
+            if archive_stopped:
+                threads[f"{thread_id}:delete"] = archive_outcome
+                continue
+            # Keep mode ran first and replayed a stuck keep-last admission;
+            # delete mode replays a stuck end-of-job admission.
+            deleted_outcome = await self._prune_checkpoint_thread_steps(
+                thread_id,
+                keep_n=0,
+                source="terminal_checkpoint_prune",
+                intent={"mode": "delete_thread"},
+                strict=False,
+                resume_retention_generation=False,
+                deadline=deadline,
+                max_steps=None,
+                batch_bytes=batch_bytes,
+                pacer=pacer,
+                require_terminal_status=True,
+                pace_deadline=pass_deadline,
+                log_prefix="delete_checkpoint_thread",
+            )
+            threads[f"{thread_id}:delete"] = deleted_outcome
+            if deleted_outcome.stopped_on == "archive":
+                archive_stopped = True
         return CheckpointRetentionPass(
             deleted=sum(outcome.deleted for outcome in threads.values()),
             threads=threads,
             stale_open_admissions=stale_open_admissions,
             oldest_open_admission=oldest_open_admission,
             wal_rate_bytes_s=rate,
+            held_by_other_cleanup=len(held),
         )
 
     async def prune_checkpoints_keep_last(self, keep_n: int) -> int:

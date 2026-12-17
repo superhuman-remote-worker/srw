@@ -1,4 +1,7 @@
-"""Durable VM workspace recovery contracts against PostgreSQL 15."""
+"""Durable VM workspace recovery contracts against PostgreSQL.
+
+The image is ``VM_RECOVERY_TEST_PG_IMAGE`` (default ``postgres:15``).
+"""
 
 from __future__ import annotations
 
@@ -239,7 +242,10 @@ async def ensure_langgraph_checkpoint_schema(app_pg) -> None:
     """Create LangGraph's own checkpoint tables, as the saver's ``setup()`` does.
 
     Each migration runs as its own statement outside a transaction, because
-    the index migrations use ``CREATE INDEX CONCURRENTLY``.
+    the index migrations use ``CREATE INDEX CONCURRENTLY``. Every migration
+    re-runs on every call, on purpose (each is idempotent): that recreates a
+    table a test dropped, where ``setup()`` skips the versions
+    ``checkpoint_migrations`` already records.
     """
 
     migrations = BasePostgresSaver.MIGRATIONS
@@ -2212,34 +2218,6 @@ async def test_terminal_checkpoint_prune_missing_table_uses_savepoint(
     admissions = await checkpoint_cleanup_admissions(app_pg, job_id)
     assert len(admissions) == 1
     assert admissions[0]["outcome"] == "completed"
-
-
-@pytest.mark.asyncio
-async def test_terminal_checkpoint_prune_batch_cap_rolls_back_and_retries(
-    app_pg, monkeypatch
-) -> None:
-    import orchestrator.database.postgres as postgres_module
-
-    monkeypatch.setenv("CHECKPOINTER_BACKEND", "postgres")
-    monkeypatch.setattr(postgres_module, "_CHECKPOINT_DELETE_BATCH", 2)
-    monkeypatch.setattr(postgres_module, "_CHECKPOINT_DELETE_MAX_BATCHES", 1)
-    job_id, _ = await insert_leased_job(app_pg)
-    await prepare_checkpoint_rows(app_pg, job_id, checkpoint_count=3)
-    db = postgres_db(app_pg)
-
-    assert await db.delete_checkpoint_thread(str(job_id)) == 0
-    assert await checkpoint_row_counts(app_pg, job_id) == (3, 3, 3)
-    admissions = await checkpoint_cleanup_admissions(app_pg, job_id)
-    assert len(admissions) == 1
-    assert admissions[0]["completed_at"] is None
-
-    monkeypatch.setattr(postgres_module, "_CHECKPOINT_DELETE_MAX_BATCHES", 2)
-    assert await db.delete_checkpoint_thread(str(job_id)) == 9
-    assert await checkpoint_row_counts(app_pg, job_id) == (0, 0, 0)
-    replayed = await checkpoint_cleanup_admissions(app_pg, job_id)
-    assert len(replayed) == 1
-    assert replayed[0]["id"] == admissions[0]["id"]
-    assert replayed[0]["outcome"] == "completed"
 
 
 def recovery_guest_network(challenge: str = "fresh-challenge") -> dict:

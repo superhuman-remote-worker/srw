@@ -1,5 +1,5 @@
-"""Bounded checkpoint prune steps, and the keep-last pass that runs them,
-against PostgreSQL and LangGraph's own tables.
+"""Bounded checkpoint prune steps, and the retention pass and end-of-job
+prune that run them, against PostgreSQL and LangGraph's own tables.
 
 Runs on ``postgres:15`` by default and on 16 with
 ``VM_RECOVERY_TEST_PG_IMAGE=postgres:16`` (the fixtures' image switch).
@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import os
 from typing import Annotated, TypedDict
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from langchain_core.messages import AIMessage
@@ -29,7 +29,10 @@ from orchestrator.database.checkpoint_prune_steps import (
     run_checkpoint_prune_step,
     wal_bytes_since,
 )
-from orchestrator.database.postgres import _checkpoint_retention_source
+from orchestrator.database.postgres import (
+    JobCheckpointPruneNotReady,
+    _checkpoint_retention_source,
+)
 from orchestrator.services.vm_workspace_recovery_store import VMWorkspaceRecoveryStore
 from tests import test_vm_workspace_recovery_real_postgres as recovery
 from tests.test_vm_workspace_recovery_real_postgres import (
@@ -289,6 +292,9 @@ class _ArchiveModeOn:
 
     async def fetchrow(self, sql, *args):
         return await self._conn.fetchrow(sql, *args)
+
+    def transaction(self):
+        return self._conn.transaction()
 
 
 @pytest.mark.asyncio
@@ -774,3 +780,265 @@ async def test_legacy_string_thread_is_pruned_in_steps_without_an_admission(
             await conn.fetchval("SELECT count(*) FROM vm_workspace_cleanup_admissions")
             == 0
         )
+
+
+# Delete mode: the end-of-job prune, and the sweeper finishing the threads of
+# ended jobs.
+
+
+async def _insert_job(app_pg, *, status: str, execution_lane: str) -> UUID:
+    """A job row written the way ``insert_cleanup_owner_job`` writes one."""
+
+    job_id = uuid4()
+    async with app_pg.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO jobs (id, description, status, execution_lane) "
+            "VALUES ($1, 'cleanup owner', $2, $3)",
+            job_id,
+            status,
+            execution_lane,
+        )
+    return job_id
+
+
+def _record_steps(monkeypatch) -> list[tuple[str, int]]:
+    """Record ``(thread_id, keep_n)`` of every step the pass runs."""
+
+    calls: list[tuple[str, int]] = []
+    real_step = steps.run_checkpoint_prune_step
+
+    async def _recording_step(conn, thread_id, *, keep_n, byte_cap):
+        calls.append((thread_id, keep_n))
+        return await real_step(conn, thread_id, keep_n=keep_n, byte_cap=byte_cap)
+
+    monkeypatch.setattr(steps, "run_checkpoint_prune_step", _recording_step)
+    return calls
+
+
+@pytest.mark.asyncio
+async def test_each_step_leaves_no_dangling_reference_in_delete_mode(
+    app_pg, monkeypatch
+):
+    monkeypatch.setenv("CHECKPOINTER_BACKEND", "postgres")
+    job_id, _ = await insert_leased_job(app_pg)
+    await prepare_checkpoint_rows(
+        app_pg, job_id, checkpoint_count=10, blob_bytes=_PASS_BLOB_BYTES
+    )
+    db = postgres_db(app_pg)
+
+    outcome = await db._prune_checkpoint_thread_steps(
+        str(job_id),
+        keep_n=0,
+        source="terminal_checkpoint_prune",
+        intent={"mode": "delete_thread"},
+        strict=False,
+        resume_retention_generation=False,
+        deadline=None,
+        max_steps=1,
+        batch_bytes=_PASS_BATCH_BYTES,
+        pacer=None,
+    )
+
+    assert outcome.steps == 1
+    assert outcome.drained is False
+    writes, blobs, checkpoints = await checkpoint_row_counts(app_pg, job_id)
+    # Only blobs may remain: no checkpoint is left to reference a missing
+    # blob, and no write is left without its checkpoint.
+    assert (writes, checkpoints) == (0, 0)
+    assert blobs == 8
+
+
+@pytest.mark.asyncio
+async def test_dacc25a0_shaped_thread_drains_and_its_admission_completes(
+    app_pg, monkeypatch
+):
+    monkeypatch.setenv("CHECKPOINTER_BACKEND", "postgres")
+    job_id = await _insert_job(app_pg, status="failed", execution_lane="pinned")
+    await prepare_checkpoint_rows(
+        app_pg, job_id, checkpoint_count=40, blob_bytes=_PASS_BLOB_BYTES
+    )
+    db = postgres_db(app_pg)
+    stuck = await db._acquire_checkpoint_prune_authority(
+        str(job_id),
+        source="terminal_checkpoint_prune",
+        intent={"mode": "delete_thread"},
+    )
+    assert stuck.allowed and stuck.admission_id is not None
+
+    result = await _retention_pass(db, 3, pass_budget_s=30)
+
+    # Keep mode is refused by the open end-of-job admission; delete mode
+    # replays it.
+    assert result.threads[str(job_id)].refused is True
+    deleted = result.threads[f"{job_id}:delete"]
+    assert deleted.drained is True
+    assert await checkpoint_row_counts(app_pg, job_id) == (0, 0, 0)
+    admissions = await _admissions_by_completion(app_pg, job_id)
+    assert admissions[0]["id"] == stuck.admission_id
+    assert all(row["outcome"] == "completed" for row in admissions)
+    assert len(admissions) == deleted.steps
+    assert await _open_checkpoint_admissions(app_pg) == 0
+
+
+@pytest.mark.asyncio
+async def test_718a0ecc_shaped_thread_drains_through_both_modes(app_pg, monkeypatch):
+    monkeypatch.setenv("CHECKPOINTER_BACKEND", "postgres")
+    job_id = await _insert_job(app_pg, status="cancelled", execution_lane="pinned")
+    await prepare_checkpoint_rows(
+        app_pg, job_id, checkpoint_count=40, blob_bytes=_PASS_BLOB_BYTES
+    )
+    db = postgres_db(app_pg)
+    stuck = await db._acquire_checkpoint_prune_authority(
+        str(job_id),
+        source=_checkpoint_retention_source(str(job_id), 3),
+        intent={"mode": "keep_last", "keep_n": 3},
+    )
+    assert stuck.allowed and stuck.admission_id is not None
+
+    result = await _retention_pass(db, 3, pass_budget_s=30)
+
+    assert result.threads[str(job_id)].drained is True
+    assert result.threads[f"{job_id}:delete"].drained is True
+    assert await checkpoint_row_counts(app_pg, job_id) == (0, 0, 0)
+    admissions = await _admissions_by_completion(app_pg, job_id)
+    assert admissions[0]["id"] == stuck.admission_id
+    assert all(row["outcome"] == "completed" for row in admissions)
+    assert await _open_checkpoint_admissions(app_pg) == 0
+
+
+@pytest.mark.asyncio
+async def test_terminal_drain_stops_when_the_job_is_no_longer_ended(
+    app_pg, monkeypatch
+):
+    monkeypatch.setenv("CHECKPOINTER_BACKEND", "postgres")
+    job_id = await _insert_job(app_pg, status="failed", execution_lane="pinned")
+    await prepare_checkpoint_rows(
+        app_pg, job_id, checkpoint_count=40, blob_bytes=_PASS_BLOB_BYTES
+    )
+    db = postgres_db(app_pg)
+    resumed: list[int] = []
+
+    async def _resume_after_the_first_delete_step(step_number: int) -> None:
+        if resumed:
+            return
+        async with app_pg.acquire() as conn:
+            delete_steps = await conn.fetchval(
+                "SELECT count(*) FROM vm_workspace_cleanup_admissions "
+                "WHERE owner_kind='job' AND owner_id=$1 "
+                "AND source='terminal_checkpoint_prune' AND outcome='completed'",
+                job_id,
+            )
+            if delete_steps:
+                await conn.execute(
+                    "UPDATE jobs SET status='processing' WHERE id=$1", job_id
+                )
+                resumed.append(step_number)
+
+    _install_hook_pacer(monkeypatch, _resume_after_the_first_delete_step)
+
+    result = await _retention_pass(db, 3, pass_budget_s=30)
+
+    assert len(resumed) == 1
+    assert result.threads[str(job_id)].drained is True
+    deleted = result.threads[f"{job_id}:delete"]
+    assert deleted.stopped_on == "status"
+    assert deleted.steps == 1
+    assert (await checkpoint_row_counts(app_pg, job_id))[1] > 0
+    assert await _open_checkpoint_admissions(app_pg) == 0
+
+
+@pytest.mark.asyncio
+async def test_strict_delete_of_a_two_step_thread_answers_not_ready_then_succeeds(
+    app_pg, monkeypatch
+):
+    monkeypatch.setenv("CHECKPOINTER_BACKEND", "postgres")
+    # 64 KiB blobs and a 64 KiB batch: one blob per step, so two steps.
+    monkeypatch.setattr(steps, "DEFAULT_BATCH_BYTES", 65536)
+    job_id, _ = await insert_leased_job(app_pg)
+    await prepare_checkpoint_rows(
+        app_pg, job_id, checkpoint_count=2, blob_bytes=_PASS_BLOB_BYTES
+    )
+    db = postgres_db(app_pg)
+
+    monkeypatch.setattr(postgres_module, "_STRICT_CHECKPOINT_PRUNE_BUDGET_S", 0)
+    with pytest.raises(JobCheckpointPruneNotReady):
+        await db.delete_checkpoint_thread(str(job_id), strict=True)
+    assert await checkpoint_row_counts(app_pg, job_id) == (0, 1, 0)
+
+    monkeypatch.setattr(postgres_module, "_STRICT_CHECKPOINT_PRUNE_BUDGET_S", 20.0)
+    assert await db.delete_checkpoint_thread(str(job_id), strict=True) == 1
+    assert await checkpoint_row_counts(app_pg, job_id) == (0, 0, 0)
+    admissions = await checkpoint_cleanup_admissions(app_pg, job_id)
+    assert len(admissions) == 2
+    assert all(row["outcome"] == "completed" for row in admissions)
+    assert await _open_checkpoint_admissions(app_pg) == 0
+
+
+@pytest.mark.asyncio
+async def test_status_changed_inside_the_step_completes_the_admission_without_deleting(
+    app_pg, monkeypatch
+):
+    monkeypatch.setenv("CHECKPOINTER_BACKEND", "postgres")
+    # Ended when the pass scans, so the pass visits delete mode for it.
+    job_id = await _insert_job(app_pg, status="failed", execution_lane="pinned")
+    await prepare_checkpoint_rows(
+        app_pg, job_id, checkpoint_count=10, blob_bytes=_PASS_BLOB_BYTES
+    )
+    db = postgres_db(app_pg)
+
+    async def _ended_then_resumed(thread_id: str) -> bool:
+        # The loop's check answers "ended"; the job resumes right after it,
+        # so it is processing when the step's transaction reads it.
+        async with app_pg.acquire() as conn:
+            await conn.execute(
+                "UPDATE jobs SET status='processing' WHERE id=$1", job_id
+            )
+        return True
+
+    monkeypatch.setattr(db, "_thread_job_status_prunes", _ended_then_resumed)
+
+    # Keep 10 of 10, so keep mode deletes nothing either.
+    result = await _retention_pass(db, 10, pass_budget_s=30)
+
+    deleted = result.threads[f"{job_id}:delete"]
+    assert deleted.stopped_on == "status"
+    assert deleted.deleted == 0
+    assert await checkpoint_row_counts(app_pg, job_id) == (10, 10, 10)
+    admissions = await checkpoint_cleanup_admissions(app_pg, job_id)
+    delete_mode = [
+        row for row in admissions if row["source"] == "terminal_checkpoint_prune"
+    ]
+    assert len(delete_mode) == 1
+    assert delete_mode[0]["outcome"] == "completed"
+    assert await _open_checkpoint_admissions(app_pg) == 0
+
+
+@pytest.mark.asyncio
+async def test_thread_held_by_another_cleanup_is_skipped_and_counted(
+    app_pg, monkeypatch
+):
+    monkeypatch.setenv("CHECKPOINTER_BACKEND", "postgres")
+    job_id = await _insert_job(app_pg, status="failed", execution_lane="pinned")
+    await prepare_checkpoint_rows(
+        app_pg, job_id, checkpoint_count=10, blob_bytes=_PASS_BLOB_BYTES
+    )
+    store = VMWorkspaceRecoveryStore(app_pg, worker_id="other-cleanup")
+    held = await store.acquire_cleanup_permit(
+        owner_kind="job",
+        owner_id=job_id,
+        pvc_uid=None,
+        request_id=uuid4(),
+        source="completion_workspace_teardown",
+        intent_digest="sha256:completion-teardown",
+    )
+    assert held.allowed and held.admission_id is not None
+    step_calls = _record_steps(monkeypatch)
+
+    result = await _retention_pass(postgres_db(app_pg), 3)
+
+    assert result.held_by_other_cleanup == 1
+    assert step_calls == []
+    assert result.threads == {}
+    assert await checkpoint_row_counts(app_pg, job_id) == (10, 10, 10)
+    admissions = await checkpoint_cleanup_admissions(app_pg, job_id)
+    assert [row["id"] for row in admissions] == [held.admission_id]

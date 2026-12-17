@@ -16,6 +16,7 @@ from orchestrator.database import checkpoint_prune_steps as steps
 from orchestrator.database.checkpoint_prune_steps import (
     ArchiveState,
     CheckpointPrunePacer,
+    checkpoint_wal_rate_ceiling,
     is_prune_timeout,
     job_status_prunes_checkpoints,
     read_archive_state,
@@ -35,6 +36,19 @@ class UndefinedTableError(Exception):
 
 def _normalized(sql: str) -> str:
     return " ".join(sql.split())
+
+
+def _with_savepoints(conn):
+    """Give a mocked connection the ``transaction()`` the readers enter."""
+
+    def _transaction():
+        transaction = MagicMock()
+        transaction.__aenter__ = AsyncMock(return_value=None)
+        transaction.__aexit__ = AsyncMock(return_value=False)
+        return transaction
+
+    conn.transaction = MagicMock(side_effect=_transaction)
+    return conn
 
 
 def _conn(
@@ -238,7 +252,7 @@ async def test_pacer_without_rate_never_sleeps():
 
 @pytest.mark.asyncio
 async def test_pacer_falls_back_without_a_wal_position():
-    conn = AsyncMock()
+    conn = _with_savepoints(AsyncMock())
     conn.fetchval = AsyncMock(side_effect=RuntimeError("recovery is in progress"))
 
     assert await read_wal_insert_lsn(conn) is None
@@ -258,7 +272,7 @@ def test_wal_segment_number_parses_names():
 
 
 def _archiver_conn(row: dict | None, *, archive_mode: str = "on", error=None):
-    conn = AsyncMock()
+    conn = _with_savepoints(AsyncMock())
     conn.fetchval = AsyncMock(return_value=archive_mode)
     if error is not None:
         conn.fetchrow = AsyncMock(side_effect=error)
@@ -315,3 +329,35 @@ async def test_archive_state_is_none_when_off_or_unreadable():
 
     unreadable = _archiver_conn(None, error=RuntimeError("permission denied"))
     assert await read_archive_state(unreadable) is None
+
+
+@pytest.mark.asyncio
+async def test_a_reader_error_inside_its_savepoint_returns_none():
+    """A failing reader rolls back its own savepoint, not the caller's transaction."""
+
+    readers = (
+        lambda conn: read_wal_insert_lsn(conn),
+        lambda conn: wal_bytes_since(conn, "0/16B3740"),
+        lambda conn: checkpoint_wal_rate_ceiling(conn),
+        lambda conn: read_archive_state(conn),
+    )
+    for reader in readers:
+        savepoints: list[MagicMock] = []
+
+        def _transaction():
+            savepoint = MagicMock()
+            savepoint.__aenter__ = AsyncMock(return_value=None)
+            savepoint.__aexit__ = AsyncMock(return_value=False)
+            savepoints.append(savepoint)
+            return savepoint
+
+        conn = AsyncMock()
+        conn.transaction = MagicMock(side_effect=_transaction)
+        conn.fetchval = AsyncMock(side_effect=RuntimeError("canceling statement"))
+        conn.fetchrow = AsyncMock(side_effect=RuntimeError("canceling statement"))
+
+        assert await reader(conn) is None
+        assert len(savepoints) == 1
+        savepoints[0].__aenter__.assert_awaited_once()
+        # The error left through the savepoint, which rolls it back.
+        assert savepoints[0].__aexit__.await_args.args[0] is RuntimeError

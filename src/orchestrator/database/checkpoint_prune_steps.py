@@ -21,6 +21,11 @@ WAL archive lags (:func:`read_archive_state`).
 The step reads and returns sizes and counts only: it never selects a blob, a
 checkpoint body or its metadata, which can hold credentials.
 
+The readers return ``None`` on any error. Each runs its statements inside
+``conn.transaction()``: a savepoint when the connection is already in a
+transaction, a short transaction otherwise, so a failing reader never aborts
+the caller's transaction.
+
 The module constants are read at call time, so tests can monkeypatch them.
 """
 
@@ -274,7 +279,8 @@ async def read_wal_insert_lsn(conn: Any) -> str | None:
     """The server's current WAL insert position, or ``None`` when unreadable."""
 
     try:
-        return await conn.fetchval(_WAL_INSERT_LSN_SQL)
+        async with conn.transaction():
+            return await conn.fetchval(_WAL_INSERT_LSN_SQL)
     except Exception:
         return None
 
@@ -283,7 +289,8 @@ async def wal_bytes_since(conn: Any, lsn: str) -> int | None:
     """WAL bytes written since ``lsn``, or ``None`` when unreadable."""
 
     try:
-        return await conn.fetchval(_WAL_BYTES_SINCE_SQL, lsn)
+        async with conn.transaction():
+            return await conn.fetchval(_WAL_BYTES_SINCE_SQL, lsn)
     except Exception:
         return None
 
@@ -296,7 +303,8 @@ async def checkpoint_wal_rate_ceiling(conn: Any) -> float | None:
     """
 
     try:
-        ceiling = float(await conn.fetchval(_CHECKPOINT_WAL_RATE_CEILING_SQL))
+        async with conn.transaction():
+            ceiling = float(await conn.fetchval(_CHECKPOINT_WAL_RATE_CEILING_SQL))
     except Exception:
         return None
     if not ceiling > 0:
@@ -390,9 +398,10 @@ async def read_archive_state(conn: Any) -> ArchiveState | None:
     """
 
     try:
-        if await conn.fetchval(_ARCHIVE_MODE_SQL) == "off":
-            return None
-        row = await conn.fetchrow(_ARCHIVE_STATE_SQL)
+        async with conn.transaction():
+            if await conn.fetchval(_ARCHIVE_MODE_SQL) == "off":
+                return None
+            row = await conn.fetchrow(_ARCHIVE_STATE_SQL)
         segment_bytes = row["segment_bytes"]
         current = wal_segment_number(row["current_wal"], segment_bytes)
         archived = wal_segment_number(row["last_archived_wal"], segment_bytes)

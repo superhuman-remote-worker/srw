@@ -100,24 +100,32 @@ class TestDeleteCheckpointThread:
         conn.execute.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_deletes_three_tables_when_postgres(self, monkeypatch):
+    async def test_one_step_deletes_the_thread(self, monkeypatch):
         monkeypatch.setenv("CHECKPOINTER_BACKEND", "postgres")
         conn = AsyncMock()
-        conn.execute = AsyncMock(return_value="DELETE 2")
-        conn.fetchval = AsyncMock(return_value=False)
         db = _make_db(conn)
+        calls = []
+
+        async def _run_step(conn, thread_id, *, keep_n, byte_cap):
+            calls.append((thread_id, keep_n, byte_cap))
+            return CheckpointPruneStep(
+                checkpoints=2,
+                writes=2,
+                blob_rows=2,
+                blob_bytes=32,
+                prunable_bytes=32,
+                drained=True,
+            )
+
+        monkeypatch.setattr(
+            checkpoint_prune_steps, "run_checkpoint_prune_step", _run_step
+        )
 
         deleted = await db.delete_checkpoint_thread("job-1")
 
-        assert deleted == 6  # 3 tables × 2 rows
-        assert conn.execute.await_count == 3
-        tables = {
-            call.args[0].split("FROM ")[1].split()[0]
-            for call in conn.execute.await_args_list
-        }
-        assert tables == {"checkpoint_writes", "checkpoint_blobs", "checkpoints"}
-        for call in conn.execute.await_args_list:
-            assert call.args[1] == "job-1"  # thread_id bound as $1
+        assert deleted == 6  # 3 tables × 2 rows, in one step
+        assert calls == [("job-1", 0, checkpoint_prune_steps.DEFAULT_BATCH_BYTES)]
+        conn.execute.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_missing_table_is_nonfatal(self, monkeypatch):
@@ -151,17 +159,24 @@ class TestUpdateJobStatusPrunes:
     async def test_terminal_status_triggers_prune(self, monkeypatch):
         monkeypatch.setenv("CHECKPOINTER_BACKEND", "postgres")
         conn = AsyncMock()
-        # first execute = the UPDATE, next three = the checkpoint DELETEs
-        conn.execute = AsyncMock(
-            side_effect=["UPDATE 1", "DELETE 0", "DELETE 0", "DELETE 0"]
-        )
+        conn.execute = AsyncMock(return_value="UPDATE 1")
         db = _make_db(conn)
+        calls = []
+
+        async def _run_step(conn, thread_id, *, keep_n, byte_cap):
+            calls.append((thread_id, keep_n))
+            return _step(deleted=0, drained=True)
+
+        monkeypatch.setattr(
+            checkpoint_prune_steps, "run_checkpoint_prune_step", _run_step
+        )
 
         ok = await db.update_job_status(_JOB_ID, status="completed")
 
         assert ok is True
-        assert conn.execute.await_count == 4  # UPDATE + 3 DELETEs
+        assert conn.execute.await_count == 1  # the UPDATE; the step is stubbed
         assert conn.execute.await_args_list[0].args[0].startswith("UPDATE jobs")
+        assert calls == [(_JOB_ID, 0)]
 
     @pytest.mark.asyncio
     async def test_non_terminal_status_does_not_prune(self, monkeypatch):
@@ -501,6 +516,19 @@ class TestPruneCheckpointsKeepLast:
 
         assert result.wal_rate_bytes_s == 1048576.0
         assert [rate for rate, _ in env.built] == [1048576.0]
+
+    @pytest.mark.asyncio
+    async def test_rate_is_half_the_ceiling_without_an_explicit_rate(self, monkeypatch):
+        env = _retention_env(
+            monkeypatch, [_THREAD_A], [_step(drained=True)], ceiling=4e6
+        )
+
+        assert await env.db._resolve_checkpoint_prune_rate(None) == 2e6
+        assert await env.db._resolve_checkpoint_prune_rate(0) == 2e6
+        assert await env.db._resolve_checkpoint_prune_rate(5e5) == 5e5
+        result = await env.db.run_checkpoint_retention_pass(3)
+        assert result.wal_rate_bytes_s == 2e6
+        assert [rate for rate, _ in env.built] == [2e6]
 
     @pytest.mark.asyncio
     async def test_fallback_pacing_on_deleted_bytes_without_a_wal_position(
