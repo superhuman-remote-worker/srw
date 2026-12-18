@@ -11962,7 +11962,7 @@ describe('PersistentChatService — usage.updated telemetry', () => {
       expect(turns.find(isSystemTurn)!.subagentRecovery).toMatchObject({ declined: 1, retired: 1, finished: 1 });
     });
 
-    it('renders a single call the per-child path recovered exactly as before', () => {
+    it('preserves the original recovered call inside the activity group', () => {
       // No marker anywhere: the old path writes no tool row for an orphaned
       // call, or leaves a durable one alone, and adds an event of its own.
       const legacyEvent = {
@@ -11984,8 +11984,9 @@ describe('PersistentChatService — usage.updated telemetry', () => {
       for (const turns of [orphaned, durable]) {
         const turn = turns.find(isAssistantTurn) as AssistantTurn;
         const groups = groupEvents(turn.events);
-        expect(groups.map((g) => g.kind)).toEqual(['single']);
+        expect(groups.map((g) => g.kind)).toEqual(['folded']);
         const call = turn.events.find(isToolCall)!;
+        expect(groups[0]).toMatchObject({events: [call]});
         expect('recovery' in call).toBe(false);
         expect(call.status).toBe('completed');
         const notice = turns.find(isSystemTurn)!;
@@ -12024,9 +12025,9 @@ describe('PersistentChatService — usage.updated telemetry', () => {
 
       const turn = turns.find(isAssistantTurn) as AssistantTurn;
       const groups = groupEvents(turn.events);
-      expect(groups.map((g) => g.kind)).toEqual(['delegate_batch', 'single']);
+      expect(groups.map((g) => g.kind)).toEqual(['delegate_batch', 'folded']);
       const batch = groups[0] as { kind: 'delegate_batch'; events: ToolCallEvent[] };
-      const lone = (groups[1] as { kind: 'single'; event: ToolCallEvent }).event;
+      const [lone] = (groups[1] as { kind: 'folded'; events: ToolCallEvent[] }).events;
 
       const loneView = toolCardViewFromEvent(lone);
       expect(loneView.status).toBe('ok');

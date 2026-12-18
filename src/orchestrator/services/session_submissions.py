@@ -48,8 +48,9 @@ _OPEN = """
       FROM thread_events WHERE thread_id=$1 AND epoch=$2 AND kind=ANY($3::text[])
      ORDER BY seq DESC LIMIT 1
 """
-_EDITABLE = {"waiting", "paused"}
-_CAN_REMOVE = _EDITABLE | {"review", "uncertain", "held"}
+# Pickup locks the same row and reads its content as it moves held -> preparing.
+_EDITABLE = {"waiting", "paused", "held"}
+_CAN_REMOVE = _EDITABLE | {"review", "uncertain"}
 _ACTIVE = ("created", "active", "awaiting_user")
 _ITEM_KEYS = (
     "id",

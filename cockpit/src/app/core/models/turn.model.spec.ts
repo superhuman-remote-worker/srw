@@ -218,90 +218,62 @@ describe('groupEvents', () => {
         expect(groupEvents([])).toEqual([]);
     });
 
-    it('MERGES tool runs across an interleaved thought — the whole point', () => {
-        // The old rule broke a run at every thought, so a turn that alternated
-        // thought/tools/thought/tools rendered as a dozen rows even though each
-        // run folded. Only the latest tool (b4) stays pinned.
-        const g = groupEvents([tool('b0'), tool('b1'), tht('b2'), tool('b3'), tool('b4')]);
-        expect(shapeOf(g)).toEqual(['folded(b0,b1,b2,b3)', 'single(b4)']);
+    it('starts the same group at the first event and keeps it through out-of-order results', () => {
+        const first = tool('a', 'running');
+        for (const events of [
+            [first],
+            [first, tool('b', 'pending')],
+            [first, tool('b', 'running')],
+            [first, tool('b'), tht('c', 'streaming')],
+            [tool('a'), tool('b'), tht('c'), tool('d', 'running')],
+            [tool('a'), tool('b'), tht('c'), tool('d')],
+        ]) {
+            expect(groupEvents(events)).toEqual([{kind: 'folded', id: 'a', events}]);
+        }
     });
 
-    it('never folds text — it is the answer', () => {
-        // b4 is the latest tool call so it pins; b1..b3 fold between the two texts.
-        const g = groupEvents([txt('b0', 'plan'), tool('b1'), tool('b2'), tool('b3'), tool('b4'), txt('b5', 'done')]);
-        expect(shapeOf(g)).toEqual(['single(b0)', 'folded(b1,b2,b3)', 'single(b4)', 'single(b5)']);
+    it('keeps a streaming thought in place when the next tool starts', () => {
+        expect(shapeOf(groupEvents([tht('a', 'streaming')]))).toEqual(['folded(a)']);
+        expect(shapeOf(groupEvents([tht('a'), tool('b', 'running')]))).toEqual(['folded(a,b)']);
     });
 
-    it('never folds a compaction marker', () => {
-        const comp = {kind: 'compaction', id: 'b2', summary: 's', startedAt: 0} as const;
-        const g = groupEvents([tool('b0'), tht('b1'), comp, tool('b3'), tool('b4'), tool('b5')]);
-        expect(shapeOf(g)).toEqual(['folded(b0,b1)', 'single(b2)', 'folded(b3,b4)', 'single(b5)']);
+    it('keeps narration, corrections, compaction, notifications and answers in order', () => {
+        const events: TurnEvent[] = [
+            txt('a', 'plan'), tht('b'), tool('c'), comp('d'), tool('e'),
+            {kind: 'correction', id: 'f', content: 'Focus on tests', startedAt: 0},
+            tht('g'), notify('h'), tool('i'), txt('j', 'done'),
+        ];
+        expect(shapeOf(groupEvents(events))).toEqual([
+            'single(a)', 'folded(b,c)', 'single(d)', 'folded(e)', 'single(f)',
+            'folded(g)', 'single(h)', 'folded(i)', 'single(j)',
+        ]);
     });
 
-    it('never folds notify_user — an officer→user message is first-class, like text', () => {
-        // Buried mid-run between plain tool calls, the message must still
-        // surface as its own bubble rather than vanish into the chip.
-        const g = groupEvents([tool('b0'), tool('b1'), notify('b2'), tool('b3'), tool('b4'), tool('b5')]);
-        expect(shapeOf(g)).toEqual(['folded(b0,b1)', 'single(b2)', 'folded(b3,b4)', 'single(b5)']);
+    it('preserves arguments, results and thought content without reordering or copying the events', () => {
+        const events: TurnEvent[] = [
+            {...tool('a'), args: {path: 'notes'}, result: 'contents'},
+            {...tht('b'), content: 'checking the next file'},
+            tool('c', 'denied'),
+        ];
+        const [group] = groupEvents(events);
+        expect(group.kind).toBe('folded');
+        if (group.kind === 'folded') {
+            expect(group.events).toHaveLength(events.length);
+            events.forEach((event, index) => expect(group.events[index]).toBe(event));
+        }
     });
 
-    describe('the live edge', () => {
-        it('pins every in-flight call — 5 tools at once means 5 cards', () => {
-            const g = groupEvents([
-                tool('b0'), tool('b1', 'running'), tool('b2', 'running'),
-                tool('b3', 'running'), tool('b4', 'running'), tool('b5', 'pending'),
-            ]);
-            // b0 alone is below MIN_FOLD_RUN, so it renders inline rather than chipping.
-            expect(shapeOf(g)).toEqual([
-                'single(b0)', 'single(b1)', 'single(b2)', 'single(b3)', 'single(b4)', 'single(b5)',
-            ]);
-        });
-
-        it('drops each call into the chip as it completes', () => {
-            const g = groupEvents([
-                tool('b0'), tool('b1'), tool('b2'), tool('b3', 'running'), tool('b4', 'running'),
-            ]);
-            expect(shapeOf(g)).toEqual(['folded(b0,b1,b2)', 'single(b3)', 'single(b4)']);
-        });
-
-        it('pins a streaming thought', () => {
-            // No tool call here, so nothing competes for the latest-tool pin.
-            const g = groupEvents([tht('b0'), tht('b1'), tht('b2'), tht('b3', 'streaming')]);
-            expect(shapeOf(g)).toEqual(['folded(b0,b1,b2)', 'single(b3)']);
-        });
-
-        it('always pins the latest tool call, even in a finished turn', () => {
-            const g = groupEvents([tht('b0'), tool('b1'), tht('b2'), tool('b3')]);
-            expect(shapeOf(g)).toEqual(['folded(b0,b1,b2)', 'single(b3)']);
-        });
-
-        it('pins only the LAST tool call, not every trailing one', () => {
-            const g = groupEvents([tool('b0'), tool('b1'), tool('b2')]);
-            expect(shapeOf(g)).toEqual(['folded(b0,b1)', 'single(b2)']);
-        });
-
-        it('handles out-of-order completion without reordering', () => {
-            // b1 still running while b2/b3 already returned: b1 pinned (in flight),
-            // b3 pinned (latest), b2 stranded between them — renders inline, in place.
-            const g = groupEvents([tool('b0'), tool('b1', 'running'), tool('b2'), tool('b3')]);
-            expect(shapeOf(g)).toEqual(['single(b0)', 'single(b1)', 'single(b2)', 'single(b3)']);
-        });
-
-        it('folds a thought-only turn with no tool call to pin', () => {
-            const g = groupEvents([tht('b0'), tht('b1'), tht('b2')]);
-            expect(shapeOf(g)).toEqual(['folded(b0,b1,b2)']);
-        });
+    it('keeps every ordinary card inline in Expanded and retains dedicated batches', () => {
+        const events = [tht('a'), tool('b', 'running'), job('c'), job('d'), dlg('e', 'm'), dlg('f', 'm')];
+        expect(shapeOf(groupEvents(events, {expanded: true}))).toEqual([
+            'single(a)', 'single(b)', 'job_batch(c,d)', 'delegate_batch(e,f)',
+        ]);
     });
 
-    it('renders a sub-threshold run inline instead of chipping it', () => {
-        // A "1× thought" chip is the same height as the card and less informative.
-        const g = groupEvents([tht('b0'), tool('b1', 'running')]);
-        expect(shapeOf(g)).toEqual(['single(b0)', 'single(b1)']);
-    });
-
-    it('ids the group by its first member so @for track stays stable', () => {
-        const g = groupEvents([tool('b0'), tht('b1'), tool('b2')]);
-        expect(g[0].id).toBe('b0');
+    it('does not expose a silent thought in the counts or leave an empty group', () => {
+        const events = [tht('a'), txt('b', 'plan'), tht('c'), tool('d')];
+        expect(shapeOf(groupEvents(events, {hideThoughts: true}))).toEqual(['single(b)', 'folded(d)']);
+        expect(shapeOf(groupEvents(events, {hideThoughts: true, expanded: true}))).toEqual(['single(b)', 'single(d)']);
     });
 
     describe('job fan-out', () => {
@@ -311,11 +283,6 @@ describe('groupEvents', () => {
         });
 
         it('FIXES the fan-out that used to hide two of three job cards', () => {
-            // Before: job calls were foldable and pinnedEventIds() pins only the
-            // turn's LAST tool call, so this rendered as 'folded(b0,b1)' plus
-            // 'single(b2)' — two actionable cards buried in a "2× tool calls"
-            // chip that gave no hint they were there. The regression this guards
-            // is re-adding create_job to isFoldable().
             const g = groupEvents([job('b0'), job('b1'), job('b2')]);
             expect(g.map(x => x.kind)).not.toContain('folded');
             expect(g).toHaveLength(1);
@@ -327,10 +294,8 @@ describe('groupEvents', () => {
         });
 
         it('never folds a job call buried in a run of ordinary tools', () => {
-            // The notify_user case, but for an actionable card. b5 is the latest
-            // tool call and pins; b2 stands alone because it can never fold.
             const g = groupEvents([tool('b0'), tool('b1'), job('b2'), tool('b3'), tool('b4'), tool('b5')]);
-            expect(shapeOf(g)).toEqual(['folded(b0,b1)', 'single(b2)', 'folded(b3,b4)', 'single(b5)']);
+            expect(shapeOf(g)).toEqual(['folded(b0,b1)', 'single(b2)', 'folded(b3,b4,b5)']);
         });
 
         it('breaks the batch on anything the agent said or did between dispatches', () => {
@@ -349,7 +314,7 @@ describe('groupEvents', () => {
 
         it('does not disturb a turn with no job calls', () => {
             const g = groupEvents([tool('b0'), tool('b1'), tool('b2')]);
-            expect(shapeOf(g)).toEqual(['folded(b0,b1)', 'single(b2)']);
+            expect(shapeOf(g)).toEqual(['folded(b0,b1,b2)']);
         });
     });
 
@@ -367,28 +332,20 @@ describe('groupEvents', () => {
         });
 
         it('never folds a finished batch into a chip', () => {
-            // pinnedEventIds() pins only the turn's LAST call once nothing is in
-            // flight; without the batch this rendered 'folded(b0,b1)' plus
-            // 'single(b2)' — two children buried in a "2× delegations" chip.
             const g = groupEvents([dlg('b0', 'm1'), dlg('b1', 'm1'), dlg('b2', 'm1')]);
             expect(g.map(x => x.kind)).not.toContain('folded');
         });
 
-        it('keeps a single delegation exactly as before: a card, and foldable once finished', () => {
-            // In flight or latest: pinned, an ordinary card.
-            expect(shapeOf(groupEvents([dlg('b0', 'm1', 'running')]))).toEqual(['single(b0)']);
-            expect(shapeOf(groupEvents([tool('b0'), dlg('b1', 'm2')]))).toEqual(['single(b0)', 'single(b1)']);
-            // Finished and not the latest call: folds with its neighbours, as
-            // any finished tool call does.
-            expect(shapeOf(groupEvents([tool('b0'), dlg('b1', 'm2'), tool('b2'), tool('b3')])))
-                .toEqual(['folded(b0,b1,b2)', 'single(b3)']);
+        it('folds a lone delegation as an ordinary tool, never as a batch', () => {
+            expect(shapeOf(groupEvents([dlg('b0', 'm1', 'running')]))).toEqual(['folded(b0)']);
+            expect(shapeOf(groupEvents([tool('b0'), dlg('b1', 'm2'), tool('b2')])))
+                .toEqual(['folded(b0,b1,b2)']);
         });
 
-        it('keeps two back-to-back single delegations apart', () => {
-            // Two responses of one call each, nothing between them: two
-            // ordinary cards, not a batch of two.
-            const g = groupEvents([dlg('b0', 'm1', 'running'), dlg('b1', 'm2', 'running')]);
-            expect(shapeOf(g)).toEqual(['single(b0)', 'single(b1)']);
+        it('keeps calls from different messages as individual cards inside the disclosure', () => {
+            const calls = [dlg('b0', 'm1', 'running'), dlg('b1', 'm2', 'running')];
+            expect(shapeOf(groupEvents(calls))).toEqual(['folded(b0,b1)']);
+            expect(shapeOf(groupEvents(calls, {expanded: true}))).toEqual(['single(b0)', 'single(b1)']);
         });
 
         it('splits back-to-back fan-outs by message', () => {
@@ -396,9 +353,9 @@ describe('groupEvents', () => {
             expect(shapeOf(g)).toEqual(['delegate_batch(b0,b1)', 'delegate_batch(b2,b3)']);
         });
 
-        it('leaves the lone call of a message next to a fan-out as an ordinary card', () => {
+        it('keeps a lone call separate from the following fan-out', () => {
             const g = groupEvents([dlg('b0', 'm1'), dlg('b1', 'm2'), dlg('b2', 'm2')]);
-            expect(shapeOf(g)).toEqual(['single(b0)', 'delegate_batch(b1,b2)']);
+            expect(shapeOf(g)).toEqual(['folded(b0)', 'delegate_batch(b1,b2)']);
         });
 
         it('breaks the batch on anything between two calls', () => {
@@ -452,14 +409,14 @@ describe('groupEvents', () => {
         });
     });
 
-    it('collapses the screenshot case to one chip plus the live edge', () => {
+    it('keeps a long alternating run in one group after narration', () => {
         // The reported shape: text, then thought/tools alternating forever.
         const events = [txt('b0', 'analysis')];
         for (let i = 1; i <= 12; i++) {
             events.push(i % 2 ? tht(`b${i}`) : tool(`b${i}`));
         }
         const g = groupEvents(events);
-        expect(g.map(x => x.kind)).toEqual(['single', 'folded', 'single']);
+        expect(g.map(x => x.kind)).toEqual(['single', 'folded']);
     });
 });
 
@@ -515,8 +472,8 @@ describe('summarizeFolded', () => {
         expect(s.failed).toBe(2);
     });
 
-    it('counts a resultStatus error even when status looks completed', () => {
-        const e: ToolCallEvent = {...tool('a', 'completed', 'shell'), resultStatus: 'error'};
+    it.each(['error', 'denied'] as const)('counts a %s result even when status looks completed', (resultStatus) => {
+        const e: ToolCallEvent = {...tool('a', 'completed', 'shell'), resultStatus};
         expect(sum([e]).failed).toBe(1);
     });
 

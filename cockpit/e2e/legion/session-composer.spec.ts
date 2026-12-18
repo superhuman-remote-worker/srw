@@ -1,11 +1,36 @@
-import {box, expect, open, test} from './harness';
+import type {Locator} from '@playwright/test';
+import {box, expect, open, resetFixture, test} from './harness';
+
+const sessionPath = '/sessions/00000005-0000-4000-8000-000000000008';
+
+// An animation name alone doesn't prove that the ring moves.
+async function expectRing(stop: Locator, spinning: boolean) {
+  const ring = () => stop.evaluate(el => {
+    const style = getComputedStyle(el, '::after');
+    return {
+      transform: style.transform,
+      full: style.borderTopColor === style.borderLeftColor,
+      visible: style.content !== 'none' && style.borderTopWidth !== '0px',
+    };
+  });
+  await expect(stop).toBeVisible();
+  await expect.poll(ring).toMatchObject({visible: true, full: !spinning});
+  if (spinning) {
+    const first = (await ring()).transform;
+    await expect.poll(async () => (await ring()).transform).not.toBe(first);
+  } else {
+    expect((await ring()).transform).toBe('none');
+  }
+  await expect(stop).toHaveCSS('transform', 'none');
+  await expect(stop.locator('.stop-square')).toHaveCSS('transform', 'none');
+}
 
 test('a running session keeps one clock, Stop, Steer and Queue across reload', async ({page}) => {
   const phone = page.viewportSize()!.width < 768;
   if (phone) await page.setViewportSize({width: 320, height: 640});
   await page.emulateMedia({reducedMotion: 'no-preference'});
   await open(page, {
-    path: '/sessions/00000005-0000-4000-8000-000000000008',
+    path: sessionPath,
     scenario: {
       turnStartedAt: new Date(Date.now() - 70_000).toISOString(),
       preferences: {session_enter_action: 'steer'},
@@ -16,7 +41,6 @@ test('a running session keeps one clock, Stop, Steer and Queue across reload', a
   const stop = page.getByTestId('chat-stop');
   const steer = page.getByTestId('chat-steer');
   const queue = page.getByTestId('chat-send');
-  const ring = () => stop.evaluate(el => getComputedStyle(el, '::after').animationName);
   const elapsed = german ? /^1 Min\. \d{2} Sek\.$/ : /^1m \d{2}s$/;
   await expect(clock).toHaveCount(1);
   await expect(clock).toHaveText(elapsed);
@@ -24,16 +48,16 @@ test('a running session keeps one clock, Stop, Steer and Queue across reload', a
   await expect(page.locator('[role="status"] [role="timer"]')).toHaveCount(0);
   const first = await clock.innerText();
   await expect(clock).not.toHaveText(first);
-  await expect.poll(ring).toContain('spin');
+  await expectRing(stop, true);
   const toggle = page.locator('.turn-clock');
   await toggle.click();
   await expect(clock).toHaveCount(0);
-  await expect.poll(ring).toBe('none');
+  await expect(stop).not.toHaveAttribute('data-stop-ring');
   await expect(stop).toBeEnabled();
   await toggle.click();
   await expect(clock).toHaveText(elapsed);
   await page.emulateMedia({reducedMotion: 'reduce'});
-  await expect.poll(ring).toBe('none');
+  await expectRing(stop, false);
 
   await page.reload({waitUntil: 'domcontentloaded'});
   await expect(clock).toHaveText(elapsed);
@@ -41,7 +65,15 @@ test('a running session keeps one clock, Stop, Steer and Queue across reload', a
   await expect(steer).toHaveAccessibleName(german ? 'Nachsteuern' : 'Steer');
   await expect(queue).toHaveAccessibleName(german ? 'Einreihen' : 'Queue');
   const input = page.getByTestId('chat-composer');
-  await input.fill('Keep this draft');
+  // fill() and locator.press() focus the field themselves, masking a
+  // cancelled pointerdown that prevents users from placing the caret.
+  await input.blur();
+  await expect(input).not.toBeFocused();
+  if (phone) await input.tap();
+  else await input.click();
+  await expect(input).toBeFocused();
+  await page.keyboard.type('Keep this draft');
+  await expect(input).toHaveValue('Keep this draft');
   for (const action of [steer, queue, stop]) {
     await expect(action).toBeEnabled();
     const rect = await box(action);
@@ -56,4 +88,124 @@ test('a running session keeps one clock, Stop, Steer and Queue across reload', a
   } else {
     await expect(steer).toHaveAttribute('aria-keyshortcuts', 'Enter');
   }
+});
+
+test('Stop animation choices persist and override only the ring motion', async ({page}) => {
+  // open() clears localStorage on every navigation. Keep this fresh context's choices.
+  await resetFixture(page, {turnStartedAt: new Date().toISOString()});
+  const german = await page.evaluate(() => navigator.language.startsWith('de'));
+  const select = page.getByRole('combobox', {name: german ? 'Animation der Stopptaste' : 'Stop button animation'});
+  const stop = page.getByTestId('chat-stop');
+  for (const [mode, reducedMotion] of [['always', 'reduce'], ['never', 'no-preference']] as const) {
+    await page.emulateMedia({reducedMotion});
+    await page.goto('/settings/general', {waitUntil: 'domcontentloaded'});
+    await expect(select).toHaveValue(mode === 'always' ? 'system' : 'always');
+    await select.selectOption(mode);
+    await page.goto(sessionPath, {waitUntil: 'domcontentloaded'});
+    await expectRing(stop, mode === 'always');
+    await expect(page.getByRole('timer')).toBeVisible();
+  }
+});
+
+test('Up and the pencil edit in the composer, Down restores the draft, Enter never resends', async ({page}) => {
+  const phone = page.viewportSize()!.width < 768;
+  if (phone) await page.setViewportSize({width: 320, height: 640});
+  const now = new Date().toISOString();
+  const items = ['waiting', 'held'].map((state, index) => ({
+    id: 'bbbbbbbb-1111-4000-8000-00000000000' + index, request_id: 'request-' + index,
+    state, action: index ? 'steer' : 'queue', content: index ? 'Check Safari' : 'Update docs',
+    version: 1, ordinal: index + 1, conversation_revision: 0, message_id: null,
+    created_at: now, updated_at: now, activation_id: null, turn_id: 3,
+  }));
+  const writes: string[] = [];
+  await page.route(/\/submissions(?:[/?]|$)/, async route => {
+    const req = route.request();
+    if (req.method() === 'GET') {
+      const response = await route.fetch();
+      const page = await response.json();
+      return route.fulfill({response, json: {...page, cursor: items[0].version + items[1].version, items}});
+    }
+    const item = items.find(row => req.url().endsWith('/' + row.id));
+    if (req.method() !== 'PATCH' || !item) return route.abort();
+    const body = req.postDataJSON();
+    expect(body.expected_version).toBe(item.version);
+    writes.push(body.content);
+    item.content = body.content;
+    item.version++;
+    return route.fulfill({json: {accepted: true, item}});
+  });
+  await open(page, {path: sessionPath, scenario: {turnStartedAt: now}});
+  const input = page.getByTestId('chat-composer');
+  const save = page.getByTestId('chat-save-submission');
+  const edit = page.getByTestId('chat-edit-submission');
+  await expect(edit).toHaveCount(2);
+  await input.fill('First line\nSecond line');
+  await input.press('ArrowUp');
+  await expect(input).toHaveValue('First line\nSecond line');
+  await input.fill('A long draft that wraps onto several lines at every tested screen size. '.repeat(5));
+  await input.press('ArrowUp');
+  await expect(input).toHaveValue(/^A long draft/);
+  await input.fill('My draft');
+  await input.press('ArrowUp');
+  await expect(input).toHaveValue('Check Safari');
+  await expect(page.getByTestId('chat-stop')).toBeEnabled();
+  await expect(page.getByTestId('chat-send')).toHaveCount(0);
+  await input.press('ArrowUp');
+  await expect(input).toHaveValue('Update docs');
+  await input.press('ArrowUp');
+  await expect(input).toHaveValue('Move Thursday’s review to Friday afternoon.');
+  // On the phone this prompt wraps. Repeated arrows still step through history.
+  await input.press('ArrowUp');
+  await expect(input).toHaveValue('Plan my week: three deep-work blocks and the two reviews.');
+  for (const text of ['Move Thursday’s review to Friday afternoon.', 'Update docs', 'Check Safari', 'My draft']) {
+    await input.press('ArrowDown');
+    await expect(input).toHaveValue(text);
+  }
+  expect(writes).toEqual([]);
+  await edit.last().click();
+  await expect(input).toBeFocused();
+  await expect(input).toHaveValue('Update docs');
+  await expect(page.locator('.composer-wrap textarea')).toHaveCount(1);
+  if (phone) {
+    await input.fill('Review docs');
+  } else {
+    await input.click({position: {x: 15, y: 20}});
+    await page.keyboard.press('Shift+End');
+    await page.keyboard.type('Review docs');
+    await expect(input).toHaveValue('Review docs');
+  }
+  expect((await box(save)).right).toBeLessThanOrEqual((await box(page.getByTestId('chat-stop'))).left);
+  if (phone) {
+    await input.press('Enter');
+    await expect(input).toHaveValue('Review docs\n');
+    await save.click();
+  } else {
+    await input.press('Enter');
+  }
+  await expect(input).toHaveValue('My draft');
+  await expect(page.getByTestId('chat-followups')).toContainText('Review docs');
+  await input.press('ArrowUp');
+  await input.fill('Discard me');
+  await input.press('Escape');
+  await expect(input).toHaveValue('My draft');
+  await input.press('ArrowUp');
+  await input.fill('Check Firefox');
+  await save.click();
+  await expect(input).toHaveValue('My draft');
+
+  // The next submissions poll picks up a handoff while the editor is open.
+  await edit.last().click();
+  await expect(save).toBeVisible();
+  await input.fill('Late change');
+  items[0].version++;
+  items[0].state = 'starting';
+  const keep = page.getByTestId('chat-keep-edit');
+  await expect(keep).toBeVisible();
+  await expect(save).toHaveCount(0);
+  if (!phone) await input.press('Enter');
+  await expect(input).toHaveValue('Late change');
+  expect((await box(keep)).right).toBeLessThanOrEqual((await box(page.getByTestId('chat-stop'))).left);
+  await keep.click();
+  await expect(input).toHaveValue('My draft\n\nLate change');
+  expect(writes).toEqual(['Review docs', 'Check Firefox']);
 });

@@ -4,6 +4,7 @@ import {ChatPreferencesService} from './chat-preferences.service';
 
 const KEY = 'cockpit:chat:reasoningExpanded';
 const TOOL_KEY = 'cockpit:chat:toolCallsExpanded';
+const RING_KEY = 'cockpit:chat:stopRingMotion';
 const WIDTH_KEY = 'cockpit:chat:readingWidth';
 const SIZE_KEY = 'cockpit:chat:textSize';
 const CLOUD_KEY = 'cockpit:chat:cloudFoldersFolded';
@@ -13,6 +14,25 @@ describe('ChatPreferencesService', () => {
   beforeEach(() => {
     TestBed.resetTestingModule();
     window.localStorage.clear();
+  });
+
+  it('follows system motion by default and ignores unknown saved ring modes', () => {
+    expect(TestBed.inject(ChatPreferencesService).stopRingMotion()).toBe('system');
+    window.localStorage.setItem(RING_KEY, 'sometimes');
+    TestBed.resetTestingModule();
+    expect(TestBed.inject(ChatPreferencesService).stopRingMotion()).toBe('system');
+  });
+
+  it('persists ring motion independently of the activity toggle', () => {
+    for (const mode of ['always', 'never', 'system'] as const) {
+      const prefs = TestBed.inject(ChatPreferencesService);
+      prefs.setStopRingMotion(mode);
+      prefs.setShowTurnActivity(false);
+      expect(prefs.stopRingMotion()).toBe(mode);
+      expect(window.localStorage.getItem(RING_KEY)).toBe(mode);
+      TestBed.resetTestingModule();
+      expect(TestBed.inject(ChatPreferencesService).stopRingMotion()).toBe(mode);
+    }
   });
 
   it('defaults reasoningExpanded to true when nothing is stored', () => {

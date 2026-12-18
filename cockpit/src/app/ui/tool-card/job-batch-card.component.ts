@@ -13,7 +13,7 @@ import {JobToolCardPanelComponent} from './job-tool-card-panel.component';
  * ## What this actually fixes
  *
  * Not verbosity — visibility. Job calls used to be foldable, and
- * `pinnedEventIds()` pins only a turn's *last* tool call, so dispatching three
+ * the old renderer pinned only a turn's *last* tool call, so dispatching three
  * jobs rendered a "2× tool calls" chip plus one inline card: two live,
  * actionable cards were hidden behind a counter that gave no hint they existed.
  * `isFoldable()` now excludes job calls and `groupEvents()` batches contiguous

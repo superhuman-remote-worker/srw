@@ -165,6 +165,16 @@ const EXPIRY_OPTIONS = [
                     <option value="expanded">{{ 'settings.chatDisplay.expanded' | transloco }}</option>
                   </app-select>
                 </app-form-field>
+                <app-form-field [label]="'settings.chatDisplay.stopRingMotion' | transloco"
+                                [hint]="'settings.chatDisplay.stopRingMotionHint' | transloco">
+                  <app-select [value]="chatPrefs.stopRingMotion()"
+                              [ariaLabel]="'settings.chatDisplay.stopRingMotion' | transloco"
+                              (changed)="onStopRingMotionChange($event)">
+                    <option value="system">{{ 'settings.chatDisplay.motionSystem' | transloco }}</option>
+                    <option value="always">{{ 'settings.chatDisplay.motionAlways' | transloco }}</option>
+                    <option value="never">{{ 'settings.chatDisplay.motionNever' | transloco }}</option>
+                  </app-select>
+                </app-form-field>
                 <app-form-field [label]="'settings.chatDisplay.readingWidth' | transloco">
                   <app-select [value]="chatPrefs.readingWidth()"
                               [ariaLabel]="'settings.chatDisplay.readingWidth' | transloco"
@@ -3253,6 +3263,12 @@ export class SettingsComponent implements OnInit, OnDestroy {
   onChatToolCallsChange(value: string | null): void {
     if (value === 'expanded' || value === 'collapsed') {
       this.chatPrefs.setToolCallsExpanded(value === 'expanded');
+    }
+  }
+
+  onStopRingMotionChange(value: string | null): void {
+    if (value === 'system' || value === 'always' || value === 'never') {
+      this.chatPrefs.setStopRingMotion(value);
     }
   }
 
