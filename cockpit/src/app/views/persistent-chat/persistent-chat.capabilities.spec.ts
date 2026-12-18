@@ -1103,6 +1103,68 @@ describe('the slash menu completes the command word, never its argument', () => 
 
   const enter = () => new KeyboardEvent('keydown', {key: 'Enter'});
 
+  it('can open /help before the first send without creating a session', async () => {
+    const chat = sessionState() as any;
+    chat.isDraftSession.set(true);
+    chat.threadId.set(null);
+    chat.draftDefaultsLoading.set(true);
+    chat.slashCommandAvailable = () => false;
+    chat.sendMessage = vi.fn();
+    const fixture = await mountChat(chat, api, false);
+    try {
+      const view = fixture.componentInstance;
+      view.onInputChange('/');
+      expect(view.filteredCommands().map(c => c.command)).toEqual(['/help']);
+      expect(view.commandCatalog.map(c => c.command)).toContain('/compact');
+      view.inputText = '/HELP';
+      view.onInputChange(view.inputText);
+      view.onKeydown(enter());
+      expect(view.showHelp()).toBe(true);
+      expect(view.showSlashMenu()).toBe(false);
+      expect(view.inputText).toBe('');
+      expect(chat.sendMessage).not.toHaveBeenCalled();
+    } finally {
+      fixture.destroy();
+      TestBed.resetTestingModule();
+    }
+  });
+
+  it('keeps the guide independent of the prefix and intercepts /help before Queue or Steer', async () => {
+    const chat = sessionState() as any;
+    chat.isStreaming.set(true);
+    chat.submissions.steerEnabled.set(true);
+    chat.sendMessage = vi.fn();
+    const fixture = await mountChat(chat, api, false);
+    try {
+      const view = fixture.componentInstance;
+      view.inputText = '/co';
+      view.onInputChange(view.inputText);
+      view.openSessionHelp();
+      expect(view.inputText).toBe('/co');
+      expect(view.filteredCommands().map(c => c.command)).toEqual(['/compact']);
+      const listed = () => view.availableCommands().map(c => c.command);
+      expect(listed()).toContain('/undo');
+      expect(listed()).not.toContain('/rewind');
+      chat.rewindModeAvailable.set(true);
+      expect(listed()).toContain('/rewind');
+      chat.isConnected.set(false);
+      expect(listed()).toEqual(['/help']);
+      expect(view.commandCatalog.map(c => c.command)).toContain('/rewind');
+      chat.isConnected.set(true);
+      for (const action of ['queue', 'steer'] as const) {
+        view.showHelp.set(false);
+        view.inputText = '/help ';
+        view.send(action);
+        expect(view.showHelp()).toBe(true);
+        expect(view.inputText).toBe('');
+      }
+      expect(chat.sendMessage).not.toHaveBeenCalled();
+    } finally {
+      fixture.destroy();
+      TestBed.resetTestingModule();
+    }
+  });
+
   it('closes once an argument starts, so Enter sends the whole command', async () => {
     const chat = sessionState() as any;
     chat.sendMessage = vi.fn(async () => true);
@@ -1904,7 +1966,10 @@ describe('running session follow-ups', () => {
         expect(press('ArrowUp', {[mod]: true})).toBe(false);
       }
       type('/');
-      expect(press('ArrowUp')).toBe(true);
+      const second = fixture.nativeElement.querySelectorAll('.slash-item')[1];
+      second.scrollIntoView = vi.fn();
+      expect(press('ArrowDown')).toBe(true);
+      expect(second.scrollIntoView).toHaveBeenCalledWith({block: 'nearest'});
       expect(component.recall()).toBeNull();
       press('Escape');
       type('');

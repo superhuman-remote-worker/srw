@@ -1336,12 +1336,16 @@ describe('composerPlaceholderKey', () => {
         expect(composerPlaceholderKey(state)).toBe(key);
     });
 
-    it("says the old subtitle's sentence on a new session, without the live session's key hints", () => {
-        expect(en.chat.input.draft).toBe('Just start typing — your session spins up when you send.');
-        expect(en.chat.input.draft).not.toContain('Enter');
-        expect(en.chat.input.draftMobile.length).toBeLessThan(en.chat.input.draft.length);
-        expect(de.chat.input.draft).toBeTruthy();
-        expect(de.chat.input.draftMobile).toBeTruthy();
+    it('explains the first send and points to local help before session commands are available', () => {
+        expect(en.chat.input.draft).toContain('start a session');
+        for (const {chat} of [en, de]) {
+            expect(chat.input.draft).not.toContain('Enter');
+            expect(chat.input.draft).toContain('/help');
+            expect(chat.input.draftMobile).toContain('/help');
+            expect(chat.input.draftMobile.length).toBeLessThan(chat.input.draft.length);
+            expect(chat.input.default).toContain('/');
+            expect(chat.input.defaultMobile).toContain('/');
+        }
         expect((en.chat.draft as Record<string, string>)['subtitle']).toBeUndefined();
         expect((en.chat.draft as Record<string, string>)['advanced']).toBeUndefined();
     });
