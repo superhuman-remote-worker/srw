@@ -53,7 +53,6 @@ import {
     reconnectRetryingKey,
     saveDraft,
     shouldFoldHeaderActions,
-    shouldFoldToolRun,
     shouldPin,
     shouldSendOnEnter,
     shouldShowReconnectBanner,
@@ -63,7 +62,7 @@ import {
     uploadStageKey,
 } from './persistent-chat.component';
 import {cloudReviewBannerVisible} from './cloud-review-banner/cloud-review-banner.component';
-import {AssistantTurn, MIN_FOLD_RUN, Turn, UserTurn} from '../../core/models/turn.model';
+import {AssistantTurn, Turn, UserTurn} from '../../core/models/turn.model';
 import de from '../../../assets/i18n/de-DE.json';
 import en from '../../../assets/i18n/en.json';
 
@@ -899,34 +898,6 @@ describe('describeAttachmentRejection', () => {
             key: 'chat.upload.tooLarge',
             params: {name: 'huge.pdf'},
         });
-    });
-});
-
-describe('shouldFoldToolRun', () => {
-    // MIN_FOLD_RUN. Was 4 under the old "runs of consecutive tool calls" rule;
-    // now that groupEvents pins the live edge and folds everything else, the only
-    // question left is whether a run is long enough to be worth a chip at all —
-    // and a 1-event chip is the same height as the card it hides.
-    const T = MIN_FOLD_RUN;
-
-    it('folds any run of 2+ when the Tool calls preference is Collapsed (default)', () => {
-        expect(shouldFoldToolRun(2, false, T)).toBe(true);
-        expect(shouldFoldToolRun(40, false, T)).toBe(true);
-    });
-
-    it('leaves a lone event inline — a 1× chip saves nothing', () => {
-        expect(shouldFoldToolRun(1, false, T)).toBe(false);
-        expect(shouldFoldToolRun(0, false, T)).toBe(false);
-    });
-
-    it('never folds when Tool calls is Expanded — the escape hatch still works', () => {
-        expect(shouldFoldToolRun(2, true, T)).toBe(false);
-        expect(shouldFoldToolRun(50, true, T)).toBe(false);
-    });
-
-    it('treats the threshold as inclusive (>=); one below stays inline', () => {
-        expect(shouldFoldToolRun(T, false, T)).toBe(true);
-        expect(shouldFoldToolRun(T - 1, false, T)).toBe(false);
     });
 });
 

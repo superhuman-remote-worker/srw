@@ -1742,18 +1742,25 @@
         pointer-events: none;
       }
 
-      .send.stop.rotating::after {
+      .send.stop[data-stop-ring]::after {
         content: '';
         position: absolute;
         inset: -4px;
-        border: 2px solid color-mix(in srgb, var(--danger) 22%, transparent);
-        border-top-color: var(--danger);
+        border: 2px solid color-mix(in srgb, var(--danger) 60%, transparent);
         border-radius: 50%;
         pointer-events: none;
       }
 
+      @mixin spinning-stop-ring {
+        border-color: color-mix(in srgb, var(--danger) 22%, transparent);
+        border-top-color: var(--danger);
+        animation: spin 1.15s linear infinite;
+      }
+
+      .send.stop[data-stop-ring='always']::after { @include spinning-stop-ring; }
+
       @media (prefers-reduced-motion: no-preference) {
-        .send.stop.rotating::after { animation: spin 1.15s linear infinite; }
+        .send.stop[data-stop-ring='system']::after { @include spinning-stop-ring; }
       }
 
       .send.pending, .send.stop:disabled {
@@ -2591,7 +2598,7 @@
 .event-tool + .event-tool { margin-top: v.$space-xs; }
 .turn-bubble.dimmed { opacity: 0.7; }
 
-// #10 — folded "N× tool calls" disclosure for a run of consecutive tools.
+// One disclosure for each run of tools and thoughts, starting at its first event.
 // Cornerless (no box) — mirrors the reasoning .thinking-block's left accent so
 // the two foldable affordances read alike. (The "Tool calls → Expanded" display
 // pref suppresses this wrapper entirely; runs then render as plain inline cards.)
@@ -2635,8 +2642,7 @@
 }
 
 // Failures inside a folded run. The chip deliberately does NOT auto-open on
-// failure (a turn-wide chip would dump every card because one call errored) —
-// this badge is what carries it, and a just-failed call is pinned anyway.
+// failure so that one error cannot expand the entire history.
 // NOTE: this file sits ~at the 36kB anyComponentStyle budget. Keep additions
 // minimal and do NOT raise the budget — see project_persistent_chat_style_budget.
 .tool-group-failed {

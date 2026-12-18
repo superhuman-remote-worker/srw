@@ -421,18 +421,7 @@ export function countEvents(turn: AssistantTurn): TurnEventCounts {
 /** An event that may be folded away into a summary chip. */
 export type FoldableEvent = ToolCallEvent | ThoughtEvent;
 
-/**
- * A view-time grouping of a turn's events, built around the *live edge*: the
- * work happening right now stays visible as cards, and everything already
- * finished collapses into one chip.
- *
- * This supersedes the earlier "runs of 4+ consecutive tool calls fold" rule,
- * which barely helped in practice — a thought between two tool batches broke
- * the run, so a turn that alternated thought/tools/thought/tools rendered as a
- * dozen separate rows even though every run was individually folded. Thoughts
- * are foldable here, and a run is only broken by text, so the whole lead-up
- * collapses to a single chip.
- */
+/** Adjacent tools and thoughts share one disclosure, keyed by its first event. */
 export type EventGroup =
     | {kind: 'single'; id: string; event: TurnEvent}
     | {kind: 'folded'; id: string; events: FoldableEvent[]}
@@ -451,13 +440,6 @@ export type EventGroup =
     | {kind: 'delegate_batch'; id: string; events: ToolCallEvent[]};
 
 /**
- * Below this many foldable events in a row, render them as plain cards instead
- * of a chip. A "1× thought" chip is the same height as the thought card it
- * replaces and strictly less informative, so folding one event never pays.
- */
-export const MIN_FOLD_RUN = 2;
-
-/**
  * Below this many contiguous job calls, render them as ordinary cards. One job
  * in a "batch" is just a card with a redundant header.
  */
@@ -473,16 +455,7 @@ export const MIN_DELEGATE_BATCH = 2;
 export function isFoldable(e: TurnEvent): e is FoldableEvent {
     if (e.kind === 'thought') return true;
     if (e.kind !== 'tool_call') return false;
-    // notify_user is a message addressed to the user, not work — like text,
-    // it never disappears into a "N× tool calls" chip.
-    //
-    // create_job is excluded for a stronger reason: its card is a live
-    // handle with Approve / Continue-with-feedback / Cancel on it, so folding
-    // would hide work that is *waiting on the user* behind a counter. Before
-    // this, a three-job fan-out rendered as a "2× tool calls" chip plus one
-    // inline card, because pinnedEventIds() pins only the turn's LAST call —
-    // two of the three job cards were invisible until you expanded a chip that
-    // gave no hint they were there. They group into a job_batch instead.
+    // User-facing messages and live job actions must stay outside the disclosure.
     return e.tool !== NOTIFY_USER_TOOL && e.tool !== JOB_TOOL;
 }
 
@@ -500,11 +473,8 @@ export function isDelegateCall(e: TurnEvent): e is ToolCallEvent {
  * Ids of the `delegate_agent` calls that belong to a fan-out: a contiguous run
  * of at least {@link MIN_DELEGATE_BATCH} such calls sharing one `messageKey`.
  *
- * Computed on the raw event list, before folding, because a batched call must
- * not fold: pinnedEventIds() keeps only the turn's last call once a batch
- * finishes, which would bury N−1 children in a "N× delegations" chip — the
- * failure the job batch was built to fix. A call outside a batch stays
- * foldable, so a single delegation renders exactly as before.
+ * Identify the batch before ordinary folding so each child is visible on the
+ * batch card. Single delegations use the ordinary tool renderer.
  *
  * A session rejects a batch that mixes `delegate_agent` with other tools, so
  * the calls of one fan-out are contiguous; anything between two calls breaks
@@ -571,54 +541,25 @@ export function isEventInFlight(e: TurnEvent): boolean {
 }
 
 /**
- * The events that must stay visible as cards:
- *   - anything in flight — the whole point is watching work happen. Fire five
- *     tools at once and all five show; each drops into the chip as it returns.
- *   - the turn's most recent tool call, always, so a finished turn still shows
- *     what it last did rather than collapsing to a bare counter.
+ * Group by position, never by running/completed status. Results can arrive out
+ * of order and the latest tool can change while someone is reading a group.
+ * Its first event stays the tracking key across all those updates.
  */
-export function pinnedEventIds(events: TurnEvent[]): Set<string> {
-    const pinned = new Set<string>();
-    for (const e of events) {
-        if (isEventInFlight(e)) pinned.add(e.id);
-    }
-    for (let i = events.length - 1; i >= 0; i--) {
-        if (isToolCall(events[i])) {
-            pinned.add(events[i].id);
-            break;
-        }
-    }
-    return pinned;
-}
-
-/**
- * Partition a turn's flat event list into render groups.
- *
- * Text and compaction never fold — text is the answer, and a compaction marker
- * is too significant to hide. Every other event folds unless it's pinned, and
- * contiguous unpinned stretches merge into one chip. Order is preserved, so a
- * completed call sandwiched between two in-flight ones simply renders inline.
- * Job fan-outs and subagent fan-outs never fold; each becomes one batch group.
- *
- * A group's `id` (= its first member's event id, stable across SSE replay) is
- * suitable for `@for (… ; track group.id)`.
- */
-export function groupEvents(events: TurnEvent[]): EventGroup[] {
-    const pinned = pinnedEventIds(events);
+export function groupEvents(
+    events: TurnEvent[],
+    {expanded = false, hideThoughts = false}: {expanded?: boolean; hideThoughts?: boolean} = {},
+): EventGroup[] {
     const delegateBatched = delegateBatchIds(events);
     const groups: EventGroup[] = [];
     let run: FoldableEvent[] = [];
     const flush = () => {
         if (run.length === 0) return;
-        if (run.length < MIN_FOLD_RUN) {
-            for (const e of run) groups.push({kind: 'single', id: e.id, event: e});
-        } else {
-            groups.push({kind: 'folded', id: run[0].id, events: run});
-        }
+        groups.push({kind: 'folded', id: run[0].id, events: run});
         run = [];
     };
     for (const e of events) {
-        if (isFoldable(e) && !pinned.has(e.id) && !delegateBatched.has(e.id)) {
+        if (hideThoughts && isThought(e)) continue;
+        if (!expanded && isFoldable(e) && !delegateBatched.has(e.id)) {
             run.push(e);
         } else {
             flush();
@@ -713,7 +654,7 @@ export function summarizeFolded(events: FoldableEvent[]): FoldedSummary {
             key = 'thought';
         } else {
             key = e.category || 'other';
-            if (e.status === 'error' || e.status === 'denied' || e.resultStatus === 'error') failed++;
+            if (e.status === 'error' || e.status === 'denied' || e.resultStatus === 'error' || e.resultStatus === 'denied') failed++;
         }
         counts.set(key, (counts.get(key) ?? 0) + 1);
     }

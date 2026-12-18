@@ -2,6 +2,7 @@ import {inject, Injectable, PLATFORM_ID, signal} from '@angular/core';
 import {isPlatformBrowser} from '@angular/common';
 
 const SHOW_TURN_ACTIVITY_KEY = 'cockpit:chat:showTurnActivity';
+const STOP_RING_MOTION_KEY = 'cockpit:chat:stopRingMotion';
 const REASONING_EXPANDED_KEY = 'cockpit:chat:reasoningExpanded';
 const TOOL_CALLS_EXPANDED_KEY = 'cockpit:chat:toolCallsExpanded';
 const READING_WIDTH_KEY = 'cockpit:chat:readingWidth';
@@ -15,6 +16,9 @@ const CANVAS_CHAT_PERCENT_KEY = 'cockpit:chat:canvasChatPercent';
 export const CANVAS_CHAT_PERCENT_DEFAULT = 40;
 export const CANVAS_CHAT_PERCENT_MIN = 25;
 export const CANVAS_CHAT_PERCENT_MAX = 75;
+
+const STOP_RING_MOTIONS = ['system', 'always', 'never'] as const;
+export type StopRingMotion = typeof STOP_RING_MOTIONS[number];
 
 /** Reading-column width preset for the chat transcript. */
 export type ReadingWidth = 'comfortable' | 'wide' | 'full';
@@ -48,6 +52,15 @@ export class ChatPreferencesService {
     this.writeBool(SHOW_TURN_ACTIVITY_KEY, show);
   }
 
+  readonly stopRingMotion = signal<StopRingMotion>(
+    this.readEnum(STOP_RING_MOTION_KEY, STOP_RING_MOTIONS, 'system'),
+  );
+
+  setStopRingMotion(motion: StopRingMotion): void {
+    this.stopRingMotion.set(motion);
+    this.writeString(STOP_RING_MOTION_KEY, motion);
+  }
+
   /**
    * Whether agent reasoning ("thinking") blocks render expanded by default.
    * Defaults to `true` — the historical always-open behaviour. This only sets
@@ -63,13 +76,7 @@ export class ChatPreferencesService {
     this.writeBool(REASONING_EXPANDED_KEY, expanded);
   }
 
-  /**
-   * Whether a run of consecutive tool calls renders fully inline ("expanded")
-   * vs. folded into a "N× tool calls" disclosure ("collapsed").
-   * Defaults to `false` (folded — the historical Slice 3 grouping that keeps
-   * long tool runs from flooding the transcript). When `true`, every run
-   * renders as plain inline cards with no fold control, like a 2-call run.
-   */
+  /** Render individual tool and thought cards inline instead of grouping them. */
   readonly toolCallsExpanded = signal<boolean>(this.readBool(TOOL_CALLS_EXPANDED_KEY, false));
 
   /** Set the tool-calls-expanded default and persist it for this device. */

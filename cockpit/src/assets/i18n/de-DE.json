@@ -1714,6 +1714,11 @@
       "desc": "Wie Unterhaltungen in Sitzungen dargestellt werden. Wird auf diesem Gerät gespeichert und gilt für alle Sitzungen.",
       "reasoning": "Reasoning-Blöcke",
       "toolCalls": "Werkzeugaufrufe",
+      "stopRingMotion": "Animation der Stopptaste",
+      "stopRingMotionHint": "Mit „Immer animieren“ dreht sich der Ring auch dann, wenn auf deinem Gerät reduzierte Bewegung aktiviert ist.",
+      "motionSystem": "Systemeinstellung übernehmen",
+      "motionAlways": "Immer animieren",
+      "motionNever": "Nie animieren",
       "collapsed": "Eingeklappt",
       "expanded": "Ausgeklappt",
       "readingWidth": "Lesebreite",
@@ -3108,6 +3113,10 @@
       "noWorkspace": "Diese Sitzung hat keinen Workspace, daher können keine Dateien angehängt werden."
     },
     "followUp": {
+      "editQueue": "Eingereihte Nachricht bearbeiten",
+      "editSteer": "Nachricht zum Nachsteuern bearbeiten",
+      "previous": "Frühere Eingabe",
+      "addToDraft": "Zum Entwurf",
       "enterUnavailable": "Deine Einstellung für die Eingabetaste ist nicht verfügbar. Wähle Nachsteuern oder Einreihen.",
       "title": "Folgenachrichten",
       "waiting": "Eingereiht · {{count}}",

@@ -1,9 +1,8 @@
-import { Component, computed, effect, ElementRef, inject, output, signal, viewChild } from '@angular/core';
-import { FormsModule } from '@angular/forms';
+import { Component, computed, inject, input, output } from '@angular/core';
 import { TranslocoPipe } from '@jsverse/transloco';
 import { SessionSubmission } from '../../core/models/session-submission.model';
 import { PersistentChatService } from '../../core/services/persistent-chat.service';
-import { composeAgentContent, parseAttachmentHint } from '../../core/services/upload-stage';
+import { parseAttachmentHint } from '../../core/services/upload-stage';
 import { AppButtonComponent } from '../../ui/button';
 import { AppIconComponent } from '../../ui/icon';
 import { AppIconButtonComponent } from '../../ui/icon-button';
@@ -11,27 +10,30 @@ import { AppIconButtonComponent } from '../../ui/icon-button';
 @Component({
   selector: 'app-session-followups',
   standalone: true,
-  imports: [FormsModule, TranslocoPipe, AppButtonComponent, AppIconButtonComponent, AppIconComponent],
+  imports: [TranslocoPipe, AppButtonComponent, AppIconButtonComponent, AppIconComponent],
   template: `
-    @if (submissions.pending().length || editing() || submissions.error()) {
+    @if (submissions.pending().length || submissions.error()) {
       <section data-testid="chat-followups" [attr.aria-label]="'chat.followUp.title' | transloco">
         @for (item of submissions.corrections(); track item.id) {
-          <div class="row correction" data-testid="chat-submission" [attr.data-state]="item.state">
+          <div class="row correction" data-testid="chat-submission" [attr.data-state]="item.state" [class.editing]="editingId() === item.id">
             <div class="copy">
               <strong role="status">{{ ('chat.followUp.' + item.state) | transloco }}</strong>
               <span>{{ item.content }}</span>
             </div>
             @if (item.state === 'held') {
+              <app-icon-button size="md" variant="ghost" data-testid="chat-edit-submission"
+                [ariaLabel]="'common.edit' | transloco" [tooltip]="'common.edit' | transloco"
+                [disabled]="submissions.busy() || editDisabled()" (clicked)="edit.emit(item)"><app-icon size="sm">edit</app-icon></app-icon-button>
               <app-icon-button size="md" variant="ghost" data-testid="chat-remove-submission"
                 [ariaLabel]="'chat.composer.remove' | transloco" [tooltip]="'chat.composer.remove' | transloco"
-                [disabled]="submissions.busy()" (clicked)="remove(item)"><app-icon size="sm">close</app-icon></app-icon-button>
+                [disabled]="submissions.busy() || editingId() === item.id" (clicked)="remove(item)"><app-icon size="sm">close</app-icon></app-icon-button>
             }
             @if (item.state === 'review' || item.state === 'uncertain') {
               <app-button variant="ghost" size="sm" (clicked)="reviewDraft.emit(item.content)">
                 {{ 'chat.followUp.toDraft' | transloco }}
               </app-button>
               <app-button variant="ghost" size="sm" data-testid="chat-remove-submission"
-                          [disabled]="submissions.busy()" (clicked)="remove(item)">
+                          [disabled]="submissions.busy() || editingId() === item.id" (clicked)="remove(item)">
                 {{ 'chat.queued.discard' | transloco }}
               </app-button>
             }
@@ -51,7 +53,7 @@ import { AppIconButtonComponent } from '../../ui/icon-button';
           </div>
           @for (row of rows(); track row.item.id) {
             @let item = row.item;
-            <div class="row" data-testid="chat-submission" [attr.data-state]="item.state">
+            <div class="row" data-testid="chat-submission" [attr.data-state]="item.state" [class.editing]="editingId() === item.id">
               <span class="number">{{ $index + 1 }}</span>
               <div class="copy">
                 @if (item.action === 'steer') {
@@ -67,33 +69,13 @@ import { AppIconButtonComponent } from '../../ui/icon-button';
               } @else {
                 <app-icon-button size="md" variant="ghost" data-testid="chat-edit-submission"
                   [ariaLabel]="'common.edit' | transloco" [tooltip]="'common.edit' | transloco"
-                  [disabled]="submissions.busy() || !!editing()" (clicked)="edit(item)"><app-icon size="sm">edit</app-icon></app-icon-button>
+                  [disabled]="submissions.busy() || editDisabled()" (clicked)="edit.emit(item)"><app-icon size="sm">edit</app-icon></app-icon-button>
                 <app-icon-button size="md" variant="ghost" data-testid="chat-remove-submission"
                   [ariaLabel]="'chat.composer.remove' | transloco" [tooltip]="'chat.composer.remove' | transloco"
-                  [disabled]="submissions.busy()" (clicked)="remove(item)"><app-icon size="sm">close</app-icon></app-icon-button>
+                  [disabled]="submissions.busy() || editingId() === item.id" (clicked)="remove(item)"><app-icon size="sm">close</app-icon></app-icon-button>
               }
             </div>
           }
-        }
-        @if (editing(); as original) {
-          <div class="row edit">
-            <textarea #editor rows="2" data-testid="chat-edit-text" [attr.aria-label]="'common.edit' | transloco"
-                      [(ngModel)]="editText" [disabled]="submissions.busy()"></textarea>
-            @if (conflict()) {
-              <span role="status">{{ 'chat.followUp.conflict' | transloco }}</span>
-              <app-button variant="secondary" size="sm" (clicked)="reviewDraft.emit(editText)">
-                {{ 'chat.followUp.toDraft' | transloco }}
-              </app-button>
-            } @else {
-              <app-button variant="secondary" size="sm" data-testid="chat-save-submission"
-                          [disabled]="submissions.busy() || !editText.trim()" (clicked)="save(original)">
-                {{ 'common.save' | transloco }}
-              </app-button>
-            }
-            <app-button variant="ghost" size="sm" [disabled]="submissions.busy()" (clicked)="editing.set(null)">
-              {{ 'common.cancel' | transloco }}
-            </app-button>
-          </div>
         }
         @if (submissions.error(); as message) {
           <div class="row" role="alert">
@@ -136,21 +118,11 @@ import { AppIconButtonComponent } from '../../ui/icon-button';
       overflow: hidden;
       color: var(--text-primary);
     }
-    .correction, .edit { flex-wrap: wrap; }
+    .correction { flex-wrap: wrap; }
     .correction .copy { flex-basis: 145px; }
+    .editing { background: var(--surface-1); }
     .number { width: 2ch; font-variant-numeric: tabular-nums; }
-    textarea {
-      flex: 1 1 220px;
-      max-width: 100%;
-      background: var(--panel-bg);
-      border: 1px solid var(--border-color);
-      border-radius: var(--radius-control);
-      padding: 6px;
-      color: var(--text-primary);
-      font: inherit;
-    }
     @media (max-width: 768px) {
-      textarea { font-size: 16px; }
       .correction:has(app-button) .copy { flex-basis: 100%; }
       section:has(.correction[data-state="review"]) { max-height: clamp(110px, 34dvh, 260px); }
       .row { gap: 4px; padding-inline: 2px; }
@@ -164,36 +136,9 @@ export class SessionFollowupsComponent {
   readonly rows = computed(() => this.submissions.queued().map(item => ({
     ...parseAttachmentHint(item.content), item,
   })));
-  // Preserve the original version through a simultaneous pickup, edit or
-  // removal. The losing edit never replaces the current composer draft.
-  readonly editing = signal<SessionSubmission | null>(null);
-  readonly editor = viewChild<ElementRef<HTMLTextAreaElement>>('editor');
-  editText = '';
-  readonly conflict = computed(() => {
-    const original = this.editing();
-    return !!original && !this.submissions.queued().some(item =>
-      item.id === original.id && item.version === original.version);
-  });
-
-  constructor() {
-    effect(() => this.editor()?.nativeElement.focus());
-    effect(() => {
-      this.chat.threadId();
-      this.editing.set(null);
-      this.editText = '';
-    });
-  }
-
-  edit(item: SessionSubmission): void {
-    this.editing.set(item);
-    this.editText = parseAttachmentHint(item.content).text;
-  }
-
-  async save(item: SessionSubmission): Promise<void> {
-    const {names, recordings} = parseAttachmentHint(item.content);
-    const content = composeAgentContent(this.editText.trim(), names, recordings);
-    if (await this.submissions.mutate({type: 'edit', item, content})) this.editing.set(null);
-  }
+  readonly edit = output<SessionSubmission>();
+  readonly editDisabled = input(false);
+  readonly editingId = input<string | undefined>();
 
   remove(item: SessionSubmission): void {
     void this.submissions.mutate({type: 'remove', item});

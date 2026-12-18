@@ -1714,6 +1714,11 @@
       "desc": "How conversations look in sessions. Saved on this device and used in every session.",
       "reasoning": "Reasoning blocks",
       "toolCalls": "Tool calls",
+      "stopRingMotion": "Stop button animation",
+      "stopRingMotionHint": "“Always animate” lets the ring spin even when your device requests reduced motion.",
+      "motionSystem": "Follow system preference",
+      "motionAlways": "Always animate",
+      "motionNever": "Never animate",
       "collapsed": "Collapsed",
       "expanded": "Expanded",
       "readingWidth": "Reading width",
@@ -3108,6 +3113,10 @@
       "noWorkspace": "This session has no workspace, so files cannot be attached."
     },
     "followUp": {
+      "editQueue": "Editing queued message",
+      "editSteer": "Editing steer",
+      "previous": "Previous prompt",
+      "addToDraft": "Add to draft",
       "enterUnavailable": "Your Enter preference is unavailable. Choose Steer or Queue.",
       "title": "Follow-ups",
       "waiting": "Queued · {{count}}",

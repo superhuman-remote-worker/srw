@@ -313,6 +313,48 @@ async def test_edited_head_transfers_once_with_no_reserved_gaps(db, lane):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lane", ["stateless", "pinned"])
+async def test_edit_steer_preserves_target_and_closes_at_pickup(db, lane):
+    s = await active(db, lane)
+    original = await s.write(request("steer", "first", s.activation))
+    edit = EditSubmission(
+        request_id=uuid4(),
+        expected_conversation_revision=0,
+        expected_version=original["version"],
+        content="revised",
+    )
+    updated = await s.write(edit, original)
+    for key in ("id", "action", "state", "ordinal", "activation_id", "turn_id"):
+        assert updated[key] == original[key]
+    assert updated["version"] == original["version"] + 1
+    assert await s.write(edit, original) == updated
+    with pytest.raises(HTTPException) as stale:
+        await s.write(edit.model_copy(update={"request_id": uuid4()}), original)
+    assert stale.value.detail["item"] == updated
+
+    async with db.acquire() as conn:
+        claimed = await conn.fetchrow(
+            """UPDATE thread_submissions SET state='preparing'
+               WHERE id=$1 AND state='held' RETURNING content, version""",
+            UUID(original["id"]),
+        )
+    assert claimed["content"] == "revised"
+    with pytest.raises(HTTPException) as picked_up:
+        await s.write(
+            edit.model_copy(
+                update={
+                    "request_id": uuid4(),
+                    "expected_version": claimed["version"],
+                    "content": "too late",
+                }
+            ),
+            original,
+        )
+    assert picked_up.value.detail["code"] == "submission_changed"
+    assert picked_up.value.detail["item"]["content"] == "revised"
+
+
+@pytest.mark.asyncio
 async def test_stop_holds_correction_and_pauses_fifo(db):
     s = await active(db, "stateless")
     await s.write(request("steer", "change", s.activation))

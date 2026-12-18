@@ -50,7 +50,7 @@ function sessionState() {
     'cloudFoldersProtected', 'workspaceUpgradeFailed']) state[key] = signal(false);
   for (const key of ['turns', 'visibleTurns', 'pendingAttachments', 'pendingPermissions',
     'pendingQuestions', 'tasks',
-    'outbox', 'outboxIds', 'draftDatasourceIds', 'runningTools', 'cloudFolderProblems',
+    'outbox', 'draftDatasourceIds', 'runningTools', 'cloudFolderProblems',
     'cloudFolders']) state[key] = signal([]);
   for (const key of ['turnClock', 'currentStreamingTurn', 'compaction', 'rewindPrefill', 'rewindPreview', 'pendingWorkspaceOffer',
     'currentUsage', 'queueState', 'verifiedProjectFolder', 'cloudSessionUrl', 'ncSessionFolder',
@@ -59,7 +59,8 @@ function sessionState() {
   const submissions = {
     queued: signal([]), steerEnabled: signal(false), stagesQueue: signal(false), canSteer: vi.fn(() => false),
   };
-  return {...state, submissions, isConnected: signal(true), sessionReady: signal(true), threadId: signal('test-thread'),
+  return {...state, submissions, conversationRevision: signal(0), outboxIds: signal(new Set<string>()),
+    isConnected: signal(true), sessionReady: signal(true), threadId: signal('test-thread'),
     threadStatus: signal('active'), sessionTitle: signal('Test session'), connectionState: signal('connected'),
     modelName: signal('Test model'), permissionMode: signal('read_only'), narrationMode: signal('off'),
     questionUi: signal({}),
@@ -98,7 +99,11 @@ async function mountChat(
     {provide: TranslocoService, useValue: {translate: (key: string) => key}},
     {provide: I18nService, useValue: {activeLang: signal('en')}},
     {provide: ViewportService, useValue: {isMobile: signal(false)}},
-    {provide: ChatPreferencesService, useValue: {readingWidth: signal('comfortable'), textSize: signal('medium'), officerLensFolded: signal(false), showTurnActivity: signal(true)}},
+    {provide: ChatPreferencesService, useValue: {
+      readingWidth: signal('comfortable'), textSize: signal('medium'), officerLensFolded: signal(false),
+      showTurnActivity: signal(true), stopRingMotion: signal('system'),
+      toolCallsExpanded: signal(false), reasoningExpanded: signal(true),
+    }},
     {provide: DeviceCapabilitiesService, useValue: {getCapabilities: () => of({hasCamera: false, hasAudioInput: false, isMobile: false})}},
     {provide: VoiceRecordingService, useValue: {
       getRecordingState: () => of({isRecording: false, duration: 0}),
@@ -1744,6 +1749,223 @@ describe('running session follow-ups', () => {
     return {chat, fixture, component, button, el};
   }
 
+  async function recalling() {
+    const tools = await running();
+    const {fixture, component, el, chat} = tools;
+    const input = el.querySelector<HTMLTextAreaElement>('[data-testid="chat-composer"]')!;
+    component.inputEl = {nativeElement: input};
+    await fixture.whenStable();
+    const press = (key: string, init?: KeyboardEventInit) => {
+      const event = new KeyboardEvent('keydown', {key, cancelable: true, ...init});
+      input.dispatchEvent(event);
+      fixture.detectChanges();
+      return event.defaultPrevented;
+    };
+    const type = (text: string) => {
+      input.value = text;
+      input.dispatchEvent(new Event('input'));
+      fixture.detectChanges();
+    };
+    chat.outboxIds.set(new Set(['upload']));
+    chat.turns.set([
+      {kind: 'user', content: 'First prompt'},
+      {kind: 'assistant', events: [{kind: 'correction', content: 'Earlier steer'}, {kind: 'text', content: 'Answer'}]},
+      {kind: 'user', content: 'Last prompt'},
+      {kind: 'system', content: 'Do not recall'},
+      {kind: 'user', content: 'Still uploading', id: 'upload'},
+      {kind: 'user', content: '', attachments: [{name: 'notes.txt'}]},
+    ]);
+    const queued = {id: 'task', content: 'Review\n\n[Attached files in uploads/: guide.txt]',
+      state: 'paused', version: 3, action: 'queue'};
+    const steer = {id: 'fix', content: 'Also check Firefox', state: 'held', version: 1, action: 'steer'};
+    const pending = signal([queued, steer, ...['review', 'uncertain', 'preparing', 'dispatching', 'starting']
+      .map(state => ({...queued, state, id: state}))]);
+    Object.assign(chat.submissions, {pending, busy: signal(false), mutate: vi.fn(async () => true)});
+    const destroy = () => {
+      fixture.destroy();
+      TestBed.resetTestingModule();
+      saveDraft('test-thread', '');
+    };
+    return {...tools, input, press, type, queued, steer, pending, destroy};
+  }
+
+  it('browses a stable snapshot of pending and delivered prompts and restores the draft and caret', async () => {
+    const {press, input, chat, type, pending, destroy} = await recalling();
+    try {
+      type('draft');
+      input.setSelectionRange(2, 2);
+      expect(press('ArrowDown')).toBe(false);
+      for (const text of ['Also check Firefox', 'Review', 'Last prompt', 'Earlier steer', 'First prompt']) {
+        expect(press('ArrowUp')).toBe(true);
+        expect(input.value).toBe(text);
+        if (text === 'Last prompt') {
+          chat.turns.set([]);
+          pending.set([]);
+        }
+      }
+      expect(press('ArrowUp')).toBe(false);
+      for (const text of ['Earlier steer', 'Last prompt', 'Review', 'Also check Firefox', 'draft']) {
+        expect(press('ArrowDown')).toBe(true);
+        expect(input.value).toBe(text);
+      }
+      expect(input.selectionStart).toBe(2);
+      expect(chat.submissions.mutate).not.toHaveBeenCalled();
+      expect(chat.sendMessage).not.toHaveBeenCalled();
+    } finally { destroy(); }
+  });
+
+  it('resends a previous prompt as new text and keeps both buffers available on failure', async () => {
+    const {chat, component, press, type, pending, destroy} = await recalling();
+    try {
+      pending.set([]);
+      type('original draft');
+      press('ArrowUp');
+      type('changed copy');
+      chat.sendMessage.mockResolvedValueOnce(false);
+      press('Enter');
+      await Promise.resolve();
+      expect(component.composerText).toBe('changed copy');
+      expect(sessionStorage.getItem('cockpit:draft:test-thread')).toBe('original draft');
+      press('Enter');
+      expect(chat.sendMessage).toHaveBeenLastCalledWith('changed copy', {action: 'steer'});
+      expect(chat.submissions.mutate).not.toHaveBeenCalled();
+      expect(component.composerText).toBe('original draft');
+    } finally { destroy(); }
+  });
+
+  it('saves one in-place edit with the same attachments and never treats Enter as a fresh steer', async () => {
+    const {input, component, press, type, button, chat, queued, destroy} = await recalling();
+    try {
+      type('Draft');
+      press('ArrowUp');
+      press('ArrowUp');
+      expect(input.value).toBe('Review');
+      type('Review again');
+      expect(sessionStorage.getItem('cockpit:draft:test-thread')).toBe('Draft');
+      expect(button('send')).toBeNull();
+      expect(button('stop').disabled).toBe(false);
+      expect(press('Enter', {shiftKey: true})).toBe(false);
+      press('Enter');
+      press('Enter');
+      expect(chat.submissions.mutate).toHaveBeenCalledExactlyOnceWith({
+        type: 'edit', item: queued, content: 'Review again\n\n[Attached files in uploads/: guide.txt]',
+      });
+      await Promise.resolve();
+      expect(component.composerText).toBe('Draft');
+      expect(chat.sendMessage).not.toHaveBeenCalled();
+    } finally { destroy(); }
+  });
+
+  it('never sends a losing edit and recovers it alongside the existing draft', async () => {
+    const {component, pending, press, type, chat, button, destroy} = await recalling();
+    try {
+      type('Draft');
+      press('ArrowUp');
+      type('Revised correction');
+      pending.set([]);
+      press('Enter');
+      expect(button('save-submission')).toBeNull();
+      expect(component.composerText).toBe('Revised correction');
+      expect(chat.submissions.mutate).not.toHaveBeenCalled();
+      expect(chat.sendMessage).not.toHaveBeenCalled();
+      button('keep-edit').click();
+      expect(component.composerText).toBe('Draft\n\nRevised correction');
+      expect(sessionStorage.getItem('cockpit:draft:test-thread')).toBe(component.composerText);
+    } finally { destroy(); }
+  });
+
+  it('keeps the original dictation with its draft when browsing and editing pending items', async () => {
+    const {input, chat, press, type, destroy} = await recalling();
+    try {
+      type('dictated text');
+      chat.pendingAttachments.set([{id: 'clip', dictation: true}]);
+      press('ArrowUp');
+      type('Revised steer');
+      press('ArrowUp');
+      expect(input.value).toBe('Review');
+      expect(press('ArrowUp')).toBe(false);
+      press('ArrowDown');
+      expect(input.value).toBe('Revised steer');
+      press('Escape');
+      expect(input.value).toBe('dictated text');
+      expect(chat.pendingAttachments()).toEqual([{id: 'clip', dictation: true}]);
+    } finally { destroy(); }
+  });
+
+  it('leaves navigation to the browser or slash menu and invalidates history on rewind and thread change', async () => {
+    const {component, input, press, type, chat, fixture, destroy} = await recalling();
+    try {
+      type('a\nb');
+      expect(press('ArrowUp')).toBe(false);
+      input.setSelectionRange(0, 1);
+      expect(press('ArrowUp')).toBe(false);
+      input.setSelectionRange(0, 0);
+      for (const mod of ['shiftKey', 'ctrlKey', 'altKey', 'metaKey', 'isComposing']) {
+        expect(press('ArrowUp', {[mod]: true})).toBe(false);
+      }
+      type('/');
+      expect(press('ArrowUp')).toBe(true);
+      expect(component.recall()).toBeNull();
+      press('Escape');
+      type('');
+      press('ArrowUp');
+      expect(component.editing()).toBeTruthy();
+      chat.conversationRevision.set(1);
+      fixture.detectChanges();
+      expect(component.recall()).toBeNull();
+      press('ArrowUp');
+      chat.threadId.set('next');
+      fixture.detectChanges();
+      expect(component.recall()).toBeNull();
+      expect(component.composerText).toBe('');
+    } finally { destroy(); }
+  });
+
+  it('keeps the first disclosure and the reader’s choice across streaming and long turn completion', async () => {
+    const {fixture, component, chat, el} = await running();
+    const thought = {kind: 'thought', id: 'first', content: 'Checking', startedAt: 0};
+    const tool = {kind: 'tool_call', id: 'read', tool: 'read_file', args: {path: 'notes'}, startedAt: 1};
+    const render = (events: unknown[], status = 'streaming') => {
+      chat.visibleTurns.set([{kind: 'assistant', id: '4', startedAt: 0, events, status}]);
+      fixture.detectChanges();
+    };
+    const group = () => el.querySelector<HTMLDetailsElement>('.tool-group');
+    try {
+      render([{...thought, status: 'streaming'}]);
+      const first = group()!;
+      expect(first.open).toBe(false);
+      render([{...thought, status: 'done'}, {...tool, status: 'running'}]);
+      expect(group()).toBe(first);
+      expect(first.open).toBe(false);
+      expect(el.querySelector('.turn-chevron')).toBeNull();
+      first.open = true;
+      const events = [
+        {...thought, status: 'done'},
+        ...Array.from({length: 7}, (_, i) => ({...tool, id: i ? 'read' + i : 'read', status: 'completed'})),
+        {kind: 'text', id: 'answer', content: 'Done', startedAt: 9, status: 'done'},
+      ];
+      render(events, 'done');
+      expect(group()).toBe(first);
+      expect(first.open).toBe(true);
+      expect(first.querySelectorAll('app-tool-card')).toHaveLength(7);
+      expect(el.querySelector('.event-text')).not.toBeNull();
+      expect(el.querySelector('.turn-chevron')?.getAttribute('aria-expanded')).toBe('true');
+
+      // Preferences can change without another update to this turn.
+      component.chatPrefs.toolCallsExpanded.set(true);
+      fixture.detectChanges();
+      expect(group()).toBeNull();
+      expect(el.querySelectorAll('app-tool-card')).toHaveLength(7);
+      expect(el.querySelector('.event-thought')).not.toBeNull();
+      chat.narrationMode.set('silent');
+      fixture.detectChanges();
+      expect(el.querySelector('.event-thought')).toBeNull();
+    } finally {
+      fixture.destroy();
+      TestBed.resetTestingModule();
+    }
+  });
+
   it('marks Enter on the resolved action and keeps explicit overrides local to one send', async () => {
     const {fixture, component, chat, button} = await running();
     try {
@@ -1835,19 +2057,30 @@ describe('running session follow-ups', () => {
     try {
       const stop = button('stop');
       expect(stop.querySelector('.stop-square')).toBeTruthy();
-      expect(stop.classList.contains('rotating')).toBe(true);
+      expect(stop.dataset['stopRing']).toBe('system');
+      component.chatPrefs.stopRingMotion.set('always');
+      fixture.detectChanges();
+      expect(stop.dataset['stopRing']).toBe('always');
       expect(el.querySelectorAll('[role=timer]')).toHaveLength(1);
       expect(el.querySelector('[role=timer]')?.closest('[aria-hidden=true],[role=status],button')).toBeNull();
       chat.outbox.set([{localId: 'pending'}]);
       chat.pendingPermissions.set([{tool: 'read'}]);
       fixture.detectChanges();
       expect(button('stop')).toBe(stop);
-      expect(stop.classList.contains('rotating')).toBe(false);
+      expect(stop.hasAttribute('data-stop-ring')).toBe(false);
       chat.pendingPermissions.set([]);
-      (component.chatPrefs.showTurnActivity as ReturnType<typeof signal<boolean>>).set(false);
+      chat.pendingQuestions.set([{id: 'question'}]);
+      fixture.detectChanges();
+      expect(stop.hasAttribute('data-stop-ring')).toBe(false);
+      chat.pendingQuestions.set([]);
+      chat.isInterrupting.set(true);
+      fixture.detectChanges();
+      expect(stop.hasAttribute('data-stop-ring')).toBe(false);
+      chat.isInterrupting.set(false);
+      component.chatPrefs.showTurnActivity.set(false);
       fixture.detectChanges();
       expect(el.querySelector('[role=timer]')).toBeNull();
-      expect(stop.classList.contains('rotating')).toBe(false);
+      expect(stop.hasAttribute('data-stop-ring')).toBe(false);
       stop.click();
       expect(chat.interrupt).toHaveBeenCalledOnce();
     } finally {
@@ -1858,7 +2091,7 @@ describe('running session follow-ups', () => {
 });
 
 describe('the shared waiting list', () => {
-  it('keeps a losing edit separate from a newer draft when another client picks up the item', async () => {
+  it('sends the original row to the main composer without creating a second editor', async () => {
     await ɵresolveComponentResources(() => Promise.resolve(''));
     const original = {id: 'task', content: 'Review the guide', state: 'waiting', version: 1, action: 'queue'};
     const queued = signal([original]);
@@ -1880,20 +2113,11 @@ describe('the shared waiting list', () => {
       fixture.detectChanges();
       const el = fixture.nativeElement as HTMLElement;
       expect(el.querySelector('[data-testid="chat-resume-queue"]')).toBeTruthy();
+      const edit = vi.fn();
+      fixture.componentInstance.edit.subscribe(edit);
       el.querySelector('[data-testid="chat-edit-submission"]')!.dispatchEvent(new Event('clicked'));
-      fixture.detectChanges();
-      const editor = el.querySelector('textarea')!;
-      editor.value = 'Update the guide too';
-      editor.dispatchEvent(new Event('input'));
-      queued.set([]);
-      fixture.detectChanges();
-      expect(fixture.componentInstance.editText).toBe('Update the guide too');
-      expect(el.querySelector('[data-testid="chat-save-submission"]')).toBeNull();
-      expect(el.textContent).toContain('chat.followUp.conflict');
+      expect(edit).toHaveBeenCalledExactlyOnceWith(original);
       expect(submissions.mutate).not.toHaveBeenCalled();
-      chat.threadId.set('other-session');
-      fixture.detectChanges();
-      expect(fixture.componentInstance.editText).toBe('');
       expect(el.querySelector('textarea')).toBeNull();
     } finally {
       fixture.destroy();

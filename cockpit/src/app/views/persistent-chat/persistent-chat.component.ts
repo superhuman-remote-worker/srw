@@ -36,7 +36,7 @@ import {KatexDirective} from '../../core/markdown/katex.directive';
 import {PERMISSION_MODE_LABEL_KEYS} from '../../core/models/permission-mode';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
 import {ChatAttachment, EndSessionOutcome, PermissionRequest, PersistentChatService, RewindPrefill, RunningToolInfo, ToolCallInfo, workspaceTierLabel,} from '../../core/services/persistent-chat.service';
-import {uploadSummary} from '../../core/services/upload-stage';
+import {composeAgentContent, parseAttachmentHint, uploadSummary} from '../../core/services/upload-stage';
 import {upgradeCardTitle, upgradeProgressRows} from '../../core/services/workspace-upgrade-progress';
 import {
     AssistantTurn,
@@ -56,12 +56,10 @@ import {
     isUserTurn,
     lastTextOf,
     lastTurnOf,
-    MIN_FOLD_RUN,
     nextSpeakingTurn,
     notifyToolCalls,
     summarizeFolded,
     TextEvent,
-    ThoughtEvent,
     ToolCallEvent,
     trailingText,
     Turn,
@@ -113,7 +111,8 @@ import {ErrorMessageService} from '../../core/services/error-message.service';
 import {ExternalImageDirective} from '../../ui/external-image';
 import {AttachmentThumbComponent, canThumbnail} from './attachment-thumb.component';
 import {SessionFollowupsComponent} from './session-followups.component';
-import {FollowUpAction, resolveFollowUp} from '../../core/models/session-submission.model';
+import {atRecallBoundary, RecalledPrompt, recallPrompts} from './prompt-recall';
+import {FollowUpAction, resolveFollowUp, SessionSubmission} from '../../core/models/session-submission.model';
 import {SettingsService} from '../../core/services/settings.service';
 import {ModelService} from '../../core/services/model.service';
 import {SessionListService} from '../../core/services/session-list.service';
@@ -865,21 +864,6 @@ export function describeAttachmentRejection(
     return oversized
         ? {key: 'chat.upload.tooLarge', params: {name: oversized.name}}
         : {key: 'chat.upload.tooManyFiles'};
-}
-
-/**
- * Whether a run of consecutive tool calls should render as the folded
- * "N× tool calls" disclosure vs. plain inline cards. A run folds only when the
- * user hasn't chosen the always-inline "Tool calls → Expanded" preference AND
- * it's long enough to be worth grouping (Slice 3 threshold). When expanded, no
- * run folds — every call renders inline with no fold control, like a short run.
- */
-export function shouldFoldToolRun(
-    toolCount: number,
-    toolCallsExpanded: boolean,
-    threshold: number,
-): boolean {
-    return !toolCallsExpanded && toolCount >= threshold;
 }
 
 /**
@@ -1892,7 +1876,7 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
             }
             @case ('assistant') {
               @let isCollapsed = isTurnCollapsed(turn);
-              @let counts = turnEventCounts(turn);
+              @let groups = groupedEvents(turn);
               @let last = lastTextEvent(turn);
               @let streaming = turn.status === 'streaming';
               <div class="message message-assistant turn-bubble"
@@ -1905,18 +1889,16 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
                   <app-icon size="sm" class="avatar-icon">smart_toy</app-icon>
                 </div>
                 <div class="message-body turn-body">
-                  <!-- Whole-turn chevron: folds the lead-up (reasoning + tool
-                       calls) behind the per-type badge summary, leaving the
-                       final answer visible. Hidden when the turn has 0–1 events
-                       (nothing to collapse). -->
-                  @if (turn.events.length > 1) {
+                  <!-- A single activity group already has its own disclosure. -->
+                  @if (isCollapsed || groups.length > 1) {
+                    @let counts = turnEventCounts(turn);
                     <button type="button"
                             class="turn-chevron"
                             [attr.aria-expanded]="!isCollapsed"
                             (click)="toggleTurnCollapse(turn)">
                       <app-icon size="sm" class="turn-chevron-icon">{{ isCollapsed ? 'chevron_right' : 'expand_more' }}</app-icon>
                       <span class="turn-chevron-badge">
-                        @if (counts.thoughts > 0) {
+                        @if (counts.thoughts > 0 && chat.narrationMode() !== 'silent') {
                           <span class="badge-thought" [title]="('chat.turn.thoughtCount' | transloco:{count: counts.thoughts})">◐ {{ counts.thoughts }}</span>
                         }
                         @if (counts.texts > 0 && !isCollapsed) {
@@ -1959,8 +1941,7 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
                     }
                     @let answer = finalAnswer(turn);
                     @if (answer) {
-                      <!-- A user can collapse a still-streaming turn (the manual
-                           override wins over the streaming check), so this path
+                      <!-- A user can collapse a still-streaming turn, so this path
                            renders growing text too — gate its DOM post-processing
                            + KaTeX off the turn's streaming status. -->
                       <div class="event-text turn-final-answer" [class.streaming-block]="streaming">
@@ -1973,47 +1954,28 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
                       <span class="turn-headline">{{ collapsedHeadline(turn) }}</span>
                     }
                   } @else {
-                    <!-- Expanded: the live edge renders as cards (anything in
-                         flight, plus the turn's latest tool call) and everything
-                         already finished folds into one chip. Text never folds. -->
-                    @for (group of groupedEvents(turn); track group.id) {
+                    @for (group of groups; track group.id) {
                       @if (group.kind === 'folded') {
-                        @if (foldRun(group.events)) {
-                          <!-- Folded: a category count line, not a tool list. Does NOT
-                               auto-open on failure — with a turn-wide chip that would dump
-                               every card because one call errored; the ⚠ badge carries it
-                               instead, and a just-failed call is pinned anyway. Suppressed
-                               entirely when Tool calls → Expanded (everything inline). -->
-                          <details class="tool-group">
-                            <summary class="tool-group-head">
-                              <app-icon size="sm" class="tool-group-chevron">chevron_right</app-icon>
-                              <span class="tool-group-label">{{ foldedSummaryText(group.events) }}</span>
-                              @if (foldedFailedCount(group.events); as failed) {
-                                <span class="tool-group-failed">{{ 'chat.turn.foldFailed' | transloco:{count: failed} }}</span>
-                              }
-                            </summary>
-                            <div class="tool-group-body">
-                              @for (event of group.events; track event.id) {
-                                @if (event.kind === 'tool_call') {
-                                  <ng-container [ngTemplateOutlet]="toolDetails" [ngTemplateOutletContext]="{ $implicit: [event], turn: turn }"></ng-container>
-                                } @else if (chat.narrationMode() !== 'silent') {
-                                  <ng-container [ngTemplateOutlet]="thoughtCard" [ngTemplateOutletContext]="{ $implicit: event, turn: turn }"></ng-container>
-                                }
-                              }
-                            </div>
-                          </details>
-                        } @else {
-                          <!-- Tool calls → Expanded, or a run too short to be worth a chip. -->
-                          @for (event of group.events; track event.id) {
-                            @if (event.kind === 'tool_call') {
-                              <div class="event-tool">
-                                <ng-container [ngTemplateOutlet]="toolDetails" [ngTemplateOutletContext]="{ $implicit: [event], turn: turn }"></ng-container>
-                              </div>
-                            } @else if (chat.narrationMode() !== 'silent') {
-                              <ng-container [ngTemplateOutlet]="thoughtCard" [ngTemplateOutletContext]="{ $implicit: event, turn: turn }"></ng-container>
+                        <!-- Keep this native disclosure mounted as the group grows.
+                             Only the reader changes its open state. -->
+                        <details class="tool-group">
+                          <summary class="tool-group-head">
+                            <app-icon size="sm" class="tool-group-chevron">chevron_right</app-icon>
+                            <span class="tool-group-label">{{ foldedSummaryText(group.events) }}</span>
+                            @if (foldedFailedCount(group.events); as failed) {
+                              <span class="tool-group-failed">{{ 'chat.turn.foldFailed' | transloco:{count: failed} }}</span>
                             }
-                          }
-                        }
+                          </summary>
+                          <div class="tool-group-body">
+                            @for (event of group.events; track event.id) {
+                              @if (event.kind === 'tool_call') {
+                                <ng-container [ngTemplateOutlet]="toolDetails" [ngTemplateOutletContext]="{ $implicit: [event], turn: turn }"></ng-container>
+                              } @else {
+                                <ng-container [ngTemplateOutlet]="thoughtCard" [ngTemplateOutletContext]="{ $implicit: event, turn: turn }"></ng-container>
+                              }
+                            }
+                          </div>
+                        </details>
                       } @else if (group.kind === 'job_batch') {
                         <!-- A fan-out: one card, a row per job. Job calls never
                              fold (they carry live status and review actions), so
@@ -2035,15 +1997,12 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
                       } @else {
                         @switch (group.event.kind) {
                           @case ('tool_call') {
-                            <!-- Pinned: in flight, or the turn's latest call. -->
                             <div class="event-tool">
                               <ng-container [ngTemplateOutlet]="toolDetails" [ngTemplateOutletContext]="{ $implicit: [group.event], turn: turn }"></ng-container>
                             </div>
                           }
                           @case ('thought') {
-                            @if (chat.narrationMode() !== 'silent') {
-                              <ng-container [ngTemplateOutlet]="thoughtCard" [ngTemplateOutletContext]="{ $implicit: group.event, turn: turn }"></ng-container>
-                            }
+                            <ng-container [ngTemplateOutlet]="thoughtCard" [ngTemplateOutletContext]="{ $implicit: group.event, turn: turn }"></ng-container>
                           }
                           @case ('text') {
                             <div class="event-text" [class.streaming-block]="group.event.status === 'streaming'">
@@ -2540,7 +2499,8 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
            This block used to be removed entirely on 'ended', which stranded a
            half-typed message as unreadable, uneditable state. -->
       <div class="composer-wrap">
-        <app-session-followups (reviewDraft)="restoreFollowUp($event)" />
+        <app-session-followups (reviewDraft)="restoreFollowUp($event)" (edit)="editFollowUp($event)"
+                               [editingId]="editing()?.id" [editDisabled]="!!recall() || voiceStripShown() || !canCompose()" />
         <div class="turn-strip" [class.has-turn]="showStop()">
           <span class="turn-phase" role="status" aria-atomic="true">{{ turnPhase() }}</span>
           @if (showStop()) {
@@ -2608,7 +2568,7 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
           }
 
           <!-- Attachment preview chips -->
-          @if (visibleComposerAttachments().length > 0 && !voiceStripShown()) {
+          @if (visibleComposerAttachments().length > 0 && !voiceStripShown() && !editing()) {
             <div class="attachment-row">
               @for (preview of visibleComposerAttachments(); track preview.id) {
                 <div class="attachment-chip" [class.is-image]="preview.type === 'image'">
@@ -2737,14 +2697,17 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
               #inputEl
               class="chat-input"
               data-testid="chat-composer"
-              [(ngModel)]="inputText"
+              [(ngModel)]="composerText"
               (ngModelChange)="onInputChange($event)"
               (input)="autoResizeInput()"
               (keydown)="onKeydown($event)"
+              (pointerdown)="stopPromptCycling()"
               (paste)="onPaste($event)"
               (focus)="inputFocused.set(true)"
               (blur)="inputFocused.set(false)"
-              [placeholder]="inputPlaceholder()"
+              [placeholder]="editing() ? '' : inputPlaceholder()"
+              [readOnly]="savingEdit()"
+              [attr.aria-describedby]="recall() ? 'chat-recall-hint' : null"
               [attr.aria-label]="'chat.input.defaultMobile' | transloco"
               [disabled]="!canCompose()"
               rows="1"
@@ -2752,10 +2715,41 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
           }
 
           @if (!voiceStripShown()) {
-          @if (showSteer() && (inputText.trim() || visibleComposerAttachments().length)) {
+          @if (recall()) {
+            <div class="follow-up-hint" id="chat-recall-hint" role="status">
+              @if (editConflict()) {
+                {{ 'chat.followUp.conflict' | transloco }}
+              } @else if (editing(); as item) {
+                {{ (item.state === 'held' ? 'chat.followUp.editSteer' : 'chat.followUp.editQueue') | transloco }}
+              } @else {
+                {{ 'chat.followUp.previous' | transloco }}
+              }
+            </div>
+          }
+          @if (!editing() && showSteer() && (composerText.trim() || visibleComposerAttachments().length)) {
             <div class="follow-up-hint" id="chat-follow-up-hint">{{ steerHint() | transloco }}</div>
           }
           <div class="composer-row">
+            @if (editing()) {
+              <div class="send-actions">
+                <button type="button" class="send queue secondary" data-testid="chat-cancel-edit"
+                        [disabled]="savingEdit()" (click)="exitRecall()">
+                  {{ 'common.cancel' | transloco }}
+                </button>
+                @if (editConflict()) {
+                  <button type="button" class="send queue" data-testid="chat-keep-edit"
+                          [disabled]="!composerText.trim()" (click)="keepEdit()">
+                    {{ 'chat.followUp.addToDraft' | transloco }}
+                  </button>
+                } @else {
+                  <button type="button" class="send queue" data-testid="chat-save-submission"
+                          [disabled]="!canSaveEdit()" (pointerdown)="$event.preventDefault()" (click)="saveEdit()">
+                    {{ 'common.save' | transloco }}
+                    @if (!isMobileDevice()) { <span aria-hidden="true">↵</span> }
+                  </button>
+                }
+              </div>
+            } @else {
             <!-- Attach button + popover menu. Open whenever the composer is:
                  a chip rides the outbox with the text, so on the landing
                  draft or a starting/ended session it uploads once the thread
@@ -2808,7 +2802,12 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
                  by voice and a follow-up dictated while a turn runs. Send keeps
                  the far-right slot in every state; on touch devices Enter is a
                  newline, so Send must always be a button (D2). -->
-            @if (hasAudioInput()) {
+            @if (recall()) {
+              <button type="button" class="ctrl" data-testid="chat-exit-recall" (click)="exitRecall()"
+                      [attr.aria-label]="'common.cancel' | transloco" [title]="'common.cancel' | transloco">
+                <app-icon size="sm">close</app-icon>
+              </button>
+            } @else if (hasAudioInput()) {
               <button
                 type="button"
                 class="dictate"
@@ -2827,7 +2826,7 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
                         [attr.aria-keyshortcuts]="shortcut('steer')"
                         [title]="steerHint() | transloco"
                         [attr.aria-label]="'chat.composer.steer' | transloco"
-                        [attr.aria-describedby]="inputText.trim() ? 'chat-follow-up-hint' : null"
+                        [attr.aria-describedby]="composerText.trim() ? 'chat-follow-up-hint' : null"
                         (pointerdown)="$event.preventDefault()"
                         (click)="send('steer')" [disabled]="!canSend() || !canSteer()">
                   {{ 'chat.composer.steer' | transloco }}
@@ -2853,11 +2852,12 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
                 }
               </button>
             </div>
+            }
           </div>
           }
           @if (showStop()) {
             <button type="button" class="send stop" data-testid="chat-stop"
-                    [class.rotating]="animateStop()" [disabled]="chat.isInterrupting()"
+                    [attr.data-stop-ring]="activeStopRing()" [disabled]="chat.isInterrupting()"
                     [title]="'chat.composer.stop' | transloco"
                     [attr.aria-label]="'chat.composer.stop' | transloco"
                     (pointerdown)="$event.preventDefault()" (click)="chat.interrupt()">
@@ -3151,9 +3151,13 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
         this.clockTick.set(performance.now());
     }
 
-    readonly animateStop = computed(() => this.showStop() && this.chat.isConnected() &&
-        this.chatPrefs.showTurnActivity() && !this.chat.isInterrupting() &&
-        !this.chat.pendingPermissions().length && !this.chat.pendingQuestions().length);
+    readonly activeStopRing = computed(() => {
+        if (!this.showStop() || !this.chat.isConnected() || !this.chatPrefs.showTurnActivity() ||
+            this.chat.isInterrupting() || this.chat.pendingPermissions().length || this.chat.pendingQuestions().length) {
+            return null;
+        }
+        return this.chatPrefs.stopRingMotion();
+    });
 
     readonly turnPhase = computed(() => {
         if (!this.showStop()) return '';
@@ -3261,6 +3265,38 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
 
     inputText = '';
     private composerDraftRevision = 0;
+
+    // Keep the live draft (and its sessionStorage slot) separate throughout
+    // browsing. Each recalled entry has its own temporary text for Up/Down.
+    readonly recall = signal<{
+        prompts: RecalledPrompt[];
+        index: number;
+        selection: [number, number];
+    } | null>(null);
+    readonly savingEdit = signal(false);
+    private cyclingPrompts = false;
+    private readonly recalled = computed(() => {
+        const recall = this.recall();
+        return recall?.prompts[recall.index];
+    });
+    readonly editing = computed(() => this.recalled()?.item);
+    readonly editConflict = computed(() => {
+        const item = this.editing();
+        return !!item && !this.savingEdit() && !this.chat.submissions.pending().some(
+            current => current.id === item.id && current.version === item.version,
+        );
+    });
+
+    get composerText(): string {
+        return this.recalled()?.text ?? this.inputText;
+    }
+
+    set composerText(value: string) {
+        this.cyclingPrompts = false;
+        const current = this.recalled();
+        if (current) current.text = value;
+        else this.inputText = value;
+    }
 
     readonly showCitations = signal(false);
     /** Citation chips: numbering per answer, and no half-written handle while streaming. */
@@ -3614,6 +3650,14 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
             }
         });
 
+        // A thread switch or rewind invalidates the transcript snapshot.
+        effect(() => {
+            this.chat.threadId();
+            this.chat.conversationRevision();
+            this.recall.set(null);
+            this.savingEdit.set(false);
+        });
+
         // Restore a persisted composer draft when a thread loads (e.g. after an
         // auth-redirect reload). Empty-guarded so it never clobbers text the
         // user is already typing; onInputChange writes the draft on every
@@ -3651,7 +3695,7 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
         // silently attach files that were selected for a different send.
         effect(() => {
             const first = this.chat.outbox()[0];
-            if (first?.submission?.action === 'steer' && first.requiresReview &&
+            if (!this.recall() && first?.submission?.action === 'steer' && first.requiresReview &&
                 !this.inputText.trim() && !this.chat.pendingAttachments().length) {
                 this.reviewQueuedSend(first.localId);
             }
@@ -3992,11 +4036,11 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
         // The transcript is still on its way into this composer. A send now
         // would go out without it — and on the landing draft would create the
         // session and leave the composer the transcript was meant for.
-        if (this.isTranscribing()) return false;
+        if (this.isTranscribing() || this.editing()) return false;
         // A hidden recording alone is not a message: its text is the message.
         return canSendMessage(
             this.canCompose(),
-            this.inputText,
+            this.composerText,
             this.visibleComposerAttachments().length,
         );
     }
@@ -4080,7 +4124,7 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
 
     send(override?: FollowUpAction): void {
         if (!this.canSend()) return;
-        const text = this.inputText.trim();
+        const text = this.composerText.trim();
         if (!text && this.chat.pendingAttachments().length === 0) return;
 
         // The landing's first send clears the landing's slot.
@@ -4095,8 +4139,7 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
                 this.chat.error.set(this.transloco.translate('chat.rewind.unavailable'));
                 return;
             }
-            this.inputText = '';
-            clearDraft(draftSlot);
+            this.clearSentPrompt(draftSlot);
             this.openRewindPicker();
             return;
         }
@@ -4117,11 +4160,10 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
         if (this.isMobileDevice()) {
             this.inputEl?.nativeElement?.blur();
         }
-        // Clear textarea immediately — sendMessage is async because of uploads.
-        this.inputText = '';
-        // Drop the persisted draft now the message is in flight, so a reload
-        // can't re-surface a message that was actually sent.
-        clearDraft(draftSlot);
+        const recalled = this.recall();
+        const revision = this.chat.conversationRevision();
+        const draftRevision = this.composerDraftRevision;
+        this.clearSentPrompt(draftSlot);
         this.autoScroll = true;
         // Fire-and-forget. On a hard send failure the service rolls back the
         // optimistic bubble; restore the draft so the user can retry (unless
@@ -4130,18 +4172,28 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
         // inputText assignment does not fire ngModelChange.
         const posted = durable ? this.chat.sendMessage(text, {action}) : this.chat.sendMessage(text);
         void posted.then((ok) => {
-            if (ok === false && draftSlot === this.composerDraftSlot() && !this.inputText.trim()) {
+            if (ok !== false || draftSlot !== this.composerDraftSlot()) return;
+            if (recalled) {
+                if (this.composerDestroyed || this.recall() || this.composerDraftRevision !== draftRevision ||
+                    revision !== this.chat.conversationRevision()) return;
+                this.recall.set(recalled);
+                this.showRecalledText();
+            } else if (!this.inputText.trim()) {
                 this.inputText = text;
                 saveDraft(draftSlot, text);
             }
         });
 
-        // Resize textarea back
-        setTimeout(() => {
-            if (this.inputEl?.nativeElement) {
-                this.inputEl.nativeElement.style.height = 'auto';
-            }
-        });
+        setTimeout(() => this.autoResizeInput());
+    }
+
+    private clearSentPrompt(slot: string | null): void {
+        if (this.recall()) {
+            this.exitRecall();
+        } else {
+            this.inputText = '';
+            clearDraft(slot);
+        }
     }
 
     // ===== Composer attachment / camera / voice handlers =====
@@ -4210,6 +4262,7 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
         const files = extractClipboardFiles(event.clipboardData?.items, Date.now());
         if (files.length === 0) return; // text paste — let the default run
         event.preventDefault();
+        if (this.editing()) return;
         this.applyFilePreviews(await this.fileHandling.createFilePreviews(files));
     }
 
@@ -4518,14 +4571,15 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
         // chip rides the outbox with the text (the landing draft included,
         // where no session exists yet). A mid-session reconnect or a parked
         // unit closes both.
-        if (!this.canCompose()) return;
+        if (!this.canCompose() || this.editing()) return;
 
         this.applyFilePreviews(await this.fileHandling.createFilePreviews(Array.from(files)));
     }
 
     onInputChange(value: string): void {
+        if (this.editing()) return;
         this.composerDraftRevision++;
-        if (!value.trim()) this.dropOrphanedDictation();
+        if (!this.recall() && !value.trim()) this.dropOrphanedDictation();
         const trimmed = value.trimStart();
         // Offer completions only while the command word itself is being
         // typed. Once an argument starts (`/compact the pricing`) the menu
@@ -4541,7 +4595,7 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
         }
         // Persist the draft synchronously so an abrupt reload (auth redirect)
         // can't lose it. Cleared on a successful send.
-        saveDraft(this.composerDraftSlot(), value);
+        if (!this.recall()) saveDraft(this.composerDraftSlot(), value);
     }
 
     onMessagesScroll(): void {
@@ -4599,7 +4653,7 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
     }
 
     selectSlashCommand(cmd: SlashCommand): void {
-        this.inputText = cmd.command + ' ';
+        this.composerText = cmd.command + ' ';
         this.showSlashMenu.set(false);
         this.inputEl?.nativeElement?.focus();
     }
@@ -4790,7 +4844,7 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
     }
 
     reviewQueuedSend(localId: string): void {
-        if (this.inputText.trim()) {
+        if (this.recall() || this.inputText.trim()) {
             this.chat.error.set(this.transloco.translate('chat.followUp.keepDraft'));
             return;
         }
@@ -4799,7 +4853,7 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
     }
 
     restoreFollowUp(text: string): void {
-        if (this.inputText.trim()) {
+        if (this.recall() || this.inputText.trim()) {
             this.chat.error.set(this.transloco.translate('chat.followUp.keepDraft'));
             return;
         }
@@ -4826,8 +4880,96 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
         return text.length > 160 ? text.slice(0, 160) + '…' : text;
     }
 
+    editFollowUp(item: SessionSubmission): void {
+        if (!this.recall() && !this.voiceStripShown() && this.canCompose()) this.moveRecall(1, item);
+    }
+
+    // Returning false from a template listener cancels native focus and caret placement.
+    protected stopPromptCycling(): void {
+        this.cyclingPrompts = false;
+    }
+
+    private moveRecall(delta: number, target?: SessionSubmission): boolean {
+        const el = this.inputEl?.nativeElement;
+        if (!el || this.savingEdit()) return false;
+        const current = this.recall();
+        if (!current && delta < 0) return false;
+        const prompts = current?.prompts ?? recallPrompts(
+            this.chat.submissions.pending(),
+            this.chat.turns(),
+            this.chat.outboxIds(),
+        );
+        const index = target ? prompts.findIndex(p => p.item?.id === target.id) : (current?.index ?? -1) + delta;
+        if (index < 0 && current) {
+            this.exitRecall();
+            return true;
+        }
+        if (!prompts[index]) return false;
+        // A hidden recording belongs to the dictated draft. Do not send it
+        // with a different prompt. Pending edits only touch their own files.
+        if (!prompts[index].item && this.chat.pendingAttachments().some(p => p.dictation)) return false;
+        this.closeAttachmentMenu();
+        this.showSlashMenu.set(false);
+        this.cyclingPrompts = !target;
+        this.recall.set({prompts, index, selection: current?.selection ?? [el.selectionStart, el.selectionEnd]});
+        this.showRecalledText();
+        return true;
+    }
+
+    private showRecalledText(selection?: [number, number]): void {
+        const el = this.inputEl?.nativeElement;
+        if (!el) return;
+        // ngModel writes after change detection. Set the value before placing
+        // the cursor so successive key presses see the new boundaries.
+        el.value = this.composerText;
+        this.autoResizeInput();
+        el.focus();
+        el.setSelectionRange(...(selection ?? [el.value.length, el.value.length]));
+    }
+
+    exitRecall(restoreSelection = true): void {
+        const current = this.recall();
+        if (!current || this.savingEdit()) return;
+        this.cyclingPrompts = false;
+        this.recall.set(null);
+        this.showSlashMenu.set(false);
+        this.showRecalledText(restoreSelection ? current.selection : undefined);
+    }
+
+    canSaveEdit(): boolean {
+        return !!this.editing() && !this.editConflict() && !this.savingEdit() &&
+            !this.chat.submissions.busy() && this.canCompose() && !!this.composerText.trim();
+    }
+
+    async saveEdit(): Promise<void> {
+        const item = this.editing();
+        if (!item || !this.canSaveEdit()) return;
+        const {names, recordings} = parseAttachmentHint(item.content);
+        const content = composeAgentContent(this.composerText.trim(), names, recordings);
+        this.savingEdit.set(true);
+        let saved: boolean;
+        try {
+            saved = await this.chat.submissions.mutate({type: 'edit', item, content});
+        } finally {
+            if (this.editing() === item) this.savingEdit.set(false);
+        }
+        if (saved && this.editing() === item && !this.composerDestroyed) this.exitRecall();
+    }
+
+    keepEdit(): void {
+        if (!this.editConflict() || !this.composerText.trim()) return;
+        this.inputText = [this.inputText, this.composerText].filter(Boolean).join('\n\n');
+        this.composerDraftRevision++;
+        saveDraft(this.composerDraftSlot(), this.inputText);
+        this.exitRecall(false);
+    }
+
     onKeydown(event: KeyboardEvent): void {
         if (event.isComposing || event.keyCode === 229 || this.voiceStripShown()) return;
+        // Consecutive arrows step over even long prompts. Once the user
+        // edits or positions the cursor, normal line navigation takes over.
+        const cycling = this.cyclingPrompts && !!this.recall();
+        this.cyclingPrompts = false;
         // Slash menu navigation
         if (this.showSlashMenu() && this.filteredCommands().length > 0) {
             const cmds = this.filteredCommands();
@@ -4848,7 +4990,7 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
                 if (
                     event.key === 'Enter' &&
                     selected &&
-                    this.inputText.trim().toLowerCase() === selected.command
+                    this.composerText.trim().toLowerCase() === selected.command
                 ) {
                     this.showSlashMenu.set(false);
                 } else {
@@ -4865,15 +5007,36 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
             }
         }
 
+        if (!event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) {
+            if (event.key === 'Escape' && this.recall()) {
+                event.preventDefault();
+                event.stopPropagation();
+                this.exitRecall();
+                return;
+            }
+            const up = event.key === 'ArrowUp';
+            const el = this.inputEl?.nativeElement;
+            if ((up || event.key === 'ArrowDown') && el &&
+                ((cycling && el.selectionStart === el.value.length) || atRecallBoundary(el, up)) &&
+                this.moveRecall(up ? 1 : -1)) {
+                event.preventDefault();
+                return;
+            }
+        }
+
         if (event.key === 'Enter') {
             // Touch devices: let Enter fall through as a newline — the send
             // button is the send affordance there (see shouldSendOnEnter).
             if (!shouldSendOnEnter(event.shiftKey, this.isMobileDevice())) return;
             event.preventDefault();
+            if (this.editing()) {
+                void this.saveEdit();
+                return;
+            }
             // A failed preference read must never reinterpret Enter. Both
             // named buttons still express an unambiguous choice.
             if (this.showSteer() && this.settings.preferencesLoad() !== 'answered' &&
-                this.inputText.trim() && !this.inputText.trim().startsWith('/')) {
+                this.composerText.trim() && !this.composerText.trim().startsWith('/')) {
                 this.chat.error.set(this.transloco.translate('chat.followUp.enterUnavailable'));
                 if (this.settings.preferencesLoad() === 'failed') this.settings.loadPreferences();
                 return;
@@ -5222,27 +5385,11 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
 
     // ===== Turn-bubble helpers =====
 
-    /**
-     * Auto-collapse threshold: assistant turns with more than this many events
-     * fold their lead-up by default once they're done (the final answer stays
-     * visible). Streaming turns are never auto-collapsed. The user can override
-     * either way via the chevron, in which case userTurnCollapsed wins.
-     */
-    private readonly AUTO_COLLAPSE_THRESHOLD = 8;
-
-    /**
-     * Per-turn user override for collapse state. Keyed by turn id. Value is
-     * `true` when the user explicitly collapsed it, `false` when they explicitly
-     * expanded it. Absent = use the auto rule.
-     */
+    // Settling a long turn must not hide a group that the reader opened.
     private readonly userTurnCollapsed = signal<Record<string, boolean>>({});
 
-    /** Whether the given assistant turn should render in collapsed mode. */
     isTurnCollapsed(turn: AssistantTurn): boolean {
-        const explicit = this.userTurnCollapsed()[turn.id];
-        if (explicit !== undefined) return explicit;
-        if (turn.status === 'streaming' || turn.events.some(event => event.kind === 'correction')) return false;
-        return turn.events.length > this.AUTO_COLLAPSE_THRESHOLD;
+        return this.userTurnCollapsed()[turn.id] ?? false;
     }
 
     /** Toggle the user-explicit collapse state for a turn. */
@@ -5268,17 +5415,21 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
     /** Exposed for the wake-cycle template: what the officer said, if anything, before sleeping. */
     readonly trailingText = trailingText;
 
-    /** Coalesce a turn's events into render groups (live edge pinned, rest folded). */
-    // Memoized per turn object. The reducer rebuilds the turn immutably on
-    // every update, so a changed turn is a new key and the cache invalidates
-    // naturally — this turns 50 rebuilds per change-detection pass into 1.
-    private readonly groupedEventsCache = new WeakMap<AssistantTurn, EventGroup[]>();
+    // A changed turn gets a new identity. A display preference can also change
+    // while the same turn is visible, without any new events.
+    private readonly groupedEventsCache = new WeakMap<AssistantTurn, {
+        expanded: boolean;
+        hideThoughts: boolean;
+        groups: EventGroup[];
+    }>();
 
     groupedEvents(turn: AssistantTurn): EventGroup[] {
+        const expanded = this.chatPrefs.toolCallsExpanded();
+        const hideThoughts = this.chat.narrationMode() === 'silent';
         const cached = this.groupedEventsCache.get(turn);
-        if (cached) return cached;
-        const groups = groupEvents(turn.events);
-        this.groupedEventsCache.set(turn, groups);
+        if (cached && cached.expanded === expanded && cached.hideThoughts === hideThoughts) return cached.groups;
+        const groups = groupEvents(turn.events, {expanded, hideThoughts});
+        this.groupedEventsCache.set(turn, {expanded, hideThoughts, groups});
         return groups;
     }
 
@@ -5392,25 +5543,6 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
             cache.set(group, superseded);
         }
         return superseded;
-    }
-
-    /**
-     * Whether a folded run renders as a chip. The "Tool calls → Expanded"
-     * preference is the escape hatch: with it on, nothing folds and every event
-     * renders inline, exactly as before.
-     */
-    foldRun(events: FoldableEvent[]): boolean {
-        return shouldFoldToolRun(events.length, this.chatPrefs.toolCallsExpanded(), MIN_FOLD_RUN);
-    }
-
-    /** Tool calls inside a folded run, for the expanded chip body. */
-    foldedTools(events: FoldableEvent[]): ToolCallEvent[] {
-        return events.filter((e): e is ToolCallEvent => e.kind === 'tool_call');
-    }
-
-    /** Thoughts inside a folded run, for the expanded chip body. */
-    foldedThoughts(events: FoldableEvent[]): ThoughtEvent[] {
-        return events.filter((e): e is ThoughtEvent => e.kind === 'thought');
     }
 
     private readonly foldedSummaryCache = new WeakMap<FoldableEvent[], FoldedSummary>();

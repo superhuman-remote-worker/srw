@@ -488,12 +488,14 @@ describe('SettingsComponent — chat display', () => {
 
     component.onChatReasoningChange('collapsed');
     component.onChatToolCallsChange('expanded');
+    component.onStopRingMotionChange('never');
     component.onChatReadingWidthChange('full');
     component.onChatTextSizeChange('large');
     component.onChatOfficerLensChange('all');
 
     expect(prefs.reasoningExpanded()).toBe(false);
     expect(prefs.toolCallsExpanded()).toBe(true);
+    expect(prefs.stopRingMotion()).toBe('never');
     expect(prefs.readingWidth()).toBe('full');
     expect(prefs.textSize()).toBe('large');
     expect(prefs.officerLensFolded()).toBe(false);
@@ -507,6 +509,7 @@ describe('SettingsComponent — chat display', () => {
     const before = {
       reasoning: prefs.reasoningExpanded(),
       toolCalls: prefs.toolCallsExpanded(),
+      ringMotion: prefs.stopRingMotion(),
       width: prefs.readingWidth(),
       size: prefs.textSize(),
       lens: prefs.officerLensFolded(),
@@ -515,6 +518,7 @@ describe('SettingsComponent — chat display', () => {
     for (const bogus of [null, '', 'huge']) {
       component.onChatReasoningChange(bogus);
       component.onChatToolCallsChange(bogus);
+      component.onStopRingMotionChange(bogus);
       component.onChatReadingWidthChange(bogus);
       component.onChatTextSizeChange(bogus);
       component.onChatOfficerLensChange(bogus);
@@ -523,6 +527,7 @@ describe('SettingsComponent — chat display', () => {
     expect({
       reasoning: prefs.reasoningExpanded(),
       toolCalls: prefs.toolCallsExpanded(),
+      ringMotion: prefs.stopRingMotion(),
       width: prefs.readingWidth(),
       size: prefs.textSize(),
       lens: prefs.officerLensFolded(),
