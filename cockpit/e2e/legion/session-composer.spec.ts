@@ -1,7 +1,89 @@
 import type {Locator} from '@playwright/test';
-import {box, expect, open, resetFixture, test} from './harness';
+import {box, expect, fixtureState, open, resetFixture, test} from './harness';
 
 const sessionPath = '/sessions/00000005-0000-4000-8000-000000000008';
+
+test('session help always lists all commands and marks those missing from completion once connected', async ({page}) => {
+  const phone = page.viewportSize()!.width < 768;
+  const german = await page.evaluate(() => navigator.language.startsWith('de'));
+  if (phone) await page.setViewportSize({width: 320, height: 640});
+  const button = page.getByTestId('session-help');
+  const input = page.getByTestId('chat-composer');
+  const send = page.getByTestId('chat-send');
+  const guide = page.getByRole('dialog', {name: german ? 'Sitzungshilfe' : 'Session help'});
+  const commands = guide.locator('code');
+  const unavailable = page.getByText(german ? 'Nicht verfügbar' : 'Unavailable here', {exact: true});
+
+  await open(page);
+  await expect(input).toHaveAttribute('placeholder', /\/help/);
+  await input.fill('/');
+  await expect(page.locator('.slash-cmd')).toHaveText(['/help']);
+  await input.fill('/help');
+  if (phone) await send.tap();
+  else await page.keyboard.press('Enter');
+  await expect(guide).toBeVisible();
+  const catalog = await commands.allTextContents();
+  expect(catalog).toEqual(expect.arrayContaining(['/help', '/compact', '/rewind', '/upgrade-workspace']));
+  expect(catalog).not.toContain('/supervised');
+  await expect(guide.locator('dt').filter({has: unavailable})).toHaveCount(0);
+  await page.keyboard.press('Escape');
+  await expect(guide).toBeHidden();
+  await expect(input).toHaveValue('');
+  expect((await fixtureState(page)).creates).toEqual([]);
+
+  await open(page, {path: sessionPath, scenario: {turnStartedAt: new Date().toISOString()}});
+  await expect(page.getByTestId('chat-steer')).toBeVisible();
+  await input.fill('My draft');
+  if (phone) await button.tap();
+  else await button.click();
+  await expect(guide).toBeVisible();
+  await expect(commands).toHaveText(catalog);
+  await expect(guide.locator('dt').filter({has: unavailable}).first()).toBeVisible();
+  const excluded = await guide.locator('dt').filter({has: unavailable}).locator('code').allTextContents();
+  expect(excluded).toContain('/rewind');
+  const offered = catalog.filter(command => !excluded.includes(command));
+  expect(offered).toContain('/undo');
+  expect(await guide.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await guide.getByRole('button').click();
+  await expect(input).toHaveValue('My draft');
+  await input.fill('/');
+  await expect(page.locator('.slash-cmd')).toHaveText(offered);
+  if (phone) await page.setViewportSize({width: 320, height: 380});
+  for (let i = 1; i < offered.length; i++) await page.keyboard.press('ArrowDown');
+  await expect(page.locator('.slash-item.selected')).toBeInViewport();
+  await input.fill('/he');
+  if (phone) {
+    await page.locator('.slash-item').tap();
+    await page.setViewportSize({width: 320, height: 640});
+  } else {
+    await page.keyboard.press('Tab');
+  }
+  await expect(input).toHaveValue('/help ');
+  await expect(send).toHaveAccessibleName(german ? 'Sitzungshilfe öffnen' : 'Open session help');
+  await expect(page.getByTestId('chat-steer')).toHaveCount(0);
+  await expect(page.getByTestId('chat-stop')).toBeEnabled();
+  if (phone) await send.tap();
+  else await page.keyboard.press('Enter');
+  await expect(commands).toHaveText(catalog);
+  await page.keyboard.press('Escape');
+  await expect(guide).toBeHidden();
+  await expect(input).toHaveValue('');
+  if (!phone) await expect(input).toBeFocused();
+  await expect(page.getByTestId('chat-steer')).toBeVisible();
+  if (!phone) {
+    // Reproduce fast paste + Enter in a single render. Stale native text
+    // would turn the next /help into a literal /help/help message.
+    await input.evaluate((el: HTMLTextAreaElement) => {
+      el.value = '/help';
+      el.dispatchEvent(new Event('input', {bubbles: true}));
+      el.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true, cancelable: true}));
+    });
+    await expect(guide).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(input).toHaveValue('');
+    await expect(input).toBeFocused();
+  }
+});
 
 // An animation name alone doesn't prove that the ring moves.
 async function expectRing(stop: Locator, spinning: boolean) {

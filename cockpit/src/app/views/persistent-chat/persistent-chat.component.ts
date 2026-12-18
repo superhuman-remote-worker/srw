@@ -111,16 +111,12 @@ import {ErrorMessageService} from '../../core/services/error-message.service';
 import {ExternalImageDirective} from '../../ui/external-image';
 import {AttachmentThumbComponent, canThumbnail} from './attachment-thumb.component';
 import {SessionFollowupsComponent} from './session-followups.component';
+import {SessionHelpComponent, type SlashCommand} from './session-help.component';
 import {atRecallBoundary, RecalledPrompt, recallPrompts} from './prompt-recall';
 import {FollowUpAction, resolveFollowUp, SessionSubmission} from '../../core/models/session-submission.model';
 import {SettingsService} from '../../core/services/settings.service';
 import {ModelService} from '../../core/services/model.service';
 import {SessionListService} from '../../core/services/session-list.service';
-
-interface SlashCommand {
-    command: string;
-    descriptionKey: string;
-}
 
 interface Suggestion {
     icon: string;
@@ -138,7 +134,9 @@ interface PendingVmIdeOpen {
     applyLifecycle: ReturnType<PersistentChatService['captureWorkspaceLifecycleUpdate']>;
 }
 
+const HELP_COMMAND = '/help';
 const SLASH_COMMANDS: SlashCommand[] = [
+    {command: HELP_COMMAND, descriptionKey: 'chat.slash.help'},
     {command: '/compact', descriptionKey: 'chat.slash.compact'},
     {command: '/done', descriptionKey: 'chat.slash.done'},
     {command: '/undo', descriptionKey: 'chat.slash.undo'},
@@ -1195,6 +1193,7 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
         SshConnectPanelComponent,
         ChatEmptyStateComponent,
         SessionFollowupsComponent,
+        SessionHelpComponent,
     ],
     template: `
     <div class="chat-container"
@@ -2552,7 +2551,7 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
         >
           <!-- Slash command autocomplete -->
           @if (showSlashMenu() && filteredCommands().length > 0) {
-            <div class="slash-menu">
+            <div #slashMenu class="slash-menu">
               @for (cmd of filteredCommands(); track cmd.command) {
                 <div
                   class="slash-item"
@@ -2693,25 +2692,30 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
                 {{ 'chat.rewind.insertOriginalPrompt' | transloco }}
               </button>
             }
-            <textarea
-              #inputEl
-              class="chat-input"
-              data-testid="chat-composer"
-              [(ngModel)]="composerText"
-              (ngModelChange)="onInputChange($event)"
-              (input)="autoResizeInput()"
-              (keydown)="onKeydown($event)"
-              (pointerdown)="stopPromptCycling()"
-              (paste)="onPaste($event)"
-              (focus)="inputFocused.set(true)"
-              (blur)="inputFocused.set(false)"
-              [placeholder]="editing() ? '' : inputPlaceholder()"
-              [readOnly]="savingEdit()"
-              [attr.aria-describedby]="recall() ? 'chat-recall-hint' : null"
-              [attr.aria-label]="'chat.input.defaultMobile' | transloco"
-              [disabled]="!canCompose()"
-              rows="1"
-            ></textarea>
+            <div class="composer-line">
+              <textarea
+                #inputEl
+                class="chat-input"
+                data-testid="chat-composer"
+                [(ngModel)]="composerText"
+                (ngModelChange)="onInputChange($event)"
+                (input)="autoResizeInput()"
+                (keydown)="onKeydown($event)"
+                (pointerdown)="stopPromptCycling()"
+                (paste)="onPaste($event)"
+                (focus)="inputFocused.set(true)"
+                (blur)="inputFocused.set(false)"
+                [placeholder]="editing() ? '' : (inputPlaceholderKey() | transloco)"
+                [readOnly]="savingEdit()"
+                [attr.aria-describedby]="recall() ? 'chat-recall-hint' : null"
+                [attr.aria-label]="'chat.input.defaultMobile' | transloco"
+                [disabled]="!canCompose()"
+                rows="1"
+              ></textarea>
+              @if (viewport.isMobile() && !editing()) {
+                <ng-container *ngTemplateOutlet="helpButton"></ng-container>
+              }
+            </div>
           }
 
           @if (!voiceStripShown()) {
@@ -2726,7 +2730,7 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
               }
             </div>
           }
-          @if (!editing() && showSteer() && (composerText.trim() || visibleComposerAttachments().length)) {
+          @if (!editing() && showSteer() && !isHelpCommand() && (composerText.trim() || visibleComposerAttachments().length)) {
             <div class="follow-up-hint" id="chat-follow-up-hint">{{ steerHint() | transloco }}</div>
           }
           <div class="composer-row">
@@ -2783,6 +2787,10 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
               }
             </div>
 
+            @if (!viewport.isMobile()) {
+              <ng-container *ngTemplateOutlet="helpButton"></ng-container>
+            }
+
             <!-- Direct camera shortcut on mobile devices -->
             @if (hasCamera() && isMobileDevice() && !showSteer()) {
               <button
@@ -2819,6 +2827,13 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
                 <app-icon size="sm" class="action-icon">mic</app-icon>
               </button>
             }
+            @if (isHelpCommand()) {
+              <button type="button" class="send queue" data-testid="chat-send" aria-haspopup="dialog"
+                      [disabled]="!canSend()" (pointerdown)="$event.preventDefault()" (click)="send()">
+                {{ 'chat.slash.help' | transloco }}
+                @if (!isMobileDevice()) { <span aria-hidden="true">↵</span> }
+              </button>
+            } @else {
             <div class="send-actions">
               @if (showSteer()) {
                 <button type="button" class="send queue" data-testid="chat-steer"
@@ -2853,6 +2868,7 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
               </button>
             </div>
             }
+            }
           </div>
           }
           @if (showStop()) {
@@ -2884,6 +2900,23 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
           style="display: none;"
         />
       </div>
+
+      <ng-template #helpButton>
+        <button type="button" class="ctrl help-trigger" data-testid="session-help" aria-haspopup="dialog"
+                [title]="'chat.help.title' | transloco" [attr.aria-label]="'chat.help.title' | transloco"
+                (click)="openSessionHelp()">
+          <app-icon size="sm" aria-hidden="true">help</app-icon>
+          <span class="ctrl-label">{{ 'chat.help.button' | transloco }}</span>
+        </button>
+      </ng-template>
+      <app-dialog [(open)]="showHelp" size="lg" [title]="'chat.help.title' | transloco"
+                  [closeLabel]="'common.close' | transloco">
+        @if (showHelp()) {
+          <app-session-help [commands]="commandCatalog" [available]="commandsConnected() ? availableCommands() : null"
+                            [touch]="isMobileDevice()"
+                            [steer]="!chat.isOfficerThread() && chat.submissions.steerEnabled()" />
+        }
+      </app-dialog>
 
       <!-- Image preview dialog -->
       <app-dialog
@@ -3253,6 +3286,7 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
     private readonly chatHeaderEl = viewChild.required<ElementRef<HTMLDivElement>>('chatHeaderEl');
     private readonly headerActionsEl = viewChild.required<ElementRef<HTMLDivElement>>('headerActionsEl');
     @ViewChild('inputEl') inputEl!: ElementRef<HTMLTextAreaElement>;
+    @ViewChild('slashMenu') slashMenu?: ElementRef<HTMLDivElement>;
     @ViewChild('fileInput') fileInput?: ElementRef<HTMLInputElement>;
     @ViewChild(CloudReviewBannerComponent, {read: ElementRef}) cloudReviewBanner?: ElementRef<HTMLElement>;
     @ViewChild('cameraInput') cameraInput?: ElementRef<HTMLInputElement>;
@@ -3457,16 +3491,31 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
     /** The header badge's mode label (the raw value would title-case to "Read_only"). */
     readonly permissionModeLabelKey = computed(() => PERMISSION_MODE_LABEL_KEYS[this.chat.permissionMode()]);
 
+    readonly showHelp = signal(false);
+
+    isHelpCommand(): boolean {
+        const text = this.composerText.trim();
+        return text.length === HELP_COMMAND.length && text.toLowerCase() === HELP_COMMAND;
+    }
+
+    openSessionHelp(): void {
+        this.showSlashMenu.set(false);
+        this.showHelp.set(true);
+    }
+
     // Slash command autocomplete
     readonly showSlashMenu = signal(false);
     readonly slashSelectedIndex = signal(0);
     private readonly slashQuery = signal('');
-    // Only commands with a transport on this session are offered: the
-    // service answers from the /connection declaration, per command.
+    // Help describes the entire catalog. Only a connected session can
+    // tell us which remote commands to mark unavailable or offer for completion.
+    readonly commandCatalog = SLASH_COMMANDS;
+    readonly commandsConnected = computed(() => !this.chat.isDraftSession() && this.chat.isConnected());
+    readonly availableCommands = computed(() =>
+        this.commandCatalog.filter(c => c.command === HELP_COMMAND ||
+            (this.commandsConnected() && this.chat.slashCommandAvailable(c.command))));
     readonly filteredCommands = computed(() =>
-        SLASH_COMMANDS.filter(c =>
-            c.command.startsWith(this.slashQuery()) &&
-            this.chat.slashCommandAvailable(c.command)));
+        this.availableCommands().filter(c => c.command.startsWith(this.slashQuery())));
 
     // Empty-state suggestions (loaded once per mount; the whole set renders, nothing is picked)
     private readonly pickedSuggestions = signal<Suggestion[]>([]);
@@ -3857,7 +3906,8 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
         // scrollbars that shows a permanent track. Re-run the autosize when
         // the placeholder changes so the box grows to fit it.
         effect(() => {
-            this.inputPlaceholder();
+            this.inputPlaceholderKey();
+            this.i18n.activeLang();
             queueMicrotask(() => this.autoResizeInput());
         });
 
@@ -3992,12 +4042,11 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
         () => this.scrolledAway() && this.newMessageCount() > 0,
     );
 
-    readonly inputPlaceholder = computed(() => {
-        // Track language changes so placeholder re-translates when i18n switches.
-        this.i18n.activeLang();
+    // Let the template pipe update when a newly selected language finishes loading.
+    readonly inputPlaceholderKey = computed(() => {
         const draft = this.chat.isDraftSession();
         const parked = !draft && this.chat.isParked();
-        return this.transloco.translate(composerPlaceholderKey({
+        return composerPlaceholderKey({
             draft,
             mobile: this.viewport.isMobile(),
             reconnecting: !draft && this.isShowingReconnectBanner(),
@@ -4011,7 +4060,7 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
             interrupting: !draft && this.chat.isInterrupting(),
             streaming: !draft && this.chat.isStreaming(),
             awaitingTurn: !draft && this.chat.isAwaitingTurn(),
-        }));
+        });
     });
 
     /** True while sends are queued — waiting for readiness, flushing, or mid
@@ -4028,15 +4077,14 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
     // The (input)/(ngModelChange) bindings schedule CD, so a method re-reads
     // the field on every keystroke.
     canSend(): boolean {
+        // A send during transcription would leave the transcript behind.
+        if (this.isTranscribing() || this.editing()) return false;
+        if (this.isHelpCommand()) return this.canCompose();
         if (
             this.chat.isDraftSession() &&
             (this.chat.draftDefaultsLoading() || this.chat.draftDefaultsError() ||
                 this.chat.draftDatasourceIds() === null)
         ) return false;
-        // The transcript is still on its way into this composer. A send now
-        // would go out without it — and on the landing draft would create the
-        // session and leave the composer the transcript was meant for.
-        if (this.isTranscribing() || this.editing()) return false;
         // A hidden recording alone is not a message: its text is the message.
         return canSendMessage(
             this.canCompose(),
@@ -4130,6 +4178,12 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
         // The landing's first send clears the landing's slot.
         const draftSlot = this.composerDraftSlot();
         this.showSlashMenu.set(false);
+        // Handle locally before any Send, Queue, Steer or session creation.
+        if (this.isHelpCommand()) {
+            this.clearSentPrompt(draftSlot);
+            this.openSessionHelp();
+            return;
+        }
         // /rewind is pure UI — open the target picker instead of handing the
         // text to the service, which would send it to the agent as chat.
         if (isRewindCommand(text)) {
@@ -4192,6 +4246,10 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
             this.exitRecall();
         } else {
             this.inputText = '';
+            // A paste and Enter can land in the same render. In that case
+            // ngModel sees '' both times and skips clearing the native text.
+            const el = this.inputEl?.nativeElement;
+            if (el) el.value = '';
             clearDraft(slot);
         }
     }
@@ -4973,14 +5031,11 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
         // Slash menu navigation
         if (this.showSlashMenu() && this.filteredCommands().length > 0) {
             const cmds = this.filteredCommands();
-            if (event.key === 'ArrowDown') {
+            if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
                 event.preventDefault();
-                this.slashSelectedIndex.update(i => Math.min(i + 1, cmds.length - 1));
-                return;
-            }
-            if (event.key === 'ArrowUp') {
-                event.preventDefault();
-                this.slashSelectedIndex.update(i => Math.max(i - 1, 0));
+                const delta = event.key === 'ArrowDown' ? 1 : -1;
+                this.slashSelectedIndex.update(i => Math.max(0, Math.min(i + delta, cmds.length - 1)));
+                this.slashMenu?.nativeElement.children[this.slashSelectedIndex()]?.scrollIntoView({block: 'nearest'});
                 return;
             }
             if (event.key === 'Tab' || (event.key === 'Enter' && !event.shiftKey)) {

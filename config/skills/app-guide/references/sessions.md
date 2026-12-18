@@ -99,13 +99,19 @@ deployment authorization.
 
 ## The chat view
 
-- **Composer**: attach files (documents, images, audio, video — drag-and-drop
-  and paste work too; on mobile you can take a photo), and use slash commands.
-  Typing `/` opens a menu that lists only the commands this session supports:
-  `/compact` (condense the conversation), `/done` (end the session), `/undo`
-  (revert the last turn's file changes; needs a workspace with file history),
-  `/auto`, `/readonly`, `/autonomous`, `/silent`, `/verbose`, and `/rewind`
-  where the session offers it.
+- **Session help** opens from **Help** beside Attach, the question mark on
+  phones, or `/help` in the message field. It works before the first message
+  and never starts a turn. The guide lists all commands. Once connected, it
+  marks commands the current session does not support as **Unavailable here**.
+- **Slash commands** appear when you start a message with `/`. The menu
+  offers only commands available here. Use ↑ and ↓ to choose, Tab or a tap
+  to insert, then Enter on desktop or the action button on a phone to run.
+  `/done` ends the session. `/undo` reverts the last turn's file changes in
+  a workspace with file history. `/rewind` opens the picker for an earlier
+  conversation point. `/upgrade-workspace` requests a larger workspace.
+  `/auto`, `/readonly` and `/autonomous` change the permission mode.
+  `/silent` and `/verbose` control reasoning and tool detail.
+- **Compaction** frees space for the current conversation.
   `/compact` takes optional focus text (`/compact keep the pricing decisions`).
   Sent while the agent is still replying, it waits and runs after that reply.
   Compaction also happens automatically when the **CTX** bar above the
@@ -115,12 +121,20 @@ deployment authorization.
   Compaction is a context-window operation, not a durable-recording answer;
   questions about future recall or preserving a project decision require the
   focused **Memory and knowledge** guide.
+- **Attachments** can include documents, images, audio and video. Use Attach,
+  drag and drop, paste or take a photo on mobile.
 - **Voice**: a mic button dictates your message (speech-to-text), and
   finished agent replies have a read-aloud button. Both depend on your
   deployment having voice models configured; the voice and speaking style are
   set in Settings.
-- **Send / Stop**: the send button becomes a stop button while the agent is
-  working — interrupt it anytime.
+- **While the agent works**, use **Queue** for a separate task or **Steer**
+  where available to guide the next step. If the turn finishes before the
+  agent picks up a steer, it joins the queue. The ↵ mark indicates the
+  desktop Enter action. **Stop** interrupts the turn and pauses the queue.
+- **Prompt history** starts with editable waiting messages, then earlier
+  prompts in this session. Use ↑ at the beginning of the message, ↓ to
+  move forward and Escape to restore the draft. Saving a pending edit
+  updates the original message in place.
 - **Progress**: a collapsible checklist shows the agent's current todos; a
   token-usage panel shows context fill; reasoning and tool calls can be
   expanded or collapsed.

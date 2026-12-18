@@ -1550,7 +1550,16 @@
         opacity: 0.6;
       }
 
+      .composer-line {
+        display: flex;
+        align-items: flex-start;
+      }
+
+      .composer-line .help-trigger { margin: 4px 4px 0 0; }
+
       .chat-input {
+        flex: 1;
+        min-width: 0;
         width: 100%;
         min-height: 56px;
         max-height: 180px;
@@ -2185,6 +2194,9 @@
       /* Slash command autocomplete */
 
       .slash-menu {
+        max-height: 45dvh;
+        overflow-y: auto;
+        overscroll-behavior: contain;
         position: absolute;
         bottom: 100%;
         left: 0;
@@ -2213,6 +2225,7 @@
       }
 
       .slash-cmd {
+        overflow-wrap: anywhere;
         font-weight: 600;
         font-size: 13px;
         color: var(--accent-color);
