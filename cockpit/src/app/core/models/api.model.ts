@@ -821,7 +821,16 @@ export interface McpServerQuestionsSetting {
 /**
  * Provider slugs for the deployment's API keys (Admin → Providers).
  */
-export type ApiKeyProvider = 'openai' | 'anthropic' | 'google' | 'groq' | 'openrouter' | 'mistral' | 'codex' | 'vision';
+export type ApiKeyProvider =
+  | 'openai'
+  | 'anthropic'
+  | 'google'
+  | 'groq'
+  | 'openrouter'
+  | 'mistral'
+  | 'cortecs'
+  | 'codex'
+  | 'vision';
 
 /**
  * Request body for setting an API key.

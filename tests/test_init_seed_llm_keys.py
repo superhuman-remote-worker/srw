@@ -55,10 +55,18 @@ def _fake_db_with_catalog(
     return db
 
 
+def test_seedable_providers_are_the_system_providers_without_vision():
+    from orchestrator.schemas.provider_catalog import VALID_SYSTEM_API_KEY_PROVIDERS
+
+    assert set(init_mod._SEEDABLE_PROVIDERS) == VALID_SYSTEM_API_KEY_PROVIDERS - {
+        "vision"
+    }
+
+
 @pytest.mark.asyncio
 async def test_no_seed_env_vars_is_noop(monkeypatch):
     """With no SEED_* env vars set, the seeder isn't invoked."""
-    for provider in ("openai", "anthropic", "google", "groq", "openrouter"):
+    for provider in init_mod._SEEDABLE_PROVIDERS:
         monkeypatch.delenv(f"SEED_{provider.upper()}_API_KEY", raising=False)
 
     db = _fake_db()
@@ -68,7 +76,7 @@ async def test_no_seed_env_vars_is_noop(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_single_provider_seeded(monkeypatch):
-    for provider in ("openai", "anthropic", "google", "groq", "openrouter"):
+    for provider in init_mod._SEEDABLE_PROVIDERS:
         monkeypatch.delenv(f"SEED_{provider.upper()}_API_KEY", raising=False)
     monkeypatch.setenv("SEED_OPENAI_API_KEY", "sk-test")
 
@@ -84,7 +92,7 @@ async def test_single_provider_seeded(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_existing_row_skipped(monkeypatch):
-    for provider in ("openai", "anthropic", "google", "groq", "openrouter"):
+    for provider in init_mod._SEEDABLE_PROVIDERS:
         monkeypatch.delenv(f"SEED_{provider.upper()}_API_KEY", raising=False)
     monkeypatch.setenv("SEED_OPENAI_API_KEY", "sk-rotated")
 
@@ -101,7 +109,7 @@ async def test_vision_legacy_slot_never_seeded(monkeypatch):
     """``vision`` is in VALID_SYSTEM_API_KEY_PROVIDERS for legacy reasons but
     must never be seeded — vision keys flow through the per-endpoint inline
     api_key on a custom endpoint row."""
-    for provider in ("openai", "anthropic", "google", "groq", "openrouter"):
+    for provider in init_mod._SEEDABLE_PROVIDERS:
         monkeypatch.delenv(f"SEED_{provider.upper()}_API_KEY", raising=False)
     monkeypatch.setenv("SEED_VISION_API_KEY", "should-be-ignored")
 
@@ -112,7 +120,7 @@ async def test_vision_legacy_slot_never_seeded(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_multiple_providers_seeded(monkeypatch):
-    for provider in ("openai", "anthropic", "google", "groq", "openrouter"):
+    for provider in init_mod._SEEDABLE_PROVIDERS:
         monkeypatch.delenv(f"SEED_{provider.upper()}_API_KEY", raising=False)
     monkeypatch.setenv("SEED_OPENAI_API_KEY", "sk-openai")
     monkeypatch.setenv("SEED_ANTHROPIC_API_KEY", "sk-ant")

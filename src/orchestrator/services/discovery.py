@@ -17,6 +17,7 @@ Provider sources match the table in ``knowledge-base/knowledge/features/models_y
 | groq       | GET https://api.groq.com/openai/v1/models                     |
 | openrouter | GET https://openrouter.ai/api/v1/models                       |
 | mistral    | GET https://api.mistral.ai/v1/models                          |
+| cortecs    | GET https://api.cortecs.ai/v1/models                          |
 | anthropic  | Skipped — no authed listing with the metadata we need         |
 | vision     | Skipped — env-bridge provider, not a chat catalog source      |
 
@@ -53,7 +54,14 @@ DISCOVERY_CACHE_TTL = timedelta(hours=24)
 
 # Providers we know how to enumerate. Anthropic and the env-bridge "vision"
 # provider are deliberately absent — see module docstring for the rationale.
-DISCOVERABLE_PROVIDERS = {"openai", "google", "groq", "openrouter", "mistral"}
+DISCOVERABLE_PROVIDERS = {
+    "openai",
+    "google",
+    "groq",
+    "openrouter",
+    "mistral",
+    "cortecs",
+}
 
 
 # Substrings that flag a chat-capable model as also serving vision.
@@ -298,12 +306,33 @@ async def _fetch_mistral(api_key: str) -> list[dict[str, Any]]:
     ]
 
 
+async def _fetch_cortecs(api_key: str) -> list[dict[str, Any]]:
+    """Cortecs exposes the OpenAI-shaped ``/v1/models`` listing; with a key it
+    lists what that key's routing settings allow. IDs are bare slugs
+    (`glm-5.4`, `gpt-5.4`) that would collide with the labs' own rows, so every
+    ID is wrapped with ``cortecs/``: the loader's Cortecs factory strips it
+    again, and the family matcher recurses on the bare ID."""
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await client.get(
+            "https://api.cortecs.ai/v1/models",
+            headers={"Authorization": f"Bearer {api_key}"},
+        )
+        resp.raise_for_status()
+        data = resp.json().get("data") or []
+    return [
+        _candidate_from_id(f"cortecs/{item['id']}", display_label=item["id"])
+        for item in data
+        if isinstance(item, dict) and item.get("id")
+    ]
+
+
 _FETCHERS = {
     "openai": _fetch_openai,
     "groq": _fetch_groq,
     "openrouter": _fetch_openrouter,
     "google": _fetch_google,
     "mistral": _fetch_mistral,
+    "cortecs": _fetch_cortecs,
 }
 
 

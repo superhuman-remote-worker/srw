@@ -14,7 +14,8 @@ See knowledge-base/knowledge/issues/openrouter_auxiliary_crashes_session_via_mem
 
 Per-provider base_url / api_key behaviour, from the loader factories:
 
-- ``openrouter`` / ``mistral`` / ``anthropic`` / ``google`` / ``groq``: supply a
+- ``openrouter`` / ``mistral`` / ``cortecs`` / ``anthropic`` / ``google`` /
+  ``groq``: supply a
   built-in default base_url, so the endpoint is never the problem — but they
   RAISE when no api_key resolves (``config.api_key or os.getenv(<PROVIDER>_API_KEY)``).
 - ``openai`` (and the unset default): ``base_url = config.base_url`` (None →
@@ -35,13 +36,14 @@ from shared.tls_pinning import TLS_PINNED_CERT_SUFFIX, TlsPin
 
 # Providers whose create_llm factory RAISES when no api_key resolves.
 KEY_REQUIRED_PROVIDERS = frozenset(
-    {"openrouter", "mistral", "anthropic", "google", "groq"}
+    {"openrouter", "mistral", "cortecs", "anthropic", "google", "groq"}
 )
 
 # The env var each provider's factory falls back to (config.api_key or getenv).
 PROVIDER_ENV_KEY = {
     "openrouter": "OPENROUTER_API_KEY",
     "mistral": "MISTRAL_API_KEY",
+    "cortecs": "CORTECS_API_KEY",
     "anthropic": "ANTHROPIC_API_KEY",
     "google": "GOOGLE_API_KEY",
     "groq": "GROQ_API_KEY",
@@ -286,6 +288,7 @@ PROVIDER_OPENAI_COMPATIBLE_BASE_URLS: dict[str, str] = {
     "openrouter": "https://openrouter.ai/api/v1",
     "groq": "https://api.groq.com/openai/v1",
     "mistral": "https://api.mistral.ai/v1",
+    "cortecs": "https://api.cortecs.ai/v1",
     "google": "https://generativelanguage.googleapis.com/v1beta/openai",
 }
 
