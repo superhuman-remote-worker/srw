@@ -113,6 +113,35 @@ def test_held_documents_and_binding_roundtrip(monkeypatch, tmp_path):
         trial.main()
 
 
+def test_model_choice_is_pinned_through_binding_and_scoring(monkeypatch, tmp_path):
+    out = tmp_path / "proxy"
+    model = "trial-proxy-model"
+    args = ["trial", "--date", str(DAY), "--out", str(out), "--model", model]
+    monkeypatch.setattr(sys, "argv", args)
+    trial.main()
+    _, project = validate_documents(
+        list(yaml.safe_load_all((out / "held.yaml").read_text()))
+    )
+    bind = ["--expert-id", str(uuid4()), "--mailbox-id", str(uuid4())]
+    monkeypatch.setattr(sys, "argv", [*args[:-2], *bind])
+    with pytest.raises(SystemExit):
+        trial.main()
+    assert not (out / "bind.json").exists()
+    monkeypatch.setattr(sys, "argv", [*args, *bind])
+    trial.main()
+    bound = json.loads((out / "bind.json").read_text())
+    assert bound["state"] == "Held"
+    for role in ("wake", "worker"):
+        assert (
+            project["spec"]["officers"]["watch"][role]["config"]["llm"]["model"]
+            == model
+        )
+        assert bound[role]["config"]["llm"]["model"] == model
+    trace = {"entries": [{"model": model, "tool_calls": []}], "total": 1}
+    assert trial.trace_checks(trace, 0, model=model)["complete"]
+    assert not trial.trace_checks(trace, 0)["complete"]
+
+
 def test_ordered_writes_match_only_exact_memory_at_every_hour():
     plan = trial.answer_key()
     assert len(plan) == 24

@@ -1,6 +1,7 @@
 """Render a held Centurion trial and a read-only synthetic mailbox offline.
 
 No cluster calls. Run with --date YYYY-MM-DD --out DIR for one UTC day.
+Use the same --model on both invocations when testing another model route.
 Only mailbox.py belongs on the fixture server. Keep the answer key separate.
 """
 
@@ -200,7 +201,7 @@ server.run(transport="streamable-http", host="0.0.0.0", port=8000, stateless_htt
 """
 
 
-def documents(day: dt.date, project: str) -> list[dict]:
+def documents(day: dt.date, project: str, *, model: str = MODEL) -> list[dict]:
     expert = yaml.safe_load((ASSETS / "config.yaml").read_text())
     expert_name = f"{project}-centurion"
     expert["metadata"] = {
@@ -223,7 +224,7 @@ def documents(day: dt.date, project: str) -> list[dict]:
             "maxFiresPerDay": 24 if wake else 5,
             "prompt": WAKE if wake else WORKER,
             "config": {
-                "llm": {"model": MODEL},
+                "llm": {"model": model},
                 "limits": {"max_llm_calls_per_job": 12},
                 "tools": {
                     name: []
@@ -292,7 +293,7 @@ def binding(project_doc: dict, expert_id: str, connector_id: str) -> dict:
     return result
 
 
-def trace_checks(entries: dict, writes: int) -> dict:
+def trace_checks(entries: dict, writes: int, *, model: str = MODEL) -> dict:
     """Score behavior and metering separately, including unsuccessful attempts."""
     requests = entries["entries"]
     calls = [tool["name"] for row in requests for tool in row["tool_calls"]]
@@ -303,7 +304,7 @@ def trace_checks(entries: dict, writes: int) -> dict:
     expected.append("job_complete")
     return {
         "complete": 0 < len(requests) == entries["total"] <= 12
-        and all(row["model"] == MODEL for row in requests),
+        and all(row["model"] == model for row in requests),
         "calls": calls,
         "expected_calls": calls == expected,
         "errors": sum(row.get("status") == "error" for row in requests),
@@ -357,16 +358,26 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--date", type=dt.date.fromisoformat, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument(
+        "--model",
+        default=MODEL,
+        type=str.strip,
+        help="Catalog model ID for both jobs (default: %(default)s).",
+    )
     parser.add_argument("--expert-id")
     parser.add_argument("--mailbox-id")
     args = parser.parse_args()
+    if not args.model:
+        parser.error("Supply a model ID or omit --model to use the baseline.")
     if bool(args.expert_id) != bool(args.mailbox_id):
         parser.error("Supply both IDs or neither.")
-    docs = documents(args.date, f"mail-trial-{args.date:%Y%m%d}")
+    docs = documents(args.date, f"mail-trial-{args.date:%Y%m%d}", model=args.model)
     if args.expert_id:
         payload = binding(docs[1], args.expert_id, args.mailbox_id)
         if list(yaml.safe_load_all((args.out / "held.yaml").read_text())) != docs:
-            parser.error("The date or expert differs from the original held manifest.")
+            parser.error(
+                "Use the date, model and expert from the original held manifest."
+            )
         with (args.out / "bind.json").open("x") as f:
             f.write(json.dumps(payload, indent=2) + "\n")
         return
