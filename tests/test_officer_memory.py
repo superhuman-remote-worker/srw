@@ -75,6 +75,29 @@ async def save(deps, req, text="Inbox handled through message 43"):
 
 
 @pytest.mark.asyncio
+async def test_worker_saves_several_items_in_order_in_one_commit(db, home, deps):
+    pair = await _officer(db, home)
+    job = await _RunNow()._run(db, pair.worker)
+    job_id = str(job["id"])
+    await _end(db, job_id, "processing")
+    _, request = await deliver(db, home, job_id)
+
+    items = ["C-72 incident escalated", "C-35 decision recorded"]
+    body = routes.MemoryToolEdits(
+        operations=[
+            {"op": "add", "section": "Handled work", "text": item} for item in items
+        ]
+    )
+    result = await routes.edit_officer_memory(body, request, dependencies=deps)
+
+    assert result["saved"]
+    path = f"memory/officers/{pair.worker}/MEMORY.md"
+    assert len(deps.memory.forge.log("vault", path)) == 1
+    content = (await read(deps, request))["content"]
+    assert content.index(items[0]) < content.index(items[1])
+
+
+@pytest.mark.asyncio
 async def test_worker_writes_wake_only_reads_and_other_jobs_cannot_select_an_officer(
     db, home, deps
 ):
