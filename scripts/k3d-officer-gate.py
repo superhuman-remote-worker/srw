@@ -23,6 +23,7 @@ design says:
   row T  (run separately with --rows T) replay the Centurion synthetic mail
          trial, including duplicate delivery, prioritization and hostile text.
          This row also judges the decision against the fixture's answer key.
+         Select --model GLM-5.3-Flash-NVFP4 for the local GLM run.
   row M  (run separately with --rows M) a worker records a fresh marker in
          officer memory, then a wake check reads it and reports no_wake
   row 6  (only with --rows ...,6) the orchestrator's pod is deleted while a
@@ -64,6 +65,7 @@ LOCAL_NAMESPACE = "srw"
 LOCAL_CONFIRMATION = "LOCAL-K3D-DISPOSABLE"
 BASE_URL = "https://localhost"
 DEFAULT_MODEL = "DeepSeek-V4.1-Flash"
+MAIL_TRIAL_MODELS = (DEFAULT_MODEL, "GLM-5.3-Flash-NVFP4")
 WAKE_EXPERT = "centurion-wake"
 DEFAULT_WORKER_EXPERT = "general-worker"
 ALL_ROWS = ("S", "1", "2", "3", "4", "5", "7", "8", "6", "M", "T")
@@ -238,11 +240,12 @@ def refusal(args: argparse.Namespace) -> str | None:
             rows != ["T"]
             or args.run_id
             or args.keep
-            or args.model != DEFAULT_MODEL
+            or args.model not in MAIL_TRIAL_MODELS
             or args.worker_expert != DEFAULT_WORKER_EXPERT
         ):
             return (
-                "run --rows T alone with the default model, a generated ID and cleanup"
+                "run --rows T alone with a local trial model, the default expert, "
+                "a generated ID and cleanup"
             )
         return None
     if "M" in rows:
@@ -559,6 +562,14 @@ class Gate:
             raise SystemExit(
                 f"model {self.args.model} is not in the catalog (HTTP {status})"
             )
+        if "T" in self.args.rows.split(",") and not any(
+            group.get("configured")
+            and group.get("provider") == "system"
+            and group.get("group") == "System: Local Router"
+            and self.args.model in (group.get("models") or [])
+            for group in models.get("groups", [])
+        ):
+            raise SystemExit(f"{self.args.model} is not configured on the local router")
         status, experts = self.call("GET", "/api/experts")
         if status != 200 or WAKE_EXPERT not in json.dumps(experts):
             raise SystemExit(
@@ -721,9 +732,9 @@ class Gate:
 
         def inspect(job, writes):
             entries = api("GET", f"/api/jobs/{job['id']}/llm-requests?limit=100")
-            trace = trial.trace_checks(entries, writes)
+            trace = trial.trace_checks(entries, writes, model=self.args.model)
             require(
-                "completed on the baseline model with a full request trace",
+                "completed on the selected model with a full request trace",
                 job["status"] == "completed" and trace["complete"],
                 f"{job['id']} requests={entries['total']}",
             )
@@ -754,7 +765,7 @@ class Gate:
 
         # Give the local pair a date outside the replay to exclude cron fires.
         day = self.started.date() + dt.timedelta(days=2)
-        docs = trial.documents(day, self.run_id)
+        docs = trial.documents(day, self.run_id, model=self.args.model)
         source = yaml.safe_dump_all(docs, sort_keys=False)
         require(
             "new fixture identities",

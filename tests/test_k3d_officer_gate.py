@@ -539,12 +539,50 @@ def test_memory_row_checks_an_independent_answer_and_cleans_up(tmp_path, local, 
 def test_mail_replay_is_isolated_and_opt_in(no_cluster):
     assert "T" not in gate.DEFAULT_ROWS
     assert gate.refusal(_args("--rows", "T")) is None
+    assert gate.refusal(_args("--rows", "T", "--model", "GLM-5.3-Flash-NVFP4")) is None
     for extra in (
         ["--keep"],
         ["--run-id", "ofg-00000000"],
         ["--model", "other"],
+        ["--model", "gpt-6.3-astra"],
         ["--worker-expert", "other"],
         ["--context", "main"],
     ):
         assert gate.refusal(_args("--rows", "T", *extra))
     assert gate.refusal(_args("--rows", "S,T"))
+
+
+@pytest.mark.parametrize(
+    "group, configured, suffix",
+    [
+        ("System: Local Router", True, ""),
+        ("System: Local Router", False, ""),
+        ("System: Local Router", True, "-unrelated"),
+        ("System: Other", True, ""),
+    ],
+)
+def test_mail_replay_checks_the_selected_route(
+    tmp_path, local, group, configured, suffix
+):
+    class Catalog(Scripted):
+        def call(self, method, path, body=None):
+            if path == "/api/models":
+                return 200, {
+                    "groups": [
+                        {
+                            "provider": "system",
+                            "group": group,
+                            "configured": configured,
+                            "models": [self.args.model + suffix],
+                        }
+                    ]
+                }
+            return super().call(method, path, body)
+
+    run = Catalog(_args("--rows", "T", "--model", "GLM-5.3-Flash-NVFP4"), tmp_path)
+    if group == "System: Local Router" and configured and not suffix:
+        run.preflight()
+    else:
+        with pytest.raises(SystemExit, match="local router"):
+            run.preflight()
+        assert not run.calls
