@@ -349,6 +349,8 @@ GET    /api/jobs/{job_id}/repo/contents                                         
 GET    /api/jobs/{job_id}/repo/diff                                                     pat=jobs:read       gated:require_job_access
 GET    /api/jobs/{job_id}/repo/file                                                     pat=jobs:read       gated:require_job_access
 GET    /api/jobs/{job_id}/repo/tags                                                     pat=jobs:read       gated:require_job_access
+GET    /api/jobs/{job_id}/result                                                        pat=jobs:read       gated:require_job_access
+GET    /api/jobs/{job_id}/result/items/{item_id}/content                                pat=jobs:read       gated:require_job_access
 POST   /api/jobs/{job_id}/resume                                                        pat=jobs:write      gated:require_internal_or_job_control
 POST   /api/jobs/{job_id}/review-session                                                pat=jobs:write      gated:require_job_access
 GET    /api/jobs/{job_id}/run-record                                                    pat=jobs:read       gated:require_job_access

@@ -52,6 +52,7 @@ from orchestrator.services import (
     job_datasource_selection,
     job_dispatcher,
     job_evidence as job_evidence_operations,
+    job_result as job_result_operations,
     job_inspection as job_inspection_operations,
     job_naming,
     job_projection,
@@ -322,6 +323,7 @@ def job_artifacts_dependencies(
                 )
             ),
             evidence=job_evidence_operations,
+            results=job_result_operations,
         ),
         require_job_access=access.require_job_access,
     )

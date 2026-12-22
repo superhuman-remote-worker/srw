@@ -1541,7 +1541,21 @@ class GiteaClient:
             data = resp.json()
             content_b64 = data.get("content", "")
             if not content_b64:
-                return b""
+                size = data.get("size") or 0
+                if data.get("type") != "file" or not size:
+                    return b""
+                # Gitea leaves the content out of a file above its API limit
+                # (DEFAULT_MAX_BLOB_SIZE, 10 MB) and still answers 200. Taken
+                # at its word, a 12 MB recording read as an empty file.
+                url = self._repo_api_url(repo_name, "raw", encode_repo_path(file_path))
+                raw = await client.get(url, params=params)
+                if raw.status_code != 200 or len(raw.content) != size:
+                    logger.warning(
+                        "Failed to read a large repository file (status %s)",
+                        raw.status_code,
+                    )
+                    return None
+                return raw.content
             return base64.b64decode(content_b64)
         except Exception as e:
             if redact_coordinates:
@@ -1970,11 +1984,12 @@ class GiteaClient:
                 logger.warning(f"Failed to read branch '{branch}' on {repo_name}: {e}")
             return None
 
-    async def list_tree(self, repo_name: str, ref: str) -> list[dict[str, str]] | None:
+    async def list_tree(self, repo_name: str, ref: str) -> list[dict[str, Any]] | None:
         """Recursive tree listing at a specific ref.
 
         Returns one entry per blob/tree under the ref's root, each as
-        ``{path, type, sha}``. Used by Mode A diff capture as a
+        ``{path, mode, type, size, sha}`` (``size`` in bytes, for blobs).
+        Used by Mode A diff capture as a
         replacement for Gitea 1.22's ``compare/{base}...{head}.diff``
         which returns 404 ``BaseNotExist`` for raw SHAs (only branches
         and tags work there, per gitea#19797 et al.). Tree comparison
@@ -1987,7 +2002,7 @@ class GiteaClient:
             ref: Commit SHA, branch, or tag
 
         Returns:
-            List of ``{path, type, sha}`` for every descendant, or
+            List of ``{path, mode, type, size, sha}`` for every descendant, or
             ``None`` on failure. Trees and blobs are both included;
             callers typically filter ``type == 'blob'``.
         """
@@ -1995,7 +2010,7 @@ class GiteaClient:
             return None
         client = self._get_client()
         url = self._repo_api_url(repo_name, "git", "trees", encode_repo_ref(ref))
-        out: list[dict[str, str]] = []
+        out: list[dict[str, Any]] = []
         page = 1
         per_page = 1000
         try:
