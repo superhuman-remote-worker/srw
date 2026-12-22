@@ -210,6 +210,7 @@ export function freshJobs() {
             {code: 'deliverable_missing', count: 1},
             {code: 'check_failed', count: 1},
             {code: 'review_blocking', count: 1},
+            {code: 'review_findings', count: 1},
             {code: 'agent_unsure', count: 1},
           ],
         },
@@ -218,9 +219,9 @@ export function freshJobs() {
           deliverable('card', 'output/gift-card.pdf', null),
           deliverable('notes', 'output/notes.md', 'notes.md', {media_type: 'text/markdown', preview: 'markdown'}),
         ],
-        evidence: [evidence('before', 'Checkout with the gift option', 'desktop-light.png', {width: 1440, height: 900})],
+        evidence: [evidence('gift', 'Checkout with the gift option', 'gift-option.png', {width: 1440, height: 900})],
         checks: [
-          {title: 'A gift can be bought from start to end', status: 'passed', detail: null, evidence_ids: ['ev_before']},
+          {title: 'A gift can be bought from start to end', status: 'passed', detail: null, evidence_ids: ['ev_gift']},
           {title: 'The gift card prints on one page', status: 'failed', detail: 'It runs onto a second page when the message is longer than four lines.', evidence_ids: []},
         ],
         review: {
@@ -232,17 +233,27 @@ export function freshJobs() {
           ],
         },
       }),
-      files: {dl_notes: 'notes.md', ev_before: 'desktop-light.png'},
+      files: {dl_notes: 'notes.md', ev_gift: 'gift-option.png'},
     },
     {
       job: job(4, {
         status: 'completed',
         title: 'Redesign the opening hours page',
         description: 'Redesign the opening hours page.',
+        created_at: '2026-12-20T08:20:00Z',
         completed_at: '2026-12-20T09:41:00Z',
       }),
-      result: result(4, {...DESIGN, recorded_at: '2026-12-20T09:12:00Z'}),
-      files: DESIGN_FILES,
+      result: result(4, {
+        recorded_at: '2026-12-20T09:12:00Z',
+        summary: 'The opening hours are now one table with last entry and feeding times. Today is marked, and the holidays have their own box.',
+        deliverables: [deliverable('hours', 'output/opening-hours.html', 'opening-hours.html', {media_type: 'text/html', preview: 'html'})],
+        evidence: [evidence('hours', 'The new page', 'opening-hours.png', {width: 1440, height: 900})],
+        checks: [
+          {title: 'Every time matches the visitor desk\'s list', status: 'passed', detail: null, evidence_ids: []},
+          {title: 'Today is marked on each day of the week', status: 'passed', detail: null, evidence_ids: ['ev_hours']},
+        ],
+      }),
+      files: {dl_hours: 'opening-hours.html', ev_hours: 'opening-hours.png'},
     },
     {
       job: job(5, {title: 'Move the ticket shop to the new payment provider', description: 'Move the ticket shop to the new payment provider.'}),

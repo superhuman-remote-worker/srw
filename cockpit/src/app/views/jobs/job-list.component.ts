@@ -487,6 +487,14 @@ export type {JobCloudAction};
                         >
                           {{ 'jobs.action.review' | transloco }}
                         </app-button>
+                      } @else if (row.job.status === 'completed') {
+                        <app-button
+                          variant="ghost"
+                          size="sm"
+                          (clicked)="reviewJob(row.job.id); $event.stopPropagation()"
+                        >
+                          {{ 'jobs.action.viewResult' | transloco }}
+                        </app-button>
                       } @else if (row.job.workspace_recovery?.retryable && canChange(row.job)) {
                         <app-button
                           variant="success"

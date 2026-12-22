@@ -17,6 +17,8 @@ const shots = [
   ['desktop-dark.png', 'membership.html', 1440, 900, 'dark', false],
   ['phone.png', 'membership.html', 390, 844, 'light', false],
   ['full-page.png', 'membership.html', 1024, 768, 'light', true],
+  ['opening-hours.png', 'opening-hours.html', 1440, 900, 'light', false],
+  ['gift-option.png', 'gift-option.html', 1440, 900, 'light', false],
   ['before.png', 'membership-before.html', 1440, 900, 'light', false],
 ];
 await Promise.all(

@@ -2123,6 +2123,7 @@ export class ApiService {
     jobId: string,
     feedback?: string,
     agentId?: string,
+    options: { announce?: boolean } = {},
   ): Observable<{ status: string; job_id: string; agent_id: string } | null> {
     const body: { feedback?: string; agent_id?: string } = {};
     if (feedback) body.feedback = feedback;
@@ -2134,7 +2135,9 @@ export class ApiService {
         body,
       )
       .pipe(
-        tap(() => this.toast.success(this.t('toasts.jobs.resumed'))),
+        tap(() => {
+          if (options.announce !== false) this.toast.success(this.t('toasts.jobs.resumed'));
+        }),
         catchError((error) => {
           console.error(`Failed to resume job ${jobId}:`, error);
           this.toast.danger(this.errors.translate(error, 'errors.jobs.resumeFailed'));
@@ -2452,10 +2455,12 @@ export class ApiService {
    * Approve a frozen job (pending_review → completed).
    * @param jobId The job ID to approve
    * @param notes Optional reviewer notes
+   * @param options `announce: false` for a page that says so itself
    */
   approveJob(
     jobId: string,
     notes?: string,
+    options: { announce?: boolean } = {},
   ): Observable<{ status: string; job_id: string; summary: string; deliverables: string[] } | null> {
     const body: { notes?: string } = {};
     if (notes) body.notes = notes;
@@ -2466,7 +2471,9 @@ export class ApiService {
         body,
       )
       .pipe(
-        tap(() => this.toast.success(this.t('toasts.jobs.approved'))),
+        tap(() => {
+          if (options.announce !== false) this.toast.success(this.t('toasts.jobs.approved'));
+        }),
         catchError((error) => {
           console.error(`Failed to approve job ${jobId}:`, error);
           this.toast.danger(this.errors.translate(error, 'errors.jobs.approveFailed'));

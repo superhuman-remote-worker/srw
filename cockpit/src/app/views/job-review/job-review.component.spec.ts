@@ -489,7 +489,7 @@ describe('JobReviewComponent delivery section', () => {
     );
     const section = root.querySelector('[data-testid="review-export"]')!.closest('section') as HTMLElement;
     const text = (section.textContent ?? '').replace(/\s+/g, ' ').trim();
-    expect(text).toContain("3 file(s) in the job's cloud folder.");
+    expect(text).toContain("3 files in the job's cloud folder.");
     expect(section.querySelector('[data-outbox-unshared]')?.textContent?.trim()).toBe(
       en.jobReview.outbox.unshared.rate_limited,
     );
@@ -555,6 +555,16 @@ describe('JobReviewComponent delivery section', () => {
       );
     });
 
+    it('makes sending back the plain next step when something is missing', async () => {
+      const label = (root: HTMLElement) =>
+        root.querySelector('[data-testid="review-approve"]')?.textContent?.trim();
+      handedIn = problemFixture as JobResult;
+      expect(label(await render())).toBe(en.jobResult.decision.approveAnyway);
+      TestBed.resetTestingModule();
+      handedIn = readyFixture as JobResult;
+      expect(label(await render())).toBe(en.jobReview.actions.approve);
+    });
+
     it('keeps a finished job readable, without the decision', async () => {
       handedIn = readyFixture as JobResult;
       const root = await render(undefined, OPEN_STATUS, undefined, {status: 'completed'});
@@ -602,7 +612,8 @@ describe('JobReviewComponent delivery section', () => {
       fixture.componentInstance.approveJob();
       fixture.detectChanges();
 
-      expect(api['approveJob']).toHaveBeenCalledWith(JOB_ID);
+      // The page says it itself; a toast would cover the next job's buttons.
+      expect(api['approveJob']).toHaveBeenCalledWith(JOB_ID, undefined, {announce: false});
       expect(decided).toHaveBeenCalledWith(JOB_ID);
       expect(root.querySelector('.message')?.textContent).toContain(en.jobReview.messages.approved);
       expect(root.querySelector('.message')?.getAttribute('role')).toBe('status');
@@ -621,7 +632,8 @@ describe('JobReviewComponent delivery section', () => {
 
       api['resumeJob'].mockReturnValue(of({status: 'processing'}));
       page.continueWithFeedback();
-      expect(api['resumeJob']).toHaveBeenLastCalledWith(JOB_ID, 'Use the new logo.');
+      expect(api['resumeJob']).toHaveBeenLastCalledWith(JOB_ID, 'Use the new logo.', undefined, {announce: false});
+      expect(page.sentFeedback()).toBe('Use the new logo.');
       expect(page.feedbackOpen()).toBe(false);
       expect(page.feedbackText).toBe('');
     });

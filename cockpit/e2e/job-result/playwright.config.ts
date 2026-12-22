@@ -30,7 +30,6 @@ export default defineConfig({
   outputDir: '../../test-results/job-result',
   use: {
     baseURL,
-    channel: 'chromium',
     serviceWorkers: 'block',
     trace: 'retain-on-failure',
     screenshot: 'only-on-failure',

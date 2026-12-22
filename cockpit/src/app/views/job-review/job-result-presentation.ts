@@ -12,7 +12,24 @@ export interface ResultLine {
   key: string;
   params: Record<string, string | number>;
   tone: 'problem' | 'look' | 'plain';
+  /** Whose word it is. */
+  source: ResultSource;
 }
+
+/** SRW itself, the agent that did the job, the agent that reviewed it. */
+export type ResultSource = 'platform' | 'agent' | 'reviewer';
+
+const REASON_SOURCES: Record<JobResultReasonCode, ResultSource> = {
+  deliverable_missing: 'platform',
+  deliverable_empty: 'platform',
+  deliverable_unchecked: 'platform',
+  evidence_unavailable: 'platform',
+  check_failed: 'agent',
+  agent_unsure: 'agent',
+  nothing_to_check: 'agent',
+  review_blocking: 'reviewer',
+  review_findings: 'reviewer',
+};
 
 /** One row of the list beside the viewer. */
 export interface DeskItem {
@@ -62,8 +79,10 @@ function names(values: string[], lang: string): string {
 
 /**
  * The verdict in sentences: first what stands against the result, by name,
- * then what is in place. The agent's own estimate appears only as a doubt
- * (`agent_unsure`); a high one is never mentioned.
+ * then what is known, each with the one who vouches for it: SRW looked for the
+ * files, the agent reports its checks, a second agent reviewed. A fact that
+ * only repeats a reason is left out. The agent's own estimate appears only as
+ * a doubt (`agent_unsure`); a high one is never mentioned.
  */
 export function verdictLines(result: JobResult, lang: string): ResultLine[] {
   const lines: ResultLine[] = [];
@@ -83,20 +102,29 @@ export function verdictLines(result: JobResult, lang: string): ResultLine[] {
   };
   for (const reason of result.verdict.reasons) {
     lines.push({
-      key: plural(`reason.${reason.code}`, reason.count),
+      // A review can end without approval and without naming a point.
+      key:
+        reason.code === 'review_findings' && reason.count === 0
+          ? 'reason.review_returned'
+          : plural(`reason.${reason.code}`, reason.count),
       params: {count: reason.count, names: names(named(reason.code), lang)},
       tone: PROBLEM_REASONS.has(reason.code) ? 'problem' : 'look',
+      source: REASON_SOURCES[reason.code],
     });
   }
+
+  const fact = (
+    source: ResultSource,
+    key: string,
+    params: ResultLine['params'] = {},
+  ) => lines.push({key, params, tone: 'plain', source});
 
   // Only what the server could look at counts; the rest says so on its row.
   const checked = result.deliverables.filter((d) => d.status !== 'not_checked');
   const found = checked.filter((d) => d.status === 'found').length;
   if (found > 0 && found === checked.length) {
     const key = found === 2 ? 'fact.deliverablesAll_two' : plural('fact.deliverablesAll', found);
-    lines.push({key, params: {count: found}, tone: 'plain'});
-  } else if (found > 0) {
-    lines.push({key: 'fact.deliverablesSome', params: {found, count: checked.length}, tone: 'plain'});
+    fact('platform', key, {count: found});
   }
   // Counted apart, so the sentence and the list beside the viewer agree.
   const elsewhere = result.deliverables.filter(
@@ -104,24 +132,36 @@ export function verdictLines(result: JobResult, lang: string): ResultLine[] {
   ).length;
   if (elsewhere > 0) {
     const key = plural(found > 0 ? 'fact.elsewhereMore' : 'fact.elsewhere', elsewhere);
-    lines.push({key, params: {count: elsewhere}, tone: 'plain'});
+    fact('platform', key, {count: elsewhere});
   }
 
   const passed = result.checks.filter((c) => c.status === 'passed').length;
   const failed = result.checks.filter((c) => c.status === 'failed').length;
   const skipped = result.checks.filter((c) => c.status === 'not_checked').length;
   if (passed > 0 && failed === 0) {
-    lines.push({key: plural('fact.checksPassed', passed), params: {count: passed}, tone: 'plain'});
-  } else if (passed > 0) {
-    lines.push({key: 'fact.checksSome', params: {passed, count: passed + failed}, tone: 'plain'});
+    fact('agent', plural('fact.checksPassed', passed), {count: passed});
+  } else if (result.checks.length === 0 && result.deliverables.length > 0) {
+    fact('agent', 'fact.noChecks');
   }
-  if (skipped > 0) {
-    lines.push({key: plural('fact.checksSkipped', skipped), params: {count: skipped}, tone: 'plain'});
+  if (skipped > 0) fact('agent', plural('fact.checksSkipped', skipped), {count: skipped});
+  // "Verified" leaves out quotes nobody checked too, so the rest is not
+  // called wrong; the Sources section has the same number.
+  const citations = result.citations;
+  if (citations && citations.verified < citations.total) {
+    fact('platform', 'fact.citationsSome', {...citations});
   }
   if (result.review?.state === 'approved' && result.review.open_findings.length === 0) {
-    lines.push({key: 'fact.reviewClean', params: {}, tone: 'plain'});
+    fact('reviewer', 'fact.reviewClean');
   }
   return lines;
+}
+
+/** The verdict's paragraphs: one voice each, what stands against it first. */
+export function verdictParagraphs(
+  lines: ResultLine[],
+): {source: ResultSource; lines: ResultLine[]}[] {
+  const sources = [...new Set(lines.map((line) => line.source))];
+  return sources.map((source) => ({source, lines: lines.filter((line) => line.source === source)}));
 }
 
 /** Where the job stands, which decides how the verdict is worded. */
@@ -237,11 +277,11 @@ export function leadItem(items: DeskItem[]): DeskItem | null {
 
 /**
  * A long page capture shrunk to the stage's height is an unreadable sliver:
- * it is shown at the stage's width and scrolls. A phone screenshot, tall but
- * narrow, still fits whole.
+ * it is shown at the stage's width and scrolls. A phone's screen, tall but
+ * narrow, still fits whole; a whole page captured on a phone does not.
  */
 export function isLongCapture(width: number | null, height: number | null): boolean {
-  return !!width && !!height && width >= 600 && height / width > 1.4;
+  return !!width && !!height && height / width > (width >= 600 ? 1.4 : 2.6);
 }
 
 export function formatBytes(bytes: number | null | undefined, lang: string): string | null {

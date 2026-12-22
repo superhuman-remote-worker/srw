@@ -4595,17 +4595,16 @@
       },
       "jobWorkspace": "Job-Arbeitsbereich",
       "startingIde": "IDE wird gestartet …",
-      "openIde": "Im Web-IDE öffnen",
+      "openIde": "In der Web-IDE öffnen",
       "openCloudFolder": "Cloud-Ordner öffnen"
     },
     "cloudFolderDisclaimer": "Die Ergebnisse werden in diesen geteilten Ordner kopiert. Änderungen dort erreichen den Agenten nicht und werden ersetzt, wenn der Job weiterläuft.",
     "outbox": {
-      "delivered": "{{count}} Datei(en) im Cloud-Ordner des Jobs.",
       "failed": "Das Kopieren in den Cloud-Ordner des Jobs ist fehlgeschlagen: {{reason}}.",
       "unshared": {
-        "no_account": "Er ist noch nicht für dich freigegeben: einmal in der Cloud anmelden, dann neu synchronisieren.",
-        "rate_limited": "Er ist noch nicht für dich freigegeben: die Cloud begrenzt gerade neue Freigaben. In ein paar Minuten neu synchronisieren.",
-        "share_failed": "Er ist noch nicht für dich freigegeben: die Freigabe ist fehlgeschlagen. Neu synchronisieren, um es erneut zu versuchen."
+        "no_account": "Er ist noch nicht für Sie freigegeben: Melden Sie sich einmal in der Cloud an und synchronisieren Sie dann neu.",
+        "rate_limited": "Er ist noch nicht für Sie freigegeben: Die Cloud begrenzt gerade neue Freigaben. Synchronisieren Sie in ein paar Minuten neu.",
+        "share_failed": "Er ist noch nicht für Sie freigegeben: Die Freigabe ist fehlgeschlagen. Synchronisieren Sie neu, um es erneut zu versuchen."
       },
       "reason": {
         "backend_unavailable": "keine Haupt-Cloud war erreichbar",
@@ -4614,7 +4613,9 @@
         "file_missing": "eine zu kopierende Datei fehlt",
         "copy_failed": "die Dateien konnten nicht kopiert werden",
         "owner_unavailable": "der Job oder sein Besitzer existiert nicht mehr"
-      }
+      },
+      "delivered_one": "1 Datei im Cloud-Ordner des Jobs.",
+      "delivered_other": "{{count}} Dateien im Cloud-Ordner des Jobs."
     },
     "projectFolder": {
       "nothingToReview": "Keine Änderungen an der Kopie des Projektordners zu prüfen.",
@@ -4624,11 +4625,11 @@
     },
     "reviewSessionHint": "Startet eine Sitzung im Modus „Nur lesen“ in einem frischen Sandbox-Checkout des bereitgestellten Branches mit Modell, Projekt und Konnektoren dieses Jobs. Job-spezifische Arbeitsbereichs- und Tool-Einstellungen werden nicht kopiert.",
     "vmUpgrade": {
-      "title": "Sudo erforderlich",
-      "reason": "Der Agent hat einen privilegierten Befehl in einem gehärteten Container versucht:",
-      "hint": "Für vollen Sudo-Zugriff (über das Genehmigungssystem) auf eine VM upgraden oder ohne VM fortsetzen (der Agent passt sich an).",
-      "upgrading": "Upgrade läuft …",
-      "upgradeToVm": "Auf VM upgraden",
+      "title": "Der Agent braucht Administratorrechte",
+      "reason": "Er wollte diesen Befehl ausführen, den sein Arbeitsbereich nicht erlaubt:",
+      "hint": "Verschieben Sie den Job auf eine virtuelle Maschine, auf der der Agent Administratorrechte anfragen kann, oder setzen Sie ihn ohne VM fort. Dann sucht der Agent einen anderen Weg.",
+      "upgrading": "Wird verschoben …",
+      "upgradeToVm": "Auf eine VM verschieben",
       "resuming": "Wird fortgesetzt …",
       "resumeWithoutVm": "Ohne VM fortsetzen"
     },
@@ -4650,15 +4651,15 @@
     },
     "messages": {
       "approved": "Genehmigt. Der Job ist abgeschlossen.",
-      "approveFailed": "Job konnte nicht genehmigt werden. Details in der Konsole.",
-      "upgradeInitiated": "VM-Upgrade eingeleitet. Der Job wird fortgesetzt, sobald die VM bereit ist.",
-      "upgradeFailed": "VM-Upgrade fehlgeschlagen. Details in der Konsole.",
-      "continuing": "Job wird fortgesetzt. Der Agent nimmt die Ausführung wieder auf.",
-      "continueFailed": "Job konnte nicht fortgesetzt werden. Details in der Konsole.",
+      "approveFailed": "Der Job konnte nicht genehmigt werden. Bitte versuchen Sie es erneut.",
+      "upgradeInitiated": "Der Job wechselt auf eine VM und läuft dort weiter, sobald sie bereit ist.",
+      "upgradeFailed": "Der Job konnte nicht auf eine VM verschoben werden. Bitte versuchen Sie es erneut.",
+      "continuing": "Der Agent macht weiter.",
+      "continueFailed": "Der Job konnte nicht fortgesetzt werden. Bitte versuchen Sie es erneut.",
       "resumedWithFeedback": "Gesendet. Der Agent macht mit Ihrem Feedback weiter.",
-      "resumeFailed": "Job konnte nicht fortgesetzt werden. Details in der Konsole.",
-      "openCloudFolderFailed": "Cloud-Ordner konnte nicht geöffnet werden. Details in der Konsole.",
-      "reviewSessionFailed": "Prüfsitzung konnte nicht erstellt werden. Details in der Konsole."
+      "resumeFailed": "Ihr Feedback konnte nicht gesendet werden. Bitte versuchen Sie es erneut.",
+      "openCloudFolderFailed": "Der Cloud-Ordner konnte nicht geöffnet werden. Bitte versuchen Sie es erneut.",
+      "reviewSessionFailed": "Die Prüfsitzung konnte nicht erstellt werden. Bitte versuchen Sie es erneut."
     }
   },
   "jobResult": {
@@ -4670,16 +4671,16 @@
     },
     "verdict": {
       "waiting": {
-        "ready": "Bereit für Ihre Prüfung",
+        "ready": "Bereit zur Prüfung",
         "look": "Bitte genauer ansehen",
         "problem": "Etwas fehlt oder ist fehlgeschlagen"
       },
       "done": {
-        "ready": "Fertig, alles ist vorhanden",
+        "ready": "Fertig, keine bekannten Probleme",
         "look": "Fertig, mit offenen Punkten",
         "problem": "Fertig, aber etwas fehlt oder ist fehlgeschlagen"
       },
-      "working": "Der Agent arbeitet weiter daran. Dies ist sein letztes Ergebnis.",
+      "working": "Der Agent arbeitet wieder daran. Unten sehen Sie sein bisheriges Ergebnis.",
       "stopped": "Der Job wurde beendet. Das hat er abgegeben."
     },
     "reason": {
@@ -4699,28 +4700,29 @@
       "review_findings_other": "Der prüfende Agent hat {{count}} Anmerkungen hinterlassen.",
       "agent_unsure_one": "Der Agent ist sich bei diesem Ergebnis selbst nicht sicher.",
       "agent_unsure_other": "Der Agent ist sich bei diesem Ergebnis selbst nicht sicher.",
+      "review_returned": "Der prüfende Agent hat es nicht akzeptiert, aber keinen offenen Punkt genannt.",
       "nothing_to_check_one": "Der Agent hat weder Dateien noch Prüfungen genannt. Es gibt nur seine Zusammenfassung.",
       "nothing_to_check_other": "Der Agent hat weder Dateien noch Prüfungen genannt. Es gibt nur seine Zusammenfassung."
     },
     "fact": {
-      "deliverablesAll_one": "Das Ergebnis ist vorhanden.",
-      "deliverablesAll_other": "Alle {{count}} Ergebnisse sind vorhanden.",
-      "deliverablesAll_two": "Beide Ergebnisse sind vorhanden.",
-      "deliverablesSome": "{{found}} von {{count}} Ergebnissen sind vorhanden.",
-      "elsewhereMore_one": "1 weiteres liegt außerhalb der Job-Dateien.",
-      "elsewhereMore_other": "{{count}} weitere liegen außerhalb der Job-Dateien.",
-      "elsewhere_one": "Das Ergebnis liegt außerhalb der Job-Dateien.",
-      "elsewhere_other": "Die {{count}} Ergebnisse liegen außerhalb der Job-Dateien.",
-      "checksPassed_one": "Der Agent hat 1 Prüfung durchgeführt, sie war erfolgreich.",
-      "checksPassed_other": "Der Agent hat {{count}} Prüfungen durchgeführt, alle waren erfolgreich.",
-      "checksSome": "{{passed}} der {{count}} Prüfungen des Agenten waren erfolgreich.",
-      "checksSkipped_one": "1 Punkt wurde nicht geprüft.",
-      "checksSkipped_other": "{{count}} Punkte wurden nicht geprüft.",
-      "reviewClean": "Ein zweiter Agent hat es geprüft und keine offenen Punkte."
+      "deliverablesAll_one": "SRW hat das Ergebnis in den Job-Dateien gefunden.",
+      "deliverablesAll_other": "SRW hat alle {{count}} Ergebnisse in den Job-Dateien gefunden.",
+      "deliverablesAll_two": "SRW hat beide Ergebnisse in den Job-Dateien gefunden.",
+      "elsewhereMore_one": "1 weiteres liegt an anderer Stelle und wurde nicht geprüft.",
+      "elsewhereMore_other": "{{count}} weitere liegen an anderer Stelle und wurden nicht geprüft.",
+      "elsewhere_one": "Das Ergebnis liegt an anderer Stelle, SRW hat es daher nicht geprüft.",
+      "elsewhere_other": "Die {{count}} Ergebnisse liegen an anderer Stelle, SRW hat sie daher nicht geprüft.",
+      "noChecks": "Der Agent meldet keine Prüfungen.",
+      "citationsSome": "{{verified}} von {{total}} Zitaten wurden in ihrer Quelle gefunden.",
+      "checksPassed_one": "Der Agent meldet 1 Prüfung, bestanden.",
+      "checksPassed_other": "Der Agent meldet {{count}} Prüfungen, alle bestanden.",
+      "checksSkipped_one": "1 Punkt blieb ungeprüft.",
+      "checksSkipped_other": "{{count}} Punkte blieben ungeprüft.",
+      "reviewClean": "Ein zweiter Agent hat das Ergebnis geprüft; kein Punkt ist offen."
     },
     "pause": {
       "title": "Pause zwischen zwei Phasen",
-      "text": "Der Agent hat eine Phase abgeschlossen und wartet auf Sie. Setzen Sie fort oder sagen Sie ihm zuerst, was er anders machen soll."
+      "text": "Der Agent hat eine Phase abgeschlossen und wartet auf Sie. Setzen Sie den Job fort oder teilen Sie dem Agenten zuerst mit, was er anders machen soll."
     },
     "failed": {
       "title": "Das Ergebnis konnte nicht geladen werden",
@@ -4734,12 +4736,13 @@
       "label": "Was der Job abgegeben hat",
       "list": "Dateien",
       "deliverables": "Ergebnisse",
-      "evidence": "Nachweise"
+      "evidence": "Nachweise",
+      "incomplete": "Hier fehlt etwas"
     },
     "state": {
       "missing": "Fehlt",
       "empty": "Leer",
-      "elsewhere": "Liegt woanders",
+      "elsewhere": "An anderer Stelle",
       "unchecked": "Nicht geprüft",
       "unreadable": "Nicht lesbar"
     },
@@ -4809,6 +4812,8 @@
     },
     "review": {
       "title": "Zweite Prüfung",
+      "mustFix": "Muss behoben werden:",
+      "remark": "Anmerkung:",
       "clean": "Ein anderer Agent hat das Ergebnis geprüft. Nach Runde {{rounds}} ist nichts offen.",
       "open": "Ein anderer Agent hat das Ergebnis geprüft. Offen nach Runde {{rounds}}:",
       "returned": "Ein anderer Agent hat das Ergebnis in Runde {{rounds}} zurückgegeben."
@@ -4821,8 +4826,10 @@
       "requestChanges": "Änderungen anfordern",
       "giveFeedback": "Feedback geben",
       "cancel": "Abbrechen",
+      "approveAnyway": "Trotzdem genehmigen",
+      "sent": "Sie haben angefordert:",
       "next": "Nächsten Job prüfen",
-      "note": "Genehmigen schließt den Job ab. Änderungen anfordern schickt ihn zurück an den Agenten.",
+      "note": "„Genehmigen“ schließt den Job ab. „Änderungen anfordern“ schickt ihn an den Agenten zurück.",
       "noteStop": "Der Job wartet, bis Sie entscheiden."
     }
   },
@@ -5695,7 +5702,7 @@
       "paused": "Job pausiert",
       "resumed": "Job fortgesetzt",
       "recoveryRetry": "Wiederherstellung des Arbeitsbereichs gestartet",
-      "approved": "Job freigegeben",
+      "approved": "Job genehmigt",
       "vmUpgradeStarted": "VM-Upgrade gestartet",
       "replySent": "Antwort gesendet",
       "exportedToCloud": "{{count}} Datei(en) nach {{folder}} exportiert",

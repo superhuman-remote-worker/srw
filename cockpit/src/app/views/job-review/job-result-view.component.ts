@@ -13,6 +13,10 @@ import {buildCanvasFrameWrapper, renderCanvasInteractiveHtml} from '../canvas/ca
 import {DeskItem, isLongCapture} from './job-result-presentation';
 import {JobResultContentService} from './job-result-content.service';
 
+/** The browser's own bar would show the object URL's id as the file name; the
+ *  viewer's bar has the name and the download. */
+const PDF_VIEW = '#toolbar=0&navpanes=0&view=FitH';
+
 /**
  * Shows one item of a job's result by its own means: a picture, a rendered
  * document, a player, or a sentence saying why there is nothing to show.
@@ -119,14 +123,17 @@ import {JobResultContentService} from './job-result-content.service';
     .picture-button:focus-visible { outline: 2px solid var(--accent-color); outline-offset: 3px; }
     .picture img { max-width: calc(100cqw - 32px); max-height: calc(100cqh - 32px); border-radius: var(--radius-tag); box-shadow: 0 0 0 1px var(--border-hairline), var(--shadow-md); }
     .picture--long, .picture--full { place-items: start center; padding: 16px; box-sizing: border-box; overflow: auto; }
-    .picture--long img { width: min(100%, 1100px); max-width: 100%; max-height: none; }
+    .picture--long img { max-width: min(100%, 1100px); max-height: none; }
     .picture--full .picture-button { cursor: zoom-out; }
     .picture--full img { width: auto; max-width: none; max-height: none; }
     /* On a narrow page a picture sets the stage's height instead. */
-    @container result (max-width: 760px) {
+    @container result (max-width: 860px) {
       :host([data-flow]) { height: auto; }
       :host([data-flow]) .picture { height: auto; padding: 12px; container-type: normal; }
       :host([data-flow]) .picture img { max-width: 100%; max-height: 62vh; }
+      /* A wide table scrolls by itself instead of breaking its words apart. */
+      .page ::ng-deep table { display: block; overflow-x: auto; }
+      .page ::ng-deep :is(th, td) { overflow-wrap: normal; }
     }
 
     .note { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; height: 100%; box-sizing: border-box; padding: 24px; color: var(--text-secondary); text-align: center; }
@@ -163,7 +170,7 @@ export class JobResultViewComponent {
   });
   /** Our own object URL of a blob typed `application/pdf` by the content service. */
   readonly frameUrl = computed<SafeResourceUrl>(() =>
-    this.sanitizer.bypassSecurityTrustResourceUrl(this.url()),
+    this.sanitizer.bypassSecurityTrustResourceUrl(`${this.url()}${PDF_VIEW}`),
   );
   /** The agent's page with its own styles, two opaque frames deep. */
   readonly pageDocument = computed<SafeHtml | null>(() => {
@@ -173,14 +180,14 @@ export class JobResultViewComponent {
     return frame.errorCode ? null : this.sanitizer.bypassSecurityTrustHtml(frame.html);
   });
   readonly colorScheme = canvasFrameColorScheme();
-  /** Whether the item may set the stage's height on a narrow page. */
-  readonly flows = computed(() => !this.expanded() && this.item().preview === 'image');
   readonly long = computed(() => {
     const natural = this.natural();
     return natural?.url === this.url()
       ? isLongCapture(natural.width, natural.height)
       : isLongCapture(this.item().width, this.item().height);
   });
+  /** Whether the item sets the stage's height on a narrow page; a long one scrolls in it. */
+  readonly flows = computed(() => !this.expanded() && this.item().preview === 'image' && !this.long());
 
   measured(event: Event): void {
     const image = event.target as HTMLImageElement;

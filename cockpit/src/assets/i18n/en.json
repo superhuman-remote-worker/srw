@@ -4600,7 +4600,6 @@
     },
     "cloudFolderDisclaimer": "The results are copied into this shared folder. Edits made there do not reach the agent and are replaced when the job continues.",
     "outbox": {
-      "delivered": "{{count}} file(s) in the job's cloud folder.",
       "failed": "The copy into the job's cloud folder failed: {{reason}}.",
       "unshared": {
         "no_account": "It isn't shared with you yet: sign in to the cloud once, then re-sync.",
@@ -4614,7 +4613,9 @@
         "file_missing": "a file it should copy is missing",
         "copy_failed": "the files could not be copied",
         "owner_unavailable": "the job or its owner is gone"
-      }
+      },
+      "delivered_one": "1 file in the job's cloud folder.",
+      "delivered_other": "{{count}} files in the job's cloud folder."
     },
     "projectFolder": {
       "nothingToReview": "No changes to the project folder copy to review.",
@@ -4624,13 +4625,13 @@
     },
     "reviewSessionHint": "Starts a read-only session in a fresh sandbox checkout of the delivered branch with this job's model, project, and connectors. Job-only workspace and tool settings are not copied.",
     "vmUpgrade": {
-      "title": "Sudo Required",
-      "reason": "The agent attempted a privileged command in a hardened container:",
-      "hint": "Upgrade to a VM for full sudo access (gated by the approval system), or resume without a VM (the agent will adapt).",
-      "upgrading": "Upgrading...",
-      "upgradeToVm": "Upgrade to VM",
-      "resuming": "Resuming...",
-      "resumeWithoutVm": "Resume without VM"
+      "title": "The agent needs admin rights",
+      "reason": "It tried to run this command, which its workspace does not allow:",
+      "hint": "Move the job to a virtual machine, where the agent can ask for admin rights, or continue without them and the agent looks for another way.",
+      "upgrading": "Moving...",
+      "upgradeToVm": "Move to a VM",
+      "resuming": "Continuing...",
+      "resumeWithoutVm": "Continue without a VM"
     },
     "actions": {
       "continuing": "Continuing...",
@@ -4650,15 +4651,15 @@
     },
     "messages": {
       "approved": "Approved. The job is complete.",
-      "approveFailed": "Failed to approve job. Check console for details.",
-      "upgradeInitiated": "VM upgrade initiated. The job will resume once the VM is ready.",
-      "upgradeFailed": "Failed to upgrade to VM. Check console for details.",
-      "continuing": "Job continuing. Agent will resume execution.",
-      "continueFailed": "Failed to continue job. Check console for details.",
+      "approveFailed": "The job could not be approved. Please try again.",
+      "upgradeInitiated": "The job moves to a VM and continues there once it is ready.",
+      "upgradeFailed": "The job could not be moved to a VM. Please try again.",
+      "continuing": "The agent continues.",
+      "continueFailed": "The job could not be continued. Please try again.",
       "resumedWithFeedback": "Sent. The agent continues with your feedback.",
-      "resumeFailed": "Failed to resume job. Check console for details.",
-      "openCloudFolderFailed": "Failed to open cloud folder. Check console for details.",
-      "reviewSessionFailed": "Failed to create the review session. Check console for details."
+      "resumeFailed": "Your feedback could not be sent. Please try again.",
+      "openCloudFolderFailed": "The cloud folder could not be opened. Please try again.",
+      "reviewSessionFailed": "The review session could not be created. Please try again."
     }
   },
   "jobResult": {
@@ -4670,16 +4671,16 @@
     },
     "verdict": {
       "waiting": {
-        "ready": "Ready for your review",
+        "ready": "Ready for review",
         "look": "Needs a closer look",
         "problem": "Something is missing or failed"
       },
       "done": {
-        "ready": "Done, and everything is in place",
+        "ready": "Done, no known problems",
         "look": "Done, with open points",
         "problem": "Done, but something is missing or failed"
       },
-      "working": "The agent is working on it again. This is its last result.",
+      "working": "The agent is working on this again. Below is its previous result.",
       "stopped": "The job stopped. This is what it handed in."
     },
     "reason": {
@@ -4699,23 +4700,24 @@
       "review_findings_other": "The reviewing agent left {{count}} remarks.",
       "agent_unsure_one": "The agent itself is not sure about this result.",
       "agent_unsure_other": "The agent itself is not sure about this result.",
+      "review_returned": "The reviewing agent did not accept it, but named no open point.",
       "nothing_to_check_one": "The agent named no files and no checks, so there is only its summary to go by.",
       "nothing_to_check_other": "The agent named no files and no checks, so there is only its summary to go by."
     },
     "fact": {
-      "deliverablesAll_one": "The deliverable is in place.",
-      "deliverablesAll_other": "All {{count}} deliverables are in place.",
-      "deliverablesAll_two": "Both deliverables are in place.",
-      "deliverablesSome": "{{found}} of {{count}} deliverables are in place.",
-      "elsewhereMore_one": "1 more is kept outside the job's files.",
-      "elsewhereMore_other": "{{count}} more are kept outside the job's files.",
-      "elsewhere_one": "The deliverable is kept outside the job's files.",
-      "elsewhere_other": "The {{count}} deliverables are kept outside the job's files.",
-      "checksPassed_one": "The agent ran 1 check and it passed.",
-      "checksPassed_other": "The agent ran {{count}} checks and all passed.",
-      "checksSome": "{{passed}} of the agent's {{count}} checks passed.",
-      "checksSkipped_one": "1 thing was not checked.",
-      "checksSkipped_other": "{{count}} things were not checked.",
+      "deliverablesAll_one": "SRW found the deliverable in the job's files.",
+      "deliverablesAll_other": "SRW found all {{count}} deliverables in the job's files.",
+      "deliverablesAll_two": "SRW found both deliverables in the job's files.",
+      "elsewhereMore_one": "1 more is stored elsewhere and was not checked.",
+      "elsewhereMore_other": "{{count}} more are stored elsewhere and were not checked.",
+      "elsewhere_one": "The deliverable is stored elsewhere, so SRW did not check it.",
+      "elsewhere_other": "The {{count}} deliverables are stored elsewhere, so SRW did not check them.",
+      "noChecks": "The agent reports no checks.",
+      "citationsSome": "{{verified}} of {{total}} quotes were found in their source.",
+      "checksPassed_one": "The agent reports 1 check, passed.",
+      "checksPassed_other": "The agent reports {{count}} checks, all passed.",
+      "checksSkipped_one": "1 point was left unchecked.",
+      "checksSkipped_other": "{{count}} points were left unchecked.",
       "reviewClean": "A second agent reviewed it and has no open points."
     },
     "pause": {
@@ -4734,12 +4736,13 @@
       "label": "What the job handed in",
       "list": "Files",
       "deliverables": "Deliverables",
-      "evidence": "Evidence"
+      "evidence": "Evidence",
+      "incomplete": "Something is missing here"
     },
     "state": {
       "missing": "Missing",
       "empty": "Empty",
-      "elsewhere": "Kept elsewhere",
+      "elsewhere": "Stored elsewhere",
       "unchecked": "Not checked",
       "unreadable": "Could not be read"
     },
@@ -4809,6 +4812,8 @@
     },
     "review": {
       "title": "Second review",
+      "mustFix": "Must fix:",
+      "remark": "Remark:",
       "clean": "Another agent reviewed the result. It has no open points after round {{rounds}}.",
       "open": "Another agent reviewed the result. Open after round {{rounds}}:",
       "returned": "Another agent sent the result back in round {{rounds}}."
@@ -4821,6 +4826,8 @@
       "requestChanges": "Request changes",
       "giveFeedback": "Give feedback",
       "cancel": "Cancel",
+      "approveAnyway": "Approve anyway",
+      "sent": "You asked for:",
       "next": "Review the next one",
       "note": "Approving completes the job. Requesting changes sends it back to the agent.",
       "noteStop": "The job waits until you decide."

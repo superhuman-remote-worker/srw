@@ -5,7 +5,7 @@ import {TranslocoPipe} from '@jsverse/transloco';
 import {ApiService} from '../../core/services/api.service';
 import {DataService} from '../../core/services/data.service';
 import {JobSummary} from '../../core/models/audit.model';
-import {jobNameSuggestion} from '../../core/util/job-name';
+import {jobHeading} from '../../core/util/job-name';
 import {SidebarToggleComponent} from '../../shell/sidebar-toggle/sidebar-toggle.component';
 import {JobReviewComponent} from './job-review.component';
 import {AppButtonComponent} from '../../ui/button';
@@ -50,7 +50,9 @@ import {AppSpinnerComponent} from '../../ui/spinner';
             </app-button>
             <app-menu #queueMenu>
               @for (job of pendingJobs(); track job.id) {
-                <app-menu-item (activated)="selectJob(job.id)">{{ jobName(job) || job.id.slice(0, 8) }}</app-menu-item>
+                <app-menu-item (activated)="selectJob(job.id)" [attr.aria-current]="job.id === currentJobId() ? 'true' : null">
+                  <app-icon size="sm" class="queue-mark">{{ job.id === currentJobId() ? 'check' : '' }}</app-icon>{{ jobName(job) || job.id.slice(0, 8) }}
+                </app-menu-item>
               }
             </app-menu>
             @if (position() > 0 && pendingJobs().length > 1) {
@@ -94,8 +96,10 @@ import {AppSpinnerComponent} from '../../ui/spinner';
     .page-header { display: flex; flex-shrink: 0; align-items: center; gap: 8px; min-height: 48px; box-sizing: border-box; padding: 8px 12px; border-bottom: 1px solid var(--border-hairline); background: var(--panel-header-bg); }
     .header-title { color: var(--text-primary); font-size: 0.875rem; font-weight: 600; }
     .queue { display: flex; align-items: center; gap: 2px; margin-left: auto; }
+    .queue-mark { flex: none; width: 1em; margin-right: 8px; }
     .page-body { flex: 1; min-height: 0; background: var(--app-bg); }
     .state { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; height: 100%; padding: 24px; box-sizing: border-box; color: var(--text-muted); text-align: center; }
+    @media (max-width: 359px) { .header-title { display: none; } }
     .state p { max-width: 44ch; margin: 0; line-height: 1.5; }
     .state-title { color: var(--text-primary); font-size: 1rem; font-weight: 600; }
     .state app-button { margin-top: 8px; }
@@ -108,7 +112,7 @@ export class JobReviewPageComponent implements OnInit {
   private readonly router = inject(Router);
 
   readonly pendingJobs = signal<JobSummary[]>([]);
-  readonly jobName = jobNameSuggestion;
+  readonly jobName = jobHeading;
   readonly isLoading = signal(true);
   readonly currentJobId = this.data.currentJobId;
   /** 1-based place of the open job in the queue; 0 for a job not waiting. */
@@ -165,14 +169,16 @@ export class JobReviewPageComponent implements OnInit {
   }
 
   selectJob(jobId: string): void {
-    this.data.setCurrentJob(jobId);
+    // A new address, so the back button returns to the job before; the
+    // address then sets the job.
+    void this.router.navigate([], {relativeTo: this.route, queryParams: {job: jobId}});
   }
 
   step(by: number): void {
     const jobs = this.pendingJobs();
     const index = this.position() - 1;
     if (index < 0 || jobs.length < 2) return;
-    this.data.setCurrentJob(jobs[(index + by + jobs.length) % jobs.length].id);
+    this.selectJob(jobs[(index + by + jobs.length) % jobs.length].id);
   }
 
   openJobs(): void {

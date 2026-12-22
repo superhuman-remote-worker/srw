@@ -32,8 +32,9 @@ test('the work is on the first screen', async ({page}, info) => {
   await openResult(page, JOB.ready);
   await expect(page.locator('.viewer .picture img')).toBeVisible();
   const stage = await page.locator('.viewer .stage').boundingBox();
-  const height = info.project.use.viewport!.height;
-  // At least a third of the window, or on a phone the start of the picture.
+  const {width, height} = info.project.use.viewport!;
+  // At least a third of the window; on a phone the start of the picture, and
+  // on the smallest one its files and their names.
   const visible = height - 60 - stage!.y;
-  expect(visible).toBeGreaterThan(info.project.use.viewport!.width < 600 ? 100 : height / 3);
+  expect(visible).toBeGreaterThan(width >= 600 ? height / 3 : height > 700 ? 100 : 0);
 });

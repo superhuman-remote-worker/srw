@@ -16,6 +16,7 @@ import {
   leadItem,
   resultPhase,
   verdictLines,
+  verdictParagraphs,
   verdictTitleKey,
 } from './job-result-presentation';
 
@@ -49,8 +50,21 @@ describe('verdictLines', () => {
     });
     const firstFact = lines.findIndex((line) => line.tone === 'plain');
     expect(lines.slice(firstFact).every((line) => line.tone === 'plain')).toBe(true);
-    // A result with a failed check never reads "all passed".
-    expect(lines.map((line) => line.key)).toContain('fact.checksSome');
+    // A result with a failed check never reads "all passed", and the reasons
+    // are not said a second time as counts.
+    expect(lines.map((line) => line.key).filter((key) => /deliverables|checksPassed/.test(key))).toEqual([]);
+  });
+
+  it('gives each voice one paragraph', () => {
+    const paragraphs = verdictParagraphs(verdictLines(problem, 'en'));
+    expect(paragraphs.map((p) => [p.source, p.lines.map((line) => line.key)])).toEqual([
+      [
+        'platform',
+        ['reason.deliverable_missing_one', 'reason.evidence_unavailable_one', 'fact.citationsSome'],
+      ],
+      ['agent', ['reason.check_failed_one', 'reason.agent_unsure_one', 'fact.checksSkipped_one']],
+      ['reviewer', ['reason.review_blocking_one', 'reason.review_findings_one']],
+    ]);
   });
 
   it('counts a deliverable kept elsewhere apart from the ones that were checked', () => {
@@ -61,7 +75,11 @@ describe('verdictLines', () => {
       review: null,
       deliverables: [first, second, {...third, status: 'not_checked', reason: 'in_repository'}],
     };
-    expect(keys(result)).toEqual(['fact.deliverablesAll_two', 'fact.elsewhereMore_one']);
+    expect(keys(result)).toEqual([
+      'fact.deliverablesAll_two',
+      'fact.elsewhereMore_one',
+      'fact.noChecks',
+    ]);
   });
 
   it('does not claim a deliverable is in place when storage was out of reach', () => {
@@ -76,7 +94,32 @@ describe('verdictLines', () => {
         reason: 'storage_unavailable' as const,
       })),
     };
-    expect(keys(result)).toEqual(['reason.deliverable_unchecked_other']);
+    expect(keys(result)).toEqual(['reason.deliverable_unchecked_other', 'fact.noChecks']);
+  });
+
+  it('puts each fact under the one who vouches for it', () => {
+    const facts = verdictLines(ready, 'en').map((line) => [line.source, line.key]);
+    expect(facts).toEqual([
+      ['platform', 'fact.deliverablesAll_other'],
+      ['agent', 'fact.checksPassed_other'],
+      ['agent', 'fact.checksSkipped_one'],
+      ['reviewer', 'fact.reviewClean'],
+    ]);
+  });
+
+  it('mentions quotes only when some were not found', () => {
+    expect(keys(ready)).not.toContain('fact.citationsSome');
+    const line = verdictLines(problem, 'en').find((l) => l.key === 'fact.citationsSome');
+    expect(line?.params).toEqual({total: 12, verified: 11});
+  });
+
+  it('does not count zero remarks when a review ended without approval', () => {
+    const result: JobResult = {
+      ...ready,
+      verdict: {state: 'look', reasons: [{code: 'review_findings', count: 0}]},
+      review: {state: 'returned', rounds: 3, open_findings: []},
+    };
+    expect(keys(result)[0]).toBe('reason.review_returned');
   });
 
   it('shortens a long list of names', () => {
@@ -99,10 +142,11 @@ describe('every sentence the page can say exists in both languages', () => {
   const found = [
     ...codes.flatMap((code) => [`reason.${code}_one`, `reason.${code}_other`]),
     'fact.deliverablesAll_one', 'fact.deliverablesAll_two', 'fact.deliverablesAll_other',
-    'fact.deliverablesSome', 'fact.elsewhere_one', 'fact.elsewhere_other',
+    'fact.elsewhere_one', 'fact.elsewhere_other',
     'fact.elsewhereMore_one', 'fact.elsewhereMore_other', 'fact.checksPassed_one',
-    'fact.checksPassed_other', 'fact.checksSome', 'fact.checksSkipped_one',
-    'fact.checksSkipped_other', 'fact.reviewClean',
+    'fact.checksPassed_other', 'fact.checksSkipped_one',
+    'fact.checksSkipped_other', 'fact.reviewClean', 'fact.noChecks', 'fact.citationsSome',
+    'reason.review_returned',
     ...['missing', 'empty', 'elsewhere', 'unchecked', 'unreadable'].map((s) => `state.${s}`),
     ...[
       'missing', 'empty', 'in_repository', 'knowledge_note', 'pull_request',
@@ -190,6 +234,7 @@ describe('file facts', () => {
   it('scrolls a long page capture and fits a phone screenshot', () => {
     expect(isLongCapture(1440, 4200)).toBe(true);
     expect(isLongCapture(390, 844)).toBe(false);
+    expect(isLongCapture(390, 6000)).toBe(true);
     expect(isLongCapture(1440, 900)).toBe(false);
     expect(isLongCapture(null, 900)).toBe(false);
   });

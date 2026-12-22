@@ -47,8 +47,11 @@ test('walks the files by keyboard, full screen and back', async ({page}) => {
   await openResult(page, JOB.ready);
   const row = page.locator('[data-item=ev_light]');
   await row.focus();
-  await page.keyboard.press('ArrowRight');
+  await page.keyboard.press('ArrowDown');
   await expect(page.locator(viewer)).toHaveText('New page, dark');
+  // The list is one tab stop, and focus moves with the selection.
+  await expect(page.locator('[data-item=ev_dark]')).toBeFocused();
+  await expect(page.locator('.list [tabindex="0"]')).toHaveCount(1);
 
   await page.locator('.viewer .picture-button').click();
   const full = page.locator('dialog.full');
@@ -59,6 +62,7 @@ test('walks the files by keyboard, full screen and back', async ({page}) => {
   await page.keyboard.press('Escape');
   await expect(full).toBeHidden();
   await expect(page.locator(viewer)).toHaveText('On a phone');
+  expect(await page.evaluate(() => document.activeElement?.tagName)).not.toBe('BODY');
 });
 
 test('saves a file under its own name', async ({page}) => {
@@ -87,12 +91,19 @@ test('approves in two clicks and goes on to the next job', async ({page}) => {
   await approve.click();
   await expect(page.locator('.message')).toContainText('Approved');
   await expect(approve).toHaveCount(0);
+  // Said once, in the bar: a toast would lie over the next job's buttons.
+  await expect(page.getByText('Job approved')).toHaveCount(0);
+  await expect(page.getByTestId('review-next').getByRole('button')).toBeFocused();
   // The result stays readable, and the next one is a click away.
   await expect(page.locator('.viewer .picture img')).toBeVisible();
   await page.getByTestId('review-next').getByRole('button').click();
   await expect(page).toHaveURL(new RegExp(`job=${JOB.report}`));
   await expect(page.locator('.title')).toContainText('membership checkout');
   await expect(page.locator('.message')).toHaveCount(0);
+  await expect(page.locator('.title')).toBeFocused();
+  await page.goBack();
+  await expect(page).toHaveURL(new RegExp(`job=${JOB.ready}`));
+  await expect(page.locator('.title')).toContainText('membership page');
 });
 
 test('sends a job back with what should change', async ({page}) => {
@@ -100,11 +111,17 @@ test('sends a job back with what should change', async ({page}) => {
   await page.getByTestId('review-request-changes').getByRole('button').click();
   const field = page.locator('.feedback textarea');
   await expect(field).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(field).toHaveCount(0);
+  await expect(page.getByTestId('review-request-changes').getByRole('button')).toBeFocused();
+  await page.keyboard.press('Enter');
   await field.fill('Fit the gift card on one page.');
   await page.locator('.feedback').getByRole('button', {name: 'Send to the agent'}).click();
   await expect(page.locator('.message')).toBeVisible();
   expect((await fixtureState(page)).resumes[0].feedback).toBe('Fit the gift card on one page.');
   await expect(page.getByTestId('review-approve')).toHaveCount(0);
+  await expect(page.getByTestId('result-verdict')).toContainText('Fit the gift card on one page.');
+  await expect(page.getByTestId('result-verdict')).toHaveAttribute('data-state', 'pause');
 });
 
 test('keeps the decision when the result cannot be loaded', async ({page}) => {
@@ -130,8 +147,10 @@ test('a project viewer reads everything and decides nothing', async ({page}) => 
 });
 
 test('a finished job keeps its result, reached from the jobs list', async ({page}) => {
-  await openResult(page, JOB.done);
-  await expect(page.getByTestId('result-verdict')).toContainText('in place');
+  await page.goto('/jobs');
+  await page.getByRole('row', {name: /opening hours/}).getByRole('button', {name: 'View result'}).click();
+  await expect(page).toHaveURL(new RegExp(`job=${JOB.done}`));
+  await expect(page.getByTestId('result-verdict')).toContainText('no known problems');
   await expect(page.locator('.dock')).toHaveCount(0);
   await expect(page.locator('.viewer .picture img')).toBeVisible();
 });
