@@ -1,0 +1,137 @@
+import {readFileSync} from 'node:fs';
+import {JOB, expect, fixtureState, openResult, test} from './harness';
+
+const viewer = '.viewer .bar-name';
+
+test('opens the first waiting job on a picture of the work and puts it in the address', async ({page}) => {
+  await openResult(page, null);
+  await expect(page).toHaveURL(new RegExp(`job=${JOB.ready}`));
+  await expect(page.getByTestId('result-verdict')).toHaveAttribute('data-state', 'ready');
+  await expect(page.locator(viewer)).toHaveText('New page, light');
+  const picture = page.locator('.viewer .picture img');
+  await expect(picture).toBeVisible();
+  await expect.poll(() => picture.evaluate((img: HTMLImageElement) => img.naturalWidth)).toBe(1440);
+  await expect(page.locator('body')).not.toContainText(/confidence/i);
+});
+
+test('shows a document, a test report and a page by their own means', async ({page}) => {
+  await openResult(page, JOB.ready);
+  await page.locator('[data-item=dl_notes]').click();
+  await expect(page.locator('.viewer table')).toBeVisible();
+  await page.locator('[data-item=ev_tests]').click();
+  await expect(page.locator('.viewer pre')).toContainText('8 passed');
+
+  await page.locator('[data-item=dl_page]').click();
+  const outer = page.locator('.viewer iframe');
+  await expect(outer).toHaveAttribute('sandbox', '');
+  const inner = outer.contentFrame().locator('iframe');
+  await expect(inner).toHaveAttribute('sandbox', '');
+  const heading = inner.contentFrame().locator('h1');
+  await expect(heading).toHaveText('Come back whenever the tide does.');
+  // The agent's own styles survive: this is the page, not its text.
+  expect(await heading.evaluate((h) => getComputedStyle(h).fontWeight)).toBe('700');
+});
+
+test('says why a deliverable cannot be shown', async ({page}) => {
+  await openResult(page, JOB.ready);
+  await page.locator('[data-item=dl_plans]').click();
+  await expect(page.locator('.viewer .note')).toContainText("project's repository");
+  await openResult(page, JOB.problem);
+  await expect(page.getByTestId('result-verdict')).toContainText('gift-card.pdf');
+  await page.locator('[data-item=dl_card]').click();
+  await expect(page.locator('.viewer .note')).toContainText('output/gift-card.pdf');
+  await expect(page.locator('.viewer .note button')).toHaveCount(0);
+});
+
+test('walks the files by keyboard, full screen and back', async ({page}) => {
+  await openResult(page, JOB.ready);
+  const row = page.locator('[data-item=ev_light]');
+  await row.focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(page.locator(viewer)).toHaveText('New page, dark');
+
+  await page.locator('.viewer .picture-button').click();
+  const full = page.locator('dialog.full');
+  await expect(full).toBeVisible();
+  await expect(full.locator('.bar-name')).toHaveText('New page, dark');
+  await page.keyboard.press('ArrowRight');
+  await expect(full.locator('.bar-name')).toHaveText('On a phone');
+  await page.keyboard.press('Escape');
+  await expect(full).toBeHidden();
+  await expect(page.locator(viewer)).toHaveText('On a phone');
+});
+
+test('saves a file under its own name', async ({page}) => {
+  await openResult(page, JOB.report);
+  await page.locator('[data-item=dl_pdf]').click();
+  const [download] = await Promise.all([
+    page.waitForEvent('download'),
+    page.locator('.viewer').getByRole('button', {name: 'Download'}).click(),
+  ]);
+  expect(download.suggestedFilename()).toBe('checkout-report.pdf');
+  expect(readFileSync(await download.path()).subarray(0, 4).toString()).toBe('%PDF');
+});
+
+test('a check leads to its evidence', async ({page}) => {
+  await openResult(page, JOB.ready);
+  await page.getByTestId('result-checks').getByRole('button', {name: 'On a phone'}).click();
+  await expect(page.locator(viewer)).toHaveText('On a phone');
+  await expect(page.locator('.viewer')).toBeInViewport({ratio: 0.5});
+});
+
+test('approves in two clicks and goes on to the next job', async ({page}) => {
+  await openResult(page, JOB.ready);
+  const approve = page.getByTestId('review-approve').getByRole('button');
+  await approve.click();
+  expect((await fixtureState(page)).calls).not.toContain(`POST /api/jobs/${JOB.ready}/approve`);
+  await approve.click();
+  await expect(page.locator('.message')).toContainText('Approved');
+  await expect(approve).toHaveCount(0);
+  // The result stays readable, and the next one is a click away.
+  await expect(page.locator('.viewer .picture img')).toBeVisible();
+  await page.getByTestId('review-next').getByRole('button').click();
+  await expect(page).toHaveURL(new RegExp(`job=${JOB.report}`));
+  await expect(page.locator('.title')).toContainText('membership checkout');
+  await expect(page.locator('.message')).toHaveCount(0);
+});
+
+test('sends a job back with what should change', async ({page}) => {
+  await openResult(page, JOB.problem);
+  await page.getByTestId('review-request-changes').getByRole('button').click();
+  const field = page.locator('.feedback textarea');
+  await expect(field).toBeFocused();
+  await field.fill('Fit the gift card on one page.');
+  await page.locator('.feedback').getByRole('button', {name: 'Send to the agent'}).click();
+  await expect(page.locator('.message')).toBeVisible();
+  expect((await fixtureState(page)).resumes[0].feedback).toBe('Fit the gift card on one page.');
+  await expect(page.getByTestId('review-approve')).toHaveCount(0);
+});
+
+test('keeps the decision when the result cannot be loaded', async ({page}) => {
+  await openResult(page, JOB.failing);
+  await expect(page.locator('.verdict')).toContainText('could not be loaded');
+  await expect(page.getByTestId('review-approve')).toBeVisible();
+});
+
+test('the stops that are not results offer their own way on', async ({page}) => {
+  await openResult(page, JOB.pause);
+  await expect(page.getByTestId('review-phase-boundary')).toBeVisible();
+  await expect(page.locator('.dock').getByRole('button', {name: 'Continue'})).toBeVisible();
+  await openResult(page, JOB.vm);
+  await expect(page.getByTestId('review-vm-upgrade')).toContainText('sudo apt-get install -y ffmpeg');
+  await expect(page.getByTestId('review-approve')).toHaveCount(0);
+});
+
+test('a project viewer reads everything and decides nothing', async ({page}) => {
+  await openResult(page, JOB.ready, {role: 'viewer'});
+  await expect(page.locator('.viewer .picture img')).toBeVisible();
+  await expect(page.getByTestId('review-viewer-hint')).toBeVisible();
+  await expect(page.locator('.dock').getByRole('button')).toHaveCount(0);
+});
+
+test('a finished job keeps its result, reached from the jobs list', async ({page}) => {
+  await openResult(page, JOB.done);
+  await expect(page.getByTestId('result-verdict')).toContainText('in place');
+  await expect(page.locator('.dock')).toHaveCount(0);
+  await expect(page.locator('.viewer .picture img')).toBeVisible();
+});

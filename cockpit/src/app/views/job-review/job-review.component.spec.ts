@@ -2,10 +2,13 @@ import { CUSTOM_ELEMENTS_SCHEMA, signal, ɵresolveComponentResources } from '@an
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { Router } from '@angular/router';
 import { TranslocoPipe, TranslocoTestingModule } from '@jsverse/transloco';
-import { of } from 'rxjs';
+import { of, throwError } from 'rxjs';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import en from '../../../assets/i18n/en.json';
+import readyFixture from '../../core/models/fixtures/job-result.json';
+import problemFixture from '../../core/models/fixtures/job-result-problem.json';
+import type { JobResult } from '../../core/models/job-result.model';
 import { Datasource, Job, PullRequestStatus } from '../../core/models/api.model';
 import { ApiService } from '../../core/services/api.service';
 import { DataService } from '../../core/services/data.service';
@@ -216,7 +219,10 @@ describe('JobReviewComponent delivery section', () => {
   // Who looks at the review and what their projects are; a test that cares
   // sets these before it renders.
   let viewer: {id: string; is_admin?: boolean} | null = {id: 'user-1'};
-  let memberships: {id: string; user_role?: 'viewer' | 'editor' | 'owner'}[] = [];
+  let memberships: {id: string; name?: string; user_role?: 'viewer' | 'editor' | 'owner'}[] = [];
+  // What the job handed in; null is the server's 404.
+  let handedIn: JobResult | null = null;
+  let frozen: Record<string, unknown> = {summary: 'Theme delivered'};
 
   beforeAll(async () => {
     await ɵresolveComponentResources(() => Promise.resolve(''));
@@ -226,6 +232,8 @@ describe('JobReviewComponent delivery section', () => {
     TestBed.resetTestingModule();
     viewer = {id: 'user-1'};
     memberships = [];
+    handedIn = null;
+    frozen = {summary: 'Theme delivered'};
   });
 
   async function render(
@@ -247,7 +255,12 @@ describe('JobReviewComponent delivery section', () => {
     job.workspace_contract = workspaceContract;
     api = {
       getJob: vi.fn().mockReturnValue(of(job)),
-      getFrozenJobData: vi.fn().mockReturnValue(of({ summary: 'Theme delivered' })),
+      getFrozenJobData: vi.fn().mockReturnValue(of(frozen)),
+      getJobResult: vi.fn().mockReturnValue(
+        handedIn ? of(handedIn) : throwError(() => ({ status: 404 })),
+      ),
+      approveJob: vi.fn().mockReturnValue(of({ status: 'completed' })),
+      resumeJob: vi.fn().mockReturnValue(of({ status: 'processing' })),
       getJobPullRequestStatus: vi.fn().mockReturnValue(of(liveStatus)),
       createJobReviewSession: vi.fn().mockReturnValue(of({
         job_id: JOB_ID,
@@ -309,13 +322,13 @@ describe('JobReviewComponent delivery section', () => {
     const root = await render();
     const text = (root.textContent ?? '').replace(/\s+/g, ' ').trim();
 
-    expect(text).toContain('Delivery');
+    expect(text).toContain(en.jobReview.sections.delivery);
     expect(text).toContain('Source repository');
     expect(text).toContain('Branch design/hotel-rheinland-theme');
-    expect(text).toContain('Pull request #1 · Open');
+    expect(text).toContain('Pull request #1 Open');
     expect(text).toContain('Review in session');
-    expect(text).toContain('fresh sandbox');
-    expect(text).toContain('read-only session');
+    // What a review session is and is not, on the button that starts one.
+    expect(root.querySelector('[title*="read-only session"][title*="fresh sandbox"]')).not.toBeNull();
     expect(text).toContain('Job workspace');
     expect(text).not.toContain('Browse workspace in Gitea');
 
@@ -362,7 +375,7 @@ describe('JobReviewComponent delivery section', () => {
     const root = await render(undefined, null);
     const text = (root.textContent ?? '').replace(/\s+/g, ' ').trim();
 
-    expect(text).toContain('Pull request #1 · Status unavailable');
+    expect(text).toContain('Pull request #1 Status unavailable');
     expect(fixture.componentInstance.pullRequest()?.url).toBe(PR_URL);
   });
 
@@ -377,7 +390,7 @@ describe('JobReviewComponent delivery section', () => {
       "Only the job's owner and project editors",
     );
     const text = (root.textContent ?? '').replace(/\s+/g, ' ');
-    expect(text).not.toContain('or continue with feedback');
+    expect(root.querySelector('[data-testid="review-request-changes"]')).toBeNull();
     expect(text).not.toContain('Approve');
   });
 
@@ -413,7 +426,8 @@ describe('JobReviewComponent delivery section', () => {
     });
 
     expect(root.querySelector('[data-testid="review-viewer-hint"]')).toBeNull();
-    expect((root.textContent ?? '').replace(/\s+/g, ' ')).toContain('or continue with feedback');
+    expect(root.querySelector('[data-testid="review-approve"]')).not.toBeNull();
+    expect(root.querySelector('[data-testid="review-request-changes"]')).not.toBeNull();
   });
 
   it('renders blocked/undelivered as distinct from completed or failed', async () => {
@@ -473,7 +487,7 @@ describe('JobReviewComponent delivery section', () => {
         exported_folder_url: 'https://cloud.example/f/1',
       },
     );
-    const section = root.querySelector('.cloud-folder') as HTMLElement;
+    const section = root.querySelector('[data-testid="review-export"]')!.closest('section') as HTMLElement;
     const text = (section.textContent ?? '').replace(/\s+/g, ' ').trim();
     expect(text).toContain("3 file(s) in the job's cloud folder.");
     expect(section.querySelector('[data-outbox-unshared]')?.textContent?.trim()).toBe(
@@ -512,15 +526,121 @@ describe('JobReviewComponent delivery section', () => {
     expect(root.querySelector('[data-no-project-folder-changes]')).toBeNull();
   });
 
-  it('keeps a cancelled VM on the non-review screen without a workspace tooltip', async () => {
+  describe('the result', () => {
+    const lines = (root: HTMLElement) =>
+      Array.from(root.querySelectorAll('[data-testid="result-verdict"] .verdict-line')).map((line) =>
+        (line.textContent ?? '').replace(/\s+/g, ' ').trim(),
+      );
+
+    it('opens on the verdict, never on the number the agent typed', async () => {
+      handedIn = readyFixture as JobResult;
+      frozen = {summary: 'x', confidence: 0.92};
+      const root = await render();
+
+      expect(root.querySelector('.verdict-title')?.textContent?.trim()).toBe(
+        en.jobResult.verdict.waiting.ready,
+      );
+      expect(root.querySelector('[data-testid="result-verdict"]')?.getAttribute('data-state')).toBe('ready');
+      expect(root.textContent).not.toMatch(/92|confidence/i);
+    });
+
+    it('names what is missing and what failed before anything good', async () => {
+      handedIn = problemFixture as JobResult;
+      const root = await render();
+      const [first, second] = lines(root);
+      expect(first).toContain('handoff.md');
+      expect(second).toContain('failed');
+      expect(root.querySelector('.verdict-title')?.textContent?.trim()).toBe(
+        en.jobResult.verdict.waiting.problem,
+      );
+    });
+
+    it('keeps a finished job readable, without the decision', async () => {
+      handedIn = readyFixture as JobResult;
+      const root = await render(undefined, OPEN_STATUS, undefined, {status: 'completed'});
+      expect(root.querySelector('.verdict-title')?.textContent?.trim()).toBe(
+        en.jobResult.verdict.done.ready,
+      );
+      expect(root.querySelector('app-job-result-desk')).not.toBeNull();
+      expect(root.querySelector('.dock')).toBeNull();
+      expect(api['getFrozenJobData']).not.toHaveBeenCalled();
+    });
+
+    it('tells a job that handed in nothing from one whose result failed to load', async () => {
+      let root = await render(undefined, OPEN_STATUS, undefined, {status: 'processing'});
+      expect(root.textContent).toContain(en.jobResult.none.title);
+
+      TestBed.resetTestingModule();
+      root = await render();
+      api['getJobResult'].mockReturnValue(throwError(() => ({status: 503})));
+      fixture.componentInstance.loadResult();
+      fixture.detectChanges();
+      expect(root.textContent).toContain(en.jobResult.failed.title);
+      // The decision does not depend on the page's own read.
+      expect(root.querySelector('[data-testid="review-approve"]')).not.toBeNull();
+    });
+
+    it.each(['phase_boundary', 'vm_upgrade_required'])(
+      'a %s stop is not a result: no approve, no files',
+      async (freezeType) => {
+        handedIn = readyFixture as JobResult;
+        frozen = {freeze_type: freezeType, command: 'sudo true'};
+        const root = await render();
+        expect(root.querySelector('[data-testid="review-approve"]')).toBeNull();
+        expect(root.querySelector('app-job-result-desk')).toBeNull();
+        expect(root.querySelector('[data-testid="result-verdict"]')).toBeNull();
+      },
+    );
+
+    it('says what happened after an approval, and keeps saying it over the reload', async () => {
+      handedIn = readyFixture as JobResult;
+      const root = await render();
+      const decided = vi.fn();
+      fixture.componentInstance.decided.subscribe(decided);
+      api['getJob'].mockReturnValue(of(reviewJob({}, {status: 'completed'})));
+
+      fixture.componentInstance.approveJob();
+      fixture.detectChanges();
+
+      expect(api['approveJob']).toHaveBeenCalledWith(JOB_ID);
+      expect(decided).toHaveBeenCalledWith(JOB_ID);
+      expect(root.querySelector('.message')?.textContent).toContain(en.jobReview.messages.approved);
+      expect(root.querySelector('.message')?.getAttribute('role')).toBe('status');
+    });
+
+    it('sends the feedback and keeps the text when sending fails', async () => {
+      await render();
+      const page = fixture.componentInstance;
+      page.openFeedback();
+      page.feedbackText = '  Use the new logo.  ';
+      api['resumeJob'].mockReturnValue(of(null));
+      page.continueWithFeedback();
+      expect(page.feedbackOpen()).toBe(true);
+      expect(page.feedbackText).toBe('  Use the new logo.  ');
+      expect(page.resultIsError()).toBe(true);
+
+      api['resumeJob'].mockReturnValue(of({status: 'processing'}));
+      page.continueWithFeedback();
+      expect(api['resumeJob']).toHaveBeenLastCalledWith(JOB_ID, 'Use the new logo.');
+      expect(page.feedbackOpen()).toBe(false);
+      expect(page.feedbackText).toBe('');
+    });
+
+    it('reads a job once per selection', async () => {
+      // `loadJob` reads the job it replaces; tracked, every load would start another.
+      await render();
+      expect(api['getJob']).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('shows a cancelled job without a decision', async () => {
     const root = await render(undefined, OPEN_STATUS, {
       requested_backend: 'vm', assigned_backend: 'vm', effective_backend: null,
       state: 'waiting', failure: 'vm_runtime_not_ready',
     }, {status: 'cancelled'});
 
-    expect(root.querySelector('.not-review-state')).not.toBeNull();
-    expect(root.querySelector('.review-content')).toBeNull();
-    expect(root.querySelector('.workspace-contract')).toBeNull();
+    expect(root.querySelector('[data-testid="review-approve"]')).toBeNull();
+    expect(root.querySelector('.dock')).toBeNull();
   });
 
   describe('Open IDE takes the path of the tier the contract assigns', () => {
