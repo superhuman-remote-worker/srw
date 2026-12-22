@@ -504,7 +504,7 @@ class TestRepositoryConnectorEndpoint:
         host_key = generate_ed25519_keypair().public_key.split()
         reached = []
 
-        async def fetch(host, port):
+        async def fetch(host, port, pinned=()):
             reached.append((host, port))
             return " ".join(host_key[:2])
 

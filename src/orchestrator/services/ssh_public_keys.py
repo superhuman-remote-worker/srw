@@ -20,17 +20,12 @@ Policy notes:
 
 from __future__ import annotations
 
-import inspect
 from dataclasses import dataclass
 
 import asyncssh
 from asyncssh.sshsig import import_allowed_signers, validate_sshsig
 
 SIGNATURE_NAMESPACE = "srw-ssh-key-registration"
-
-# asyncssh 2.25.0 gave validate_sshsig() a ``namespace`` argument that defaults to
-# "file" and rejects every other namespace. 2.24.0 has no such argument.
-_VALIDATE_TAKES_NAMESPACE = "namespace" in inspect.signature(validate_sshsig).parameters
 
 MINIMUM_RSA_BITS = 3072
 
@@ -125,12 +120,12 @@ def verify_possession(
     against the rightful owner.
     """
     # asyncssh has no top-level verify()/read_ssh_signature(); SSHSIG lives in
-    # asyncssh.sshsig. Two traps, both verified by probe against 2.24.0:
+    # asyncssh.sshsig. Two traps, both verified by probe against 2.25.0:
     #   * `sig` and `allowed_signers` given as `str` are read as FILE PATHS, so an
     #     inline signature raises FileNotFoundError with the signature in the message.
     #     Pass sig as bytes and build allowed_signers via import_allowed_signers().
-    #   * In 2.24 the namespace is bound only through the allowed_signers
-    #     `namespaces=` option. From 2.25.0 it must be passed as well.
+    #   * validate_sshsig() takes the namespace too, defaulting to "file": left
+    #     out, every valid signature for our namespace is refused.
     principal = "srw"
     try:
         key_fields = " ".join(public_key.split()[:2])
@@ -138,7 +133,8 @@ def verify_possession(
             f'{principal} namespaces="{namespace}" {key_fields}\n'
         )
         sig_bytes = signature.encode() if isinstance(signature, str) else signature
-        binding = {"namespace": namespace} if _VALIDATE_TAKES_NAMESPACE else {}
-        return bool(validate_sshsig(payload, sig_bytes, principal, allowed, **binding))
+        return bool(
+            validate_sshsig(payload, sig_bytes, principal, allowed, namespace=namespace)
+        )
     except Exception:
         return False
