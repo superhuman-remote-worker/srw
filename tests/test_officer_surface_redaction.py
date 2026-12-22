@@ -568,7 +568,8 @@ class TestProducersRedactTheUntrustedPart:
             description="Ship the fix",
         )
         _assert_clean(subject + body)
-        assert "**Confidence:** 90%" in body and "Ship" not in subject
+        assert "Confidence" not in body and "90" not in body
+        assert "Ship" not in subject
 
     @pytest.mark.asyncio
     async def test_a_failed_delivery_is_redacted_in_body_and_payload(self):

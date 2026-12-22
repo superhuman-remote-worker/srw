@@ -99,9 +99,7 @@ async def debug_email_preview(
                 "| --- | --- |\n"
                 "| `pytest tests/test_billing.py` | 42 passed |\n"
                 "| `ruff check` | clean |\n\n"
-                "Full diff: https://git.example/srw/compare/main...ledger\n\n"
-                "---\n\n"
-                "*Confidence: 92%*"
+                "Full diff: https://git.example/srw/compare/main...ledger"
             ),
             job_description="Migrate the billing schema to the new ledger format",
             config_name="developer",
