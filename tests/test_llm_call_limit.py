@@ -16,7 +16,7 @@ import pytest
 import yaml
 
 from agent.graph import llm_call_limit_stop
-from agent.tools.core.job import _final_phase_data, _missing_deliverable_refused
+from agent.tools.core.job import _final_phase_data, _deliverable_problem_refused
 from shared.runtime.core.loader import (
     LimitsConfig,
     load_agent_config,
@@ -39,10 +39,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 @pytest.fixture(autouse=True)
 def _clean_process_caches():
     _final_phase_data.clear()
-    _missing_deliverable_refused.clear()
+    _deliverable_problem_refused.clear()
     yield
     _final_phase_data.clear()
-    _missing_deliverable_refused.clear()
+    _deliverable_problem_refused.clear()
 
 
 def _writes(count: int, prefix: str = "w") -> list:

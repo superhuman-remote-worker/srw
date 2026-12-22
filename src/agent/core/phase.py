@@ -1520,9 +1520,12 @@ def finalize_job(
             # E4: declared evidence entries ride the completion contract to
             # the orchestrator, which resolves and pins them server-side.
             completion_data["evidence"] = final_data["evidence"]
+        if "checks" in final_data:
+            # What the agent says it checked; shown as its own account.
+            completion_data["checks"] = final_data["checks"]
         if "deliverable_warnings" in final_data:
-            # Listed deliverables job_complete accepted with a problem (a job
-            # without todo_complete is not refused over them).
+            # Listed deliverables job_complete accepted with a problem, after
+            # refusing the call once over a missing or empty one.
             completion_data["deliverable_warnings"] = final_data["deliverable_warnings"]
 
         output_path = "output/job_completion.json"
@@ -1616,6 +1619,8 @@ def finalize_job(
         # E4: declared evidence entries ride the freeze to the orchestrator,
         # which resolves and pins them server-side at completion.
         freeze_data["evidence"] = final_data["evidence"]
+    if "checks" in final_data:
+        freeze_data["checks"] = final_data["checks"]
     if "deliverable_warnings" in final_data:
         freeze_data["deliverable_warnings"] = final_data["deliverable_warnings"]
 
