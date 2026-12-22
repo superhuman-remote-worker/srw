@@ -272,7 +272,10 @@ def _format_action_error(
 # with image digests and connectors, model-input hashes, not_recorded).
 # "21": named project officers built from two automations and ordinary
 # Centurion sessions.
-MCP_TOOL_SCHEMA_REVISION = "21"
+# "22": get_job_completion_report leads with the server's verdict and says what
+# became of each deliverable; the evidence tools name the kinds document,
+# recording and file.
+MCP_TOOL_SCHEMA_REVISION = "22"
 _tool_schema_cache: tuple[list[dict[str, Any]], str] | None = None
 
 

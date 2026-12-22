@@ -166,7 +166,10 @@ _READ_CAPABILITIES = (
     _read("get_job_progress", "GET /api/jobs/{job_id}/progress"),
     _read("list_job_evidence", "GET /api/jobs/{job_id}/evidence"),
     _read("read_job_evidence", "GET /api/jobs/{job_id}/evidence/{evidence_id}"),
-    _read("get_job_completion_report", "GET /api/jobs/{job_id}/completion-report"),
+    _read(
+        "get_job_completion_report",
+        "GET /api/jobs/{job_id}/result + /completion-report",
+    ),
     _read("get_job_run_record", "GET /api/jobs/{job_id}/run-record"),
     _read("get_job_stats", "GET /api/stats/jobs"),
     _read("get_agent_stats", "GET /api/stats/agents", authorization=_ADMIN_AUTH),

@@ -1707,6 +1707,21 @@ class AsyncCockpitClient:
         return resp.json()
 
     @_create_retry_decorator()
+    async def get_job_result(self, job_id: str) -> dict[str, Any]:
+        """Get what a job handed in, as the server found it.
+
+        Args:
+            job_id: Job UUID
+
+        Returns:
+            Dict with the verdict and its reasons, deliverables, evidence, the
+            agent's checks, and the reviewer's open findings
+        """
+        resp = await self._client.get(f"/api/jobs/{job_id}/result")
+        resp.raise_for_status()
+        return resp.json()
+
+    @_create_retry_decorator()
     async def get_job_completion_report(self, job_id: str) -> dict[str, Any]:
         """Get the server-recorded completion report for a job.
 
