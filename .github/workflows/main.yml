@@ -422,6 +422,17 @@ jobs:
           --ignore-vuln PYSEC-2026-4405
           --ignore-vuln PYSEC-2026-4406
           --ignore-vuln CVE-2026-137940
+      - name: Audit the dependency locks the images install
+        # The step above resolves the requirement files anew, so it only ever sees
+        # the newest releases; the orchestrator, VM controller and voice gateway
+        # images install requirements/locks/. The ignores are explained above.
+        run: >-
+          python scripts/audit_dependency_locks.py
+          --ignore-vuln PYSEC-2026-4403
+          --ignore-vuln PYSEC-2026-4404
+          --ignore-vuln PYSEC-2026-4405
+          --ignore-vuln PYSEC-2026-4406
+          --ignore-vuln CVE-2026-137940
       - name: Audit npm dependencies
         working-directory: cockpit
         # lodash-es 4.17.23 is the latest release; no fix available.
