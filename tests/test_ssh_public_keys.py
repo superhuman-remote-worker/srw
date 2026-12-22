@@ -166,3 +166,21 @@ def test_verify_possession_rejects_other_key(tmp_path):
         )
         is False
     )
+
+
+@pytest.mark.parametrize("signed_for", ["file", "git"])
+def test_verify_possession_rejects_another_namespace(tmp_path, signed_for):
+    """A signature made for something else (a git commit, a file) is no proof."""
+    path = _keygen(tmp_path, "ed25519")
+    payload = b"srw-challenge-abc123"
+    signature = subprocess.run(
+        ["ssh-keygen", "-Y", "sign", "-f", str(path), "-n", signed_for],
+        input=payload,
+        check=True,
+        capture_output=True,
+    ).stdout.decode()
+    public_key = (path.with_suffix(".pub")).read_text()
+    assert verify_possession(public_key, signed_for, payload, signature) is True
+    assert (
+        verify_possession(public_key, SIGNATURE_NAMESPACE, payload, signature) is False
+    )
