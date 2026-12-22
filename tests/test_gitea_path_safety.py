@@ -258,6 +258,56 @@ class TestEncodedUrlOnTheWire:
         assert seen[0].url.query == b""
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("size", "sent", "expected", "requests"),
+        [
+            (12_000_000, 12_000_000, True, 2),
+            # A body cut short is a failed read, not a shorter file.
+            (12_000_000, 11_000_000, False, 2),
+            (gitea_mod.MAX_FILE_READ_BYTES + 1, 0, False, 1),
+        ],
+    )
+    async def test_a_file_above_the_api_limit_is_read_raw(
+        self, size, sent, expected, requests
+    ):
+        """Gitea answers 200 with empty content above its blob limit; that used
+        to come back as an empty file, and callers wrote empty files."""
+        seen: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            if "/raw/" in request.url.path:
+                return httpx.Response(200, content=b"x" * sent)
+            return httpx.Response(
+                200, json={"type": "file", "size": size, "content": ""}
+            )
+
+        gc, _ = _client()
+        gc._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+        data = await gc.get_file_bytes(REPO, "out/a b.webm", ref="abc")
+
+        assert data == (b"x" * size if expected else None)
+        assert len(seen) == requests
+        if requests == 2:
+            assert _wire_path(seen[1]) == (
+                b"/api/v1/repos/srw/job-1/raw/out/a%20b.webm"
+            )
+            assert seen[1].url.query == b"ref=abc"
+
+    @pytest.mark.asyncio
+    async def test_an_empty_file_is_still_an_empty_file(self):
+        gc, _ = _client()
+        gc._client = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _: httpx.Response(
+                    200, json={"type": "file", "size": 0, "content": ""}
+                )
+            )
+        )
+        assert await gc.get_file_bytes(REPO, "empty.txt") == b""
+
+    @pytest.mark.asyncio
     async def test_ref_query_param_is_separate_from_the_path(self):
         gc, seen = _client()
         await gc.get_file_content(REPO, "docs/sub dir/x.md", ref="job/abc")

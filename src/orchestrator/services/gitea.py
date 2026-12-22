@@ -30,6 +30,10 @@ from shared.repo_path_safety import REPO_NAME_RE, check_repo_path_shape
 
 logger = logging.getLogger(__name__)
 
+#: The largest file ``get_file_bytes`` holds in memory. Above it the read fails,
+#: which every caller reports, instead of taking the orchestrator down.
+MAX_FILE_READ_BYTES = 128 * 1024 * 1024
+
 
 class GiteaPathError(ValueError):
     """A caller-shaped repository path, git ref, or name refused at the sink.
@@ -1547,6 +1551,11 @@ class GiteaClient:
                 # Gitea leaves the content out of a file above its API limit
                 # (DEFAULT_MAX_BLOB_SIZE, 10 MB) and still answers 200. Taken
                 # at its word, a 12 MB recording read as an empty file.
+                if size > MAX_FILE_READ_BYTES:
+                    logger.warning(
+                        "Refused to read a %d byte repository file into memory", size
+                    )
+                    return None
                 url = self._repo_api_url(repo_name, "raw", encode_repo_path(file_path))
                 raw = await client.get(url, params=params)
                 if raw.status_code != 200 or len(raw.content) != size:
