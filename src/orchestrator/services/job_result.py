@@ -31,7 +31,7 @@ import math
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from orchestrator.services import job_evidence
@@ -384,15 +384,18 @@ def _prose(value: Any, limit: int = _TEXT_CHARS) -> str | None:
 
 
 def _iso_time(*candidates: Any) -> str | None:
+    """The first usable time. The agent's clock runs in UTC but writes no
+    offset, and a browser would read such a time as its own local one."""
     for value in candidates:
-        if isinstance(value, datetime):
-            return value.isoformat()
         if isinstance(value, str):
             try:
-                datetime.fromisoformat(value)
+                value = datetime.fromisoformat(value)
             except ValueError:
                 continue
-            return value
+        if isinstance(value, datetime):
+            if value.tzinfo is None:
+                value = value.replace(tzinfo=UTC)
+            return value.isoformat()
     return None
 
 

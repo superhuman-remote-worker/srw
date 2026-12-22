@@ -360,7 +360,10 @@ class TestWhereTheClaimLives:
     async def test_a_job_that_was_sent_back_keeps_its_last_result(self):
         forge = FakeForge(dict(REPORT))
         job = job_row(None, status="processing", context={"last_freeze_data": CLAIM})
-        assert (await result(job, forge))["summary"] == "done"
+        answer = await result(job, forge)
+        assert answer["summary"] == "done"
+        # The agent writes UTC without saying so.
+        assert answer["recorded_at"] == "2026-12-22T14:09:58+00:00"
 
     @pytest.mark.asyncio
     async def test_a_job_approved_before_reports_were_recorded(self):
