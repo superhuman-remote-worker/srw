@@ -405,9 +405,11 @@ def _is_completion(payload: dict[str, Any] | None) -> bool:
     """A job_complete payload, as opposed to a phase-boundary or VM pause."""
     if not payload:
         return False
-    if payload.get("freeze_type") not in (None, "job_complete"):
-        return False
-    return bool(payload.get("summary") or payload.get("deliverables"))
+    if payload.get("freeze_type") is not None:
+        return payload["freeze_type"] == "job_complete"
+    return payload.get("status") == "job_completed" or bool(
+        payload.get("summary") or payload.get("deliverables")
+    )
 
 
 def _recorded_report(manifest: dict[str, Any] | None) -> dict[str, Any] | None:

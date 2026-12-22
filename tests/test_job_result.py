@@ -309,6 +309,8 @@ class TestWhereTheClaimLives:
         for freeze in (
             None,
             {"freeze_type": "phase_boundary", "summary": "phase 1"},
+            {"freeze_type": "verdict", "status": "completed", "verdict": "approved"},
+            {},
             {"freeze_type": "vm_upgrade_required", "command": "sudo x"},
         ):
             assert await result(job_row(freeze), forge) is None
@@ -324,6 +326,17 @@ class TestWhereTheClaimLives:
         answer = await result(job, forge)
 
         assert answer["verdict"] == {"state": "ready", "reasons": []}
+
+    @pytest.mark.asyncio
+    async def test_a_claim_that_says_nothing_is_still_a_claim(self):
+        """An empty hand-in has to be seen, not answered with "no result"."""
+        forge = FakeForge({})
+        job = await completed_job({"freeze_type": "job_complete"}, forge)
+
+        answer = await result(job, forge)
+
+        assert answer["summary"] is None
+        assert codes(answer["verdict"]) == ["nothing_to_check"]
 
     @pytest.mark.asyncio
     async def test_the_approved_round_wins_over_the_round_before(self):
