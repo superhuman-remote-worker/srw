@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import time
 
 import pytest
 from PIL import Image
@@ -53,6 +54,16 @@ def picture(kind: str, frames: int = 1) -> bytes:
         ("a.json", b"{}", "application/json", "text"),
         ("a.svg", SVG, "image/svg+xml", None),
         ("a.txt", b'<?xml version="1.0"?>\n<!-- x -->\n' + SVG, "image/svg+xml", None),
+        (
+            "a.txt",
+            b'\xef\xbb\xbf<?xml version="1.0" encoding="UTF-8"?>\n'
+            b"<!-- Made - with -- a <tool> -->\n<!---->\n"
+            b'<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "svg11.dtd">\n' + SVG,
+            "image/svg+xml",
+            None,
+        ),
+        ("a.html", b"<!-- 1 -->\n" * 9 + SVG, "image/svg+xml", None),
+        ("a.txt", b"<!--" + b"licence " * 300 + b"-->" + SVG, "image/svg+xml", None),
         ("a.log", b"\x1b[32mok\x1b[0m\n", "text/plain", "text"),
     ],
 )
@@ -133,3 +144,32 @@ def test_what_can_be_read_as_text():
     assert not is_text_media("application/pdf")
     assert not is_text_media(None)
     assert preview_for("text/plain; charset=utf-8") == "text"
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        b"<!---->",
+        b"<!-->",
+        b"<!-- --> ",
+        b"<!-- a -->\n",
+        b"<!--",
+        b"-->",
+        b"<!-",
+        b" ",
+        b"<?xml ",
+        b"<?xml?>",
+        b"<!DOCTYPE svg ",
+        b"<!DOCTYPE svg><!---->",
+        b"<!doctype  ",
+    ],
+)
+@pytest.mark.parametrize("start", [b"", b"<?xml?>", b"<!--", b"<!doctype"])
+def test_no_text_makes_the_detection_slow(start, unit):
+    """The detection runs on the event loop. Empty comments used to be read in
+    every possible split: 840 bytes took most of a second, 2 KB over 20."""
+    for size in (840, 4096, 64 * 1024):
+        data = (start + unit * (size // len(unit) + 1))[:size]
+        began = time.perf_counter()
+        detect_media(data, "notes")
+        assert time.perf_counter() - began < 0.25, size

@@ -125,8 +125,13 @@ _OFFICE_TYPES = frozenset(
 #: Bytes that occur in text: the printable range plus tab, the line breaks,
 #: and the bell, backspace and escape of a captured terminal.
 _TEXT_BYTES = bytes({7, 8, 9, 10, 11, 12, 13, 27} | set(range(0x20, 0x100)))
+#: Runs on the first :data:`_HEAD_CHARS` only. A comment stops at its first
+#: ``-->``: when it could also run over the next ones, a file of empty comments
+#: was tried in every split and held the event loop for a minute.
+_HEAD_CHARS = 4096
 _SVG_START = re.compile(
-    r"\s{0,256}(?:<\?xml[^>]{0,512}>\s{0,256})?(?:<!--.{0,1024}?-->\s{0,256}){0,4}"
+    r"\s{0,256}(?:<\?xml[^>]{0,512}>\s{0,256})?"
+    r"(?:<!--(?:(?!-->).)*-->\s{0,256})*"
     r"(?:<!DOCTYPE\s+svg[^>]{0,512}>\s{0,256})?<svg[\s>]",
     re.IGNORECASE | re.DOTALL,
 )
@@ -298,7 +303,7 @@ def detect_media(
     if decoded is None:
         return DetectedMedia(OCTET_STREAM)
     text, charset = decoded
-    head = text[:4096]
+    head = text[:_HEAD_CHARS]
     if named == SVG or _SVG_START.match(head):
         return DetectedMedia(SVG, charset=charset)
     if named is not None and preview_for(named) in ("markdown", "html", "text"):
