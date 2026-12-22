@@ -155,6 +155,10 @@ class TestWrongShapesAreRepaired:
                 [{"title": "Build", "status": True}],
                 [{"title": "Build", "status": "passed"}],
             ),
+            (
+                [{"title": "Build", "status": "Failure"}],
+                [{"title": "Build", "status": "failed"}],
+            ),
             # Neither may turn into a claim that it passed.
             ([{"title": "Build"}], [{"title": "Build", "status": "not_checked"}]),
             (

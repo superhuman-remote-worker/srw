@@ -29,16 +29,6 @@ TITLE_CHARS = 200
 DETAIL_CHARS = 1000
 PATH_CHARS = 512
 
-_STATUS_WORDS = {
-    "passed": "passed",
-    "pass": "passed",
-    "ok": "passed",
-    "true": "passed",
-    "failed": "failed",
-    "fail": "failed",
-    "false": "failed",
-}
-
 
 class CheckItem(TypedDict):
     title: Annotated[str, Field(description="What was checked, in a few words")]
@@ -93,6 +83,17 @@ def _path(value: Any) -> str:
     return path if len(path) <= PATH_CHARS else ""
 
 
+def _status(value: Any) -> str:
+    """A failure written another way ("failure", ``False``) stays a failure;
+    a word that says neither claims nothing."""
+    word = str(value).strip().lower()
+    if word.startswith("pass") or word in ("ok", "true"):
+        return "passed"
+    if word.startswith("fail") or word == "false":
+        return "failed"
+    return "not_checked"
+
+
 def normalize_checks(value: Any) -> List[Dict[str, Any]]:
     """``checks`` as the model wrote it, brought into :class:`CheckItem` shape."""
     checks: List[Dict[str, Any]] = []
@@ -108,9 +109,7 @@ def normalize_checks(value: Any) -> List[Dict[str, Any]]:
             detail = detail or title
         check: Dict[str, Any] = {
             "title": _text(title or detail, TITLE_CHARS),
-            "status": _STATUS_WORDS.get(
-                str(entry.get("status")).strip().lower(), "not_checked"
-            ),
+            "status": _status(entry.get("status")),
         }
         if detail:
             check["detail"] = detail
