@@ -132,6 +132,7 @@ test('a second round shows its own files, not the ones kept from the first', asy
   await page.locator('.feedback textarea').fill('Shorter, please.');
   await page.locator('.feedback').getByRole('button', {name: 'Send to the agent'}).click();
   await expect(page.locator('.sent')).toHaveText('Shorter, please.');
+  await expect(page.locator('.verdict-title')).toContainText('Sent back');
 
   await page.request.post('/__e2e/next-round', {data: {job: JOB.report, files: {dl_report: 'notes.md'}}});
   await page.getByRole('button', {name: 'Refresh'}).click();

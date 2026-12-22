@@ -161,7 +161,7 @@ describe('every sentence the page can say exists in both languages', () => {
     'fact.checksPassed_other', 'fact.checksSkipped_one',
     'fact.checksSkipped_other', 'fact.reviewClean', 'fact.noChecks', 'fact.citationsSome',
     'fact.pullRequest', 'none.title', 'none.titleEnded', 'none.text', 'none.textEnded',
-    'failed.stale', 'viewer.damaged',
+    'failed.stale', 'viewer.damaged', 'verdict.sentBack',
     'reason.review_returned',
     ...['missing', 'empty', 'elsewhere', 'unchecked', 'unreadable'].map((s) => `state.${s}`),
     ...[

@@ -4681,6 +4681,7 @@
         "problem": "Done, but something is missing or failed"
       },
       "working": "Previous result. The agent has not handed in a new one yet.",
+      "sentBack": "Sent back. Below is the result so far.",
       "checking": "A second agent is checking this result",
       "stopped": "The job stopped. This is what it handed in."
     },

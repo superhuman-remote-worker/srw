@@ -869,7 +869,9 @@ export class JobReviewComponent {
   /** A result with something missing or failed: sending it back is the plain next step. */
   readonly advisesChanges = computed(() => this.handedIn()?.verdict.state === 'problem');
   readonly verdictTitle = computed(() =>
-    verdictTitleKey(this.phase(), this.handedIn()?.verdict.state ?? 'look'),
+    this.phase() === 'working' && this.sentFeedback()
+      ? 'jobResult.verdict.sentBack'
+      : verdictTitleKey(this.phase(), this.handedIn()?.verdict.state ?? 'look'),
   );
   readonly verdictIcon = computed(() => {
     if (this.underway()) return 'hourglass_empty';

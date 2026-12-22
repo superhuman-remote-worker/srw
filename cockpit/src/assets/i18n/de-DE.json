@@ -4681,6 +4681,7 @@
         "problem": "Fertig, aber etwas fehlt oder ist fehlgeschlagen"
       },
       "working": "Bisheriges Ergebnis. Der Agent hat noch kein neues abgegeben.",
+      "sentBack": "Zurückgegeben. Unten sehen Sie das bisherige Ergebnis.",
       "checking": "Ein zweiter Agent prüft dieses Ergebnis",
       "stopped": "Der Job wurde beendet. Das hat er abgegeben."
     },

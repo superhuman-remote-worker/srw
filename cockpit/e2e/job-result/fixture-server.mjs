@@ -213,10 +213,9 @@ async function answerApi(req, res, method, pathname, query) {
     ],
     '/api/stats/jobs': {
       total_jobs: state.jobs.length,
-      ...Object.fromEntries(
-        ['created', 'pending', 'processing', 'completed', 'failed', 'cancelled', 'pending_review'].map(
-          (status) => [status, state.jobs.filter(({job}) => job.status === status).length],
-        ),
+      by_status: state.jobs.reduce(
+        (counts, {job}) => ({...counts, [job.status]: (counts[job.status] ?? 0) + 1}),
+        {},
       ),
     },
     '/api/experts': [],
