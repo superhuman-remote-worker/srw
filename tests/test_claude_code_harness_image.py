@@ -57,7 +57,7 @@ def test_harness_package_declares_itself_without_dependencies():
 def test_requirements_pin_the_sdk_and_asyncssh():
     lines = (ROOT / "harnesses/claude-code/requirements.txt").read_text().split()
     assert "claude-agent-sdk==0.2.174" in lines
-    assert "asyncssh==2.24.0" in lines
+    assert "asyncssh==2.25.0" in lines
     assert all("==" in line for line in lines if line and not line.startswith("#"))
 
 
