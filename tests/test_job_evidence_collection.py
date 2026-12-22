@@ -40,6 +40,14 @@ CLAIM = {
 }
 
 
+TOKEN = "ghp_" + "a1B2" * 9
+KEY = (
+    "-----BEGIN PRIVATE KEY-----\n"
+    + "\n".join("QUJD" * 16 for _ in range(20))
+    + "\n-----END PRIVATE KEY-----\n"
+)
+
+
 def worker_entries(job):
     return [
         entry
@@ -366,18 +374,12 @@ class TestReading:
 
 
 class TestSanitizingWholeFiles:
-    KEY = (
-        "-----BEGIN PRIVATE KEY-----\n"
-        + "\n".join("QUJD" * 16 for _ in range(20))
-        + "\n-----END PRIVATE KEY-----\n"
-    )
-
     @pytest.mark.asyncio
     @pytest.mark.parametrize("shift", range(0, 1600, 97))
     async def test_a_key_across_a_cut_is_still_one_redaction(self, shift, monkeypatch):
         """The file goes through in pieces; no piece may start inside a key."""
         monkeypatch.setattr(job_evidence, "_SANITIZE_CHUNK_CHARS", 3000)
-        text = "log line\n" * ((1500 + shift) // 9) + self.KEY + "log line\n" * 900
+        text = "log line\n" * ((1500 + shift) // 9) + KEY + "log line\n" * 900
 
         clean = await sanitize_file_text(text)
 
@@ -393,6 +395,35 @@ class TestSanitizingWholeFiles:
 
         assert "hunter2" not in clean.text
         assert clean == sanitize(text)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("filler", "secret"),
+        [
+            ("word ", TOKEN),
+            ("word ", f"password: {TOKEN}"),
+            ("word ", f"Authorization: Bearer {TOKEN}"),
+            ("word ", "https://bot:hunter2hunter2@git.example/x"),
+            ("a=1&", f"token={TOKEN}"),
+            ("a;", TOKEN),
+            ("word ", "password=" + "a1/" * 1000),
+            # A key as one line, its line breaks escaped, as in a JSON file.
+            ("word ", KEY.strip().replace("\n", "\\n")),
+        ],
+    )
+    async def test_a_long_line_without_a_comma_is_not_cut_in_a_secret(
+        self, filler, secret, monkeypatch
+    ):
+        chunk = 8192
+        monkeypatch.setattr(job_evidence, "_SANITIZE_CHUNK_CHARS", chunk)
+        for into in range(1, len(secret) + 2, max(1, len(secret) // 12)):
+            before = (filler * chunk)[: chunk - into - 1]
+            # The filler may stop in a word: a secret starts after a gap.
+            text = f"{before}{filler[-1]}{secret}{filler[-1]}{filler * 4000}"
+
+            clean = await sanitize_file_text(text)
+
+            assert clean == sanitize(text), into
 
     @pytest.mark.asyncio
     async def test_nothing_is_lost_without_a_place_to_cut(self, monkeypatch):

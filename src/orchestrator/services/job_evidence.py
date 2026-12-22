@@ -39,9 +39,10 @@ import json
 import logging
 import re
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, TypeVar
 
 from orchestrator.services.deliverable_gate import (
     _resolve_repo_ref,
@@ -59,9 +60,11 @@ from orchestrator.services.media_detection import (
     preview_for,
     still_image,
 )
-from shared.content_redaction import Redaction, sanitize
+from shared.content_redaction import Redaction, sanitize, sanitize_text
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 CONTEXT_KEY = "evidence_manifest"
 
@@ -209,6 +212,15 @@ def _canonical(path: str) -> str:
     return path.removeprefix("repo/")
 
 
+def within_cap(items: list[_T], cap: int, rank: Callable[[_T], int]) -> list[_T]:
+    """At most ``cap`` items in their own order. When there are more, a low
+    ``rank`` stays before a high one: a cap may not hide what is wrong."""
+    if len(items) <= cap:
+        return items
+    ranked = sorted(range(len(items)), key=lambda i: rank(items[i]))
+    return [items[i] for i in sorted(ranked[:cap])]
+
+
 def _check_status(raw: Any) -> str:
     """A status outside the vocabulary claims nothing, but a failure written
     another way ("fail", "failure") must not be read as "not checked"."""
@@ -224,15 +236,16 @@ def declared_checks(payload: dict[str, Any] | None) -> list[dict[str, Any]]:
     """What the worker says it checked, bounded: title, status, detail and the
     canonical paths of the files it names as evidence."""
     raw = (payload or {}).get("checks")
+    named = [
+        (title, _check_status(item.get("status")), item)
+        for item in (raw if isinstance(raw, list) else [])
+        if isinstance(item, dict)
+        and (title := " ".join(str(item.get("title") or "").split()))
+    ]
     checks: list[dict[str, Any]] = []
-    for item in raw if isinstance(raw, list) else []:
-        if len(checks) == MAX_CHECKS:
-            break
-        if not isinstance(item, dict):
-            continue
-        title = " ".join(str(item.get("title") or "").split())
-        if not title:
-            continue
+    for title, status, item in within_cap(
+        named, MAX_CHECKS, lambda check: check[1] != "failed"
+    ):
         files = item.get("evidence")
         if isinstance(files, str):
             files = [files]
@@ -243,9 +256,11 @@ def declared_checks(payload: dict[str, Any] | None) -> list[dict[str, Any]]:
         ]
         checks.append(
             {
-                "title": title[:CHECK_TITLE_CHARS],
-                "status": _check_status(item.get("status")),
-                "detail": str(item.get("detail") or "").strip()[:CHECK_DETAIL_CHARS]
+                "title": sanitize_text(title, limit=CHECK_TITLE_CHARS),
+                "status": status,
+                "detail": sanitize_text(
+                    str(item.get("detail") or "").strip(), limit=CHECK_DETAIL_CHARS
+                )
                 or None,
                 "evidence": list(dict.fromkeys(paths))[:MAX_CHECK_FILES],
             }
@@ -287,16 +302,32 @@ def delivery_unproven(job: dict[str, Any], payload: dict[str, Any]) -> bool:
     return bool(payload.get("delivery_failed")) or _seal_names_no_revision(job, payload)
 
 
+def is_completion(payload: dict[str, Any] | None) -> bool:
+    """A job_complete payload, as opposed to a phase-boundary or VM pause."""
+    if not payload:
+        return False
+    if payload.get("freeze_type") is not None:
+        return payload["freeze_type"] == "job_complete"
+    return payload.get("status") == "job_completed" or bool(
+        payload.get("summary") or payload.get("deliverables")
+    )
+
+
 def _completion_report_payload(
     result: dict[str, Any], job: dict[str, Any], entries: list[dict[str, Any]]
 ) -> dict[str, Any] | None:
     """The worker's completion claim (summary/deliverables/confidence/notes/citations).
 
     Approval clears ``freeze_data``, so whatever a finished job's result page
-    needs from the claim has to be in here.
+    needs from the claim has to be in here. An empty claim is recorded too:
+    without it, the approved round would show the claim of the round before.
     """
     for candidate in _payloads(result, job):
-        if candidate.get("summary") or candidate.get("deliverables"):
+        if (
+            candidate.get("summary")
+            or candidate.get("deliverables")
+            or is_completion(candidate)
+        ):
             report = {
                 "summary": candidate.get("summary"),
                 "deliverables": candidate.get("deliverables") or [],
@@ -415,7 +446,7 @@ def _natural_order(path: str) -> list[Any]:
 
 def _label_from_name(path: str) -> str:
     """``evidence/dark-mode_1440.png`` reads "Dark mode 1440"."""
-    name = path.rsplit("/", 1)[-1]
+    name = sanitize_text(path.rsplit("/", 1)[-1])
     words = " ".join(re.split(r"[-_\s]+", name.rsplit(".", 1)[0])).strip() or name
     return (words[:1].upper() + words[1:])[:200]
 
@@ -473,7 +504,7 @@ def _candidates(
         add(
             _Candidate(
                 kind=str(item.get("kind") or "").strip(),
-                label=str(item.get("label") or "").strip()[:200],
+                label=sanitize_text(str(item.get("label") or "").strip(), limit=200),
                 source=_declared_source(item),
                 origin="declared",
             )
@@ -1026,11 +1057,25 @@ _SANITIZE_CHUNK_CHARS = 256 * 1024
 _KEY_BLOCK_CHARS = 70_000
 
 
+#: Longer than any other secret the sanitizer matches in practice.
+_SECRET_CHARS = 5_000
+_GAP = re.compile(r"[^\w.\-]")
+
+
+def _cuts_a_secret(text: str, cut: int) -> bool:
+    """Whether the two sides, taken apart, are redacted differently."""
+    left = text[max(0, cut - _SECRET_CHARS) : cut]
+    right = text[cut : cut + _SECRET_CHARS]
+    return sanitize_text(left + right) != sanitize_text(left) + sanitize_text(right)
+
+
 def _chunk_end(text: str, start: int) -> int:
     """Where a piece may end without cutting a secret in two.
 
     No secret shape spans a line break except a private-key block, and none
-    contains a comma; the comma serves files that are one long line.
+    contains a comma; the comma serves files that are one long line. A line
+    without one is cut at a gap where the sanitizer finds the same on both
+    sides as across it.
     """
     end = start + _SANITIZE_CHUNK_CHARS
     if end >= len(text):
@@ -1039,7 +1084,12 @@ def _chunk_end(text: str, start: int) -> int:
     if cut <= start:
         cut = text.rfind(",", start, end) + 1
     if cut <= start:
-        return end
+        near = max(start, end - _SECRET_CHARS)
+        gaps = [near + gap.end() for gap in _GAP.finditer(text[near:end])]
+        # Spaces first: a long value can hold hundreds of other gaps.
+        spaces = [gap for gap in gaps if text[gap - 1].isspace()]
+        tries = [*reversed(spaces[-16:]), *reversed(gaps[-16:])]
+        cut = next((gap for gap in tries if not _cuts_a_secret(text, gap)), end)
     opening = text.rfind("-----BEGIN ", start, cut)
     if (
         opening > start
@@ -1181,6 +1231,7 @@ __all__ = [
     "delivery_unproven",
     "evidence_text",
     "find_entry",
+    "is_completion",
     "link_checks",
     "load_evidence_bytes",
     "parse_manifest",
@@ -1188,4 +1239,5 @@ __all__ = [
     "public_manifest",
     "read_evidence_entry",
     "sanitize_file_text",
+    "within_cap",
 ]

@@ -66,6 +66,8 @@ class FakeForge:
         self.listings: list[str] = []
         self.listing_fails = False
         self.json_files: dict[str, dict[str, Any]] = {}
+        #: Paths that are symbolic links; their "content" is the target.
+        self.links: set[str] = set()
 
     async def get_branch_head_sha(self, repo, branch, *, redact_coordinates=False):
         return self.head
@@ -87,7 +89,7 @@ class FakeForge:
             {
                 "path": path,
                 "type": "blob",
-                "mode": "100644",
+                "mode": "120000" if path in self.links else "100644",
                 "size": len(data),
                 "sha": hashlib.sha1(data).hexdigest(),
             }

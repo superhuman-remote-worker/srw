@@ -5,6 +5,7 @@ the bytes behind an ID (knowledge-base/knowledge/features/job_result_page.md).
 from __future__ import annotations
 
 import itertools
+import time
 
 import pytest
 
@@ -193,6 +194,13 @@ TREE = RepositoryTree(
         {"path": "repo/docs/guide.md", "type": "blob", "size": 7},
         {"path": "output/huge.mp4", "type": "blob", "size": 26 * 1024 * 1024},
         {"path": "output/long.log", "type": "blob", "size": 3 * 1024 * 1024},
+        {"path": "output/link.md", "type": "blob", "mode": "120000", "size": 9},
+        {"path": "output/links/a", "type": "blob", "mode": "120000", "size": 9},
+        {"path": "output/mixed/a", "type": "blob", "mode": "120000", "size": 9},
+        {"path": "output/mixed/b", "type": "blob", "mode": "100644", "size": 9},
+        # Next to "output/site" in the order of the names, and not in it.
+        {"path": "output/site-old/x", "type": "blob", "size": 100},
+        {"path": "output/site.zip", "type": "blob", "size": 100},
     ]
 )
 
@@ -234,8 +242,16 @@ class TestDeliverables:
             ),
             ("output/kept", {"type": "folder", "status": "empty", "file_count": 0}),
             ("docs/guide.md", {"status": "found", "byte_size": 7}),
-            ("output/huge.mp4", {"status": "found", "preview": None}),
-            ("output/long.log", {"status": "found", "preview": None}),
+            # Found, but no larger than this is served: the page must not offer it.
+            (
+                "output/huge.mp4",
+                {"status": "found", "reason": "too_large", "preview": None},
+            ),
+            ("output/long.log", {"status": "found", "reason": None, "preview": None}),
+            # A link's content is a path of the worker's choosing.
+            ("output/link.md", {"status": "missing", "byte_size": None}),
+            ("output/links", {"type": "file", "status": "missing"}),
+            ("output/mixed", {"type": "folder", "status": "found", "file_count": 1}),
             (
                 "repos/shop/src/app.py",
                 {
@@ -291,6 +307,19 @@ class TestDeliverables:
             ("output/a.md", "output/a.md", True),
             ("output/b.md", "output/b.md", True),
         ]
+
+    def test_a_large_repository_does_not_slow_the_lookup_down(self):
+        listing = [
+            {"path": f"node_modules/p{i % 500}/f{i}.js", "type": "blob", "size": 1}
+            for i in range(100_000)
+        ]
+        tree = RepositoryTree(listing)
+        began = time.perf_counter()
+        items = [described(f"output/missing{i}.md", tree) for i in range(200)]
+        # Scanning every file for every item took over two seconds.
+        assert time.perf_counter() - began < 0.5
+        assert {item["status"] for item in items} == {"missing"}
+        assert described("node_modules/p1", tree)["file_count"] == 200
 
     def test_the_id_is_the_one_in_the_contract(self):
         import hashlib
@@ -357,6 +386,34 @@ class TestWhereTheClaimLives:
         assert answer["verdict"]["state"] == "ready"
 
     @pytest.mark.asyncio
+    async def test_a_second_round_that_says_nothing_replaces_the_first(self):
+        """Only a failed check: that is what was approved, not round 1."""
+        forge = FakeForge(dict(REPORT))
+        job = await completed_job(
+            {
+                "freeze_type": "job_complete",
+                "head_commit": HEAD,
+                "summary": "",
+                "deliverables": [],
+                "checks": [{"title": "build", "status": "failed"}],
+            },
+            forge,
+            context={"last_freeze_data": CLAIM},
+        )
+
+        for row in (job, approved(job)):
+            answer = await result(row, forge)
+            assert answer["summary"] is None
+            assert codes(answer["verdict"]) == ["check_failed"]
+
+    @pytest.mark.asyncio
+    async def test_an_empty_claim_survives_its_approval(self):
+        forge = FakeForge({})
+        job = await completed_job({"freeze_type": "job_complete"}, forge)
+        answer = await result(approved(job), forge)
+        assert codes(answer["verdict"]) == ["nothing_to_check"]
+
+    @pytest.mark.asyncio
     async def test_a_job_that_was_sent_back_keeps_its_last_result(self):
         forge = FakeForge(dict(REPORT))
         job = job_row(None, status="processing", context={"last_freeze_data": CLAIM})
@@ -364,6 +421,7 @@ class TestWhereTheClaimLives:
         assert answer["summary"] == "done"
         # The agent writes UTC without saying so.
         assert answer["recorded_at"] == "2026-12-22T14:09:58+00:00"
+        assert answer["job_status"] == "processing"
 
     @pytest.mark.asyncio
     async def test_a_job_approved_before_reports_were_recorded(self):
@@ -449,6 +507,62 @@ class TestReadingTheRepository:
             assert codes(answer["verdict"]) == ["deliverable_unchecked"]
 
 
+class TestMoreThanFits:
+    """A cap may shorten the list; it may not hide what is wrong."""
+
+    @pytest.mark.asyncio
+    async def test_a_required_file_that_is_missing_is_shown(self):
+        files = {f"output/f{i}.md": b"x" for i in range(200)}
+        forge = FakeForge(files)
+        job = await completed_job(
+            {**CLAIM, "deliverables": list(files)},
+            forge,
+            context={"required_deliverables": ["output/final.pdf"]},
+        )
+
+        answer = await result(job, forge)
+
+        assert answer["verdict"] == {
+            "state": "problem",
+            "reasons": [{"code": "deliverable_missing", "count": 1}],
+        }
+        shown = [item["path"] for item in answer["deliverables"]]
+        assert shown == [*list(files)[:199], "output/final.pdf"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("wrong", ["missing", "empty"])
+    async def test_every_named_file_counts_in_the_verdict(self, wrong):
+        named = [f"output/f{i}.md" for i in range(450)]
+        bad = named[220:]
+        files = {path: b"x" for path in named if path not in bad}
+        if wrong == "empty":
+            files.update(dict.fromkeys(bad, b""))
+        forge = FakeForge(files)
+        job = await completed_job({**CLAIM, "deliverables": named}, forge)
+
+        answer = await result(job, forge)
+
+        assert answer["verdict"]["reasons"] == [
+            {"code": f"deliverable_{wrong}", "count": 230}
+        ]
+        assert [item["path"] for item in answer["deliverables"]] == bad[:200]
+
+    @pytest.mark.asyncio
+    async def test_a_failed_check_is_shown(self):
+        checks = [{"title": f"c{i}", "status": "passed"} for i in range(50)]
+        checks[45] = {"title": "payment", "status": "failed"}
+        forge = FakeForge(dict(REPORT))
+        job = await completed_job({**CLAIM, "checks": checks}, forge)
+
+        for row in (job, approved(job)):
+            answer = await result(row, forge)
+            assert codes(answer["verdict"]) == ["check_failed"]
+            assert [check["title"] for check in answer["checks"]] == [
+                *(f"c{i}" for i in range(39)),
+                "payment",
+            ]
+
+
 class TestWording:
     @pytest.mark.asyncio
     async def test_everything_the_worker_wrote_is_sanitized(self):
@@ -471,6 +585,28 @@ class TestWording:
             answer = await result(row, forge)
             assert SECRET not in str(answer)
             assert str(answer).count("[REDACTED]") >= 8
+
+    @pytest.mark.asyncio
+    async def test_a_cut_never_leaves_half_a_secret(self):
+        """Cut first, a key has no end marker any more and is not seen as one."""
+        key = f"-----BEGIN PRIVATE KEY-----\n{'QUJD' * 400}\n-----END PRIVATE KEY-----"
+        forge = FakeForge({**REPORT, "evidence/a.txt": b"x"})
+        payload = {
+            **CLAIM,
+            "evidence": [{"label": "x" * 170 + key, "source": "evidence/a.txt"}],
+            "checks": [
+                {"title": "x" * 170 + f" {SECRET}", "status": "passed", "detail": key}
+            ],
+        }
+        job = await completed_job(payload, forge)
+
+        for row in (job, approved(job)):
+            answer = await result(row, forge)
+            (check,) = answer["checks"]
+            assert check["detail"] == "[REDACTED]"
+            assert "ghp_" not in check["title"]
+            assert "QUJD" not in str(answer)
+            assert "QUJD" not in str(row["context"]["evidence_manifest"])
 
     @pytest.mark.asyncio
     async def test_malformed_payload_fields_do_not_break_the_page(self):
@@ -513,6 +649,12 @@ class TestContent:
             ),
             ("a.md", b"# Hi", "text/plain; charset=utf-8", True),
             ("logo.svg", b"<svg onload='x()'/>", "image/svg+xml", False),
+            (
+                "page.html",
+                b"<?xml version='1.0'?><!-- a --><!---->\n<svg onload='x()'/>",
+                "image/svg+xml",
+                False,
+            ),
             ("a.docx", b"PK\x03\x04....", None, False),
             ("a.bin", b"\0\1\2", "application/octet-stream", False),
             # A lie in the name changes nothing about how it is sent.
@@ -641,6 +783,47 @@ class TestContent:
         assert await status(report) == 413
         del forge.files["output/report.md"]
         assert await status(report) == 404
+
+    @pytest.mark.asyncio
+    async def test_a_link_is_not_a_deliverable(self):
+        forge = FakeForge({"output/report.md": b"/nowhere", "output/kit/a": b"/etc"})
+        forge.links = set(forge.files)
+        named = ["output/report.md", "output/kit"]
+        job = await completed_job({**CLAIM, "deliverables": named}, forge)
+
+        answer = await result(job, forge)
+
+        assert answer["verdict"]["reasons"] == [
+            {"code": "deliverable_missing", "count": 2}
+        ]
+        for path in named:
+            assert (await served(job, forge, deliverable_id(path))).status_code == 404
+        assert forge.reads == []
+
+    @pytest.mark.asyncio
+    async def test_a_file_too_large_to_serve_says_so_and_stays_found(self, monkeypatch):
+        monkeypatch.setattr(job_result, "CONTENT_LIMIT_BYTES", 8)
+        forge = FakeForge(
+            {"output/report.md": b"123456789", "output/b.md": b"12345678"}
+        )
+        job = await completed_job(
+            {**CLAIM, "deliverables": ["output/report.md", "output/b.md"]}, forge
+        )
+
+        answer = await result(job, forge)
+
+        assert answer["verdict"] == {"state": "ready", "reasons": []}
+        assert [
+            (item["status"], item["reason"]) for item in answer["deliverables"]
+        ] == [
+            ("found", "too_large"),
+            ("found", None),
+        ]
+        codes_sent = [
+            (await served(job, forge, item["id"])).status_code
+            for item in answer["deliverables"]
+        ]
+        assert codes_sent == [413, 200]
 
     @pytest.mark.asyncio
     async def test_a_long_text_is_a_download_in_the_list_and_in_the_answer(

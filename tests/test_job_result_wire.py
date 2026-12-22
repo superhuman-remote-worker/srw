@@ -154,7 +154,11 @@ async def test_approval_changes_nothing_about_the_result(scene):
     after = await get(application(approved(job), forge), RESULT)
 
     assert after.status_code == 200, after.text
-    assert after.json() == before.json()
+    assert (before.json()["job_status"], after.json()["job_status"]) == (
+        "pending_review",
+        "completed",
+    )
+    assert {**after.json(), "job_status": "pending_review"} == before.json()
 
 
 @pytest.mark.asyncio

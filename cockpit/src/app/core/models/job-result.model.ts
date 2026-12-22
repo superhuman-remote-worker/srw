@@ -50,7 +50,7 @@ export interface JobResultDeliverable {
   name: string;
   type: 'file' | 'folder' | 'note' | 'pull_request' | 'repository_file';
   status: 'found' | 'empty' | 'missing' | 'not_checked';
-  reason: 'in_repository' | 'storage_unavailable' | 'knowledge_note' | 'pull_request' | null;
+  reason: 'in_repository' | 'storage_unavailable' | 'knowledge_note' | 'pull_request' | 'too_large' | null;
   media_type: string | null;
   byte_size: number | null;
   file_count: number | null;
@@ -89,6 +89,9 @@ export interface JobResultReview {
 
 export interface JobResult {
   job_id: string;
+  /** The job's status now. The result is the last one it handed in, so a job
+   *  that is working again, failed or cancelled has left it behind. */
+  job_status: string;
   recorded_at: string | null;
   revision: string | null;
   verdict: {state: JobResultState; reasons: JobResultReason[]};

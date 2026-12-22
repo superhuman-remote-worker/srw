@@ -29,6 +29,7 @@ import hashlib
 import logging
 import math
 import re
+from bisect import bisect_left
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -59,6 +60,7 @@ from shared.deliverable_contract import (
 logger = logging.getLogger(__name__)
 
 UNSURE_AT_OR_BELOW = 0.5
+#: How many the answer lists. The verdict counts every one the job named.
 MAX_DELIVERABLES = 200
 #: The largest deliverable the page serves; bigger files stay in the repository.
 CONTENT_LIMIT_BYTES = job_evidence.FILE_LIMIT_BYTES
@@ -164,6 +166,9 @@ class RepositoryTree:
             if (
                 isinstance(item, dict)
                 and item.get("type") == "blob"
+                # A symbolic link holds a path of the worker's choosing, not
+                # the file it was named for.
+                and item.get("mode") != "120000"
                 and item.get("path")
             ):
                 size = item.get("size")
@@ -172,6 +177,8 @@ class RepositoryTree:
                     if isinstance(size, int) and not isinstance(size, bool)
                     else None
                 )
+        #: In order, so that the files of one folder lie next to each other.
+        self._paths = sorted(self._sizes)
 
     def file(self, path: str) -> tuple[str, int | None] | None:
         """``(stored path, size)``; the checkout's ``repo/`` spelling counts."""
@@ -187,14 +194,14 @@ class RepositoryTree:
         A ``.gitkeep`` keeps a folder in Git; it is not something in it.
         """
         for name in (path, f"repo/{path}"):
-            inside = [
-                (stored, size)
-                for stored, size in self._sizes.items()
-                if stored.startswith(f"{name}/")
-            ]
+            # "0" is the character after "/".
+            first = bisect_left(self._paths, f"{name}/")
+            inside = self._paths[first : bisect_left(self._paths, f"{name}0")]
             if inside:
                 sizes = [
-                    size for stored, size in inside if not stored.endswith("/.gitkeep")
+                    self._sizes[stored]
+                    for stored in inside
+                    if not stored.endswith("/.gitkeep")
                 ]
                 total = sum(size or 0 for size in sizes)
                 return len(sizes), total, any(size != 0 for size in sizes)
@@ -223,7 +230,7 @@ def named_deliverables(
         out.setdefault(path, (path, canonical, canonical in required))
     for path in required:
         out.setdefault(path, (path, path, True))
-    return list(out.values())[:MAX_DELIVERABLES]
+    return list(out.values())
 
 
 def describe_deliverable(
@@ -273,6 +280,8 @@ def describe_deliverable(
         return {
             **item,
             "status": "found",
+            # It is there, but opening it answers 413.
+            "reason": "too_large" if (size or 0) > CONTENT_LIMIT_BYTES else None,
             "media_type": media_type,
             "byte_size": size,
             "preview": _bounded_preview(media_type, size),
@@ -377,10 +386,7 @@ def describe_citations(raw: Any) -> dict[str, int] | None:
 def _prose(value: Any, limit: int = _TEXT_CHARS) -> str | None:
     """Worker prose for a person: redacted before the cut, so that a
     truncation cannot strand half a credential."""
-    text = sanitize_text(str(value)).strip() if value else ""
-    if len(text) > limit:
-        text = text[: limit - 1] + "…"
-    return text or None
+    return (value and sanitize_text(str(value).strip(), limit=limit)) or None
 
 
 def _iso_time(*candidates: Any) -> str | None:
@@ -402,17 +408,6 @@ def _iso_time(*candidates: Any) -> str | None:
 # ---------------------------------------------------------------------------
 # The completion claim
 # ---------------------------------------------------------------------------
-
-
-def _is_completion(payload: dict[str, Any] | None) -> bool:
-    """A job_complete payload, as opposed to a phase-boundary or VM pause."""
-    if not payload:
-        return False
-    if payload.get("freeze_type") is not None:
-        return payload["freeze_type"] == "job_complete"
-    return payload.get("status") == "job_completed" or bool(
-        payload.get("summary") or payload.get("deliverables")
-    )
 
 
 def _recorded_report(manifest: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -458,10 +453,10 @@ async def _completion_claim(
         )
 
     current = job_evidence.payload_dict(job.get("freeze_data"))
-    if current is not None and _is_completion(current):
+    if current is not None and job_evidence.is_completion(current):
         return from_payload(current)
     report = _recorded_report(manifest)
-    if report is not None and _is_completion(report):
+    if report is not None:
         checks = report.get("checks")
         return _Claim(
             report,
@@ -470,14 +465,14 @@ async def _completion_claim(
         )
     context = job_evidence.payload_dict(job.get("context")) or {}
     stashed = job_evidence.payload_dict(context.get("last_freeze_data"))
-    if stashed is not None and _is_completion(stashed):
+    if stashed is not None and job_evidence.is_completion(stashed):
         return from_payload(stashed)
     if job.get("status") == "completed" and getattr(forge, "is_initialized", False):
         repo_name, _ = await _resolve_repo_ref(job, store)
         if repo_name:
             # Approval writes to the default branch, whatever the job's own is.
             written = await forge.get_file(repo_name, "output/job_completion.json")
-            if isinstance(written, dict) and _is_completion(written):
+            if isinstance(written, dict) and job_evidence.is_completion(written):
                 return from_payload(written)
     return None
 
@@ -549,7 +544,16 @@ async def build_job_result(
         describe_deliverable(path, canonical, required, tree)
         for path, canonical, required in _deliverables_of(job, claim)
     ]
-    for item in deliverables:
+    shown = job_evidence.within_cap(
+        deliverables,
+        MAX_DELIVERABLES,
+        lambda item: 0
+        if item["status"] in ("missing", "empty")
+        else 1
+        if item["required"]
+        else 2,
+    )
+    for item in shown:
         item["path"] = sanitize_text(item["path"])
         item["name"] = sanitize_text(item["name"])
     evidence = [describe_evidence(entry) for entry in _worker_entries(manifest)]
@@ -567,6 +571,8 @@ async def build_job_result(
     review = describe_review(context)
     return {
         "job_id": str(job.get("id")),
+        # The job may have moved on since: sent back, failed or cancelled.
+        "job_status": str(job.get("status")),
         "recorded_at": _iso_time(
             (manifest or {}).get("recorded_at"),
             payload.get("timestamp"),
@@ -586,7 +592,7 @@ async def build_job_result(
         "notes": _prose(payload.get("notes")),
         "outcome": _prose(payload.get("outcome")),
         "checks": checks,
-        "deliverables": deliverables,
+        "deliverables": shown,
         "evidence": evidence,
         "review": review,
         "citations": describe_citations(payload.get("citations")),

@@ -1,5 +1,6 @@
 {
   "job_id": "7c1f3a52-6d0e-4b8a-9f43-2a5e8c1d7b60",
+  "job_status": "pending_review",
   "recorded_at": "2026-12-22T14:10:07+00:00",
   "revision": "4be1d0a7c93f52e8816a0b7d3f9c24e5a6b8d0f1",
   "verdict": {

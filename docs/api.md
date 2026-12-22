@@ -208,13 +208,18 @@ the commit the job ended on; it does not take the agent's word for it.
 
 | Field | Meaning |
 |---|---|
+| `job_status` | The job's status now. The answer is always the last result the agent handed in. It is current while the status is `pending_review`, `reviewing` or `completed`; with any other status the job has gone back to work, failed or been cancelled since. |
 | `verdict` | `state` is `ready`, `look` (needs a closer look) or `problem` (something is missing or failed). `reasons` lists why, strongest first, as `{"code": …, "count": …}`. |
 | `summary`, `notes`, `outcome` | What the agent wrote, or `null`. |
 | `checks` | What the agent says it checked: `title`, `status` (`passed`, `failed`, `not_checked`), `detail`, and the `evidence_ids` of the files that show it. |
-| `deliverables` | Each named deliverable with its `status`: `found`, `empty`, `missing` or `not_checked`. For the last one `reason` says why: the file is in an attached repository (`in_repository`), it is a knowledge note or a pull request, or the job's repository could not be read (`storage_unavailable`). |
+| `deliverables` | Each named deliverable with its `status`: `found`, `empty`, `missing` or `not_checked`. For the last one `reason` says why: the file is in an attached repository (`in_repository`), it is a knowledge note or a pull request, or the job's repository could not be read (`storage_unavailable`). A `found` file over 25 MB has the reason `too_large`: it is there, but the content request answers `413`. A symbolic link does not count as a file. |
 | `evidence` | Screenshots, reports, recordings and other files that show the result. `origin` is `declared` when the agent listed the file and `collected` when it only left it in the workspace's `evidence/` folder. |
 | `review` | The reviewing agent's last word (`approved` or `returned`), the number of rounds and its open findings, or `null`. |
 | `citations` | How many citations the job has and how many are verified, or `null`. |
+
+The answer lists up to 200 deliverables and 40 checks. When there are more, the
+missing and empty files, the required ones and the failed checks are listed
+before the rest, and `verdict` counts every deliverable the job named.
 
 A job can hand in up to 40 evidence files: 8 MB for an image, 25 MB for any
 other file, 100 MB together. A file above a limit is listed as `unavailable`
