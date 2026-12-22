@@ -30,9 +30,14 @@ from shared.repo_path_safety import REPO_NAME_RE, check_repo_path_shape
 
 logger = logging.getLogger(__name__)
 
-#: The largest file ``get_file_bytes`` holds in memory. Above it the read fails,
-#: which every caller reports, instead of taking the orchestrator down.
-MAX_FILE_READ_BYTES = 128 * 1024 * 1024
+#: The largest file ``get_file_bytes`` holds in memory unless its caller asks for
+#: more. Above it the read fails, which every caller reports, instead of taking
+#: the orchestrator down. An answer built from the bytes (base64 in JSON) costs
+#: about four times the file.
+MAX_FILE_READ_BYTES = 25 * 1024 * 1024
+#: For a copy that holds one file at a time and passes the bytes straight on,
+#: where a smaller bound would leave a deliverable behind.
+MAX_FILE_COPY_BYTES = 128 * 1024 * 1024
 
 
 class GiteaPathError(ValueError):
@@ -1506,6 +1511,7 @@ class GiteaClient:
         ref: str | None = None,
         *,
         redact_coordinates: bool = False,
+        max_bytes: int = MAX_FILE_READ_BYTES,
     ) -> bytes | None:
         """Read raw file content as bytes from a repository.
 
@@ -1515,7 +1521,7 @@ class GiteaClient:
         base64-encoded inside JSON; we decode that and return the result.
 
         Returns:
-            File bytes, or ``None`` if not found / failed.
+            File bytes, or ``None`` if not found / failed / over ``max_bytes``.
         """
         if not self._initialized:
             return None
@@ -1551,7 +1557,7 @@ class GiteaClient:
                 # Gitea leaves the content out of a file above its API limit
                 # (DEFAULT_MAX_BLOB_SIZE, 10 MB) and still answers 200. Taken
                 # at its word, a 12 MB recording read as an empty file.
-                if size > MAX_FILE_READ_BYTES:
+                if size > max_bytes:
                     logger.warning(
                         "Refused to read a %d byte repository file into memory", size
                     )

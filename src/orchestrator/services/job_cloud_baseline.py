@@ -41,6 +41,7 @@ from orchestrator.services.cloud import (
     ProjectFolderEntry,
     ProjectFolderHandle,
 )
+from orchestrator.services.gitea import MAX_FILE_COPY_BYTES
 
 logger = logging.getLogger(__name__)
 
@@ -1104,7 +1105,7 @@ async def apply_diff_to_cloud(
                 # decoding those as UTF-8 would turn a valid artifact into a
                 # partial-write review.
                 new_content = await gitea_client.get_file_bytes(
-                    repo_name, gitea_path, ref=head
+                    repo_name, gitea_path, ref=head, max_bytes=MAX_FILE_COPY_BYTES
                 )
                 if new_content is None:
                     errors.append(f"{gitea_path}: file missing in Gitea HEAD")

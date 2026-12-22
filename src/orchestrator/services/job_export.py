@@ -54,6 +54,7 @@ from orchestrator.services.cloud import (
     SessionFolderHandle,
 )
 from orchestrator.services.cloud.retry import BucketFull, bounded_wait
+from orchestrator.services.gitea import MAX_FILE_COPY_BYTES
 
 logger = logging.getLogger(__name__)
 
@@ -449,7 +450,9 @@ async def deliver_job_outbox(
 
     async def _copy(rel: str, dest: str, *, required: bool) -> None:
         nonlocal files_copied
-        file_bytes = await dependencies.forge.get_file_bytes(repo_name, rel, ref=branch)
+        file_bytes = await dependencies.forge.get_file_bytes(
+            repo_name, rel, ref=branch, max_bytes=MAX_FILE_COPY_BYTES
+        )
         if file_bytes is None:
             if required:
                 raise JobOutboxError(
