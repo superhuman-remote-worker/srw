@@ -51,6 +51,14 @@ package where it is, another pin is holding it: name that one too (aiohttp 3.14.
 needed `yarl` as well). A pin that cannot move yet goes into the script's
 `HELD_BACK` table with the pin that holds it, and is audited again once that moves.
 
+Two things the audit does not see, so check them by hand in dependency maintenance:
+
+- **asyncssh.** pip-audit reports none of its advisories. Compare the pin with
+  [the project's own list](https://github.com/ronf/asyncssh/security/advisories);
+  `tests/test_asyncssh_floor.py` holds the lowest version SRW accepts.
+- **The Claude Code harness image.** It installs the pins in
+  `harnesses/claude-code/requirements.txt`, which are not one of these locks.
+
 Review direct/transitive version changes, removals and hashes. Run focused tests
 for changed libraries and the combined Python suite. Build all affected image
 variants, check their installed versions/imports/resources and SDK authentication,

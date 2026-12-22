@@ -64,6 +64,8 @@ For an environment matching the deployed orchestrator or controller, use the
 [role dependency locks](../requirements/README.md), including their Python and
 platform targets. The combined Python 3.12 developer/test environment above uses
 the declarations and shared constraints; it does not combine the role locks.
+CI audits the locks themselves for known vulnerabilities; the same README says how
+to run a lock update and what the audit does not see.
 
 PDF processing also needs Poppler:
 
