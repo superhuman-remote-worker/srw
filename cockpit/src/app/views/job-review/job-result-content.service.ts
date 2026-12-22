@@ -19,6 +19,16 @@ const TEXT_PREVIEWS: ReadonlySet<string> = new Set(['markdown', 'text', 'html'])
 /** Files fetched at once: thumbnails must not hold up the item someone opened. */
 const PARALLEL = 3;
 
+/** A text in the encoding the server found, UTF-8 when the browser lacks it. */
+async function decode(blob: Blob, charset: string | null): Promise<string> {
+  const bytes = await blob.arrayBuffer();
+  try {
+    return new TextDecoder(charset ?? 'utf-8').decode(bytes);
+  } catch {
+    return new TextDecoder().decode(bytes);
+  }
+}
+
 /**
  * Fetches and keeps the files of one job's result while its page is open.
  * Provided by the page component, so leaving it frees every object URL.
@@ -29,7 +39,7 @@ export class JobResultContentService implements OnDestroy {
   private jobId: string | null = null;
   private readonly entries = new Map<string, WritableSignal<ItemContent>>();
   private readonly urls: string[] = [];
-  private readonly waiting = new Map<string, (url: string) => void>();
+  private readonly waiting = new Map<string, {use: (url: string) => void; failed: () => void}>();
   private queue: {item: DeskItem; urgent: boolean}[] = [];
   private running = 0;
   /** Answers for a job that is no longer open are dropped. */
@@ -72,8 +82,8 @@ export class JobResultContentService implements OnDestroy {
   }
 
   /** Fetches an item without a preview for saving, and calls back with its URL. */
-  whenReady(item: DeskItem, use: (url: string) => void): void {
-    this.waiting.set(item.id, use);
+  whenReady(item: DeskItem, use: (url: string) => void, failed: () => void): void {
+    this.waiting.set(item.id, {use, failed});
     const content = this.get(item, true)();
     if (content.state === 'failed') this.retry(item);
   }
@@ -106,12 +116,14 @@ export class JobResultContentService implements OnDestroy {
       if (generation !== this.generation) return;
       this.running -= 1;
       this.entries.get(item.id)?.set(content);
-      if (content.state === 'ready') this.waiting.get(item.id)?.(content.url);
+      const waiting = this.waiting.get(item.id);
       this.waiting.delete(item.id);
+      if (content.state === 'ready') waiting?.use(content.url);
+      else waiting?.failed();
       this.pump();
     };
     this.api.getJobResultItem(jobId, item.id).subscribe({
-      next: (blob) => {
+      next: ({blob, charset}) => {
         if (generation !== this.generation) return;
         const type = item.mediaType && VIEWABLE_TYPES.test(item.mediaType)
           ? item.mediaType
@@ -119,7 +131,7 @@ export class JobResultContentService implements OnDestroy {
         const url = URL.createObjectURL(new Blob([blob], {type}));
         this.urls.push(url);
         if (item.preview && TEXT_PREVIEWS.has(item.preview)) {
-          blob.text().then(
+          decode(blob, charset).then(
             (text) => settle({state: 'ready', url, text}),
             () => settle({state: 'failed'}),
           );

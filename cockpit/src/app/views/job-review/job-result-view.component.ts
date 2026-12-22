@@ -60,11 +60,19 @@ const PDF_VIEW = '#toolbar=0&navpanes=0&view=FitH';
         @case ('ready') {
           @switch (item().preview) {
             @case ('image') {
+              @if (damaged() === url()) {
+                <div class="note">
+                  <app-icon size="lg">broken_image</app-icon>
+                  <p class="note-title">{{ 'jobResult.viewer.damaged' | transloco }}</p>
+                  <app-button variant="secondary" size="sm" (clicked)="download.emit()">{{ 'jobResult.viewer.download' | transloco }}</app-button>
+                </div>
+              } @else {
               <div class="picture" [class.picture--long]="long()" [class.picture--full]="actualSize()" [attr.tabindex]="long() || actualSize() ? 0 : null">
                 <button type="button" class="picture-button" [attr.aria-label]="(expanded() ? (actualSize() ? 'jobResult.viewer.fit' : 'jobResult.viewer.actualSize') : 'jobResult.viewer.expand') | transloco" (click)="pictureClicked()">
-                  <img [src]="url()" [alt]="item().name" (load)="measured($event)" />
+                  <img [src]="url()" [alt]="item().name" (load)="measured($event)" (error)="damaged.set(url())" />
                 </button>
               </div>
+              }
             }
             @case ('markdown') {
               <div class="page" tabindex="0"><app-canvas-markdown-renderer [content]="text()" /></div>
@@ -81,7 +89,10 @@ const PDF_VIEW = '#toolbar=0&navpanes=0&view=FitH';
             }
             @case ('pdf') {
               @if (showsPdf) {
-                <iframe class="fill frame" [src]="frameUrl()" [title]="item().name"></iframe>
+                <div class="pdf" [class.pdf--chromium]="chromium">
+                  <div class="note" aria-hidden="true"><app-spinner size="md" tone="accent" /></div>
+                  <iframe class="fill frame" [src]="frameUrl()" [title]="item().name"></iframe>
+                </div>
               } @else {
                 <div class="note">
                   <app-icon size="lg">picture_as_pdf</app-icon>
@@ -105,6 +116,14 @@ const PDF_VIEW = '#toolbar=0&navpanes=0&view=FitH';
     :host { display: block; width: 100%; height: 100%; min-width: 0; min-height: 0; }
     .fill { display: block; width: 100%; height: 100%; }
     .frame { border: 0; background: var(--panel-bg); }
+    /* Chromium's PDF viewer starts as a dark sheet and keeps a dark edge
+       around the page: shown once it has drawn, and cut to the page. */
+    .pdf { position: relative; height: 100%; overflow: hidden; }
+    .pdf .note { position: absolute; inset: 0; }
+    .pdf .frame { position: relative; }
+    .pdf--chromium .frame { width: calc(100% + 14px); height: calc(100% + 6px); margin: -6px -7px 0; animation: appear 0s 600ms both; }
+    /* Transparent, not hidden: a hidden frame would only start to draw then. */
+    @keyframes appear { from { opacity: 0; } }
     video.fill { object-fit: contain; background: #000; }
     audio { width: min(480px, 100%); }
 
@@ -122,6 +141,8 @@ const PDF_VIEW = '#toolbar=0&navpanes=0&view=FitH';
     .picture-button { display: block; padding: 0; border: 0; background: none; cursor: zoom-in; line-height: 0; }
     .picture-button:focus-visible { outline: 2px solid var(--accent-color); outline-offset: 3px; }
     .picture img { max-width: calc(100cqw - 32px); max-height: calc(100cqh - 32px); border-radius: var(--radius-tag); box-shadow: 0 0 0 1px var(--border-hairline), var(--shadow-md); }
+    /* Behind a picture with transparent parts, whatever its colors. */
+    .picture img { background: repeating-conic-gradient(#b9b9b9 0 25%, #cfcfcf 0 50%) 0 0 / 16px 16px; }
     .picture--long, .picture--full { place-items: start center; padding: 16px; box-sizing: border-box; overflow: auto; }
     .picture--long img { max-width: min(100%, 1100px); max-height: none; }
     .picture--full .picture-button { cursor: zoom-out; }
@@ -155,7 +176,11 @@ export class JobResultViewComponent {
   /** Phones and some embedded browsers have no PDF viewer and would show a blank frame. */
   readonly showsPdf = typeof navigator !== 'undefined' && navigator.pdfViewerEnabled !== false;
 
+  readonly chromium = typeof navigator !== 'undefined' && 'userAgentData' in navigator;
+
   readonly actualSize = signal(false);
+  /** The object URL of a picture the browser could not decode. */
+  readonly damaged = signal<string | null>(null);
   private readonly natural = signal<{url: string; width: number; height: number} | null>(null);
 
   private readonly source = computed(() => this.contents.get(this.item(), true));

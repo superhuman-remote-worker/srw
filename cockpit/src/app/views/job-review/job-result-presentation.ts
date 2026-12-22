@@ -84,7 +84,11 @@ function names(values: string[], lang: string): string {
  * only repeats a reason is left out. The agent's own estimate appears only as
  * a doubt (`agent_unsure`); a high one is never mentioned.
  */
-export function verdictLines(result: JobResult, lang: string): ResultLine[] {
+export function verdictLines(
+  result: JobResult,
+  lang: string,
+  pullRequest: number | null = null,
+): ResultLine[] {
   const lines: ResultLine[] = [];
   const named = (code: JobResultReasonCode): string[] => {
     switch (code) {
@@ -135,12 +139,19 @@ export function verdictLines(result: JobResult, lang: string): ResultLine[] {
     fact('platform', key, {count: elsewhere});
   }
 
+  if (pullRequest && result.deliverables.length === 0) {
+    fact('platform', 'fact.pullRequest', {number: pullRequest});
+  }
+
   const passed = result.checks.filter((c) => c.status === 'passed').length;
   const failed = result.checks.filter((c) => c.status === 'failed').length;
   const skipped = result.checks.filter((c) => c.status === 'not_checked').length;
   if (passed > 0 && failed === 0) {
     fact('agent', plural('fact.checksPassed', passed), {count: passed});
-  } else if (result.checks.length === 0 && result.deliverables.length > 0) {
+  } else if (
+    result.checks.length === 0 &&
+    !result.verdict.reasons.some((reason) => reason.code === 'nothing_to_check')
+  ) {
     fact('agent', 'fact.noChecks');
   }
   if (skipped > 0) fact('agent', plural('fact.checksSkipped', skipped), {count: skipped});
@@ -165,12 +176,15 @@ export function verdictParagraphs(
 }
 
 /** Where the job stands, which decides how the verdict is worded. */
-export type ResultPhase = 'waiting' | 'working' | 'done' | 'stopped';
+export type ResultPhase = 'waiting' | 'working' | 'checking' | 'done' | 'stopped';
 
 export function resultPhase(status: string | null | undefined): ResultPhase {
   switch (status) {
     case 'pending_review':
       return 'waiting';
+    // A second agent looks at the result before anyone is asked.
+    case 'reviewing':
+      return 'checking';
     case 'completed':
       return 'done';
     case 'failed':
@@ -209,6 +223,8 @@ function deliverableItem(item: JobResultDeliverable): DeskItem {
     noteKey = item.reason ?? 'storage_unavailable';
   } else if (item.type === 'folder') {
     noteKey = 'folder';
+  } else if (item.reason === 'too_large') {
+    noteKey = 'too_large';
   } else if (!item.preview) {
     noteKey = 'noPreview';
   }
@@ -225,7 +241,7 @@ function deliverableItem(item: JobResultDeliverable): DeskItem {
     state,
     noteKey,
     preview: state === 'ok' ? item.preview : null,
-    downloadable: state === 'ok' && item.type === 'file',
+    downloadable: state === 'ok' && item.type === 'file' && item.reason !== 'too_large',
     icon: typeIcon ?? (item.preview ? PREVIEW_ICONS[item.preview] : 'draft'),
     mediaType: item.media_type,
     byteSize: item.byte_size,
@@ -255,6 +271,14 @@ function evidenceItem(item: JobResultEvidence): DeskItem {
     height: item.height,
     collected: item.origin === 'collected',
   };
+}
+
+const ROW_NAME_CHARS = 40;
+
+/** A long file name for the list, cut in the middle: its ending says what it is. */
+export function rowName(item: DeskItem): string {
+  if (!item.path || item.name.length <= ROW_NAME_CHARS) return item.name;
+  return `${item.name.slice(0, ROW_NAME_CHARS - 15)}…${item.name.slice(-14)}`;
 }
 
 export function deskItems(result: JobResult): DeskItem[] {

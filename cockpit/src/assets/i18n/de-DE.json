@@ -4680,7 +4680,8 @@
         "look": "Fertig, mit offenen Punkten",
         "problem": "Fertig, aber etwas fehlt oder ist fehlgeschlagen"
       },
-      "working": "Der Agent arbeitet wieder daran. Unten sehen Sie sein bisheriges Ergebnis.",
+      "working": "Bisheriges Ergebnis. Der Agent hat noch kein neues abgegeben.",
+      "checking": "Ein zweiter Agent prüft dieses Ergebnis",
       "stopped": "Der Job wurde beendet. Das hat er abgegeben."
     },
     "reason": {
@@ -4712,6 +4713,7 @@
       "elsewhereMore_other": "{{count}} weitere liegen an anderer Stelle und wurden nicht geprüft.",
       "elsewhere_one": "Das Ergebnis liegt an anderer Stelle, SRW hat es daher nicht geprüft.",
       "elsewhere_other": "Die {{count}} Ergebnisse liegen an anderer Stelle, SRW hat sie daher nicht geprüft.",
+      "pullRequest": "Die Arbeit liegt im Pull Request #{{number}}.",
       "noChecks": "Der Agent meldet keine Prüfungen.",
       "citationsSome": "{{verified}} von {{total}} Zitaten wurden in ihrer Quelle gefunden.",
       "checksPassed_one": "Der Agent meldet 1 Prüfung, bestanden.",
@@ -4726,11 +4728,14 @@
     },
     "failed": {
       "title": "Das Ergebnis konnte nicht geladen werden",
-      "text": "Sie können unten trotzdem entscheiden; Dateien und Prüfungen werden nicht angezeigt."
+      "text": "Sie können unten trotzdem entscheiden; Dateien und Prüfungen werden nicht angezeigt.",
+      "stale": "Der neueste Stand konnte nicht geladen werden. Was Sie sehen, ist möglicherweise veraltet."
     },
     "none": {
       "title": "Noch nichts abgegeben",
-      "text": "Dieser Job hat noch kein Ergebnis gemeldet. Es erscheint hier, sobald der Agent fertig ist."
+      "text": "Dieser Job hat noch kein Ergebnis gemeldet. Es erscheint hier, sobald der Agent fertig ist.",
+      "titleEnded": "Es wurde nichts abgegeben",
+      "textEnded": "Dieser Job hat kein Ergebnis gemeldet."
     },
     "desk": {
       "label": "Was der Job abgegeben hat",
@@ -4782,6 +4787,10 @@
       "noPreview": {
         "title": "Keine Vorschau für diesen Dateityp",
         "text": "Laden Sie {{path}} herunter, um die Datei zu öffnen."
+      },
+      "too_large": {
+        "title": "{{name}} ist zu groß, um hier geöffnet zu werden",
+        "text": "Öffnen Sie den Job-Arbeitsbereich, um {{path}} abzurufen."
       }
     },
     "viewer": {
@@ -4797,7 +4806,8 @@
       "next": "Weiter",
       "position": "{{index}} von {{count}}",
       "collected": "Aus dem Nachweisordner ergänzt",
-      "noPdf": "Dieser Browser kann PDF-Dateien hier nicht anzeigen"
+      "noPdf": "Dieser Browser kann PDF-Dateien hier nicht anzeigen",
+      "damaged": "Dieses Bild kann nicht angezeigt werden. Die Datei ist möglicherweise beschädigt."
     },
     "checks": {
       "title": "Was der Agent geprüft hat",

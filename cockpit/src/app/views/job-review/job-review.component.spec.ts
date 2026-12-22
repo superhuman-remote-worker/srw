@@ -2,7 +2,7 @@ import { CUSTOM_ELEMENTS_SCHEMA, signal, ɵresolveComponentResources } from '@an
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { Router } from '@angular/router';
 import { TranslocoPipe, TranslocoTestingModule } from '@jsverse/transloco';
-import { of, throwError } from 'rxjs';
+import { of, Subject, throwError } from 'rxjs';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import en from '../../../assets/i18n/en.json';
@@ -13,6 +13,7 @@ import { Datasource, Job, PullRequestStatus } from '../../core/models/api.model'
 import { ApiService } from '../../core/services/api.service';
 import { DataService } from '../../core/services/data.service';
 import { UserService } from '../../core/services/user.service';
+import { JobResultContentService } from './job-result-content.service';
 import {
   JobReviewComponent,
   pullRequestFromJob,
@@ -557,7 +558,7 @@ describe('JobReviewComponent delivery section', () => {
 
     it('makes sending back the plain next step when something is missing', async () => {
       const label = (root: HTMLElement) =>
-        root.querySelector('[data-testid="review-approve"]')?.textContent?.trim();
+        root.querySelector('[data-testid="review-approve"] .labels > :not(.unused)')?.textContent?.trim();
       handedIn = problemFixture as JobResult;
       expect(label(await render())).toBe(en.jobResult.decision.approveAnyway);
       TestBed.resetTestingModule();
@@ -602,6 +603,32 @@ describe('JobReviewComponent delivery section', () => {
       },
     );
 
+    it('a pause in a later round shows what that phase says, not the round before', async () => {
+      handedIn = readyFixture as JobResult;
+      frozen = {freeze_type: 'phase_boundary', summary: 'Phase two is planned.'};
+      const root = await render();
+      expect(root.querySelector('[data-testid="result-summary"]')).not.toBeNull();
+      expect(fixture.componentInstance.summary()).toBe('Phase two is planned.');
+      expect(root.querySelector('[data-testid="result-checks"]')).toBeNull();
+      expect(root.querySelector('[data-testid="result-review"]')).toBeNull();
+    });
+
+    it('opens as a whole: no approve before it is known what the job waits for', async () => {
+      handedIn = readyFixture as JobResult;
+      const root = await render();
+      const page = fixture.componentInstance;
+      const answer = new Subject<Record<string, unknown>>();
+      api['getFrozenJobData'].mockReturnValue(answer);
+      await openAnother();
+      expect(page.opening()).toBe(true);
+      expect(root.querySelector('.dock')).toBeNull();
+      answer.next({freeze_type: 'phase_boundary'});
+      fixture.detectChanges();
+      expect(page.opening()).toBe(false);
+      expect(root.querySelector('[data-testid="review-approve"]')).toBeNull();
+      expect(root.querySelector('[data-testid="review-phase-boundary"]')).not.toBeNull();
+    });
+
     it('says what happened after an approval, and keeps saying it over the reload', async () => {
       handedIn = readyFixture as JobResult;
       const root = await render();
@@ -636,6 +663,164 @@ describe('JobReviewComponent delivery section', () => {
       expect(page.sentFeedback()).toBe('Use the new logo.');
       expect(page.feedbackOpen()).toBe(false);
       expect(page.feedbackText).toBe('');
+    });
+
+    const OTHER_ID = '7b1f0c52-55e7-4f0e-9c57-0c3a4c1a2b3d';
+
+    /** Another job is opened while a request for the first one is still out. */
+    async function openAnother(): Promise<void> {
+      const answer = api['getJob'].getMockImplementation() ?? (() => of(reviewJob({})));
+      api['getJob'].mockImplementation((id: string) =>
+        id === OTHER_ID ? of(reviewJob({}, {id: OTHER_ID})) : answer(id),
+      );
+      fixture.componentInstance.currentJobId.set(OTHER_ID);
+      await fixture.whenStable();
+      fixture.detectChanges();
+    }
+
+    it("a decision's late answer stays off the job opened meanwhile", async () => {
+      handedIn = readyFixture as JobResult;
+      const root = await render();
+      const page = fixture.componentInstance;
+      const decided = vi.fn();
+      page.decided.subscribe(decided);
+      const approval = new Subject<unknown>();
+      api['approveJob'].mockReturnValue(approval);
+      page.approveJob();
+      await openAnother();
+      expect(page.isApproving()).toBe(false);
+
+      approval.next({status: 'completed'});
+      fixture.detectChanges();
+      expect(decided).toHaveBeenCalledWith(JOB_ID);
+      expect(page.resultMessage()).toBeNull();
+      expect(root.querySelector('[data-testid="review-approve"]')).not.toBeNull();
+    });
+
+    it('feedback sent for one job never clears what is being written for the next', async () => {
+      await render();
+      const page = fixture.componentInstance;
+      const sent = new Subject<unknown>();
+      api['resumeJob'].mockReturnValue(sent);
+      page.openFeedback();
+      page.feedbackText = 'For the first job';
+      page.continueWithFeedback();
+      await openAnother();
+      page.openFeedback();
+      page.feedbackText = 'For the second job';
+
+      sent.next({status: 'processing'});
+      expect(page.feedbackText).toBe('For the second job');
+      expect(page.feedbackOpen()).toBe(true);
+      expect(page.sentFeedback()).toBeNull();
+    });
+
+    it('fetches the files again for a new round, which has the same IDs', async () => {
+      handedIn = readyFixture as JobResult;
+      await render();
+      const page = fixture.componentInstance;
+      const contents = fixture.debugElement.injector.get(JobResultContentService);
+      const reset = vi.spyOn(contents, 'reset');
+      page.refresh();
+      expect(reset).not.toHaveBeenCalled();
+      api['getJobResult'].mockReturnValue(of({...handedIn, revision: 'b'.repeat(40)}));
+      page.refresh();
+      expect(reset).toHaveBeenCalledWith(JOB_ID);
+    });
+
+    it('shows what was asked for only until the agent hands in again', async () => {
+      handedIn = readyFixture as JobResult;
+      const root = await render();
+      const page = fixture.componentInstance;
+      page.feedbackText = 'Use the new logo.';
+      api['getJob'].mockReturnValue(of(reviewJob({}, {status: 'processing'})));
+      page.continueWithFeedback();
+      fixture.detectChanges();
+      expect(root.querySelector('.sent')?.textContent).toBe('Use the new logo.');
+
+      api['getJob'].mockReturnValue(of(reviewJob({})));
+      page.refresh();
+      fixture.detectChanges();
+      expect(root.querySelector('.sent')).toBeNull();
+      expect(root.querySelector('.message')).toBeNull();
+      expect(lines(root).length).toBeGreaterThan(0);
+    });
+
+    it('says when the latest state could not be read, and drops a result that is gone', async () => {
+      handedIn = readyFixture as JobResult;
+      const root = await render();
+      const page = fixture.componentInstance;
+      api['getJobResult'].mockReturnValue(throwError(() => ({status: 503})));
+      page.refresh();
+      fixture.detectChanges();
+      expect(root.querySelector('.stale')?.textContent).toContain(en.jobResult.failed.stale);
+      expect(root.querySelector('[data-testid="result-verdict"]')).not.toBeNull();
+
+      api['getJobResult'].mockReturnValue(throwError(() => ({status: 404})));
+      page.refresh();
+      fixture.detectChanges();
+      expect(root.querySelector('.stale')).toBeNull();
+      expect(root.textContent).toContain(en.jobResult.none.titleEnded);
+    });
+
+    it('keeps the page when only the re-read of the job fails', async () => {
+      handedIn = readyFixture as JobResult;
+      const root = await render();
+      api['getJob'].mockReturnValue(of(null));
+      fixture.componentInstance.refresh();
+      fixture.detectChanges();
+      expect(root.querySelector('.title')).not.toBeNull();
+      expect(root.querySelector('.stale')).not.toBeNull();
+    });
+
+    it('a slow earlier read never undoes a newer one', async () => {
+      handedIn = readyFixture as JobResult;
+      await render();
+      const page = fixture.componentInstance;
+      const slow = new Subject<Job>();
+      api['getJob'].mockReturnValueOnce(slow).mockReturnValue(of(reviewJob({}, {status: 'completed'})));
+      page.refresh();
+      page.approveJob();
+      expect(page.phase()).toBe('done');
+      slow.next(reviewJob({}));
+      expect(page.phase()).toBe('done');
+    });
+
+    it('leaves the focus with someone who types elsewhere', async () => {
+      handedIn = readyFixture as JobResult;
+      const root = await render();
+      document.body.append(root);
+      const search = document.body.appendChild(document.createElement('input'));
+      const later = () => new Promise((resolve) => setTimeout(resolve));
+      try {
+        search.focus();
+        fixture.componentInstance.approveJob();
+        fixture.detectChanges();
+        await later();
+        expect(document.activeElement).toBe(search);
+
+        search.blur();
+        fixture.componentInstance.approveJob();
+        fixture.detectChanges();
+        await later();
+        expect(document.activeElement?.classList.contains('message')).toBe(true);
+      } finally {
+        search.remove();
+        root.remove();
+      }
+    });
+
+    it.each([
+      ['accepted', en.jobReview.messages.approved],
+      ['rejected', en.toasts.jobs.diffRejected],
+    ] as const)('a diff that was %s is a decision like any other', async (decision, message) => {
+      await render();
+      const page = fixture.componentInstance;
+      const decided = vi.fn();
+      page.decided.subscribe(decided);
+      page.onDiffResolved(decision);
+      expect(decided).toHaveBeenCalledWith(JOB_ID);
+      expect(page.resultMessage()).toBe(message);
     });
 
     it('reads a job once per selection', async () => {

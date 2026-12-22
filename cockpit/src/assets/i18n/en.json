@@ -4680,7 +4680,8 @@
         "look": "Done, with open points",
         "problem": "Done, but something is missing or failed"
       },
-      "working": "The agent is working on this again. Below is its previous result.",
+      "working": "Previous result. The agent has not handed in a new one yet.",
+      "checking": "A second agent is checking this result",
       "stopped": "The job stopped. This is what it handed in."
     },
     "reason": {
@@ -4712,6 +4713,7 @@
       "elsewhereMore_other": "{{count}} more are stored elsewhere and were not checked.",
       "elsewhere_one": "The deliverable is stored elsewhere, so SRW did not check it.",
       "elsewhere_other": "The {{count}} deliverables are stored elsewhere, so SRW did not check them.",
+      "pullRequest": "The work is in pull request #{{number}}.",
       "noChecks": "The agent reports no checks.",
       "citationsSome": "{{verified}} of {{total}} quotes were found in their source.",
       "checksPassed_one": "The agent reports 1 check, passed.",
@@ -4726,11 +4728,14 @@
     },
     "failed": {
       "title": "The result could not be loaded",
-      "text": "You can still decide below; the files and checks are not shown."
+      "text": "You can still decide below; the files and checks are not shown.",
+      "stale": "The latest state could not be loaded. What you see may be out of date."
     },
     "none": {
       "title": "Nothing handed in yet",
-      "text": "This job has not reported a result. It appears here once the agent finishes."
+      "text": "This job has not reported a result. It appears here once the agent finishes.",
+      "titleEnded": "Nothing was handed in",
+      "textEnded": "This job did not report a result."
     },
     "desk": {
       "label": "What the job handed in",
@@ -4782,6 +4787,10 @@
       "noPreview": {
         "title": "No preview for this kind of file",
         "text": "Download {{path}} to open it."
+      },
+      "too_large": {
+        "title": "{{name}} is too large to open here",
+        "text": "Open the job workspace to get {{path}}."
       }
     },
     "viewer": {
@@ -4797,7 +4806,8 @@
       "next": "Next",
       "position": "{{index}} of {{count}}",
       "collected": "Added from the evidence folder",
-      "noPdf": "This browser cannot show PDF files here"
+      "noPdf": "This browser cannot show PDF files here",
+      "damaged": "This picture cannot be shown. The file may be damaged."
     },
     "checks": {
       "title": "What the agent checked",

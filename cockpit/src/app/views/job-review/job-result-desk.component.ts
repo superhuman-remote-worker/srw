@@ -14,7 +14,8 @@ import {NgTemplateOutlet} from '@angular/common';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
 import {AppIconComponent} from '../../ui/icon';
 import {AppIconButtonComponent} from '../../ui/icon-button';
-import {DeskItem, downloadName, itemFacts, leadItem} from './job-result-presentation';
+import {AppToastService} from '../../ui/toast';
+import {DeskItem, downloadName, itemFacts, leadItem, rowName} from './job-result-presentation';
 import {JobResultContentService} from './job-result-content.service';
 import {JobResultViewComponent} from './job-result-view.component';
 
@@ -69,7 +70,7 @@ const BROKEN: ReadonlySet<DeskItem['state']> = new Set<DeskItem['state']>(['miss
                         <span class="thumb thumb--icon"><app-icon size="sm">{{ item.icon }}</app-icon></span>
                       }
                       <span class="row-text">
-                        <span class="row-name">{{ item.name }}</span>
+                        <span class="row-name">{{ rowName(item) }}</span>
                         @if (item.state !== 'ok') {
                           <span class="row-state">{{ 'jobResult.state.' + item.state | transloco }}</span>
                         }
@@ -134,7 +135,7 @@ const BROKEN: ReadonlySet<DeskItem['state']> = new Set<DeskItem['state']>(['miss
   styles: `
     :host { display: block; min-width: 0; }
 
-    .desk { position: relative; display: grid; grid-template-columns: 264px minmax(0, 1fr); height: clamp(400px, 100vh - 330px, 760px); overflow: hidden; border: 1px solid var(--border-hairline); border-radius: var(--radius-surface); background: var(--panel-bg); }
+    .desk { position: relative; display: grid; grid-template-columns: 264px minmax(0, 1fr); height: clamp(340px, 100vh - 384px, 760px); overflow: hidden; border: 1px solid var(--border-hairline); border-radius: var(--radius-surface); background: var(--panel-bg); }
     .desk--single { grid-template-columns: minmax(0, 1fr); }
 
     .files { display: flex; flex-direction: column; min-width: 0; min-height: 0; border-right: 1px solid var(--border-hairline); }
@@ -151,7 +152,9 @@ const BROKEN: ReadonlySet<DeskItem['state']> = new Set<DeskItem['state']>(['miss
     .row[aria-selected='true'] { background: color-mix(in srgb, var(--accent-color) 14%, transparent); font-weight: 600; }
     .row[aria-selected='true'] .thumb { box-shadow: 0 0 0 2px var(--accent-color); }
     .row:focus-visible { outline: 2px solid var(--accent-color); outline-offset: -2px; }
-    .thumb { flex: none; width: 48px; height: 34px; border-radius: var(--radius-tag); object-fit: cover; object-position: top; box-shadow: 0 0 0 1px var(--border-hairline); }
+    .thumb { flex: none; width: 48px; height: 34px; border-radius: var(--radius-tag); object-fit: cover; object-position: left top; box-shadow: 0 0 0 1px var(--border-hairline); }
+    /* Behind a picture with transparent parts, whatever its colors. */
+    img.thumb { background: repeating-conic-gradient(#b9b9b9 0 25%, #cfcfcf 0 50%) 0 0 / 8px 8px; }
     .thumb--icon { display: grid; place-items: center; color: var(--text-muted); background: var(--surface-0); }
     .row-text { display: flex; flex-direction: column; min-width: 0; }
     .row-name { display: -webkit-box; overflow: hidden; line-height: 1.35; overflow-wrap: anywhere; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
@@ -203,6 +206,7 @@ export class JobResultDeskComponent {
   readonly items = input.required<DeskItem[]>();
 
   private readonly contents = inject(JobResultContentService);
+  private readonly toast = inject(AppToastService);
   private readonly transloco = inject(TranslocoService);
   private readonly fullDialog = viewChild<ElementRef<HTMLDialogElement>>('full');
 
@@ -291,6 +295,8 @@ export class JobResultDeskComponent {
       ?.focus({preventScroll: true});
   }
 
+  protected readonly rowName = rowName;
+
   facts(item: DeskItem): string {
     return itemFacts(item, this.transloco.getActiveLang());
   }
@@ -339,7 +345,11 @@ export class JobResultDeskComponent {
       this.save(item, content.url);
       return;
     }
-    this.contents.whenReady(item, (url) => this.save(item, url));
+    this.contents.whenReady(
+      item,
+      (url) => this.save(item, url),
+      () => this.toast.danger(this.transloco.translate('jobResult.viewer.failed')),
+    );
   }
 
   private save(item: DeskItem, url: string): void {

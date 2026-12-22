@@ -2513,12 +2513,24 @@ export class ApiService {
     return this.http.get<JobResult>(`${this.baseUrl}/jobs/${jobId}/result`);
   }
 
-  /** The bytes of one deliverable or piece of evidence, by its result ID. */
-  getJobResultItem(jobId: string, itemId: string): Observable<Blob> {
-    return this.http.get(
-      `${this.baseUrl}/jobs/${jobId}/result/items/${encodeURIComponent(itemId)}/content`,
-      {params: {'ngsw-bypass': 'true'}, responseType: 'blob'},
-    );
+  /** The bytes of one deliverable or piece of evidence, by its result ID, and
+   *  the encoding the server found in a text (a blob's own type drops it). */
+  getJobResultItem(
+    jobId: string,
+    itemId: string,
+  ): Observable<{ blob: Blob; charset: string | null }> {
+    return this.http
+      .get(`${this.baseUrl}/jobs/${jobId}/result/items/${encodeURIComponent(itemId)}/content`, {
+        params: { 'ngsw-bypass': 'true' },
+        responseType: 'blob',
+        observe: 'response',
+      })
+      .pipe(
+        map((response) => ({
+          blob: response.body ?? new Blob(),
+          charset: /charset=([\w.:-]+)/i.exec(response.headers.get('Content-Type') ?? '')?.[1] ?? null,
+        })),
+      );
   }
 
   /**

@@ -156,7 +156,7 @@ export class JobReviewPageComponent implements OnInit {
 
   /** The page's one refresh: the open job and the queue. */
   refresh(): void {
-    this.review()?.loadJob();
+    this.review()?.refresh();
     this.refreshQueue();
   }
 

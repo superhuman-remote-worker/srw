@@ -124,6 +124,86 @@ test('sends a job back with what should change', async ({page}) => {
   await expect(page.getByTestId('result-verdict')).toHaveAttribute('data-state', 'pause');
 });
 
+test('a second round shows its own files, not the ones kept from the first', async ({page}) => {
+  await openResult(page, JOB.report);
+  await page.locator('[data-item=dl_report]').click();
+  await expect(page.locator('.viewer .page')).toContainText('phone number');
+  await page.getByTestId('review-request-changes').getByRole('button').click();
+  await page.locator('.feedback textarea').fill('Shorter, please.');
+  await page.locator('.feedback').getByRole('button', {name: 'Send to the agent'}).click();
+  await expect(page.locator('.sent')).toHaveText('Shorter, please.');
+
+  await page.request.post('/__e2e/next-round', {data: {job: JOB.report, files: {dl_report: 'notes.md'}}});
+  await page.getByRole('button', {name: 'Refresh'}).click();
+  await expect(page.getByTestId('review-approve')).toBeVisible();
+  await expect(page.locator('.sent')).toHaveCount(0);
+  await expect(page.locator('.message')).toHaveCount(0);
+  await page.locator('[data-item=dl_report]').click();
+  await expect(page.locator('.viewer .page')).not.toContainText('phone number');
+});
+
+test('a decision answered late stays off the job opened meanwhile', async ({page}) => {
+  let answer = () => {};
+  const held = new Promise<void>((resolve) => (answer = resolve));
+  await page.route(`**/api/jobs/${JOB.ready}/approve`, async (route) => {
+    await held;
+    await route.continue();
+  });
+  await openResult(page, JOB.ready);
+  const approve = page.getByTestId('review-approve').getByRole('button');
+  await approve.click();
+  await approve.click();
+  await page.getByRole('button', {name: 'Next job'}).click();
+  await expect(page.locator('.title')).toContainText('membership checkout');
+  await expect(approve).toBeEnabled();
+  const queue = page.waitForResponse((response) => response.url().includes('status=pending_review'));
+  answer();
+  await queue;
+  await expect(page.locator('.message')).toHaveCount(0);
+  await expect(approve).toBeEnabled();
+});
+
+test('opens as a whole, with the decision the job waits for', async ({page}) => {
+  await page.route(`**/api/jobs/${JOB.vm}/frozen`, async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    await route.continue();
+  });
+  const seen = page.waitForResponse((response) => response.url().endsWith(`${JOB.vm}/result`));
+  const opened = openResult(page, JOB.vm);
+  await seen;
+  await expect(page.locator('.dock')).toHaveCount(0);
+  await expect(page.locator('.verdict')).toHaveCount(0);
+  await opened;
+  await expect(page.getByTestId('review-vm-upgrade')).toBeVisible();
+});
+
+test('says so when a file cannot be saved', async ({page}) => {
+  await page.route('**/result/items/dl_pdf/content*', (route) => route.fulfill({status: 503}));
+  await openResult(page, JOB.report);
+  await page.locator('[data-item=dl_pdf]').click();
+  await page.locator('.viewer .bar').getByRole('button', {name: 'Download'}).click();
+  await expect(page.locator('app-toast-container')).toContainText('could not be loaded');
+});
+
+test('a picture that cannot be decoded says so', async ({page}) => {
+  await page.route('**/result/items/ev_light/content*', (route) =>
+    route.fulfill({contentType: 'image/png', body: 'not a picture'}),
+  );
+  await openResult(page, JOB.ready);
+  await expect(page.locator('.viewer .note')).toContainText('cannot be shown');
+});
+
+test('after a decision the page is back at the verdict', async ({page}) => {
+  await openResult(page, JOB.problem);
+  await page.locator('.scroll').evaluate((element) => element.scrollTo(0, 9999));
+  const approve = page.getByTestId('review-approve').getByRole('button');
+  const before = await approve.boundingBox();
+  await approve.click();
+  expect(await approve.boundingBox()).toEqual(before);
+  await approve.click();
+  await expect(page.locator('.verdict-title')).toBeInViewport();
+});
+
 test('keeps the decision when the result cannot be loaded', async ({page}) => {
   await openResult(page, JOB.failing);
   await expect(page.locator('.verdict')).toContainText('could not be loaded');

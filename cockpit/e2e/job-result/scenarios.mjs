@@ -16,7 +16,21 @@ export const USER_ID = '55555555-5555-4555-8555-555555555555';
 export const PROJECT_ID = '22222222-2222-4222-8222-000000000001';
 
 const size = (file) => statSync(CONTENT + file).size;
-const jobId = (n) => `00000000-0000-4000-8000-00000000000${n}`;
+/** Also in harness.ts, which cannot import this file. */
+const JOB_IDS = [
+  '7f3a9c52-1d4e-4b8a-9c06-2e5b8d71f034',
+  'c18e5b07-93fa-4d26-8b41-6a0f3e9d7c25',
+  '3d92e6f1-5a07-4c3b-a8e9-b17c40d5826f',
+  'e45b17a8-0c6d-4f92-b3d7-58a2c9f1e603',
+  '92a6d3c0-7e81-4a5f-86b2-d40e7b1f3c98',
+  '5bc0f748-2e39-4d71-9f5a-03c8e6a1b7d2',
+  'a80d4e63-f152-4b97-8c0e-7d29b5f3164a',
+  '16f7b92d-84c3-4e0a-b56f-e91d2a7c03b8',
+  'd2e91c5a-6b0f-47d8-a3c4-80f5b7e6192d',
+];
+const jobId = (n) => JOB_IDS[n - 1];
+/** Jobs started and finished one after the other. */
+const at = (n, minutes) => new Date(Date.UTC(2026, 11, 22, 13, 10) - n * 23 * 60_000 + minutes * 60_000).toISOString();
 
 function job(n, overrides) {
   return {
@@ -28,7 +42,7 @@ function job(n, overrides) {
     status: 'pending_review',
     config_name: 'engineer',
     expert_display_name: 'Engineer',
-    created_at: '2026-12-22T12:28:00Z',
+    created_at: at(n, -42),
     subjob_count: 0,
     workspace_contract: undefined,
     ...overrides,
@@ -72,7 +86,7 @@ function evidence(id, label, file, overrides = {}) {
 function result(n, overrides) {
   return {
     job_id: jobId(n),
-    recorded_at: '2026-12-22T13:10:00Z',
+    recorded_at: at(n, 0),
     revision: 'a3f1c09e5b7d42860c1e9f3a7b5d8e2c4f60a9b1',
     verdict: {state: 'ready', reasons: []},
     summary: null,

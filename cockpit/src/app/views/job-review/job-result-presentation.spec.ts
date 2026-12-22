@@ -15,6 +15,7 @@ import {
   itemFacts,
   leadItem,
   resultPhase,
+  rowName,
   verdictLines,
   verdictParagraphs,
   verdictTitleKey,
@@ -97,6 +98,19 @@ describe('verdictLines', () => {
     expect(keys(result)).toEqual(['reason.deliverable_unchecked_other', 'fact.noChecks']);
   });
 
+  it('never leaves a verdict without a sentence', () => {
+    const bare: JobResult = {...ready, checks: [], review: null, deliverables: []};
+    expect(keys(bare)).toEqual(['fact.noChecks']);
+    const line = verdictLines(bare, 'en', 12)[0];
+    expect([line.key, line.params]).toEqual(['fact.pullRequest', {number: 12}]);
+    // Its own sentence says it already.
+    const nothing: JobResult = {
+      ...bare,
+      verdict: {state: 'look', reasons: [{code: 'nothing_to_check', count: 1}]},
+    };
+    expect(keys(nothing)).toEqual(['reason.nothing_to_check_one']);
+  });
+
   it('puts each fact under the one who vouches for it', () => {
     const facts = verdictLines(ready, 'en').map((line) => [line.source, line.key]);
     expect(facts).toEqual([
@@ -146,14 +160,16 @@ describe('every sentence the page can say exists in both languages', () => {
     'fact.elsewhereMore_one', 'fact.elsewhereMore_other', 'fact.checksPassed_one',
     'fact.checksPassed_other', 'fact.checksSkipped_one',
     'fact.checksSkipped_other', 'fact.reviewClean', 'fact.noChecks', 'fact.citationsSome',
+    'fact.pullRequest', 'none.title', 'none.titleEnded', 'none.text', 'none.textEnded',
+    'failed.stale', 'viewer.damaged',
     'reason.review_returned',
     ...['missing', 'empty', 'elsewhere', 'unchecked', 'unreadable'].map((s) => `state.${s}`),
     ...[
       'missing', 'empty', 'in_repository', 'knowledge_note', 'pull_request',
-      'storage_unavailable', 'unreadable', 'folder', 'noPreview',
+      'storage_unavailable', 'unreadable', 'folder', 'noPreview', 'too_large',
     ].flatMap((note) => [`item.${note}.title`, `item.${note}.text`]),
   ];
-  const phases: ResultPhase[] = ['waiting', 'working', 'done', 'stopped'];
+  const phases: ResultPhase[] = ['waiting', 'working', 'checking', 'done', 'stopped'];
   const titles = phases.flatMap((phase) =>
     (['ready', 'look', 'problem'] as const).map((state) => verdictTitleKey(phase, state)),
   );
@@ -213,6 +229,33 @@ describe('deskItems and leadItem', () => {
       ['in_repository', false],
       ['unreadable', false],
     ]);
+  });
+});
+
+describe('a file the server does not send', () => {
+  const item = deskItems({
+    ...ready,
+    deliverables: [{...ready.deliverables[0], preview: null, reason: 'too_large'}],
+  })[0];
+
+  it('has a sentence instead of a download that can only fail', () => {
+    expect([item.state, item.noteKey, item.downloadable]).toEqual(['ok', 'too_large', false]);
+  });
+});
+
+describe('rowName', () => {
+  const named = (name: string, path = name) => rowName({...deskItems(ready)[0], name, path});
+
+  it('cuts a long file name in the middle and keeps its ending', () => {
+    expect(named('Datenschutzfolgenabschätzung-Besucherzentrum-2026.docx')).toBe(
+      'Datenschutzfolgenabschätz…trum-2026.docx',
+    );
+    expect(named('report.pdf')).toBe('report.pdf');
+  });
+
+  it('leaves the label of a piece of evidence alone', () => {
+    const label = 'The whole membership page on a phone, from top to bottom';
+    expect(named(label, '')).toBe(label);
   });
 });
 

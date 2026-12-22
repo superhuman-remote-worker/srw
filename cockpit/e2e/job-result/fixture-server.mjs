@@ -93,6 +93,15 @@ const server = createServer(async (req, res) => {
       state = freshState((await readJson(req)) ?? {});
       return json(res, 200, {ok: true});
     }
+    // The agent hands in again: the same paths, and so the same item IDs.
+    if (pathname === '/__e2e/next-round' && method === 'POST') {
+      const {job: id, files} = (await readJson(req)) ?? {};
+      const entry = state.jobs.find(({job}) => job.id === id);
+      entry.job.status = 'pending_review';
+      entry.result = {...entry.result, revision: 'b'.repeat(40), recorded_at: new Date().toISOString()};
+      entry.files = {...entry.files, ...files};
+      return json(res, 200, {ok: true});
+    }
     if (pathname === '/__e2e/state') {
       const {calls, unmatched, resumes} = state;
       return json(res, 200, {calls, unmatched, resumes});
@@ -204,12 +213,11 @@ async function answerApi(req, res, method, pathname, query) {
     ],
     '/api/stats/jobs': {
       total_jobs: state.jobs.length,
-      created: 0,
-      pending: 0,
-      processing: 0,
-      completed: 0,
-      failed: 0,
-      cancelled: 0,
+      ...Object.fromEntries(
+        ['created', 'pending', 'processing', 'completed', 'failed', 'cancelled', 'pending_review'].map(
+          (status) => [status, state.jobs.filter(({job}) => job.status === status).length],
+        ),
+      ),
     },
     '/api/experts': [],
     '/api/datasources': [],

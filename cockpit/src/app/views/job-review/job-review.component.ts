@@ -10,7 +10,9 @@ import {
   signal,
   untracked,
   viewChild,
+  WritableSignal,
 } from '@angular/core';
+import {Observable, timeout} from 'rxjs';
 import {Router} from '@angular/router';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
 import {ApiService, IdeSessionStatus} from '../../core/services/api.service';
@@ -58,6 +60,13 @@ import {
   jobOutboxRecord,
   noProjectFolderChanges,
 } from '../../core/util/job-cloud';
+
+/** The server looks at the job's repository; the decision does not wait longer for it. */
+const RESULT_TIMEOUT_MS = 15_000;
+
+function scrollBehavior(): ScrollBehavior {
+  return window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
+}
 
 interface FrozenJobData {
   freeze_type?: string;    // "phase_boundary" | "job_complete" | "vm_upgrade_required"
@@ -222,8 +231,8 @@ export function selectDeliveryRepository(
         <div class="empty">
           <p>{{ 'jobReview.empty.selectJob' | transloco }}</p>
         </div>
-      } @else if (isLoading()) {
-        <div class="empty" role="status">
+      } @else if (opening()) {
+        <div class="empty empty--loading" role="status">
           <app-spinner size="lg" tone="accent" />
           <p>{{ 'jobReview.loading' | transloco }}</p>
         </div>
@@ -231,7 +240,7 @@ export function selectDeliveryRepository(
         <div class="empty">
           <p>{{ 'jobReview.empty.notFound' | transloco }}</p>
         </div>
-      } @else if (phase() === 'waiting' && job()!.diff_status === 'pending') {
+      } @else if (diffPending()) {
         <!-- Mode A diff review (see knowledge-history/done/job_cloud_export.md).
              @defer keeps the review surface (and Monaco's loader with it) out
              of the initial bundle, which sits at 2.70MB against a 2.75MB
@@ -240,7 +249,7 @@ export function selectDeliveryRepository(
         @defer {
           <app-job-diff-review
             [jobId]="job()!.id"
-            (resolved)="onDiffResolved()"
+            (resolved)="onDiffResolved($event)"
           />
         } @placeholder {
           <div class="empty"></div>
@@ -251,7 +260,7 @@ export function selectDeliveryRepository(
             <header class="head">
               <h1 class="title" tabindex="-1">{{ title() }}</h1>
               <p class="byline">
-                <span>{{ (result()?.recorded_at ? 'jobResult.byline.finished' : 'jobResult.byline.created') | transloco: {date: formatDate(result()?.recorded_at || job()!.created_at)} }}</span>
+                <span>{{ (handedIn()?.recorded_at ? 'jobResult.byline.finished' : 'jobResult.byline.created') | transloco: {date: formatDate(handedIn()?.recorded_at || job()!.created_at)} }}</span>
                 @if (expert(); as name) {
                   {{ ' ' }}<span>{{ 'jobResult.byline.expert' | transloco: {name: name} }}</span>
                 }
@@ -290,12 +299,18 @@ export function selectDeliveryRepository(
                   <p class="verdict-line">{{ 'jobResult.pause.text' | transloco }}</p>
                 </div>
               </section>
-            } @else if (result(); as handedIn) {
-              <section class="verdict" [attr.data-state]="phase() === 'working' ? 'pause' : handedIn.verdict.state" data-testid="result-verdict">
+            } @else if (handedIn(); as shown) {
+              @if (resultFailed()) {
+                <p class="stale" role="alert">
+                  {{ 'jobResult.failed.stale' | transloco }}
+                  <button type="button" class="link" (click)="refresh()">{{ 'jobResult.viewer.retry' | transloco }}</button>
+                </p>
+              }
+              <section class="verdict" [attr.data-state]="underway() ? 'pause' : shown.verdict.state" data-testid="result-verdict">
                 <app-icon class="verdict-mark" size="lg">{{ verdictIcon() }}</app-icon>
                 <div>
                   <h2 class="verdict-title">{{ verdictTitle() | transloco }}</h2>
-                  @if (sentFeedback(); as text) {
+                  @if (phase() === 'working' && sentFeedback(); as text) {
                     <p class="verdict-line">{{ 'jobResult.decision.sent' | transloco }}</p>
                     <blockquote class="sent">{{ text }}</blockquote>
                   } @else {
@@ -309,7 +324,7 @@ export function selectDeliveryRepository(
                   }
                 </div>
               </section>
-            } @else if (resultFailed()) {
+            } @else if (settled() && resultFailed()) {
               <section class="verdict" data-state="look" role="alert">
                 <app-icon class="verdict-mark" size="lg">cloud_off</app-icon>
                 <div>
@@ -318,12 +333,12 @@ export function selectDeliveryRepository(
                   <app-button variant="secondary" size="sm" (clicked)="loadResult()">{{ 'jobResult.viewer.retry' | transloco }}</app-button>
                 </div>
               </section>
-            } @else if (resultLoaded()) {
+            } @else if (settled()) {
               <section class="verdict" data-state="pause">
-                <app-icon class="verdict-mark" size="lg">hourglass_empty</app-icon>
+                <app-icon class="verdict-mark" size="lg">{{ underway() ? 'hourglass_empty' : 'remove' }}</app-icon>
                 <div>
-                  <h2 class="verdict-title">{{ 'jobResult.none.title' | transloco }}</h2>
-                  <p class="verdict-line">{{ 'jobResult.none.text' | transloco }}</p>
+                  <h2 class="verdict-title">{{ (underway() ? 'jobResult.none.title' : 'jobResult.none.titleEnded') | transloco }}</h2>
+                  <p class="verdict-line">{{ (underway() ? 'jobResult.none.text' : 'jobResult.none.textEnded') | transloco }}</p>
                 </div>
               </section>
             }
@@ -341,11 +356,11 @@ export function selectDeliveryRepository(
                   </section>
                 }
 
-                @if (result()?.checks?.length) {
+                @if (handedIn()?.checks?.length) {
                   <section data-testid="result-checks">
                     <h2>{{ 'jobResult.checks.title' | transloco }}</h2>
                     <ul class="checks">
-                      @for (check of result()!.checks; track $index) {
+                      @for (check of handedIn()!.checks; track $index) {
                         <li class="check" [attr.data-status]="check.status">
                           <app-icon class="check-mark" size="md" [ariaLabel]="'jobResult.checks.' + check.status | transloco">{{ checkIcon(check.status) }}</app-icon>
                           <div class="check-body">
@@ -367,7 +382,7 @@ export function selectDeliveryRepository(
                   </section>
                 }
 
-                @if (result()?.review; as review) {
+                @if (handedIn()?.review; as review) {
                   <section data-testid="result-review">
                     <h2>{{ 'jobResult.review.title' | transloco }}</h2>
                     <p class="review-state">{{ (review.open_findings.length ? 'jobResult.review.open' : review.state === 'approved' ? 'jobResult.review.clean' : 'jobResult.review.returned') | transloco: {rounds: review.rounds} }}</p>
@@ -503,7 +518,7 @@ export function selectDeliveryRepository(
                   </section>
                 }
 
-                @if (result()?.citations; as citations) {
+                @if (handedIn()?.citations; as citations) {
                   <section>
                     <h2>{{ 'jobResult.citations.title' | transloco }}</h2>
                     <p class="quiet">{{ 'jobResult.citations.text' | transloco: {verified: citations.verified, total: citations.total} }}</p>
@@ -514,7 +529,7 @@ export function selectDeliveryRepository(
                   <h2>{{ 'jobReview.sections.job' | transloco }}</h2>
                   <div class="meta">
                     <span class="meta-id">{{ 'jobReview.meta.jobId' | transloco }}<app-copy-field [value]="job()!.id" /></span>
-                    @if (result()?.recorded_at) {
+                    @if (handedIn()?.recorded_at) {
                       <span class="meta-item">{{ 'jobReview.meta.created' | transloco: {date: formatDate(job()!.created_at)} }}</span>
                     }
                     @if (job()!.workspace_contract) {
@@ -535,11 +550,11 @@ export function selectDeliveryRepository(
             <div class="dock-inner">
               @if (resultMessage()) {
                 <p class="message" tabindex="-1" [class.error]="resultIsError()" [attr.role]="resultIsError() ? 'alert' : 'status'">{{ resultMessage() }}</p>
-                @if (hasNext() && !resultIsError() && phase() !== 'waiting') {
+                @if (offersNext()) {
                   <app-button variant="primary" (clicked)="goOn()" data-testid="review-next">{{ 'jobResult.decision.next' | transloco }}</app-button>
                 }
               }
-              @if (phase() === 'waiting') {
+              @if (phase() === 'waiting' && frozenLoaded()) {
                 @if (!canChange()) {
                   <!-- A project viewer reads the review; approving, continuing and
                        sending feedback need an editor (the server refuses them). -->
@@ -580,13 +595,13 @@ export function selectDeliveryRepository(
                       </app-button>
                     } @else {
                       <app-button [variant]="advisesChanges() ? 'secondary' : 'primary'" [loading]="isApproving()" (clicked)="confirmingApprove() ? approveJob() : confirmApprove()" (focusout)="confirmingApprove.set(false)" data-testid="review-approve">
-                        @if (isApproving()) {
-                          {{ 'jobReview.actions.approving' | transloco }}
-                        } @else if (confirmingApprove()) {
-                          {{ 'jobReview.actions.confirmApprove' | transloco }}
-                        } @else {
-                          {{ (advisesChanges() ? 'jobResult.decision.approveAnyway' : 'jobReview.actions.approve') | transloco }}
-                        }
+                        <!-- All its labels in one place: the widest sets the width, and
+                             the second click lands where the first one did. -->
+                        <span class="labels">
+                          @for (key of approveLabels(); track key) {
+                            <span [class.unused]="key !== approveLabel()">{{ key | transloco }}</span>
+                          }
+                        </span>
                       </app-button>
                     }
                   </div>
@@ -607,6 +622,9 @@ export function selectDeliveryRepository(
       .result { display: flex; flex-direction: column; gap: 20px; max-width: 1440px; box-sizing: border-box; margin: 0 auto; padding: 24px 32px 48px; }
 
       .empty { display: flex; flex: 1; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 24px; color: var(--text-muted); text-align: center; }
+      /* A result that is there at once must not flash a spinner first. */
+      .empty--loading { animation: appear 0s 300ms both; }
+      @keyframes appear { from { visibility: hidden; } }
       app-job-diff-review { flex: 1; min-height: 0; }
 
       h2 { margin: 0 0 10px; font-size: 0.9375rem; font-weight: 600; letter-spacing: -0.005em; }
@@ -622,18 +640,22 @@ export function selectDeliveryRepository(
       .verdict[data-state='look'] .verdict-mark { color: var(--on-warning); background: var(--warning); }
       .verdict[data-state='problem'] .verdict-mark { color: var(--on-danger); background: var(--danger); }
       .verdict-title { margin: 0 0 2px; font-size: 1.125rem; line-height: 1.3; letter-spacing: -0.01em; }
-      .verdict-line { max-width: 72ch; color: var(--text-secondary); font-size: 0.9375rem; line-height: 1.5; }
+      .verdict-line { max-width: 90ch; color: var(--text-secondary); font-size: 0.9375rem; line-height: 1.5; }
       .verdict-line [data-tone='problem'], .verdict-line [data-tone='look'] { color: var(--text-primary); }
       .title:focus { outline: none; }
       .sent { max-width: 72ch; margin: 6px 0 0; padding: 8px 12px; border-radius: var(--radius-control); background: var(--surface-0); color: var(--text-primary); font-size: 0.9375rem; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
       .verdict app-button { margin-top: 10px; }
-      .command { display: block; margin: 8px 0; padding: 8px 12px; border: 1px solid var(--border-hairline); border-radius: var(--radius-tag); background: var(--surface-sunken); font-family: var(--font-mono); font-size: 0.8125rem; overflow-wrap: anywhere; }
+      .command { display: block; max-width: 72ch; box-sizing: border-box; margin: 8px 0; padding: 8px 12px; border: 1px solid var(--border-hairline); border-radius: var(--radius-tag); background: var(--surface-sunken); font-family: var(--font-mono); font-size: 0.8125rem; overflow-wrap: anywhere; }
 
       .columns { display: grid; grid-template-columns: minmax(0, 72ch) minmax(288px, 1fr); gap: 24px 56px; margin-top: 8px; }
       .main, .side { display: flex; flex-direction: column; gap: 32px; min-width: 0; }
       .side { gap: 28px; }
       .main > section { max-width: 72ch; }
+      .main h2 { font-size: 1.0625rem; }
       .prose { font-size: 0.9375rem; }
+      /* The agent's own headings stay below the page's. */
+      .prose ::ng-deep :is(h1, h2, h3) { margin: 1.25em 0 0.4em; font-size: 0.9375rem; }
+      .prose ::ng-deep :is(h1, h2, h3):first-child { margin-top: 0; }
       .prose ::ng-deep :is(ul, ol) { padding-left: 1.25em; }
       .side > section { max-width: 56ch; }
       .quiet { color: var(--text-secondary); font-size: 0.8125rem; line-height: 1.5; }
@@ -649,6 +671,8 @@ export function selectDeliveryRepository(
       .check-status { margin-left: 8px; color: var(--text-muted); font-size: 0.8125rem; }
       .check-detail { margin-top: 2px; color: var(--text-secondary); font-size: 0.8125rem; line-height: 1.5; }
       .check-links { display: flex; flex-wrap: wrap; gap: 2px 14px; margin-top: 2px; }
+      .stale { color: var(--text-secondary); font-size: 0.875rem; line-height: 1.5; }
+      .stale .link { margin-left: 6px; font-size: inherit; }
       .link { padding: 0; border: 0; background: none; min-height: 28px; color: color-mix(in srgb, var(--accent-color) 65%, var(--text-primary)); font: inherit; font-size: 0.8125rem; text-align: left; text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 3px; cursor: pointer; }
       .link:focus-visible { outline: 2px solid var(--accent-color); outline-offset: 2px; border-radius: var(--radius-tag); }
 
@@ -656,7 +680,7 @@ export function selectDeliveryRepository(
       .task summary::-webkit-details-marker { display: none; }
       .task summary:focus-visible { outline: 2px solid var(--accent-color); outline-offset: 3px; }
       .task[open] summary app-icon { transform: rotate(90deg); }
-      .task-text { max-width: 72ch; margin-top: 10px; color: var(--text-secondary); line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+      .task-text { max-width: 72ch; margin-top: 10px; color: var(--text-secondary); font-size: 0.9375rem; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
 
       .links { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; margin-left: -10px; }
       .links app-button ::ng-deep .app-button__btn { font-size: 0.8125rem; }
@@ -674,6 +698,9 @@ export function selectDeliveryRepository(
 
       .dock { flex: none; border-top: 1px solid var(--border-hairline); background: var(--panel-bg); }
       .dock-inner { display: flex; align-items: center; gap: 16px; max-width: 1440px; box-sizing: border-box; margin: 0 auto; padding: 12px 32px; }
+      .labels { display: grid; justify-items: center; }
+      .labels > * { grid-area: 1 / 1; }
+      .labels > .unused { visibility: hidden; }
       .dock-actions { display: flex; flex: none; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
       .feedback { display: flex; flex: 1; flex-direction: column; gap: 10px; min-width: 0; }
       .dock-note { flex: 1; color: var(--text-muted); font-size: 0.8125rem; }
@@ -706,6 +733,8 @@ export function selectDeliveryRepository(
         .dock-actions:has(> :nth-child(3)) > :last-child { flex-basis: 100%; }
         .dock-inner > .dock-actions { margin-left: 0; }
         .dock-actions app-button { flex: 1; }
+        /* Here the buttons share the width; reserving the widest label would stack them. */
+        .labels > .unused { display: none; }
         .dock-actions app-button ::ng-deep .app-button__btn { width: 100%; }
         .dock-note { display: none; }
       }
@@ -723,6 +752,7 @@ export class JobReviewComponent {
 
   private readonly contents = inject(JobResultContentService);
   private readonly desk = viewChild(JobResultDeskComponent);
+  private readonly scroller = viewChild<ElementRef<HTMLElement>>('scroller');
   private readonly deskElement = viewChild(JobResultDeskComponent, {read: ElementRef});
 
   /** The decision reached the server: the queue around this panel changed. */
@@ -778,6 +808,8 @@ export class JobReviewComponent {
     return formatWorkspaceContractTitle(this.job(), this.transloco);
   }
   readonly frozenData = signal<FrozenJobData | null>(null);
+  /** Whether it is known what a waiting job waits for: a decision or a pause. */
+  readonly frozenLoaded = signal(false);
   readonly result = signal<JobResult | null>(null);
   readonly resultLoaded = signal(false);
   readonly resultFailed = signal(false);
@@ -785,6 +817,8 @@ export class JobReviewComponent {
   /** What was just sent, so the page still says what was asked for. */
   readonly sentFeedback = signal<string | null>(null);
   private focusTitle = false;
+  /** The latest read of the job: a slower earlier one must not undo it. */
+  private reading = 0;
 
   readonly phase = computed(() => resultPhase(this.job()?.status));
   /** The two stops that are not a result: a pause between phases, a needed VM. */
@@ -792,6 +826,24 @@ export class JobReviewComponent {
     const type = this.phase() === 'waiting' ? this.frozenData()?.freeze_type : null;
     return type === 'phase_boundary' || type === 'vm_upgrade_required' ? type : null;
   });
+  readonly underway = computed(() => this.phase() === 'working' || this.phase() === 'checking');
+  readonly settled = computed(
+    () => this.resultLoaded() && (this.phase() !== 'waiting' || this.frozenLoaded()),
+  );
+  /** Set once everything the page opens with is there, so that it appears as
+   *  a whole, with the right decision; a re-read then replaces it in place. */
+  private readonly opened = signal(false);
+  readonly diffPending = computed(
+    () => this.phase() === 'waiting' && this.job()?.diff_status === 'pending',
+  );
+  readonly opening = computed(
+    () => this.isLoading() || (!!this.job() && !this.opened() && !this.diffPending()),
+  );
+  /** The result this page shows. A job that pauses in a later round still has
+   *  its earlier one, which is not what the pause is about. */
+  readonly handedIn = computed(() =>
+    this.settled() && !this.freezeType() ? this.result() : null,
+  );
   /** A job nobody named is called by its task text; its first line is the title. */
   readonly title = computed(() => jobHeading(this.job()) || this.job()?.id.slice(0, 8) || '');
   readonly hasLongTask = computed(() => {
@@ -804,24 +856,24 @@ export class JobReviewComponent {
     return id ? (this.projectNames().get(id) ?? null) : null;
   });
   readonly items = computed<DeskItem[]>(() => {
-    const result = this.result();
-    return result && !this.freezeType() ? deskItems(result) : [];
+    const result = this.handedIn();
+    return result ? deskItems(result) : [];
   });
   private readonly lines = computed(() => {
-    const result = this.result();
-    return result ? verdictLines(result, this.transloco.getActiveLang()) : [];
+    const result = this.handedIn();
+    return result
+      ? verdictLines(result, this.transloco.getActiveLang(), this.pullRequest()?.number)
+      : [];
   });
   readonly paragraphs = computed(() => verdictParagraphs(this.lines()));
   /** A result with something missing or failed: sending it back is the plain next step. */
-  readonly advisesChanges = computed(
-    () => !this.freezeType() && this.result()?.verdict.state === 'problem',
-  );
+  readonly advisesChanges = computed(() => this.handedIn()?.verdict.state === 'problem');
   readonly verdictTitle = computed(() =>
-    verdictTitleKey(this.phase(), this.result()?.verdict.state ?? 'look'),
+    verdictTitleKey(this.phase(), this.handedIn()?.verdict.state ?? 'look'),
   );
   readonly verdictIcon = computed(() => {
-    if (this.phase() === 'working') return 'hourglass_empty';
-    switch (this.result()?.verdict.state) {
+    if (this.underway()) return 'hourglass_empty';
+    switch (this.handedIn()?.verdict.state) {
       case 'ready':
         return 'check';
       case 'problem':
@@ -830,21 +882,35 @@ export class JobReviewComponent {
         return 'priority_high';
     }
   });
-  readonly summary = computed(() => this.result()?.summary || this.frozenData()?.summary || null);
-  readonly notes = computed(() => this.result()?.notes || this.frozenData()?.notes || null);
+  readonly summary = computed(() => this.handedIn()?.summary || this.frozenData()?.summary || null);
+  readonly notes = computed(() => this.handedIn()?.notes || this.frozenData()?.notes || null);
   readonly isLoading = signal(false);
   readonly isApproving = signal(false);
   readonly isResuming = signal(false);
   readonly isUpgrading = signal(false);
   readonly resultMessage = signal<string | null>(null);
   readonly resultIsError = signal(false);
+  /** After a decision, and only once the job is known to wait no longer. */
+  readonly offersNext = computed(
+    () => this.hasNext() && !!this.resultMessage() && !this.resultIsError() && this.phase() !== 'waiting',
+  );
   readonly confirmingApprove = signal(false);
+  readonly approveLabel = computed(() => {
+    if (this.isApproving()) return 'jobReview.actions.approving';
+    if (this.confirmingApprove()) return 'jobReview.actions.confirmApprove';
+    return this.advisesChanges() ? 'jobResult.decision.approveAnyway' : 'jobReview.actions.approve';
+  });
+  readonly approveLabels = computed(() => [
+    this.advisesChanges() ? 'jobResult.decision.approveAnyway' : 'jobReview.actions.approve',
+    'jobReview.actions.confirmApprove',
+    'jobReview.actions.approving',
+  ]);
   readonly ideLoading = signal(false);
   readonly isExportingToCloud = signal(false);
   /** The outbox affordance this job offers (core/util/job-cloud). */
   /** Unknown counts as yes: the server decides what it copies. */
   readonly hasDeliverables = computed(
-    () => !this.freezeType() && this.result()?.deliverables.length !== 0,
+    () => !this.freezeType() && this.handedIn()?.deliverables.length !== 0,
   );
   readonly cloudAction = computed(() => {
     const job = this.job();
@@ -876,14 +942,10 @@ export class JobReviewComponent {
   feedbackText = '';
 
   constructor() {
-    // The queue answers after the decision: the way on takes the focus from
-    // the message that announced it.
+    // The way on appears once the queue and the job have both answered, in
+    // either order: it takes the focus from the message before it.
     effect(() => {
-      if (!this.hasNext()) return;
-      const host = this.host.nativeElement as HTMLElement;
-      if (untracked(() => host.querySelector('.message')) === document.activeElement) {
-        this.focusSoon('[data-testid="review-next"] button');
-      }
+      if (this.offersNext()) this.focusSoon('[data-testid="review-next"] button', '.dock');
     });
     this.destroyRef.onDestroy(() => {
       if (this.idePollingInterval) clearInterval(this.idePollingInterval);
@@ -910,21 +972,41 @@ export class JobReviewComponent {
     this.result.set(null);
     this.resultLoaded.set(false);
     this.resultFailed.set(false);
+    this.opened.set(false);
     this.frozenData.set(null);
+    this.frozenLoaded.set(false);
     this.resultMessage.set(null);
+    // A request for the job before may still be out; it is not this job's.
+    for (const busy of [this.isApproving, this.isResuming, this.isUpgrading, this.isExportingToCloud]) {
+      busy.set(false);
+    }
     this.repositoryDatasources.set([]);
     this.pullRequestStatus.set(null);
     this.pullRequestStatusUnavailable.set(false);
+    this.reading += 1;
     if (jobId) this.loadJob();
   }
 
   /**
-   * Called by the Mode A diff-review child after a successful
-   * accept/reject. Refresh the job from the server so the parent panel
-   * re-renders with the new status (completed) and the diff UI
-   * disappears.
+   * The diff child applied or discarded the changes. Either way the job is
+   * complete now, and the diff gives way to the result.
    */
-  onDiffResolved(): void {
+  onDiffResolved(decision: 'accepted' | 'rejected'): void {
+    const jobId = this.currentJobId();
+    if (!jobId) return;
+    this.resultMessage.set(
+      this.transloco.translate(
+        decision === 'accepted' ? 'jobReview.messages.approved' : 'toasts.jobs.diffRejected',
+      ),
+    );
+    this.resultIsError.set(false);
+    this.decided.emit(jobId);
+    this.loadJob();
+  }
+
+  /** Someone asked for the latest state: what was just done is old news. */
+  refresh(): void {
+    this.resultMessage.set(null);
     this.loadJob();
   }
 
@@ -936,18 +1018,20 @@ export class JobReviewComponent {
   loadJob(): void {
     const jobId = this.currentJobId();
     if (!jobId) return;
+    const read = ++this.reading;
 
-    if (this.job()?.id !== jobId) this.isLoading.set(true);
+    const known = this.job()?.id === jobId;
+    if (!known) this.isLoading.set(true);
 
     this.api.getJob(jobId).subscribe((job) => {
-      if (this.currentJobId() !== jobId) return;
-      this.job.set(job);
+      if (read !== this.reading) return;
       this.isLoading.set(false);
-      if (!job) return;
-      if (this.focusTitle) {
-        this.focusTitle = false;
-        this.focusSoon('.title');
+      if (!job && known) {
+        this.resultFailed.set(true);
+        return;
       }
+      this.job.set(job);
+      if (!job) return;
 
       this.loadRepositoryDatasources(jobId);
       if (this.pullRequest()) this.loadPullRequestStatus(jobId);
@@ -956,6 +1040,7 @@ export class JobReviewComponent {
         this.loadFrozenData(jobId);
       } else {
         this.frozenData.set(null);
+        this.frozenLoaded.set(false);
       }
     });
   }
@@ -963,26 +1048,49 @@ export class JobReviewComponent {
   loadResult(): void {
     const jobId = this.currentJobId();
     if (!jobId) return;
+    const read = this.reading;
     this.resultFailed.set(false);
-    this.api.getJobResult(jobId).subscribe({
+    this.api.getJobResult(jobId).pipe(timeout(RESULT_TIMEOUT_MS)).subscribe({
       next: (result) => {
-        if (this.currentJobId() !== jobId) return;
+        if (read !== this.reading) return;
+        // A new round hands in the same paths, and so the same IDs.
+        const shown = this.result();
+        const same =
+          !!result.revision &&
+          result.revision === shown?.revision &&
+          result.recorded_at === shown.recorded_at;
+        if (shown && !same) this.contents.reset(jobId);
         this.result.set(result);
         this.resultLoaded.set(true);
+        this.reveal();
       },
       error: (error: {status?: number}) => {
-        if (this.currentJobId() !== jobId) return;
+        if (read !== this.reading) return;
         // 404 is an answer: the job has not handed anything in.
-        this.resultFailed.set(error?.status !== 404);
+        if (error?.status === 404) this.result.set(null);
+        else this.resultFailed.set(true);
         this.resultLoaded.set(true);
+        this.reveal();
       },
     });
   }
 
+  private reveal(): void {
+    if (this.opened() || !this.settled()) return;
+    this.opened.set(true);
+    if (this.focusTitle) {
+      this.focusTitle = false;
+      this.focusSoon('.title');
+    }
+  }
+
   private loadFrozenData(jobId: string): void {
+    const read = this.reading;
     this.api.getFrozenJobData(jobId).subscribe((data) => {
-      if (this.currentJobId() !== jobId) return;
+      if (read !== this.reading) return;
       this.frozenData.set(data as FrozenJobData | null);
+      this.frozenLoaded.set(true);
+      this.reveal();
     });
   }
 
@@ -997,9 +1105,8 @@ export class JobReviewComponent {
   /** Put an item in the viewer from further down the page. */
   showItem(id: string): void {
     this.desk()?.select(id);
-    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
     (this.deskElement()?.nativeElement as HTMLElement | undefined)?.scrollIntoView({
-      behavior: reduced ? 'auto' : 'smooth',
+      behavior: scrollBehavior(),
       block: 'center',
     });
   }
@@ -1022,13 +1129,17 @@ export class JobReviewComponent {
   }
 
   /** Move the focus to something the next render brings, so it is never lost
-   *  with the control that was used. */
-  private focusSoon(selector: string): void {
-    setTimeout(() =>
-      (this.host.nativeElement as HTMLElement).querySelector<HTMLElement>(selector)?.focus(),
-    );
+   *  with the control that was used. Someone who moved it out of `area`
+   *  meanwhile, to type somewhere else, keeps it. */
+  private focusSoon(selector: string, area?: string): void {
+    setTimeout(() => {
+      const host = this.host.nativeElement as HTMLElement;
+      const active = document.activeElement;
+      const within = area ? host.querySelector(area) : host;
+      if (active && active !== document.body && !within?.contains(active)) return;
+      host.querySelector<HTMLElement>(selector)?.focus();
+    });
   }
-
 
   private loadRepositoryDatasources(jobId: string): void {
     this.api.getJobDatasources(jobId).subscribe((datasources) => {
@@ -1074,6 +1185,7 @@ export class JobReviewComponent {
     this.resultIsError.set(false);
     this.api.createJobReviewSession(jobId).subscribe((result) => {
       this.reviewSessionLoading.set(false);
+      if (this.currentJobId() !== jobId) return;
       if (!result?.thread_id) {
         this.resultMessage.set(
           this.transloco.translate('jobReview.messages.reviewSessionFailed'),
@@ -1299,94 +1411,70 @@ export class JobReviewComponent {
       this.confirmTimeout = null;
     }
 
-    const jobId = this.currentJobId();
-    if (!jobId) return;
-
-    this.isApproving.set(true);
-    this.resultMessage.set(null);
-
-    this.api.approveJob(jobId, undefined, {announce: false}).subscribe((result) => {
-      this.isApproving.set(false);
-      if (result) {
-        this.resultMessage.set(this.transloco.translate('jobReview.messages.approved'));
-        this.resultIsError.set(false);
-        this.decided.emit(jobId);
-        this.loadJob();
-        this.focusSoon('.message');
-      } else {
-        this.resultMessage.set(this.transloco.translate('jobReview.messages.approveFailed'));
-        this.resultIsError.set(true);
-      }
-    });
+    this.decide(
+      (jobId) => this.api.approveJob(jobId, undefined, {announce: false}),
+      this.isApproving,
+      {done: 'approved', failed: 'approveFailed'},
+    );
   }
 
   upgradeToVm(): void {
-    const jobId = this.currentJobId();
-    if (!jobId) return;
-
-    this.isUpgrading.set(true);
-    this.resultMessage.set(null);
-
-    this.api.upgradeJobToVm(jobId).subscribe((result) => {
-      this.isUpgrading.set(false);
-      if (result) {
-        this.resultMessage.set(this.transloco.translate('jobReview.messages.upgradeInitiated'));
-        this.resultIsError.set(false);
-        this.decided.emit(jobId);
-        this.loadJob();
-        this.focusSoon('.message');
-      } else {
-        this.resultMessage.set(this.transloco.translate('jobReview.messages.upgradeFailed'));
-        this.resultIsError.set(true);
-      }
+    this.decide((jobId) => this.api.upgradeJobToVm(jobId), this.isUpgrading, {
+      done: 'upgradeInitiated',
+      failed: 'upgradeFailed',
     });
   }
 
   continueJob(): void {
-    const jobId = this.currentJobId();
-    if (!jobId) return;
-
-    this.isResuming.set(true);
-    this.resultMessage.set(null);
-
-    this.api.resumeJob(jobId, undefined, undefined, {announce: false}).subscribe((result) => {
-      this.isResuming.set(false);
-      if (result) {
-        this.resultMessage.set(this.transloco.translate('jobReview.messages.continuing'));
-        this.resultIsError.set(false);
-        this.decided.emit(jobId);
-        this.loadJob();
-        this.focusSoon('.message');
-      } else {
-        this.resultMessage.set(this.transloco.translate('jobReview.messages.continueFailed'));
-        this.resultIsError.set(true);
-      }
-    });
+    this.decide(
+      (jobId) => this.api.resumeJob(jobId, undefined, undefined, {announce: false}),
+      this.isResuming,
+      {done: 'continuing', failed: 'continueFailed'},
+    );
   }
 
   continueWithFeedback(): void {
-    const jobId = this.currentJobId();
-    if (!jobId || !this.feedbackText.trim()) return;
-
-    this.isResuming.set(true);
-    this.resultMessage.set(null);
-
     const feedback = this.feedbackText.trim();
-    this.api.resumeJob(jobId, feedback, undefined, {announce: false}).subscribe((result) => {
-      this.isResuming.set(false);
-      if (result) {
-        this.resultMessage.set(this.transloco.translate('jobReview.messages.resumedWithFeedback'));
-        this.resultIsError.set(false);
+    if (!feedback) return;
+    this.decide(
+      (jobId) => this.api.resumeJob(jobId, feedback, undefined, {announce: false}),
+      this.isResuming,
+      {done: 'resumedWithFeedback', failed: 'resumeFailed'},
+      () => {
         this.feedbackText = '';
         this.feedbackOpen.set(false);
         this.sentFeedback.set(feedback);
-        this.decided.emit(jobId);
-        this.loadJob();
-        this.focusSoon('.message');
-      } else {
-        this.resultMessage.set(this.transloco.translate('jobReview.messages.resumeFailed'));
-        this.resultIsError.set(true);
-      }
+      },
+    );
+  }
+
+  /** Send a decision about the open job and say what came of it. */
+  private decide(
+    request: (jobId: string) => Observable<unknown>,
+    busy: WritableSignal<boolean>,
+    messages: {done: string; failed: string},
+    afterwards?: () => void,
+  ): void {
+    const jobId = this.currentJobId();
+    if (!jobId) return;
+    busy.set(true);
+    this.resultMessage.set(null);
+    request(jobId).subscribe((answer) => {
+      if (answer) this.decided.emit(jobId);
+      // Someone may have gone on to another job, and the page is that job's
+      // now. A failure has its toast in any case.
+      if (this.currentJobId() !== jobId) return;
+      busy.set(false);
+      this.resultMessage.set(
+        this.transloco.translate(`jobReview.messages.${answer ? messages.done : messages.failed}`),
+      );
+      this.resultIsError.set(!answer);
+      if (!answer) return;
+      afterwards?.();
+      this.loadJob();
+      // The verdict at the top now says how the job stands.
+      this.scroller()?.nativeElement.scrollTo?.({top: 0, behavior: scrollBehavior()});
+      this.focusSoon('.message', '.dock');
     });
   }
 
@@ -1406,6 +1494,7 @@ export class JobReviewComponent {
     this.resultMessage.set(null);
 
     this.api.exportJobToSharedFolder(jobId).subscribe((result) => {
+      if (this.currentJobId() !== jobId) return;
       this.isExportingToCloud.set(false);
       if (result) {
         this.resultIsError.set(false);
