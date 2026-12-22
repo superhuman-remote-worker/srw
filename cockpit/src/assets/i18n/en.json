@@ -1113,6 +1113,7 @@
       "resume": "Resume",
       "retryRecovery": "Retry recovery",
       "review": "Review",
+      "viewResult": "View result",
       "delete": "Delete",
       "confirmDelete": "Confirm?",
       "promote": "Promote",
@@ -4553,35 +4554,35 @@
     }
   },
   "jobReviewPage": {
-    "title": "Job Review",
+    "title": "Review",
     "refresh": "Refresh",
     "loading": "Loading...",
-    "empty": "No jobs awaiting review.",
+    "empty": "Nothing is waiting for your review",
     "listAriaLabel": "Jobs awaiting review",
-    "pendingBadge": "Pending review",
-    "timeNow": "now"
+    "emptyHint": "When a job finishes and needs your decision, its result opens here.",
+    "openJobs": "Open jobs",
+    "previous": "Previous job",
+    "next": "Next job",
+    "position": "{{index}} of {{count}} waiting",
+    "waiting_one": "1 waiting",
+    "waiting_other": "{{count}} waiting"
   },
   "jobReview": {
     "empty": {
       "selectJob": "Select a job to review",
-      "notFound": "Job not found",
-      "notPending": "This job is not awaiting review."
+      "notFound": "Job not found"
     },
     "loading": "Loading...",
     "sections": {
-      "job": "Job",
+      "job": "Details",
       "summary": "Summary",
-      "confidence": "Confidence",
-      "deliverables": "Deliverables",
-      "agentNotes": "Agent Notes",
-      "delivery": "Delivery"
+      "agentNotes": "Notes from the agent",
+      "delivery": "Where to find it"
     },
     "meta": {
       "jobId": "Job ID",
       "created": "Created: {{date}}"
     },
-    "summaryEmpty": "No summary provided",
-    "noFrozenData": "No frozen job data available",
     "links": {
       "sourceRepository": "Source repository",
       "branch": "Branch {{branch}}",
@@ -4597,7 +4598,7 @@
       "openIde": "Open in Web IDE",
       "openCloudFolder": "Open cloud folder"
     },
-    "cloudFolderDisclaimer": "Preview — results are copied to a shared cloud folder you can browse. Use the feedback box below to request changes; edits made directly in this folder won't reach the agent and will be replaced when the job continues.",
+    "cloudFolderDisclaimer": "The results are copied into this shared folder. Edits made there do not reach the agent and are replaced when the job continues.",
     "outbox": {
       "delivered": "{{count}} file(s) in the job's cloud folder.",
       "failed": "The copy into the job's cloud folder failed: {{reason}}.",
@@ -4634,13 +4635,12 @@
     "actions": {
       "continuing": "Continuing...",
       "continue": "Continue",
-      "confirmApprove": "Confirm Approve?",
+      "confirmApprove": "Click again to approve",
       "approving": "Approving...",
       "approve": "Approve",
-      "orContinueFeedback": "or continue with feedback",
-      "feedbackPlaceholder": "Write feedback or additional instructions for the agent...",
-      "resuming": "Resuming...",
-      "continueWithFeedback": "Continue with Feedback",
+      "feedbackPlaceholder": "What should be different? The agent continues with this.",
+      "resuming": "Sending...",
+      "continueWithFeedback": "Send to the agent",
       "viewerHint": "Only the job's owner and project editors can approve this job, continue it or send feedback.",
       "exportingToCloud": "Exporting...",
       "exportToCloud": "Export to cloud",
@@ -4649,16 +4649,181 @@
       "preparingReviewSession": "Preparing review session..."
     },
     "messages": {
-      "approved": "Job approved successfully.",
+      "approved": "Approved. The job is complete.",
       "approveFailed": "Failed to approve job. Check console for details.",
       "upgradeInitiated": "VM upgrade initiated. The job will resume once the VM is ready.",
       "upgradeFailed": "Failed to upgrade to VM. Check console for details.",
       "continuing": "Job continuing. Agent will resume execution.",
       "continueFailed": "Failed to continue job. Check console for details.",
-      "resumedWithFeedback": "Job resumed with feedback. Agent will continue working.",
+      "resumedWithFeedback": "Sent. The agent continues with your feedback.",
       "resumeFailed": "Failed to resume job. Check console for details.",
       "openCloudFolderFailed": "Failed to open cloud folder. Check console for details.",
       "reviewSessionFailed": "Failed to create the review session. Check console for details."
+    }
+  },
+  "jobResult": {
+    "byline": {
+      "finished": "Handed in {{date}}",
+      "created": "Started {{date}}",
+      "expert": "by {{name}}",
+      "project": "in {{name}}"
+    },
+    "verdict": {
+      "waiting": {
+        "ready": "Ready for your review",
+        "look": "Needs a closer look",
+        "problem": "Something is missing or failed"
+      },
+      "done": {
+        "ready": "Done, and everything is in place",
+        "look": "Done, with open points",
+        "problem": "Done, but something is missing or failed"
+      },
+      "working": "The agent is working on it again. This is its last result.",
+      "stopped": "The job stopped. This is what it handed in."
+    },
+    "reason": {
+      "deliverable_missing_one": "{{names}} is missing: the agent named it, but it is not in the job's files.",
+      "deliverable_missing_other": "{{count}} deliverables are missing: {{names}}.",
+      "deliverable_empty_one": "{{names}} is empty.",
+      "deliverable_empty_other": "{{count}} deliverables are empty: {{names}}.",
+      "check_failed_one": "A check failed: {{names}}.",
+      "check_failed_other": "{{count}} checks failed: {{names}}.",
+      "review_blocking_one": "The reviewing agent sent it back over one open point.",
+      "review_blocking_other": "The reviewing agent sent it back over {{count}} open points.",
+      "deliverable_unchecked_one": "A deliverable could not be checked because the job's files were out of reach.",
+      "deliverable_unchecked_other": "{{count}} deliverables could not be checked because the job's files were out of reach.",
+      "evidence_unavailable_one": "A piece of evidence could not be read: {{names}}.",
+      "evidence_unavailable_other": "{{count}} pieces of evidence could not be read: {{names}}.",
+      "review_findings_one": "The reviewing agent left one remark.",
+      "review_findings_other": "The reviewing agent left {{count}} remarks.",
+      "agent_unsure_one": "The agent itself is not sure about this result.",
+      "agent_unsure_other": "The agent itself is not sure about this result.",
+      "nothing_to_check_one": "The agent named no files and no checks, so there is only its summary to go by.",
+      "nothing_to_check_other": "The agent named no files and no checks, so there is only its summary to go by."
+    },
+    "fact": {
+      "deliverablesAll_one": "The deliverable is in place.",
+      "deliverablesAll_other": "All {{count}} deliverables are in place.",
+      "deliverablesAll_two": "Both deliverables are in place.",
+      "deliverablesSome": "{{found}} of {{count}} deliverables are in place.",
+      "elsewhereMore_one": "1 more is kept outside the job's files.",
+      "elsewhereMore_other": "{{count}} more are kept outside the job's files.",
+      "elsewhere_one": "The deliverable is kept outside the job's files.",
+      "elsewhere_other": "The {{count}} deliverables are kept outside the job's files.",
+      "checksPassed_one": "The agent ran 1 check and it passed.",
+      "checksPassed_other": "The agent ran {{count}} checks and all passed.",
+      "checksSome": "{{passed}} of the agent's {{count}} checks passed.",
+      "checksSkipped_one": "1 thing was not checked.",
+      "checksSkipped_other": "{{count}} things were not checked.",
+      "reviewClean": "A second agent reviewed it and has no open points."
+    },
+    "pause": {
+      "title": "Paused between two phases",
+      "text": "The agent finished a phase and waits for you. Continue, or tell it what to do differently first."
+    },
+    "failed": {
+      "title": "The result could not be loaded",
+      "text": "You can still decide below; the files and checks are not shown."
+    },
+    "none": {
+      "title": "Nothing handed in yet",
+      "text": "This job has not reported a result. It appears here once the agent finishes."
+    },
+    "desk": {
+      "label": "What the job handed in",
+      "list": "Files",
+      "deliverables": "Deliverables",
+      "evidence": "Evidence"
+    },
+    "state": {
+      "missing": "Missing",
+      "empty": "Empty",
+      "elsewhere": "Kept elsewhere",
+      "unchecked": "Not checked",
+      "unreadable": "Could not be read"
+    },
+    "item": {
+      "missing": {
+        "title": "{{name}} is missing",
+        "text": "The agent named {{path}}, but the file is not in the job's files. Request changes to have it delivered."
+      },
+      "empty": {
+        "title": "{{name}} is empty",
+        "text": "{{path}} exists but has no content."
+      },
+      "in_repository": {
+        "title": "{{name}} is in the project's repository",
+        "text": "Open the branch or the pull request to see {{path}}."
+      },
+      "knowledge_note": {
+        "title": "{{name}} is a knowledge note",
+        "text": "Find it in the project's knowledge base."
+      },
+      "pull_request": {
+        "title": "Delivered as a pull request",
+        "text": "Open it from the links below the files."
+      },
+      "storage_unavailable": {
+        "title": "{{name}} was not checked",
+        "text": "The job's files are out of reach right now. Refresh to try again."
+      },
+      "unreadable": {
+        "title": "{{name}} could not be read",
+        "text": "The file changed after it was handed in, is too large, or is no longer there."
+      },
+      "folder": {
+        "title": "{{name}} is a folder with {{count}} files",
+        "text": "Open the job workspace to browse {{path}}."
+      },
+      "noPreview": {
+        "title": "No preview for this kind of file",
+        "text": "Download {{path}} to open it."
+      }
+    },
+    "viewer": {
+      "loading": "Loading the file",
+      "failed": "The file could not be loaded",
+      "retry": "Try again",
+      "download": "Download",
+      "expand": "View full screen",
+      "close": "Close",
+      "fit": "Fit to the window",
+      "actualSize": "Show at full size",
+      "previous": "Previous",
+      "next": "Next",
+      "position": "{{index}} of {{count}}",
+      "collected": "Added from the evidence folder",
+      "noPdf": "This browser cannot show PDF files here"
+    },
+    "checks": {
+      "title": "What the agent checked",
+      "passed": "Passed",
+      "failed": "Failed",
+      "not_checked": "Not checked"
+    },
+    "task": "The task",
+    "cloud": {
+      "title": "Cloud folder",
+      "hint": "Copies the deliverables into a cloud folder shared with the job's owner. Evidence stays here."
+    },
+    "review": {
+      "title": "Second review",
+      "clean": "Another agent reviewed the result. It has no open points after round {{rounds}}.",
+      "open": "Another agent reviewed the result. Open after round {{rounds}}:",
+      "returned": "Another agent sent the result back in round {{rounds}}."
+    },
+    "citations": {
+      "title": "Sources",
+      "text": "{{verified}} of {{total}} quotes were found in their source."
+    },
+    "decision": {
+      "requestChanges": "Request changes",
+      "giveFeedback": "Give feedback",
+      "cancel": "Cancel",
+      "next": "Review the next one",
+      "note": "Approving completes the job. Requesting changes sends it back to the agent.",
+      "noteStop": "The job waits until you decide."
     }
   },
   "jobDiffReview": {

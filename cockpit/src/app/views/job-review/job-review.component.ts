@@ -1,18 +1,42 @@
-import {Component, DestroyRef, computed, effect, inject, signal} from '@angular/core';
+import {
+  Component,
+  DestroyRef,
+  ElementRef,
+  computed,
+  effect,
+  inject,
+  input,
+  output,
+  signal,
+  untracked,
+  viewChild,
+} from '@angular/core';
 import {Router} from '@angular/router';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
 import {ApiService, IdeSessionStatus} from '../../core/services/api.service';
 import {DataService} from '../../core/services/data.service';
 import {UserService} from '../../core/services/user.service';
 import {Datasource, Job, ProjectMemberRole, PullRequestStatus, RepositoryForge} from '../../core/models/api.model';
+import type {JobResult, JobResultCheck, JobResultCheckStatus} from '../../core/models/job-result.model';
 import {mayChangeJob, projectRoles} from '../../core/util/job-control';
 import {environment} from '../../core/environment';
 import {AppButtonComponent} from '../../ui/button';
 import {AppBadgeComponent, type BadgeTone} from '../../ui/badge';
+import {AppIconComponent} from '../../ui/icon';
 import {AppTextareaComponent} from '../../ui/textarea';
 import {AppSpinnerComponent} from '../../ui/spinner';
 import {AppCopyFieldComponent} from '../../ui/copy-field';
 import {JobDiffReviewComponent} from '../job-diff-review/job-diff-review.component';
+import {CanvasMarkdownRendererComponent} from '../canvas/canvas-renderers.component';
+import {JobResultContentService} from './job-result-content.service';
+import {JobResultDeskComponent} from './job-result-desk.component';
+import {
+  DeskItem,
+  deskItems,
+  resultPhase,
+  verdictLines,
+  verdictTitleKey,
+} from './job-result-presentation';
 import {
   asRecord,
   effectiveJobStatus,
@@ -26,7 +50,7 @@ import {
 } from '../../core/util/workspace-contract-presentation';
 import {jobRunsInVm} from '../../core/util/vm-lifecycle';
 import {jobWorkspaceUrl} from '../../core/util/job-workspace-url';
-import {jobDisplayName} from '../../core/util/job-name';
+import {jobNameSuggestion} from '../../core/util/job-name';
 import {
   checkoutCaptureState,
   jobCloudAction,
@@ -36,15 +60,9 @@ import {
 
 interface FrozenJobData {
   freeze_type?: string;    // "phase_boundary" | "job_complete" | "vm_upgrade_required"
-  phase_type?: string;     // "strategic" | "tactical"
   summary?: string;
-  deliverables?: string[];
-  confidence?: number;
   notes?: string;
-  phase_number?: number;
-  frozen_at?: string;
   command?: string;        // sudo command that triggered vm_upgrade_required freeze
-  reason?: string;         // why the freeze happened
 }
 
 export interface JobPullRequest {
@@ -172,12 +190,14 @@ export function selectDeliveryRepository(
 }
 
 /**
- * Job Review component for approving or continuing frozen jobs.
+ * One job's result: the verdict in words, the work itself, what was checked,
+ * and the decision.
  *
- * Displayed as a panel in the cockpit layout. When a job in `pending_review`
- * status is selected, shows the frozen job metadata and provides:
- * - Approve button (marks job as completed)
- * - Feedback textarea + Continue button (resumes with feedback)
+ * Shown on `/jobs/review` and as a workbench panel, so it lays itself out by
+ * its own width. A job that is not waiting for a decision shows the same
+ * result without the decision bar. Three stops have no result to show and
+ * keep their own body: a pause between phases, a job that needs a VM, and a
+ * project-folder diff.
  */
 @Component({
   selector: 'app-job-review',
@@ -186,43 +206,31 @@ export function selectDeliveryRepository(
     TranslocoPipe,
     AppButtonComponent,
     AppBadgeComponent,
+    AppIconComponent,
     AppTextareaComponent,
     AppSpinnerComponent,
     AppCopyFieldComponent,
+    CanvasMarkdownRendererComponent,
     JobDiffReviewComponent,
+    JobResultDeskComponent,
   ],
+  providers: [JobResultContentService],
   template: `
-    <div class="review-container">
+    <div class="review">
       @if (!currentJobId()) {
-        <div class="empty-state">
-          <span class="empty-hint">{{ 'jobReview.empty.selectJob' | transloco }}</span>
+        <div class="empty">
+          <p>{{ 'jobReview.empty.selectJob' | transloco }}</p>
         </div>
       } @else if (isLoading()) {
-        <div class="loading-state">
+        <div class="empty" role="status">
           <app-spinner size="lg" tone="accent" />
-          <span>{{ 'jobReview.loading' | transloco }}</span>
+          <p>{{ 'jobReview.loading' | transloco }}</p>
         </div>
       } @else if (!job()) {
-        <div class="empty-state">
-          <span class="empty-hint">{{ 'jobReview.empty.notFound' | transloco }}</span>
+        <div class="empty">
+          <p>{{ 'jobReview.empty.notFound' | transloco }}</p>
         </div>
-      } @else if (job()!.status !== 'pending_review') {
-        <div class="not-review-state">
-          <div class="status-info">
-            <app-badge [tone]="jobStatusTone(effectiveJobStatus(job()!))" size="sm">
-              @if (jobStatusLabelKey(effectiveJobStatus(job()!)); as statusKey) {
-                {{ statusKey | transloco }}
-              } @else {
-                {{ effectiveJobStatus(job()!) }}
-              }
-            </app-badge>
-          </div>
-          <span class="status-message">
-            {{ 'jobReview.empty.notPending' | transloco }}
-          </span>
-          <span class="job-desc">{{ jobName(job()) }}</span>
-        </div>
-      } @else if (job()!.diff_status === 'pending') {
+      } @else if (phase() === 'waiting' && job()!.diff_status === 'pending') {
         <!-- Mode A diff review (see knowledge-history/done/job_cloud_export.md).
              @defer keeps the review surface (and Monaco's loader with it) out
              of the initial bundle, which sits at 2.70MB against a 2.75MB
@@ -234,638 +242,476 @@ export function selectDeliveryRepository(
             (resolved)="onDiffResolved()"
           />
         } @placeholder {
-          <div class="diff-defer-placeholder"></div>
+          <div class="empty"></div>
         }
       } @else {
-        <!-- Pending Review State -->
-        <div class="review-content">
-          <!-- Job Info -->
-          <div class="section">
-            <div class="section-header">{{ 'jobReview.sections.job' | transloco }}</div>
-            <div class="job-description">{{ job()!.description }}</div>
-            <div class="job-meta">
-              <app-copy-field class="meta-item" [label]="'jobReview.meta.jobId' | transloco" [value]="job()!.id" />
-              <span class="meta-item">{{ 'jobReview.meta.created' | transloco: {date: formatDate(job()!.created_at)} }}</span>
-              @if (job()!.workspace_contract) {
-                <span
-                  class="meta-item workspace-contract"
-                  [class.warning]="workspaceContractWarns()"
-                  [title]="workspaceContractTitle()"
-                >{{ workspaceContractSummary() }}</span>
-              }
-              @if (job()!.workspace_lifecycle; as lifecycle) {
-                <span class="meta-item" role="status">{{ ('jobs.lifecycle.state.' + lifecycle.state) | transloco }}</span>
-              }
-            </div>
-          </div>
-
-          <!-- Frozen Job Summary -->
-          @if (frozenData()) {
-            <div class="section">
-              <div class="section-header">{{ 'jobReview.sections.summary' | transloco }}</div>
-              <div class="summary-text">{{ frozenData()!.summary || ('jobReview.summaryEmpty' | transloco) }}</div>
-            </div>
-
-            <!-- Confidence -->
-            @if (frozenData()!.confidence !== undefined) {
-              <div class="section">
-                <div class="section-header">{{ 'jobReview.sections.confidence' | transloco }}</div>
-                <div class="confidence-bar">
-                  <div
-                    class="confidence-fill"
-                    [style.width.%]="(frozenData()!.confidence || 0) * 100"
-                    [class.low]="(frozenData()!.confidence || 0) < 0.5"
-                    [class.medium]="(frozenData()!.confidence || 0) >= 0.5 && (frozenData()!.confidence || 0) < 0.8"
-                    [class.high]="(frozenData()!.confidence || 0) >= 0.8"
-                  ></div>
-                </div>
-                <span class="confidence-label">{{ ((frozenData()!.confidence || 0) * 100).toFixed(0) }}%</span>
-              </div>
-            }
-
-            <!-- Deliverables -->
-            @if (frozenData()!.deliverables && frozenData()!.deliverables!.length > 0) {
-              <div class="section">
-                <div class="section-header">{{ 'jobReview.sections.deliverables' | transloco }}</div>
-                <ul class="deliverables-list">
-                  @for (d of frozenData()!.deliverables!; track d) {
-                    <li class="deliverable-item">{{ d }}</li>
-                  }
-                </ul>
-              </div>
-            }
-
-            <!-- Agent Notes -->
-            @if (frozenData()!.notes) {
-              <div class="section">
-                <div class="section-header">{{ 'jobReview.sections.agentNotes' | transloco }}</div>
-                <div class="notes-text">{{ frozenData()!.notes }}</div>
-              </div>
-            }
-          } @else {
-            <div class="section">
-              <div class="section-header">{{ 'jobReview.sections.summary' | transloco }}</div>
-              <div class="summary-text muted">{{ 'jobReview.noFrozenData' | transloco }}</div>
-            </div>
-          }
-
-          <!-- Delivery Links -->
-          @if (
-            sourceRepositoryUrl() ||
-            deliveryBranchUrl() ||
-            pullRequest() ||
-            getJobWorkspaceUrl() ||
-            hasSnapshot()
-          ) {
-            <div class="section delivery-section">
-              <div class="section-header">{{ 'jobReview.sections.delivery' | transloco }}</div>
-              <div class="delivery-links">
-                @if (sourceRepositoryUrl()) {
-                  <app-button
-                    variant="secondary"
-                    size="sm"
-                    (clicked)="openExternal(sourceRepositoryUrl()!)"
-                  >
-                    {{ 'jobReview.links.sourceRepository' | transloco }}
-                  </app-button>
+        <div class="scroll" #scroller>
+          <article class="result">
+            <header class="head">
+              <h1 class="title">{{ title() }}</h1>
+              <p class="byline">
+                <span>{{ (result()?.recorded_at ? 'jobResult.byline.finished' : 'jobResult.byline.created') | transloco: {date: formatDate(result()?.recorded_at || job()!.created_at)} }}</span>
+                @if (expert(); as name) {
+                  <span>{{ 'jobResult.byline.expert' | transloco: {name: name} }}</span>
                 }
-                @if (deliveryBranchUrl()) {
-                  <app-button
-                    variant="secondary"
-                    size="sm"
-                    (clicked)="openExternal(deliveryBranchUrl()!)"
-                  >
-                    {{ 'jobReview.links.branch' | transloco: { branch: deliveryBranch() } }}
-                  </app-button>
+                @if (projectName(); as name) {
+                  <span>{{ 'jobResult.byline.project' | transloco: {name: name} }}</span>
                 }
-                @if (pullRequest(); as pr) {
-                  <app-button variant="info" size="sm" (clicked)="openExternal(pr.url)">
-                    {{ 'jobReview.links.pullRequest' | transloco: { number: pr.number } }}
-                    @if (pullRequestStatus(); as live) {
-                      · {{ ('jobReview.links.pullRequestState.' + live.state) | transloco }}
-                    } @else if (pullRequestStatusUnavailable()) {
-                      · {{ 'jobReview.links.pullRequestState.unavailable' | transloco }}
-                    }
-                  </app-button>
-                }
-                @if (pullRequest() && sourceRepository()) {
-                  <app-button
-                    variant="primary"
-                    size="sm"
-                    [loading]="reviewSessionLoading()"
-                    (clicked)="reviewInSession()"
-                  >
-                    @if (reviewSessionLoading()) {
-                      {{ 'jobReview.actions.preparingReviewSession' | transloco }}
+                @if (phase() !== 'waiting') {
+                  <app-badge [tone]="jobStatusTone(effectiveJobStatus(job()!))" size="sm">
+                    @if (jobStatusLabelKey(effectiveJobStatus(job()!)); as statusKey) {
+                      {{ statusKey | transloco }}
                     } @else {
-                      {{ 'jobReview.actions.reviewInSession' | transloco }}
+                      {{ effectiveJobStatus(job()!) }}
                     }
-                  </app-button>
+                  </app-badge>
                 }
-                @if (getJobWorkspaceUrl()) {
-                  <app-button variant="ghost" size="sm" (clicked)="openJobWorkspace()">
-                    {{ 'jobReview.links.jobWorkspace' | transloco }}
-                  </app-button>
-                }
-                @if (hasSnapshot() && canChange()) {
-                  <!-- The IDE edits the job's workspace: not for a viewer. -->
-                  <app-button
-                    variant="ghost"
-                    size="sm"
-                    [loading]="ideLoading()"
-                    (clicked)="openIde()"
-                  >
-                    @if (ideLoading()) {
-                      {{ 'jobReview.links.startingIde' | transloco }}
-                    } @else {
-                      {{ 'jobReview.links.openIde' | transloco }}
-                    }
-                  </app-button>
-                }
-              </div>
-              @if (pullRequest() && sourceRepository()) {
-                <div class="review-session-hint">
-                  {{ 'jobReview.reviewSessionHint' | transloco }}
-                </div>
-              }
-            </div>
-          }
+              </p>
+            </header>
 
-          <!-- A project folder copy that goes through review but has no
-               diff: say so, rather than show nothing. -->
-          @if (noProjectFolderChanges(job()!)) {
-            <div class="section project-folder-copy" data-no-project-folder-changes>
-              {{ projectFolderCopyKey() | transloco }}
-            </div>
-          }
-
-          <!-- The job's outbox: its deliverables copied into a cloud folder
-               shared with its owner, re-synced on demand, for any job whose
-               project-folder diff is not waiting for review. Export and open
-               are two separate clicks: the export takes longer than the
-               browser's transient-activation window, so an auto-open after it
-               would be popup-blocked. -->
-          @if (cloudAction() !== 'none') {
-            <div class="section cloud-folder">
-              @if (outbox(); as record) {
-                <div class="cloud-folder-state" data-outbox-state [attr.data-state]="record.state">
-                  @if (record.state === 'failed') {
-                    {{ 'jobReview.outbox.failed' | transloco:{ reason: ('jobReview.outbox.reason.' + record.reason) | transloco } }}
-                  } @else {
-                    {{ 'jobReview.outbox.delivered' | transloco:{ count: record.files } }}
-                    @if (record.unshared; as unshared) {
-                      {{ ' ' }}<span data-outbox-unshared>{{ 'jobReview.outbox.unshared.' + unshared | transloco }}</span>
-                    }
-                  }
-                </div>
-              }
-              @if (job()!.exported_folder_url) {
-                <app-button
-                  variant="info"
-                  size="sm"
-                  (clicked)="openExportedFolder()"
-                >
-                  {{ 'jobReview.links.openCloudFolder' | transloco }}
-                </app-button>
-              }
-              @if (canChange()) {
-                <!-- The re-sync writes into the owner's cloud folder: not for a viewer. -->
-                <app-button
-                  [variant]="job()!.exported_at ? 'secondary' : 'info'"
-                  size="sm"
-                  [loading]="isExportingToCloud()"
-                  (clicked)="exportToCloud()"
-                  data-testid="review-export"
-                >
-                  @if (isExportingToCloud()) {
-                    {{ 'jobReview.actions.exportingToCloud' | transloco }}
-                  } @else if (job()!.exported_at) {
-                    {{ 'jobReview.actions.resyncCloudFolder' | transloco }}
-                  } @else {
-                    {{ 'jobReview.actions.exportToCloud' | transloco }}
-                  }
-                </app-button>
-                <div class="cloud-folder-hint">
-                  {{ 'jobReview.cloudFolderDisclaimer' | transloco }}
-                </div>
-              }
-            </div>
-          }
-
-          <!-- Actions -->
-          @if (!canChange()) {
-            <!-- A project viewer reads the review; approving, continuing and
-                 sending feedback need an editor (the server refuses them). -->
-            <div class="actions-section">
-              <div class="cloud-folder-hint" data-testid="review-viewer-hint">
-                {{ 'jobReview.actions.viewerHint' | transloco }}
-              </div>
-            </div>
-          } @else {
-          <div class="actions-section">
-            @if (frozenData()?.freeze_type === 'vm_upgrade_required') {
-              <!-- VM Upgrade Required -->
-              <div class="vm-upgrade-section">
-                <div class="upgrade-info">
-                  <div class="upgrade-title">{{ 'jobReview.vmUpgrade.title' | transloco }}</div>
-                  <div class="upgrade-reason">
-                    {{ 'jobReview.vmUpgrade.reason' | transloco }}
-                  </div>
+            @if (freezeType() === 'vm_upgrade_required') {
+              <section class="verdict" data-state="look" data-testid="review-vm-upgrade">
+                <app-icon class="verdict-mark" size="lg">terminal</app-icon>
+                <div>
+                  <h2 class="verdict-title">{{ 'jobReview.vmUpgrade.title' | transloco }}</h2>
+                  <p class="verdict-line">{{ 'jobReview.vmUpgrade.reason' | transloco }}</p>
                   @if (frozenData()!.command) {
-                    <code class="upgrade-command">{{ frozenData()!.command }}</code>
+                    <code class="command">{{ frozenData()!.command }}</code>
                   }
-                  <div class="upgrade-hint">
-                    {{ 'jobReview.vmUpgrade.hint' | transloco }}
-                  </div>
+                  <p class="verdict-line">{{ 'jobReview.vmUpgrade.hint' | transloco }}</p>
                 </div>
-                <div class="action-group">
-                  <app-button
-                    variant="warning"
-                    [loading]="isUpgrading()"
-                    (clicked)="upgradeToVm()"
-                  >
-                    @if (isUpgrading()) {
-                      {{ 'jobReview.vmUpgrade.upgrading' | transloco }}
-                    } @else {
-                      {{ 'jobReview.vmUpgrade.upgradeToVm' | transloco }}
-                    }
-                  </app-button>
-                  <app-button
-                    variant="secondary"
-                    [loading]="isResuming()"
-                    (clicked)="continueJob()"
-                  >
-                    @if (isResuming()) {
-                      {{ 'jobReview.vmUpgrade.resuming' | transloco }}
-                    } @else {
-                      {{ 'jobReview.vmUpgrade.resumeWithoutVm' | transloco }}
-                    }
-                  </app-button>
+              </section>
+            } @else if (freezeType() === 'phase_boundary') {
+              <section class="verdict" data-state="pause" data-testid="review-phase-boundary">
+                <app-icon class="verdict-mark" size="lg">pause</app-icon>
+                <div>
+                  <h2 class="verdict-title">{{ 'jobResult.pause.title' | transloco }}</h2>
+                  <p class="verdict-line">{{ 'jobResult.pause.text' | transloco }}</p>
                 </div>
-              </div>
-            } @else {
-              <!-- Approve / Continue (depends on freeze type) -->
-              <div class="action-group">
-                @if (frozenData()?.freeze_type === 'phase_boundary') {
-                  <app-button
-                    variant="warning"
-                    [loading]="isResuming()"
-                    (clicked)="continueJob()"
-                  >
-                    @if (isResuming()) {
-                      {{ 'jobReview.actions.continuing' | transloco }}
-                    } @else {
-                      {{ 'jobReview.actions.continue' | transloco }}
-                    }
-                  </app-button>
-                } @else {
-                  <app-button
-                    variant="success"
-                    [loading]="isApproving()"
-                    (clicked)="confirmingApprove() ? approveJob() : confirmApprove()"
-                  >
-                    @if (isApproving()) {
-                      {{ 'jobReview.actions.approving' | transloco }}
-                    } @else if (confirmingApprove()) {
-                      {{ 'jobReview.actions.confirmApprove' | transloco }}
-                    } @else {
-                      {{ 'jobReview.actions.approve' | transloco }}
-                    }
-                  </app-button>
-                }
-              </div>
+              </section>
+            } @else if (result(); as handedIn) {
+              <section class="verdict" [attr.data-state]="handedIn.verdict.state" data-testid="result-verdict">
+                <app-icon class="verdict-mark" size="lg">{{ verdictIcon() }}</app-icon>
+                <div>
+                  <h2 class="verdict-title">{{ verdictTitle() | transloco }}</h2>
+                  @for (line of reasons(); track line.key) {
+                    <p class="verdict-line verdict-line--reason">{{ 'jobResult.' + line.key | transloco: line.params }}</p>
+                  }
+                  @if (facts().length) {
+                    <p class="verdict-line">
+                      @for (line of facts(); track line.key) {
+                        <span>{{ 'jobResult.' + line.key | transloco: line.params }}</span>{{ ' ' }}
+                      }
+                    </p>
+                  }
+                </div>
+              </section>
+            } @else if (resultFailed()) {
+              <section class="verdict" data-state="look" role="alert">
+                <app-icon class="verdict-mark" size="lg">cloud_off</app-icon>
+                <div>
+                  <h2 class="verdict-title">{{ 'jobResult.failed.title' | transloco }}</h2>
+                  <p class="verdict-line">{{ 'jobResult.failed.text' | transloco }}</p>
+                  <app-button variant="secondary" size="sm" (clicked)="loadResult()">{{ 'jobResult.viewer.retry' | transloco }}</app-button>
+                </div>
+              </section>
+            } @else if (resultLoaded()) {
+              <section class="verdict" data-state="pause">
+                <app-icon class="verdict-mark" size="lg">hourglass_empty</app-icon>
+                <div>
+                  <h2 class="verdict-title">{{ 'jobResult.none.title' | transloco }}</h2>
+                  <p class="verdict-line">{{ 'jobResult.none.text' | transloco }}</p>
+                </div>
+              </section>
             }
 
-            <!-- Divider -->
-            <div class="divider">
-              <span class="divider-text">{{ 'jobReview.actions.orContinueFeedback' | transloco }}</span>
-            </div>
+            @if (items().length) {
+              <app-job-result-desk [items]="items()" />
+            }
 
-            <!-- Feedback + Continue -->
-            <div class="action-group">
-              <app-textarea
-                [(value)]="feedbackText"
-                [placeholder]="'jobReview.actions.feedbackPlaceholder' | transloco"
-                [rows]="4"
-              />
-              <app-button
-                variant="warning"
-                [loading]="isResuming()"
-                [disabled]="!feedbackText.trim()"
-                (clicked)="continueWithFeedback()"
-              >
-                @if (isResuming()) {
-                  {{ 'jobReview.actions.resuming' | transloco }}
-                } @else {
-                  {{ 'jobReview.actions.continueWithFeedback' | transloco }}
+            <div class="columns">
+              <div class="main">
+                @if (summary(); as text) {
+                  <section data-testid="result-summary">
+                    <h2>{{ 'jobReview.sections.summary' | transloco }}</h2>
+                    <app-canvas-markdown-renderer class="prose" [content]="text" />
+                  </section>
                 }
-              </app-button>
-            </div>
-          </div>
-          }
 
-          <!-- Result Message -->
-          @if (resultMessage()) {
-            <div class="result-message" [class.error]="resultIsError()">
-              {{ resultMessage() }}
+                @if (result()?.checks?.length) {
+                  <section data-testid="result-checks">
+                    <h2>{{ 'jobResult.checks.title' | transloco }}</h2>
+                    <ul class="checks">
+                      @for (check of result()!.checks; track $index) {
+                        <li class="check" [attr.data-status]="check.status">
+                          <app-icon class="check-mark" size="sm" [ariaLabel]="'jobResult.checks.' + check.status | transloco">{{ checkIcon(check.status) }}</app-icon>
+                          <div class="check-body">
+                            <p class="check-title">{{ check.title }}@if (check.status === 'not_checked') {<span class="check-status">{{ 'jobResult.checks.not_checked' | transloco }}</span>}</p>
+                            @if (check.detail) {
+                              <p class="check-detail">{{ check.detail }}</p>
+                            }
+                            @if (evidenceOf(check).length) {
+                              <p class="check-links">
+                                @for (item of evidenceOf(check); track item.id) {
+                                  <button type="button" class="link" (click)="showItem(item.id)">{{ item.name }}</button>
+                                }
+                              </p>
+                            }
+                          </div>
+                        </li>
+                      }
+                    </ul>
+                  </section>
+                }
+
+                @if (notes(); as text) {
+                  <section>
+                    <h2>{{ 'jobReview.sections.agentNotes' | transloco }}</h2>
+                    <app-canvas-markdown-renderer class="prose" [content]="text" />
+                  </section>
+                }
+
+                @if (hasLongTask()) {
+                  <details class="task">
+                    <summary>{{ 'jobResult.task' | transloco }}</summary>
+                    <p class="task-text">{{ job()!.description }}</p>
+                  </details>
+                }
+              </div>
+
+              <aside class="side">
+                @if (sourceRepositoryUrl() || deliveryBranchUrl() || pullRequest() || getJobWorkspaceUrl() || hasSnapshot()) {
+                  <section class="delivery-section">
+                    <h2>{{ 'jobReview.sections.delivery' | transloco }}</h2>
+                    <div class="links">
+                      @if (pullRequest(); as pr) {
+                        <app-button variant="ghost" size="sm" (clicked)="openExternal(pr.url)">
+                          <app-icon size="sm">merge_type</app-icon>
+                          {{ 'jobReview.links.pullRequest' | transloco: { number: pr.number } }}
+                          @if (pullRequestStatus(); as live) {
+                            <span class="link-state" [attr.data-state]="live.state">{{ ('jobReview.links.pullRequestState.' + live.state) | transloco }}</span>
+                          } @else if (pullRequestStatusUnavailable()) {
+                            <span class="link-state">{{ 'jobReview.links.pullRequestState.unavailable' | transloco }}</span>
+                          }
+                        </app-button>
+                      }
+                      @if (deliveryBranchUrl()) {
+                        <app-button variant="ghost" size="sm" (clicked)="openExternal(deliveryBranchUrl()!)">
+                          <app-icon size="sm">account_tree</app-icon>
+                          {{ 'jobReview.links.branch' | transloco: { branch: deliveryBranch() } }}
+                        </app-button>
+                      }
+                      @if (sourceRepositoryUrl()) {
+                        <app-button variant="ghost" size="sm" (clicked)="openExternal(sourceRepositoryUrl()!)">
+                          <app-icon size="sm">code</app-icon>
+                          {{ 'jobReview.links.sourceRepository' | transloco }}
+                        </app-button>
+                      }
+                      @if (getJobWorkspaceUrl()) {
+                        <app-button variant="ghost" size="sm" (clicked)="openJobWorkspace()">
+                          <app-icon size="sm">folder_open</app-icon>
+                          {{ 'jobReview.links.jobWorkspace' | transloco }}
+                        </app-button>
+                      }
+                      @if (hasSnapshot() && canChange()) {
+                        <!-- The IDE edits the job's workspace: not for a viewer. -->
+                        <app-button variant="ghost" size="sm" [loading]="ideLoading()" (clicked)="openIde()">
+                          <app-icon size="sm">edit_square</app-icon>
+                          {{ (ideLoading() ? 'jobReview.links.startingIde' : 'jobReview.links.openIde') | transloco }}
+                        </app-button>
+                      }
+                      @if (pullRequest() && sourceRepository()) {
+                        <app-button variant="ghost" size="sm" [loading]="reviewSessionLoading()" [title]="'jobReview.reviewSessionHint' | transloco" (clicked)="reviewInSession()">
+                          <app-icon size="sm">forum</app-icon>
+                          {{ (reviewSessionLoading() ? 'jobReview.actions.preparingReviewSession' : 'jobReview.actions.reviewInSession') | transloco }}
+                        </app-button>
+                      }
+                    </div>
+                  </section>
+                }
+
+                <!-- A project folder copy that goes through review but has no
+                     diff: say so, rather than show nothing. -->
+                @if (noProjectFolderChanges(job()!)) {
+                  <section data-no-project-folder-changes>
+                    <p class="quiet">{{ projectFolderCopyKey() | transloco }}</p>
+                  </section>
+                }
+
+                <!-- The job's outbox: its deliverables copied into a cloud folder
+                     shared with its owner, re-synced on demand, for any job whose
+                     project-folder diff is not waiting for review. Export and open
+                     are two separate clicks: the export takes longer than the
+                     browser's transient-activation window, so an auto-open after it
+                     would be popup-blocked. -->
+                @if (cloudAction() !== 'none') {
+                  <section>
+                    <h2>{{ 'jobResult.cloud.title' | transloco }}</h2>
+                    @if (outbox(); as record) {
+                      <p class="quiet" data-outbox-state [attr.data-state]="record.state">
+                        @if (record.state === 'failed') {
+                          {{ 'jobReview.outbox.failed' | transloco:{ reason: ('jobReview.outbox.reason.' + record.reason) | transloco } }}
+                        } @else {
+                          {{ 'jobReview.outbox.delivered' | transloco:{ count: record.files } }}
+                          @if (record.unshared; as unshared) {
+                            {{ ' ' }}<span data-outbox-unshared>{{ 'jobReview.outbox.unshared.' + unshared | transloco }}</span>
+                          }
+                        }
+                      </p>
+                    }
+                    <div class="links">
+                      @if (job()!.exported_folder_url) {
+                        <app-button variant="ghost" size="sm" (clicked)="openExportedFolder()">
+                          <app-icon size="sm">cloud</app-icon>
+                          {{ 'jobReview.links.openCloudFolder' | transloco }}
+                        </app-button>
+                      }
+                      @if (canChange()) {
+                        <!-- The re-sync writes into the owner's cloud folder: not for a viewer. -->
+                        <app-button variant="ghost" size="sm" [loading]="isExportingToCloud()" (clicked)="exportToCloud()" data-testid="review-export">
+                          <app-icon size="sm">{{ job()!.exported_at ? 'sync' : 'cloud_upload' }}</app-icon>
+                          @if (isExportingToCloud()) {
+                            {{ 'jobReview.actions.exportingToCloud' | transloco }}
+                          } @else if (job()!.exported_at) {
+                            {{ 'jobReview.actions.resyncCloudFolder' | transloco }}
+                          } @else {
+                            {{ 'jobReview.actions.exportToCloud' | transloco }}
+                          }
+                        </app-button>
+                      }
+                    </div>
+                    @if (canChange()) {
+                      <p class="quiet">{{ (job()!.exported_at ? 'jobReview.cloudFolderDisclaimer' : 'jobResult.cloud.hint') | transloco }}</p>
+                    }
+                  </section>
+                }
+
+                @if (result()?.review; as review) {
+                  <section data-testid="result-review">
+                    <h2>{{ 'jobResult.review.title' | transloco }}</h2>
+                    <p class="quiet">{{ (review.open_findings.length ? 'jobResult.review.open' : review.state === 'approved' ? 'jobResult.review.clean' : 'jobResult.review.returned') | transloco: {rounds: review.rounds} }}</p>
+                    @if (review.open_findings.length) {
+                      <ul class="findings">
+                        @for (finding of review.open_findings; track finding.id) {
+                          <li [attr.data-blocking]="finding.blocking || null">{{ finding.text }}</li>
+                        }
+                      </ul>
+                    }
+                  </section>
+                }
+
+                @if (result()?.citations; as citations) {
+                  <section>
+                    <h2>{{ 'jobResult.citations.title' | transloco }}</h2>
+                    <p class="quiet">{{ 'jobResult.citations.text' | transloco: {verified: citations.verified, total: citations.total} }}</p>
+                  </section>
+                }
+
+                <section>
+                  <h2>{{ 'jobReview.sections.job' | transloco }}</h2>
+                  <div class="meta">
+                    <span class="meta-id">{{ 'jobReview.meta.jobId' | transloco }}<app-copy-field [value]="job()!.id" /></span>
+                    @if (result()?.recorded_at) {
+                      <span class="meta-item">{{ 'jobReview.meta.created' | transloco: {date: formatDate(job()!.created_at)} }}</span>
+                    }
+                    @if (job()!.workspace_contract) {
+                      <span class="meta-item workspace-contract" [class.warning]="workspaceContractWarns()" [title]="workspaceContractTitle()">{{ workspaceContractSummary() }}</span>
+                    }
+                    @if (job()!.workspace_lifecycle; as lifecycle) {
+                      <span class="meta-item" role="status">{{ ('jobs.lifecycle.state.' + lifecycle.state) | transloco }}</span>
+                    }
+                  </div>
+                </section>
+              </aside>
             </div>
-          }
+          </article>
         </div>
+
+        @if (phase() === 'waiting' || resultMessage()) {
+          <footer class="dock" [class.dock--open]="feedbackOpen()">
+            <div class="dock-inner">
+              @if (resultMessage()) {
+                <p class="message" [class.error]="resultIsError()" [attr.role]="resultIsError() ? 'alert' : 'status'">{{ resultMessage() }}</p>
+                @if (hasNext() && !resultIsError() && phase() !== 'waiting') {
+                  <app-button variant="primary" (clicked)="openNext.emit()" data-testid="review-next">{{ 'jobResult.decision.next' | transloco }}</app-button>
+                }
+              }
+              @if (phase() === 'waiting') {
+                @if (!canChange()) {
+                  <!-- A project viewer reads the review; approving, continuing and
+                       sending feedback need an editor (the server refuses them). -->
+                  <p class="quiet" data-testid="review-viewer-hint">{{ 'jobReview.actions.viewerHint' | transloco }}</p>
+                } @else if (feedbackOpen()) {
+                  <div class="feedback">
+                    <app-textarea
+                      [(value)]="feedbackText"
+                      [placeholder]="'jobReview.actions.feedbackPlaceholder' | transloco"
+                      [ariaLabel]="'jobResult.decision.requestChanges' | transloco"
+                      [rows]="3"
+                    />
+                    <div class="dock-actions">
+                      <app-button variant="ghost" (clicked)="feedbackOpen.set(false)">{{ 'jobResult.decision.cancel' | transloco }}</app-button>
+                      <app-button variant="primary" [loading]="isResuming()" [disabled]="!feedbackText.trim()" (clicked)="continueWithFeedback()">
+                        {{ (isResuming() ? 'jobReview.actions.resuming' : 'jobReview.actions.continueWithFeedback') | transloco }}
+                      </app-button>
+                    </div>
+                  </div>
+                } @else {
+                  @if (!resultMessage()) {
+                    <p class="dock-note">{{ 'jobResult.decision.' + (freezeType() ? 'noteStop' : 'note') | transloco }}</p>
+                  }
+                  <div class="dock-actions">
+                    <app-button variant="secondary" (clicked)="openFeedback()" data-testid="review-request-changes">
+                      {{ (freezeType() ? 'jobResult.decision.giveFeedback' : 'jobResult.decision.requestChanges') | transloco }}
+                    </app-button>
+                    @if (freezeType() === 'vm_upgrade_required') {
+                      <app-button variant="secondary" [loading]="isResuming()" (clicked)="continueJob()">
+                        {{ (isResuming() ? 'jobReview.vmUpgrade.resuming' : 'jobReview.vmUpgrade.resumeWithoutVm') | transloco }}
+                      </app-button>
+                      <app-button variant="primary" [loading]="isUpgrading()" (clicked)="upgradeToVm()">
+                        {{ (isUpgrading() ? 'jobReview.vmUpgrade.upgrading' : 'jobReview.vmUpgrade.upgradeToVm') | transloco }}
+                      </app-button>
+                    } @else if (freezeType() === 'phase_boundary') {
+                      <app-button variant="primary" [loading]="isResuming()" (clicked)="continueJob()">
+                        {{ (isResuming() ? 'jobReview.actions.continuing' : 'jobReview.actions.continue') | transloco }}
+                      </app-button>
+                    } @else {
+                      <app-button variant="primary" [loading]="isApproving()" (clicked)="confirmingApprove() ? approveJob() : confirmApprove()" data-testid="review-approve">
+                        @if (isApproving()) {
+                          {{ 'jobReview.actions.approving' | transloco }}
+                        } @else if (confirmingApprove()) {
+                          {{ 'jobReview.actions.confirmApprove' | transloco }}
+                        } @else {
+                          {{ 'jobReview.actions.approve' | transloco }}
+                        }
+                      </app-button>
+                    }
+                  </div>
+                }
+              }
+            </div>
+          </footer>
+        }
       }
     </div>
   `,
   styles: [
     `
-      :host {
-        display: block;
-        height: 100%;
-        overflow: hidden;
+      :host { display: block; height: 100%; overflow: hidden; }
+
+      .review { display: flex; flex-direction: column; height: 100%; container: result / inline-size; background: var(--app-bg); color: var(--text-primary); }
+      .scroll { flex: 1; min-height: 0; overflow-y: auto; }
+      .result { display: flex; flex-direction: column; gap: 20px; max-width: 1200px; margin: 0 auto; padding: 24px 32px 48px; }
+
+      .empty { display: flex; flex: 1; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 24px; color: var(--text-muted); text-align: center; }
+      app-job-diff-review { flex: 1; min-height: 0; }
+
+      h2 { margin: 0 0 10px; font-size: 0.9375rem; font-weight: 600; letter-spacing: -0.005em; }
+      p { margin: 0; }
+
+      .title { max-width: 40ch; margin: 0; font-size: 1.625rem; line-height: 1.2; letter-spacing: -0.02em; text-wrap: balance; overflow-wrap: anywhere; }
+      .byline { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; margin-top: 8px; color: var(--text-muted); font-size: 0.875rem; }
+      .byline app-badge { margin-left: 6px; }
+
+      .verdict { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 14px; }
+      .verdict-mark { display: grid; place-items: center; width: 40px; height: 40px; border-radius: 50%; color: var(--text-secondary); background: var(--surface-0); }
+      .verdict[data-state='ready'] .verdict-mark { color: var(--on-success); background: var(--success); }
+      .verdict[data-state='look'] .verdict-mark { color: var(--on-warning); background: var(--warning); }
+      .verdict[data-state='problem'] .verdict-mark { color: var(--on-danger); background: var(--danger); }
+      .verdict-title { margin: 0 0 2px; font-size: 1.125rem; line-height: 1.3; letter-spacing: -0.01em; }
+      .verdict-line { max-width: 72ch; color: var(--text-secondary); font-size: 0.9375rem; line-height: 1.5; }
+      .verdict-line--reason { color: var(--text-primary); }
+      .verdict app-button { margin-top: 10px; }
+      .command { display: block; margin: 8px 0; padding: 8px 12px; border: 1px solid var(--border-hairline); border-radius: var(--radius-tag); background: var(--surface-sunken); font-family: var(--font-mono); font-size: 0.8125rem; overflow-wrap: anywhere; }
+
+      .columns { display: grid; grid-template-columns: minmax(0, 1fr) 288px; gap: 24px 56px; margin-top: 8px; }
+      .main, .side { display: flex; flex-direction: column; gap: 32px; min-width: 0; }
+      .side { gap: 28px; }
+      .main > section { max-width: 72ch; }
+      .prose { font-size: 0.9375rem; }
+      .prose ::ng-deep :is(ul, ol) { padding-left: 1.25em; }
+      .quiet { color: var(--text-secondary); font-size: 0.8125rem; line-height: 1.5; }
+
+      .checks { margin: 0; padding: 0; list-style: none; }
+      .check { display: grid; grid-template-columns: 20px minmax(0, 1fr); gap: 10px; padding: 10px 0; border-top: 1px solid var(--border-hairline); }
+      .check:last-child { border-bottom: 1px solid var(--border-hairline); }
+      .check-mark { margin-top: 1px; color: var(--text-muted); }
+      .check[data-status='passed'] .check-mark { color: var(--success); }
+      .check[data-status='failed'] .check-mark { color: var(--danger); }
+      .check-title { font-size: 0.9375rem; line-height: 1.4; }
+      .check[data-status='failed'] .check-title { font-weight: 600; }
+      .check-status { margin-left: 8px; color: var(--text-muted); font-size: 0.8125rem; }
+      .check-detail { margin-top: 2px; color: var(--text-secondary); font-size: 0.8125rem; line-height: 1.5; }
+      .check-links { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: 4px; }
+      .link { padding: 0; border: 0; background: none; color: var(--accent-color); font: inherit; font-size: 0.8125rem; text-align: left; text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 3px; cursor: pointer; }
+      .link:focus-visible { outline: 2px solid var(--accent-color); outline-offset: 2px; border-radius: var(--radius-tag); }
+
+      .task summary { color: var(--text-secondary); font-size: 0.875rem; font-weight: 600; cursor: pointer; }
+      .task-text { max-width: 72ch; margin-top: 10px; color: var(--text-secondary); line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+      .links { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; margin-left: -10px; }
+      .links + .quiet, .quiet + .links { margin-top: 8px; }
+      .link-state { margin-left: 4px; color: var(--text-muted); font-weight: 400; }
+      .link-state[data-state='open'], .link-state[data-state='merged'] { color: var(--success); }
+      .findings { display: flex; flex-direction: column; gap: 6px; margin: 8px 0 0; padding-left: 18px; font-size: 0.8125rem; line-height: 1.5; }
+      .findings li[data-blocking]::marker { color: var(--danger); }
+      .meta { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; color: var(--text-secondary); font-size: 0.8125rem; }
+      .meta-id { display: flex; flex-direction: column; max-width: 100%; }
+      .workspace-contract.warning { color: color-mix(in srgb, var(--warning) 55%, var(--text-primary)); }
+
+      .dock { flex: none; border-top: 1px solid var(--border-hairline); background: var(--panel-bg); }
+      .dock-inner { display: flex; align-items: center; gap: 16px; max-width: 1200px; margin: 0 auto; padding: 12px 32px; }
+      .dock-actions { display: flex; flex: none; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+      .feedback { display: flex; flex: 1; flex-direction: column; gap: 10px; min-width: 0; }
+      .dock-note { flex: 1; color: var(--text-muted); font-size: 0.8125rem; }
+      .message { color: var(--success); font-size: 0.875rem; }
+      /* Actions sit right; what was just done, and going on from it, left:
+         the app's toasts come up over the right corner. */
+      .dock-inner > .dock-actions { margin-left: auto; }
+      .message.error { color: var(--danger); }
+      .dock--open .dock-inner { flex-wrap: wrap; }
+
+      @container result (max-width: 1000px) {
+        .columns { grid-template-columns: minmax(0, 1fr); }
+        .result { padding: 24px 20px 40px; }
+        .dock-inner { padding: 12px 20px; }
       }
-
-      .review-container {
-        display: flex;
-        flex-direction: column;
-        height: 100%;
-        background: var(--panel-bg, var(--panel-bg));
+      @container result (max-width: 560px) {
+        .result { gap: 20px; padding: 20px 14px 32px; }
+        .title { font-size: 1.375rem; }
+        .dock-inner { flex-direction: column; align-items: stretch; gap: 8px; padding: 10px 14px; }
+        .dock-actions { flex-wrap: nowrap; }
+        .dock-inner > .dock-actions { margin-left: 0; }
+        .dock-actions app-button { flex: 1; }
+        .dock-actions app-button ::ng-deep .app-button__btn { width: 100%; }
+        .dock-note { display: none; }
       }
-
-      /* Empty / Loading States */
-      .empty-state,
-      .loading-state,
-      .not-review-state {
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        justify-content: center;
-        gap: 12px;
-        padding: 40px 20px;
-        flex: 1;
-        color: var(--text-muted);
-        text-align: center;
-      }
-
-      .empty-hint {
-        font-size: 12px;
-        opacity: 0.7;
-      }
-
-      .status-message {
-        font-size: 12px;
-      }
-
-      .job-desc {
-        font-size: 11px;
-        max-width: 300px;
-        opacity: 0.6;
-      }
-
-      /* Review Content */
-      .review-content {
-        flex: 1;
-        overflow: auto;
-        padding: 12px;
-        display: flex;
-        flex-direction: column;
-        gap: 16px;
-      }
-
-      .section {
-        display: flex;
-        flex-direction: column;
-        gap: 6px;
-      }
-
-      .section-header {
-        font-size: 11px;
-        font-weight: 600;
-        text-transform: uppercase;
-        letter-spacing: 0.06em;
-        color: var(--text-muted);
-      }
-
-      .job-description {
-        font-size: 13px;
-        color: var(--text-primary, var(--text-primary));
-        line-height: 1.4;
-      }
-
-      .job-meta {
-        display: flex;
-        gap: 12px;
-        font-size: 10px;
-        font-family: 'JetBrains Mono', monospace;
-        color: var(--text-muted);
-      }
-
-      .workspace-contract.warning {
-        color: var(--warning);
-      }
-
-      .summary-text {
-        font-size: 12px;
-        color: var(--text-primary, var(--text-primary));
-        line-height: 1.5;
-        white-space: pre-wrap;
-      }
-
-      .summary-text.muted {
-        color: var(--text-muted);
-        font-style: italic;
-      }
-
-      /* Confidence */
-      .confidence-bar {
-        height: 6px;
-        background: var(--surface-0, var(--surface-0));
-        border-radius: var(--radius-pill);
-        overflow: hidden;
-      }
-
-      .confidence-fill {
-        height: 100%;
-        border-radius: var(--radius-pill);
-        transition: width 0.3s ease;
-      }
-
-      .confidence-fill.low { background: var(--danger); }
-      .confidence-fill.medium { background: var(--warning); }
-      .confidence-fill.high { background: var(--success); }
-
-      .confidence-label {
-        font-size: 11px;
-        font-family: 'JetBrains Mono', monospace;
-        color: var(--text-secondary, var(--text-secondary));
-      }
-
-      /* Deliverables */
-      .deliverables-list {
-        margin: 0;
-        padding-left: 20px;
-        font-size: 12px;
-        color: var(--text-primary, var(--text-primary));
-      }
-
-      .deliverable-item {
-        margin-bottom: 4px;
-        font-family: 'JetBrains Mono', monospace;
-        font-size: 11px;
-      }
-
-      /* Notes */
-      .notes-text {
-        font-size: 12px;
-        color: var(--text-secondary, var(--text-secondary));
-        line-height: 1.4;
-        white-space: pre-wrap;
-        font-style: italic;
-      }
-
-      .delivery-section {
-        gap: 8px;
-      }
-
-      .delivery-links {
-        display: flex;
-        gap: 8px;
-        flex-wrap: wrap;
-      }
-
-      .review-session-hint {
-        color: var(--text-secondary, var(--text-secondary));
-        font-size: 0.8em;
-        line-height: 1.4;
-      }
-
-      .cloud-folder {
-        gap: 6px;
-        align-items: flex-start;
-      }
-
-      .cloud-folder-hint {
-        color: var(--text-secondary, var(--text-secondary));
-        font-size: 0.8em;
-        font-style: italic;
-        line-height: 1.4;
-      }
-
-      .cloud-folder-state,
-      .project-folder-copy {
-        color: var(--text-secondary, var(--text-secondary));
-        font-size: 0.9em;
-        line-height: 1.4;
-      }
-
-      /* Actions */
-      .actions-section {
-        display: flex;
-        flex-direction: column;
-        gap: 12px;
-        padding-top: 8px;
-        border-top: 1px solid var(--border-color, var(--surface-0));
-      }
-
-      .action-group {
-        display: flex;
-        flex-direction: column;
-        gap: 8px;
-      }
-
-      .divider {
-        text-align: center;
-        position: relative;
-      }
-
-      .divider::before {
-        content: '';
-        position: absolute;
-        left: 0;
-        right: 0;
-        top: 50%;
-        height: 1px;
-        background: var(--border-color, var(--surface-0));
-      }
-
-      .divider-text {
-        position: relative;
-        padding: 0 12px;
-        background: var(--panel-bg, var(--panel-bg));
-        font-size: 11px;
-        color: var(--text-muted);
-        text-transform: uppercase;
-        letter-spacing: 0.06em;
-      }
-
-      /* Result Message */
-      .result-message {
-        padding: 8px 12px;
-        border-radius: var(--radius-control);
-        font-size: 12px;
-        background: var(--success-tint);
-        color: var(--success);
-        border: 1px solid var(--success-tint);
-      }
-
-      .result-message.error {
-        background: var(--danger-tint);
-        color: var(--danger);
-        border-color: var(--danger-tint);
-      }
-
-      /* VM Upgrade Section */
-      .vm-upgrade-section {
-        display: flex;
-        flex-direction: column;
-        gap: 12px;
-      }
-
-      .upgrade-info {
-        display: flex;
-        flex-direction: column;
-        gap: 6px;
-      }
-
-      .upgrade-title {
-        font-weight: 600;
-        color: var(--warning);
-      }
-
-      .upgrade-reason {
-        color: var(--text-secondary, var(--text-secondary));
-        font-size: 0.85em;
-      }
-
-      .upgrade-command {
-        display: block;
-        padding: 8px 12px;
-        background: var(--code-bg, var(--timeline-bg));
-        border: 1px solid var(--border-color, var(--surface-0));
-        border-radius: var(--radius-tag);
-        font-family: monospace;
-        font-size: 0.9em;
-        color: var(--text-primary, var(--text-primary));
-        word-break: break-all;
-      }
-
-      .upgrade-hint {
-        color: var(--text-secondary, var(--text-secondary));
-        font-size: 0.8em;
-        font-style: italic;
-      }
-
     `,
   ],
 })
 export class JobReviewComponent {
-  readonly jobName = jobDisplayName;
   private readonly api = inject(ApiService);
   private readonly data = inject(DataService);
   private readonly users = inject(UserService);
   private readonly transloco = inject(TranslocoService);
   private readonly router = inject(Router);
   private readonly destroyRef = inject(DestroyRef);
+  private readonly host = inject(ElementRef);
+
+  private readonly contents = inject(JobResultContentService);
+  private readonly desk = viewChild(JobResultDeskComponent);
+  private readonly deskElement = viewChild(JobResultDeskComponent, {read: ElementRef});
+
+  /** The decision reached the server: the queue around this panel changed. */
+  readonly decided = output<string>();
+  /** Another job is waiting: after a decision the page offers to go on to it. */
+  readonly hasNext = input(false);
+  readonly openNext = output<void>();
 
   readonly currentJobId = this.data.currentJobId;
   readonly job = signal<Job | null>(null);
+  /** The caller's projects by ID, for the byline. */
+  private readonly projectNames = signal<ReadonlyMap<string, string>>(new Map());
   /** The caller's role in each of their projects, for `canChange`. */
   private readonly projectRoles = signal<ReadonlyMap<string, ProjectMemberRole>>(new Map());
   /** Whether this page offers the actions that change the job (a project
@@ -909,6 +755,53 @@ export class JobReviewComponent {
     return formatWorkspaceContractTitle(this.job(), this.transloco);
   }
   readonly frozenData = signal<FrozenJobData | null>(null);
+  readonly result = signal<JobResult | null>(null);
+  readonly resultLoaded = signal(false);
+  readonly resultFailed = signal(false);
+  readonly feedbackOpen = signal(false);
+
+  readonly phase = computed(() => resultPhase(this.job()?.status));
+  /** The two stops that are not a result: a pause between phases, a needed VM. */
+  readonly freezeType = computed(() => {
+    const type = this.phase() === 'waiting' ? this.frozenData()?.freeze_type : null;
+    return type === 'phase_boundary' || type === 'vm_upgrade_required' ? type : null;
+  });
+  /** A job nobody named is called by its task text; its first line is the title. */
+  readonly title = computed(() => jobNameSuggestion(this.job()) || this.job()?.id.slice(0, 8) || '');
+  readonly hasLongTask = computed(() => {
+    const task = this.job()?.description?.trim() ?? '';
+    return !!task && task !== this.title();
+  });
+  readonly expert = computed(() => this.job()?.expert_display_name?.trim() || null);
+  readonly projectName = computed(() => {
+    const id = this.job()?.project_id;
+    return id ? (this.projectNames().get(id) ?? null) : null;
+  });
+  readonly items = computed<DeskItem[]>(() => {
+    const result = this.result();
+    return result && !this.freezeType() ? deskItems(result) : [];
+  });
+  private readonly lines = computed(() => {
+    const result = this.result();
+    return result ? verdictLines(result, this.transloco.getActiveLang()) : [];
+  });
+  readonly reasons = computed(() => this.lines().filter((line) => line.tone !== 'plain'));
+  readonly facts = computed(() => this.lines().filter((line) => line.tone === 'plain'));
+  readonly verdictTitle = computed(() =>
+    verdictTitleKey(this.phase(), this.result()?.verdict.state ?? 'look'),
+  );
+  readonly verdictIcon = computed(() => {
+    switch (this.result()?.verdict.state) {
+      case 'ready':
+        return 'check';
+      case 'problem':
+        return 'close';
+      default:
+        return 'priority_high';
+    }
+  });
+  readonly summary = computed(() => this.result()?.summary || this.frozenData()?.summary || null);
+  readonly notes = computed(() => this.result()?.notes || this.frozenData()?.notes || null);
   readonly isLoading = signal(false);
   readonly isApproving = signal(false);
   readonly isResuming = signal(false);
@@ -952,21 +845,32 @@ export class JobReviewComponent {
     this.destroyRef.onDestroy(() => {
       if (this.idePollingInterval) clearInterval(this.idePollingInterval);
     });
-    this.api.getProjects().subscribe((projects) => this.projectRoles.set(projectRoles(projects)));
-    // React to job selection changes
+    this.api.getProjects().subscribe((projects) => {
+      this.projectRoles.set(projectRoles(projects));
+      this.projectNames.set(new Map((projects ?? []).map((project) => [project.id, project.name])));
+    });
+    // Only the selection drives this: `loadJob` reads the job it replaces, and
+    // tracking that would make every loaded job load itself again.
     effect(() => {
       const jobId = this.currentJobId();
-      if (jobId) {
-        this.loadJob();
-      } else {
-        this.job.set(null);
-        this.repositoryDatasources.set([]);
-        this.pullRequestStatus.set(null);
-        this.pullRequestStatusUnavailable.set(false);
-        this.frozenData.set(null);
-        this.resultMessage.set(null);
-      }
+      untracked(() => this.open(jobId));
     });
+  }
+
+  private open(jobId: string | null): void {
+    this.feedbackText = '';
+    this.feedbackOpen.set(false);
+    this.contents.reset(jobId);
+    this.job.set(null);
+    this.result.set(null);
+    this.resultLoaded.set(false);
+    this.resultFailed.set(false);
+    this.frozenData.set(null);
+    this.resultMessage.set(null);
+    this.repositoryDatasources.set([]);
+    this.pullRequestStatus.set(null);
+    this.pullRequestStatusUnavailable.set(false);
+    if (jobId) this.loadJob();
   }
 
   /**
@@ -979,29 +883,27 @@ export class JobReviewComponent {
     this.loadJob();
   }
 
+  /**
+   * Read the job and its result. A re-read of the job already on screen (after
+   * a decision, an export, the page's refresh) replaces it in place: no
+   * spinner, and the message about what was just done stays.
+   */
   loadJob(): void {
     const jobId = this.currentJobId();
     if (!jobId) return;
 
-    this.isLoading.set(true);
-    this.resultMessage.set(null);
-    this.repositoryDatasources.set([]);
-    this.pullRequestStatus.set(null);
-    this.pullRequestStatusUnavailable.set(false);
+    if (this.job()?.id !== jobId) this.isLoading.set(true);
 
     this.api.getJob(jobId).subscribe((job) => {
+      if (this.currentJobId() !== jobId) return;
       this.job.set(job);
       this.isLoading.set(false);
+      if (!job) return;
 
-      if (job) {
-        this.loadRepositoryDatasources(jobId);
-        if (this.pullRequest()) {
-          this.loadPullRequestStatus(jobId);
-        }
-      }
-
-      // If pending_review, also fetch workspace to get frozen job data
-      if (job?.status === 'pending_review') {
+      this.loadRepositoryDatasources(jobId);
+      if (this.pullRequest()) this.loadPullRequestStatus(jobId);
+      this.loadResult();
+      if (job.status === 'pending_review') {
         this.loadFrozenData(jobId);
       } else {
         this.frozenData.set(null);
@@ -1009,10 +911,57 @@ export class JobReviewComponent {
     });
   }
 
+  loadResult(): void {
+    const jobId = this.currentJobId();
+    if (!jobId) return;
+    this.resultFailed.set(false);
+    this.api.getJobResult(jobId).subscribe({
+      next: (result) => {
+        if (this.currentJobId() !== jobId) return;
+        this.result.set(result);
+        this.resultLoaded.set(true);
+      },
+      error: (error: {status?: number}) => {
+        if (this.currentJobId() !== jobId) return;
+        // 404 is an answer: the job has not handed anything in.
+        this.resultFailed.set(error?.status !== 404);
+        this.resultLoaded.set(true);
+      },
+    });
+  }
+
   private loadFrozenData(jobId: string): void {
     this.api.getFrozenJobData(jobId).subscribe((data) => {
+      if (this.currentJobId() !== jobId) return;
       this.frozenData.set(data as FrozenJobData | null);
     });
+  }
+
+  checkIcon(status: JobResultCheckStatus): string {
+    return status === 'passed' ? 'check' : status === 'failed' ? 'close' : 'remove';
+  }
+
+  evidenceOf(check: JobResultCheck): DeskItem[] {
+    return this.items().filter((item) => check.evidence_ids.includes(item.id));
+  }
+
+  /** Put an item in the viewer from further down the page. */
+  showItem(id: string): void {
+    this.desk()?.select(id);
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    (this.deskElement()?.nativeElement as HTMLElement | undefined)?.scrollIntoView({
+      behavior: reduced ? 'auto' : 'smooth',
+      block: 'center',
+    });
+  }
+
+  openFeedback(): void {
+    this.confirmingApprove.set(false);
+    this.feedbackOpen.set(true);
+    // The field exists after the next render.
+    setTimeout(() =>
+      (this.host.nativeElement as HTMLElement).querySelector<HTMLTextAreaElement>('.feedback textarea')?.focus(),
+    );
   }
 
   private loadRepositoryDatasources(jobId: string): void {
@@ -1294,7 +1243,7 @@ export class JobReviewComponent {
       if (result) {
         this.resultMessage.set(this.transloco.translate('jobReview.messages.approved'));
         this.resultIsError.set(false);
-        // Reload to reflect new status
+        this.decided.emit(jobId);
         this.loadJob();
       } else {
         this.resultMessage.set(this.transloco.translate('jobReview.messages.approveFailed'));
@@ -1315,6 +1264,7 @@ export class JobReviewComponent {
       if (result) {
         this.resultMessage.set(this.transloco.translate('jobReview.messages.upgradeInitiated'));
         this.resultIsError.set(false);
+        this.decided.emit(jobId);
         this.loadJob();
       } else {
         this.resultMessage.set(this.transloco.translate('jobReview.messages.upgradeFailed'));
@@ -1335,6 +1285,7 @@ export class JobReviewComponent {
       if (result) {
         this.resultMessage.set(this.transloco.translate('jobReview.messages.continuing'));
         this.resultIsError.set(false);
+        this.decided.emit(jobId);
         this.loadJob();
       } else {
         this.resultMessage.set(this.transloco.translate('jobReview.messages.continueFailed'));
@@ -1356,7 +1307,8 @@ export class JobReviewComponent {
         this.resultMessage.set(this.transloco.translate('jobReview.messages.resumedWithFeedback'));
         this.resultIsError.set(false);
         this.feedbackText = '';
-        // Reload to reflect new status
+        this.feedbackOpen.set(false);
+        this.decided.emit(jobId);
         this.loadJob();
       } else {
         this.resultMessage.set(this.transloco.translate('jobReview.messages.resumeFailed'));

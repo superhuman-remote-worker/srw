@@ -1113,6 +1113,7 @@
       "resume": "Fortsetzen",
       "retryRecovery": "Wiederherstellung erneut versuchen",
       "review": "Prüfen",
+      "viewResult": "Ergebnis ansehen",
       "delete": "Löschen",
       "confirmDelete": "Bestätigen?",
       "promote": "Heraufstufen",
@@ -4553,35 +4554,35 @@
     }
   },
   "jobReviewPage": {
-    "title": "Auftragsprüfung",
+    "title": "Prüfung",
     "refresh": "Aktualisieren",
     "loading": "Wird geladen …",
-    "empty": "Keine Aufträge zur Prüfung.",
+    "empty": "Nichts wartet auf Ihre Prüfung",
     "listAriaLabel": "Aufträge zur Prüfung",
-    "pendingBadge": "Prüfung offen",
-    "timeNow": "jetzt"
+    "emptyHint": "Wenn ein Job fertig ist und Ihre Entscheidung braucht, öffnet sich sein Ergebnis hier.",
+    "openJobs": "Jobs öffnen",
+    "previous": "Vorheriger Job",
+    "next": "Nächster Job",
+    "position": "{{index}} von {{count}} offen",
+    "waiting_one": "1 offen",
+    "waiting_other": "{{count}} offen"
   },
   "jobReview": {
     "empty": {
       "selectJob": "Wählen Sie einen Job zur Prüfung aus",
-      "notFound": "Job nicht gefunden",
-      "notPending": "Dieser Job wartet nicht auf eine Prüfung."
+      "notFound": "Job nicht gefunden"
     },
     "loading": "Wird geladen …",
     "sections": {
-      "job": "Job",
+      "job": "Details",
       "summary": "Zusammenfassung",
-      "confidence": "Konfidenz",
-      "deliverables": "Ergebnisse",
-      "agentNotes": "Agent-Notizen",
-      "delivery": "Bereitstellung"
+      "agentNotes": "Notizen des Agenten",
+      "delivery": "Wo Sie es finden"
     },
     "meta": {
       "jobId": "Job-ID",
       "created": "Erstellt: {{date}}"
     },
-    "summaryEmpty": "Keine Zusammenfassung vorhanden",
-    "noFrozenData": "Keine eingefrorenen Job-Daten verfügbar",
     "links": {
       "sourceRepository": "Quell-Repository",
       "branch": "Branch {{branch}}",
@@ -4597,7 +4598,7 @@
       "openIde": "Im Web-IDE öffnen",
       "openCloudFolder": "Cloud-Ordner öffnen"
     },
-    "cloudFolderDisclaimer": "Vorschau – die Ergebnisse werden in einen geteilten Cloud-Ordner kopiert, den du durchsuchen kannst. Nutze das Feedback-Feld unten, um Änderungen anzufordern; direkte Änderungen an diesem Ordner erreichen den Agenten nicht und werden überschrieben, wenn der Job fortgesetzt wird.",
+    "cloudFolderDisclaimer": "Die Ergebnisse werden in diesen geteilten Ordner kopiert. Änderungen dort erreichen den Agenten nicht und werden ersetzt, wenn der Job weiterläuft.",
     "outbox": {
       "delivered": "{{count}} Datei(en) im Cloud-Ordner des Jobs.",
       "failed": "Das Kopieren in den Cloud-Ordner des Jobs ist fehlgeschlagen: {{reason}}.",
@@ -4634,13 +4635,12 @@
     "actions": {
       "continuing": "Wird fortgesetzt …",
       "continue": "Fortsetzen",
-      "confirmApprove": "Genehmigen bestätigen?",
+      "confirmApprove": "Zum Genehmigen erneut klicken",
       "approving": "Wird genehmigt …",
       "approve": "Genehmigen",
-      "orContinueFeedback": "oder mit Feedback fortsetzen",
-      "feedbackPlaceholder": "Feedback oder zusätzliche Anweisungen für den Agenten eingeben …",
-      "resuming": "Wird fortgesetzt …",
-      "continueWithFeedback": "Mit Feedback fortsetzen",
+      "feedbackPlaceholder": "Was soll anders sein? Der Agent macht damit weiter.",
+      "resuming": "Wird gesendet …",
+      "continueWithFeedback": "An den Agenten senden",
       "viewerHint": "Nur die Person, der der Job gehört, und Bearbeiter des Projekts können diesen Job genehmigen, fortsetzen oder Feedback senden.",
       "exportingToCloud": "Wird exportiert …",
       "exportToCloud": "In die Cloud exportieren",
@@ -4649,16 +4649,181 @@
       "preparingReviewSession": "Prüfsitzung wird vorbereitet …"
     },
     "messages": {
-      "approved": "Job erfolgreich genehmigt.",
+      "approved": "Genehmigt. Der Job ist abgeschlossen.",
       "approveFailed": "Job konnte nicht genehmigt werden. Details in der Konsole.",
       "upgradeInitiated": "VM-Upgrade eingeleitet. Der Job wird fortgesetzt, sobald die VM bereit ist.",
       "upgradeFailed": "VM-Upgrade fehlgeschlagen. Details in der Konsole.",
       "continuing": "Job wird fortgesetzt. Der Agent nimmt die Ausführung wieder auf.",
       "continueFailed": "Job konnte nicht fortgesetzt werden. Details in der Konsole.",
-      "resumedWithFeedback": "Job mit Feedback fortgesetzt. Der Agent arbeitet weiter.",
+      "resumedWithFeedback": "Gesendet. Der Agent macht mit Ihrem Feedback weiter.",
       "resumeFailed": "Job konnte nicht fortgesetzt werden. Details in der Konsole.",
       "openCloudFolderFailed": "Cloud-Ordner konnte nicht geöffnet werden. Details in der Konsole.",
       "reviewSessionFailed": "Prüfsitzung konnte nicht erstellt werden. Details in der Konsole."
+    }
+  },
+  "jobResult": {
+    "byline": {
+      "finished": "Abgegeben am {{date}}",
+      "created": "Gestartet am {{date}}",
+      "expert": "von {{name}}",
+      "project": "in {{name}}"
+    },
+    "verdict": {
+      "waiting": {
+        "ready": "Bereit für Ihre Prüfung",
+        "look": "Bitte genauer ansehen",
+        "problem": "Etwas fehlt oder ist fehlgeschlagen"
+      },
+      "done": {
+        "ready": "Fertig, alles ist vorhanden",
+        "look": "Fertig, mit offenen Punkten",
+        "problem": "Fertig, aber etwas fehlt oder ist fehlgeschlagen"
+      },
+      "working": "Der Agent arbeitet weiter daran. Dies ist sein letztes Ergebnis.",
+      "stopped": "Der Job wurde beendet. Das hat er abgegeben."
+    },
+    "reason": {
+      "deliverable_missing_one": "{{names}} fehlt: Der Agent hat die Datei genannt, sie liegt aber nicht in den Dateien des Jobs.",
+      "deliverable_missing_other": "{{count}} Ergebnisse fehlen: {{names}}.",
+      "deliverable_empty_one": "{{names}} ist leer.",
+      "deliverable_empty_other": "{{count}} Ergebnisse sind leer: {{names}}.",
+      "check_failed_one": "Eine Prüfung ist fehlgeschlagen: {{names}}.",
+      "check_failed_other": "{{count}} Prüfungen sind fehlgeschlagen: {{names}}.",
+      "review_blocking_one": "Der prüfende Agent hat es wegen eines offenen Punkts zurückgegeben.",
+      "review_blocking_other": "Der prüfende Agent hat es wegen {{count}} offener Punkte zurückgegeben.",
+      "deliverable_unchecked_one": "Ein Ergebnis konnte nicht geprüft werden, weil die Dateien des Jobs nicht erreichbar waren.",
+      "deliverable_unchecked_other": "{{count}} Ergebnisse konnten nicht geprüft werden, weil die Dateien des Jobs nicht erreichbar waren.",
+      "evidence_unavailable_one": "Ein Nachweis konnte nicht gelesen werden: {{names}}.",
+      "evidence_unavailable_other": "{{count}} Nachweise konnten nicht gelesen werden: {{names}}.",
+      "review_findings_one": "Der prüfende Agent hat eine Anmerkung hinterlassen.",
+      "review_findings_other": "Der prüfende Agent hat {{count}} Anmerkungen hinterlassen.",
+      "agent_unsure_one": "Der Agent ist sich bei diesem Ergebnis selbst nicht sicher.",
+      "agent_unsure_other": "Der Agent ist sich bei diesem Ergebnis selbst nicht sicher.",
+      "nothing_to_check_one": "Der Agent hat weder Dateien noch Prüfungen genannt. Es gibt nur seine Zusammenfassung.",
+      "nothing_to_check_other": "Der Agent hat weder Dateien noch Prüfungen genannt. Es gibt nur seine Zusammenfassung."
+    },
+    "fact": {
+      "deliverablesAll_one": "Das Ergebnis ist vorhanden.",
+      "deliverablesAll_other": "Alle {{count}} Ergebnisse sind vorhanden.",
+      "deliverablesAll_two": "Beide Ergebnisse sind vorhanden.",
+      "deliverablesSome": "{{found}} von {{count}} Ergebnissen sind vorhanden.",
+      "elsewhereMore_one": "1 weiteres liegt außerhalb der Job-Dateien.",
+      "elsewhereMore_other": "{{count}} weitere liegen außerhalb der Job-Dateien.",
+      "elsewhere_one": "Das Ergebnis liegt außerhalb der Job-Dateien.",
+      "elsewhere_other": "Die {{count}} Ergebnisse liegen außerhalb der Job-Dateien.",
+      "checksPassed_one": "Der Agent hat 1 Prüfung durchgeführt, sie war erfolgreich.",
+      "checksPassed_other": "Der Agent hat {{count}} Prüfungen durchgeführt, alle waren erfolgreich.",
+      "checksSome": "{{passed}} der {{count}} Prüfungen des Agenten waren erfolgreich.",
+      "checksSkipped_one": "1 Punkt wurde nicht geprüft.",
+      "checksSkipped_other": "{{count}} Punkte wurden nicht geprüft.",
+      "reviewClean": "Ein zweiter Agent hat es geprüft und keine offenen Punkte."
+    },
+    "pause": {
+      "title": "Pause zwischen zwei Phasen",
+      "text": "Der Agent hat eine Phase abgeschlossen und wartet auf Sie. Setzen Sie fort oder sagen Sie ihm zuerst, was er anders machen soll."
+    },
+    "failed": {
+      "title": "Das Ergebnis konnte nicht geladen werden",
+      "text": "Sie können unten trotzdem entscheiden; Dateien und Prüfungen werden nicht angezeigt."
+    },
+    "none": {
+      "title": "Noch nichts abgegeben",
+      "text": "Dieser Job hat noch kein Ergebnis gemeldet. Es erscheint hier, sobald der Agent fertig ist."
+    },
+    "desk": {
+      "label": "Was der Job abgegeben hat",
+      "list": "Dateien",
+      "deliverables": "Ergebnisse",
+      "evidence": "Nachweise"
+    },
+    "state": {
+      "missing": "Fehlt",
+      "empty": "Leer",
+      "elsewhere": "Liegt woanders",
+      "unchecked": "Nicht geprüft",
+      "unreadable": "Nicht lesbar"
+    },
+    "item": {
+      "missing": {
+        "title": "{{name}} fehlt",
+        "text": "Der Agent hat {{path}} genannt, die Datei liegt aber nicht in den Dateien des Jobs. Fordern Sie Änderungen an, damit sie geliefert wird."
+      },
+      "empty": {
+        "title": "{{name}} ist leer",
+        "text": "{{path}} ist vorhanden, hat aber keinen Inhalt."
+      },
+      "in_repository": {
+        "title": "{{name}} liegt im Repository des Projekts",
+        "text": "Öffnen Sie den Branch oder den Pull Request, um {{path}} zu sehen."
+      },
+      "knowledge_note": {
+        "title": "{{name}} ist eine Wissensnotiz",
+        "text": "Sie finden sie in der Wissensdatenbank des Projekts."
+      },
+      "pull_request": {
+        "title": "Als Pull Request geliefert",
+        "text": "Öffnen Sie ihn über die Links unter den Dateien."
+      },
+      "storage_unavailable": {
+        "title": "{{name}} wurde nicht geprüft",
+        "text": "Die Dateien des Jobs sind gerade nicht erreichbar. Aktualisieren Sie, um es erneut zu versuchen."
+      },
+      "unreadable": {
+        "title": "{{name}} konnte nicht gelesen werden",
+        "text": "Die Datei wurde nach der Abgabe geändert, ist zu groß oder nicht mehr vorhanden."
+      },
+      "folder": {
+        "title": "{{name}} ist ein Ordner mit {{count}} Dateien",
+        "text": "Öffnen Sie den Job-Arbeitsbereich, um {{path}} zu durchsuchen."
+      },
+      "noPreview": {
+        "title": "Keine Vorschau für diesen Dateityp",
+        "text": "Laden Sie {{path}} herunter, um die Datei zu öffnen."
+      }
+    },
+    "viewer": {
+      "loading": "Datei wird geladen",
+      "failed": "Die Datei konnte nicht geladen werden",
+      "retry": "Erneut versuchen",
+      "download": "Herunterladen",
+      "expand": "Im Vollbild ansehen",
+      "close": "Schließen",
+      "fit": "An das Fenster anpassen",
+      "actualSize": "In voller Größe zeigen",
+      "previous": "Zurück",
+      "next": "Weiter",
+      "position": "{{index}} von {{count}}",
+      "collected": "Aus dem Nachweisordner ergänzt",
+      "noPdf": "Dieser Browser kann PDF-Dateien hier nicht anzeigen"
+    },
+    "checks": {
+      "title": "Was der Agent geprüft hat",
+      "passed": "Erfolgreich",
+      "failed": "Fehlgeschlagen",
+      "not_checked": "Nicht geprüft"
+    },
+    "task": "Die Aufgabe",
+    "cloud": {
+      "title": "Cloud-Ordner",
+      "hint": "Kopiert die Ergebnisse in einen Cloud-Ordner, der mit der Person geteilt wird, der der Job gehört. Nachweise bleiben hier."
+    },
+    "review": {
+      "title": "Zweite Prüfung",
+      "clean": "Ein anderer Agent hat das Ergebnis geprüft. Nach Runde {{rounds}} ist nichts offen.",
+      "open": "Ein anderer Agent hat das Ergebnis geprüft. Offen nach Runde {{rounds}}:",
+      "returned": "Ein anderer Agent hat das Ergebnis in Runde {{rounds}} zurückgegeben."
+    },
+    "citations": {
+      "title": "Quellen",
+      "text": "{{verified}} von {{total}} Zitaten wurden in ihrer Quelle gefunden."
+    },
+    "decision": {
+      "requestChanges": "Änderungen anfordern",
+      "giveFeedback": "Feedback geben",
+      "cancel": "Abbrechen",
+      "next": "Nächsten Job prüfen",
+      "note": "Genehmigen schließt den Job ab. Änderungen anfordern schickt ihn zurück an den Agenten.",
+      "noteStop": "Der Job wartet, bis Sie entscheiden."
     }
   },
   "jobDiffReview": {

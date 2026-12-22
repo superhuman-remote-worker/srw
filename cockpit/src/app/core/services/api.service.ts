@@ -109,6 +109,7 @@ import {
     VoiceCapabilities,
     WorkspaceTemplateList,
 } from '../models/api.model';
+import type {JobResult} from '../models/job-result.model';
 import type {
   AdminCapacity,
   CloudRootConnectStart,
@@ -2494,6 +2495,23 @@ export class ApiService {
           return of(null);
         }),
       );
+  }
+
+  /**
+   * What the job handed in, checked by the server. Errors reach the caller:
+   * 404 means the job never reported a result, anything else is a failure
+   * the page offers to retry.
+   */
+  getJobResult(jobId: string): Observable<JobResult> {
+    return this.http.get<JobResult>(`${this.baseUrl}/jobs/${jobId}/result`);
+  }
+
+  /** The bytes of one deliverable or piece of evidence, by its result ID. */
+  getJobResultItem(jobId: string, itemId: string): Observable<Blob> {
+    return this.http.get(
+      `${this.baseUrl}/jobs/${jobId}/result/items/${encodeURIComponent(itemId)}/content`,
+      {params: {'ngsw-bypass': 'true'}, responseType: 'blob'},
+    );
   }
 
   /**

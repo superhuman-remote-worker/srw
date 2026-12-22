@@ -522,6 +522,8 @@ export type {JobCloudAction};
                         <app-menu-item (activated)="goToApproveRequest(row.job)">{{ 'jobs.action.approveRequest' | transloco }}</app-menu-item>
                       } @else if (row.job.status === 'pending_review') {
                         <app-menu-item (activated)="reviewJob(row.job.id)">{{ 'jobs.action.review' | transloco }}</app-menu-item>
+                      } @else if (row.job.status === 'completed') {
+                        <app-menu-item (activated)="reviewJob(row.job.id)">{{ 'jobs.action.viewResult' | transloco }}</app-menu-item>
                       } @else if (row.job.workspace_recovery?.retryable && canChange(row.job)) {
                         <app-menu-item (activated)="retryWorkspaceRecovery(row.job)">{{ 'jobs.action.retryRecovery' | transloco }}</app-menu-item>
                       } @else if (row.job.status === 'processing' && canChange(row.job)) {
@@ -2165,7 +2167,7 @@ export class JobListComponent implements OnInit, OnDestroy {
   reviewJob(jobId: string): void {
     this.data.setCurrentJob(jobId);
     this.selectedJobId.set(jobId);
-    this.router.navigate(['/jobs/review']);
+    this.router.navigate(['/jobs/review'], {queryParams: {job: jobId}});
   }
 
   /**
