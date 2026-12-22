@@ -130,3 +130,5 @@ One paragraph describing the feature and its purpose.
 - Verify responsive behavior is documented
 - Cross-check against the original feature requirements — does the design address everything?
 - Ensure all output files are in `mockups/` and `design_spec/`
+- Hand in screenshots of the rendered mockups in `evidence/` at the workspace root: the states that matter, at phone and desktop width where you can. `browser_screenshot` saves one with `save_as`. Look at each one before you hand it in: a spinner or an error page shows nothing
+- Fill `checks` in `job_complete` honestly: what you looked at, what fell short, and what you did not check (`not_checked`)
