@@ -249,6 +249,27 @@ class TestWrongShapesAreRepaired:
         ]
         assert len(normalize_evidence(["a.png"] * 99)) == MAX_EVIDENCE
 
+    def test_a_failed_check_survives_the_cap(self):
+        checks = [{"title": f"c{i}", "status": "passed"} for i in range(MAX_CHECKS + 9)]
+        checks[-2] = {"title": "payment", "status": "failed"}
+
+        kept = [check["title"] for check in normalize_checks(checks)]
+
+        assert kept == [*(f"c{i}" for i in range(MAX_CHECKS - 1)), "payment"]
+
+    def test_a_cut_leaves_no_half_of_a_secret(self):
+        """The server redacts too, but a key cut here has lost its end marker."""
+        key = f"-----BEGIN PRIVATE KEY-----\n{'QUJD' * 400}\n-----END PRIVATE KEY-----"
+        token = "ghp_" + "a1B2" * 9
+        (check,) = normalize_checks([{"title": "x" * 180 + f" {token}", "detail": key}])
+        (item,) = normalize_evidence([{"source": "a.png", "label": "x" * 190 + key}])
+
+        assert check["detail"] == "[REDACTED]"
+        assert "ghp_" not in check["title"] and len(check["title"]) <= TITLE_CHARS
+        assert "BEGIN" not in item["label"]
+        # What fits is handed over as it was written.
+        assert normalize_checks([{"title": f"used {token}"}])[0]["title"].endswith("B2")
+
 
 class TestTheCall:
     @pytest.mark.asyncio

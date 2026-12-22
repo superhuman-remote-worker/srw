@@ -22,6 +22,8 @@ from typing import Annotated, Any, Dict, List, Literal, Optional
 from pydantic import BeforeValidator, Field
 from typing_extensions import NotRequired, TypedDict
 
+from shared.content_redaction import sanitize_text
+
 MAX_CHECKS = 30
 MAX_CHECK_FILES = 10
 MAX_EVIDENCE = 40
@@ -69,7 +71,8 @@ def _text(value: Any, limit: int) -> str:
     if value is None or isinstance(value, (dict, list, tuple)):
         return ""
     text = str(value).strip()
-    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+    # The server redacts what it shows, but cannot see a secret cut in half here.
+    return text if len(text) <= limit else sanitize_text(text, limit=limit)
 
 
 def _path(value: Any) -> str:
@@ -117,7 +120,13 @@ def normalize_checks(value: Any) -> List[Dict[str, Any]]:
         if files:
             check["evidence"] = files[:MAX_CHECK_FILES]
         checks.append(check)
-    return checks[:MAX_CHECKS]
+    if len(checks) > MAX_CHECKS:
+        # The failed ones stay; what is kept keeps its order.
+        failed_first = sorted(
+            range(len(checks)), key=lambda i: checks[i]["status"] != "failed"
+        )
+        checks = [checks[i] for i in sorted(failed_first[:MAX_CHECKS])]
+    return checks
 
 
 def normalize_evidence(value: Any) -> List[Dict[str, str]]:
