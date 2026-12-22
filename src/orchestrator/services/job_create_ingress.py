@@ -66,6 +66,10 @@ _SERVER_OWNED_RAW_CREATE_CONTEXT_KEYS = (
         # which files of the repository may be read as that job's evidence
         # (services.job_evidence), so a request may not write it.
         "last_freeze_data",
+        # What a reviewing agent said, on the target job (see the public set).
+        # An agent creates its children over the internal lane, so a seeded
+        # round would be a child's result approved by nobody.
+        "verification_rounds",
         "pull_request",
         "deliverable_contract_provenance",
         "prior_deliverable_contract",
