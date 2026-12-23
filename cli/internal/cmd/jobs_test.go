@@ -255,10 +255,11 @@ func TestRunSendsWhatWasAskedAndNothingElse(t *testing.T) {
 	if code != 0 || out != "job/"+jobID+" created\n" {
 		t.Fatalf("%d %q %s", code, out, errOut)
 	}
-	// Only the task, and the connector default the Cockpit's form uses.
+	// Only the task, the connector default the Cockpit's form uses, and the
+	// key that makes the request safe to repeat.
 	sent := (*created)[0]
 	delete(sent, "_query")
-	if len(sent) != 2 || sent["description"] != "Summarise the open issues" || sent["use_datasource_defaults"] != true {
+	if len(sent) != 3 || sent["idempotency_key"] == nil || sent["description"] != "Summarise the open issues" || sent["use_datasource_defaults"] != true {
 		t.Errorf("a bare run: %v", sent)
 	}
 
@@ -415,17 +416,119 @@ func TestRunWaitExitsByTheOutcomeAndPrintsTheIdFirst(t *testing.T) {
 	}
 }
 
-func TestALostAnswerToRunIsOutcomeUnknown(t *testing.T) {
+// lostCreations answers POST /api/jobs, but only from the request after the
+// first `lost` ones on; those are received and their answers are lost.
+func lostCreations(h *harness, lost int) *[]map[string]any {
+	sent := &[]map[string]any{}
+	h.handle("POST /api/jobs", func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		*sent = append(*sent, body)
+		if len(*sent) <= lost {
+			if connection, _, err := w.(http.Hijacker).Hijack(); err == nil {
+				connection.Close()
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": jobID})
+	})
+	return sent
+}
+
+func TestRunSendsANewKeyEachTime(t *testing.T) {
 	h := newHarness(t)
 	h.login()
-	h.handle("POST /api/jobs", func(w http.ResponseWriter, _ *http.Request) {
-		if connection, _, err := w.(http.Hijacker).Hijack(); err == nil {
-			connection.Close()
+	created := h.record("POST /api/jobs", 200, map[string]any{"id": jobID})
+	h.run("", "run", "Task")
+	h.run("", "run", "Task")
+	h.run("", "run", "Task", "--idempotency-key", "pipeline-7")
+	first, second := (*created)[0]["idempotency_key"], (*created)[1]["idempotency_key"]
+	if first == "" || first == nil || first == second || (*created)[2]["idempotency_key"] != "pipeline-7" {
+		t.Errorf("keys: %v %v %v", first, second, (*created)[2]["idempotency_key"])
+	}
+	for name, key := range map[string]string{"empty": "", "long": strings.Repeat("k", 129)} {
+		if _, errOut, code := h.run("", "run", "Task", "--idempotency-key", key); code != exit.Usage || !strings.Contains(errOut, "1 to 128") {
+			t.Errorf("%s key: %d %s", name, code, errOut)
 		}
-	})
+	}
+	if len(*created) != 3 {
+		t.Errorf("a refused key was sent: %v", *created)
+	}
+}
+
+func TestRunAsksAgainWithTheSameKeyWhenTheAnswerIsLost(t *testing.T) {
+	h := newHarness(t)
+	h.login()
+	h.record("GET /api/version", 200, map[string]any{"release_version": "9.9.9", "job_idempotency_key": true})
+	sent := lostCreations(h, 2)
+	out, errOut, code := h.run("", "run", "Task")
+	if code != exit.OK || out != "job/"+jobID+" created\n" {
+		t.Fatalf("%d %q %s", code, out, errOut)
+	}
+	want(t, errOut, "The answer did not arrive", "Asking again for the job")
+	if len(*sent) != 3 {
+		t.Fatalf("sent %d times", len(*sent))
+	}
+	for _, body := range *sent {
+		if body["idempotency_key"] != (*sent)[0]["idempotency_key"] || body["description"] != "Task" {
+			t.Errorf("another request was sent: %v", body)
+		}
+	}
+}
+
+func TestRunGivesUpWithTheKeyThatGetsTheJob(t *testing.T) {
+	h := newHarness(t)
+	h.login()
+	h.record("GET /api/version", 200, map[string]any{"release_version": "9.9.9", "job_idempotency_key": true})
+	sent := lostCreations(h, 99)
 	_, errOut, code := h.run("", "run", "Task")
-	if code != exit.Unknown || !strings.Contains(errOut, "srw get jobs") {
-		t.Errorf("%d %s", code, errOut)
+	if code != exit.Unknown || len(*sent) != 5 {
+		t.Fatalf("%d after %d tries: %s", code, len(*sent), errOut)
+	}
+	want(t, errOut, "--idempotency-key "+(*sent)[0]["idempotency_key"].(string), "srw get jobs")
+}
+
+// An older server ignores the key: sending the request again would start a
+// second job.
+func TestALostAnswerOfAnOlderServerIsOutcomeUnknown(t *testing.T) {
+	for name, version := range map[string]any{
+		"no version route": nil,
+		"no such feature":  map[string]any{"release_version": "0.6.1"},
+	} {
+		h := newHarness(t)
+		h.login()
+		if version != nil {
+			h.record("GET /api/version", 200, version)
+		} else {
+			h.record("GET /api/version", 404, map[string]any{"detail": "Not Found"})
+		}
+		sent := lostCreations(h, 1)
+		_, errOut, code := h.run("", "run", "Task")
+		if code != exit.Unknown || !strings.Contains(errOut, "srw get jobs") || len(*sent) != 1 {
+			t.Errorf("%s: %d after %d requests: %s", name, code, len(*sent), errOut)
+		}
+	}
+}
+
+// While the server restarts, something in front of it answers a 404 or a
+// page. That does not say the server is an older one.
+func TestRunWaitsForARestartingServerBeforeItAsksAgain(t *testing.T) {
+	h := newHarness(t)
+	h.login()
+	asked := 0
+	h.handle("GET /api/version", func(w http.ResponseWriter, _ *http.Request) {
+		if asked++; asked == 1 {
+			http.Error(w, "404 page not found", 404)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"release_version": "9.9.9", "job_idempotency_key": true}`))
+	})
+	sent := lostCreations(h, 1)
+	out, errOut, code := h.run("", "run", "Task")
+	if code != exit.OK || out != "job/"+jobID+" created\n" || asked != 2 || len(*sent) != 2 {
+		t.Errorf("%d %q after %d requests: %s", code, out, len(*sent), errOut)
 	}
 }
 

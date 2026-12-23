@@ -407,6 +407,9 @@ type serverInfo struct {
 	SourceRevision      string   `json:"source_revision"`
 	ManifestAPIVersions []string `json:"manifest_api_versions"`
 	CockpitURL          string   `json:"cockpit_url"`
+	// JobIdempotencyKey says that POST /api/jobs honours an idempotency_key.
+	// An older server ignores the field, and leaves this out.
+	JobIdempotencyKey bool `json:"job_idempotency_key"`
 }
 
 // serverVersion asks the server what it is. A server that does not have the
@@ -415,7 +418,8 @@ func (a *App) serverVersion(ctx context.Context, client *api.Client) (*serverInf
 	var info serverInfo
 	err := client.JSON(ctx, api.Request{Method: http.MethodGet, Path: routes.Version.Path, Known: true}, &info)
 	var coded *exit.Error
-	if errors.As(err, &coded) && coded.Status == http.StatusNotFound {
+	// Not a 404 of something in front of the API, which says nothing about it.
+	if errors.As(err, &coded) && coded.Code == exit.NotFound {
 		return nil, nil
 	}
 	if err != nil {

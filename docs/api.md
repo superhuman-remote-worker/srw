@@ -65,7 +65,8 @@ answer carries `credential`: `method` (`pat` for a token), the token's
 `token_name`, its `scopes` and `expires_at`. `GET /api/version` returns the
 installation's `release_version`, `source_revision`, the
 `manifest_api_versions` it accepts and, when set, the Cockpit's address as
-`cockpit_url`. `GET /api/users/me/capabilities` returns what its owner may use
+`cockpit_url`. `job_idempotency_key: true` there says that creating a job
+takes an [`idempotency_key`](#repeat-a-creation-safely). `GET /api/users/me/capabilities` returns what its owner may use
 (the resolved grants). These routes work with any token.
 
 **Rotate** creates a replacement token with the same name, scopes and expiry.
@@ -143,12 +144,32 @@ The fields most integrations use:
 | `network_tier` | The network of the job's workspace: `no-internet`, `internet-only` or `home-allowed` (see [Network](#network)). Leave it out to use the project's default, then the installation's. |
 | `config_override` | Per-job settings. `{"autonomy": "review"}` stops the job for your review when it finishes; `"full"` completes it without stopping. |
 | `instructions` | Extra instructions for the agent. |
+| `idempotency_key` | 1 to 128 characters of your choice that make the request safe to send again (see [below](#repeat-a-creation-safely)). |
 
 The reference lists the remaining fields.
 
 The job starts with status `created` and waits until an agent is free. It
 then moves to `processing` and ends as `completed`, `failed`, `cancelled`, or
 `pending_review` when it waits for your review.
+
+#### Repeat a creation safely
+
+A job can exist although your request timed out: SRW stores the job first and
+sets up its Git repository and workspace after that. Send an
+`idempotency_key` with every creation you may have to send again:
+
+- The first request with a key creates the job.
+- The same request with the same key gets that job, as it is now, instead of a
+  second one. This also works while the first request still runs.
+- The same key with a different body is refused with `409` and the code
+  `idempotency_key_reused`.
+- When the job was deleted in the meantime, the answer is `409` with
+  `idempotency_key_job_deleted`, and nothing starts again.
+- A request that was refused does not use up its key.
+
+Keys belong to the user, not to the token, and do not expire. Without a key
+every request creates a job. An installation that does not list
+`job_idempotency_key` in `GET /api/version` ignores the field.
 
 ### Follow and control a job
 

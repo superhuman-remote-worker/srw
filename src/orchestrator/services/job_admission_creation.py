@@ -24,6 +24,7 @@ from orchestrator.services.officer_admission import (
 if TYPE_CHECKING:
     from orchestrator.schemas.job_create import JobCreate
     from orchestrator.services.job_admission_workspace import ExecutionLane
+    from orchestrator.services.job_create_keys import JobCreateKey
     from orchestrator.services.officer_admission import OfficerAdmissionPreparation
     from orchestrator.services.officer_preflight import OfficerPreflightOutcome
 
@@ -150,6 +151,8 @@ class JobAdmissionCreationInputs:
     requested_network_tier: str | None = None
     caller_is_admin: bool = False
     creator_grant_id: str | None = None
+    # The caller's idempotency key, claimed in the INSERT's transaction.
+    create_key: JobCreateKey | None = None
 
 
 async def create_admitted_job(
@@ -227,6 +230,8 @@ async def create_admitted_job(
     if inputs.creator_grant_id:
         create_kwargs["creator_grant_id"] = inputs.creator_grant_id
         create_kwargs["origin"] = "job"  # refined from the locked creator at INSERT
+    if inputs.create_key is not None:
+        create_kwargs["create_key"] = inputs.create_key
     if inputs.workspace_selection is not None:
         create_kwargs["workspace_selection"] = inputs.workspace_selection
     if inputs.requested_network_tier is not None:

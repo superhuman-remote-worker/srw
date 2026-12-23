@@ -5121,6 +5121,7 @@ class PostgresDB:
         automation_id: str | None = None,
         officer_role: str | None = None,
         creator_grant_id: str | None = None,
+        create_key: Any = None,
     ) -> Dict[str, Any]:
         """Create a new job.
 
@@ -5213,6 +5214,10 @@ class PostgresDB:
                 default, except for work that other work starts.
 
             creator_grant_id: Current worker delivery requesting independent work.
+            create_key: The request's idempotency key
+                (``services.job_create_keys.JobCreateKey``), claimed with the
+                INSERT. Raises ``JobCreateKeyTaken`` when another request
+                with the key created its job first.
             automation_id: The automation that fired this job. Only
                 ``services.automations.create_job_from_automation`` passes it;
                 no request body or tool argument reaches this parameter.
@@ -5395,6 +5400,12 @@ class PostgresDB:
 
             from shared.worker_queue import lock_workspace_recovery_membership
 
+            # First, before any other lock: a repeat of a request that is
+            # still inserting waits here for its outcome.
+            if create_key is not None:
+                from orchestrator.services import job_create_keys
+
+                await job_create_keys.claim(active_conn, create_key, job_uuid)
             # Publish inherited membership under the same owner lock used by
             # recovery's dependent scan, before taking any jobs-row lock.
             if context.get("inherits_parent_workspace") in (True, "true"):

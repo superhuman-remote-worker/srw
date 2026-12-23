@@ -14,7 +14,7 @@ import re
 import ssl
 from types import MappingProxyType
 from typing import Any, Iterator, Literal, Mapping
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 
@@ -95,14 +95,19 @@ def _as_jobs_envelope(payload: Any) -> dict[str, Any]:
 class MutationOutcomeUnknown(RuntimeError):
     """A mutation may have committed, but its response was not received.
 
-    Mutations are deliberately never retried here. Callers must verify the
-    resource through a read operation before deciding whether to try again.
+    Mutations are deliberately never retried here; a job creation is the one
+    exception, because its idempotency key makes that safe
+    (``_job_creation_request``). Callers must verify the resource through a
+    read operation before deciding whether to try again.
     """
 
-    def __init__(self, method: str, path: str):
+    def __init__(self, method: str, path: str, *, asked_again: bool = False):
+        attempts = (
+            "asked again without an answer" if asked_again else "did not retry it"
+        )
         super().__init__(
             f"Outcome unknown: {method} {path} may have been applied; the MCP "
-            "client did not retry it. Verify current state with a read tool "
+            f"client {attempts}. Verify current state with a read tool "
             "before acting again."
         )
         self.method = method
@@ -728,6 +733,42 @@ class AsyncCockpitClient:
             httpx.RemoteProtocolError,
         ) as exc:
             raise MutationOutcomeUnknown(method, path) from exc
+
+    async def _job_creation_request(
+        self, path: str, body: dict[str, Any]
+    ) -> httpx.Response:
+        """Create a job; when the answer is lost, ask again for that job.
+
+        The orchestrator commits the job before it sets up its repository, so
+        a request that timed out here usually did create it. The same request
+        with the same idempotency key gets that job. An older orchestrator
+        ignores the key and would create a second one, so it is asked first.
+        """
+        body = {**body, "idempotency_key": uuid4().hex}
+        try:
+            return await self._mutation_request("POST", path, json=body)
+        except MutationOutcomeUnknown as exc:
+            lost = exc
+        for attempt in range(2):
+            await asyncio.sleep(2**attempt)
+            try:
+                if not await self._knows_job_keys():
+                    raise lost
+                return await self._mutation_request("POST", path, json=body)
+            except httpx.TransportError:
+                continue
+            except MutationOutcomeUnknown as exc:
+                if exc is lost:
+                    raise
+        raise MutationOutcomeUnknown("POST", path, asked_again=True) from lost
+
+    async def _knows_job_keys(self) -> bool:
+        """Whether this orchestrator honours a job creation's idempotency key."""
+        response = await self._client.get("/api/version")
+        try:
+            return response.json().get("job_idempotency_key") is True
+        except (AttributeError, ValueError):
+            return False
 
     async def _non_get_read_request(
         self,
@@ -1400,7 +1441,7 @@ class AsyncCockpitClient:
             body["required_deliverables"] = required_deliverables
         if workspace_supplied:
             body["workspace"] = workspace
-        resp = await self._mutation_request("POST", "/api/jobs", json=body)
+        resp = await self._job_creation_request("/api/jobs", body)
         resp.raise_for_status()
         return resp.json()
 
@@ -2650,8 +2691,8 @@ class AsyncCockpitClient:
             body["required_deliverables"] = required_deliverables
         if workspace_supplied:
             body["workspace"] = workspace
-        resp = await self._mutation_request(
-            "POST", f"/api/projects/{project_id}/jobs", json=body
+        resp = await self._job_creation_request(
+            f"/api/projects/{project_id}/jobs", body
         )
         resp.raise_for_status()
         return resp.json()

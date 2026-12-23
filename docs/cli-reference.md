@@ -1004,9 +1004,11 @@ home-allowed (and private and LAN addresses). Without the flag the job gets
 the project's default, then the installation's. Anyone may choose a narrower
 network than the default; only an administrator may choose a wider one.
 
-Starting a job cannot be repeated safely: when the answer is lost (exit 6),
-check `srw get jobs` before starting it again. A Job manifest applied with
---idempotency-key can be repeated.
+When the server's answer is lost, srw asks again and gets the job that was
+started, never a second one. A script that may run the same command again
+passes its own --idempotency-key: the same command with the same key gets
+the same job. With a server too old for keys srw does not ask again (exit
+6); check `srw get jobs` before starting the job again.
 ```
 
 | Flag | Meaning |
@@ -1015,6 +1017,7 @@ check `srw get jobs` before starting it again. A Job manifest applied with
 | `--connector stringArray` | Connector to attach, by id (repeatable); replaces the defaults |
 | `--expert string` | Expert that runs the job: a built-in name or an expert's id |
 | `-f, --file string` | Read the task from a file; - reads standard input |
+| `--idempotency-key string` | Repeating the command with the same key gets the same job instead of a second one (default: a new key per run) |
 | `--interval duration` | With --wait: ask at this fixed interval instead of backing off |
 | `--lane string` | Execution lane: pinned or stateless |
 | `--model string` | Model for this job |
@@ -1032,6 +1035,7 @@ Examples:
   srw run "Summarise the open issues" --expert scholar
   srw run -f task.md -p website --autonomy full --wait --timeout 2h
   git diff | srw run --expert reviewer --wait
+  srw run -f task.md --idempotency-key "$CI_PIPELINE_ID"
 ```
 
 ## srw validate

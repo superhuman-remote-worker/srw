@@ -2,7 +2,9 @@ package cmd
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -98,6 +100,7 @@ type runFlags struct {
 	priority     int
 	connectors   []string
 	noConnectors bool
+	key          string
 	wait         bool
 	timeout      time.Duration
 	interval     time.Duration
@@ -121,12 +124,15 @@ func (a *App) runCommand() *cobra.Command {
 			"home-allowed (and private and LAN addresses). Without the flag the job gets\n" +
 			"the project's default, then the installation's. Anyone may choose a narrower\n" +
 			"network than the default; only an administrator may choose a wider one.\n\n" +
-			"Starting a job cannot be repeated safely: when the answer is lost (exit 6),\n" +
-			"check `srw get jobs` before starting it again. A Job manifest applied with\n" +
-			"--idempotency-key can be repeated.",
+			"When the server's answer is lost, srw asks again and gets the job that was\n" +
+			"started, never a second one. A script that may run the same command again\n" +
+			"passes its own --idempotency-key: the same command with the same key gets\n" +
+			"the same job. With a server too old for keys srw does not ask again (exit\n" +
+			"6); check `srw get jobs` before starting the job again.",
 		Example: "  srw run \"Summarise the open issues\" --expert scholar\n" +
 			"  srw run -f task.md -p website --autonomy full --wait --timeout 2h\n" +
-			"  git diff | srw run --expert reviewer --wait",
+			"  git diff | srw run --expert reviewer --wait\n" +
+			"  srw run -f task.md --idempotency-key \"$CI_PIPELINE_ID\"",
 		Args: func(command *cobra.Command, args []string) error {
 			if len(args) > 1 {
 				return exit.Usagef("%s takes one task; quote it", command.CommandPath())
@@ -149,6 +155,7 @@ func (a *App) runCommand() *cobra.Command {
 	f.IntVar(&flags.priority, "priority", 5, "Priority, 0 to 10")
 	f.StringArrayVar(&flags.connectors, "connector", nil, "Connector to attach, by id (repeatable); replaces the defaults")
 	f.BoolVar(&flags.noConnectors, "no-connectors", false, "Attach no connector")
+	f.StringVar(&flags.key, "idempotency-key", "", "Repeating the command with the same key gets the same job instead of a second one (default: a new key per run)")
 	f.BoolVar(&flags.wait, "wait", false, "Wait for the job and exit by its outcome")
 	f.DurationVar(&flags.timeout, "timeout", 0, "With --wait: give up after this long (0: never), for example 90m")
 	f.DurationVar(&flags.interval, "interval", 0, "With --wait: ask at this fixed interval instead of backing off")
@@ -177,6 +184,9 @@ func (a *App) run(command *cobra.Command, args []string, flags runFlags) error {
 	}
 	if !flags.wait && (changed("timeout") || changed("interval")) {
 		return exit.Usagef("--timeout and --interval belong to --wait")
+	}
+	if changed("idempotency-key") && (flags.key == "" || utf8.RuneCountInString(flags.key) > 128) {
+		return exit.Usagef("an idempotency key has 1 to 128 characters")
 	}
 	task, err := a.readTask(args, flags.file)
 	if err != nil {
@@ -238,13 +248,15 @@ func (a *App) run(command *cobra.Command, args []string, flags runFlags) error {
 		// What the Cockpit's form preselects.
 		body["use_datasource_defaults"] = true
 	}
-	request := api.Request{Method: routes.JobCreate.Method, Path: routes.JobCreate.Path, Body: body, Known: true}
-	response, err := client.Send(ctx, request)
-	if err != nil {
-		var coded *exit.Error
-		if errors.As(err, &coded) && coded.Code == exit.Unknown {
-			coded.Hint = "the job may have started; look at `srw get jobs` before starting it again"
+	key := flags.key
+	if key == "" {
+		if key, err = newIdempotencyKey(); err != nil {
+			return err
 		}
+	}
+	body["idempotency_key"] = key
+	response, err := a.createJob(ctx, client, body, key)
+	if err != nil {
 		return err
 	}
 	var created struct {
@@ -273,6 +285,55 @@ func (a *App) run(command *cobra.Command, args []string, flags runFlags) error {
 		return nil
 	}
 	return a.wait(ctx, client, created.ID, waitFlags{timeout: flags.timeout, interval: flags.interval, answered: true}, format != output.Default)
+}
+
+// createPauses are the waits before a creation whose answer was lost is asked
+// for again; there are as many further tries.
+var createPauses = []time.Duration{2 * time.Second, 5 * time.Second, 10 * time.Second, 20 * time.Second}
+
+// createJob starts the job. When the answer is lost, the job may be there
+// all the same: the server commits it first and sets up its repository after,
+// which on a loaded server has taken longer than the client waits. The same
+// request with the same key then gets that job. A server that does not know
+// keys would start a second one, so it is asked first.
+func (a *App) createJob(ctx context.Context, client *api.Client, body map[string]any, key string) (*api.Response, error) {
+	request := api.Request{Method: routes.JobCreate.Method, Path: routes.JobCreate.Path, Body: body, Known: true}
+	response, err := client.Send(ctx, request)
+	var lost *exit.Error
+	if err == nil || !errors.As(err, &lost) || lost.Code != exit.Unknown {
+		return response, err
+	}
+	for try, pause := range createPauses {
+		if try == 0 {
+			fmt.Fprintf(a.Err, "The answer did not arrive (%s). Asking again for the job.\n", lost.Message)
+		}
+		if err := a.sleep(ctx, pause); err != nil {
+			return nil, err
+		}
+		info, err := a.serverVersion(ctx, client)
+		if err != nil {
+			continue
+		}
+		if info == nil || !info.JobIdempotencyKey {
+			lost.Hint = "the job may have started; look at `srw get jobs` before starting it again"
+			return nil, lost
+		}
+		response, err := client.Send(ctx, request)
+		var again *exit.Error
+		if err == nil || !errors.As(err, &again) || (again.Code != exit.Unknown && !again.Away) {
+			return response, err
+		}
+	}
+	lost.Hint = fmt.Sprintf("the job may have started; run the same command with --idempotency-key %s to get it, or look at `srw get jobs`", key)
+	return nil, lost
+}
+
+func newIdempotencyKey() (string, error) {
+	random := make([]byte, 16)
+	if _, err := rand.Read(random); err != nil {
+		return "", err
+	}
+	return "srw-" + hex.EncodeToString(random), nil
 }
 
 // expertReference turns what was typed after --expert into what the server

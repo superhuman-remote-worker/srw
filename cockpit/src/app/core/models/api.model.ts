@@ -2928,6 +2928,9 @@ export interface JobCreateRequest {
   phases?: boolean;
   /** The job's network; omitted means the project's default, then the installation's. */
   network_tier?: NetworkTier;
+  /** Repeating the request with the same key gets the same job. API callers
+   *  only: the Cockpit's form never sends it. */
+  idempotency_key?: string;
 }
 
 /**

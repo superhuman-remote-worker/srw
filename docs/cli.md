@@ -386,10 +386,13 @@ srw run -f task.md --expert reviewer --autonomy full --wait --timeout 2h
   written, and so does `srw resume JOB --feedback "…"`: for a moment after a
   job stops for review the server still refuses both, and `approve` and
   `resume` send the request again for up to 20 seconds.
-- Starting a job with `run` cannot be repeated safely. If the answer is lost
-  (code 6), look at `srw get jobs` before starting it again. A start that can
-  be repeated is a Job manifest applied with
-  `srw apply -f job.yaml --idempotency-key "$CI_PIPELINE_ID"`.
+- When the answer to `run` is lost, srw asks again and gets the job that was
+  started, not a second one. A pipeline step that may itself run again passes
+  its own key, `srw run -f task.md --idempotency-key "$CI_PIPELINE_ID"`: the
+  same command with the same key gets the same job, and another task with that
+  key is refused (code 5). `srw apply` takes the flag too. A server older than
+  this does not know keys for `run`; srw then exits with code 6, and you look
+  at `srw get jobs` before starting the job again.
 - Give the pipeline its own token with only the scopes it needs.
 
 ## Several servers
