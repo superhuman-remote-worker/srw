@@ -77,7 +77,8 @@ import json, os, sys
 state, root, stem = sys.argv[1:]
 data, records = (os.path.join(state, "vfs-cache", name) for name in ("vfs", "vfsMeta"))
 def refuse(error):
-    raise error
+    if not isinstance(error, FileNotFoundError):
+        raise error
 def record_of(path):
     try:
         with open(os.path.join(records, os.path.relpath(path, data)), "rb") as stream:
@@ -100,7 +101,7 @@ def is_whole(path, record):
     except Exception:
         return False
 unsent = []
-for folder, _, names in os.walk(data, onerror=refuse) if os.path.lexists(data) else ():
+for folder, _, names in os.walk(data, onerror=refuse):
     for name in names:
         path = os.path.join(folder, name)
         record = record_of(path)
@@ -127,7 +128,10 @@ try:
         if not whole:
             partial.append(name)
 finally:
-    if moved:
+    if not moved:
+        for folder, _, _ in os.walk(target, topdown=False):
+            os.rmdir(folder)
+    else:
         print("{_UNSENT}", json.dumps({{
             "folder": os.path.basename(state).partition(".unsent-")[0],
             "at": os.path.relpath(target, os.path.dirname(root)),
@@ -141,14 +145,16 @@ finally:
 #: files again that were never uploaded: it would send them over whatever the
 #: cloud has by then. So they are put aside first; when nothing can tell which
 #: they are, the whole cache is. If that is impossible too (no space, no
-#: permission), the cache stays under a name that no folder has, and the next
-#: pass tries again. Only when even that fails, nothing is removed and this
-#: fails. Nothing is copied: every move is a rename. For ``sh`` too; call it
-#: where a failing command does not end the script (``... || ...``).
+#: permission, or a link where they would go), the cache stays under a name that
+#: no folder has, and the next pass tries again. Only when even that fails,
+#: nothing is removed and this fails. Nothing is copied: every move is a rename.
+#: For ``sh`` too; call it where a failing command does not end the script
+#: (``... || ...``).
 REMOVE_STATE_DIR_SHELL = f"""_srw_remove_state_dir() {{
   # $1: the state directory; $2: where its unsent files go; empty for a
   # Delete, which gives them up with the home folder.
-  if [ -z "$2" ] || [ ! -e "$1/vfs-cache" ] ||
+  # Only a directory that can be searched shows that it has no cache.
+  if [ -z "$2" ] || {{ [ ! -e "$1/vfs-cache" ] && [ -x "$1" ]; }} ||
      {{ _srw_cached=$(find "$1/vfs-cache" ! -type d -print -quit 2>/dev/null) && [ -z "$_srw_cached" ]; }}; then
     rm -rf -- "$1"
     return
@@ -165,11 +171,11 @@ REMOVE_STATE_DIR_SHELL = f"""_srw_remove_state_dir() {{
   done
   _srw_stem=$_srw_folder-$_srw_time
   # Interrupted, it still says what it moved.
-  if timeout --signal=INT --kill-after=5 {_PUT_ASIDE_SECONDS} python3 -c {shlex.quote(_PUT_ASIDE_PY)} "$1" "$2" "$_srw_stem" 2>/dev/null; then
+  if [ ! -L "$2" ] && timeout --signal=INT --kill-after=5 {_PUT_ASIDE_SECONDS} python3 -c {shlex.quote(_PUT_ASIDE_PY)} "$1" "$2" "$_srw_stem" 2>/dev/null; then
     rm -rf -- "$1"
     return
   fi
-  if {{ [ -d "$2" ] || mkdir -m 700 -- "$2" 2>/dev/null; }} &&
+  if [ ! -L "$2" ] && {{ [ -d "$2" ] || mkdir -m 700 -- "$2" 2>/dev/null; }} &&
      [ "$(stat -c %d -- "$1/.")" = "$(stat -c %d -- "$2/.")" ] &&
      mkdir -m 700 -- "$2/$_srw_stem-cache" 2>/dev/null; then
     if mv -- "$1/vfs-cache" "$2/$_srw_stem-cache/" 2>/dev/null; then

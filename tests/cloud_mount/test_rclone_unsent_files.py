@@ -190,7 +190,12 @@ class Folder:
 
 @pytest.fixture
 def folder(tmp_path, monkeypatch):
-    return Folder(tmp_path, monkeypatch)
+    folder = Folder(tmp_path, monkeypatch)
+    yield folder
+    # What a failed test leaves closed, pytest could not remove.
+    for parent, names, _ in os.walk(folder.home):
+        for name in names:
+            Path(parent, name).chmod(0o700)
 
 
 def warnings(caplog) -> list[str]:
@@ -571,6 +576,16 @@ def cannot_be_moved(folder, why):
         folder.shell("stat() { echo ${@: -1}; }\nexport -f stat")
     elif why == "a_file_is_there":
         (folder.home / "unsent-cloud-files").write_text("mine\n")
+    elif why.startswith("a_link"):
+        # The files would go where the warning does not say.
+        elsewhere = folder.tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        (folder.home / "unsent-cloud-files").symlink_to(elsewhere)
+        if why == "a_link_without_python":
+            folder.without("python3")
+    elif why == "closed_cache":
+        # Nobody can say that it is empty.
+        (folder.base / "vfs-cache").chmod(0)
     else:
         # A full disk: no new directory, and nothing renamed into one.
         folder.without("python3", 1)
@@ -583,7 +598,16 @@ def cannot_be_moved(folder, why):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("way", ("end", "claim"))
 @pytest.mark.parametrize(
-    "why", ("read_only", "a_file_is_there", "other_file_system", "disk_full")
+    "why",
+    (
+        "read_only",
+        "a_file_is_there",
+        "a_link",
+        "a_link_without_python",
+        "closed_cache",
+        "other_file_system",
+        "disk_full",
+    ),
 )
 async def test_files_that_cannot_be_moved_stay_out_of_reach_and_end_goes_on(
     folder, caplog, way, why
@@ -598,9 +622,18 @@ async def test_files_that_cannot_be_moved_stay_out_of_reach_and_end_goes_on(
     (stays,) = folder.base.parent.glob("docs*")
     assert re.fullmatch(r"docs\.unsent-\d{8}T\d{6}Z", stays.name)
     assert [path.name for path in stays.iterdir()] == ["vfs-cache"]
+    (stays / "vfs-cache").chmod(0o700)
     assert (stays / "vfs-cache/vfs" / REMOTE / "draft.odt").read_bytes() == b"only here"
     (warning,) = warnings(caplog)
     assert stays.name in warning
+    if why.startswith("a_link"):
+        assert list((folder.tmp_path / "elsewhere").iterdir()) == []
+    if why == "closed_cache":
+        # It can be read again: the next pass moves the file.
+        await folder.claim()
+        assert the_files(folder.home) == {"draft.odt": b"only here"}
+        assert folder.gone
+        return
 
     # Said once. The next pass tries again.
     await folder.claim([attached(folder)])
@@ -613,6 +646,40 @@ async def test_files_that_cannot_be_moved_stay_out_of_reach_and_end_goes_on(
         assert the_files(folder.home) == {"draft.odt": b"only here"}
         assert folder.gone
         assert len(warnings(caplog)) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", (0o000, 0o600))
+async def test_a_state_directory_that_cannot_be_searched_is_not_empty(
+    folder, caplog, mode
+):
+    """Not seeing a cache in it is no proof that there is none."""
+    cached(folder.base, "draft.odt", dirty=True, data=b"only here")
+    before = tree(folder.base)
+    folder.base.chmod(mode)
+
+    with pytest.raises(cloud_mount.RcloneMountError, match="exited with code 85"):
+        await folder.end()
+
+    (stays,) = folder.base.parent.glob("docs*")
+    stays.chmod(0o700)
+    assert tree(stays) == before
+    (warning,) = warnings(caplog)
+    assert stays.name in warning
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("way", ("end", "claim"))
+async def test_a_pass_that_moved_nothing_leaves_no_empty_directories(folder, way):
+    long = "n" * 250  # No room for ".incomplete".
+    cached(folder.base, f"a/b/{long}", dirty=True, data=b"0123456789", ranges=[(0, 2)])
+
+    await getattr(folder, way)()
+
+    ((name, files),) = aside(folder.home).items()
+    assert name.endswith("-cache")
+    assert b"0123456789" in files.values()
+    assert folder.gone
 
 
 @pytest.mark.asyncio
