@@ -348,7 +348,13 @@ def render_backlog_block(
 
     remainder = total - len(rows)
     if remainder > 0:
-        lines.append(f"  … {remainder} more (use kb_list to see them)")
+        # kb_list is no window on the pool: it skips a ticket no file backs and
+        # sorts by change date, not by priority.
+        lines.append(
+            f'  … {remainder} more. kb_list with a type and status="active" shows '
+            "up to 50 of a type, last changed first; a ticket without a file yet "
+            "is only counted here."
+        )
 
     return "\n".join(lines)
 
