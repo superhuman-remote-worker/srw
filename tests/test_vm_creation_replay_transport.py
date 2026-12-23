@@ -113,6 +113,8 @@ def replay_fixture(*, status="creation_pending", reason="capacity_wait", failure
         ("creation_pending", "disk_wait", "dependency_wait"),
         ("creation_pending", "creation_observation_pending", "observation_wait"),
         ("creation_attention", "creation_evidence_unproven", "blocked"),
+        ("creation_attention", "retained_disk_changed", "blocked"),
+        ("creation_attention", "something-private", "blocked"),
         ("created", None, "adopted"),
     ],
 )
@@ -125,6 +127,12 @@ async def test_frozen_replay_uses_dedicated_route_and_bounded_outcomes(
     before = deepcopy(row)
     result = await replay_vm_creation(client, row, secret=SECRET)
     assert result["outcome"] == outcome
+    if outcome == "blocked":
+        assert result["reason"] == (
+            reason
+            if reason == "retained_disk_changed"
+            else "creation_evidence_unproven"
+        )
     # Response identity is never an instruction to merge context or release queue.
     assert set(result) <= {"outcome", "reason"}
     assert row == before

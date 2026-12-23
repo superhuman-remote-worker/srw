@@ -37,6 +37,7 @@ def progress(**changes):
         ("controller_unavailable", "controller"),
         ("job_admission_expired", "deadline"),
         ("execution_manifest_changed", "execution"),
+        ("retained_disk_changed", "disk cannot be found"),
     ],
 )
 def test_bounded_progress_and_safe_resume_advice(monkeypatch, reason, words):

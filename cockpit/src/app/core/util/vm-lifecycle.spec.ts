@@ -22,6 +22,13 @@ describe('workspaceLifecycleReasonKey', () => {
     expect(workspaceLifecycleReasonKey('active_workspace_access')).toBe('jobs.lifecycle.reason.access');
   });
 
+  it('maps the reasons a VM cannot start for', () => {
+    expect(workspaceLifecycleReasonKey('disk_missing')).toBe('jobs.lifecycle.reason.diskMissing');
+    expect(workspaceLifecycleReasonKey('execution_manifest_changed')).toBe('jobs.lifecycle.reason.settingsChanged');
+    expect(workspaceLifecycleReasonKey('job_admission_expired')).toBe('jobs.lifecycle.reason.timeLimitPassed');
+    expect(workspaceLifecycleReasonKey('start_overdue')).toBe('jobs.lifecycle.reason.startOverdue');
+  });
+
   it('maps an unknown reason to the generic text, never to its code', () => {
     expect(workspaceLifecycleReasonKey('something_new')).toBe('jobs.lifecycle.reason.attention');
     expect(workspaceLifecycleReasonKey('')).toBe('jobs.lifecycle.reason.attention');

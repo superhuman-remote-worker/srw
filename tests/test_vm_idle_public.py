@@ -89,12 +89,21 @@ def test_owner_projection_covers_warm_release_wake_and_safe_holds():
 
 
 @pytest.mark.parametrize(
-    "reason", ["start_timed_out", "workspace_start_failed", "restore_failed"]
+    "reason,shown",
+    [
+        ("workspace_start_failed", "workspace_start_failed"),
+        ("restore_failed", "restore_failed"),
+        ("disk_missing", "disk_missing"),
+        ("execution_manifest_changed", "execution_manifest_changed"),
+        ("job_admission_expired", "job_admission_expired"),
+        # Held, SRW waits for this one VM: it does not promise another start.
+        ("start_timed_out", "start_overdue"),
+    ],
 )
-def test_a_held_wake_names_why_the_vm_did_not_start(reason):
+def test_a_held_wake_names_why_the_vm_did_not_start(reason, shown):
     row = _owner()
     row["idle_phase"], row["idle_reason"] = "wake_held", reason
-    assert project_vm_idle_state(row) == {"state": "wake_held", "reason_code": reason}
+    assert project_vm_idle_state(row) == {"state": "wake_held", "reason_code": shown}
 
 
 @pytest.mark.parametrize(

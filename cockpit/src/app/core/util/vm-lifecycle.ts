@@ -14,6 +14,10 @@ export function workspaceLifecycleReasonKey(reason: string): string {
   if (reason === 'release_failed') return 'jobs.lifecycle.reason.releaseFailed';
   if (reason === 'store_unreachable') return 'jobs.lifecycle.reason.storeUnreachable';
   if (reason === 'start_timed_out') return 'jobs.lifecycle.reason.startTimedOut';
+  if (reason === 'start_overdue') return 'jobs.lifecycle.reason.startOverdue';
+  if (reason === 'disk_missing') return 'jobs.lifecycle.reason.diskMissing';
+  if (reason === 'execution_manifest_changed') return 'jobs.lifecycle.reason.settingsChanged';
+  if (reason === 'job_admission_expired') return 'jobs.lifecycle.reason.timeLimitPassed';
   return 'jobs.lifecycle.reason.attention';
 }
 

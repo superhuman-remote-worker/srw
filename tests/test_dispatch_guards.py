@@ -114,6 +114,15 @@ class TestVmProvisioningDecision:
         # The drain/crash-recovery release leaves 'deleted' — must re-provision.
         assert self._decide({"status": "deleted"}) == VM_PROVISION
 
+    @pytest.mark.parametrize("cap", [1, 3])
+    @pytest.mark.parametrize(
+        "state", [{"status": "deleted"}, {"retirement_cleanup_pending": True}]
+    )
+    def test_a_vm_given_back_by_its_wake_is_neither_made_nor_parked(self, state, cap):
+        # The open wake counts its starts and decides about the next one.
+        vm = {"status": "created", "idle_wake_operation_id": "wake", **state}
+        assert self._decide(vm, attempts=1, cap=cap) == VM_WAIT
+
     def test_absent_parks_when_attempts_exhausted(self):
         assert self._decide({}, attempts=3, cap=3) == VM_PARK_EXHAUSTED
         assert self._decide({"status": "deleted"}, attempts=5, cap=3) == (

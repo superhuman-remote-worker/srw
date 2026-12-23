@@ -927,6 +927,37 @@ class VMCreationPreflightStore:
             json.dumps(value),
         )
 
+    async def requeue_on_conn(self, conn, job_id, value):
+        """Ask again for a configuration that stopped in ``attention``."""
+        now = await conn.fetchval(
+            "SELECT extract(epoch FROM clock_timestamp())::double precision"
+        )
+        value.update(
+            state="queued",
+            revision=value["revision"] + 1,
+            attempt=0,
+            next_probe_at=now,
+            claim_token=None,
+            claim_expires_at=None,
+            outage_started_at=None,
+            reason=None,
+        )
+        await self._write(conn, job_id, value)
+
+    async def requeue(self, job_id: str, request_id: str, *, reasons) -> bool:
+        """Ask again if this very request stopped for one of these reasons."""
+        async with self.db.acquire() as conn, conn.transaction():
+            job, _, _, value = await self._lock(conn, UUID(job_id))
+            if (
+                not value
+                or value["request_id"] != request_id
+                or value["state"] != "attention"
+                or value.get("reason") not in reasons
+            ):
+                return False
+            await self.requeue_on_conn(conn, job["id"], value)
+            return True
+
     async def _claimed(self, conn, claim):
         job, _, vm, value = await self._lock(conn, UUID(claim["job_id"]))
         await self.retry._current(

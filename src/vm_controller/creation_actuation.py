@@ -15,7 +15,7 @@ from uuid import UUID, uuid4, uuid5
 from kubernetes.client import ApiClient
 from kubernetes.client.exceptions import ApiException
 
-from shared.vm_creation_retry import canonical_request_digest
+from shared.vm_creation_retry import RETAINED_DISK_GONE, canonical_request_digest
 from shared.vm_creation_unused_grant import NOT_ATTEMPTED_REASONS
 from shared.vm_creation_issuance import (
     canonical_configuration_digest,
@@ -937,7 +937,9 @@ class CreationActuator:
             return {
                 **base,
                 "status": "creation_attention",
-                "reason": "creation_evidence_unproven",
+                "reason": code
+                if code == RETAINED_DISK_GONE
+                else "creation_evidence_unproven",
             }
         except Exception:
             # No API response or credential material is returned or logged.

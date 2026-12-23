@@ -215,7 +215,7 @@ describe('workspace lifecycle detail', () => {
   it('shows the held reason', () => {
     const text = renderLifecycle({state: 'wake_held', reason_code: 'restore_failed'});
     expect(text).toContain('Workspace start needs attention');
-    expect(text).toContain('The saved workspace could not be restored. Continue the job to try again.');
+    expect(text).toContain('The saved workspace could not be restored. Continue, or send a message, to try again.');
   });
 
   it('shows the other two held reasons and the generic text for an unknown one', () => {
@@ -223,7 +223,7 @@ describe('workspace lifecycle detail', () => {
       .toContain('The snapshot store cannot be reached.');
     TestBed.resetTestingModule();
     expect(renderLifecycle({state: 'wake_held', reason_code: 'workspace_start_failed'}))
-      .toContain('The workspace could not be started. Continue the job to try again.');
+      .toContain('The workspace could not be started. Continue, or send a message, to try again.');
     TestBed.resetTestingModule();
     expect(renderLifecycle({state: 'wake_held', reason_code: 'not_a_known_code'}))
       .toContain('The workspace is waiting for a safe retry.');

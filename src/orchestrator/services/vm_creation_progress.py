@@ -6,6 +6,8 @@ import json
 import os
 from uuid import UUID
 
+from shared.vm_creation_retry import RETAINED_DISK_GONE
+
 
 _MESSAGES = {
     "creation_configuration_pending": "Waiting to resolve VM configuration.",
@@ -23,6 +25,7 @@ _MESSAGES = {
     "controller_unavailable": "VM creation is waiting for the controller to become available.",
     "vm_creation_retry_pending": "VM creation is queued for reconciliation.",
     "vm_creation_retry_blocked": "VM creation paused because its result could not be verified.",
+    RETAINED_DISK_GONE: "VM creation stopped because the workspace disk cannot be found.",
     "creation_evidence_unproven": "VM creation needs attention because its history could not be verified.",
     "job_admission_expired": "VM creation stopped because the original job deadline elapsed.",
     "execution_manifest_changed": "VM creation paused because the admitted execution changed.",

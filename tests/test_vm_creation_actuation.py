@@ -1068,6 +1068,15 @@ async def test_creation_attention_logs_only_allowlisted_reason_code(
     assert result["reason"] == "creation_evidence_unproven"
     assert "creation_network_profile_unproven" in caplog.text
 
+    # A disk that is gone is the one refusal the owner has to know.
+    async def gone(_payload):
+        raise CreationUnproven("retained_disk_changed")
+
+    monkeypatch.setattr(actuator, "_run", gone)
+    result = await actuator.run(payload)
+    assert result["status"] == "creation_attention"
+    assert result["reason"] == "retained_disk_changed"
+
     caplog.clear()
 
     async def unknown(_payload):

@@ -17,12 +17,14 @@ from uuid import UUID
 
 
 VM_CREATION_RETRY_PROTOCOL = 1
+# The one refusal of the controller that asking again cannot change.
+RETAINED_DISK_GONE = "retained_disk_changed"
 
 _REFUSALS = (
     ("deadline_valid", "job_admission_expired"),
     ("canonical_request_proven", "creation_request_unproven"),
     ("generation_matches", "generation_changed"),
-    ("disk_matches", "retained_disk_changed"),
+    ("disk_matches", RETAINED_DISK_GONE),
     ("predecessor_settled", "predecessor_cleanup_pending"),
     ("control_available", "job_control_busy"),
     ("recovery_clear", "workspace_recovery_held"),

@@ -419,29 +419,17 @@ async def test_default_wake_preserves_native_authority_refusals(
     else:
         monkeypatch.setenv("VM_CREATION_RETRY_ENABLED", "false")
     service = application_service(db, monkeypatch)
-    if changed in {"cancelled", "expired", "protocol"}:
-        from orchestrator.services.vm_creation_retry_store import (
-            VMCreationRetryConflict,
-        )
-
-        with pytest.raises(
-            VMCreationRetryConflict,
-            match="idle_wake_predecessor_unproven"
-            if changed == "expired"
-            else "idle_wake_unproven",
-        ):
-            await service._wake(
-                await service.store.get_operation(str(operation["id"])),
-                current=lambda: True,
-            )
-    else:
-        assert (
-            await service._wake(
-                await service.store.get_operation(str(operation["id"])),
-                current=lambda: True,
-            )
-            is False
-        )
+    claimed = await service.store.claim(str(operation["id"]), claimant=service.claimant)
+    assert await service._wake(claimed, current=lambda: True) is False
+    held = await service.store.get_operation(str(operation["id"]))
+    assert (held["phase"], held["reason"]) == (
+        "wake_held",
+        {
+            "cancelled": "idle_wake_unproven",
+            "expired": "idle_wake_predecessor_unproven",
+            "protocol": "idle_wake_unproven",
+        }.get(changed, "wake_source_changed"),
+    )
     context = json.loads(
         await db.fetchval("SELECT context FROM jobs WHERE id=$1", retry["job_id"])
     )

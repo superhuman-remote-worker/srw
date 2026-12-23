@@ -14,10 +14,16 @@ import pytest
 
 from orchestrator.services import vm_idle_lifecycle as lifecycle
 from orchestrator.services.agent_thread_status import update_thread_status
+from orchestrator.services.dispatch_guards import vm_provisioning_decision
 from orchestrator.services.message_route_reconciler import (
     reconcile_message_routes_once,
 )
-from orchestrator.services.vm_creation_retry_store import VMCreationRetryStore
+from orchestrator.services.vm_creation_dispatch import handle_creation_pending
+from orchestrator.services.vm_creation_preflight import VMCreationPreflightStore
+from orchestrator.services.vm_creation_retry_store import (
+    VMCreationRetryConflict,
+    VMCreationRetryStore,
+)
 from orchestrator.services.vm_idle_lifecycle import (
     VMIdleLifecycleService,
     VMIdleLifecycleStore,
@@ -181,8 +187,11 @@ class WakingJob:
             self.identity,
         )
 
-    async def grant(self, source, *, seconds_ago=0):
-        """A machine is found and the VM is made; its guest is not up yet."""
+    async def grant(self, source, *, seconds_ago=0, bound=True):
+        """A machine is found and the VM is made; its guest is not up yet.
+
+        Not ``bound``: nobody has seen its launcher run on that machine.
+        """
         admitted = await self.policy.admit(request_id=str(source["request_id"]))
         assert admitted["action"] == "admitted", admitted
         await self.db.execute(
@@ -230,12 +239,9 @@ class WakingJob:
             "FROM vm_creation_retries WHERE request_id=$1)",
             source["request_id"],
         )
-        await self.db.execute(
-            "UPDATE vm_resource_reservations SET state='active',vm_uid=$2,"
-            "vmi_uid=$3,launcher_uid=$4 WHERE id=$1",
-            UUID(admitted["reservation_id"]),
-            *(UUID(vm[key]) for key in ("vm_uid", "vmi_uid", "launcher_uid")),
-        )
+        vm["reservation"] = UUID(admitted["reservation_id"])
+        if bound:
+            await self.bind(vm)
         assert await self.db.merge_vm_context_if_provision_generation(
             self.owner,
             vm["generation"],
@@ -253,8 +259,19 @@ class WakingJob:
         self.made.append(vm)
         return vm
 
-    async def make_vm(self, *, seconds_ago=0):
-        return await self.grant(await self.ask_for_vm(), seconds_ago=seconds_ago)
+    async def bind(self, vm):
+        """The signed inventory shows the launcher of this VM running."""
+        await self.db.execute(
+            "UPDATE vm_resource_reservations SET state='active',vm_uid=$2,"
+            "vmi_uid=$3,launcher_uid=$4 WHERE id=$1",
+            vm["reservation"],
+            *(UUID(vm[key]) for key in ("vm_uid", "vmi_uid", "launcher_uid")),
+        )
+
+    async def make_vm(self, *, seconds_ago=0, bound=True):
+        return await self.grant(
+            await self.ask_for_vm(), seconds_ago=seconds_ago, bound=bound
+        )
 
     async def made_ago(self, seconds):
         await self.db.execute(
@@ -533,6 +550,7 @@ async def test_a_restart_after_the_vm_was_given_back(db, monkeypatch, last):
 
 @pytest.mark.asyncio
 async def test_waiting_for_a_machine_is_no_attempt(db, monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger=LIFECYCLE)
     job = await waking_job(db, monkeypatch)
     source = await job.ask_for_vm()
     await db.execute(
@@ -557,8 +575,9 @@ async def test_waiting_for_a_machine_is_no_attempt(db, monkeypatch, caplog):
         "state": "waking",
         "reason_code": "resource_reservation_unavailable",
     }
-    logged = held(caplog, job.owner, level=logging.WARNING)
+    logged = held(caplog, job.owner, level=logging.INFO)
     assert logged.count("resource_reservation_unavailable") == 1
+    assert held(caplog, job.owner, level=logging.WARNING) == []
 
     # The clock starts when the VM is made, not when the wake was asked for.
     await job.grant(source)
@@ -629,44 +648,418 @@ async def test_a_ready_vm_does_not_wait_for_the_pause(db, monkeypatch):
     assert (await job.operation())["wake_ready_at"] is not None
 
 
+async def creation_fails(db, request_id, *, minutes=0, **observation):
+    """One replay of a creation, answered; ``minutes`` into an outage."""
+    await db.execute(
+        "UPDATE vm_creation_retries SET next_probe_at=clock_timestamp()"
+        "-interval '1 second' WHERE request_id=$1",
+        request_id,
+    )
+    store = VMCreationRetryStore(db)
+    claim = next(
+        row
+        for row in await store.claim_due(limit=10)
+        if row["request_id"] == request_id
+    )
+    await db.execute(
+        "UPDATE vm_creation_retries SET transport_outage_started_at="
+        "clock_timestamp()-$2::int*interval '1 minute' WHERE request_id=$1",
+        request_id,
+        minutes,
+    )
+    assert await store.apply_observation(
+        request_id=str(request_id),
+        claim_token=str(claim["claim_token"]),
+        expected_revision=claim["revision"],
+        observation=observation,
+    )
+    return await db.fetchval(
+        "SELECT state FROM vm_creation_retries WHERE request_id=$1", request_id
+    )
+
+
+async def configuration_fails(db, owner, reason, *, minutes=0):
+    """One try to read the VM's configuration from the controller fails."""
+    store = VMCreationPreflightStore(db)
+    path = "'{vm,creation_preflight,%s}'"
+    await db.execute(
+        "UPDATE jobs SET context=jsonb_set(context,"
+        + path % "next_probe_at"
+        + ",'1'::jsonb) WHERE id=$1",
+        UUID(owner),
+    )
+    claim = (await store.claim_due(limit=1))[0]
+    await db.execute(
+        "UPDATE jobs SET context=jsonb_set(context,"
+        + path % "outage_started_at"
+        + ",to_jsonb(extract(epoch FROM clock_timestamp())-$2::int*60)) WHERE id=$1",
+        UUID(owner),
+        minutes,
+    )
+    assert await store.record_failure(claim, reason=reason)
+    return await db.fetchval(
+        "SELECT context#>>'{vm,creation_preflight,state}' FROM jobs WHERE id=$1",
+        UUID(owner),
+    )
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stage", ["configuration", "creation"])
-async def test_a_missing_disk_is_shown_and_makes_no_vm(db, monkeypatch, caplog, stage):
+@pytest.mark.parametrize(
+    "stage,refusal,shown",
+    [
+        ("creation", "retained_disk_changed", "disk_missing"),
+        ("creation", "creation_evidence_unproven", "restore_failed"),
+        ("configuration", "creation_configuration_unproven", "restore_failed"),
+        ("configuration", "execution_manifest_changed", "execution_manifest_changed"),
+        ("configuration", "job_admission_expired", "job_admission_expired"),
+    ],
+)
+async def test_a_wake_that_cannot_go_on_says_what_stopped_it(
+    db, monkeypatch, caplog, stage, refusal, shown
+):
     job = await waking_job(db, monkeypatch)
     assert await job.answer(ANSWER)
-    if stage == "configuration":
-        assert await job.tick() == 1
-        await db.execute(
-            "UPDATE jobs SET context=jsonb_set(context,"
-            "'{vm,creation_preflight,state}','\"attention\"'::jsonb) WHERE id=$1",
-            UUID(job.owner),
-        )
-    else:
+    if stage == "creation":
         source = await job.ask_for_vm()
-        for state in ("reconciling", "attention"):
-            await db.execute(
-                "UPDATE vm_creation_retries SET state=$2,"
-                "reason='retained_disk_changed' WHERE request_id=$1",
-                source["request_id"],
-                state,
+
+        async def fails():
+            return await creation_fails(
+                db, source["request_id"], outcome="blocked", reason=refusal
             )
+
+    else:
+        assert await job.tick() == 1
+
+        async def fails():
+            if refusal == "creation_configuration_unproven":
+                return await configuration_fails(db, job.owner, refusal)
+            # The Job was changed, or its time is over, while the VM slept.
+            await db.execute(
+                "UPDATE jobs SET context=jsonb_set(context,'{vm,creation_preflight}',"
+                "context#>'{vm,creation_preflight}' || $2::jsonb) WHERE id=$1",
+                UUID(job.owner),
+                json.dumps({"state": "attention", "reason": refusal}),
+            )
+            return "attention"
+
+    assert await fails() == "attention"
     for _ in range(2):
         await job.tick()
     row = await job.operation()
-    assert (row["phase"], row["reason"], row["wake_attempt"]) == (
-        "wake_held",
-        "restore_failed",
-        0,
-    )
+    assert (row["phase"], row["reason"], row["wake_attempt"]) == ("wake_held", shown, 0)
     # A waiting IDE tab ends; the answer's wish to run stays.
     assert row["wake_requested"] is False
     assert row["wake_execution_requested"] is True
     public = await job.public()
-    assert (public["state"], public["reason_code"]) == ("wake_held", "restore_failed")
+    assert (public["state"], public["reason_code"]) == ("wake_held", shown)
     assert job.deletes == [] and job.made == []
     assert (await job.context())["queued_feedback"] == ANSWER
-    logged = held(caplog, job.owner, level=logging.WARNING)
-    assert logged.count("restore_failed") == 1
+    assert held(caplog, job.owner, level=logging.WARNING).count(shown) == 1
+
+    # "Continue to try again" is true: a new wish asks once more, and only once.
+    assert await job.answer("Again, please.")
+    await job.tick()
+    row = await job.operation()
+    if shown != "restore_failed":
+        assert (row["phase"], row["reason"]) == ("wake_held", shown)
+        return
+    assert (row["phase"], row["reason"]) == ("waking", "vm_start_pending")
+    assert await fails() == "attention"
+    for _ in range(2):
+        await job.tick()
+    row = await job.operation()
+    assert (row["phase"], row["reason"]) == ("wake_held", "restore_failed")
+    assert row["wake_requested"] is False and row["wake_attempt"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["configuration", "creation"])
+async def test_a_controller_outage_does_not_end_the_wake_of_a_job(
+    db, monkeypatch, caplog, stage
+):
+    job = await waking_job(db, monkeypatch)
+    before = await job.operation()
+    if stage == "creation":
+        source = await job.ask_for_vm()
+
+        async def outage(minutes):
+            return await creation_fails(
+                db, source["request_id"], minutes=minutes, outcome="transport_unknown"
+            )
+
+    else:
+        assert await job.tick() == 1
+
+        async def outage(minutes):
+            return await configuration_fails(
+                db, job.owner, "controller_unavailable", minutes=minutes
+            )
+
+    # Hours: every quarter of an hour the creation gives up, the wake does not.
+    for _ in range(3):
+        assert await outage(16) == "attention"
+        assert await job.tick() == 0
+        row = await job.operation()
+        assert (row["phase"], row["reason"], row["wake_attempt"]) == (
+            "waking",
+            "start_timed_out",
+            0,
+        )
+        assert row["wake_requested"] is True
+        assert row["wake_request_id"] == before["wake_request_id"]
+        assert await job.public() == {
+            "state": "waking",
+            "reason_code": "start_timed_out",
+        }
+        # The trouble keeps its name while the controller is asked again.
+        await job.tick()
+        assert (await job.operation())["reason"] == "start_timed_out"
+
+    # The controller is back. Nobody has to do anything.
+    if stage == "configuration":
+        source = await resolve_wake(
+            db, monkeypatch, job.policy, await job.operation(), job.identity
+        )
+    await job.grant(source)
+    await job.tick()
+    assert await job.ready()
+    await job.tick()
+    await job.tick()
+    assert (await job.operation())["phase"] == "ready"
+    assert len(job.made) == 1 and job.deletes == []
+    assert "restore_failed" not in held(caplog, job.owner)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["it runs late", "it is ready late"])
+async def test_a_vm_whose_launcher_does_not_run_is_not_given_back(
+    db, monkeypatch, ending
+):
+    """Its reservation cannot be closed yet, and a mark would keep it for good."""
+    job = await waking_job(db, monkeypatch)
+    vm = await job.make_vm(seconds_ago=901, bound=False)
+    for pause in (60, 120, 240):
+        assert await job.tick() == 0
+        row = await job.operation()
+        assert (row["phase"], row["reason"], row["wake_attempt"]) == (
+            "wake_held",
+            "start_timed_out",
+            0,
+        )
+        assert (row["retry_after"] - row["last_progress_at"]).total_seconds() == (
+            pytest.approx(pause, abs=1)
+        )
+        # A waiting IDE tab ends.
+        assert row["wake_requested"] is False
+        assert (await job.public())["reason_code"] == "start_overdue"
+    assert job.deletes == []
+    assert not (await job.context())["vm"].get("retirement_cleanup_pending")
+
+    await job.bind(vm)
+    if ending == "it is ready late":
+        assert await job.ready()
+        # In the middle of a pause.
+        assert await job.service.reconcile_once() == 1
+        await job.tick()
+        assert (await job.operation())["phase"] == "ready" and job.deletes == []
+        return
+    assert await job.tick() == 1
+    row = await job.operation()
+    assert len(job.deletes) == 1 and row["wake_attempt"] == 1
+    assert (row["phase"], row["wake_requested"]) == ("waking", True)
+
+
+@pytest.mark.asyncio
+async def test_a_vm_that_was_started_again_before_it_was_ready_is_not_given_back(
+    db, monkeypatch
+):
+    job = await waking_job(db, monkeypatch)
+    vm = await job.make_vm(seconds_ago=901)
+    # KubeVirt replaced the machine: the reservation names the first one.
+    assert await db.merge_vm_context_if_provision_generation(
+        job.owner, vm["generation"], {"vmi_uid": str(uuid4())}
+    )
+    assert await job.tick() == 0
+    row = await job.operation()
+    assert (row["phase"], row["reason"]) == ("wake_held", "start_timed_out")
+    assert job.deletes == []
+    assert not (await job.context())["vm"].get("retirement_cleanup_pending")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "code,shown,passing",
+    [
+        ("vm_provisioning_exhausted", "vm_provisioning_exhausted", False),
+        ("retained_disk_changed", "disk_missing", False),
+        ("execution_manifest_changed", "execution_manifest_changed", False),
+        ("job_control_busy", "job_control_busy", True),
+    ],
+)
+async def test_a_refused_start_is_held_with_its_own_reason(
+    db, monkeypatch, caplog, code, shown, passing
+):
+    caplog.set_level(logging.INFO, logger=LIFECYCLE)
+    job = await waking_job(db, monkeypatch)
+    if code == "vm_provisioning_exhausted":
+        await db.execute(
+            in_vm("jobs", "context", job.owner, "vm,provision_attempts", 3)
+        )
+    else:
+        job.service.provisioner.create_vm = AsyncMock(
+            side_effect=VMCreationRetryConflict(code)
+        )
+    for _ in range(3):
+        assert await job.tick() == 0
+        row = await job.operation()
+        assert (row["phase"], row["reason"]) == (
+            "waking" if passing else "wake_held",
+            shown,
+        )
+        assert (row["retry_after"] - row["last_progress_at"]).total_seconds() == (
+            pytest.approx(60 if passing else 900, abs=1)
+        )
+    assert row["wake_attempt"] == 0 and row["wake_requested"] is passing
+    assert held(caplog, job.owner) == [shown]
+    assert held(caplog, job.owner, level=logging.WARNING) == (
+        [] if passing else [shown]
+    )
+    assert not [record for record in caplog.records if record.exc_info]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "wish", ["a reply", "a resume", "an opened tab", "a reply before the last"]
+)
+async def test_a_wish_during_the_last_give_back_starts_again(db, monkeypatch, wish):
+    job = await waking_job(db, monkeypatch)
+    attempt = 3 if wish == "a reply before the last" else 4
+    await db.execute(
+        "UPDATE vm_idle_operations SET wake_attempt=$2 WHERE id=$1", job.id, attempt
+    )
+    job.dispositions = ["process_zero_unproven"]
+    await job.make_vm(seconds_ago=901)
+    await job.tick()
+    before = await job.operation()
+    assert (await job.context())["vm"]["retirement_cleanup_pending"] is True
+    if wish.startswith("a reply"):
+        assert await job.answer(ANSWER)
+    else:
+        assert await job.service.store.request_wake(
+            job.owner, execution_requested=wish == "a resume"
+        )
+    await db.execute(
+        in_vm("jobs", "context", job.owner, "vm,retirement_retry_after", 1)
+    )
+    assert await job.tick() == 1
+    row = await job.operation()
+    if wish == "an opened tab":
+        # A tab asks again and again; it must not lift the limit.
+        assert (row["phase"], row["reason"]) == ("suspended", "workspace_start_failed")
+        return
+    assert (row["phase"], row["wake_requested"]) == ("waking", True)
+    assert row["wake_generation"] not in (None, before["wake_generation"])
+    if wish == "a reply before the last":
+        assert row["wake_attempt"] == 4
+        return
+    assert (row["wake_attempt"], row["reason"]) == (0, None)
+    if wish == "a reply":
+        assert (await job.context())["queued_feedback"] == ANSWER
+    # It is one wish: the next five starts end the ordinary way.
+    await job.fail_five_starts()
+    assert (await job.operation())["phase"] == "suspended"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("attempts", [1, 3])
+async def test_the_dispatcher_waits_between_the_give_back_and_the_sleep(
+    db, monkeypatch, attempts
+):
+    job = await waking_job(db, monkeypatch)
+    await job.make_vm(seconds_ago=901)
+    with monkeypatch.context() as dying:
+        dying.setattr(
+            VMIdleLifecycleStore,
+            "return_to_sleep_on_conn",
+            AsyncMock(side_effect=ConnectionError("the process is gone")),
+        )
+        await job.tick()
+
+    async def decision():
+        """What the dispatcher does with this Job, had it been paused."""
+        row = {"id": job.owner, "context": await job.context()}
+        assert await handle_creation_pending(row, db=db) is False
+        vm = row["context"]["vm"]
+        return vm["status"], vm_provisioning_decision(
+            vm,
+            provision_attempts=vm["provision_attempts"],
+            max_provision_attempts=attempts,
+            now=datetime.now(timezone.utc).timestamp(),
+            timeout_s=600,
+        )
+
+    assert await decision() == ("deleted", "wait")
+    assert await job.tick() == 1
+    assert await decision() == ("suspended", "wait")
+
+
+@pytest.mark.asyncio
+async def test_jobs_that_sleep_for_good_leave_a_place_for_one_that_waits(
+    db, monkeypatch
+):
+    job = await waking_job(db, monkeypatch)
+    waiting, sleeping = UUID(job.owner), [uuid4() for _ in range(20)]
+    assert await job.answer(ANSWER)
+    async with db.acquire() as conn, conn.transaction():
+        await conn.execute("SET LOCAL session_replication_role=replica")
+        for table, column in (("jobs", "id"), ("vm_idle_operations", "owner_id")):
+            await conn.execute(
+                f"CREATE TEMP TABLE copies ON COMMIT DROP AS SELECT * FROM {table} "
+                f"WHERE {column}=$1",
+                waiting,
+            )
+            for owner in sleeping:
+                if table == "jobs":
+                    await conn.execute(
+                        "UPDATE copies SET id=$1,freeze_data=jsonb_set("
+                        "freeze_data,'{route_id}',to_jsonb($2::text))",
+                        owner,
+                        str(uuid4()),
+                    )
+                else:
+                    await conn.execute(
+                        "UPDATE copies SET id=gen_random_uuid(),owner_id=$1,"
+                        "phase='suspended',reason='workspace_start_failed',"
+                        "wake_requested=false,wake_id=NULL,wake_generation=NULL,"
+                        "wake_request_id=NULL",
+                        owner,
+                    )
+                await conn.execute(f"INSERT INTO {table} SELECT * FROM copies")
+            await conn.execute("DROP TABLE copies")
+        # The one that waits has no text and no wake: its notice was lost.
+        await conn.execute("DELETE FROM vm_idle_operations WHERE owner_id=$1", waiting)
+        await conn.execute(
+            "UPDATE jobs SET context=context-'queued_feedback' WHERE id=$1", waiting
+        )
+        await conn.execute(
+            "INSERT INTO job_message_routes(route_id,job_id,thread_id,state,blocking,"
+            "resolved_at) SELECT (freeze_data->>'route_id')::uuid,id,'d78144',"
+            "'timed_out',true,now()-CASE WHEN id=$1 THEN interval '1 minute' "
+            "ELSE interval '1 day' END FROM jobs WHERE status='waiting_for_reply'",
+            waiting,
+        )
+    routes = await db.list_timed_out_routes_still_frozen(limit=20)
+    assert [str(route["job_id"]) for route in routes] == [str(waiting)]
+
+    # A sleeping Job whose text is gone needs its notice again.
+    await db.execute(
+        "UPDATE jobs SET context=context-'queued_feedback' WHERE id=$1", sleeping[0]
+    )
+    routes = await db.list_timed_out_routes_still_frozen(limit=20)
+    assert [str(route["job_id"]) for route in routes] == [
+        str(sleeping[0]),
+        str(waiting),
+    ]
 
 
 @pytest.mark.asyncio
@@ -701,7 +1094,7 @@ class WakingSession:
         self.db, self.owner, self.id = db, thread_id, operation["id"]
         self.admitted, self.identity = operation, identity
         self.made = []
-        self.creation_state = "succeeded"
+        self.creation = ("succeeded", "creation_adopted")
         self.service = VMIdleLifecycleService(
             db,
             # Nothing here can stop a VM: a Session's wake may never ask for it.
@@ -836,7 +1229,7 @@ class WakingSession:
         }
         configuration = whole_launcher_configuration()
         vm = {key: str(uuid4()) for key in ("vm_uid", "vmi_uid", "launcher_uid")}
-        admission, made = uuid4(), self.creation_state == "succeeded"
+        admission, made = uuid4(), self.creation[0] == "succeeded"
         await db.execute(
             "INSERT INTO vm_workspace_cleanup_admissions "
             "(id,owner_kind,owner_id,pvc_uid,source,request_id,intent_digest,"
@@ -855,8 +1248,7 @@ class WakingSession:
             "controller_configuration,creation_admission_id,expected_pvc_uid,state,"
             "reason,observed_vm_uid,observed_pvc_uid,resolved_at) "
             "VALUES($1,'thread',$2,$3,$4,$5,'resume',$6,$7::jsonb,$8,$9::jsonb,$10,"
-            "$11::uuid,$12,CASE WHEN $14 THEN 'creation_adopted' "
-            "ELSE 'retained_disk_changed' END,$13,"
+            "$11::uuid,$12,$15,$13,"
             "CASE WHEN $14 THEN $11::uuid END,"
             "CASE WHEN $14 THEN clock_timestamp() END)",
             operation["wake_request_id"],
@@ -870,12 +1262,36 @@ class WakingSession:
             json.dumps(configuration),
             admission,
             UUID(self.identity["pvc_uid"]),
-            self.creation_state,
+            self.creation[0],
             UUID(vm["vm_uid"]) if made else None,
             made,
+            self.creation[1],
         )
         self.made.append(vm)
         return True
+
+    async def creation_is(self, state, reason=None, **facts):
+        """The controller's side of this wake's one creation goes on."""
+        for step in ("reconciling", state):
+            await self.db.execute(
+                "UPDATE vm_creation_retries SET state=$2,reason=$3,"
+                "revision=revision+1,updated_at=clock_timestamp()"
+                + "".join(f",{key}={value}" for key, value in facts.items())
+                * (step == state)
+                + " WHERE thread_wake_operation_id=$1",
+                self.id,
+                step,
+                reason,
+            )
+
+    async def vm_is_made(self):
+        await self.creation_is(
+            "succeeded",
+            "creation_adopted",
+            observed_vm_uid=f"'{self.made[-1]['vm_uid']}'::uuid",
+            observed_pvc_uid="expected_pvc_uid",
+            resolved_at="clock_timestamp()",
+        )
 
     async def made_ago(self, seconds):
         await self.db.execute(
@@ -959,6 +1375,7 @@ async def test_a_session_wake_is_probed_with_growing_pause(
     monkeypatch,
     caplog,
 ):
+    caplog.set_level(logging.INFO, logger=LIFECYCLE)
     session = await (await releasing_session(session_db, monkeypatch)).fall_asleep()
     store = session.service.store
     assert await store.request_thread_wake(
@@ -982,11 +1399,11 @@ async def test_a_session_wake_is_probed_with_growing_pause(
         assert row["wake_requested"] is not late
         public = await session.public()
         assert (public["state"], public.get("reason_code")) == (
-            ("wake_held", "start_timed_out") if late else ("waking", None)
+            ("wake_held", "start_overdue") if late else ("waking", None)
         )
     assert len(session.made) == 1 and row["wake_attempt"] == 0
-    warnings = held(caplog, session.owner, level=logging.WARNING)
-    assert warnings == ["vm_start_pending", "start_timed_out"]
+    assert held(caplog, session.owner, level=logging.INFO) == ["vm_start_pending"]
+    assert held(caplog, session.owner, level=logging.WARNING) == ["start_timed_out"]
 
     # It got ready after all: taken at the next pass, in the middle of a pause.
     assert await session.ready()
@@ -1000,23 +1417,112 @@ async def test_a_session_wake_is_probed_with_growing_pause(
 
 
 @pytest.mark.asyncio
-async def test_a_session_whose_disk_is_missing_says_so(
+async def test_a_late_session_is_held_at_its_deadline(
     session_db,  # noqa: F811
     monkeypatch,
 ):
     session = await (await releasing_session(session_db, monkeypatch)).fall_asleep()
-    session.creation_state = "attention"
+    session.creation = ("queued", None)
     assert await session.service.store.request_thread_wake(
-        str(session.owner), execution_requested=True
+        str(session.owner), execution_requested=False
     )
+    assert await session.tick() == 1
+
+    async def look():
+        assert await session.tick() == 0
+        row = await session.operation()
+        pause = (row["retry_after"] - row["last_progress_at"]).total_seconds()
+        return row["phase"], round(pause)
+
+    # The pause grows for a VM that is there, not while one is waited for.
+    for _ in range(3):
+        assert await look() == ("waking", 60)
+    await session.vm_is_made()
+
+    age, phase = 30, None
+    while phase != "wake_held":
+        await session.made_ago(age)
+        phase, pause = await look()
+        assert phase == "waking" or 900 <= age <= 905, age
+        age += pause
+    assert (await session.operation())["reason"] == "start_timed_out"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "refusal,shown",
+    [
+        ("retained_disk_changed", "disk_missing"),
+        ("vm_creation_retry_blocked", "restore_failed"),
+    ],
+)
+async def test_a_session_whose_vm_cannot_be_made_says_what_stopped_it(
+    session_db,  # noqa: F811
+    monkeypatch,
+    refusal,
+    shown,
+):
+    session = await (await releasing_session(session_db, monkeypatch)).fall_asleep()
+    session.creation = ("attention", refusal)
+    store = session.service.store
+    assert await store.request_thread_wake(str(session.owner), execution_requested=True)
     await session.tick()
     for _ in range(2):
         assert await session.tick() == 0
     row, public = await session.operation(), await session.public()
-    assert (row["phase"], row["reason"]) == ("wake_held", "restore_failed")
+    assert (row["phase"], row["reason"]) == ("wake_held", shown)
     assert row["wake_requested"] is False and row["wake_execution_requested"] is True
-    assert (public["state"], public["reason_code"]) == ("wake_held", "restore_failed")
+    assert (public["state"], public["reason_code"]) == ("wake_held", shown)
+
+    # Who asks for the workspace again tries again, where that can help.
+    assert await store.request_thread_wake(str(session.owner), execution_requested=True)
+    await session.tick()
+    row = await session.operation()
+    assert (row["phase"], row["reason"]) == (
+        ("waking", "vm_start_pending")
+        if shown == "restore_failed"
+        else ("wake_held", shown)
+    )
     assert len(session.made) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_controller_outage_does_not_end_the_wake_of_a_session(
+    session_db,  # noqa: F811
+    monkeypatch,
+    caplog,
+):
+    session = await (await releasing_session(session_db, monkeypatch)).fall_asleep()
+    session.creation = ("attention", "controller_unavailable")
+    assert await session.service.store.request_thread_wake(
+        str(session.owner), execution_requested=False
+    )
+    assert await session.tick() == 1
+    for again in (False, True, True):
+        if again:
+            await session.creation_is("attention", "controller_unavailable")
+        assert await session.tick() == 0
+        row = await session.operation()
+        assert (row["phase"], row["reason"], row["wake_attempt"]) == (
+            "waking",
+            "start_timed_out",
+            0,
+        )
+        assert row["wake_requested"] is True
+        assert (
+            await session.db.fetchval(
+                "SELECT state FROM vm_creation_retries "
+                "WHERE thread_wake_operation_id=$1",
+                session.id,
+            )
+            == "queued"
+        )
+    await session.vm_is_made()
+    assert await session.ready()
+    assert await session.service.reconcile_once() == 1
+    assert await session.tick() == 1
+    assert (await session.operation())["phase"] == "ready" and len(session.made) == 1
+    assert held(caplog, session.owner, level=logging.WARNING) == []
 
 
 # --- Every step that does not go on says why -------------------------------
@@ -1547,7 +2053,7 @@ async def held_steps(db, monkeypatch, caplog, waking, step, cases):
     claim is still ours, look after look; a list that ends answers no.
     """
     caplog.set_level(logging.INFO, logger=LIFECYCLE)
-    said = {}
+    said, expected = {}, {}
     for name, (reason, case) in cases.items():
         case = dict(case)
         patches, changes = case.pop("patch", ()), case.pop("operation", {})
@@ -1569,14 +2075,17 @@ async def held_steps(db, monkeypatch, caplog, waking, step, cases):
                 is False
             ), name
             row = await waking.operation()
+            # INFO for a wait that ends by itself: that leaves the wake going.
+            goes_on = row["phase"] in {"releasing", "waking"}
             said[name] = (row["reason"], refusal_log(caplog, waking.owner))
+            expected[name] = (
+                reason,
+                [(logging.INFO if goes_on else logging.WARNING, reason)],
+            )
             assert row["claimed_by"] is None and row["retry_after"] is not None, name
             if phase is not None:
                 assert row["phase"] == phase, name
-    assert said == {
-        name: (reason, [(logging.WARNING, reason)])
-        for name, (reason, _) in cases.items()
-    }
+    assert said == expected
 
 
 def answers(value):
@@ -1595,6 +2104,7 @@ async def test_every_refusal_has_a_reason_while_a_job_wakes(db, monkeypatch, cap
         return in_vm("jobs", "context", owner, f"vm,{path}", value)
 
     ended = f"UPDATE jobs SET status='cancelled' WHERE id='{owner}'"
+    long_ago = datetime.now(timezone.utc) - timedelta(minutes=11)
     asleep = (
         "phase='suspended',wake_id=NULL,wake_generation=NULL,wake_request_id=NULL,"
         "wake_requested={}"
@@ -1629,7 +2139,10 @@ async def test_every_refusal_has_a_reason_while_a_job_wakes(db, monkeypatch, cap
             "another process has it": ("claim_lost", lost),
             "the start is refused": (
                 "wake_creation_refused",
-                {"patch": [(service.provisioner, "create_vm", answers(False))]},
+                {
+                    "patch": [(service.provisioner, "create_vm", answers(False))],
+                    "phase": "wake_held",
+                },
             ),
         }
     )
@@ -1649,9 +2162,52 @@ async def test_every_refusal_has_a_reason_while_a_job_wakes(db, monkeypatch, cap
                 "resource_reservation_unavailable",
                 {"sql": creation("reason='resource_wait'"), "phase": "waking"},
             ),
-            "its disk is gone": (
+            "its creation stopped": (
                 "restore_failed",
                 {"sql": creation("state='attention'"), "phase": "wake_held"},
+            ),
+            "its disk is gone": (
+                "disk_missing",
+                {
+                    "sql": creation("state='attention',reason='retained_disk_changed'"),
+                    "phase": "wake_held",
+                },
+            ),
+            "its disk went at the last moment": (
+                "disk_missing",
+                {
+                    "sql": [
+                        creation(
+                            "state='attention',reason='vm_creation_retry_blocked'"
+                        ),
+                        "INSERT INTO vm_creation_effects(effect_nonce,request_id,"
+                        "effect_number,effect_kind,carrier_uid,carrier_namespace,"
+                        "carrier_intent,state,evidence,resolved_at) VALUES("
+                        f"gen_random_uuid(),'{source['request_id']}',99,'vm',"
+                        "gen_random_uuid(),'workers','{}','rejected',"
+                        '\'{"outcome":"not_attempted",'
+                        '"reason":"retained_disk_changed"}\',now())',
+                    ],
+                    "phase": "wake_held",
+                },
+            ),
+            "no controller": (
+                "start_timed_out",
+                {
+                    "sql": creation(
+                        "state='attention',reason='controller_unavailable'"
+                    ),
+                    "phase": "waking",
+                },
+            ),
+            "ended without a controller": (
+                "owner_ended",
+                {
+                    "sql": [
+                        creation("state='attention',reason='controller_unavailable'"),
+                        ended,
+                    ]
+                },
             ),
         }
     )
@@ -1663,6 +2219,15 @@ async def test_every_refusal_has_a_reason_while_a_job_wakes(db, monkeypatch, cap
         {
             "ended meanwhile": ("owner_ended", {"sql": ended}),
             "another process has it": ("claim_lost", lost),
+            "its launcher does not run": (
+                "start_timed_out",
+                {
+                    "sql": "UPDATE vm_resource_reservations SET state='reserved',"
+                    "vm_uid=NULL,vmi_uid=NULL,launcher_uid=NULL "
+                    "WHERE state='active'",
+                    "phase": "wake_held",
+                },
+            ),
             "ready after all": (
                 "start_timed_out",
                 {
@@ -1737,7 +2302,18 @@ async def test_every_refusal_has_a_reason_while_a_job_wakes(db, monkeypatch, cap
     assert await job.tick() == 1
     await check(
         {
-            "ended after ready": ("wake_not_finished", {"sql": ended}),
+            "ended after ready": (
+                "wake_not_finished",
+                {"sql": ended, "phase": "waking"},
+            ),
+            "not finished for long": (
+                "wake_not_finished",
+                {
+                    "sql": ended,
+                    "operation": {"wake_ready_at": long_ago},
+                    "phase": "wake_held",
+                },
+            ),
             "the approval changed": (
                 "phase_approval_source_changed",
                 {"sql": in_vm("jobs", "context", owner, "_vm_idle_phase_approval", {})},
@@ -1873,6 +2449,20 @@ async def test_every_refusal_has_a_reason_while_a_session_falls_asleep(
                 ]
             },
         ),
+        "no proof of the stop for long": (
+            "physical_stop_unproven",
+            {
+                "patch": [
+                    flow(),
+                    reads(settled),
+                    (VMIdleLifecycleStore, "record_thread_agent_stop", answers(True)),
+                    (service.provisioner, "attest_vm_idle_stop", attest_nothing),
+                ],
+                "operation": {
+                    "admitted_at": datetime.now(timezone.utc) - timedelta(minutes=11)
+                },
+            },
+        ),
         "the proof is refused": (
             "release_not_accepted",
             {
@@ -1884,8 +2474,9 @@ async def test_every_refusal_has_a_reason_while_a_session_falls_asleep(
             },
         ),
     }
-    for reason, case in cases.values():
-        case["phase"] = "releasing" if reason == lost else "release_held"
+    for name, (reason, case) in cases.items():
+        goes_on = reason == lost or name == "no proof of the stop"
+        case["phase"] = "releasing" if goes_on else "release_held"
     await held_steps(db, monkeypatch, caplog, session, "_release_thread", cases)
 
 
@@ -2011,11 +2602,29 @@ async def test_every_refusal_has_a_reason_while_a_session_wakes(
                     "phase": "waking",
                 },
             ),
-            "its disk is gone": (
+            "its creation stopped": (
                 "restore_failed",
                 {
                     "sql": creation.format(unmade + "state='attention'"),
                     "phase": "wake_held",
+                },
+            ),
+            "its disk is gone": (
+                "disk_missing",
+                {
+                    "sql": creation.format(
+                        unmade + "state='attention',reason='retained_disk_changed'"
+                    ),
+                    "phase": "wake_held",
+                },
+            ),
+            "no controller": (
+                "start_timed_out",
+                {
+                    "sql": creation.format(
+                        unmade + "state='attention',reason='controller_unavailable'"
+                    ),
+                    "phase": "waking",
                 },
             ),
             "too late": (
@@ -2092,6 +2701,17 @@ async def test_every_refusal_has_a_reason_while_a_session_wakes(
                 "fresh_agent_prepare_pending",
                 {
                     "patch": [reads(created), (service, prepare, answers(False))],
+                    "phase": "waking",
+                },
+            ),
+            "the agent starts for long": (
+                "fresh_agent_prepare_pending",
+                {
+                    "patch": [reads(created), (service, prepare, answers(False))],
+                    "operation": {
+                        "wake_ready_at": datetime.now(timezone.utc)
+                        - timedelta(minutes=11)
+                    },
                     "phase": "wake_held",
                 },
             ),

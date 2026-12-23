@@ -231,6 +231,12 @@ def vm_provisioning_decision(
     cleanup_backoff = (
         type(retry_after) in (int, float) and now < retry_after <= now + 300
     )
+    # Between its give-back and the return to sleep only the open wake knows
+    # whether there is another start (vm_idle_lifecycle). The Job is not failed.
+    if vm_ctx.get("idle_wake_operation_id") and (
+        status == "deleted" or vm_ctx.get("retirement_cleanup_pending") is True
+    ):
+        return VM_WAIT
     # An HTTP delete response can arrive before the VM disappears and before
     # the cleanup admission is completed. Never start a successor in that gap.
     if vm_ctx.get("retirement_cleanup_pending") is True:

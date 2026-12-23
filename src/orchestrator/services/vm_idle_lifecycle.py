@@ -13,6 +13,7 @@ from datetime import datetime, timedelta
 from functools import partial
 import json
 import logging
+import math
 import os
 import time
 import httpx
@@ -30,7 +31,11 @@ from orchestrator.services.job_workspace_wake import (
     QUEUED_BEHIND_THE_WAKE_FEEDBACK_REASON,
 )
 from orchestrator.services.pinned_k8s_effect import pod_containers_are_terminal
-
+from orchestrator.services.vm_creation_preflight import VMCreationPreflightStore
+from orchestrator.services.vm_creation_retry_store import (
+    VMCreationRetryConflict,
+    VMCreationRetryStore,
+)
 from orchestrator.services.vm_provisioner import (
     VMTeardownIdentity,
     vm_persistent_rootdisk_enabled,
@@ -54,18 +59,44 @@ from shared.workspace_idle_policy import (
     evaluate_idle,
     read_episode,
 )
+from shared.vm_creation_retry import RETAINED_DISK_GONE
 from shared.vm_resource_admission import ResourceAdmissionError
 
 logger = logging.getLogger(__name__)
 
-# Why a wake has no ready VM. The last three are shown to the owner.
+# Why a wake has no ready VM, as its owner reads it.
 VM_START_PENDING = "vm_start_pending"
 NO_FREE_MACHINE = "resource_reservation_unavailable"
 START_TIMED_OUT = "start_timed_out"
 START_FAILED = "workspace_start_failed"
 RESTORE_FAILED = "restore_failed"
+DISK_MISSING = "disk_missing"
+# Refusals of a start that asking again cannot change, and their public names.
+_FINAL_REFUSALS = {
+    RETAINED_DISK_GONE: DISK_MISSING,
+    "execution_manifest_changed": "execution_manifest_changed",
+    "job_admission_expired": "job_admission_expired",
+}
+# Refusals of a start that end by themselves.
+_PASSING_REFUSALS = {
+    "job_control_busy",
+    "job_completion_pending",
+    "predecessor_cleanup_pending",
+}
 # Nobody should wait in front of a wake that is held for one of these.
-_GIVEN_UP = [START_TIMED_OUT, START_FAILED, RESTORE_FAILED]
+_GIVEN_UP = [
+    START_TIMED_OUT,
+    START_FAILED,
+    RESTORE_FAILED,
+    *_FINAL_REFUSALS.values(),
+]
+# A creation stops for the first by itself after 15 minutes of an outage; the
+# others are asked again when a person asks for the workspace again.
+_CONTROLLER_UNAVAILABLE = "controller_unavailable"
+_ASKED_AGAIN_BY_A_PERSON = [
+    "vm_creation_retry_blocked",
+    "creation_configuration_unproven",
+]
 _CREATION_WAITS_FOR_A_MACHINE = {
     "capacity_wait",
     "controller_count_wait",
@@ -78,6 +109,11 @@ _TERMINAL_JOB = {"completed", "failed", "cancelled"}
 # The pause between two looks at a VM that nobody may give back.
 _FIRST_PAUSE_SECONDS = 60
 _LONGEST_PAUSE_SECONDS = 900
+# How long an ordinary shutdown and the start of an agent may take before the
+# wait for them is something to look at.
+_SHORT_WAIT_SECONDS = 600
+# In context.vm: a person asked again while this start was being given back.
+_ASKED_AGAIN = "_wake_asked_again"
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,10 +125,21 @@ class WakeProgress:
     """
 
     state: Literal[
-        "no_vm", "waiting_for_machine", "blocked", "starting", "overdue", "ready"
+        "no_vm",
+        "waiting_for_machine",
+        "no_controller",
+        "blocked",
+        "starting",
+        "overdue",
+        "ready",
     ]
     reason: str | None = None
     vm_made_at: datetime | None = None
+    # Until the VM is overdue; None while there is no VM or it is.
+    seconds_left: int | None = None
+    # Whether its charge names the machine that runs now. Without that the
+    # charge cannot be closed, so the VM cannot be given back.
+    bound: bool = True
 
 
 # Owner and reason of every refusal this process has logged. A refusal before
@@ -119,11 +166,20 @@ def _refused(owner_kind: str, owner_id: Any, reason: str) -> None:
 
 
 def _log_held(
-    phase: str, owner_kind: str, owner_id: Any, reason: str, *, stored: str | None
+    phase: str,
+    owner_kind: str,
+    owner_id: Any,
+    reason: str,
+    *,
+    known: bool,
+    attention: bool = True,
 ) -> None:
-    """One WARNING per reason, also after a restart: the row remembers it."""
+    """One line per reason, also after a restart: the row remembers it.
+
+    A WARNING for one that needs a look, INFO for a wait that ends by itself.
+    """
     logger.log(
-        logging.DEBUG if reason == stored else logging.WARNING,
+        logging.DEBUG if known else logging.WARNING if attention else logging.INFO,
         "VM idle release held for %s %s: %s"
         if phase in {"releasing", "release_held"}
         else "VM wake held for %s %s: %s",
@@ -2420,6 +2476,23 @@ class VMIdleLifecycleStore:
                 operation,
                 execution_requested=execution_requested,
             )
+            if (
+                successor
+                and execution_requested
+                and operation["wake_ready_at"] is None
+                and (
+                    vm.get("status") == "deleted"
+                    or vm.get("retirement_cleanup_pending") is True
+                )
+            ):
+                # This start is over; the wish is for the next one. An open
+                # IDE tab asks again and again, so it does not count as one.
+                await conn.execute(
+                    "UPDATE jobs SET context=jsonb_set(context,$2::text[],"
+                    "'true'::jsonb) WHERE id=$1",
+                    owner_id,
+                    ["vm", _ASKED_AGAIN],
+                )
             merge = stamp_pinned_resume_input_ids(context_merge)
             stored = context.get("queued_feedback")
             if merge and stored:
@@ -3513,7 +3586,8 @@ class VMIdleLifecycleStore:
                             "job",
                             owner_id,
                             "phase_approval_source_changed",
-                            stored=operation["reason"],
+                            known=operation["reason"]
+                            == "phase_approval_source_changed",
                         )
                         return False
                 execute = bool(
@@ -4058,11 +4132,13 @@ class VMIdleLifecycleStore:
         reason: str,
         seconds: int = 60,
         attention: bool = True,
+        waits_since: datetime | None = None,
     ) -> bool:
         """Keep one claimed operation where it is, and say why.
 
         ``attention=False`` is a wait that ends by itself: a wake stays
         ``waking``. Otherwise the owner sees the reason as something to look at.
+        One that takes long after ``waits_since`` becomes that too.
         """
         if _uuid(operation_id) is None or not 5 <= seconds <= 3600:
             return False
@@ -4075,14 +4151,17 @@ class VMIdleLifecycleStore:
             row = await conn.fetchrow(
                 """
                 UPDATE vm_idle_operations o SET
-                  phase=CASE WHEN $6 AND old.phase='releasing' THEN 'release_held'
-                             WHEN $6 AND old.phase='waking' THEN 'wake_held'
-                             WHEN NOT $6 AND old.phase='wake_held' AND NOT old.ending
+                  phase=CASE WHEN old.attention AND old.phase='releasing'
+                             THEN 'release_held'
+                             WHEN old.attention AND old.phase='waking'
+                             THEN 'wake_held'
+                             WHEN NOT old.attention AND old.phase='wake_held'
+                              AND NOT old.ending
                              THEN 'waking' ELSE old.phase END,
                   wake_requested=CASE
                     WHEN old.phase NOT IN ('waking','wake_held') OR old.ending
                     THEN o.wake_requested
-                    WHEN NOT $6 THEN true
+                    WHEN NOT old.attention THEN true
                     WHEN old.phase='wake_held' OR $4=ANY($7::text[]) THEN false
                     ELSE o.wake_requested END,
                   reason=$4,retry_after=clock_timestamp()+$5::int*interval '1 second',
@@ -4090,14 +4169,16 @@ class VMIdleLifecycleStore:
                 FROM (
                   SELECT id,phase,reason,
                          to_jsonb(vm_idle_operations)->>'thread_terminal_intent_at'
-                         IS NOT NULL AS ending
+                         IS NOT NULL AS ending,
+                         $6 OR COALESCE(clock_timestamp()>=$8::timestamptz
+                           +$9::int*interval '1 second',false) AS attention
                   FROM vm_idle_operations
                   WHERE id=$1 AND claim_token=$2 AND claimed_by=$3
                     AND closed_at IS NULL
                   FOR UPDATE
                 ) old
                 WHERE o.id=old.id
-                RETURNING old.phase,old.reason,o.owner_kind,o.owner_id
+                RETURNING old.phase,old.reason,old.attention,o.owner_kind,o.owner_id
                 """,
                 UUID(operation_id),
                 token,
@@ -4106,6 +4187,8 @@ class VMIdleLifecycleStore:
                 seconds,
                 attention,
                 _GIVEN_UP,
+                waits_since,
+                _SHORT_WAIT_SECONDS,
             )
         if row is None:
             return False
@@ -4114,7 +4197,10 @@ class VMIdleLifecycleStore:
             row["owner_kind"],
             row["owner_id"],
             reason,
-            stored=row["reason"],
+            # A wait that turns into something to look at is said once more.
+            known=row["reason"] == reason
+            and not (row["attention"] and row["phase"] in {"releasing", "waking"}),
+            attention=row["attention"],
         )
         return True
 
@@ -4128,20 +4214,39 @@ class VMIdleLifecycleStore:
         async with self.db.acquire() as conn:
             row = await conn.fetchrow(
                 """
-                SELECT o.wake_generation,o.wake_attempt,
+                SELECT o.wake_generation,o.wake_attempt,o.reason,
                   COALESCE(j.context,t.metadata)->'vm' AS vm,
                   r.state AS creation_state,r.reason AS creation_reason,r.resolved_at,
+                  (SELECT e.evidence->>'reason' FROM vm_creation_effects e
+                   WHERE e.request_id=r.request_id
+                   ORDER BY e.effect_number DESC LIMIT 1) AS effect_reason,
+                  v.id AS charge,
+                  COALESCE(n.successor_vmi_uid,v.vmi_uid) AS charged_vmi,
+                  COALESCE(n.successor_launcher_uid,v.launcher_uid)
+                    AS charged_launcher,
                   clock_timestamp() AS now
                 FROM vm_idle_operations o
                 LEFT JOIN jobs j ON o.owner_kind='job' AND j.id=o.owner_id
                 LEFT JOIN threads t ON o.owner_kind='thread' AND t.id=o.owner_id
                 LEFT JOIN vm_creation_retries r ON r.request_id=o.wake_request_id
+                LEFT JOIN vm_resource_reservations v
+                  ON v.request_id=o.wake_request_id AND v.state<>'released'
+                LEFT JOIN LATERAL (
+                  SELECT successor_vmi_uid,successor_launcher_uid
+                  FROM vm_resource_recovery_successors
+                  WHERE reservation_id=v.id ORDER BY ordinal DESC LIMIT 1
+                ) n ON true
                 WHERE o.id=$1
                 """,
                 operation["id"],
             )
-        # A start after one that was too slow is still that same trouble.
-        pending = START_TIMED_OUT if row and row["wake_attempt"] else VM_START_PENDING
+        # A start after one that was too slow, or after an outage, is still that
+        # same trouble.
+        pending = (
+            START_TIMED_OUT
+            if row and (row["wake_attempt"] or row["reason"] == START_TIMED_OUT)
+            else VM_START_PENDING
+        )
         vm = _object(row["vm"]) if row else {}
         if (
             row is None
@@ -4158,21 +4263,58 @@ class VMIdleLifecycleStore:
             return WakeProgress("ready", None, made_at)
         if made_at is not None:
             deadline = timedelta(seconds=container_restore_start_deadline_seconds())
-            if row["now"] >= made_at + deadline:
-                return WakeProgress("overdue", START_TIMED_OUT, made_at)
-            return WakeProgress("starting", pending, made_at)
-        if creation in {"attention", "cancel_requested", "settled"} or (
-            creation is None
-            and _object(vm.get("creation_preflight")).get("state")
-            in {"attention", "settled"}
-        ):
-            return WakeProgress("blocked", RESTORE_FAILED)
+            left = (made_at + deadline - row["now"]).total_seconds()
+            if left > 0:
+                return WakeProgress("starting", pending, made_at, math.ceil(left))
+            return WakeProgress(
+                "overdue",
+                START_TIMED_OUT,
+                made_at,
+                bound=row["charge"] is None
+                or (
+                    row["charged_launcher"] is not None
+                    and row["charged_vmi"] is not None
+                    and str(row["charged_vmi"]) == vm.get("vmi_uid")
+                ),
+            )
+        preflight = _object(vm.get("creation_preflight"))
+        state, why = (
+            (preflight.get("state"), preflight.get("reason"))
+            if creation is None
+            else (creation, row["creation_reason"])
+        )
+        if state == "attention" and why == _CONTROLLER_UNAVAILABLE:
+            return WakeProgress("no_controller", START_TIMED_OUT)
+        if state in {"attention", "cancel_requested", "settled"}:
+            if row["effect_reason"] == RETAINED_DISK_GONE:
+                why = RETAINED_DISK_GONE
+            return WakeProgress("blocked", _FINAL_REFUSALS.get(why, RESTORE_FAILED))
         if (
             row["creation_reason"] in _CREATION_WAITS_FOR_A_MACHINE
             or vm.get("status") == "waiting_capacity"
         ):
             return WakeProgress("waiting_for_machine", NO_FREE_MACHINE)
         return WakeProgress("starting" if vm.get("vm_uid") else "no_vm", pending)
+
+    async def ask_for_vm_again(
+        self, operation: Mapping[str, Any], *, reasons: list[str]
+    ) -> bool:
+        """Put the stopped creation of this wake back into its queue.
+
+        Only one that stopped for one of ``reasons``. It is the same request,
+        so it cannot make a second VM, and no VM was made, so it is no attempt.
+        """
+        request_id = operation["wake_request_id"]
+        async with self.db.acquire() as conn, conn.transaction():
+            if await VMCreationRetryStore.requeue_on_conn(
+                conn, request_id, reasons=reasons
+            ):
+                return True
+        if operation["owner_kind"] != "job":
+            return False
+        return await VMCreationPreflightStore(self.db).requeue(
+            str(operation["owner_id"]), str(request_id), reasons=reasons
+        )
 
     async def return_to_sleep_on_conn(
         self,
@@ -4189,7 +4331,8 @@ class VMIdleLifecycleStore:
         made counts as an attempt. With ``try_again`` a new start is asked for
         in the same transaction; without it the Job stays asleep, and its wish
         to run (``wake_execution_requested``) waits for the next wake together
-        with its stored text.
+        with its stored text. A person who asked again since the give-back
+        began gets a new start all the same, with all its attempts.
         """
         if operation["owner_kind"] != "job":
             return False
@@ -4246,7 +4389,10 @@ class VMIdleLifecycleStore:
             owner_id,
             json.dumps(context),
         )
-        again = try_again and job["status"] not in _TERMINAL_JOB
+        asked = not try_again and vm.get(_ASKED_AGAIN) is True
+        again = (try_again or asked) and job["status"] not in _TERMINAL_JOB
+        if asked and again:
+            reason = None
         # The people who wait hold leases of this wake id, so a new start of
         # the same wake keeps it.
         await conn.execute(
@@ -4256,7 +4402,7 @@ class VMIdleLifecycleStore:
               wake_requested=$2,
               wake_id=CASE WHEN $2 THEN wake_id END,
               wake_generation=$3,wake_request_id=$4,
-              wake_attempt=wake_attempt+$5::int,
+              wake_attempt=$5,
               reason=$6,retry_after=NULL,last_progress_at=clock_timestamp()
             WHERE id=$1
             """,
@@ -4264,11 +4410,19 @@ class VMIdleLifecycleStore:
             again,
             uuid4() if again else None,
             uuid4() if again else None,
-            int(made),
+            0 if asked and again else row["wake_attempt"] + int(made),
             reason,
         )
         if reason is not None:
-            _log_held("waking", "job", owner_id, reason, stored=row["reason"])
+            _log_held(
+                "waking",
+                "job",
+                owner_id,
+                reason,
+                # The first start that is lost is said, also after an outage.
+                known=reason == row["reason"]
+                and (row["wake_attempt"] > 0 or row["phase"] == "wake_held"),
+            )
         return True
 
 
@@ -4348,6 +4502,7 @@ class VMIdleLifecycleService:
         *,
         seconds: int = 60,
         attention: bool = True,
+        waits_since: datetime | None = None,
     ) -> bool:
         """Say why this pass does not go on. Always False, like the pass."""
         if operation.get("claim_token") is not None:
@@ -4358,6 +4513,7 @@ class VMIdleLifecycleService:
                 reason=reason,
                 seconds=seconds,
                 attention=attention,
+                waits_since=waits_since,
             )
         return False
 
@@ -4856,16 +5012,18 @@ class VMIdleLifecycleService:
             return False
         evidence = await self.provisioner.attest_vm_idle_stop(operation)
         if evidence is None or not current():
-            await self.store.hold(
-                str(operation["id"]),
-                token=operation["claim_token"],
-                claimant=self.claimant,
-                reason="physical_stop_unproven",
-            )
-            return False
+            return await self._still_stopping(operation)
         if await self.store.complete_release(str(operation["id"]), evidence=evidence):
             return True
         return await self._held(operation, "release_not_accepted")
+
+    async def _still_stopping(self, operation: Mapping[str, Any]) -> bool:
+        return await self._held(
+            operation,
+            "physical_stop_unproven",
+            attention=False,
+            waits_since=operation["admitted_at"],
+        )
 
     async def _release_thread(
         self,
@@ -4984,7 +5142,7 @@ class VMIdleLifecycleService:
                 return await self._held(operation, "pinned_agent_stop_receipt_changed")
         evidence = await self.provisioner.attest_vm_idle_stop(operation)
         if evidence is None or not current():
-            return await self._held(operation, "physical_stop_unproven")
+            return await self._still_stopping(operation)
         if await self.store.complete_release(str(operation["id"]), evidence=evidence):
             return True
         return await self._held(operation, "release_not_accepted")
@@ -5040,7 +5198,12 @@ class VMIdleLifecycleService:
             if not current():
                 return await self._held(operation, "claim_lost", attention=False)
             if not await self.thread_prepare(owner_id, operation_id):
-                return await self._held(operation, "fresh_agent_prepare_pending")
+                return await self._held(
+                    operation,
+                    "fresh_agent_prepare_pending",
+                    attention=False,
+                    waits_since=operation["wake_ready_at"],
+                )
             if not current():
                 return await self._held(operation, "claim_lost", attention=False)
             return await self._finish_thread_wake(operation)
@@ -5105,7 +5268,54 @@ class VMIdleLifecycleService:
     async def _finish_thread_wake(self, operation: Mapping[str, Any]) -> bool:
         if await self.store.finish_thread_wake(str(operation["id"])):
             return True
-        return await self._held(operation, "wake_not_finished")
+        return await self._not_finished(operation)
+
+    async def _not_finished(self, operation: Mapping[str, Any]) -> bool:
+        return await self._held(
+            operation,
+            "wake_not_finished",
+            attention=False,
+            waits_since=operation["wake_ready_at"],
+        )
+
+    async def _start_refused(self, operation: Mapping[str, Any], reason: str) -> bool:
+        """The creation of this wake's VM was refused before it began."""
+        passing = reason in _PASSING_REFUSALS
+        return await self._held(
+            operation,
+            _FINAL_REFUSALS.get(reason, reason),
+            seconds=60 if passing else 900,
+            attention=not passing,
+        )
+
+    async def _creation_stopped(
+        self, operation: Mapping[str, Any], progress: WakeProgress
+    ) -> bool:
+        """The creation of this wake's VM stopped before a VM was made."""
+        try:
+            if progress.state == "no_controller":
+                # An outage ends by itself, and then so does this wait.
+                await self.store.ask_for_vm_again(
+                    operation, reasons=[_CONTROLLER_UNAVAILABLE]
+                )
+                return await self._held(operation, START_TIMED_OUT, attention=False)
+            # Its text says that asking for the workspace tries again: a wish
+            # that came after it was given up does so, once.
+            if (
+                progress.reason == RESTORE_FAILED
+                and operation["reason"] == RESTORE_FAILED
+                and operation["phase"] == "wake_held"
+                and operation["wake_requested"]
+                and await self.store.ask_for_vm_again(
+                    operation, reasons=_ASKED_AGAIN_BY_A_PERSON
+                )
+            ):
+                return await self._held(operation, VM_START_PENDING, attention=False)
+        except VMCreationRetryConflict as exc:
+            return await self._start_refused(operation, exc.reason)
+        return await self._held(
+            operation, progress.reason or RESTORE_FAILED, seconds=900
+        )
 
     async def _wait_for_thread_vm(
         self, operation: Mapping[str, Any], progress: WakeProgress
@@ -5113,16 +5323,20 @@ class VMIdleLifecycleService:
         """Look again later; only an End may give a Session's VM back.
 
         So a VM that is too slow is neither replaced nor counted: it is looked
-        at less and less often, and one that gets ready late is still taken.
+        at less and less often, but at its deadline, and one that gets ready
+        late is still taken.
         """
-        if progress.state == "blocked":
-            return await self._held(operation, RESTORE_FAILED, seconds=900)
+        if progress.state in {"blocked", "no_controller"}:
+            return await self._creation_stopped(operation, progress)
         if progress.state == "waiting_for_machine":
             return await self._held(operation, NO_FREE_MACHINE, attention=False)
+        pause = _next_pause(operation) if progress.vm_made_at else _FIRST_PAUSE_SECONDS
+        if progress.seconds_left is not None:
+            pause = min(pause, max(progress.seconds_left, 5))
         return await self._held(
             operation,
             progress.reason or VM_START_PENDING,
-            seconds=_next_pause(operation),
+            seconds=pause,
             attention=progress.state == "overdue",
         )
 
@@ -5207,12 +5421,9 @@ class VMIdleLifecycleService:
                 return True
             # finish_wake stores the reason itself when an approval changed.
             stored = await self.store.get_operation(operation_id)
-            return await self._held(
-                operation,
-                "phase_approval_source_changed"
-                if stored and stored["reason"] == "phase_approval_source_changed"
-                else "wake_not_finished",
-            )
+            if stored and stored["reason"] == "phase_approval_source_changed":
+                return await self._held(operation, "phase_approval_source_changed")
+            return await self._not_finished(operation)
 
         # Read before the VM record, so what is late by it is late for sure.
         progress = await self.store.wake_progress(operation)
@@ -5220,17 +5431,21 @@ class VMIdleLifecycleService:
         vm = _object(_object(job.get("context") if job else None).get("vm"))
         generation = str(operation["wake_generation"])
         if vm.get("provision_generation") == generation:
-            if progress.state == "overdue" and vm.get("status") != "ready":
-                return await self._give_back(operation, job, vm, current=current)
             if vm.get("status") != "ready":
+                if progress.state == "overdue":
+                    return await self._give_back(
+                        operation, job, vm, progress, current=current
+                    )
+                if progress.state in {"blocked", "no_controller"}:
+                    if job.get("status") in _TERMINAL_JOB:
+                        return await self._held(
+                            operation, "owner_ended", attention=False
+                        )
+                    return await self._creation_stopped(operation, progress)
                 # The existing durable creation retry and readiness prober own
                 # boot/replay; this adapter never issues another start request.
-                blocked = progress.state == "blocked"
                 return await self._held(
-                    operation,
-                    progress.reason or VM_START_PENDING,
-                    seconds=900 if blocked else 60,
-                    attention=blocked,
+                    operation, progress.reason or VM_START_PENDING, attention=False
                 )
             attested = await self.provisioner.attest_workspace_runtime(owner_id)
             if (
@@ -5266,8 +5481,11 @@ class VMIdleLifecycleService:
         # The typed idle wake publishes only its exact durable preflight.
         # Resource admission belongs to the resulting immutable retry source;
         # retry and controller gates prove its grant before any physical start.
-        if await self.provisioner.create_vm(owner_id, idle_wake_id=operation_id):
-            return True
+        try:
+            if await self.provisioner.create_vm(owner_id, idle_wake_id=operation_id):
+                return True
+        except VMCreationRetryConflict as exc:
+            return await self._start_refused(operation, exc.reason)
         return await self._held(operation, "wake_creation_refused")
 
     async def _give_back(
@@ -5275,6 +5493,7 @@ class VMIdleLifecycleService:
         operation: Mapping[str, Any],
         job: Mapping[str, Any],
         vm: Mapping[str, Any],
+        progress: WakeProgress,
         *,
         current: Any,
     ) -> bool:
@@ -5295,6 +5514,12 @@ class VMIdleLifecycleService:
         cleaning = vm.get("retirement_cleanup_pending") is True
         if vm.get("status") != "deleted" or cleaning:
             if not cleaning:
+                if not progress.bound:
+                    # It has no running machine. Its charge could not be closed
+                    # and a mark would only throw a late Ready away.
+                    return await self._held(
+                        operation, START_TIMED_OUT, seconds=_next_pause(operation)
+                    )
                 # One winner: from here on the VM cannot get ready any more,
                 # and one that is ready by now is not given back.
                 if not await self.db.merge_vm_context_if_provision_generation(

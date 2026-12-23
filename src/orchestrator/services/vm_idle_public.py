@@ -34,6 +34,9 @@ _SAFE_REASONS = {
     "start_timed_out",
     "workspace_start_failed",
     "restore_failed",
+    "disk_missing",
+    "execution_manifest_changed",
+    "job_admission_expired",
 }
 # Asleep, but not by the ordinary way: the last wake was given up.
 _FAILED_WAKE = {"workspace_start_failed", "restore_failed"}
@@ -101,7 +104,12 @@ def project_vm_idle_state(
             result["reason_code"] = reason
         if phase in {"release_held", "wake_held"}:
             result["reason_code"] = (
-                reason if reason in _SAFE_REASONS else "workspace_attention"
+                # Held, this one VM may still come up; no other is started.
+                "start_overdue"
+                if reason == "start_timed_out"
+                else reason
+                if reason in _SAFE_REASONS
+                else "workspace_attention"
             )
             retry = row.get("idle_retry_after")
             if retry is not None:

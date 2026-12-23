@@ -20,7 +20,11 @@ from orchestrator.services.vm_workspace_recovery_store import (
     _job_workspace_owner,
     cleanup_intent_digest,
 )
-from shared.vm_creation_retry import canonical_request_digest, retry_delay_seconds
+from shared.vm_creation_retry import (
+    RETAINED_DISK_GONE,
+    canonical_request_digest,
+    retry_delay_seconds,
+)
 from shared.vm_creation_issuance import canonical_configuration_digest
 from shared.vm_creation_unused_grant import (
     RETRYABLE_NOT_ATTEMPTED_REASON,
@@ -620,12 +624,7 @@ class VMCreationRetryStore:
             if proposal.get("origin") == "resume" and existing["state"] == "succeeded":
                 raise VMCreationRetryConflict("creation_already_adopted")
             if existing["state"] == "attention":
-                existing = _record(
-                    await conn.fetchrow(
-                        "UPDATE vm_creation_retries SET state='queued',revision=revision+1,next_probe_at=clock_timestamp(),transport_outage_started_at=NULL,reason=NULL,backoff_attempt=0,updated_at=clock_timestamp() WHERE request_id=$1 RETURNING *",
-                        existing["request_id"],
-                    )
-                )
+                existing = await self.requeue_on_conn(conn, existing["request_id"])
             if existing["state"] != "succeeded":
                 if resource_writer is not None:
                     await resource_writer._write_waiter_on_conn(
@@ -1193,6 +1192,25 @@ class VMCreationRetryStore:
         except VMCreationRetryConflict as exc:
             return {"allowed": False, "reason": exc.reason}
 
+    @staticmethod
+    async def requeue_on_conn(conn, request_id, *, reasons=None) -> dict | None:
+        """Ask again for a creation that stopped in ``attention``.
+
+        With ``reasons`` only for one that stopped for one of them. The request
+        stays the same, so no second VM can come from it.
+        """
+        return _record(
+            await conn.fetchrow(
+                "UPDATE vm_creation_retries SET state='queued',revision=revision+1,"
+                "next_probe_at=clock_timestamp(),transport_outage_started_at=NULL,"
+                "reason=NULL,backoff_attempt=0,updated_at=clock_timestamp() "
+                "WHERE request_id=$1 AND state='attention' "
+                "AND ($2::text[] IS NULL OR reason=ANY($2)) RETURNING *",
+                request_id,
+                list(reasons) if reasons is not None else None,
+            )
+        )
+
     async def request_cancel_on_conn(
         self, conn, *, job_id: str, expected_generation: str
     ) -> bool:
@@ -1264,6 +1282,11 @@ class VMCreationRetryStore:
                     "observation_wait": "creation_observation_pending",
                     "blocked": "vm_creation_retry_blocked",
                 }[outcome]
+                if (
+                    outcome == "blocked"
+                    and observation.get("reason") == RETAINED_DISK_GONE
+                ):
+                    reason = RETAINED_DISK_GONE
                 if outcome == "capacity_wait":
                     # This producer sees the signed controller result or the
                     # local resource admission result. Keep only the bounded

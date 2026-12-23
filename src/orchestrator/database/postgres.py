@@ -38756,6 +38756,10 @@ class PostgresDB:
         before the resume landed. Matching ``freeze_data->>'route_id'`` is
         the generation fence — a job re-frozen by a LATER blocking message
         never matches an old route.
+
+        A job whose text waits for the wake of its VM has nothing to repair
+        and is left out: it can stay so for good and would take the place of
+        one that waits.
         """
         async with self.acquire() as conn:
             rows = await conn.fetch(
@@ -38765,6 +38769,14 @@ class PostgresDB:
                  WHERE r.state = 'timed_out' AND r.blocking
                    AND j.status = 'waiting_for_reply'
                    AND j.freeze_data->>'route_id' = r.route_id::text
+                   AND NOT (
+                     COALESCE(j.context->>'queued_feedback', '') <> ''
+                     AND EXISTS (
+                       SELECT 1 FROM vm_idle_operations o
+                        WHERE o.owner_kind = 'job' AND o.owner_id = j.id
+                          AND o.closed_at IS NULL
+                          AND (o.wake_execution_requested
+                               OR o.post_ready_resume_requested)))
                  ORDER BY r.resolved_at
                  LIMIT $1
                 """,
