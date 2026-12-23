@@ -1966,11 +1966,11 @@ class ContextManager:
     def _format_messages_for_summary(self, messages: List[BaseMessage]) -> List[str]:
         """Format messages into transcript parts for the summarizer.
 
-        One part per user message, and one per assistant message together
-        with the results of the tool calls it made, so the chunk planner never
-        separates a call from its result. User and assistant text go in full;
-        tool arguments and results are capped (``summary_tool_*_chars``), an
-        error result keeping its head and its tail. Bracketed role tags keep
+        One part per user message or injected event, and one per assistant
+        message together with the results of the tool calls it made, so the
+        chunk planner never separates a call from its result. Their text goes
+        in full; tool arguments and results are capped (``summary_tool_*_chars``),
+        an error result keeping its head and its tail. Bracketed role tags keep
         the summarizer from reading the transcript as a conversation to
         continue (pi's stated reason for the same format).
 
@@ -2048,7 +2048,11 @@ class ContextManager:
                 # text + "[image: ...]" markers, never stringified base64.
                 text = content_to_summary_text(msg.content)
                 if text.strip():
-                    parts.append(f"[User]: {text}")
+                    # A HumanMessage is also the carrier of injected events
+                    # (a job notice, a wake text): not the user's words.
+                    role = msg.additional_kwargs.get(PERSIST_ROLE_KEY)
+                    tag = "Event" if role == PERSIST_ROLE_EVENT else "User"
+                    parts.append(f"[{tag}]: {text}")
             elif isinstance(msg, AIMessage):
                 lines: List[str] = []
                 text = content_to_summary_text(msg.content)
