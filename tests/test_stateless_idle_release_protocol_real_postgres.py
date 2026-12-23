@@ -61,8 +61,12 @@ async def wait_for_person(database, case):
     return case
 
 
-async def idle_session(database, actor, monkeypatch):
-    case = await end_resume.ready_session_without_volume(database, actor, monkeypatch)
+async def idle_session(database, actor, monkeypatch, *, pvc_enabled: bool = False):
+    """A ready Session that has waited an hour, its home on a volume claim
+    (``pvc_enabled``) or in an emptyDir."""
+    case = await end_resume.ready_session(
+        database, actor, monkeypatch, pvc_enabled=pvc_enabled
+    )
     return await wait_for_person(database, case)
 
 
