@@ -1,22 +1,43 @@
-"""A Job whose own IDE Pod expired or was stopped can still end (0615).
+"""A Job whose own IDE Pod expired or was stopped can end (0615) and be deleted.
 
 The IDE Pod of such a Job is gone: its processes are proven stopped and its
 cleanup is settled. Ending the Job has nothing left to tear down there, so the
 IDE record stays as it is. An IDE Pod that still runs, or whose expiry is not
 settled yet, is reclaimed as before. While the expired IDE is half reopened, the
 end is refused as before.
+
+Such an IDE Pod never gets the terminal reclaim the row delete demands. Delete
+writes it in its history step, once Kubernetes says that the Pod is gone.
 """
 
 import json
-from unittest.mock import AsyncMock
+import logging
+from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4
 
 import asyncpg
 import pytest
+from kubernetes import client
+from kubernetes.client.exceptions import ApiException
 
+from orchestrator.services import job_workspace_history_cleanup as job_history
+from orchestrator.services.container_provisioner import (
+    ContainerProvisioner,
+    WorkspaceTeardownIdentity,
+)
+from orchestrator.services.job_workspace_history_cleanup import (
+    reclaim_job_workspace_history,
+)
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 from tests import test_container_recovery_cleanup_real_postgres as recovery
-from tests.test_container_recovery_terminal_settlement_real_postgres import end_job
+from tests.test_container_recovery_terminal_settlement_real_postgres import (
+    end_job,
+    historical_rows,
+    history_warnings,
+    let_go_then_new_pod,
+    nothing_left,
+    settle_terminal,
+)
 from tests.test_non_pinned_workspace_lifecycle_real_postgres import (
     _create_settled_authoritative_runtime,
 )
@@ -170,6 +191,18 @@ async def expire_ide(db, job_id: UUID, runtime: str) -> dict:
         str(intent["id"]), claimant="ide-expiry"
     )
     assert claimed is not None
+    await stop_and_settle_ide(db, job_id, runtime, claimed)
+    [settled] = [
+        row for row in await cleanup_intents(db, job_id) if row["id"] == intent["id"]
+    ]
+    assert settled["result_kind"] == "settled"
+    return settled
+
+
+async def stop_and_settle_ide(db, job_id: UUID, runtime: str, claimed: dict) -> None:
+    """The processes of the IDE Pod ``runtime`` are proven stopped; its claimed
+    cleanup is settled."""
+
     assert await db.record_managed_repository_workspace_process_zero(
         str(job_id),
         owner_kind="job",
@@ -186,11 +219,31 @@ async def expire_ide(db, job_id: UUID, runtime: str) -> dict:
         claimant=claimed["claimed_by"],
         claim_token=claimed["claim_token"],
     )
-    [settled] = [
-        row for row in await cleanup_intents(db, job_id) if row["id"] == intent["id"]
+
+
+async def settle_ide_reclaim(db, job_id: UUID, runtime: str) -> None:
+    """The reclaim that the end of the Job admitted for its live IDE settles."""
+
+    [intent] = [
+        row for row in await cleanup_intents(db, job_id) if row["settled_at"] is None
     ]
-    assert settled["result_kind"] == "settled"
-    return settled
+    assert (intent["scope"], str(intent["runtime_incarnation"])) == ("ide", runtime)
+    assert intent["resource_policy"] == "terminal_reclaim"
+    claimed = await db.claim_managed_repository_workspace_cleanup_intent(
+        str(intent["id"]), claimant="ide-reclaim"
+    )
+    assert claimed is not None
+    claimed = await db.record_managed_repository_workspace_cleanup_resources(
+        str(intent["id"]),
+        claimant=claimed["claimed_by"],
+        claim_token=claimed["claim_token"],
+        pod_uid=runtime,
+        seed_configmap_uid=None,
+        pvc_uid=None,
+        service_uid=None,
+    )
+    assert claimed is not None
+    await stop_and_settle_ide(db, job_id, runtime, claimed)
 
 
 async def cleanup_intents(db, job_id: UUID) -> list[dict]:
@@ -353,7 +406,8 @@ async def test_a_half_reopened_ide_still_refuses_the_end_of_its_job(db, bound):
     """The orchestrator dies between the start of the new Pod and the record.
 
     Ending the Job there would cancel a creation that can never settle while the
-    record still names the expired Pod. Opening the IDE again is the way out.
+    record still names the expired Pod. Opening the IDE again is the way out, but
+    only while the creation plan is unchanged and the Job has no live workspace.
     """
 
     job_id, expired = await job_with_live_ide(db)
@@ -426,3 +480,291 @@ async def test_a_reopened_ide_is_reclaimed_when_its_job_ends(db):
     assert await db.cancel_job(str(job_id)) is True
 
     await assert_live_ide_is_reclaimed(db, job_id, runtime)
+
+
+def gone_cluster() -> ContainerProvisioner:
+    """Kubernetes answers, and no Pod is there."""
+
+    p = ContainerProvisioner()
+    p._k8s_available = True
+    p._namespace = "agent-workspaces"
+    p._core_api = MagicMock()
+    p._core_api.read_namespaced_pod.side_effect = ApiException(status=404)
+    return p
+
+
+def job_owner(job_id: UUID) -> WorkspaceOwner:
+    return WorkspaceOwner.job(str(job_id))
+
+
+async def ended_with_an_expired_ide(db, ending: str, opened: str) -> tuple:
+    """An ended Job whose IDE Pod expired: its ID, the Pod's UID, the intent."""
+
+    if opened == "after_the_end":
+        job_id, runtime = await ide_opened_after_the_end(db, ending)
+        return job_id, runtime, await expire_ide(db, job_id, runtime)
+    job_id, runtime = await job_with_live_ide(db)
+    expired = await expire_ide(db, job_id, runtime)
+    await end_job(db, job_owner(job_id), ending)
+    return job_id, runtime, expired
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("opened", ["before_the_end", "after_the_end"])
+@pytest.mark.parametrize("ending", ["cancelled", "completed", "failed"])
+async def test_an_ended_job_whose_ide_expired_can_be_deleted(db, ending, opened):
+    job_id, runtime, expired = await ended_with_an_expired_ide(db, ending, opened)
+    owner = job_owner(job_id)
+    before = await ide_record(db, job_id)
+    assert await db.job_workspace_delete_blocker(str(job_id)) == "kept"
+
+    assert await reclaim_job_workspace_history(db, gone_cluster(), str(job_id)) is True
+
+    [row] = await historical_rows(db, owner)
+    assert row["scope"] == "ide" and str(row["runtime_incarnation"]) == runtime
+    assert (row["resource_policy"], row["target_disposition"]) == (
+        "terminal_reclaim",
+        "deleted",
+    )
+    assert (row["result_kind"], row["phase"]) == ("settled", "settled")
+    assert row["reclaim_shared_resources"] is False and row["resource_location"] is None
+    assert row["admitted_by"] == "terminal_history_absence"
+    assert row["preserve_intent_id"] == str(expired["id"])
+    assert await reclaim_job_workspace_history(db, gone_cluster(), str(job_id)) is True
+    assert len(await historical_rows(db, owner)) == 1
+    assert await ide_record(db, job_id) == before
+    assert await db.job_workspace_delete_blocker(str(job_id)) is None
+    assert await db.delete_job(str(job_id)) is True
+
+
+async def ended_with_an_expired_and_a_live_ide(db) -> tuple[UUID, str, str]:
+    """A Job that ended on its second IDE Pod; the ID and both Pods' UIDs."""
+
+    job_id, first = await job_with_live_ide(db)
+    await expire_ide(db, job_id, first)
+    second = await open_ide(db, job_id)
+    await end_job(db, job_owner(job_id), "completed")
+    return job_id, first, second
+
+
+@pytest.mark.asyncio
+async def test_a_job_with_two_ide_pods_can_be_deleted(db):
+    job_id, first, second = await ended_with_an_expired_and_a_live_ide(db)
+    await settle_ide_reclaim(db, job_id, second)
+    assert await db.job_workspace_delete_blocker(str(job_id)) == "releasing"
+
+    assert await reclaim_job_workspace_history(db, gone_cluster(), str(job_id)) is True
+
+    [row] = await historical_rows(db, job_owner(job_id))
+    assert (row["scope"], str(row["runtime_incarnation"])) == ("ide", first)
+    assert await db.job_workspace_delete_blocker(str(job_id)) is None
+    assert await db.delete_job(str(job_id)) is True
+
+
+async def ended_with_a_let_go_pod_and_an_expired_ide(db):
+    """A cancelled Job that let go a workspace Pod and whose IDE expired."""
+
+    owner, _runtime, successor, p, _intent = await let_go_then_new_pod(db, "deleted")
+    job_id = UUID(owner.id)
+    await expire_ide(db, job_id, await open_ide(db, job_id))
+    assert await db.cancel_job(owner.id) is True
+    await settle_terminal(db, job_id, successor, p.workspace_cleanup_location(owner))
+    p._ide_pod_authority = AsyncMock(return_value="exact_absent")
+    return owner, p
+
+
+@pytest.mark.asyncio
+async def test_a_let_go_pod_and_an_expired_ide_are_completed_by_one_delete(db):
+    owner, p = await ended_with_a_let_go_pod_and_an_expired_ide(db)
+    nothing_left(p)
+
+    assert await reclaim_job_workspace_history(db, p, owner.id) is True
+
+    rows = await historical_rows(db, owner)
+    assert len(rows) == 2
+    assert {row["scope"] for row in rows} == {"workspace_container", "ide"}
+    assert await db.job_workspace_delete_blocker(owner.id) is None
+    assert await db.delete_job(owner.id) is True
+
+
+@pytest.mark.asyncio
+async def test_a_workspace_history_that_has_to_wait_leaves_the_ide_row_valid(
+    db, caplog
+):
+    """The IDE row is written first and says nothing about the workspace: it
+    stays when the volume is still there, and the next Delete adds the rest."""
+
+    caplog.set_level(logging.WARNING, logger=job_history.__name__)
+    owner, p = await ended_with_a_let_go_pod_and_an_expired_ide(db)
+    p.capture_workspace_teardown_identity = AsyncMock(
+        return_value=WorkspaceTeardownIdentity(
+            pod_uid=None, pvc_uid=str(uuid4()), service_uid=None
+        )
+    )
+
+    assert await reclaim_job_workspace_history(db, p, owner.id) is False
+
+    [warning] = history_warnings(caplog)
+    assert warning.endswith(job_history.RESOURCE_SURVIVES.format(resources="pvc"))
+    assert [row["scope"] for row in await historical_rows(db, owner)] == ["ide"]
+    assert await db.job_workspace_delete_blocker(owner.id) == "releasing"
+
+    nothing_left(p)
+    assert await reclaim_job_workspace_history(db, p, owner.id) is True
+    assert sorted(row["scope"] for row in await historical_rows(db, owner)) == [
+        "ide",
+        "workspace_container",
+    ]
+    assert await db.job_workspace_delete_blocker(owner.id) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "authority", ["exact_live", "exact_terminal", "replacement", "unknown"]
+)
+async def test_the_ide_history_waits_until_the_pod_is_proven_gone(
+    db, caplog, authority
+):
+    caplog.set_level(logging.WARNING, logger=job_history.__name__)
+    job_id, runtime, _ = await ended_with_an_expired_ide(
+        db, "completed", "after_the_end"
+    )
+    p = gone_cluster()
+    p._ide_pod_authority = AsyncMock(return_value=authority)
+
+    assert await reclaim_job_workspace_history(db, p, str(job_id)) is False
+
+    [warning] = history_warnings(caplog)
+    assert str(job_id) in warning
+    assert warning.endswith(
+        job_history.IDE_POD_NOT_GONE.format(runtime=runtime, authority=authority)
+    )
+    assert len(await historical_rows(db, job_owner(job_id))) == 0
+    assert await db.job_workspace_delete_blocker(str(job_id)) == "kept"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spelling", ["upper_case", "without_hyphens"])
+async def test_the_ide_pod_is_found_however_the_job_id_is_spelled(db, caplog, spelling):
+    """Delete passes the id of its URL on. The Pod's name is made of the id's
+    first characters, and any other name answers 404 for a Pod that runs."""
+
+    caplog.set_level(logging.WARNING, logger=job_history.__name__)
+    job_id, runtime, _ = await ended_with_an_expired_ide(
+        db, "completed", "after_the_end"
+    )
+    pod = client.V1Pod(
+        metadata=client.V1ObjectMeta(
+            name=f"ide-{str(job_id)[:12]}",
+            namespace="agent-workspaces",
+            uid=runtime,
+            labels={
+                "app": "srw-workspace",
+                "srw/job-id": str(job_id),
+                "srw/component": "ide-session",
+                "srw.io/component": "agent-workspace",
+            },
+        ),
+        status=client.V1PodStatus(phase="Running"),
+    )
+
+    def read(*, name, **_):
+        if name != pod.metadata.name:
+            raise ApiException(status=404)
+        return pod
+
+    p = gone_cluster()
+    p._core_api.read_namespaced_pod.side_effect = read
+    spelled = str(job_id).upper() if spelling == "upper_case" else job_id.hex
+
+    assert await reclaim_job_workspace_history(db, p, spelled) is False
+
+    [warning] = history_warnings(caplog)
+    assert warning.endswith(
+        job_history.IDE_POD_NOT_GONE.format(runtime=runtime, authority="exact_live")
+    )
+    assert len(await historical_rows(db, job_owner(job_id))) == 0
+
+
+@pytest.mark.asyncio
+async def test_an_ide_pod_without_a_preserve_record_holds_up_the_whole_ide_history(
+    db, caplog
+):
+    caplog.set_level(logging.WARNING, logger=job_history.__name__)
+    job_id, _runtime, _ = await ended_with_an_expired_ide(
+        db, "completed", "after_the_end"
+    )
+    unknown = str(uuid4())
+    await db.execute(
+        "INSERT INTO managed_repository_process_zero_receipts "
+        "(owner_kind,owner_id,scope,provisioner,runtime_incarnation) "
+        "VALUES ('job',$1,'ide','k8s',$2)",
+        job_id,
+        unknown,
+    )
+
+    assert await reclaim_job_workspace_history(db, gone_cluster(), str(job_id)) is False
+
+    [warning] = history_warnings(caplog)
+    assert warning.endswith(job_history.NO_IDE_PRESERVE_RECORD.format(runtime=unknown))
+    assert len(await historical_rows(db, job_owner(job_id))) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_second_ide_that_is_open_is_left_alone(db):
+    job_id, _runtime, _ = await ended_with_an_expired_ide(
+        db, "completed", "after_the_end"
+    )
+    await open_ide(db, job_id)
+    p = gone_cluster()
+    p._ide_pod_authority = AsyncMock(return_value="exact_live")
+
+    assert await reclaim_job_workspace_history(db, p, str(job_id)) is True
+
+    assert len(await historical_rows(db, job_owner(job_id))) == 0
+    assert await db.job_workspace_delete_blocker(str(job_id)) == "kept"
+    p._ide_pod_authority.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_job_whose_delete_stopped_after_the_history_can_open_its_ide_again(db):
+    """The row delete never came. The Job is whole, and a later Delete adds the
+    row of the IDE Pod opened in between."""
+
+    job_id, first, _ = await ended_with_an_expired_ide(db, "completed", "after_the_end")
+    assert await reclaim_job_workspace_history(db, gone_cluster(), str(job_id)) is True
+
+    second = await open_ide(db, job_id)
+    assert await db.job_workspace_delete_blocker(str(job_id)) == "kept"
+    await expire_ide(db, job_id, second)
+    assert await reclaim_job_workspace_history(db, gone_cluster(), str(job_id)) is True
+
+    rows = await historical_rows(db, job_owner(job_id))
+    assert sorted(str(row["runtime_incarnation"]) for row in rows) == sorted(
+        [first, second]
+    )
+    assert await db.job_workspace_delete_blocker(str(job_id)) is None
+    assert await db.delete_job(str(job_id)) is True
+
+
+@pytest.mark.asyncio
+async def test_the_ide_history_waits_for_an_open_cleanup(db, caplog):
+    caplog.set_level(logging.WARNING, logger=job_history.__name__)
+    job_id, _first, _second = await ended_with_an_expired_and_a_live_ide(db)
+
+    assert await reclaim_job_workspace_history(db, gone_cluster(), str(job_id)) is False
+
+    [warning] = history_warnings(caplog)
+    assert warning.endswith(job_history.UNSETTLED_CLEANUP_OR_CREATION)
+    assert len(await historical_rows(db, job_owner(job_id))) == 0
+
+
+@pytest.mark.asyncio
+async def test_an_unfinished_job_keeps_its_ide_history(db):
+    job_id, runtime = await job_with_live_ide(db)
+    await expire_ide(db, job_id, runtime)
+
+    assert await reclaim_job_workspace_history(db, gone_cluster(), str(job_id)) is True
+
+    assert len(await historical_rows(db, job_owner(job_id))) == 0
+    assert await db.job_workspace_delete_blocker(str(job_id)) == "kept"
