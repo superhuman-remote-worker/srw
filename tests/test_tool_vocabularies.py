@@ -140,6 +140,15 @@ class TestVocabularyDrift:
             assert ticket_type in set(get_args(NoteTypeValue))
             assert ticket_type in VALID_NOTE_TYPES
 
+    def test_loop_plan_and_message_literals_match_the_orchestrators_sets(self):
+        from agent.tools.communication.messaging import MessagePurposeValue
+        from agent.tools.loop.plan import DispositionOutcomeValue
+        from orchestrator.services.agent_messaging import VALID_MESSAGE_PURPOSES
+        from orchestrator.services.project_loops import _PLAN_OUTCOMES
+
+        assert get_args(MessagePurposeValue) == VALID_MESSAGE_PURPOSES
+        assert set(get_args(DispositionOutcomeValue)) == _PLAN_OUTCOMES
+
     def test_priority_literal_matches_priority_ranks(self):
         """A set-of-keys comparison alone would still pass if the rank
         numbers were scrambled (e.g. high=2, low=0), silently reversing the
@@ -339,6 +348,64 @@ class TestOtherToolConstraints:
         }.get(k, (a[0] if a else None))
         tools = {t.name: t for t in create_file_tools(ctx)}
         assert set(_enum_of(tools["edit_file"], "position")) == {"start", "end"}
+
+    @pytest.mark.parametrize(
+        "module, factory, tool_name, param, expected",
+        [
+            (
+                "agent.tools.research.papers",
+                "create_paper_tools",
+                "search_papers",
+                "source",
+                ["arxiv", "semantic_scholar"],
+            ),
+            (
+                "agent.tools.research.papers",
+                "create_paper_tools",
+                "download_paper",
+                "identifier_type",
+                ["auto", "doi", "arxiv"],
+            ),
+            (
+                "agent.tools.communication.messaging",
+                "create_communication_tools",
+                "send_message",
+                "mode",
+                ["async", "blocking"],
+            ),
+            (
+                "agent.tools.communication.messaging",
+                "create_communication_tools",
+                "send_message",
+                "purpose",
+                ["question", "blocker", "update"],
+            ),
+            (
+                "agent.tools.research.browser_direct",
+                "create_browser_direct_tools",
+                "browser_scroll",
+                "direction",
+                ["up", "down", "left", "right"],
+            ),
+            (
+                "agent.tools.loop.plan",
+                "create_loop_plan_tools",
+                "loop_plan",
+                "disposition_outcome",
+                ["ship", "extend", "kill"],
+            ),
+        ],
+    )
+    def test_the_values_a_tool_checks_are_in_its_schema(
+        self, module, factory, tool_name, param, expected
+    ):
+        from importlib import import_module
+
+        from agent.tools.context import ToolContext
+
+        built = getattr(import_module(module), factory)(ToolContext())
+        tools = {t.name: t for t in built}
+        assert _enum_of(tools[tool_name], param) == expected
 
 
 class TestTagSourceAction:

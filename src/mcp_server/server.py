@@ -2380,7 +2380,10 @@ async def reindex_knowledge(project_id: str, full: bool = False) -> str:
 @mcp_tool
 async def list_sudo_requests(
     job_id: str | None = None,
-    status: str | None = None,
+    status: Literal[
+        "pending", "approved", "denied", "expired", "auto_approved", "auto_denied"
+    ]
+    | None = None,
     limit: int = 20,
 ) -> str:
     """List sudo approval requests from agent VMs.

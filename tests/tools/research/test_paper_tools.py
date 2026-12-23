@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from pydantic import ValidationError
 
 from agent.tools.research.papers import (
     DOI_PATTERN,
@@ -141,8 +142,8 @@ class TestSearchPapers:
         tools = create_paper_tools(mock_tool_context)
         search_papers = next(t for t in tools if t.name == "search_papers")
 
-        result = await search_papers.ainvoke({"query": "test", "source": "unknown_db"})
-        assert "Unknown source" in result
+        with pytest.raises(ValidationError, match="'arxiv' or 'semantic_scholar'"):
+            await search_papers.ainvoke({"query": "test", "source": "unknown_db"})
 
     @pytest.mark.asyncio
     async def test_max_results_capped_at_50(self, mock_tool_context):
