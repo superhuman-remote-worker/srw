@@ -27,6 +27,7 @@ import email as email_lib
 import imaplib
 import logging
 import os
+import re
 import ssl
 from email.header import decode_header
 from typing import Any, Callable, Coroutine
@@ -419,11 +420,12 @@ class ImapPoller:
         if expected_local and parts[0] != expected_local:
             return None
 
-        job_short_id = parts[1]
+        job_short_id = parts[1].lower()  # a mail system may change the case
         thread_id = parts[2]
 
-        # Basic validation
-        if not job_short_id or not thread_id:
+        # The sender writes this address: only the eight hex characters SRW
+        # puts into its Reply-To name a job.
+        if not re.fullmatch(r"[0-9a-f]{8}", job_short_id) or not thread_id:
             return None
 
         return (job_short_id, thread_id)
@@ -472,8 +474,6 @@ class ImapPoller:
     @staticmethod
     def _html_to_text(html: str) -> str:
         """Basic HTML to plain text conversion."""
-        import re
-
         # Remove blockquote content (quoted original message)
         text = re.sub(
             r"<blockquote[^>]*>.*?</blockquote>",

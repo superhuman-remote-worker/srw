@@ -68359,15 +68359,17 @@ class PostgresDB:
     async def get_job_by_short_id(self, short_id: str) -> Dict[str, Any] | None:
         """Look up a job by the first 8 characters of its UUID.
 
-        Used by the IMAP poller to resolve job from + sub-address.
+        Used by the IMAP poller to resolve job from + sub-address. The value
+        comes from an address anyone can write, so anything but those eight
+        hex characters matches no job.
         """
-        if not short_id or len(short_id) < 4:
+        if not re.fullmatch(r"[0-9a-fA-F]{8}", short_id or ""):
             return None
 
         async with self.acquire() as conn:
             row = await conn.fetchrow(
-                "SELECT * FROM jobs WHERE id::text LIKE $1 || '%' LIMIT 1",
-                short_id,
+                "SELECT * FROM jobs WHERE left(id::text, 8) = $1 LIMIT 1",
+                short_id.lower(),
             )
         return dict(row) if row else None
 
