@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
+from fastapi import HTTPException
 
 from orchestrator.schemas.job_controls import JobResumeRequest
 from orchestrator.services.vm_idle_lifecycle import VMIdleLifecycleStore
@@ -394,6 +395,29 @@ async def test_the_approval_moves_to_the_pinned_lane_with_the_job(db, feedback):
     assert context.get(PHASE_APPROVAL_KEY) == (
         None if feedback else APPROVED[PHASE_APPROVAL_KEY]
     )
+
+
+# --- The approval that lost a race -------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_an_approval_that_lost_to_a_cancel_answers_409(db, tmp_path):
+    job_id = await _stopped_job(db)
+    seen = await db.get_job(job_id)
+    await db.execute("UPDATE jobs SET status='cancelled' WHERE id=$1", job_id)
+    operations = _operations(tmp_path, store=db)
+    operations.dependencies.subjob_output.resolve_job_repo = AsyncMock(
+        return_value=("repo", "job/branch")
+    )
+
+    with pytest.raises(HTTPException) as refused:
+        await operations.approve_job_internal(job_id, user={"id": "reviewer"}, job=seen)
+
+    assert refused.value.status_code == 409
+    assert (
+        await db.fetchval("SELECT status FROM jobs WHERE id=$1", job_id) == "cancelled"
+    )
+    assert PHASE_APPROVAL_KEY not in await _context(db, job_id)
 
 
 # --- Nobody brings an approval along -----------------------------------------

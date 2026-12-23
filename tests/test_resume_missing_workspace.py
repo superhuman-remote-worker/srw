@@ -947,7 +947,7 @@ class TestOtherControlsThroughTheWake:
         elif control == "approval" and not commands:
             # The pinned agent is still parked in-process and resumes directly.
             store.resume_pinned_job_in_process.assert_awaited_once_with(
-                JOB_ID, APPROVED
+                JOB_ID, APPROVED, expected_status="pending_review"
             )
             store.queue_job_for_resume.assert_not_awaited()
         elif control == "approval":

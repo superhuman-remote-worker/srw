@@ -1168,7 +1168,11 @@ async def test_two_connection_resume_and_nomination_have_one_owner(
             {blocker_pid},
         )
         if resume_kind == "in_process":
-            resume = asyncio.create_task(db.resume_pinned_job_in_process(str(owner)))
+            resume = asyncio.create_task(
+                db.resume_pinned_job_in_process(
+                    str(owner), expected_status="waiting_for_reply"
+                )
+            )
         else:
             resume = asyncio.create_task(
                 db.queue_job_for_resume(
@@ -1499,7 +1503,9 @@ async def test_open_pinned_operation_refuses_legacy_resume_writers(db, monkeypat
         )
         is not None
     )
-    assert not await db.resume_pinned_job_in_process(str(owner))
+    assert not await db.resume_pinned_job_in_process(
+        str(owner), expected_status="waiting_for_reply"
+    )
     assert not await db.queue_job_for_resume(
         str(owner),
         expected_status="waiting_for_reply",

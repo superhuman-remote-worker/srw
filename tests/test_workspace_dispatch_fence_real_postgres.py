@@ -100,7 +100,10 @@ async def test_in_process_pinned_resume_is_admitted_by_the_fence(pg):
         job_id = await _parked_pinned_job(conn, await _agent(conn))
 
     assert await PostgresDB.resume_pinned_job_in_process(
-        _PoolDB(pg), str(job_id), {"approved_phase_boundary": {"phase_number": 1}}
+        _PoolDB(pg),
+        str(job_id),
+        {"approved_phase_boundary": {"phase_number": 1}},
+        expected_status="paused",
     )
 
     async with pg.acquire() as conn:

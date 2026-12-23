@@ -39157,7 +39157,11 @@ class PostgresDB:
         )
 
     async def resume_pinned_job_in_process(
-        self, job_id: str, context_merge: Dict[str, Any] | None = None
+        self,
+        job_id: str,
+        context_merge: Dict[str, Any] | None = None,
+        *,
+        expected_status: str,
     ) -> bool:
         """Resume a parked pinned agent's job without re-entering dispatch.
 
@@ -39167,7 +39171,8 @@ class PostgresDB:
         migration 0175's fence, so the statement re-affirms authority for the
         agent and lease the row already carries; omitting the marker makes
         Postgres refuse the resume outright. ``context_merge`` joins the same
-        statement.
+        statement. False when the job left ``expected_status`` meanwhile (a
+        cancel won), or another owner has it.
         """
 
         authority_sql = pinned_dispatch_authority_jsonb_sql(
@@ -39195,6 +39200,7 @@ class PostgresDB:
                        ),
                        updated_at = CURRENT_TIMESTAMP
                  WHERE id = $1::uuid
+                   AND status::text = $3::text
                    AND NOT EXISTS (SELECT 1 FROM vm_idle_operations idle
                        WHERE idle.owner_kind='job' AND idle.owner_id=jobs.id
                          AND idle.closed_at IS NULL)
@@ -39205,6 +39211,7 @@ class PostgresDB:
                 """,
                 UUID(job_id) if isinstance(job_id, str) else job_id,
                 json.dumps(context_merge or {}),
+                expected_status,
             )
         return updated is not None
 

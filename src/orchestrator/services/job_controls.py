@@ -2652,12 +2652,19 @@ class JobControlOperations:
                     control_claim_finished = True
                     self.dependencies.trigger_dispatch()
                 else:
+                    # Pinned agent is still parked in-process and resumes directly.
+                    resumed = (
+                        await self.dependencies.store.resume_pinned_job_in_process(
+                            job_id, phase_approval, expected_status=str(job["status"])
+                        )
+                    )
+                    if not resumed:
+                        raise HTTPException(
+                            status_code=409,
+                            detail="Job changed while approval was resuming it",
+                        )
                     if local_frozen.exists():
                         local_frozen.unlink()
-                    # Pinned agent is still parked in-process and resumes directly.
-                    await self.dependencies.store.resume_pinned_job_in_process(
-                        job_id, phase_approval
-                    )
                 if (
                     wake_queue is not None
                     or job.get("execution_lane") == "stateless"
