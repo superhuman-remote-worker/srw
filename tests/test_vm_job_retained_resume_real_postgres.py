@@ -1531,9 +1531,9 @@ async def test_public_job_delete_resolves_retained_disk_before_null_vm_skip(
         vm_needs_release=vm_needs_release,
     )
 
-    async def archive(job_id):
+    async def archive(job_id, **kwargs):
         return await archive_and_cleanup_workspace(
-            job_id, dependencies=archive_dependencies
+            job_id, dependencies=archive_dependencies, **kwargs
         )
 
     @asynccontextmanager

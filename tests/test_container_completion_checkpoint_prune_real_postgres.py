@@ -125,7 +125,7 @@ async def _stranded_terminal_completion_parent(
     provisioner, physical = _absent_pod_provisioner(db, owner, intent)
     calls = []
 
-    async def archive(job_id):
+    async def archive(job_id, **_kwargs):
         assert job_id == str(job)
         calls.append(job_id)
         result = await provisioner.reconcile_workspace_cleanup_intent(

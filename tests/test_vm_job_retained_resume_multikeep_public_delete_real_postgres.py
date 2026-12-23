@@ -3,6 +3,7 @@
 import json
 import logging
 from contextlib import asynccontextmanager
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import UUID
@@ -164,8 +165,8 @@ async def test_public_delete_purges_two_keeps_with_immutable_logical_tail(
         SimpleNamespace(
             store=db,
             logger=logging.getLogger(__name__),
-            archive_and_cleanup_workspace=lambda job_id: archive_and_cleanup_workspace(
-                job_id, dependencies=archive_dependencies
+            archive_and_cleanup_workspace=partial(
+                archive_and_cleanup_workspace, dependencies=archive_dependencies
             ),
             snapshot_service=SimpleNamespace(is_available=False),
             vector_db=SimpleNamespace(acquire=vector_connection),

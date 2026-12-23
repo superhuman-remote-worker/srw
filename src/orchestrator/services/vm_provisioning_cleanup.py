@@ -132,6 +132,7 @@ async def recycle_provisioning_vm(
                     entity_type="job",
                     purge_disk=False,
                     capture_snapshot=False,
+                    stop_without_guest=True,
                     **vm_cleanup_kwargs(cleanup),
                 )
                 disposition = outcome.disposition

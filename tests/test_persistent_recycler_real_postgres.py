@@ -5198,6 +5198,7 @@ async def test_pinned_vm_retirement_uses_credential_process_zero_release(db):
         ssh_host,
         ssh_port,
         purge_disk,
+        stop_without_guest,
         entity_type,
         capture_snapshot,
         parent_cleanup,
@@ -5210,6 +5211,7 @@ async def test_pinned_vm_retirement_uses_credential_process_zero_release(db):
         assert identity.rootdisk_pvc_uid == rootdisk_uid
         assert ssh_host is None and ssh_port is None
         assert purge_disk is True
+        assert stop_without_guest is True
         assert entity_type == "thread"
         assert capture_snapshot is False
         assert await db.record_managed_repository_workspace_process_zero(

@@ -493,7 +493,7 @@ class TestDeleteJobGiteaCleanup:
             mock_db.quiesce_cancelled_stateless_vm_parent = AsyncMock(return_value=True)
             mock_db.delete_checkpoint_thread = AsyncMock(return_value=0)
 
-            async def cleanup_after_fence(_job_id):
+            async def cleanup_after_fence(_job_id, *, by_person):
                 mock_db.prepare_stateless_job_for_delete.assert_awaited_once_with(
                     str(job["id"])
                 )
@@ -528,7 +528,7 @@ class TestDeleteJobGiteaCleanup:
             result = await control_seams.delete_job(_stub_request(), str(job["id"]))
 
         assert result == DELETE_RESULT
-        cleanup_workspace.assert_awaited_once_with(str(job["id"]))
+        cleanup_workspace.assert_awaited_once_with(str(job["id"]), by_person=True)
         mock_db.quiesce_cancelled_stateless_vm_parent.assert_awaited_once_with(
             str(job["id"]), retention_only=True
         )

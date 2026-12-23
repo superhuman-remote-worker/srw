@@ -392,6 +392,7 @@ async def test_vm_recovery_stops_exact_pod_before_releasing_captured_vm(
         ssh_host="vm.internal",
         ssh_port=22,
         purge_disk=True,
+        stop_without_guest=True,
         entity_type="thread",
         capture_snapshot=False,
     )

@@ -2987,9 +2987,22 @@ async def test_the_launcher_node_travels_signed_and_comes_back_as_seconds(
         for said, outlives in ((True, True), (False, False), ("true", False)):
             answer["rootdisk_outlives_vm"] = said
             assert (await probe()).rootdisk_outlives_vm is outlives
-        assert present.ran_before is False
-        answer["ran_before"] = True
-        assert (await probe()).ran_before is True
+        # Silence is no "never ran".
+        assert present.ran_before is True
+        for said, ran in ((True, True), (False, False), ("false", True)):
+            answer["ran_before"] = said
+            assert (await probe()).ran_before is ran
+        assert present.vmi_uid is None and present.launcher_unscheduled is False
+        assert present.machine_absent is False
+        answer.update(vmi_uid="vmi-uid", launcher_unscheduled=True)
+        waiting = await probe()
+        assert (waiting.vmi_uid, waiting.launcher_unscheduled) == ("vmi-uid", True)
+        answer.update(vmi_absent=True, launcher_absent=True)
+        answer["launcher_node_ready_for_s"] = 360
+        off = await probe(launcher_node=node)
+        assert off.machine_absent and off.launcher_node_ready_for_s == 360
+        answer["launcher_absent"] = False
+        assert (await probe()).machine_absent is False
         for broken in (None, "node-a", {"name": "node-a"}, {"name": "", "uid": "u"}):
             answer["launcher_node"] = broken
             assert (await probe()).identity.launcher_node is None

@@ -30,7 +30,6 @@ from orchestrator.services.vm_provisioner import (
     VMProvisioner,
     VMTeardownIdentity,
     VMTeardownResult,
-    _VMTeardownProbe,
 )
 from orchestrator.services.vm_workspace_recovery_store import (
     VMWorkspaceRecoveryStore,
@@ -71,12 +70,17 @@ def controller_settings(monkeypatch):
 class ControllerFake(VMProvisioner):
     """The real provisioner in front of one faked VM.
 
+    Only the controller's raw answers and its delete are faked.
+
     ``terminating`` counts the probes after an accepted delete that still see
     the machine: the controller answers 200 when Kubernetes accepted the
     delete, not when the machine is gone. ``ready_for_s`` is how long ``node``
     says it has been in contact with the cluster. ``vmi_present=False``: the VM
-    object is there without its machine. ``owns_disk``: the disk goes with the
-    VM. ``accepts=False``: the delete is refused.
+    object is there without its machine. ``unscheduled``: the machine waits for
+    a node. ``running=False``: it has one, but no guest runs yet. ``owns_disk``:
+    the disk goes with the VM. ``accepts=False``: the delete is refused.
+    ``disk_lingers`` counts the probes after a purge that still see the disk.
+    ``hides`` names fields that the controller does not answer.
     """
 
     def __init__(self, identity: dict, *, terminating: int = 0):
@@ -90,54 +94,76 @@ class ControllerFake(VMProvisioner):
         self.node: dict | None = {"name": "node-a", "uid": str(uuid4())}
         self.ready_for_s = 86400
         self.vmi_present = True
+        self.vmi_uid = str(uuid4())
+        self.running = True
+        self.unscheduled = False
         self.ran_before = True
         self.owns_disk = False
         self.accepts = True
+        self.disk_lingers = 0
+        self.hides: set[str] = set()
 
     async def list_vms(self, **_kwargs):
         return None
 
-    async def _probe_vm_teardown_identity(
-        self, _owner, generation, *, launcher_node=None, **_kwargs
+    async def _query_http(
+        self,
+        job_id,
+        timeout=5.0,
+        provision_generation=None,
+        *,
+        exact_absence=False,
+        launcher_node=None,
+        **_kwargs,
     ):
-        disk = self.identity["pvc_uid"] if self.disk_present else None
-        assert generation == self.identity["generation"]
-        if not self.vm_present and self.terminating:
-            self.terminating -= 1
-            return _VMTeardownProbe(
-                "absent",
-                VMTeardownIdentity(generation, None, disk),
-                rootdisk_identity_known=True,
+        assert provision_generation == self.identity["generation"]
+        answer = {
+            "_identity_authenticated": True,
+            "job_id": job_id,
+            "provision_generation": provision_generation,
+        }
+        if exact_absence:
+            answer["rootdisk_identity_known"] = True
+        if self.disk_present or self.disk_lingers:
+            self.disk_lingers -= not self.disk_present
+            answer["rootdisk_pvc_uid"] = self.identity["pvc_uid"]
+        if not self.vm_present:
+            gone = not self.terminating
+            self.terminating -= not gone
+            answer |= {
+                "status": "not_found",
+                "vmi_absent": gone,
+                "launcher_absent": gone,
+                "runtime_absence_known": gone,
+            }
+        else:
+            gone = not self.vmi_present
+            running = self.running and not self.unscheduled and not gone
+            answer |= {
+                "vm_uid": self.identity["vm_uid"],
+                "ready": running,
+                "credential_runtime_started": self.vmi_present,
+            }
+            if self.vmi_present:
+                answer["vmi_uid"] = self.vmi_uid
+                if self.unscheduled:
+                    answer["launcher_unscheduled"] = True
+                elif self.node is not None:
+                    answer["launcher_node"] = self.node
+            if running:
+                answer |= {"pod_ip": "10.42.0.91", "active_pod_uid": str(uuid4())}
+            if exact_absence:
+                answer |= {
+                    "ran_before": self.ran_before,
+                    "rootdisk_outlives_vm": not self.owns_disk,
+                    "vmi_absent": gone,
+                    "launcher_absent": gone,
+                }
+        if launcher_node is not None and gone:
+            answer["launcher_node_ready_for_s"] = (
+                self.ready_for_s if launcher_node == self.node else 0
             )
-        if self.vm_present:
-            return _VMTeardownProbe(
-                "present",
-                VMTeardownIdentity(
-                    generation,
-                    self.identity["vm_uid"],
-                    disk,
-                    ssh_host="10.42.0.91" if self.vmi_present else None,
-                    ssh_port=22 if self.vmi_present else None,
-                    credential_runtime_started=self.vmi_present,
-                    launcher_node=self.node if self.vmi_present else None,
-                ),
-                rootdisk_identity_known=True,
-                rootdisk_outlives_vm=not self.owns_disk,
-                ran_before=self.ran_before,
-            )
-        return _VMTeardownProbe(
-            "absent",
-            VMTeardownIdentity(generation, None, disk),
-            rootdisk_identity_known=True,
-            runtime_absence_known=True,
-            vmi_absent=True,
-            launcher_absent=True,
-            launcher_node_ready_for_s=(
-                self.ready_for_s
-                if launcher_node is not None and launcher_node == self.node
-                else 0
-            ),
-        )
+        return {key: value for key, value in answer.items() if key not in self.hides}
 
     async def _delete_http(
         self,
@@ -1008,6 +1034,20 @@ async def _receipt(db, owner, identity):
     )
 
 
+async def _remember_receipt(db, owner, identity, proven):
+    proven.append(await _receipt(db, owner, identity))
+
+
+async def _release(controller, owner, *, purge_disk, **kwargs):
+    return await controller.release_vm_captured(
+        str(owner),
+        await controller.capture_vm_teardown_identity(str(owner)),
+        purge_disk=purge_disk,
+        capture_snapshot=False,
+        **kwargs,
+    )
+
+
 def _warnings(caplog, text):
     return [
         record.getMessage()
@@ -1376,7 +1416,7 @@ async def test_a_stop_that_holds_the_launcher_is_left_to_finish(db, monkeypatch)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("marked", [False, True])
-async def test_the_outside_stop_never_purges(db, monkeypatch, marked):
+async def test_only_a_person_purges_a_running_vm_from_outside(db, monkeypatch, marked):
     owner, _route, identity, controller, _manager, reconciler = await _unreachable(
         db, monkeypatch
     )
@@ -1385,17 +1425,29 @@ async def test_the_outside_stop_never_purges(db, monkeypatch, marked):
         controller.vm_present = True
         controller.deletes.clear()
 
-    outcome = await controller.release_vm_captured(
-        str(owner),
-        await controller.capture_vm_teardown_identity(str(owner)),
-        purge_disk=True,
-        capture_snapshot=False,
-        stop_without_guest=True,
-    )
+    outcome = await _release(controller, owner, purge_disk=True)
 
     assert outcome == VMTeardownResult("process_zero_unproven", False)
     assert controller.deletes == []
     assert not await _receipt(db, owner, identity)
+
+    proven = []
+    controller.before_delete = lambda: _remember_receipt(db, owner, identity, proven)
+    for _ in range(2):
+        outcome = await _release(
+            controller, owner, purge_disk=True, stop_without_guest=True
+        )
+        assert outcome == VMTeardownResult("retry_pending", False)
+    assert controller.deletes == [{"purge_disk": False}]
+    assert controller.disk_present
+
+    await _time_passes(db, owner, STOP_WITHOUT_GUEST_SETTLE_S)
+    outcome = await _release(
+        controller, owner, purge_disk=True, stop_without_guest=True
+    )
+    assert outcome == VMTeardownResult("completed", True)
+    assert controller.deletes == [{"purge_disk": False}, {"purge_disk": True}]
+    assert proven == [False, True]
 
 
 @pytest.mark.asyncio
@@ -1517,6 +1569,703 @@ async def test_a_reachable_vm_is_stopped_over_ssh_as_before(db):
     assert await _marker(db, owner) is None
     assert (await _vm(db, owner))["rootdisk"] == "kept"
     assert await _receipt(db, owner, identity)
+
+
+# --- a VM that was switched off from inside ---------------------------------
+
+
+async def _switched_off(db, monkeypatch, *, seen=True, **kwargs):
+    """The guest shut itself down: KubeVirt removes the machine for good.
+
+    ``seen``: the orchestrator asked for the VM's status while it ran.
+    """
+    found = await _unreachable(db, monkeypatch, **kwargs)
+    owner, controller = found[0], found[3]
+    if seen:
+        await controller.query_status(str(owner))
+    controller.vmi_present = False
+    return found
+
+
+async def _note(db, owner):
+    return (await _vm(db, owner)).get("last_launcher")
+
+
+@pytest.mark.asyncio
+@COMMANDS
+async def test_a_vm_switched_off_from_inside_is_freed_and_its_disk_kept(
+    db, monkeypatch, commands
+):
+    owner, _route, identity, controller, manager, reconciler = await _switched_off(
+        db, monkeypatch, commands=commands
+    )
+
+    await reconciler.tick()
+
+    assert controller.deletes == [{"purge_disk": False}]
+    assert (await _marker(db, owner))["node"] == controller.node
+    assert await manager.settle_open_deletes() == 0
+    assert not await _receipt(db, owner, identity)
+
+    await _time_passes(db, owner, STOP_WITHOUT_GUEST_SETTLE_S)
+    assert await manager.settle_open_deletes() == 1
+    vm = await _vm(db, owner)
+    assert (vm["status"], vm["rootdisk"]) == ("deleted", "kept")
+    assert await _receipt(db, owner, identity)
+    assert await _admissions(db, owner) == [("lifecycle_vm_delete", "completed")]
+    assert controller.deletes == [{"purge_disk": False}]
+
+
+@pytest.mark.asyncio
+async def test_a_switched_off_vm_proves_nothing_faster(db, monkeypatch):
+    """Its node lost contact, and somebody forced the Pod away."""
+    owner, _route, identity, controller, manager, reconciler = await _switched_off(
+        db, monkeypatch
+    )
+    controller.ready_for_s = 0
+
+    await reconciler.tick()
+    await _time_passes(db, owner, 3600)
+    for _ in range(3):
+        assert await manager.settle_open_deletes() == 0
+
+    assert not await _receipt(db, owner, identity)
+    assert controller.disk_present
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("by_person", [False, True])
+async def test_an_ended_owner_with_a_switched_off_vm_is_purged_after_the_proof(
+    db, monkeypatch, by_person
+):
+    """Its completion or cancel holds the clean-up, so no reaper can help."""
+    owner, _route, identity, controller, _manager, _reconciler = await _switched_off(
+        db, monkeypatch
+    )
+    await _set_status(db, owner, "completed")
+    proven = []
+    controller.before_delete = lambda: _remember_receipt(db, owner, identity, proven)
+    person = {"stop_without_guest": True} if by_person else {}
+
+    for _ in range(3):
+        outcome = await _release(controller, owner, purge_disk=True, **person)
+        assert outcome == VMTeardownResult("retry_pending", False)
+        # "deleted" would hide the disk from the next clean-up.
+        assert (await _vm(db, owner))["status"] != "deleted"
+    assert controller.deletes == [{"purge_disk": False}]
+    assert controller.disk_present
+
+    await _time_passes(db, owner, STOP_WITHOUT_GUEST_SETTLE_S)
+    controller.disk_lingers = 1
+    outcome = await _release(controller, owner, purge_disk=True, **person)
+    assert outcome == VMTeardownResult("retry_pending", False)
+    outcome = await _release(controller, owner, purge_disk=True, **person)
+
+    assert outcome == VMTeardownResult("completed", True)
+    assert controller.deletes == [{"purge_disk": False}, {"purge_disk": True}]
+    assert proven == [False, True]
+    assert not controller.disk_present
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owns_disk", [False, True])
+async def test_the_permanent_delete_of_a_job_gets_through(db, monkeypatch, owns_disk):
+    from contextlib import asynccontextmanager
+    from functools import partial
+
+    from fastapi import HTTPException
+
+    from orchestrator.services import thread_retirement
+    from orchestrator.services.job_mutation_controls import JobControlOperations
+    from orchestrator.services.vm_workspace_policy import vm_needs_release
+
+    owner, _route, identity, controller, _manager, _reconciler = await _switched_off(
+        db, monkeypatch
+    )
+    controller.owns_disk = owns_disk
+    await _set_status(db, owner, "completed")
+    person = await db.fetchval(
+        "INSERT INTO users(display_name,is_approved) VALUES('person',TRUE) RETURNING id"
+    )
+    proven = []
+    controller.before_delete = lambda: _remember_receipt(db, owner, identity, proven)
+
+    @asynccontextmanager
+    async def vector_connection():
+        yield SimpleNamespace(execute=AsyncMock())
+
+    archive = SimpleNamespace(
+        store=db,
+        vm_provisioner=controller,
+        recovery_store=VMWorkspaceRecoveryStore(db),
+        container_provisioner=None,
+        docker_provisioner=None,
+        get_container_context=lambda _job: {},
+        get_vm_context=lambda job: vm_provisioner_module._extract_vm_context(job),
+        vm_needs_release=vm_needs_release,
+    )
+    control = JobControlOperations(
+        SimpleNamespace(
+            store=db,
+            logger=logging.getLogger(__name__),
+            archive_and_cleanup_workspace=partial(
+                thread_retirement.archive_and_cleanup_workspace, dependencies=archive
+            ),
+            snapshot_service=SimpleNamespace(is_available=False),
+            vector_db=SimpleNamespace(acquire=vector_connection),
+            resolve_job_notifications=AsyncMock(),
+        )
+    )
+
+    async def delete():
+        job = await db.get_job(str(owner))
+        caller = {"id": person, "is_admin": True}
+        return await control.delete(str(owner), caller=caller, job=job)
+
+    for _ in range(3):
+        with pytest.raises(HTTPException) as refused:
+            await delete()
+        assert refused.value.status_code == 503
+    assert controller.deletes == ([] if owns_disk else [{"purge_disk": False}])
+    assert controller.disk_present
+
+    # The audit of the row itself needs a charged VM, which this one is not: it
+    # refuses the Delete of a VM that was stopped over SSH here as well.
+    row = AsyncMock(return_value=True)
+    monkeypatch.setattr(db, "delete_job", row)
+    await _time_passes(db, owner, STOP_WITHOUT_GUEST_SETTLE_S)
+    assert (await delete())["status"] == "deleted"
+    row.assert_awaited_once()
+    assert not controller.disk_present
+    assert controller.deletes[-1] == {"purge_disk": True}
+    assert proven[-1] is True and not any(proven[:-1])
+
+
+async def _thread_vm(db, thread):
+    metadata = await db.fetchval("SELECT metadata FROM threads WHERE id=$1", thread)
+    return (json.loads(metadata) if isinstance(metadata, str) else metadata)["vm"]
+
+
+async def _session_time_passes(db, thread, seconds):
+    marker = (await _thread_vm(db, thread))["stop_without_guest"]
+    for key in ("sent_at", "gone_at"):
+        if marker[key] is not None:
+            marker[key] -= seconds
+    await db.execute(
+        "UPDATE threads SET metadata=jsonb_set(metadata,"
+        "'{vm,stop_without_guest}',$2::jsonb) WHERE id=$1",
+        thread,
+        json.dumps(marker),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("machine", ["off", "unreachable"])
+@pytest.mark.parametrize("permanent", [False, True])
+async def test_the_end_of_a_pinned_session_gets_through(
+    db, monkeypatch, permanent, machine
+):
+    from orchestrator.services.pinned_retirement import PinnedRetirementOperations
+
+    thread, identity = await _session(db, "active")
+    monkeypatch.setattr(
+        vm_provisioner_module,
+        "retire_managed_repository_processes",
+        AsyncMock(return_value=False),
+    )
+    controller = ControllerFake(identity)
+    controller.connect(db)
+    await controller.query_status(str(thread), entity_type="thread")
+    controller.vmi_present = machine == "unreachable"
+    retirement = await db.begin_pinned_thread_retirement(
+        str(thread), permanent=permanent
+    )
+    assert retirement["state"] == "pending", retirement
+    assert await db.authorize_pinned_thread_retirement(
+        str(thread),
+        token=retirement["token"],
+        generation=retirement["generation"],
+        settle_status="ended",
+    )
+    operations = PinnedRetirementOperations(
+        SimpleNamespace(
+            store=db,
+            vm_provisioner=controller,
+            agent_provisioner=SimpleNamespace(is_available=True),
+            session_router=SimpleNamespace(),
+            recovery_store=VMWorkspaceRecoveryStore(db),
+            logger=logging.getLogger(__name__),
+        )
+    )
+
+    for _ in range(3):
+        with pytest.raises(RuntimeError, match="exact VM cleanup is retryable"):
+            await operations.cleanup_pinned_thread_retirement(
+                retirement, cleanup_agent_pod=False
+            )
+    assert controller.disk_present
+    if machine == "unreachable" and not permanent:
+        # A soft End waits for the guest, as before.
+        assert controller.deletes == []
+        return
+    assert controller.deletes == [{"purge_disk": False}]
+
+    await _session_time_passes(db, thread, STOP_WITHOUT_GUEST_SETTLE_S)
+    await operations.cleanup_pinned_thread_retirement(
+        retirement, cleanup_agent_pod=False
+    )
+    assert controller.disk_present is not permanent
+    assert controller.deletes == [{"purge_disk": False}] + (
+        [{"purge_disk": True}] if permanent else []
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("machine", ["off", "unreachable"])
+async def test_the_permanent_delete_of_a_stateless_session_gets_through(
+    db, monkeypatch, machine
+):
+    from orchestrator.services import thread_retirement
+    from orchestrator.services.vm_workspace_policy import vm_needs_release
+
+    thread, identity = await _session(db)
+    await db.execute(
+        "UPDATE threads SET execution_lane='stateless' WHERE id=$1", thread
+    )
+    monkeypatch.setattr(
+        vm_provisioner_module,
+        "retire_managed_repository_processes",
+        AsyncMock(return_value=False),
+    )
+    controller = ControllerFake(identity)
+    controller.connect(db)
+    await controller.query_status(str(thread), entity_type="thread")
+    controller.vmi_present = machine == "unreachable"
+
+    async def delete():
+        return await thread_retirement.archive_and_cleanup_workspace(
+            str(thread),
+            "threads",
+            reclaim_volume=True,
+            dependencies=SimpleNamespace(
+                store=db,
+                vm_provisioner=controller,
+                recovery_store=VMWorkspaceRecoveryStore(db),
+                container_provisioner=SimpleNamespace(is_available=False),
+                docker_provisioner=None,
+                get_container_context=lambda _row: {},
+                get_vm_context=lambda _row: {},
+                vm_needs_release=vm_needs_release,
+            ),
+        )
+
+    for _ in range(3):
+        with pytest.raises(RuntimeError, match="retry_pending"):
+            await delete()
+    assert controller.deletes == [{"purge_disk": False}]
+    await _session_time_passes(db, thread, STOP_WITHOUT_GUEST_SETTLE_S)
+    assert await delete() == ["thread vm released"]
+    assert controller.deletes == [{"purge_disk": False}, {"purge_disk": True}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("other", ["generation", "vm_uid", "unknown"])
+async def test_a_node_noted_for_another_vm_is_not_used(db, monkeypatch, caplog, other):
+    owner, _route, identity, controller, manager, reconciler = await _switched_off(
+        db, monkeypatch
+    )
+    note = await _note(db, owner)
+    assert note["node"] == controller.node
+    if other == "unknown":
+        note["node"] = None
+    else:
+        note[other] = str(uuid4())
+    await _set_vm(db, owner, last_launcher=note)
+
+    with caplog.at_level(logging.WARNING):
+        for _ in range(3):
+            await reconciler.tick()
+            await manager.settle_open_deletes()
+
+    assert controller.deletes == [] and await _marker(db, owner) is None
+    assert not await _receipt(db, owner, identity)
+    assert len(_warnings(caplog, "virtctl start")) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_note_follows_every_answer_that_names_another_machine(
+    db, monkeypatch
+):
+    owner, _route, identity, controller, _manager, _reconciler = await _unreachable(
+        db, monkeypatch
+    )
+    writes = []
+    write = controller._set_context_if_generation
+
+    async def counted(*args, **kwargs):
+        writes.extend(key for key in args[3] if key == "last_launcher")
+        return await write(*args, **kwargs)
+
+    monkeypatch.setattr(controller, "_set_context_if_generation", counted)
+
+    async def ask(**values):
+        for key, value in values.items():
+            setattr(controller, key, value)
+        await controller.query_status(str(owner))
+        return await _note(db, owner)
+
+    first = await ask()
+    assert first == {
+        "generation": identity["generation"],
+        "vm_uid": identity["vm_uid"],
+        "vmi_uid": controller.vmi_uid,
+        "node": controller.node,
+        "unscheduled": False,
+    }
+    # The same machine again, also with an answer that cannot name its node.
+    assert await ask() == first
+    assert await ask(hides={"launcher_node"}) == first
+    # Without a machine nothing is known better.
+    assert await ask(hides=set(), vmi_present=False) == first
+    assert writes == ["last_launcher"]
+    # Another machine that waits for a node has run nothing yet.
+    another = str(uuid4())
+    assert await ask(vmi_present=True, vmi_uid=another, unscheduled=True) == first
+    # One whose node cannot be named has: the older node says nothing now.
+    unnamed = await ask(unscheduled=False, hides={"launcher_node"})
+    assert (unnamed["vmi_uid"], unnamed["node"]) == (another, None)
+    node_b = {"name": "node-b", "uid": str(uuid4())}
+    moved = await ask(hides=set(), node=node_b)
+    assert (moved["vmi_uid"], moved["node"]) == (another, node_b)
+    assert len(writes) == 3
+
+
+@pytest.mark.asyncio
+async def test_the_last_node_counts_not_the_first(db, monkeypatch):
+    """It ran on node A, was started again on node B, and was switched off."""
+    owner, _route, identity, controller, manager, reconciler = await _switched_off(
+        db, monkeypatch
+    )
+    node_a = controller.node
+    controller.vmi_present, controller.vmi_uid = True, str(uuid4())
+    controller.node = {"name": "node-b", "uid": str(uuid4())}
+    await controller.query_status(str(owner))
+    controller.vmi_present = False
+
+    await reconciler.tick()
+    assert (await _marker(db, owner))["node"] == controller.node
+
+    # A marker from before that start names the older node. It proves nothing.
+    marker = await _marker(db, owner)
+    await _set_vm(
+        db, owner, stop_without_guest={**marker, "node": node_a, "gone_at": 1000.0}
+    )
+    asked = []
+    answer = controller._query_http
+
+    async def every_node_is_ready(*args, launcher_node=None, **kwargs):
+        asked.append(launcher_node)
+        reply = await answer(*args, launcher_node=launcher_node, **kwargs)
+        return {**reply, "launcher_node_ready_for_s": 86400}
+
+    monkeypatch.setattr(controller, "_query_http", every_node_is_ready)
+    assert await manager.settle_open_deletes() == 0
+    assert (await _marker(db, owner))["node"] == controller.node
+    assert (await _marker(db, owner))["gone_at"] is None
+    assert not await _receipt(db, owner, identity)
+    assert await manager.settle_open_deletes() == 0
+    assert asked[-1] == controller.node
+
+
+@pytest.mark.asyncio
+async def test_a_launcher_seen_after_the_delete_names_the_node_that_counts(
+    db, monkeypatch
+):
+    """KubeVirt started it on node B just before the delete arrived."""
+    owner, _route, identity, controller, manager, reconciler = await _switched_off(
+        db, monkeypatch, terminating=100
+    )
+    await reconciler.tick()
+    assert (await _marker(db, owner))["node"]["name"] == "node-a"
+    node_b = {"name": "node-b", "uid": str(uuid4())}
+    answer = controller._query_http
+
+    async def still_on_b(*args, **kwargs):
+        return {**await answer(*args, **kwargs), "launcher_node": node_b}
+
+    monkeypatch.setattr(controller, "_query_http", still_on_b)
+    assert await manager.settle_open_deletes() == 0
+
+    assert (await _marker(db, owner))["node"] == node_b
+    assert not await _receipt(db, owner, identity)
+
+
+@pytest.mark.asyncio
+async def test_a_switched_off_vm_without_a_note_waits_for_a_person(
+    db, monkeypatch, caplog
+):
+    owner, _route, identity, controller, manager, reconciler = await _switched_off(
+        db, monkeypatch, seen=False
+    )
+
+    with caplog.at_level(logging.WARNING):
+        for _ in range(3):
+            await reconciler.tick()
+            assert await manager.settle_open_deletes() == 0
+
+    assert controller.deletes == []
+    named = _warnings(caplog, f"virtctl start agent-vm-{owner}")
+    assert len(named) == 1
+    assert not await _receipt(db, owner, identity)
+
+    # What the message says helps: its node is known then.
+    controller.vmi_present = True
+    await reconciler.tick()
+    assert controller.deletes == [{"purge_disk": False}]
+    assert (await _marker(db, owner))["node"] == controller.node
+
+
+@pytest.mark.asyncio
+async def test_a_marker_from_before_the_note_still_names_the_node(db, monkeypatch):
+    owner, _route, identity, controller, manager, reconciler = await _unreachable(
+        db, monkeypatch
+    )
+    controller.accepts = False
+    await reconciler.tick()
+    assert (await _marker(db, owner))["node"] == controller.node
+    await _set_vm(db, owner, last_launcher=None)
+    controller.accepts, controller.vmi_present = True, False
+
+    assert await manager.settle_open_deletes() == 0
+    assert controller.deletes == [{"purge_disk": False}]
+    assert await manager.settle_open_deletes() == 0
+    await _time_passes(db, owner, STOP_WITHOUT_GUEST_SETTLE_S)
+    assert await manager.settle_open_deletes() == 1
+    assert await _receipt(db, owner, identity)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("why", ["template", "switched_off"])
+async def test_only_a_persons_delete_takes_a_disk_the_vm_owns(
+    db, monkeypatch, caplog, why
+):
+    owner, _route, identity, controller, _manager, _reconciler = await _switched_off(
+        db, monkeypatch
+    )
+    if why == "template":
+        controller.owns_disk = True
+    else:
+        monkeypatch.setenv("VM_PERSISTENT_ROOTDISK", "false")
+    await _set_status(db, owner, "completed")
+    proven = []
+    controller.before_delete = lambda: _remember_receipt(db, owner, identity, proven)
+
+    with caplog.at_level(logging.WARNING):
+        for purge_disk in (False, True):
+            for _ in range(2):
+                outcome = await _release(controller, owner, purge_disk=purge_disk)
+                assert outcome.deleted is False
+    assert controller.deletes == [] and await _marker(db, owner) is None
+    assert len(_warnings(caplog, "its disk may go with it")) == 1
+
+    for _ in range(3):
+        outcome = await _release(
+            controller, owner, purge_disk=True, stop_without_guest=True
+        )
+        assert outcome == VMTeardownResult("retry_pending", False)
+    assert controller.deletes == []
+
+    # Seen once more: KubeVirt started it again. The wait starts anew.
+    controller.vmi_present = True
+    outcome = await _release(
+        controller, owner, purge_disk=True, stop_without_guest=True
+    )
+    assert outcome.deleted is False and controller.deletes == []
+    controller.vmi_present = False
+    await _time_passes(db, owner, STOP_WITHOUT_GUEST_SETTLE_S)
+    outcome = await _release(
+        controller, owner, purge_disk=True, stop_without_guest=True
+    )
+    assert outcome == VMTeardownResult("retry_pending", False)
+
+    await _time_passes(db, owner, STOP_WITHOUT_GUEST_SETTLE_S)
+    outcome = await _release(
+        controller, owner, purge_disk=True, stop_without_guest=True
+    )
+    assert outcome == VMTeardownResult("completed", True)
+    assert controller.deletes == [{"purge_disk": True}] and proven == [True]
+
+
+# --- a machine that failed before it ran ------------------------------------
+
+
+async def _booting(db, monkeypatch):
+    """A Job whose VM is being started. No guest has answered yet."""
+    found = await _unreachable(db, monkeypatch)
+    owner, controller = found[0], found[3]
+    await _set_status(db, owner, "created")
+    await _set_vm(
+        db,
+        owner,
+        status="provisioning",
+        ssh_host=None,
+        ssh_port=None,
+        provisioning=None,
+    )
+    controller.running = False
+    return found
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("machine", ["removed", "stuck"])
+async def test_a_machine_that_failed_before_it_ran_is_recycled(
+    db, monkeypatch, machine
+):
+    """``stuck``: its launcher has a node, but the image is not found there."""
+    owner, _route, identity, controller, _manager, _reconciler = await _booting(
+        db, monkeypatch
+    )
+    await controller.query_status(str(owner))
+    assert (await _note(db, owner))["node"] == controller.node
+    controller.vmi_present = machine == "stuck"
+
+    assert await _dispatch(db, controller, owner, 1000.0) == "retry_pending"
+    assert controller.deletes == [{"purge_disk": False}]
+    assert await _dispatch(db, controller, owner, 2000.0) == "retry_pending"
+    assert not await _receipt(db, owner, identity)
+
+    await _time_passes(db, owner, STOP_WITHOUT_GUEST_SETTLE_S)
+    assert await _dispatch(db, controller, owner, 3000.0) == "completed"
+    assert await _receipt(db, owner, identity)
+    assert controller.deletes == [{"purge_disk": False}] and controller.disk_present
+
+
+@pytest.mark.asyncio
+async def test_a_machine_that_failed_before_it_ran_can_be_purged(db, monkeypatch):
+    owner, _route, identity, controller, _manager, _reconciler = await _booting(
+        db, monkeypatch
+    )
+    await controller.query_status(str(owner))
+    controller.vmi_present = False
+    await _set_status(db, owner, "cancelled")
+
+    for _ in range(2):
+        outcome = await _release(controller, owner, purge_disk=True)
+        assert outcome == VMTeardownResult("retry_pending", False)
+    await _time_passes(db, owner, STOP_WITHOUT_GUEST_SETTLE_S)
+    outcome = await _release(controller, owner, purge_disk=True)
+
+    assert outcome == VMTeardownResult("completed", True)
+    assert controller.deletes == [{"purge_disk": False}, {"purge_disk": True}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("purge_disk", [False, True])
+@pytest.mark.parametrize("seen", [False, True])
+@pytest.mark.parametrize("machine", ["none", "unscheduled"])
+async def test_a_vm_that_never_got_a_node_is_freed_at_once(
+    db, monkeypatch, machine, seen, purge_disk
+):
+    """No machine was ever made, or its launcher never got a node."""
+    owner, _route, identity, controller, _manager, _reconciler = await _booting(
+        db, monkeypatch
+    )
+    if machine == "none":
+        controller.vmi_present = controller.ran_before = False
+    else:
+        controller.unscheduled = True
+    if seen:
+        await controller.query_status(str(owner))
+        if machine == "unscheduled":
+            phases = {"identity": {"vmi_uid": controller.vmi_uid}}
+            await _set_vm(db, owner, provisioning=phases)
+
+    outcome = await _release(controller, owner, purge_disk=purge_disk)
+
+    assert outcome == VMTeardownResult("completed", True)
+    assert await _receipt(db, owner, identity)
+    assert controller.deletes == [{"purge_disk": purge_disk}]
+    assert await _marker(db, owner) is None
+
+
+@pytest.mark.asyncio
+async def test_a_second_machine_without_a_node_does_not_hide_the_first(db, monkeypatch):
+    owner, _route, identity, controller, _manager, _reconciler = await _booting(
+        db, monkeypatch
+    )
+    await controller.query_status(str(owner))
+    controller.vmi_uid, controller.unscheduled = str(uuid4()), True
+
+    for _ in range(2):
+        outcome = await _release(controller, owner, purge_disk=False)
+        assert outcome.deleted is False
+    assert not await _receipt(db, owner, identity)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["machine", "ran_before", "node"])
+async def test_a_machine_that_starts_during_the_check_is_seen(db, monkeypatch, change):
+    """The second look asks "never started" again."""
+    owner, _route, identity, controller, _manager, _reconciler = await _booting(
+        db, monkeypatch
+    )
+    if change == "node":
+        controller.unscheduled = True
+    else:
+        controller.vmi_present = controller.ran_before = False
+    claim = db.claim_managed_repository_workspace_retirement
+
+    async def then_starts(*args, **kwargs):
+        controller.unscheduled = False
+        controller.ran_before = True
+        controller.vmi_present = change != "ran_before"
+        return await claim(*args, **kwargs)
+
+    monkeypatch.setattr(
+        db, "claim_managed_repository_workspace_retirement", then_starts
+    )
+
+    outcome = await _release(controller, owner, purge_disk=False)
+
+    assert outcome == VMTeardownResult("process_zero_unproven", False)
+    assert controller.deletes == []
+    assert not await _receipt(db, owner, identity)
+
+
+@pytest.mark.asyncio
+async def test_a_controller_that_does_not_say_whether_it_ran_proves_nothing(
+    db, monkeypatch
+):
+    owner, _route, identity, controller, _manager, _reconciler = await _booting(
+        db, monkeypatch
+    )
+    controller.vmi_present = controller.ran_before = False
+    controller.hides = {"ran_before"}
+
+    outcome = await _release(controller, owner, purge_disk=False)
+
+    assert outcome.deleted is False
+    assert not await _receipt(db, owner, identity)
+
+
+@pytest.mark.asyncio
+async def test_a_wait_that_could_not_be_reset_proves_nothing(db, monkeypatch):
+    owner, _route, identity, controller, manager, reconciler = await _switched_off(
+        db, monkeypatch
+    )
+    await reconciler.tick()
+    assert await manager.settle_open_deletes() == 0
+    controller.vm_present = True
+    controller.deletes.clear()
+    monkeypatch.setattr(
+        controller, "_write_outside_stop_marker", AsyncMock(return_value=False)
+    )
+
+    outcome = await _release(controller, owner, purge_disk=False)
+
+    assert outcome == VMTeardownResult("retry_pending", False)
+    assert controller.deletes == []
+    assert not await _receipt(db, owner, identity)
 
 
 def test_the_wait_covers_a_longer_shutdown_of_the_vm():

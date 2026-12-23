@@ -56,7 +56,7 @@ def _thread_with_vm(status):
     return {"id": "t1", "metadata": metadata}
 
 
-async def _cleanup_thread(status):
+async def _cleanup_thread(status, **kwargs):
     """Run the real cleanup for a thread whose VM sits at ``status``."""
     identity = object()
     vm_provisioner = SimpleNamespace(
@@ -85,7 +85,9 @@ async def _cleanup_thread(status):
             return_value=_allow_cleanup_store(),
         ),
     ):
-        await control_seams.archive_and_cleanup_workspace("t1", entity_type="threads")
+        await control_seams.archive_and_cleanup_workspace(
+            "t1", entity_type="threads", **kwargs
+        )
     return vm_provisioner, identity
 
 
@@ -105,7 +107,13 @@ class TestThreadVmReleasedOnTeardown:
             ssh_port=30022,
             entity_type="thread",
             purge_disk=True,
+            stop_without_guest=True,
         )
+
+    @pytest.mark.asyncio
+    async def test_only_the_permanent_delete_stops_a_silent_guest_from_outside(self):
+        provisioner, _identity = await _cleanup_thread("ready", reclaim_volume=False)
+        assert "stop_without_guest" not in provisioner.release_vm_captured.await_args[1]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -120,6 +128,7 @@ class TestThreadVmReleasedOnTeardown:
             ssh_port=30022,
             entity_type="thread",
             purge_disk=True,
+            stop_without_guest=True,
         )
 
     @pytest.mark.asyncio

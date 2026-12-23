@@ -170,7 +170,7 @@ class JobControlDependencies:
     completion_control: CompletionControlPort
     manifest_cancel: Callable[[str], Awaitable[bool]]
     prepare_pinned_mutation_target: Callable[..., Awaitable[Any | None]]
-    archive_and_cleanup_workspace: Callable[[str], Awaitable[None]]
+    archive_and_cleanup_workspace: Callable[..., Awaitable[None]]
     http_client_factory: Callable[..., Any]
     handle_scholar_completion: Callable[[dict[str, Any]], Awaitable[None]]
     maybe_wake_session: Callable[[str, str], Awaitable[None]]
@@ -463,7 +463,7 @@ class JobControlOperations:
                         )
 
             async def retire_workspace_authority() -> None:
-                await d.archive_and_cleanup_workspace(job_id)
+                await d.archive_and_cleanup_workspace(job_id, by_person=True)
                 select_vm = getattr(
                     store, "quiesce_cancelled_stateless_vm_parent", None
                 )

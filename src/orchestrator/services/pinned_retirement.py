@@ -2133,6 +2133,11 @@ class PinnedRetirementOperations:
                             entity_type="thread",
                             purge_disk=bool(retirement.get("permanent")),
                             capture_snapshot=False,
+                            **(
+                                {"stop_without_guest": True}
+                                if retirement.get("permanent")
+                                else {}
+                            ),
                             **vm_cleanup_kwargs(cleanup),
                         )
                     )
@@ -2524,6 +2529,7 @@ class PinnedRetirementOperations:
                             purge_disk=permanent,
                             entity_type="thread",
                             capture_snapshot=False,
+                            **({"stop_without_guest": True} if permanent else {}),
                             **vm_cleanup_kwargs(cleanup),
                         )
                     )
@@ -2963,6 +2969,7 @@ class PinnedRetirementOperations:
                     purge_disk=permanent,
                     entity_type="thread",
                     capture_snapshot=False,
+                    **({"stop_without_guest": True} if permanent else {}),
                     **vm_cleanup_kwargs(cleanup),
                 )
                 disposition = vm_result.disposition

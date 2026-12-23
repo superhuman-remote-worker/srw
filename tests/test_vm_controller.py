@@ -5035,7 +5035,10 @@ class TestLifecycleIdentityGeneration:
     def _launchers(*nodes):
         return types.SimpleNamespace(
             items=[
-                types.SimpleNamespace(spec=types.SimpleNamespace(node_name=node))
+                types.SimpleNamespace(
+                    metadata=types.SimpleNamespace(uid="launcher-uid"),
+                    spec=types.SimpleNamespace(node_name=node),
+                )
                 for node in nodes
             ]
         )
@@ -5076,10 +5079,129 @@ class TestLifecycleIdentityGeneration:
         assert "launcher_node" not in await status("node-a", exact_absence=True)
         assert f"agent-vm-{job_id}" in caplog.text
 
-        # The ordinary status poll does not pay for it.
+        # The ordinary status poll names it too: once the machine is gone,
+        # nothing else can.
         controller.core_api.read_node.reset_mock(side_effect=True)
+        controller.core_api.read_node.return_value = self._node()
+        polled = await status("node-a")
+        assert polled["launcher_node"] == {"name": "node-a", "uid": "node-uid-a"}
+        assert not {"vmi_absent", "launcher_absent"} & set(polled)
+        # A poll every few seconds does not fill the log.
+        caplog.clear()
+        controller.core_api.read_node.side_effect = _FakeApiException(403)
         assert "launcher_node" not in await status("node-a")
-        controller.core_api.read_node.assert_not_called()
+        assert caplog.text == ""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("exact_absence", [False, True])
+    @pytest.mark.parametrize(
+        ("phase", "nodes", "unscheduled"),
+        [
+            # KubeVirt has not made the launcher Pod yet.
+            (None, (), True),
+            ("Pending", (), True),
+            # The Pod waits for a node.
+            ("Scheduling", (None,), True),
+            ("Scheduling", (None, None), True),
+            # The Pod of a machine that had one is gone: it was forced away.
+            ("Scheduling", (), False),
+            ("Running", (), False),
+            ("Scheduling", ("node-a",), False),
+            ("Running", ("node-a", None), False),
+        ],
+    )
+    async def test_status_says_that_the_launcher_has_no_node_yet(
+        self, controller, exact_absence, phase, nodes, unscheduled
+    ):
+        job_id = SAMPLE_JOB_CONFIG["job_id"]
+
+        def read(**kwargs):
+            return {
+                "metadata": {
+                    "name": f"agent-vm-{job_id}",
+                    "uid": "admitted-vm-uid-001",
+                },
+                "spec": {},
+                "status": {"phase": phase}
+                if kwargs["plural"] == "virtualmachineinstances"
+                else {"created": True},
+            }
+
+        controller.k8s_client.get_namespaced_custom_object.side_effect = read
+        controller.core_api.list_namespaced_pod.return_value = self._launchers(*nodes)
+        controller.core_api.read_node.return_value = self._node()
+
+        status = await controller._do_status(
+            job_id, PROVISION_GENERATION, exact_absence=exact_absence
+        )
+
+        assert status.get("launcher_unscheduled", False) is unscheduled
+
+    @pytest.mark.asyncio
+    async def test_status_of_a_vm_without_its_machine(self, controller):
+        """The guest switched itself off. The VM object stays."""
+        job_id = SAMPLE_JOB_CONFIG["job_id"]
+        vm = {
+            "metadata": {"name": f"agent-vm-{job_id}", "uid": "admitted-vm-uid-001"},
+            "spec": {},
+            "status": {"runStrategy": "RerunOnFailure"},
+        }
+
+        def read(**kwargs):
+            if kwargs["plural"] == "virtualmachines":
+                return vm
+            raise _FakeApiException(404)
+
+        controller.k8s_client.get_namespaced_custom_object.side_effect = read
+        controller.core_api.read_node.return_value = self._node(
+            since=datetime.now(timezone.utc) - timedelta(seconds=400)
+        )
+
+        async def status(*nodes, **kwargs):
+            controller.core_api.list_namespaced_pod.return_value = self._launchers(
+                *nodes
+            )
+            return await controller._do_status(
+                job_id, PROVISION_GENERATION, exact_absence=True, **kwargs
+            )
+
+        asked = {"launcher_node": {"name": "node-a", "uid": "node-uid-a"}}
+        gone = await status(**asked)
+        assert gone["vmi_absent"] is True and gone["launcher_absent"] is True
+        assert gone["launcher_node_ready_for_s"] == pytest.approx(400, abs=2)
+        assert not {"launcher_node", "launcher_unscheduled"} & set(gone)
+        assert "launcher_node_ready_for_s" not in await status()
+
+        # Its launcher is still there.
+        ending = await status("node-a", **asked)
+        assert ending["vmi_absent"] is True and ending["launcher_absent"] is False
+        assert "launcher_node_ready_for_s" not in ending
+        assert ending["launcher_node"] == {"name": "node-a", "uid": "node-uid-a"}
+
+        # A list that cannot be read is not an absence.
+        controller.core_api.list_namespaced_pod.side_effect = _FakeApiException(500)
+        unread = await controller._do_status(
+            job_id, PROVISION_GENERATION, exact_absence=True
+        )
+        assert unread["launcher_absent"] is False
+
+    @pytest.mark.asyncio
+    async def test_absent_status_names_the_node_of_a_launcher_that_remains(
+        self, controller
+    ):
+        job_id = SAMPLE_JOB_CONFIG["job_id"]
+        controller.k8s_client.get_namespaced_custom_object.side_effect = (
+            _FakeApiException(404)
+        )
+        controller.core_api.list_namespaced_pod.return_value = self._launchers("node-a")
+        controller.core_api.read_node.return_value = self._node()
+
+        status = await controller._do_status(
+            job_id, PROVISION_GENERATION, exact_absence=True
+        )
+
+        assert status["launcher_absent"] is False
+        assert status["launcher_node"] == {"name": "node-a", "uid": "node-uid-a"}
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

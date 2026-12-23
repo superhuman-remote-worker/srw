@@ -399,7 +399,7 @@ async def test_delete_of_a_finished_job_asks_after_its_teardown_and_before_the_r
     store.job_workspace_delete_blocker = AsyncMock(
         side_effect=lambda *_a: events.append("ask") or "releasing"
     )
-    cleanup = AsyncMock(side_effect=lambda *_a: events.append("workspace"))
+    cleanup = AsyncMock(side_effect=lambda *_a, **_k: events.append("workspace"))
     repository = AsyncMock(return_value=True)
     operations = _controls(
         store,
@@ -415,6 +415,7 @@ async def test_delete_of_a_finished_job_asks_after_its_teardown_and_before_the_r
     assert raised.value.status_code == 503
     assert raised.value.detail["code"] == "job_workspace_releasing"
     assert events == ["workspace", "ask"]
+    cleanup.assert_awaited_once_with(_JOB_ID, by_person=True)
     repository.assert_not_awaited()
     store.delete_job.assert_not_awaited()
 
@@ -473,7 +474,7 @@ async def test_delete_completes_the_job_workspace_history_after_its_teardown_and
     store.job_workspace_delete_blocker = AsyncMock(
         side_effect=lambda *_a: events.append("ask") or None
     )
-    cleanup = AsyncMock(side_effect=lambda *_a: events.append("workspace"))
+    cleanup = AsyncMock(side_effect=lambda *_a, **_k: events.append("workspace"))
     history = AsyncMock(side_effect=lambda *_a: events.append("history") or True)
     operations = _controls(
         store,

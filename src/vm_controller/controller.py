@@ -3425,9 +3425,11 @@ class VMController:
     ) -> dict:
         """Query KubeVirt for a VM's current status.
 
-        ``exact_absence`` also names the node of a VM that is there, and says
-        whether its disk outlives it. A caller that deletes the VM sends that
-        ``launcher_node`` back later, to learn for how long the node has been in
+        Every answer about a VM with a machine names the node of its launcher,
+        because nothing names it any more once the machine is gone.
+        ``exact_absence`` also says whether the machine is gone and whether the
+        disk outlives the VM. A caller that needs the machine stopped sends the
+        ``launcher_node`` back, to learn for how long that node has been in
         contact since.
         """
         from kubernetes.client.exceptions import ApiException
@@ -3498,7 +3500,6 @@ class VMController:
             # exact-absence probe must not promote a VM 404 to compute-stop
             # evidence while either same-name runtime object remains.
             vmi_absent = False
-            launcher_absent = False
             try:
                 await asyncio.to_thread(
                     self.k8s_client.get_namespaced_custom_object,
@@ -3511,17 +3512,8 @@ class VMController:
             except ApiException as vmi_error:
                 if vmi_error.status == 404:
                     vmi_absent = True
-            if self.core_api is not None:
-                try:
-                    pods = await asyncio.to_thread(
-                        self.core_api.list_namespaced_pod,
-                        namespace=VM_NAMESPACE,
-                        label_selector=f"vm.kubevirt.io/name={vm_name}",
-                    )
-                    items = getattr(pods, "items", None)
-                    launcher_absent = isinstance(items, list) and not items
-                except Exception:
-                    launcher_absent = False
+            launcher = await self._launcher(vm_name)
+            launcher_absent = launcher.get("launcher_absent") is True
             retained_rootdisk = None
             if (
                 workspace_storage is None
@@ -3546,6 +3538,7 @@ class VMController:
                 "vmi_absent": vmi_absent,
                 "launcher_absent": launcher_absent,
                 "runtime_absence_known": vmi_absent and launcher_absent,
+                **{k: v for k, v in launcher.items() if k == "launcher_node"},
                 **(
                     {
                         "launcher_node_ready_for_s": await self._node_ready_for_s(
@@ -3644,7 +3637,25 @@ class VMController:
         result["credential_runtime_started"] = bool(
             status.get("created") is True or vmi_observed
         )
+        if vmi_observed or exact_absence:
+            launcher = await self._launcher(vm_name, warn=exact_absence)
+            launcher_absent = launcher.pop("launcher_absent", False)
+            if (
+                vmi_observed
+                and launcher_absent
+                and result["vmi_phase"] in {None, "", "Pending"}
+            ):
+                # KubeVirt has not made the launcher Pod of this machine yet: it
+                # leaves these phases when the Pod exists, and never goes back.
+                launcher["launcher_unscheduled"] = True
+            result.update(launcher)
         if exact_absence:
+            result["vmi_absent"] = not vmi_observed
+            result["launcher_absent"] = launcher_absent
+            if launcher_node is not None and not vmi_observed and launcher_absent:
+                result["launcher_node_ready_for_s"] = await self._node_ready_for_s(
+                    launcher_node
+                )
             rootdisk_known, rootdisk_pvc_uid = await self._rootdisk_pvc_probe(
                 rootdisk,
                 owner_id=rootdisk_owner,
@@ -3661,11 +3672,10 @@ class VMController:
             result["rootdisk_outlives_vm"] = isinstance(spec, Mapping) and not spec.get(
                 "dataVolumeTemplates"
             )
-            node = await self._launcher_node(vm_name)
-            if node is not None:
-                result["launcher_node"] = node
+            # Without a machine: what the VM would give one.
+            machine = vmi if vmi_observed else _object_value(spec, "template", {})
             grace = _object_value(
-                _object_value(vmi, "spec", {}), "terminationGracePeriodSeconds"
+                _object_value(machine, "spec", {}), "terminationGracePeriodSeconds"
             )
             if type(grace) is int and grace > 0:
                 result["shutdown_grace_s"] = grace
@@ -3767,31 +3777,45 @@ class VMController:
                 result["retention_preflight"] = proof
         return result
 
-    async def _launcher_node(self, vm_name: str) -> dict[str, str] | None:
-        """The one node that has this VM's launcher Pod, or None if unclear."""
+    async def _launcher(self, vm_name: str, *, warn: bool = True) -> dict:
+        """What the launcher Pods of this VM say. Empty when that is unclear.
+
+        ``launcher_absent``: there is none. ``launcher_unscheduled``: none has a
+        node, so nothing of this VM runs. ``launcher_node``: the one node that
+        has them, also of a launcher whose guest does not run (yet).
+        """
         if self.core_api is None:
-            return None
+            return {}
         try:
             pods = await asyncio.to_thread(
                 self.core_api.list_namespaced_pod,
                 namespace=VM_NAMESPACE,
                 label_selector=f"vm.kubevirt.io/name={vm_name}",
             )
+            if not isinstance(pods.items, list):
+                return {}
+            if not pods.items:
+                return {"launcher_absent": True}
             names = {
-                _object_value(_object_value(pod, "spec", {}), "node_name")
+                _object_value(_object_value(pod, "spec", {}), "node_name") or None
                 for pod in pods.items
             }
-            if len(names) != 1:
-                return None
-            name = _safe_uid(names.pop())
+            if names == {None}:
+                return {"launcher_unscheduled": True}
+            name = _safe_uid(names.pop()) if len(names) == 1 else None
             if name is None:
-                return None
+                return {}
             node = await asyncio.to_thread(self.core_api.read_node, name=name)
         except Exception as exc:
-            log.warning("The node of %s could not be read: %s", vm_name, exc)
-            return None
+            log.log(
+                logging.WARNING if warn else logging.DEBUG,
+                "The node of %s could not be read: %s",
+                vm_name,
+                exc,
+            )
+            return {}
         uid = _safe_uid(_metadata_value(node, "uid"))
-        return {"name": name, "uid": uid} if uid is not None else None
+        return {"launcher_node": {"name": name, "uid": uid}} if uid is not None else {}
 
     async def _node_ready_for_s(self, launcher_node: Mapping[str, object]) -> int:
         """Seconds that exactly this node has been Ready without a break.

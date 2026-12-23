@@ -3338,6 +3338,7 @@ async def archive_and_cleanup_workspace(
     entity_type: str = "jobs",
     *,
     reclaim_volume: bool = True,
+    by_person: bool = False,
     dependencies: ThreadRetirementDependencies,
 ) -> list[str]:
     """Retire workspace compute under its admitted storage policy.
@@ -3360,6 +3361,9 @@ async def archive_and_cleanup_workspace(
             destroy a workspace the user can still reopen. Only a genuine
             permanent delete passes True. Job storage policy is selected from
             its cleanup authority, including typed VM Cancel retention.
+        by_person: Jobs only — a person deletes the Job for good. A VM whose
+            guest does not answer is then stopped from outside. For threads
+            ``reclaim_volume`` says the same.
 
     Returns:
         List of action descriptions for logging.
@@ -3448,6 +3452,7 @@ async def archive_and_cleanup_workspace(
                         ssh_port=vm_ctx.get("ssh_port"),
                         entity_type="thread",
                         purge_disk=True,
+                        **({"stop_without_guest": True} if reclaim_volume else {}),
                         **vm_cleanup_kwargs(cleanup),
                     )
                     disposition = outcome.disposition
@@ -3652,6 +3657,7 @@ async def archive_and_cleanup_workspace(
                         **(
                             {"capture_snapshot": False} if retaining is not None else {}
                         ),
+                        **({"stop_without_guest": True} if by_person else {}),
                         **vm_cleanup_kwargs(cleanup),
                     )
                     disposition = outcome.disposition
@@ -4118,11 +4124,13 @@ class ThreadRetirementOperations:
         entity_type: str = "jobs",
         *,
         reclaim_volume: bool = True,
+        by_person: bool = False,
     ) -> list[str]:
         return await archive_and_cleanup_workspace(
             entity_id,
             entity_type,
             reclaim_volume=reclaim_volume,
+            by_person=by_person,
             dependencies=self.dependencies,
         )
 
