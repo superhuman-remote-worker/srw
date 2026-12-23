@@ -1,6 +1,6 @@
 """Durable VM workspace recovery contracts against PostgreSQL.
 
-The image is ``VM_RECOVERY_TEST_PG_IMAGE`` (default ``postgres:15``).
+Runs on both majors the app database uses (``tests/_pg_majors.py``).
 """
 
 from __future__ import annotations
@@ -43,6 +43,7 @@ from shared.workspace_recovery import (
     WorkspaceRecoveryDisposition,
     workspace_recovery_enabled,
 )
+from tests._pg_majors import PG_IMAGES
 
 SCHEMA_FILE = (
     Path(__file__).resolve().parents[1]
@@ -98,8 +99,11 @@ def test_workspace_recovery_feature_flag_defaults_off(
     assert not workspace_recovery_enabled()
 
 
-@pytest.fixture(scope="module")
-def pg_dsn():
+@pytest.fixture(
+    scope="module",
+    params=("dsn",) if os.getenv("VM_RECOVERY_TEST_DSN") else PG_IMAGES,
+)
+def pg_dsn(request):
     dsn = os.getenv("VM_RECOVERY_TEST_DSN")
     if dsn:
         if "test" not in urlsplit(dsn).path.rsplit("/", 1)[-1].lower():
@@ -107,8 +111,7 @@ def pg_dsn():
         yield dsn
         return
     try:
-        image = os.getenv("VM_RECOVERY_TEST_PG_IMAGE", "postgres:15")
-        with PostgresContainer(image) as postgres:
+        with PostgresContainer(request.param) as postgres:
             yield postgres.get_connection_url().replace(
                 "postgresql+psycopg2", "postgresql"
             )

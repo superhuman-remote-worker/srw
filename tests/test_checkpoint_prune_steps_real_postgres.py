@@ -1,8 +1,7 @@
 """Bounded checkpoint prune steps, and the retention pass and end-of-job
 prune that run them, against PostgreSQL and LangGraph's own tables.
 
-Runs on ``postgres:15`` by default and on 16 with
-``VM_RECOVERY_TEST_PG_IMAGE=postgres:16`` (the fixtures' image switch).
+Runs on both majors the app database uses (``tests/_pg_majors.py``).
 """
 
 from __future__ import annotations
@@ -36,6 +35,7 @@ from orchestrator.database.postgres import (
 )
 from orchestrator.services.vm_workspace_recovery_store import VMWorkspaceRecoveryStore
 from tests import test_vm_workspace_recovery_real_postgres as recovery
+from tests._pg_majors import pg_dsn_on_both_majors
 from tests.test_vm_workspace_recovery_real_postgres import (
     admission_kwargs,
     checkpoint_cleanup_admissions,
@@ -46,7 +46,7 @@ from tests.test_vm_workspace_recovery_real_postgres import (
     prepare_checkpoint_rows,
 )
 
-pg_dsn = recovery.pg_dsn
+pg_dsn = pg_dsn_on_both_majors
 _schema_applied = recovery._schema_applied
 app_pg = recovery.app_pg
 

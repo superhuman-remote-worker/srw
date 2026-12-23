@@ -18,6 +18,8 @@ pytest.importorskip("testcontainers.postgres")
 
 from testcontainers.postgres import PostgresContainer  # noqa: E402
 
+from tests._pg_majors import PG_IMAGES  # noqa: E402
+
 _PINNED = """
 import asyncio, sys
 from agent.agent import UniversalAgent
@@ -48,9 +50,9 @@ asyncio.run(main())
 """
 
 
-@pytest.fixture(scope="module")
-def server():
-    container = PostgresContainer("postgres:15")
+@pytest.fixture(scope="module", params=PG_IMAGES)
+def server(request):
+    container = PostgresContainer(request.param)
     try:
         container.start()
     except Exception as exc:

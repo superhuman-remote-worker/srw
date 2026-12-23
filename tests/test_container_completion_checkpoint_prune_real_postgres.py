@@ -39,6 +39,7 @@ from orchestrator.services.vm_workspace_recovery_store import (
 )
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 from tests import test_non_pinned_workspace_lifecycle_real_postgres as lifecycle
+from tests._pg_majors import pg_dsn_on_both_majors
 from tests.test_job_terminal_vm_cleanup import controls
 from tests.test_vm_workspace_recovery_real_postgres import (
     checkpoint_row_counts,
@@ -52,7 +53,7 @@ from tests.test_workspace_cleanup_retry_real_postgres import (
     _lingering_claim_provisioner,
 )
 
-pg_dsn = lifecycle.pg_dsn
+pg_dsn = pg_dsn_on_both_majors
 db = lifecycle.db
 
 
