@@ -2513,7 +2513,7 @@ async def test_a_session_without_a_cloud_folder_is_not_asked_for_uploads() -> No
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ("no_answer", "no_endpoint"))
-async def test_a_workspace_that_cannot_be_asked_has_uploads_pending(failure) -> None:
+async def test_a_workspace_that_cannot_be_asked_gives_no_answer(failure) -> None:
     from orchestrator.services import stateless_session_retirement as retirement_service
 
     thread = _unacknowledged_retiring_thread(permanent=False)
@@ -2521,8 +2521,11 @@ async def test_a_workspace_that_cannot_be_asked_has_uploads_pending(failure) -> 
         thread["metadata"]["workspace_container"]["pod_ip"] = None
     backend = MagicMock()
     backend.resolve_home_path.side_effect = OSError("no route")
-    with patch.object(retirement_service, "_workspace_backend", return_value=backend):
-        assert not await retirement_service.workspace_uploads_are_done(
+    with (
+        patch.object(retirement_service, "_workspace_backend", return_value=backend),
+        pytest.raises(retirement_service.UploadsUnanswered),
+    ):
+        await retirement_service.workspace_uploads_are_done(
             thread,
             terminal_token=8,
             cloud_mount_cfg={"driver": "rclone", "mounts": []},

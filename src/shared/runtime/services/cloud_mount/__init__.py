@@ -49,6 +49,85 @@ _UNPLANNED_DRAIN_ROUNDS_TERMINAL = 60
 #: And how long at most for all of them together. A round lasts up to 10 s when
 #: a control address does not answer; End's script is killed after 300 s.
 _UNPLANNED_DRAIN_SECONDS = 240
+#: The same for one folder of the set at End, whose script is killed after the
+#: second number of seconds: the wait must end in time to say why End refuses.
+_TERMINAL_DRAIN_SECONDS = 45
+_TERMINAL_UNMOUNT_TIMEOUT_SECONDS = 90
+#: What a script prints for a folder whose files it kept: how many, and the
+#: name of its state directory.
+_UNSENT_KEPT = "__SRW_UNSENT_KEPT__"
+_UNSENT_KEPT_LINE = re.compile(rf"^{_UNSENT_KEPT} (\d+) (\S+)$", re.MULTILINE)
+#: Reduces the cache directory of a stopped rclone to the files it had not
+#: uploaded. For each file ``vfs/<remote>/<path>`` rclone (1.75.2) keeps a JSON
+#: record ``vfsMeta/<remote>/<path>``, whose ``Dirty`` is true from the first
+#: write until the upload is through. Only a record that says false lets a file
+#: go. The file goes before its record, so a cut leaves no file without one.
+_REDUCE_CACHE_PY = """
+import json, os, sys
+data, records = (os.path.join(sys.argv[1], name) for name in ("vfs", "vfsMeta"))
+def uploaded(record):
+    try:
+        with open(record, "rb") as stream:
+            return json.load(stream)["Dirty"] is False
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+for folder, _, names in os.walk(data):
+    for name in names:
+        path = os.path.join(folder, name)
+        record = os.path.join(records, os.path.relpath(path, data))
+        if uploaded(record):
+            os.unlink(path)
+            os.unlink(record)
+for tree in (data, records):
+    for folder, _, names in os.walk(tree, topdown=False):
+        for name in names if tree is records else ():
+            path = os.path.join(folder, name)
+            if not os.path.lexists(os.path.join(data, os.path.relpath(path, records))):
+                os.unlink(path)
+        try:
+            os.rmdir(folder)
+        except OSError:
+            pass
+"""
+#: How a script removes the state directory of a folder whose rclone and mount
+#: are gone. Files that were never uploaded stay, with their records, and wait
+#: there for the folder to be mounted again; everything else goes, the rest of
+#: the read cache and rclone.conf with its credential included. For ``sh`` too.
+REMOVE_STATE_DIR_SHELL = f"""_srw_remove_state_dir() {{
+  # $1: the state directory; $2: its name.
+  if [ -d "$1/vfs-cache/vfs" ]; then
+    # Whatever this cannot read or decide stays, and counts as not uploaded.
+    timeout 60 python3 -c {shlex.quote(_REDUCE_CACHE_PY)} "$1/vfs-cache" >/dev/null 2>&1 || true
+  fi
+  _srw_unsent=$(find "$1/vfs-cache/vfs" -type f 2>/dev/null | wc -l)
+  if [ "$_srw_unsent" -eq 0 ]; then
+    rm -rf -- "$1"
+    return
+  fi
+  # A directory that an earlier pass kept holds nothing else: said once.
+  if find "$1" -mindepth 1 -maxdepth 1 ! -name vfs-cache -print -quit | grep -q .; then
+    echo "{_UNSENT_KEPT} $_srw_unsent $2"
+    find "$1" -mindepth 1 -maxdepth 1 ! -name vfs-cache -exec rm -rf -- {{}} +
+  fi
+}}
+"""
+
+
+def warn_of_kept_files(thread_id: str, output: str) -> None:
+    """One WARNING for each folder whose unsent files the script that printed
+    ``output`` kept (:data:`REMOVE_STATE_DIR_SHELL`)."""
+    for count, name in _UNSENT_KEPT_LINE.findall(str(output)):
+        logger.warning(
+            'Session %s: %s file(s) of the cloud folder "%s" were never '
+            "uploaded, and its client is gone. They stay in the home folder "
+            "and are uploaded when the same folder is attached again under "
+            "this name; a permanent Delete removes them",
+            thread_id,
+            count,
+            name[:100],
+        )
+
+
 _TERMINAL_DRAIN_STATUS_PY = (
     "import json,sys; c=json.loads(sys.argv[1]); v=json.loads(sys.argv[2]); "
     'd=v.get("diskCache") if isinstance(v,dict) else None; '
@@ -776,7 +855,9 @@ echo "{_OK}"
         A folder of the set that still uploads always refuses
         (:class:`RcloneUploadsPending`). With ``require_uploads`` a folder
         that left the set or changed refuses too; without it, that folder is
-        stopped after its drain rounds, uploaded or not.
+        stopped after its drain rounds, uploaded or not. A folder whose rclone
+        is dead never refuses: nothing would upload its files, and they stay
+        in the home folder.
         """
 
         if self.cloud_cfg.get("driver") != "rclone":
@@ -811,7 +892,7 @@ echo "{_OK}"
                 self._run_terminal_remote_script(
                     f"terminal_unmount_{state.remote_name}.sh",
                     self._terminal_unmount_script(state, drain=drain),
-                    timeout=90,
+                    timeout=_TERMINAL_UNMOUNT_TIMEOUT_SECONDS,
                 )
             self._run_terminal_remote_script(
                 "terminal_verify_rclone_zero.sh",
@@ -824,18 +905,23 @@ echo "{_OK}"
 
     async def uploads_are_done(self) -> bool:
         """Whether every resident of this thread's workspace, of the set or
-        not, says that it has nothing left to upload.
+        not, says that it has nothing left to upload. A folder whose rclone
+        is dead is not waited for: its files stay in the home folder.
 
         Read-only: nothing is stopped, unmounted, removed or written, and no
         claim on the workspace is needed. A resident that uploads, does not
-        answer or has no control address makes this False at once, and so
-        does a workspace whose answer is cut off."""
+        answer or has no control address makes this False at once. A workspace
+        whose answer is cut off has not answered: ``RcloneMountError``."""
         output = await asyncio.to_thread(
             self.workspace_backend.exec_command,
             f"bash -c {shlex.quote(self._upload_question_script())}",
             timeout=60,
         )
-        return _OK in output and _UPLOADS_PENDING not in output
+        if _UPLOADS_PENDING in output:
+            return False
+        if _OK not in output:
+            raise RcloneMountError("the workspace's answer was cut off")
+        return True
 
     def _upload_question_script(self) -> str:
         base = self.workspace_backend.resolve_home_path(
@@ -860,6 +946,7 @@ echo "{_OK}"
         ``planned`` does not name: its rclone process (given a short while
         to upload what it holds), its mount, its link under workspace/cloud
         and its state directory, rclone.conf with its credential included.
+        Only files it did not get to upload stay there.
         A folder detached, revoked or renamed since an earlier claim mounted
         it is then gone from the workspace, not left running beside the set.
 
@@ -888,6 +975,7 @@ echo "{_OK}"
                 exc_info=True,
             )
             return False
+        warn_of_kept_files(self.thread_id, output)
         if _OK not in output:
             logger.warning(
                 "rclone residents outside the planned set were not retired: "
@@ -920,7 +1008,14 @@ echo "{_OK}"
         that did not report so (busy, no answer, no control address) is left
         as it is, process, mount and files, and reported as an upload that is
         pending. The directory is removed only once no process and no mount
-        of it is left; one that stays is reported (exit 85) and retried."""
+        of it is left; one that stays is reported (exit 85) and retried.
+
+        In every case, files the folder's rclone had not uploaded when it was
+        stopped, or when it died with its Pod, stay in the directory
+        (``REMOVE_STATE_DIR_SHELL``): only an upload or a permanent Delete
+        gets rid of them. Such a directory has no process, no mount, no
+        identity and no credential; it refuses nothing, and a claim that
+        mounts the folder again starts its rclone on it."""
         base = self.workspace_backend.resolve_home_path(
             f".cache/srw/rclone/{self.thread_id}"
         )
@@ -955,7 +1050,7 @@ _srw_keep() {{
   case " $keep_specs " in *" $1=$_srw_spec "*) return 0 ;; esac
   return 1
 }}
-{_RESIDENT_SHELL}_srw_target_of() {{
+{_RESIDENT_SHELL}{REMOVE_STATE_DIR_SHELL}_srw_target_of() {{
   # rclone ... mount <remote:root> <target> ...
   printf '%s\\n' "$1" | awk 'seen == 2 {{ print; exit }} seen == 1 {{ seen = 2; next }} $0 == "mount" {{ seen = 1 }}'
 }}
@@ -1051,7 +1146,7 @@ EOF
 $_srw_targets
 /cloud/$2
 EOF
-  rm -rf -- "$_srw_dir"
+  _srw_remove_state_dir "$_srw_dir" "$2"
 }}
 _srw_failed=
 for _srw_entry in "$base"/*/; do
@@ -1973,7 +2068,9 @@ if [ -e "/proc/$_srw_pid" ]; then
   _srw_pid_matches || exit 85
   if [ "$drain" = yes ]; then
     _srw_drained=
+    SECONDS=0
     for _srw_i in $(seq 1 60); do
+      [ "$SECONDS" -lt {int(_TERMINAL_DRAIN_SECONDS)} ] || break
       if _srw_core=$(timeout 5 rclone rc --rc-addr "$expected_rc" --rc-user {shlex.quote(state.rc_user)} --rc-pass "$_srw_pass" core/stats 2>/dev/null) &&
          _srw_vfs=$(timeout 5 rclone rc --rc-addr "$expected_rc" --rc-user {shlex.quote(state.rc_user)} --rc-pass "$_srw_pass" vfs/stats 2>/dev/null) &&
          python3 -c {shlex.quote(_TERMINAL_DRAIN_STATUS_PY)} "$_srw_core" "$_srw_vfs" 2>/dev/null; then
@@ -2240,6 +2337,7 @@ echo "{_OK}"
             timeout=outer_timeout,
             operation=f"terminal rclone cleanup {name}",
         )
+        warn_of_kept_files(self.thread_id, output)
         if _UPLOADS_PENDING in output:
             raise RcloneUploadsPending(
                 f"{name}: a cloud folder did not confirm its uploads"

@@ -428,9 +428,10 @@ async def test_stateless_end_flushes_sidecar_folders_and_proves_no_workspace_rcl
     [
         (None, True),
         ({"state": "incomplete", "pending": 4}, False),
-        ({"state": "incomplete", "pending": -1}, False),
-        # Still at it when the question's time is over.
-        ({"state": "draining"}, False),
+        # Neither yes nor no: it does not know, or is still at it when the
+        # question's time is over.
+        ({"state": "incomplete", "pending": -1}, None),
+        ({"state": "draining"}, None),
     ],
 )
 async def test_an_idle_release_asks_the_sidecars_for_their_uploads(
@@ -446,12 +447,14 @@ async def test_an_idle_release_asks_the_sidecars_for_their_uploads(
     workspace.drain_answer = answer
     workspace.retire = MagicMock()
     with patch.object(retirement, "_workspace_backend", return_value=workspace):
-        assert (
-            await retirement.workspace_uploads_are_done(
-                _terminal_thread(), terminal_token=9, cloud_mount_cfg=_cfg("project")
-            )
-            is done
+        question = retirement.workspace_uploads_are_done(
+            _terminal_thread(), terminal_token=9, cloud_mount_cfg=_cfg("project")
         )
+        if done is None:
+            with pytest.raises(retirement.UploadsUnanswered):
+                await question
+        else:
+            assert await question is done
     # Before the point of no return nothing runs under the terminal token.
     assert workspace.terminal == []
     assert any("/srw/cloud-control/drain" in c for c in workspace.commands)
@@ -860,6 +863,48 @@ def test_a_protected_sidecar_shape_needs_the_marker():
         )
         == "off"
     )
+
+
+@pytest.mark.parametrize("shell", ("sh", "bash"))
+def test_the_stale_rclone_cleanup_keeps_only_files_that_were_never_uploaded(
+    tmp_path, shell
+):
+    """A Session from before the sidecars, restored onto such a Pod."""
+    import os
+    import subprocess
+
+    from orchestrator.services import stateless_session_retirement as retirement
+    from tests.cloud_mount import test_rclone_unsent_files as unsent
+
+    thread = "33333333-3333-4333-8333-333333333333"
+    base = tmp_path / ".cache/srw/rclone" / thread
+    for name in ("docs", "read"):
+        (base / name).mkdir(parents=True)
+        (base / name / "resident.identity").write_text("old\n")
+        (base / name / "rclone.conf").write_text("[m0]\npass = obscured\n")
+    (base / "scripts/nonce").mkdir(parents=True)
+    unsent.cached(base / "docs", "draft.odt", dirty=True)
+    unsent.cached(base / "docs", "read.pdf", dirty=False)
+    unsent.cached(base / "read", "read.pdf", dirty=False)
+    script = retirement._sidecar_stale_rclone_cleanup_command(thread)
+
+    def clean_up():
+        done = subprocess.run(
+            [shell, "-c", script],
+            env={**os.environ, "HOME": str(tmp_path)},
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert done.returncode == 0, done.stderr
+        assert retirement.SIDECAR_RCLONE_ZERO_MARKER in done.stdout
+        assert unsent.tree(base / "docs") == unsent.both("draft.odt")
+        assert [path.name for path in base.iterdir()] == ["docs"]
+        return "__SRW_UNSENT_KEPT__ 1 docs" in done.stdout
+
+    assert clean_up() is True
+    # Kept already: said once.
+    assert clean_up() is False
 
 
 def test_the_stale_rclone_cleanup_removes_the_directory_and_refuses_a_live_rclone(

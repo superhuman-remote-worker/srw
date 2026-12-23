@@ -18,6 +18,7 @@ import asyncio
 import json
 import logging
 import shlex
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
@@ -44,10 +45,22 @@ RESIDENT_RETIREMENT_ACK_KEY = "_stateless_resident_retirement_ack"
 #: How long an idle release waits for a Pod's sidecars to say that nothing is
 #: left to upload. Idle ones answer within two or three seconds.
 UPLOAD_QUESTION_SECONDS = 10.0
+#: How long the whole question may take, from reading the Session's folders to
+#: the workspace's answer; and how long closing its connection may.
+UPLOAD_QUESTION_LIMIT_SECONDS = 60.0
+UPLOAD_QUESTION_CLOSE_SECONDS = 2.0
+#: Why an idle release gives itself back over uploads: a cloud folder has not
+#: confirmed that its files are uploaded, or nobody could be asked.
+UPLOADS_PENDING = "uploads_pending"
+UPLOADS_UNANSWERED = "uploads_unanswered"
 
 
 class ShellRetirementUnavailable(RuntimeError):
     """The exact authoritative workspace cannot acknowledge retirement."""
+
+
+class UploadsUnanswered(RuntimeError):
+    """The workspace did not say whether its cloud folders are uploaded."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -324,10 +337,15 @@ def _sidecar_stale_rclone_cleanup_command(thread_id: str) -> str:
     a Pod, still has them in its persistent home; the resident zero proof
     reads one as a live rclone and End would answer 503 forever. Nothing in
     a sidecar Pod's workspace starts an rclone (an unprotected one has no
-    /dev/fuse), so a process of the thread is a refusal, never removed."""
+    /dev/fuse), so a process of the thread is a refusal, never removed.
+    Files that session's rclone never uploaded stay, as at every other pass
+    that retires a folder (``REMOVE_STATE_DIR_SHELL``)."""
+
+    from shared.runtime.services.cloud_mount import REMOVE_STATE_DIR_SHELL
 
     thread = shlex.quote(str(UUID(str(thread_id))))
     return f"""set -eu
+{REMOVE_STATE_DIR_SHELL}
 _srw_thread={thread}
 _srw_rclone_base="$HOME/.cache/srw/rclone/$_srw_thread"
 for _srw_cmdline in /proc/[0-9]*/cmdline; do
@@ -343,8 +361,16 @@ for _srw_cmdline in /proc/[0-9]*/cmdline; do
   if printf '%s\n' "$_srw_args" | grep -F -- "$_srw_rclone_base/" >/dev/null; then exit 85; fi
 done
 # Proven unused: the whole directory goes, its identities and the old
-# rclone.conf with the obscured password included.
-rm -rf -- "$_srw_rclone_base"
+# rclone.conf with the obscured password included. Only files that were never
+# uploaded stay in the home folder.
+for _srw_entry in "$_srw_rclone_base"/*/; do
+  [ -d "$_srw_entry" ] || continue
+  _srw_entry=${{_srw_entry%/}}
+  _srw_remove_state_dir "$_srw_entry" "${{_srw_entry##*/}}"
+done
+if ! find "$_srw_rclone_base" -path '*/vfs-cache/vfs/*' -type f -print -quit 2>/dev/null | grep -q .; then
+  rm -rf -- "$_srw_rclone_base"
+fi
 echo '{SIDECAR_RCLONE_ZERO_MARKER}'
 """
 
@@ -420,8 +446,8 @@ async def workspace_uploads_are_done(
     unmounts and removes nothing and leaves the shell's record alone, so a
     release that is given back leaves the Session as it was; a Pod's sidecars
     are asked for a flush, which their rclones do by themselves anyway. A
-    workspace that does not answer counts as not done. Without a cloud folder
-    nothing is asked."""
+    workspace that does not answer raises :class:`UploadsUnanswered`. Without
+    a cloud folder nothing is asked."""
 
     from shared.runtime.services.cloud_mount import RcloneMountManager
     from shared.runtime.services.cloud_mount.sidecar import SidecarMountWatcher
@@ -440,24 +466,67 @@ async def workspace_uploads_are_done(
             workspace_root="/home/agent-host/workspace",
         )
         if cloud_mount_cfg.get("delivery") == "sidecar":
-            done, _pending = await asyncio.to_thread(
+            done, pending = await asyncio.to_thread(
                 SidecarMountWatcher(**options).request_drain, UPLOAD_QUESTION_SECONDS
             )
+            if not done and pending < 0:
+                raise UploadsUnanswered("a sidecar does not know its uploads")
             return done
         return await RcloneMountManager(**options).uploads_are_done()
+    except UploadsUnanswered:
+        raise
     except Exception as exc:
-        logger.info(
-            "Session %s could not be asked for its uploads: %s",
-            thread.get("id"),
-            type(exc).__name__,
-        )
-        return False
+        raise UploadsUnanswered(type(exc).__name__) from exc
     finally:
         if backend is not None:
+            # Closing waits for a command that still runs: not for long. The
+            # thread that closes goes on by itself.
             try:
-                await asyncio.to_thread(backend.retire)
+                async with asyncio.timeout(UPLOAD_QUESTION_CLOSE_SECONDS):
+                    await asyncio.to_thread(backend.retire)
             except Exception:
                 pass
+
+
+async def workspace_uploads_refusal(
+    thread: dict[str, Any],
+    *,
+    terminal_token: int,
+    cloud_mount: Callable[[], Awaitable[dict[str, Any] | None]],
+) -> str | None:
+    """Why an idle release may not stop this workspace yet: a cloud folder has
+    files to upload (:data:`UPLOADS_PENDING`), or it could not be learned
+    (:data:`UPLOADS_UNANSWERED`), whatever failed on the way and whatever took
+    longer than :data:`UPLOAD_QUESTION_LIMIT_SECONDS` in all. None when it may.
+
+    ``cloud_mount`` builds the workspace's cloud-folder payload. A Session
+    whose workspace was last given no folder, or that gets no payload now, is
+    asked too when a delivery is on record: the client of an earlier folder
+    may still run."""
+
+    from orchestrator.services.agent_cloud_mounts import recorded_delivery
+    from orchestrator.services.stateless_workspace_gate import thread_metadata_object
+
+    try:
+        async with asyncio.timeout(UPLOAD_QUESTION_LIMIT_SECONDS):
+            payload = await cloud_mount()
+            if (
+                not payload
+                and recorded_delivery(thread_metadata_object(thread)) is not None
+            ):
+                payload = {"driver": "rclone", "mounts": []}
+            done = await workspace_uploads_are_done(
+                thread, terminal_token=terminal_token, cloud_mount_cfg=payload
+            )
+    except Exception as exc:
+        logger.info(
+            "Session %s could not be asked for its uploads: %s: %s",
+            thread.get("id"),
+            type(exc).__name__,
+            str(exc)[:200],
+        )
+        return UPLOADS_UNANSWERED
+    return None if done else UPLOADS_PENDING
 
 
 async def retire_stateless_workspace_residents(
@@ -473,7 +542,10 @@ async def retire_stateless_workspace_residents(
     have uploaded its files too, or this refuses with ``RcloneUploadsPending``
     as the cause."""
 
-    from shared.runtime.services.cloud_mount import RcloneMountManager
+    from shared.runtime.services.cloud_mount import (
+        RcloneMountManager,
+        warn_of_kept_files,
+    )
     from shared.runtime.services.cloud_mount.sidecar import SidecarMountWatcher
     from shared.runtime.services.cloud_overlay import OverlayMountManager
 
@@ -527,6 +599,7 @@ async def retire_stateless_workspace_residents(
                 30,
                 operation="stale in-workspace rclone state cleanup",
             )
+            warn_of_kept_files(authority.thread_id, str(cleared or ""))
             if SIDECAR_RCLONE_ZERO_MARKER not in str(cleared or ""):
                 raise ShellRetirementUnavailable(
                     "stale in-workspace rclone state was not cleared"
@@ -664,10 +737,14 @@ __all__ = [
     "ResidentRetirementProof",
     "ShellRetirementAuthority",
     "ShellRetirementUnavailable",
+    "UPLOADS_PENDING",
+    "UPLOADS_UNANSWERED",
+    "UploadsUnanswered",
     "resolve_shell_retirement_authority",
     "retire_stateless_session_shell",
     "retire_stateless_workspace_residents",
     "shell_retirement_ack_matches",
     "verify_stateless_workspace_residents_retired",
     "workspace_uploads_are_done",
+    "workspace_uploads_refusal",
 ]
