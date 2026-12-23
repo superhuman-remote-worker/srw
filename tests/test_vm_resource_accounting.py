@@ -130,6 +130,45 @@ def test_protocol_two_external_launcher_keeps_node_charge_without_srw_budget_ide
     assert node.held == ResourceVector(0, 0, 0)
 
 
+def _marked_launcher_without_owner(namespace, *, scheduled=True):
+    """A launcher with both SRW markers that no VM of this installation owns."""
+    value, reservation = setup()
+    value["protocol"] = 2
+    value["vms"] = value["vmis"] = []
+    request = ResourceVector(1200, 512 * 1024**2, 1, 50000000, 1, 1)
+    value["pods"][0].update(
+        namespace=namespace or value["namespace"],
+        vmi_uid=None,
+        requests=request.to_six_dict(),
+        **({} if scheduled else {"node_uid": None, "node_name": None}),
+    )
+    value["nodes"][0]["allocatable"].update(
+        ephemeral_storage_bytes=1000000000, tun_devices=8, vhost_net_devices=8
+    )
+    return value, reservation, request
+
+
+def test_another_installations_launcher_is_external_demand_on_its_node():
+    # A second SRW installation on the cluster stamps the same markers on its
+    # launchers. Its VM takes room on the node and holds up nothing else.
+    value, reservation, request = _marked_launcher_without_owner("another-srw")
+    node = result(value, []).nodes[reservation.node_uid]
+    assert node.external == request
+    assert node.held == ZERO
+    value, reservation, request = _marked_launcher_without_owner(
+        "another-srw", scheduled=False
+    )
+    facts = result(value, [])
+    assert facts.nodes[reservation.node_uid].external == ZERO
+    assert facts.pending_external == request
+
+
+def test_a_marked_launcher_without_owner_in_the_own_namespace_still_holds():
+    value, _reservation, _request = _marked_launcher_without_owner(None)
+    with pytest.raises(ResourceAdmissionError, match="legacy_occupancy_unclassified"):
+        result(value, [])
+
+
 def test_protocol_two_rejects_extra_live_launcher_for_attributable_vm():
     value, reservation = setup()
     value["protocol"] = 2
