@@ -880,6 +880,8 @@ export interface LlmEndpoint {
    * an admin may rename, and never on the hostname.
    */
   transport_kind: string | null;
+  /** The adapter of a search, fetch or speech service (no model list to discover); null for a model server. */
+  service_adapter?: string | null;
   created_at: string | null;
   updated_at: string | null;
   models: never[];

@@ -330,6 +330,25 @@ async def test_research_endpoint_does_not_complete_model_provider_setup(capabili
 
 
 @pytest.mark.asyncio
+async def test_tts_service_endpoint_does_not_complete_model_provider_setup():
+    """ElevenLabs is served by its own adapter; it is no model server."""
+    row = {
+        "provider_kind": "endpoint",
+        "provider_ref": "tts",
+        "capabilities": ["tts"],
+        "params_json": {"provider": "elevenlabs"},
+    }
+    db = _FakeDb(endpoints=[{"id": "tts"}], endpoint_models=[row])
+    assert (await readiness.compute_readiness(db))["missing_providers"] == ["any"]
+
+    # A speech model on an OpenAI-compatible server still counts.
+    db = _FakeDb(
+        endpoints=[{"id": "tts"}], endpoint_models=[{**row, "params_json": None}]
+    )
+    assert (await readiness.compute_readiness(db))["missing_providers"] == []
+
+
+@pytest.mark.asyncio
 async def test_mixed_research_and_chat_endpoint_counts_as_model_provider():
     db = _FakeDb(
         endpoints=[{"id": "mixed-endpoint"}],

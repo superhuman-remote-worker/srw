@@ -376,3 +376,49 @@ async def probe_endpoint_capability(
             probe_url,
         )
     return ProbeResult(True, status, None, probe_url)
+
+
+# Health routes of the services the chart can deploy (the chart's own probes
+# use them), with the operation path their base URL may already end in.
+_SERVICE_HEALTH_ROUTES = {
+    "searxng": ("/healthz", "/search"),
+    "crawl4ai": ("/health", "/crawl"),
+}
+
+
+async def probe_service_health(
+    *, label: str, base_url: str, adapter: str, timeout: float = 10.0
+) -> ProbeResult:
+    """Test a service that is no model server by its health route.
+
+    Hosted services (Tavily, ElevenLabs) have no free call that proves the
+    key, so the result says that Test does not cover them. Does not raise.
+    """
+    route = _SERVICE_HEALTH_ROUTES.get(adapter.lower())
+    if route is None:
+        return ProbeResult(
+            False,
+            None,
+            f"{label} is served by the {adapter} adapter; Test only checks model "
+            "servers and the bundled search and fetch services.",
+            base_url,
+        )
+    path, operation = route
+    probe_url = base_url.rstrip("/").removesuffix(operation) + path
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            resp = await client.get(probe_url)
+    except httpx.HTTPError as e:
+        return ProbeResult(False, None, f"{type(e).__name__}: {e}", probe_url)
+    status = resp.status_code
+    if _is_web_page(resp):
+        return ProbeResult(
+            False,
+            status,
+            f"HTTP {status}: {probe_url} answered with a web page, not a health "
+            "status.",
+            probe_url,
+        )
+    if not (200 <= status < 300):
+        return ProbeResult(False, status, resp.text[:500] or None, probe_url)
+    return ProbeResult(True, status, None, probe_url)

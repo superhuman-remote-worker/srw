@@ -287,6 +287,130 @@ async def test_model_list_failure_other_than_404_is_not_masked(serve, store):
     assert server.calls() == [("GET", f"{BASE_URL}/models")]
 
 
+# --- Services that share the endpoint table but have no model list ---------
+
+
+def service_row(adapter, capabilities):
+    return model_row(
+        model_id=adapter, capabilities=capabilities, params_json={"provider": adapter}
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("adapter", "capabilities", "base_url", "health"),
+    [
+        ("searxng", ["search"], "http://searx.invalid:8080", "/healthz"),
+        ("searxng", ["search"], "http://searx.invalid:8080/search", "/healthz"),
+        ("crawl4ai", ["fetch"], "http://crawl.invalid:11235/", "/health"),
+    ],
+)
+async def test_a_bundled_service_is_tested_by_its_health_route(
+    serve, store, adapter, capabilities, base_url, health
+):
+    store.get_system_llm_endpoint.return_value = endpoint_row(base_url=base_url)
+    store.list_models.return_value = [service_row(adapter, capabilities)]
+    server = serve({("GET", health): httpx.Response(200, text="OK")})
+
+    body = (await post_test(store)).json()
+
+    probe_url = httpx.URL(base_url).copy_with(path=health)
+    assert body == {
+        "ok": True,
+        "status": 200,
+        "error": None,
+        "probe_url": str(probe_url),
+        "tls": None,
+    }
+    assert server.calls() == [("GET", str(probe_url))]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer",
+    [
+        httpx.Response(503, text="starting"),
+        # Something else behind the address: a web UI that answers any path.
+        httpx.Response(200, html="<html></html>"),
+    ],
+)
+async def test_an_unhealthy_service_fails_its_test(serve, store, answer):
+    store.list_models.return_value = [service_row("searxng", ["search"])]
+    serve({("GET", "/v1/healthz"): answer})
+
+    body = (await post_test(store)).json()
+
+    assert body["ok"] is False
+    assert body["status"] == answer.status_code
+    assert body["error"]
+
+
+@pytest.mark.asyncio
+async def test_a_service_without_a_health_route_says_test_is_for_model_servers(
+    serve, store
+):
+    store.list_models.return_value = [service_row("elevenlabs", ["tts"])]
+    server = serve({})
+
+    body = (await post_test(store)).json()
+
+    assert body["ok"] is False
+    assert body["status"] is None
+    assert "elevenlabs adapter" in body["error"]
+    assert "only checks model servers" in body["error"]
+    assert server.calls() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rows",
+    [
+        # An image provider is a model server: it lists its models.
+        [service_row("openai-images", ["image_generation"])],
+        [service_row("searxng", ["search"]), model_row(capabilities=["chat"])],
+    ],
+)
+async def test_a_model_server_keeps_the_model_list_test(serve, store, rows):
+    store.list_models.return_value = rows
+    server = serve({("GET", "/v1/models"): httpx.Response(200, json={"data": []})})
+
+    body = (await post_test(store)).json()
+
+    assert body["ok"] is True
+    assert server.calls() == [("GET", f"{BASE_URL}/models")]
+
+
+@pytest.mark.asyncio
+async def test_the_endpoint_list_names_the_adapter_of_a_service():
+    from orchestrator.services import discovery, subscription_discovery
+    from orchestrator.services.llm_endpoint_probe import probe_endpoint_models
+    from orchestrator.services.provider_catalog import ProviderCatalogService
+
+    ids = [f"{n}3333333-3333-4333-8333-333333333333" for n in range(4)]
+    store = MagicMock()
+    store.get_system_setting = AsyncMock(return_value=None)
+    store.list_system_llm_endpoints = AsyncMock(
+        return_value=[endpoint_row(id=UUID(i)) for i in ids]
+    )
+    search = service_row("searxng", ["search"])
+    store.list_models = AsyncMock(
+        return_value=[
+            {**search, "provider_ref": ids[0]},
+            {**search, "provider_ref": ids[1]},
+            model_row(provider_ref=ids[1]),
+            model_row(provider_ref=ids[2]),
+        ]
+    )
+    service = ProviderCatalogService(
+        store, discovery, probe_endpoint_models, subscription_discovery
+    )
+
+    listed = await service.list_provider_endpoints()
+
+    # Service, mixed, model server, no rows yet.
+    assert [e["service_adapter"] for e in listed] == ["searxng", None, None, None]
+
+
 # --- The model row's Test: the row's own capability decides the probe -------
 
 

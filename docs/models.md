@@ -42,6 +42,8 @@ Other roles are optional:
   until these exist.
 - `search` and `fetch` are web research providers, not language models. The
   chart registers the bundled SearXNG (and Crawl4AI, when enabled) by itself.
+  **Test** on those two asks the service's own health route. It does not cover
+  hosted services such as Tavily or ElevenLabs.
 
 ## Why embeddings must be 4096-dimensional
 
