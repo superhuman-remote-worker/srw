@@ -58,6 +58,7 @@ installation's `release_version`, `source_revision`, the
 
 **Rotate** creates a replacement token with the same name, scopes and expiry.
 The old token keeps working for 24 hours so you can switch your tool over.
+A token with the `admin` scope can be rotated only while you are an admin.
 **Revoke** stops a token immediately.
 
 ### Scopes

@@ -21,6 +21,7 @@ from orchestrator.schemas.tokens import (
     McpTokenVerifyRequest,
 )
 from orchestrator.security.access import (
+    log_security_event,
     require_internal,
     require_internal_service,
     require_signed_in_session,
@@ -47,6 +48,15 @@ def get_access_token_dependencies(request: Request) -> AccessTokenDependencies:
     return request.app.state.access_token_dependencies_factory()
 
 
+def _token_detail(kind: str, row: dict[str, Any]) -> str:
+    """What the audit row says about a new token: never the token or its hash."""
+    if kind == "api":
+        reach = f"scopes={','.join(row.get('scopes') or [])}"
+    else:
+        reach = f"scope={row.get('scope')}"
+    return f"kind={kind} {reach} expires_at={row.get('expires_at') or 'never'}"
+
+
 # =============================================================================
 # MCP Token Endpoints
 # =============================================================================
@@ -64,9 +74,19 @@ async def create_mcp_token(
     await dependencies.require_signed_in_session(
         request, dependencies.store, user, resource_type="mcp_token"
     )
-    return await access_tokens.create_mcp_token(
+    created = await access_tokens.create_mcp_token(
         user=user, body=body, dependencies=dependencies.tokens
     )
+    await log_security_event(
+        dependencies.store,
+        event_type="token_created",
+        user=user,
+        resource_type="mcp_token",
+        resource_id=created["id"],
+        detail=_token_detail("mcp", created),
+        request=request,
+    )
+    return created
 
 
 @router.get("/api/mcp-tokens")
@@ -101,9 +121,19 @@ async def revoke_mcp_token(
         resource_type="mcp_token",
         resource_id=token_id,
     )
-    return await access_tokens.revoke_mcp_token(
+    revoked = await access_tokens.revoke_mcp_token(
         user=user, token_id=token_id, dependencies=dependencies.tokens
     )
+    await log_security_event(
+        dependencies.store,
+        event_type="token_revoked",
+        user=user,
+        resource_type="mcp_token",
+        resource_id=token_id,
+        detail="kind=mcp",
+        request=request,
+    )
+    return revoked
 
 
 @router.post("/api/internal/mcp-token-verify")
@@ -227,9 +257,19 @@ async def create_api_key(
     await dependencies.require_signed_in_session(
         request, dependencies.store, user, resource_type="api_key"
     )
-    return await access_tokens.create_api_key(
+    created = await access_tokens.create_api_key(
         user=user, body=body, dependencies=dependencies.tokens
     )
+    await log_security_event(
+        dependencies.store,
+        event_type="token_created",
+        user=user,
+        resource_type="api_key",
+        resource_id=created["id"],
+        detail=_token_detail("api", created),
+        request=request,
+    )
+    return created
 
 
 @router.get("/api/api-keys")
@@ -260,9 +300,19 @@ async def revoke_api_key(
     await dependencies.require_signed_in_session(
         request, dependencies.store, user, resource_type="api_key", resource_id=token_id
     )
-    return await access_tokens.revoke_api_key(
+    revoked = await access_tokens.revoke_api_key(
         user=user, token_id=token_id, dependencies=dependencies.tokens
     )
+    await log_security_event(
+        dependencies.store,
+        event_type="token_revoked",
+        user=user,
+        resource_type="api_key",
+        resource_id=token_id,
+        detail="kind=api",
+        request=request,
+    )
+    return revoked
 
 
 @router.post("/api/api-keys/{token_id}/rotate")
@@ -282,6 +332,16 @@ async def rotate_api_key(
     await dependencies.require_signed_in_session(
         request, dependencies.store, user, resource_type="api_key", resource_id=token_id
     )
-    return await access_tokens.rotate_api_key(
+    rotated = await access_tokens.rotate_api_key(
         user=user, token_id=token_id, dependencies=dependencies.tokens
     )
+    await log_security_event(
+        dependencies.store,
+        event_type="token_rotated",
+        user=user,
+        resource_type="api_key",
+        resource_id=rotated["id"],
+        detail=f"{_token_detail('api', rotated)} rotated_from={token_id}",
+        request=request,
+    )
+    return rotated

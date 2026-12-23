@@ -296,6 +296,10 @@ class TestEachScopeReachesItsRoutesOnly:
         ]
         assert store.security_events[0]["path"] == JOBS
         assert store.security_events[0]["auth_method"] == "pat"
+        # The owner is an admin whose token lacks the scope: the row names the
+        # owner's real role, and this is not the "view as user" toggle.
+        assert store.security_events[0]["real_is_admin"] is True
+        assert store.security_events[0]["view_as"] is False
 
 
 class TestFailClosed:

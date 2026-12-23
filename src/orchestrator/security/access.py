@@ -133,7 +133,8 @@ async def log_security_event(
     method: str | None = None,
     path: str | None = None,
 ) -> None:
-    """Record a denied-access event. Never raises.
+    """Record a security event: a denied access, or a token created, rotated
+    or revoked. Never raises.
 
     Emits the structured log line first, then the DB row, so a database
     outage still leaves a trace in pod logs. A failed insert is loud
@@ -186,7 +187,7 @@ async def log_security_event(
             client_ip=client_ip,
         )
     except Exception as exc:
-        logger.error("security-event DB write failed (deny proceeds): %s", exc)
+        logger.error("security-event DB write failed (request proceeds): %s", exc)
 
 
 async def require_admin(

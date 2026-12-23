@@ -98,7 +98,9 @@ The orchestrator API accepts these credentials:
 - a personal access token or MCP token, which acts for its user within its
   scopes. Neither can create, list, rotate or revoke access tokens or SSH
   keys: only a signed-in user manages them, so no credential outlives the
-  revocation of the token that made it; and
+  revocation of the token that made it. Each token a user creates, rotates or
+  revokes leaves a row in the security log (`GET /api/admin/security-events`)
+  with its kind, scopes and expiry, never the token; and
 - SRW's internal workload credential. SRW's own services and agent pods all
   share it, which is one reason the agent harness belongs to the trusted
   computing base. Workspaces don't receive it.

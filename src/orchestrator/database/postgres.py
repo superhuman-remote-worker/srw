@@ -59481,12 +59481,15 @@ class PostgresDB:
         token_hash: str,
         token_prefix: str,
         last_four: str,
+        allow_admin_scope: bool,
     ) -> Dict[str, Any] | None:
         """Issue a successor for a PAT, name+scopes+expiry inherited.
 
         Sets ``old.superseded_by = new.id``. The old row stays valid for
         24h (cleanup loop revokes it). Returns the new row, or None if
         the old token wasn't found / belonged to another user / wrong kind.
+        Raises ``PermissionError`` and stores nothing when the old token
+        holds ``admin`` and ``allow_admin_scope`` is false.
         """
         async with self.acquire() as conn:
             async with conn.transaction():
@@ -59502,6 +59505,8 @@ class PostgresDB:
                 )
                 if not old:
                     return None
+                if not allow_admin_scope and "admin" in (old["scopes"] or []):
+                    raise PermissionError("the source token holds the admin scope")
                 new = await conn.fetchrow(
                     """
                     INSERT INTO auth_tokens (user_id, name, token_hash,
