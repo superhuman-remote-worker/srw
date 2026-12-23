@@ -114,6 +114,23 @@ KB_TTL_BY_NOTE_TYPE: Dict[str, Optional[int]] = {
 KB_TTL_DEFAULT: Optional[int] = None
 
 
+#: What a person or a search is shown as a note's type, in SQL.
+#: ``note_type`` is what the note's file says, or ``learning`` when it says
+#: nothing; the backlog, loops, officers, lifetimes and gardening rules read it
+#: alone. ``derived_type`` is what the tag or folder of such a file names. Never
+#: use this expression to decide what is work or what expires.
+SHOWN_NOTE_TYPE_SQL = "COALESCE(derived_type, note_type)"
+
+
+def shown_note_type(note_type: Optional[str], derived_type: Optional[str]) -> str:
+    """The type an agent is shown for a note, e.g. ``issue`` or ``issue, derived``.
+
+    ``derived`` tells it that no one gave the note this type: such an issue is
+    no backlog ticket, and such a plan never expires.
+    """
+    return f"{derived_type}, derived" if derived_type else str(note_type or "")
+
+
 async def age_moving_notes(conn: Any, project_id: Union[uuid.UUID, str]) -> int:
     """One completed loop cycle: count the project's moving-target notes down.
 
@@ -152,6 +169,8 @@ class KnowledgeRecord:
     kb_id: Optional[uuid.UUID] = None
     title: str = ""
     note_type: str = ""
+    # What the tag or folder of a file without a type names; for display only.
+    derived_type: Optional[str] = None
     status: str = "active"
     priority: int = 1
     confidence: Optional[str] = None
@@ -182,6 +201,7 @@ class KnowledgeRecord:
             kb_id=row.get("kb_id") or row.get("project_id"),
             title=row.get("title", ""),
             note_type=row.get("note_type", ""),
+            derived_type=row.get("derived_type"),
             status=row.get("status", "active"),
             # Indexed, not .get(): a query that forgets the column must fail
             # instead of calling every ticket "normal".
@@ -198,6 +218,11 @@ class KnowledgeRecord:
             indexed_at=row.get("indexed_at"),
             content_hash=row.get("content_hash"),
         )
+
+    @property
+    def shown_type(self) -> str:
+        """:func:`shown_note_type` of this note."""
+        return shown_note_type(self.note_type, self.derived_type)
 
 
 class KnowledgeSearchResults(list[KnowledgeRecord]):
@@ -260,6 +285,9 @@ class KbWatermark:
     error_streak: int = 0
     wedged_since: Optional[datetime] = None
     advisory: Optional[str] = None
+    # When the rows indexed before `derived_type` existed got theirs; None
+    # until then (migration 0031).
+    types_derived_at: Optional[datetime] = None
 
     @classmethod
     def from_row(cls, row: Dict[str, Any]) -> "KbWatermark":
@@ -282,6 +310,7 @@ class KbWatermark:
             error_streak=row.get("error_streak") or 0,
             wedged_since=row.get("wedged_since"),
             advisory=row.get("advisory"),
+            types_derived_at=row.get("types_derived_at"),
         )
 
 
@@ -602,7 +631,8 @@ class KnowledgeStore:
             row_id = await self.db.fetchval(
                 """
                 UPDATE knowledge_index
-                SET title = $3, note_type = $4, status = $5, confidence = $6,
+                SET title = $3, note_type = $4, derived_type = NULL,
+                    status = $5, confidence = $6,
                     tags = $7, keywords = $8, job_id = $9, phase = $10,
                     retrieval_messages = $11, modified_at = $12,
                     indexed_at = NOW(), priority = COALESCE($13, priority),
@@ -696,6 +726,7 @@ class KnowledgeStore:
             ON CONFLICT (project_id, note_id) DO UPDATE SET
                 title = EXCLUDED.title,
                 note_type = EXCLUDED.note_type,
+                derived_type = NULL,
                 status = EXCLUDED.status,
                 confidence = EXCLUDED.confidence,
                 tags = EXCLUDED.tags,
@@ -1403,6 +1434,7 @@ class KnowledgeStore:
         priority: Optional[int] = 1,
         ready_at: Optional[datetime] = None,
         description: Optional[str] = None,
+        derived_type: Optional[str] = None,
     ) -> uuid.UUID:
         """Upsert a note-level row keyed by ``(kb_id, path)``.
 
@@ -1488,6 +1520,9 @@ class KnowledgeStore:
         description across the rewrite instead of re-deriving it from the
         body (:meth:`get_note_by_slug` reads it back).
 
+        ``derived_type`` has no sentinel either: a file that names its type has
+        none, so the first write with a ``type:`` line takes the mark away.
+
         Returns the row id (for the chunk FK).
         """
         content_hash = self._content_hash(content)
@@ -1517,14 +1552,14 @@ class KnowledgeStore:
                  status, confidence, tags, keywords, retrieval_messages,
                  blob_sha, embedding_version, superseded_by, invalidated_at,
                  job_id, phase, content_hash, created_at, modified_at, indexed_at,
-                 priority, ready_at, description)
+                 priority, ready_at, description, derived_type)
             VALUES
                 ($1, $1, $2, $3, $4, $5, $6,
                  to_tsvector('english', $6),
                  $7, $8, $9, $10, COALESCE($11::text[], '{}'::text[]),
                  $12, $13, $14, $15,
                  $16, $17, $18, $19, $20, NOW(),
-                 COALESCE($21, 1), $22, $23)
+                 COALESCE($21, 1), $22, $23, $24)
             ON CONFLICT (kb_id, path) WHERE kb_id IS NOT NULL AND path IS NOT NULL
             DO UPDATE SET
                 note_id = $2, title = $4, note_type = $5, content = $6,
@@ -1540,7 +1575,8 @@ class KnowledgeStore:
                 search_doc = EXCLUDED.search_doc,
                 priority = COALESCE($21, knowledge_index.priority),
                 ready_at = COALESCE($22, knowledge_index.ready_at),
-                description = $23
+                description = $23,
+                derived_type = $24
             RETURNING id
             """,
             kb_id,
@@ -1566,6 +1602,57 @@ class KnowledgeStore:
             priority,
             ready_at,
             description,
+            derived_type,
+        )
+
+    async def list_learnings_without_derived_type(
+        self, kb_id: uuid.UUID
+    ) -> Dict[str, Optional[str]]:
+        """``{path: blob_sha}`` of the learnings that carry no derived type.
+
+        A file that says ``type: learning`` and a file without a type both read
+        like this until the reindexer has looked at the file.
+        """
+        rows = await self.db.fetch(
+            """
+            SELECT path, blob_sha FROM knowledge_index
+            WHERE kb_id = $1 AND path IS NOT NULL
+              AND note_type = 'learning' AND derived_type IS NULL
+            """,
+            kb_id,
+        )
+        return {r["path"]: r["blob_sha"] for r in rows}
+
+    async def set_derived_types(
+        self, kb_id: uuid.UUID, types: List[Tuple[str, str, str]]
+    ) -> None:
+        """Store ``(path, blob_sha, derived_type)`` for notes already indexed.
+
+        A row that no longer holds the blob the type was read from is left
+        alone: whoever wrote it since has stored the type of the new file.
+        """
+        await self.db.execute(
+            """
+            UPDATE knowledge_index AS ki
+               SET derived_type = v.derived_type
+              FROM unnest($2::text[], $3::text[], $4::text[])
+                   AS v(path, blob_sha, derived_type)
+             WHERE ki.kb_id = $1
+               AND ki.path = v.path
+               AND ki.blob_sha = v.blob_sha
+               AND ki.note_type = 'learning'
+            """,
+            kb_id,
+            [t[0] for t in types],
+            [t[1] for t in types],
+            [t[2] for t in types],
+        )
+
+    async def mark_types_derived(self, kb_id: uuid.UUID) -> None:
+        """Record that every row of this KB has been looked at for its type."""
+        await self.db.execute(
+            "UPDATE kb_index_watermark SET types_derived_at = NOW() WHERE kb_id = $1",
+            kb_id,
         )
 
     async def stamp_note_indexed(
@@ -2105,7 +2192,8 @@ class KnowledgeStore:
             """
             SELECT note_id, title, note_type, status, content, confidence,
                    tags, keywords, job_id, phase, created_at, modified_at,
-                   priority, ready_at, blob_sha, description, superseded_by
+                   priority, ready_at, blob_sha, description, superseded_by,
+                   derived_type
             FROM knowledge_index
             WHERE kb_id = $1 AND note_id = $2 AND path IS NOT NULL
             LIMIT 1
@@ -2120,6 +2208,10 @@ class KnowledgeStore:
             "id": r.get("note_id"),
             "title": r.get("title", ""),
             "type": r.get("note_type", ""),
+            # Set when the file names no type. A rewrite must then leave the
+            # `type:` line out again instead of turning a guess into the
+            # file's word.
+            "derived_type": r.get("derived_type"),
             "status": r.get("status", ""),
             "content": r.get("content", ""),
             "confidence": r.get("confidence"),
@@ -2261,6 +2353,13 @@ class KnowledgeStore:
         the ``tags`` array column. No status filter is applied unless requested,
         so an unfiltered list spans every status like the Neo4j version.
 
+        ``note_type`` matches the type a note is shown with, so it finds notes
+        whose type comes from their tag or folder too. Those come after the
+        notes whose file names the type: they are no backlog tickets, and a
+        vault kept by hand can hold hundreds, which would push the tickets out
+        of a limited list. Each summary keeps ``type`` (the file's) and
+        ``derived_type`` apart.
+
         Files-canonical: only rows a file backs are listed (``path IS NOT NULL``).
         Pathless ghost rows from the DELETE dual-write gap are excluded — a
         durable guard independent of any one-off ghost cleanup.
@@ -2269,7 +2368,7 @@ class KnowledgeStore:
         params: List[Any] = [kb_id]
         if note_type:
             params.append(note_type)
-            conditions.append(f"note_type = ${len(params)}")
+            conditions.append(f"{SHOWN_NOTE_TYPE_SQL} = ${len(params)}")
         if status:
             params.append(status)
             conditions.append(f"status = ${len(params)}")
@@ -2281,12 +2380,14 @@ class KnowledgeStore:
             conditions.append(f"${len(params)} = ANY(tags)")
         params.append(limit)
         where = " AND ".join(conditions)
+        named_first = "derived_type IS NOT NULL, " if note_type else ""
         rows = await self.db.fetch(
             f"""
-            SELECT note_id, title, note_type, status, confidence, priority
+            SELECT note_id, title, note_type, derived_type, status, confidence,
+                   priority
             FROM knowledge_index
             WHERE {where}
-            ORDER BY modified_at DESC NULLS LAST
+            ORDER BY {named_first}modified_at DESC NULLS LAST
             LIMIT ${len(params)}
             """,
             *params,
@@ -2296,6 +2397,7 @@ class KnowledgeStore:
                 "id": r["note_id"],
                 "title": r["title"],
                 "type": r["note_type"],
+                "derived_type": r["derived_type"],
                 "status": r["status"],
                 "confidence": r["confidence"],
                 "priority": r["priority"],
@@ -3053,7 +3155,7 @@ class KnowledgeStore:
         Returns:
             Formatted note string
         """
-        meta_parts = [note.note_type]
+        meta_parts = [note.shown_type]
         if note.confidence:
             meta_parts.append(f"{note.confidence} confidence")
         if note.phase is not None:

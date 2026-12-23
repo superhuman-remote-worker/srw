@@ -102,8 +102,6 @@ async def reindex_kb_datasource(
             branch=datasource.get("default_branch") or None,
             force_full=force_full,
             is_active=is_active,
-            # A vault someone keeps by hand sorts its notes by tag and folder.
-            derive_types=True,
         )
 
 

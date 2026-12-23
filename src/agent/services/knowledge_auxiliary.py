@@ -14,6 +14,7 @@ from shared.runtime.services.auxiliary import (
     CurationResult,
     KnowledgeAssemblyResult,
 )
+from shared.runtime.services.knowledge_store import shown_note_type
 
 logger = logging.getLogger(__name__)
 
@@ -213,7 +214,8 @@ async def _list_note_lines(
             kb = _uuid.UUID(project_id) if isinstance(project_id, str) else project_id
             notes = await ks.list_notes(kb, status="active", limit=limit)
         return [
-            f"- {n.get('id', '?')}: {n.get('title', '?')} ({n.get('type', '?')})"
+            f"- {n.get('id', '?')}: {n.get('title', '?')} "
+            f"({shown_note_type(n.get('type', '?'), n.get('derived_type'))})"
             for n in notes
             if isinstance(n, dict)
         ]

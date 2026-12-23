@@ -1679,7 +1679,7 @@ class TestKnowledgeMutationEndpoint:
             )
 
         assert result["projection_state"] == "synced"
-        assert conn.fetchval.await_args.args[3:] == (
+        assert conn.fetchval.await_args.args[3:5] == (
             ["category:executor", "ready"],
             ready_at,
         )
@@ -1728,7 +1728,7 @@ class TestKnowledgeMutationEndpoint:
             )
 
         assert result["projection_state"] == "synced"
-        assert conn.fetchval.await_args.args[3:] == (["category:executor"], None)
+        assert conn.fetchval.await_args.args[3:5] == (["category:executor"], None)
 
     @pytest.mark.asyncio
     async def test_missing_canonical_snapshot_returns_409_without_projection(

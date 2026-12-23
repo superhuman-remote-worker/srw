@@ -2411,7 +2411,8 @@ class AsyncCockpitClient:
 
         Args:
             project_id: Project UUID
-            note_type: Filter by type (insight, decision, pattern, issue, etc.)
+            note_type: Filter by type (insight, decision, pattern, issue, etc.);
+                also finds notes marked ``note_type_derived``
             status: Filter by status (active, resolved, superseded, archived)
             tag: Filter by tag
             job_id: Filter by originating job

@@ -58,6 +58,7 @@ from shared.runtime.services.knowledge_graph import (
     slugify,
 )
 from shared.runtime.services.knowledge_related import HUB_LINKS, MAX_HOPS
+from shared.runtime.services.knowledge_store import shown_note_type
 from agent.core.redaction_write_guard import (
     adds_redaction_marker,
     redaction_marker_refusal,
@@ -945,6 +946,9 @@ def _render_note_md(note: Dict[str, Any]) -> str:
     (squash-merge erases git authorship). Optional fields are omitted when
     absent. Shared by ``kb_write``/``kb_update`` materialisation and ``kb_export``.
 
+    A ``type`` of ``None`` leaves the line out: the file named no type before
+    and the rewrite must not make one up.
+
     Expected keys (all optional except ``id``/``type``): ``id``, ``type``,
     ``title``, ``description``, ``content``, ``tags``, ``keywords``,
     ``confidence``, ``status``, ``priority``, ``ready_at``, ``author``,
@@ -956,7 +960,10 @@ def _render_note_md(note: Dict[str, Any]) -> str:
     content = note.get("content", "") or ""
     description = note.get("description") or _derive_description(content)
 
-    fm: List[str] = ["---", f"id: {note_id}", f"type: {note.get('type', 'unknown')}"]
+    fm: List[str] = ["---", f"id: {note_id}"]
+    note_type = note.get("type", "unknown")
+    if note_type is not None:
+        fm.append(f"type: {note_type}")
     if description:
         fm.append(f"description: {_yaml_quote(description)}")
     if note.get("tags"):
@@ -1207,10 +1214,19 @@ def _is_retired(note: Dict[str, Any]) -> bool:
     return str(note.get("status") or "").lower() in _RETIRED_STATUSES
 
 
+def _type_line(note: Dict[str, Any]) -> str:
+    """``kb_read``'s type, which says when the file itself names none."""
+    derived = note.get("derived_type")
+    if derived:
+        return f"{derived} (derived from its tag or folder; the file names no type)"
+    return str(note.get("type", "unknown"))
+
+
 def _title_taken(handle: str, existing: Dict[str, Any], *, fallback_title: str) -> str:
     """``kb_write``'s answer when its title already names another note."""
+    shown_type = shown_note_type(existing.get("type"), existing.get("derived_type"))
     details = ", ".join(
-        str(part) for part in (existing.get("type"), existing.get("status")) if part
+        str(part) for part in (shown_type, existing.get("status")) if part
     )
     details = f" ({details})" if details else ""
     return (
@@ -2056,7 +2072,10 @@ def create_kb_tools(
             # bytes, or in the POST that carries them.
             updated_note = {
                 "id": note,
-                "type": new_type,
+                # A file without a type stays one. Writing `learning` would
+                # end its derived type with the first edit, and writing the
+                # derived type would make a backlog ticket of a guess.
+                "type": None if existing.get("derived_type") else new_type,
                 "title": new_title,
                 "description": _carried_description(
                     existing.get("description"), stored_content
@@ -3123,7 +3142,7 @@ def create_kb_tools(
                 f"# {data.get('title', note_slug)}",
                 "",
                 f"**ID:** {data.get('id', note_slug)}",
-                f"**Type:** {data.get('type', 'unknown')}",
+                f"**Type:** {_type_line(data)}",
                 f"**Status:** {data.get('status', 'unknown')}",
             ]
             if _has_bound_scopes:
@@ -3200,7 +3219,9 @@ def create_kb_tools(
         """List knowledge notes with optional filters.
 
         Args:
-            type: Filter by note type (goal, plan, decision, learning, code, source, question, state, retrospective)
+            type: Filter by note type (goal, plan, decision, learning, code, source, question, state, retrospective).
+                A note whose file names no type is found by the one its tag or
+                folder suggests and marked "derived": it is no backlog ticket.
             tag: Filter by tag name
             status: Filter by status (active, resolved, superseded, archived). Default: all
             job_id: Filter by the job that LAST WROTE the note (UUID) — not
@@ -3311,7 +3332,8 @@ def create_kb_tools(
                 lines.append(
                     f"{status_icon} {source}**{handle}** — "
                     f"{n.get('title', '(untitled)')} "
-                    f"({n.get('type', '?')}{confidence}{priority_tag})"
+                    f"({shown_note_type(n.get('type', '?'), n.get('derived_type'))}"
+                    f"{confidence}{priority_tag})"
                 )
 
             snapshot_marker = _external_snapshot_marker(bindings)
@@ -3444,7 +3466,7 @@ def create_kb_tools(
                 lines.extend([search_notice, ""])
 
             for i, note in enumerate(results, 1):
-                meta_parts = [note.note_type]
+                meta_parts = [shown_note_type(note.note_type, note.derived_type)]
                 if note.confidence:
                     meta_parts.append(note.confidence)
                 meta = ", ".join(meta_parts)
@@ -3673,7 +3695,8 @@ def create_kb_tools(
             ]
             for r in related.notes:
                 entry = (
-                    f"{source}**{_qualified(binding, r.id)}** — {r.title} ({r.type})"
+                    f"{source}**{_qualified(binding, r.id)}** — {r.title} "
+                    f"({shown_note_type(r.type, r.derived_type)})"
                 )
                 if r.distance == 1:
                     direction = directions.get(r.direction or "", r.direction or "?")

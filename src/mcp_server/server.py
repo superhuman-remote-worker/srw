@@ -1458,7 +1458,9 @@ async def list_knowledge_notes(
 
     Args:
         project_id: Project UUID
-        note_type: Filter by type (insight, decision, pattern, issue, etc.)
+        note_type: Filter by type (insight, decision, pattern, issue, etc.).
+            A note whose file names no type is found by the one its tag or
+            folder suggests, and marked "derived": it is no backlog ticket.
         status: Filter by status (active, resolved, superseded, archived)
         tag: Filter by tag
         job_id: Filter by originating job UUID

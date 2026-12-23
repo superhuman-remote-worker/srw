@@ -1395,7 +1395,8 @@ class TestListNotes:
             {
                 "note_id": "n1",
                 "title": "N1",
-                "note_type": "decision",
+                "note_type": "learning",
+                "derived_type": "decision",
                 "status": "active",
                 "confidence": "high",
                 "priority": 0,
@@ -1406,7 +1407,8 @@ class TestListNotes:
             {
                 "id": "n1",
                 "title": "N1",
-                "type": "decision",
+                "type": "learning",
+                "derived_type": "decision",
                 "status": "active",
                 "confidence": "high",
                 "priority": 0,

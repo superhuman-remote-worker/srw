@@ -964,8 +964,6 @@ class TestExternalSweepSkipsNativeKb:
         assert worked == 1
         reindex_fn.assert_awaited_once()
         assert reindex_fn.await_args.kwargs["kb_id"] == uuid.UUID(str(external["id"]))
-        # An attached vault's notes take their type from tag and folder.
-        assert reindex_fn.await_args.kwargs["derive_types"] is True
 
     @pytest.mark.asyncio
     async def test_liveness_check_fails_a_row_adopted_mid_sweep(self):

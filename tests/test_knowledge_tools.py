@@ -18,6 +18,7 @@ Covers section 13 of persistent_agent_tests.md:
 
 import os
 import uuid
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -4482,6 +4483,94 @@ class TestKbUpdateWithoutNeo4j:
     def test_no_kg_preserves_type_from_existing(self):
         _, calls = self._update(_existing_note(type="retrospective"), {"content": "x"})
         assert _canonical_note_fields(calls)["note_type"] == "retrospective"
+
+
+class TestNotesWhoseFileNamesNoType:
+    """Their type comes from the tag or folder. Agents see it, marked; no write
+    puts it into the file, and no guard takes it for the file's word."""
+
+    UNTYPED = {"type": "learning", "derived_type": "issue"}
+
+    def _tools(self, existing=None):
+        ctx = _make_context_no_kg()
+        ctx.knowledge_store.get_note_by_slug.return_value = existing
+        tools, _ = _make_tools(ctx)
+        return ctx, tools
+
+    @pytest.mark.parametrize(
+        "change", [{"content": "x"}, {"append": "x"}, {"status": "resolved"}]
+    )
+    def test_kb_update_leaves_the_type_line_out(self, change):
+        _, tools = self._tools(_existing_note(tags=["issue"], **self.UNTYPED))
+        patcher, calls = _capture_materialize()
+        with patcher:
+            result = _invoke(_get_tool(tools, "kb_update"), {"note": "n1", **change})
+        assert "Updated" in result
+        assert "\ntype:" not in calls[0]["content"]
+        fields = _canonical_note_fields(calls)
+        assert (fields["note_type"], fields["derived_type"]) == ("learning", "issue")
+
+    def test_kb_update_keeps_a_type_the_file_names(self):
+        _, tools = self._tools(_existing_note(type="learning", derived_type=None))
+        patcher, calls = _capture_materialize()
+        with patcher:
+            _invoke(_get_tool(tools, "kb_update"), {"note": "n1", "content": "x"})
+        assert "\ntype: learning\n" in calls[0]["content"]
+
+    def test_a_derived_ticket_is_retired_like_the_learning_it_was(self):
+        long_ago = datetime.now(timezone.utc) - timedelta(days=5)
+        ctx, tools = self._tools(_existing_note(created=long_ago, **self.UNTYPED))
+        ctx.knowledge_store.get_inbound_links.return_value = []
+        patcher, _ = _capture_materialize()
+        with patcher:
+            result = _invoke(
+                _get_tool(tools, "kb_delete"),
+                {"note": "n1", "reason": "the crash no longer happens"},
+            )
+        assert "Retired" in result
+
+    def test_kb_read_says_where_the_type_comes_from(self):
+        _, tools = self._tools(_existing_note(**self.UNTYPED))
+        result = _invoke(_get_tool(tools, "kb_read"), {"note": "n1"})
+        assert (
+            "**Type:** issue (derived from its tag or folder; the file names no type)"
+        ) in result
+
+    def test_a_taken_title_names_the_shown_type(self):
+        _, tools = self._tools(_existing_note(**self.UNTYPED))
+        result = _invoke(
+            _get_tool(tools, "kb_write"),
+            {"title": "N1", "type": "issue", "content": "something else"},
+        )
+        assert "(issue, derived, active)" in result
+
+    def test_lists_mark_the_derived_type(self):
+        ctx, tools = self._tools()
+        summary = {"id": "n1", "title": "A", "status": "active", "priority": 1}
+        ctx.knowledge_store.list_notes.return_value = [
+            {**summary, "type": "issue", "derived_type": None},
+            {**summary, "id": "n2", **self.UNTYPED},
+        ]
+        result = _invoke(_get_tool(tools, "kb_list"), {"type": "issue"})
+        # Only a ticket has a priority.
+        assert "(issue [priority: normal])" in result
+        assert "(issue, derived)" in result
+
+        record = _srec("n3")
+        record.note_type, record.derived_type = "learning", "plan"
+        ctx.knowledge_store.search_chunks.return_value = [record]
+        ctx.knowledge_store.get_watermark.return_value = None
+        result = _invoke(_get_tool(tools, "kb_search"), {"query": "auth"})
+        assert "(plan, derived" in result
+
+        ctx.knowledge_store.get_note_by_slug.return_value = _existing_note()
+        ctx.knowledge_store.walk_related_notes.return_value = _related(
+            notes=(
+                RelatedNote("n2", "B", "learning", 1, "outgoing", derived_type="goal"),
+            )
+        )
+        result = _invoke(_get_tool(tools, "kb_related"), {"note": "n1"})
+        assert "B (goal, derived)" in result
 
 
 # =============================================================================

@@ -24,10 +24,11 @@ import os
 import posixpath
 import re
 import uuid
+from collections import Counter
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 
 from shared.runtime.services.forge import parse_owner_repo
@@ -76,6 +77,11 @@ _PROGRESS_BUMP_EVERY = 25
 # Break-even: an archive costs a few seconds of Gitea-side generation; a REST
 # read costs ~130ms. Below the threshold the per-file path is cheaper.
 _ARCHIVE_PREFETCH_THRESHOLD = int(os.getenv("KB_REINDEX_ARCHIVE_THRESHOLD", "25"))
+
+# How many derived note types one statement stores. knowledge_index carries an
+# HNSW and two GIN indexes, so a whole vault in one UPDATE can pass the pool's
+# command timeout (see KnowledgeStore.clear_note_stamps).
+_DERIVED_TYPE_BATCH = 200
 
 # WEDGE_STREAK_THRESHOLD (consecutive `partial` sweeps carrying the same error
 # fingerprint before the sweep logs a one-shot WEDGED warning, spec WP3/H3) is
@@ -180,8 +186,8 @@ VALID_NOTE_TYPES = {
 VALID_STATUSES = {"active", "resolved", "superseded", "archived"}
 _DEFAULT_NOTE_TYPE = "learning"
 
-# What a tag or a folder name says about a note's type, for vaults whose notes
-# carry no ``type:`` line. Singular and plural of the types people sort notes
+# What a tag or a folder name says about a note's type, for notes that carry no
+# ``type:`` line. Singular and plural of the types people sort notes
 # by; ``research`` is a written-up finding. ``code`` and ``state`` are left out
 # because as a tag they name a topic, ``charter`` and ``datasource`` because
 # those notes are never a guess.
@@ -230,17 +236,10 @@ def normalize_root_path(root_path: Optional[str]) -> str:
     return "/".join(part for part in root.split("/") if part not in ("", "."))
 
 
-def reindex_pipeline_version(
-    embedding_stamp: str, root_path: Optional[str], *, derive_types: bool = False
-) -> str:
-    """Watermark stamp for embedding, parser, and root-path semantics.
-
-    ``derive_types`` is part of it because it changes what an unchanged file
-    parses to: the notes indexed before it was on have to be read once more.
-    """
+def reindex_pipeline_version(embedding_stamp: str, root_path: Optional[str]) -> str:
+    """Watermark stamp for embedding, parser, and root-path semantics."""
     root = normalize_root_path(root_path)
-    parts = f"{OKF_PARSER_VERSION}\0{root}" + ("\0derived-types" * derive_types)
-    scope = hashlib.sha256(parts.encode()).hexdigest()[:12]
+    scope = hashlib.sha256(f"{OKF_PARSER_VERSION}\0{root}".encode()).hexdigest()[:12]
     return f"{embedding_stamp}:{OKF_PARSER_VERSION}:{scope}"
 
 
@@ -327,23 +326,21 @@ def _as_list(value: Any) -> List[str]:
     return [str(value)]
 
 
-def _derived_note_type(path: str, tags: List[str]) -> Optional[str]:
-    """The type a note's first telling tag names, else its nearest folder."""
+def derived_note_type(path: str, tags: List[str]) -> str:
+    """The type of a note whose file names none.
+
+    Its first telling tag decides, then its nearest folder; ``learning`` when
+    neither says anything.
+    """
     folders = reversed(path.split("/")[:-1])
     for word in (*(tag.lstrip("#") for tag in tags), *folders):
         note_type = _TYPE_BY_WORD.get(word.strip().lower())
         if note_type:
             return note_type
-    return None
+    return _DEFAULT_NOTE_TYPE
 
 
-def note_fields(
-    path: str,
-    fm: Optional[Dict[str, Any]],
-    body: str,
-    *,
-    derive_type: bool = False,
-) -> Dict[str, Any]:
+def note_fields(path: str, fm: Optional[Dict[str, Any]], body: str) -> Dict[str, Any]:
     """Map a parsed note file onto ``upsert_kb_note`` arguments.
 
     The inverse of ``_render_note_md``'s frontmatter (id/type/description/
@@ -354,12 +351,14 @@ def note_fields(
     unrecognised ``priority`` words — fall back to safe defaults rather than
     failing the INSERT.
 
-    ``derive_type`` is for an attached vault: without a valid ``type:`` its
-    note takes the type its tags or its folder name (``issues/``). A project's
-    own vault does not get this, because there the type is more than a label:
-    an active ``issue``, ``feature`` or ``idea`` is a backlog ticket, and a loop
-    lets a ``plan``, ``goal`` or ``question`` expire. No file becomes one of
-    those without saying so.
+    A file without a valid ``type:`` keeps ``note_type`` at ``learning``, and
+    ``derived_type`` holds what its tags or its folder (``issues/``) say; for
+    every other file it is ``None``. They are two fields because the type is
+    more than a label: an active ``issue``, ``feature`` or ``idea`` is a
+    backlog ticket, and a loop lets a ``plan``, ``goal`` or ``question``
+    expire. No file becomes one of those without saying so, so whatever deals
+    in work or lifetimes reads ``note_type`` alone, and only what a person or a
+    search is shown uses ``derived_type``.
 
     ``priority`` is the one field that does NOT follow that "unknown ->
     default" rule (fix round 2, Finding 3): an *absent* ``priority`` key maps
@@ -409,10 +408,10 @@ def note_fields(
     title = m.group(1).rstrip() if m else note_id
 
     note_type = str(fm.get("type", "")).strip().lower()
+    derived_type: Optional[str] = None
     if note_type not in VALID_NOTE_TYPES:
-        note_type = (
-            _derived_note_type(path, _as_list(fm.get("tags"))) if derive_type else None
-        ) or _DEFAULT_NOTE_TYPE
+        note_type = _DEFAULT_NOTE_TYPE
+        derived_type = derived_note_type(path, _as_list(fm.get("tags")))
 
     status = str(fm.get("status", "")).strip().lower()
     if status not in VALID_STATUSES:
@@ -450,6 +449,7 @@ def note_fields(
         "note_id": note_id,
         "title": title,
         "note_type": note_type,
+        "derived_type": derived_type,
         "status": status,
         "priority": priority,
         # Machine tags are folded to lowercase here so a hand-edited file that
@@ -525,7 +525,6 @@ async def index_single_note(
     max_chunks: Optional[int] = None,
     retrieval_messages: Optional[List[str]] = None,
     job_id: Optional[uuid.UUID] = None,
-    derive_type: bool = False,
 ) -> NoteIndexOutcome:
     """Index ONE note into the disposable chunk index.
 
@@ -558,8 +557,6 @@ async def index_single_note(
     ``kb_list(job_id=...)``, and the file cannot carry it either. The sweep
     passes ``None`` because it re-indexes notes it did not write.
 
-    ``derive_type`` is :func:`note_fields`' own switch.
-
     Raises ``NoteIndexError`` for a genuine failure; returns a ``malformed``
     outcome for unparseable frontmatter, which is not an error here.
     """
@@ -574,7 +571,7 @@ async def index_single_note(
     # None first so the handler can still name the note it could not parse.
     note_id: Optional[str] = None
     try:
-        fields = note_fields(path, fm, body, derive_type=derive_type)
+        fields = note_fields(path, fm, body)
         note_id = fields["note_id"]
 
         if max_chunks is not None:
@@ -590,7 +587,9 @@ async def index_single_note(
                 )
 
         # Embed BEFORE writing: a failed embed leaves the stale blob_sha in
-        # place, so the next run retries this note.
+        # place, so the next run retries this note. The embedded text carries
+        # note_type, not derived_type: a type derived for a note that is
+        # already indexed needs no new embedding (_derive_indexed_types).
         chunk_rows, _ = await embed_note_chunks(
             body,
             title=fields["title"],
@@ -628,6 +627,7 @@ async def index_single_note(
             modified_at=fields["modified_at"],
             ready_at=fields["ready_at"],
             description=fields["description"],
+            derived_type=fields["derived_type"],
         )
         await store.replace_note_chunks(
             note_row=note_row,
@@ -1034,7 +1034,6 @@ async def reindex_kb(
     branch: Optional[str] = "main",
     force_full: bool = False,
     is_active: Optional[Callable[[], Awaitable[bool]]] = None,
-    derive_types: bool = False,
 ) -> Dict[str, Any]:
     """Bring a KB's chunk-granular index up to the repo's HEAD.
 
@@ -1060,6 +1059,11 @@ async def reindex_kb(
     and must not wedge the watermark forever. Legacy pathless rows whose file no
     longer exists are invisible to the diff and left for the offline frontmatter
     audit (§11 migration-hygiene gate).
+
+    A KB indexed before ``derived_type`` existed gets one extra step on its next
+    run, also when its HEAD is already covered: the files of its learnings are
+    read and the types their tags or folders name are stored
+    (:func:`_derive_indexed_types`). Nothing is embedded for it.
 
     Runs are serialized per KB (see :func:`kb_index_lock`); distinct KBs proceed
     concurrently.
@@ -1105,7 +1109,6 @@ async def reindex_kb(
             branch=branch,
             root_path=normalized_root,
             force_full=force_full,
-            derive_types=derive_types,
         )
 
 
@@ -1119,7 +1122,6 @@ async def _reindex_kb_unlocked(
     branch: Optional[str],
     root_path: str,
     force_full: bool = False,
-    derive_types: bool = False,
 ) -> Dict[str, Any]:
     """The reindex cycle body — call through :func:`reindex_kb` (per-KB lock)."""
     # Read the durable as-of marker before contacting the source. Every failure
@@ -1158,13 +1160,13 @@ async def _reindex_kb_unlocked(
         return _empty_summary("no-head", indexed_commit=previous_indexed_commit)
 
     embedding_stamp = embedding_version_for_service(embedding_service)
-    current_version = reindex_pipeline_version(
-        embedding_stamp, root_path, derive_types=derive_types
-    )
+    current_version = reindex_pipeline_version(embedding_stamp, root_path)
+    types_derived = wm is not None and wm.types_derived_at is not None
     if (
         wm is not None
         and wm.indexed_commit == head
         and wm.pipeline_version == current_version
+        and types_derived
         and not force_full
     ):
         await _set_reindex_status(
@@ -1270,7 +1272,7 @@ async def _reindex_kb_unlocked(
                 full=full,
                 plan_full=plan_full,
                 previous_indexed_commit=previous_indexed_commit,
-                derive_types=derive_types,
+                types_derived=types_derived,
             )
     except Exception as exc:
         detail = str(exc)[-2000:] or "Git snapshot failed"
@@ -1294,6 +1296,87 @@ async def _reindex_kb_unlocked(
         )
 
 
+async def _derive_indexed_types(
+    *,
+    snapshot: Any,
+    store: Any,
+    kb_id: uuid.UUID,
+    current_map: Dict[str, str],
+    indexed_now: Set[str],
+) -> None:
+    """Give the notes that are already indexed their derived type, once per KB.
+
+    ``knowledge_index.derived_type`` came later than most rows, and a row says
+    ``learning`` both for a file that says so and for one that names no type.
+    Only the file tells them apart, so the files of the learnings are read and
+    parsed; nothing is embedded, and no other column changes. The notes this run
+    has just indexed (``indexed_now``) have their type, and rows whose file
+    changed get it from the diff that indexes them again.
+
+    Safe to stop and to repeat: every batch is stored on its own, a row that
+    has its type is no candidate any more, and the KB is only marked as done
+    when every file could be read. Until then the next sweep goes on.
+    """
+    rows = await store.list_learnings_without_derived_type(kb_id)
+    candidates = {
+        path: sha
+        for path, sha in rows.items()
+        if sha and current_map.get(path) == sha and path not in indexed_now
+    }
+    prefetch = getattr(snapshot, "prefetch", None)
+    if prefetch is not None and len(candidates) >= _ARCHIVE_PREFETCH_THRESHOLD:
+        await prefetch()
+
+    def file_type(path: str, text: str) -> Optional[str]:
+        try:
+            fm, body = parse_note_md(text)
+        except ValueError:
+            return None
+        return note_fields(path, fm, body)["derived_type"]
+
+    unread = 0
+    batch: List[Tuple[str, str, str]] = []
+    stored: Counter[str] = Counter()
+
+    async def store_batch() -> None:
+        if batch:
+            await store.set_derived_types(kb_id, list(batch))
+            stored.update(derived for _path, _sha, derived in batch)
+            batch.clear()
+
+    for path, sha in sorted(candidates.items()):
+        text = await snapshot.get_file(path)
+        if text is None:
+            unread += 1
+            continue
+        derived = await asyncio.to_thread(file_type, path, text)
+        if derived is not None:
+            batch.append((path, sha, derived))
+        if len(batch) >= _DERIVED_TYPE_BATCH:
+            await store_batch()
+    await store_batch()
+
+    if unread:
+        logger.warning(
+            "kb_reindex[%s]: %d file(s) could not be read for their type; "
+            "the next sweep tries them again",
+            kb_id,
+            unread,
+        )
+    else:
+        await store.mark_types_derived(kb_id)
+    if candidates:
+        logger.info(
+            "kb_reindex[%s]: %d of %d indexed learning(s) name no type in their "
+            "file and are now shown with the one from their tag or folder (%s); "
+            "the backlog and lifetimes still count them as learnings",
+            kb_id,
+            sum(stored.values()),
+            len(candidates),
+            ", ".join(f"{name} {n}" for name, n in stored.most_common()) or "none",
+        )
+
+
 async def _reindex_snapshot(
     *,
     snapshot: Any,
@@ -1309,7 +1392,7 @@ async def _reindex_snapshot(
     full: bool,
     previous_indexed_commit: Optional[str],
     plan_full: Optional[bool] = None,
-    derive_types: bool = False,
+    types_derived: bool = True,
 ) -> Dict[str, Any]:
     """Index one immutable source snapshot, which owns all blob reads.
 
@@ -1382,6 +1465,7 @@ async def _reindex_snapshot(
         posixpath.basename(p)[: -len(".md")][:_NOTE_ID_MAX] for p in current_map
     }
     unread_files = False
+    indexed_now: Set[str] = set()
     for path in upsert_paths:
         try:
             text = await snapshot.get_file(path)
@@ -1400,7 +1484,6 @@ async def _reindex_snapshot(
                 blob_sha=current_map[path],
                 embedding_stamp=embedding_stamp,
                 movable_paths=delete_paths,
-                derive_type=derive_types,
             )
         except NoteIndexError as err:
             if err.note_id:
@@ -1440,6 +1523,7 @@ async def _reindex_snapshot(
             continue
 
         upserted += 1
+        indexed_now.add(path)
         # Throttled determinate-progress bump (best-effort).
         if upserted % _PROGRESS_BUMP_EVERY == 0:
             try:
@@ -1504,6 +1588,25 @@ async def _reindex_snapshot(
             error_fingerprint=fingerprint,
         )
         await _warn_if_wedged(store, kb_id, errors, fingerprint)
+
+    # Non-fatal like the orphan pass: a label must not fail the reindex. The
+    # watermark row this marks exists by now.
+    if not types_derived:
+        try:
+            await _derive_indexed_types(
+                snapshot=snapshot,
+                store=store,
+                kb_id=kb_id,
+                current_map=current_map,
+                indexed_now=indexed_now,
+            )
+        except Exception as exc:
+            logger.warning(
+                "kb_reindex[%s]: deriving note types stopped (%r); the next sweep "
+                "goes on",
+                kb_id,
+                exc,
+            )
 
     # Final progress reflects what durably landed this run so the bar doesn't
     # stall between the last throttled bump and completion (best-effort).

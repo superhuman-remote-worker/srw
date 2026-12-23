@@ -28,8 +28,10 @@ from orchestrator.schemas.knowledge import (
     KnowledgeProjectionRequest,
     KnowledgeSearchRequest,
 )
+from orchestrator.services.kb_reindex import derived_note_type
 from orchestrator.services.knowledge_projection import KnowledgeGraphHandle
 from shared.backlog_tags import OFFICER_ONLY_TAGS, normalize_tag
+from shared.runtime.services.knowledge_store import SHOWN_NOTE_TYPE_SQL
 
 if TYPE_CHECKING:  # pragma: no cover - import cycle-free typing only
     from orchestrator.services.knowledge_index import KnowledgeIndexDependencies
@@ -62,6 +64,20 @@ class KnowledgeOperationDependencies:
 # =============================================================================
 
 
+def _with_shown_type(row: dict[str, Any]) -> dict[str, Any]:
+    """A ``knowledge_index`` row as the API answers it.
+
+    ``note_type`` is the type to show. When the note's file names none it comes
+    from its tag or folder, and ``note_type_derived`` says so: such an issue is
+    in no backlog, and such a plan does not expire.
+    """
+    derived = row.pop("derived_type", None)
+    row["note_type_derived"] = derived is not None
+    if derived is not None:
+        row["note_type"] = derived
+    return row
+
+
 async def get_knowledge_summary(
     project_id: str, *, dependencies: KnowledgeOperationDependencies
 ) -> dict[str, Any]:
@@ -70,8 +86,9 @@ async def get_knowledge_summary(
         async with dependencies.vector_db.acquire() as conn:
             # Counts by type
             type_rows = await conn.fetch(
-                "SELECT note_type, COUNT(*) as cnt FROM knowledge_index "
-                "WHERE project_id = $1 GROUP BY note_type ORDER BY cnt DESC",
+                f"SELECT {SHOWN_NOTE_TYPE_SQL} AS note_type, COUNT(*) as cnt "
+                "FROM knowledge_index "
+                "WHERE project_id = $1 GROUP BY 1 ORDER BY cnt DESC",
                 project_id,
             )
             by_type = {r["note_type"]: r["cnt"] for r in type_rows}
@@ -89,12 +106,13 @@ async def get_knowledge_summary(
 
             # Recent notes (last 5)
             recent_rows = await conn.fetch(
-                "SELECT note_id, title, note_type, status, modified_at "
+                "SELECT note_id, title, note_type, derived_type, status, "
+                "modified_at "
                 "FROM knowledge_index WHERE project_id = $1 "
                 "ORDER BY modified_at DESC LIMIT 5",
                 project_id,
             )
-            recent = [dict(r) for r in recent_rows]
+            recent = [_with_shown_type(dict(r)) for r in recent_rows]
 
         # kb_gardening G10: hygiene counters beside the raw totals, so the
         # cockpit and MCP summary can show retired-but-on-disk, orphaned
@@ -138,7 +156,10 @@ async def list_knowledge_notes(
     offset: int,
     dependencies: KnowledgeOperationDependencies,
 ) -> dict[str, Any]:
-    """List knowledge notes for a project with optional filters. F5: member-only."""
+    """List knowledge notes for a project with optional filters. F5: member-only.
+
+    ``note_type`` matches the type the answer shows (:func:`_with_shown_type`).
+    """
     try:
         async with dependencies.vector_db.acquire() as conn:
             conditions = ["project_id = $1"]
@@ -146,7 +167,7 @@ async def list_knowledge_notes(
             idx = 2
 
             if note_type:
-                conditions.append(f"note_type = ${idx}")
+                conditions.append(f"{SHOWN_NOTE_TYPE_SQL} = ${idx}")
                 params.append(note_type)
                 idx += 1
             if status:
@@ -174,7 +195,8 @@ async def list_knowledge_notes(
             # Fetch page
             params.extend([limit, offset])
             rows = await conn.fetch(
-                f"SELECT id, note_id, title, note_type, status, confidence, "
+                f"SELECT id, note_id, title, note_type, derived_type, status, "
+                f"confidence, "
                 f"tags, keywords, job_id, phase, "
                 f"LEFT(content, 300) as content_preview, "
                 f"created_at, modified_at "
@@ -183,7 +205,7 @@ async def list_knowledge_notes(
                 f"LIMIT ${idx} OFFSET ${idx + 1}",
                 *params,
             )
-            notes = [dict(r) for r in rows]
+            notes = [_with_shown_type(dict(r)) for r in rows]
 
         return {"notes": notes, "total": total, "limit": limit, "offset": offset}
     except Exception as e:
@@ -206,7 +228,7 @@ async def get_knowledge_note(
                 status_code=404,
                 detail=f"Note '{note_id}' not found in project '{project_id}'",
             )
-        result = dict(row)
+        result = _with_shown_type(dict(row))
         # Remove binary/vector fields from response
         result.pop("embedding", None)
         result.pop("search_doc", None)
@@ -227,7 +249,8 @@ async def get_knowledge_note(
                     "direction": n.direction,
                     "target": n.id,
                     "target_title": n.title,
-                    "target_type": n.type,
+                    "target_type": n.derived_type or n.type,
+                    "target_type_derived": n.derived_type is not None,
                 }
                 for n in related.notes
             ]
@@ -414,7 +437,7 @@ async def search_knowledge(
 
             notes = []
             for r in rows:
-                d = dict(r)
+                d = _with_shown_type(dict(r))
                 d.pop("embedding", None)
                 d.pop("search_doc", None)
                 notes.append(d)
@@ -606,6 +629,20 @@ async def update_knowledge_note(
                 idx += 1
                 updates.append(f"ready_at = ${idx}::timestamptz")
                 params.append(canonical_ready_at)
+                idx += 1
+                # A file without a type goes by its tags, and with a status
+                # change in the same request the sweep has no reason to read
+                # it again.
+                updates.append(
+                    "derived_type = CASE WHEN derived_type IS NULL THEN NULL "
+                    f"ELSE ${idx} END"
+                )
+                params.append(
+                    derived_note_type(
+                        str(row.get("path") or ""),
+                        [str(tag) for tag in canonical_tags],
+                    )
+                )
                 idx += 1
 
             updates.append("modified_at = NOW()")

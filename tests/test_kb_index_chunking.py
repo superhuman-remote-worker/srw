@@ -621,11 +621,19 @@ class TestUpsertKbNoteDescription:
         return query, params
 
     @pytest.mark.asyncio
-    async def test_binds_the_description_as_the_last_parameter(self):
+    async def test_binds_the_description(self):
         query, params = await self._upsert(description="Why JWT.")
-        assert "ready_at, description)" in query
-        assert "$22, $23)" in query
+        assert "ready_at, description, derived_type)" in query
+        assert "$22, $23, $24)" in query
         assert params[22] == "Why JWT."
+
+    @pytest.mark.asyncio
+    async def test_a_file_that_names_its_type_clears_a_derived_one(self):
+        query, params = await self._upsert()
+        assert "derived_type = $24" in query.split("ON CONFLICT")[1]
+        assert params[23] is None
+        _, params = await self._upsert(derived_type="issue")
+        assert params[23] == "issue"
 
     @pytest.mark.asyncio
     async def test_overwrites_on_conflict_without_a_sentinel(self):
@@ -1286,6 +1294,7 @@ class TestListNotes:
                 "priority": 1,
                 "title": "T",
                 "note_type": "decision",
+                "derived_type": None,
                 "status": "active",
                 "confidence": "high",
             }
@@ -1309,7 +1318,7 @@ class TestListNotes:
         )
         sql, *params = mock_db.fetch.call_args[0]
         assert "kb_id" in sql
-        assert "note_type =" in sql
+        assert "COALESCE(derived_type, note_type) =" in sql
         assert "status =" in sql
         assert "job_id =" in sql
         assert "ANY(tags)" in sql  # tag membership against the array column
@@ -1326,7 +1335,7 @@ class TestListNotes:
         await store.list_notes(kb_id=kb)
         sql, *params = mock_db.fetch.call_args[0]
         assert "kb_id = $1" in sql
-        assert "note_type =" not in sql  # no type filter clause when unfiltered
+        assert "COALESCE(" not in sql  # no type filter clause when unfiltered
         assert kb in params
 
 

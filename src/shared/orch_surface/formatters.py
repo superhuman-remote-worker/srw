@@ -2888,6 +2888,12 @@ def format_todo_archive_detail(
 # =============================================================================
 
 
+def _fmt_note_type(note: dict[str, Any]) -> str:
+    """A note's type, marked when its file names none (``issue, derived``)."""
+    ntype = note.get("note_type", "")
+    return f"{ntype}, derived" if note.get("note_type_derived") else ntype
+
+
 def format_knowledge_summary(project_id: str, data: dict[str, Any]) -> str:
     """Format knowledge base summary statistics."""
     total = data.get("total", 0)
@@ -2912,7 +2918,7 @@ def format_knowledge_summary(project_id: str, data: dict[str, Any]) -> str:
         lines.append("Recent notes:")
         for note in recent:
             title = note.get("title", "Untitled")
-            ntype = note.get("note_type", "")
+            ntype = _fmt_note_type(note)
             status = note.get("status", "")
             modified = str(note.get("modified_at", ""))[:19]
             lines.append(f"  [{ntype}] {title} ({status}) — {modified}")
@@ -2937,7 +2943,7 @@ def format_knowledge_notes(data: dict[str, Any]) -> str:
     for note in notes:
         note_id = note.get("note_id", "?")
         title = note.get("title", "Untitled")
-        ntype = note.get("note_type", "")
+        ntype = _fmt_note_type(note)
         status = note.get("status", "")
         confidence = note.get("confidence")
         preview = note.get("content_preview", "")
@@ -2970,7 +2976,7 @@ def format_knowledge_note_detail(data: dict[str, Any]) -> str:
     """Format a single knowledge note with full content."""
     note_id = data.get("note_id", "?")
     title = data.get("title", "Untitled")
-    ntype = data.get("note_type", "")
+    ntype = _fmt_note_type(data)
     status = data.get("status", "")
 
     lines = [f"Knowledge Note: {title}\n"]
@@ -3041,7 +3047,7 @@ def format_knowledge_search(data: dict[str, Any]) -> str:
     for i, note in enumerate(notes, 1):
         note_id = note.get("note_id", "?")
         title = note.get("title", "Untitled")
-        ntype = note.get("note_type", "")
+        ntype = _fmt_note_type(note)
         status = note.get("status", "")
         score = note.get("score") or note.get("rank")
 

@@ -37,7 +37,8 @@ MAX_HOPS = 3
 _HOP_SQL = """
 WITH x AS (
   SELECT x.src, x.dst, bool_or(x.fwd) AS fwd, bool_or(NOT x.fwd) AS back,
-         min(ki.title) AS title, min(ki.note_type) AS note_type
+         min(ki.title) AS title, min(ki.note_type) AS note_type,
+         min(ki.derived_type) AS derived_type
   FROM (
     SELECT source_id AS src, target_id AS dst, true AS fwd FROM knowledge_links
      WHERE kb_id = $1 AND source_id = ANY($2::text[])
@@ -50,10 +51,11 @@ WITH x AS (
   WHERE x.dst <> x.src
   GROUP BY x.src, x.dst
 ), d AS (SELECT src, count(*) AS deg FROM x GROUP BY src)
-SELECT x.src, x.dst, d.deg, x.fwd, x.back, x.title, x.note_type
+SELECT x.src, x.dst, d.deg, x.fwd, x.back, x.title, x.note_type,
+       x.derived_type
   FROM x JOIN d USING (src) WHERE d.deg <= $3 OR x.src = $4
 UNION ALL
-SELECT d.src, NULL, d.deg, NULL, NULL, NULL, NULL FROM d WHERE d.deg > $3 AND d.src <> $4
+SELECT d.src, NULL, d.deg, NULL, NULL, NULL, NULL, NULL FROM d WHERE d.deg > $3 AND d.src <> $4
 """
 
 # $1 the knowledge base, $2 the notes found last, $3 HUB_LINKS.
@@ -77,11 +79,13 @@ SELECT x.src, count(*) AS deg FROM (
 class RelatedNote:
     id: str
     title: str
-    type: str  # knowledge_index.note_type
+    type: str  # knowledge_index.note_type: what the note's file says
     distance: int  # 1..3
     direction: Optional[str] = None  # "outgoing" | "incoming" | "both"; distance 1 only
     via: Tuple[str, ...] = ()  # at most 2 connecting note ids, largest share first
     via_more: int = 0  # further connecting notes, not named
+    # What the tag or folder of a file without a type names; for display only.
+    derived_type: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -112,7 +116,7 @@ async def walk_related(
     max_hops = max(1, min(MAX_HOPS, int(max_hops)))
     start = note_id
     distance: Dict[str, int] = {start: 0}
-    info: Dict[str, Tuple[str, str]] = {}
+    info: Dict[str, Tuple[str, str, Optional[str]]] = {}
     direction: Dict[str, str] = {}
     score: Dict[str, Fraction] = {}
     via: Dict[str, Dict[str, Fraction]] = {}
@@ -136,7 +140,7 @@ async def walk_related(
             if dst not in distance:
                 distance[dst] = d
                 level.append(dst)
-                info[dst] = (row["title"], row["note_type"])
+                info[dst] = (row["title"], row["note_type"], row["derived_type"])
                 score[dst] = Fraction(0)
                 via[dst] = {}
             if distance[dst] != d:
@@ -170,7 +174,7 @@ async def walk_related(
             frontier = level
 
     def title_key(n: str) -> str:
-        return info.get(n, ("", ""))[0].casefold()
+        return info.get(n, ("", "", None))[0].casefold()
 
     found = sorted(listed(), key=lambda n: (distance[n], -score[n], title_key(n), n))
     notes = []
@@ -187,6 +191,7 @@ async def walk_related(
                 direction=direction.get(n),
                 via=tuple(k for k, _ in connecting[:2]),
                 via_more=max(0, len(connecting) - 2),
+                derived_type=info[n][2],
             )
         )
     return RelatedNotes(

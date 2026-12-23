@@ -126,6 +126,7 @@ async def test_lists_direct_links_in_both_directions(vector_pool):
             "target": "b",
             "target_title": "Bravo",
             "target_type": "learning",
+            "target_type_derived": False,
         },
         {
             "type": "references",
@@ -133,6 +134,7 @@ async def test_lists_direct_links_in_both_directions(vector_pool):
             "target": "c",
             "target_title": "Charlie",
             "target_type": "learning",
+            "target_type_derived": False,
         },
         {
             "type": "references",
@@ -140,6 +142,7 @@ async def test_lists_direct_links_in_both_directions(vector_pool):
             "target": "d",
             "target_title": "Delta",
             "target_type": "learning",
+            "target_type_derived": False,
         },
     ]
     assert result["relationships_total"] == 3
