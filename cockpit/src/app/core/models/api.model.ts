@@ -3369,6 +3369,22 @@ export interface JobProgress {
   updated_at?: string;
   completed_at?: string;
   failed_at?: string | null;
+  /**
+   * The list of steps the job's agent keeps for itself, in the order it wrote
+   * them. Empty for a job that keeps none; absent from an older server.
+   */
+  tasks?: JobTask[];
+}
+
+/** One step on a job's own task list. */
+export interface JobTask {
+  id: string;
+  description: string;
+  status: 'pending' | 'in_progress' | 'completed';
+  priority: string;
+  notes: string;
+  created_at: string | null;
+  completed_at: string | null;
 }
 
 // =============================================================================

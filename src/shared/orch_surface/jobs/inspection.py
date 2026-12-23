@@ -818,13 +818,15 @@ async def get_job_progress(
     suspected_stuck | unavailable | terminal) computed server-side from
     control status, audit movement, and agent heartbeat — the same
     computation SITREP and get_stuck_jobs use. Never fabricates a
-    percentage or an ETA.
+    percentage or an ETA. Ends with the list of steps the job's agent keeps
+    for itself, when it keeps one.
 
     Args:
         job_id: Job UUID
 
     Returns:
-        Liveness state with observed timestamps, reasons, and elapsed time
+        Liveness state with observed timestamps, reasons, elapsed time, and
+        the agent's task list
     """
     try:
         resolved = await resolve_job_id(client, caller, job_id)

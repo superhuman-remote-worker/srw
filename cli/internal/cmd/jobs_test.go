@@ -1052,7 +1052,8 @@ func TestDescribeJob(t *testing.T) {
 	h.record("GET /api/jobs/"+jobID, 200, map[string]any{"id": jobID, "title": "Summary", "description": "Summarise\nthe issues", "config_name": "scholar",
 		"execution_lane": "pinned", "phases": false, "network_tier": "no-internet", "network_tier_source": "project",
 		"created_at": "2026-11-17T09:00:00Z"})
-	h.record("GET "+jobRoute("/progress"), 200, map[string]any{"status": "paused", "state": "waiting", "reasons": []string{"paused by control plane"}, "held_by": "operator"})
+	h.record("GET "+jobRoute("/progress"), 200, map[string]any{"status": "paused", "state": "waiting", "reasons": []string{"paused by control plane"}, "held_by": "operator",
+		"tasks": []any{map[string]any{"id": "task_1", "description": "Group the issues", "status": "completed"}, map[string]any{"id": "task_2", "description": "Check the numbers", "status": "pending"}}})
 	h.record("GET "+jobRoute("/todos"), 200, map[string]any{"current": []any{map[string]any{"content": "Read the issues", "status": "completed"}, map[string]any{"content": "Write the summary", "status": "pending"}}, "archives": []any{1}})
 	h.record("GET "+jobRoute("/frozen"), 200, map[string]any{"summary": "Half done", "deliverables": []string{"output/summary.md"}})
 	// No completion report yet: a 404 that means "none".
@@ -1064,6 +1065,7 @@ func TestDescribeJob(t *testing.T) {
 	want(t, out, "Job:              "+jobID, "Title:            Summary", "Status:           paused", "State:            waiting: paused by control plane",
 		"Held by:          operator", "Plans in phases:  no", "Network:          No internet (project default)",
 		"Expert:           scholar", "Task:\n  Summarise\n  the issues",
+		"The agent's task list:\n  [completed] Group the issues\n  [pending] Check the numbers",
 		"[completed] Read the issues", "[pending] Write the summary", "Archived to-do lists: 1", "summary: Half done", `deliverables: ["output/summary.md"]`)
 	if strings.Contains(out, "Completion report") {
 		t.Errorf("a missing report was printed:\n%s", out)

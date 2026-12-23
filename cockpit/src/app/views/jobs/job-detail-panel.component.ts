@@ -20,12 +20,14 @@ import {
   JobSubagent,
   JobSubagentStatus,
   JobSubjob,
+  JobTask,
   JobUsage,
   WorkspaceContractProjection,
 } from '../../core/models/api.model';
 import {JobSummary} from '../../core/models/audit.model';
 import {VMCreationWaitComponent} from '../../core/components/vm-creation-wait.component';
 import {AppBadgeComponent, BadgeTone} from '../../ui/badge';
+import {AppIconComponent} from '../../ui/icon';
 import {AppSpinnerComponent} from '../../ui/spinner';
 import {asRecord, isTerminalJobStatus, jobStatusTone} from '../../core/util/job-status';
 import {jobRunsInVm, workspaceLifecycleReasonKey, workspaceLifecycleSince} from '../../core/util/vm-lifecycle';
@@ -446,7 +448,7 @@ export function failureReason(
   selector: 'app-job-detail-panel',
   standalone: true,
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [RouterLink, DatePipe, TranslocoModule, AppBadgeComponent, AppSpinnerComponent, VMCreationWaitComponent, JobLiveSessionPanelComponent],
+  imports: [RouterLink, DatePipe, TranslocoModule, AppBadgeComponent, AppIconComponent, AppSpinnerComponent, VMCreationWaitComponent, JobLiveSessionPanelComponent],
   template: `
     <div class="detail-panel">
       @if (job().description) {
@@ -732,6 +734,31 @@ export function failureReason(
             </ul>
           }
         </div>
+      }
+
+      @if (tasks().length > 0) {
+        <section class="detail-tasks" data-testid="job-tasks">
+          <span class="subjobs-label">
+            {{ 'jobs.detail.tasks' | transloco: {done: completedTasks(), total: tasks().length} }}
+          </span>
+          <ul>
+            @for (task of tasks(); track task.id) {
+              <li [class.task-completed]="task.status === 'completed'">
+                <app-icon
+                  size="sm"
+                  class="task-check"
+                  [ariaLabel]="('jobs.detail.taskStatus.' + task.status) | transloco"
+                >{{ taskIcon(task) }}</app-icon>
+                <div class="task-text">
+                  <span class="task-desc">{{ task.description }}</span>
+                  @if (task.notes) {
+                    <span class="task-notes">{{ task.notes }}</span>
+                  }
+                </div>
+              </li>
+            }
+          </ul>
+        </section>
       }
 
       @if (subjobs().length > 0) {
@@ -1087,6 +1114,48 @@ export function failureReason(
         font-variant-numeric: tabular-nums;
         white-space: nowrap;
       }
+      .detail-tasks {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      .detail-tasks ul {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        margin: 0;
+        padding: 0;
+        list-style: none;
+      }
+      .detail-tasks li {
+        display: flex;
+        align-items: flex-start;
+        gap: 6px;
+        font-size: 13px;
+        line-height: 1.4;
+        color: var(--text-primary);
+      }
+      .task-check {
+        flex-shrink: 0;
+        color: var(--text-muted);
+      }
+      .task-text {
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
+        overflow-wrap: anywhere;
+      }
+      .task-notes {
+        font-size: 12px;
+        color: var(--text-muted);
+      }
+      .task-completed .task-check {
+        color: var(--success);
+      }
+      .task-completed .task-desc {
+        color: var(--text-muted);
+        text-decoration: line-through;
+      }
       .detail-subjobs {
         display: flex;
         flex-direction: column;
@@ -1326,6 +1395,11 @@ export class JobDetailPanelComponent {
   }
 
   /** The tree as the server knows it. Empty while loading or after a failure. */
+  /** The agent's own list of steps; the list view asks for it again while the job runs. */
+  readonly tasks = computed<JobTask[]>(() => this.data()?.progress?.tasks ?? []);
+  readonly completedTasks = computed(
+    () => this.tasks().filter((task) => task.status === 'completed').length,
+  );
   readonly subjobs = computed<JobSubjob[]>(() => this.data()?.subjobs ?? []);
   readonly subagents = computed<JobSubagent[]>(() => this.data()?.subagents ?? []);
   readonly sessions = computed<LiveSession[]>(() => this.data()?.sessions ?? []);
@@ -1344,6 +1418,11 @@ export class JobDetailPanelComponent {
    * precisely the state that made a `waiting` parent look stalled.
    */
   readonly hiddenCount = computed(() => Math.max(0, this.subjobs().length - this.childCount()));
+
+  taskIcon(task: JobTask): string {
+    if (task.status === 'completed') return 'check_circle';
+    return task.status === 'in_progress' ? 'pending' : 'radio_button_unchecked';
+  }
 
   setScope(scope: UsageScope): void {
     this.scope.set(scope);

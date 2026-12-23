@@ -1301,6 +1301,12 @@
         "error": "Fehler",
         "cancelled": "Abgebrochen"
       },
+      "tasks": "Aufgabenliste ({{done}} von {{total}} erledigt)",
+      "taskStatus": {
+        "pending": "Offen",
+        "in_progress": "In Arbeit",
+        "completed": "Erledigt"
+      },
       "tokens": "Tokens",
       "unknown": "Unbekannt",
       "usage": "Verbrauch",
@@ -5429,7 +5435,7 @@
       "noJobHint": "Aufgaben erscheinen hier",
       "noTodos": "Keine Aufgaben in dieser Phase",
       "planningHint": "Der Agent befindet sich möglicherweise in der strategischen Planung",
-      "directTaskHint": "Dieser Job erledigt seine Aufgabe direkt, ohne Phasen, und hat keine Aufgabenliste.",
+      "directTaskHint": "Dieser Job erledigt seine Aufgabe direkt, ohne Phasen, und hat hier keine Aufgabenliste. Führt der Agent eine eigene Liste, finden Sie sie unter „Aufträge“ in den Details des Jobs.",
       "archiveHint": "Für dieses Archiv sind keine Aufgaben erfasst"
     },
     "priorityHigh": "HOCH",

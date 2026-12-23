@@ -29,7 +29,7 @@ import {
   waitingReason,
   workspaceBackendLabel,
 } from './job-detail-panel.component';
-import type {Job, JobSubagent, JobSubjob, JobUsage, WorkspaceLifecycleView} from '../../core/models/api.model';
+import type {Job, JobProgress, JobSubagent, JobSubjob, JobTask, JobUsage, WorkspaceLifecycleView} from '../../core/models/api.model';
 import type {JobSummary} from '../../core/models/audit.model';
 import en from '../../../assets/i18n/en.json';
 import de from '../../../assets/i18n/de-DE.json';
@@ -116,6 +116,64 @@ describe('sessions above the subagent roster', () => {
     const roster = root.querySelector('.detail-subagents');
     expect(panel).not.toBeNull();
     expect(panel?.nextElementSibling).toBe(roster);
+  });
+});
+
+describe('the task list of the agent', () => {
+  beforeAll(async () => {
+    await ɵresolveComponentResources(() => Promise.resolve(''));
+  });
+  afterEach(() => TestBed.resetTestingModule());
+
+  function render(tasks: JobTask[] | undefined, lang: 'en' | 'de' = 'en') {
+    TestBed.configureTestingModule({
+      imports: [JobDetailPanelComponent, TranslocoTestingModule.forRoot({
+        langs: {en, de}, translocoConfig: {availableLangs: ['en', 'de'], defaultLang: lang},
+      })], providers: [provideRouter([])],
+    });
+    const transloco = TestBed.inject(TranslocoService);
+    transloco.setTranslation(lang === 'en' ? en : de, lang);
+    transloco.setActiveLang(lang);
+    const fixture = TestBed.createComponent(JobDetailPanelComponent);
+    Object.defineProperty(fixture.componentInstance, 'job', {value: signal({
+      id: 'job-1', status: 'processing', created_at: '2026-12-23T08:00:00Z',
+    } as JobSummary)});
+    Object.defineProperty(fixture.componentInstance, 'data', {value: signal({
+      loading: false, error: false, detail: null, usage: null,
+      progress: {job_id: 'job-1', status: 'processing', tasks} as JobProgress,
+      usageSubtree: null, loadingSubtree: false, subtreeAttempted: false, subjobs: [],
+      subagents: [], sessions: [],
+    } satisfies JobDetailState)});
+    fixture.detectChanges();
+    return (fixture.nativeElement as HTMLElement).querySelector('[data-testid="job-tasks"]');
+  }
+
+  const task = (over: Partial<JobTask>): JobTask => ({
+    id: 'task_1', description: 'Read the reports', status: 'pending', priority: 'medium',
+    notes: '', created_at: null, completed_at: null, ...over,
+  });
+
+  it.each([[undefined], [[]]])('is left out when the job keeps none (%s)', (tasks) => {
+    expect(render(tasks as JobTask[] | undefined)).toBeNull();
+  });
+
+  it('shows every step in the order the agent wrote them, with what is done', () => {
+    const list = render([
+      task({status: 'completed', notes: 'three of them'}),
+      task({id: 'task_2', description: 'Write the summary'}),
+    ]);
+    expect(list?.textContent).toContain('Task list (1 of 2 completed)');
+    const steps = [...list!.querySelectorAll('li')];
+    expect(steps.map((li) => li.querySelector('.task-desc')?.textContent)).toEqual([
+      'Read the reports', 'Write the summary',
+    ]);
+    expect(steps.map((li) => li.classList.contains('task-completed'))).toEqual([true, false]);
+    expect(steps[0].querySelector('.task-notes')?.textContent).toBe('three of them');
+    expect(steps[1].querySelector('.task-notes')).toBeNull();
+  });
+
+  it('is worded in German', () => {
+    expect(render([task({})], 'de')?.textContent).toContain('Aufgabenliste (0 von 1 erledigt)');
   });
 });
 

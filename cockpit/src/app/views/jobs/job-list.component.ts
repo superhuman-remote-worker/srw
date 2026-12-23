@@ -12,7 +12,7 @@ import {
   viewChild,
 } from '@angular/core';
 import {takeUntilDestroyed} from '@angular/core/rxjs-interop';
-import {catchError, forkJoin, of} from 'rxjs';
+import {catchError, finalize, forkJoin, of} from 'rxjs';
 import {DatePipe} from '@angular/common';
 import {ActivatedRoute, ParamMap, Router} from '@angular/router';
 import {ApiService} from '../../core/services/api.service';
@@ -76,7 +76,7 @@ import {JobCloudAction, jobCloudAction} from '../../core/util/job-cloud';
 import {newRequestId} from '../../core/util/request-id';
 import {jobWorkspaceUrl} from '../../core/util/job-workspace-url';
 import {JOB_TITLE_MAX_LENGTH, jobDisplayName, jobMayStillBeNamed, jobNameSuggestion} from '../../core/util/job-name';
-import {plansInPhases} from '../../core/util/phases';
+import {plansInPhases, worksWithoutPhases} from '../../core/util/phases';
 import {AppInlineEditableTextComponent} from '../../ui/inline-editable-text';
 import {mayChangeJob, projectRoles} from '../../core/util/job-control';
 import {uuidParam} from '../../core/util/uuid-param';
@@ -1479,11 +1479,17 @@ export class JobListComponent implements OnInit, OnDestroy {
         this.reloadOpenPanels({liveOnly: true});
       }
     }, 30000);
+    this.taskListInterval = setInterval(() => {
+      if (this.canPoll()) this.refreshOpenTaskLists();
+    }, JobListComponent.TASK_LIST_REFRESH_MS);
   }
 
   ngOnDestroy(): void {
     if (this.refreshInterval) {
       clearInterval(this.refreshInterval);
+    }
+    if (this.taskListInterval) {
+      clearInterval(this.taskListInterval);
     }
     if (this.nameWatch) {
       clearTimeout(this.nameWatch);
@@ -1553,6 +1559,42 @@ export class JobListComponent implements OnInit, OnDestroy {
       const wantSubtree = state.subtreeAttempted;
       this.loadJobDetail(jobId, true);
       if (wantSubtree) this.loadSubtreeUsage(jobId, true);
+    }
+  }
+
+  /** How soon a step the agent ticks shows in an open panel. */
+  private static readonly TASK_LIST_REFRESH_MS = 5000;
+  private taskListInterval: ReturnType<typeof setInterval> | null = null;
+  /** Open panels whose task list is being asked for right now. */
+  private readonly taskListReads = new Set<string>();
+
+  /**
+   * Keep the task list of a running job live while its panel is open.
+   *
+   * One light read, between the panel's own 30s refreshes. A job that plans in
+   * phases keeps no such list unless its config gives it one, so it is asked
+   * again only once it has steps.
+   */
+  private refreshOpenTaskLists(): void {
+    const running = new Set(
+      this.jobs().filter((job) => job.status === 'processing').map((job) => job.id),
+    );
+    for (const jobId of this.expandedJobIds()) {
+      const state = this.jobDetails()[jobId];
+      if (!running.has(jobId) || !state || state.loading || state.refreshing) continue;
+      if (this.taskListReads.has(jobId)) continue;
+      if (!worksWithoutPhases(state.detail) && !state.progress?.tasks?.length) continue;
+      this.taskListReads.add(jobId);
+      this.api
+        .getJobProgress(jobId)
+        .pipe(
+          takeUntilDestroyed(this.destroyRef),
+          finalize(() => this.taskListReads.delete(jobId)),
+        )
+        .subscribe((progress) => {
+          if (!progress) return;
+          this.jobDetails.update((cache) => ({...cache, [jobId]: {...cache[jobId], progress}}));
+        });
     }
   }
 

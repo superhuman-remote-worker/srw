@@ -21,11 +21,13 @@ from agent.core.workspace import WorkspaceManager
 from agent.managers import TodoManager
 from agent.managers.session_tasks import JobTaskManager
 from orchestrator.services.config_resolver import resolve_config
+from orchestrator.services.session_tool_policy import merged_session_tool_policy
 from shared.runtime.core.loader import (
     apply_no_phases,
     get_all_tool_names,
     load_config_from_resolved,
 )
+from shared.runtime.core.tool_report import compose_tool_view
 from tests._fs_backend import FilesystemTestBackend
 from tests._job_without_phases_harness import (
     DIRECT_TASK_TOOLS,
@@ -89,6 +91,23 @@ class TestWhichJobsGetIt:
     @pytest.mark.parametrize("off", [{"tasks": []}, {"session_task": []}])
     def test_one_line_in_the_expert_keeps_it_off(self, off):
         assert _tasks(_expert({"core": ["job_complete"], **off})) == []
+
+    @pytest.mark.parametrize(
+        "override, state",
+        [({}, "on"), ({"tools": {"tasks": []}}, "off"), ({"phases": True}, "off")],
+    )
+    def test_the_new_job_form_shows_the_switch(self, override, state):
+        configured, provenance = merged_session_tool_policy(
+            base_config_name="worker_base",
+            expert_row=None,
+            project_overrides=None,
+            request_override=override,
+            expert_type="worker",
+        )
+        row = compose_tool_view(
+            measured=None, configured=configured, provenance=provenance
+        )["tasks"]
+        assert (row["state"], row["settable"]) == (state, True)
 
     def test_the_officers_wake_check_stays_small(self):
         assert _tasks(_resolve("centurion-wake")) == []

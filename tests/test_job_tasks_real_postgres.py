@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import asyncpg
@@ -139,3 +141,41 @@ async def test_a_stateless_batch_writes_only_under_its_own_lease(db, lease):
     lease.update(str(uuid4()), 8)
     with pytest.raises(LeaseLostError):
         await db.list_job_tasks(job_id)
+
+
+@pytest.mark.asyncio
+async def test_the_progress_read_carries_the_list_as_it_is_now(db, pg_dsn):
+    from orchestrator.database.postgres import PostgresDB as OrchestratorDB
+    from orchestrator.services import job_inspection
+
+    job_id = await _job(db)
+    manager = JobTaskManager(job_id=job_id, postgres=db)
+    store = OrchestratorDB(connection_string=pg_dsn)
+    await store.connect()
+    try:
+
+        async def tasks():
+            payload = await job_inspection.get_job_progress(
+                job_id=job_id,
+                authorized_job={"id": job_id, "status": "processing"},
+                dependencies=SimpleNamespace(
+                    store=store,
+                    audit_reader=SimpleNamespace(
+                        is_available=False,
+                        get_audit_time_range=AsyncMock(return_value=None),
+                    ),
+                    completion_commands_enabled=False,
+                ),
+            )
+            return payload["tasks"]
+
+        assert await tasks() == []
+        await manager.add("read the reports", "low")
+        await manager.add("write the summary", "high")
+        await manager.complete("task_1", "three of them")
+        listed = await tasks()
+    finally:
+        await store.close()
+    # In the order they were written, in the shape the agent also uses.
+    assert [task["id"] for task in listed] == ["task_1", "task_2"]
+    assert sorted(manager.to_dict_list(), key=lambda task: task["id"]) == listed

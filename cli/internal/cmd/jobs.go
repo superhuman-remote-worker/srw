@@ -1208,6 +1208,12 @@ func (a *App) describeJob(ctx context.Context, typed string) error {
 	if task := strings.TrimSpace(text(job, "description")); task != "" {
 		fmt.Fprintf(a.Out, "\nTask:\n%s\n", indent(task))
 	}
+	if items := todoItems(seen["tasks"]); len(items) > 0 {
+		fmt.Fprintf(a.Out, "\nThe agent's task list:\n")
+		for _, item := range items {
+			fmt.Fprintf(a.Out, "  [%s] %s\n", item[0], item[1])
+		}
+	}
 	if items := todoItems(todos["current"]); len(items) > 0 {
 		fmt.Fprintf(a.Out, "\nTo-dos:\n")
 		for _, item := range items {

@@ -190,7 +190,7 @@ The manifest format is described in the
 | `srw run "TASK"` | Starts a job. The task can also come from `-f FILE` or standard input. |
 | `srw wait JOB` | Waits and reports the outcome as an exit code. |
 | `srw logs JOB` | Prints what the agent did. `-f` follows a running job. |
-| `srw describe job JOB` | Status, why it stopped, to-dos and the completion report. |
+| `srw describe job JOB` | Status, why it stopped, the agent's task list, to-dos and the completion report. |
 | `srw files JOB` and `srw cp JOB:PATH DEST` | Lists and copies the files the job pushed. |
 | `srw record job/JOB` | Saves the job's run record: how it ran, as the API serves it. |
 | `srw cancel`, `pause`, `resume`, `approve` | Control a job. `resume --feedback "…"` sends a job in review back to work. |

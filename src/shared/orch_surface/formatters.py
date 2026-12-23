@@ -1629,6 +1629,13 @@ def format_job_progress(job_id: str, data: dict[str, Any]) -> str:
     observed = data.get("observed_at")
     if observed:
         lines.append(f"Observed at: {observed}")
+    tasks = data.get("tasks") or []
+    if tasks:
+        done = sum(1 for task in tasks if task.get("status") == "completed")
+        lines.append(f"\nThe agent's task list ({done}/{len(tasks)} completed):")
+        for task in tasks:
+            notes = f" ({task['notes']})" if task.get("notes") else ""
+            lines.append(f"  [{task.get('status')}] {task.get('description')}{notes}")
     return "\n".join(lines)
 
 

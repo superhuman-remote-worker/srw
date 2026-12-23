@@ -2016,6 +2016,61 @@ describe('JobListComponent — live refresh', () => {
     expect(getJobSubagents).toHaveBeenCalledTimes(2);
   });
 
+  it('keeps the task list of a running job live while its panel is open', async () => {
+    const step = (id: string, status: string) => ({id, status, description: id});
+    let tasks = [step('task_1', 'pending')];
+    const getJobProgress = vi.fn().mockImplementation(() => of({job_id: 'a', tasks}));
+    const {fixture, component} = mountLogic({
+      api: {
+        getJobsPage: vi.fn().mockReturnValue(of(page([job('a', {status: 'processing'})]))),
+        getJob: vi.fn().mockReturnValue(of({id: 'a', phases: false})),
+        getJobProgress,
+      } as unknown as Partial<ApiService>,
+    });
+    fixture.detectChanges();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(getJobProgress).not.toHaveBeenCalled();
+
+    component.toggleExpand('a');
+    tasks = [step('task_1', 'completed'), step('task_2', 'pending')];
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(getJobProgress).toHaveBeenCalledTimes(2);
+    expect(component.jobDetails()['a'].progress?.tasks).toEqual(tasks);
+
+    // Paused, and then finished: nothing more to ask for.
+    component.toggleLive();
+    await vi.advanceTimersByTimeAsync(5_000);
+    component.toggleLive();
+    component.jobs.set([job('a', {status: 'completed'}) as JobSummary]);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(getJobProgress).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not ask again for a job with phases that keeps no list, or while an answer is due', async () => {
+    const pending = new Subject<never>();
+    const getJobProgress = vi.fn().mockImplementation((id: string) =>
+      id === 'slow' && getJobProgress.mock.calls.filter(([asked]) => asked === id).length > 1
+        ? pending
+        : of({job_id: id, tasks: []}),
+    );
+    const {fixture, component} = mountLogic({
+      api: {
+        getJobsPage: vi.fn().mockReturnValue(
+          of(page([job('phased', {status: 'processing'}), job('slow', {status: 'processing'})])),
+        ),
+        getJob: vi.fn().mockImplementation((id: string) => of({id, phases: id === 'phased'})),
+        getJobProgress,
+      } as unknown as Partial<ApiService>,
+    });
+    fixture.detectChanges();
+    component.toggleExpand('phased');
+    component.toggleExpand('slow');
+    await vi.advanceTimersByTimeAsync(20_000);
+    const asked = getJobProgress.mock.calls.map(([id]) => id);
+    expect(asked.filter((id) => id === 'phased')).toHaveLength(1);
+    expect(asked.filter((id) => id === 'slow')).toHaveLength(2);
+  });
+
   it('announces new jobs instead of splicing them above the cursor', async () => {
     const first = page([job('a')]);
     const grown = page([job('new'), job('a')]);

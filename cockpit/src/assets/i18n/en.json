@@ -1301,6 +1301,12 @@
         "error": "Error",
         "cancelled": "Cancelled"
       },
+      "tasks": "Task list ({{done}} of {{total}} completed)",
+      "taskStatus": {
+        "pending": "Open",
+        "in_progress": "In progress",
+        "completed": "Completed"
+      },
       "tokens": "Tokens",
       "unknown": "Unknown",
       "usage": "Usage",
@@ -5429,7 +5435,7 @@
       "noJobHint": "Todos will appear here",
       "noTodos": "No todos in this phase",
       "planningHint": "The agent may be in strategic planning",
-      "directTaskHint": "This job does its task directly, without phases, and has no todo list to show.",
+      "directTaskHint": "This job does its task directly, without phases, and has no todo list to show here. If its agent keeps a task list, you find it under Jobs, in the job's details.",
       "archiveHint": "This archive has no recorded todos"
     },
     "priorityHigh": "HIGH",

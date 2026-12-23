@@ -118,6 +118,7 @@ def _inspection_wire(tmp_path):
                 "eta_seconds": None,
             },
         ),
+        list_job_tasks=reader("tasks", []),
         get_agent=reader("agent", None),
         get_job_subjob_roster=reader("subjobs", []),
         list_subagent_threads=reader("job_roster", []),

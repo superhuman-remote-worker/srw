@@ -28,6 +28,7 @@ class JobInspectionStore(Protocol):
     async def get_job(self, job_id: str) -> dict[str, Any] | None: ...
     async def get_agent(self, agent_id: str) -> dict[str, Any] | None: ...
     async def get_job_progress(self, job_id: str) -> dict[str, Any] | None: ...
+    async def list_job_tasks(self, job_id: str) -> list[dict[str, Any]]: ...
     async def get_job_subjob_roster(self, job_id: str) -> list[dict[str, Any]]: ...
     async def list_subagent_threads(self, job_id: str) -> list[dict[str, Any]]: ...
     async def list_session_subagent_threads(
@@ -77,6 +78,7 @@ async def get_job_progress(
         compute_job_liveness,
     )
     from orchestrator.services.job_projection import workspace_recovery_projection
+    from orchestrator.services.session_state_snapshot import task_item
 
     try:
         progress = await dependencies.store.get_job_progress(job_id)
@@ -96,6 +98,12 @@ async def get_job_progress(
             "elapsed_seconds": elapsed_seconds,
             **liveness,
             "workspace_recovery": workspace_recovery_projection(authorized_job),
+            # The agent's own list of steps, read live from the database.
+            # Empty for a job that keeps none.
+            "tasks": [
+                task_item(row)
+                for row in await dependencies.store.list_job_tasks(job_id)
+            ],
             # A paused job is resumed by the dispatcher unless it is held.
             # Null: not held. Otherwise the job waits for an explicit resume,
             # and the value says who or what set the hold.

@@ -30577,6 +30577,20 @@ class PostgresDB:
                     )
                     return selected
 
+    async def list_job_tasks(self, job_id: str) -> List[Dict[str, Any]]:
+        """The list of steps the job's agent keeps for itself, oldest first."""
+        rows = await self.fetch(
+            """
+            SELECT task_number, description, status, priority, notes,
+                   created_at, completed_at
+            FROM job_tasks
+            WHERE job_id = $1::uuid
+            ORDER BY task_number
+            """,
+            job_id,
+        )
+        return [dict(row) for row in rows]
+
     async def get_job_progress(self, job_id: str) -> Dict[str, Any] | None:
         """Get the control-row basis for a job's progress/liveness answer.
 
