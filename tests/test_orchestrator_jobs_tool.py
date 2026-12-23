@@ -621,7 +621,10 @@ async def test_job_lane_is_bound_to_runtime_project_and_creates_independent_work
             {
                 "description": "Process items",
                 "workspace": "none",
-                "context": {"creator_job_id": PARENT_ID},
+                "context": {
+                    "creator_job_id": PARENT_ID,
+                    "approved_phase_boundary": "yes",
+                },
             }
         )
         request = recorder.requests[-1]
@@ -630,6 +633,7 @@ async def test_job_lane_is_bound_to_runtime_project_and_creates_independent_work
         body = _json_body(request)
         assert not {"parent_job_id", "thread_id", "creator_job_id"} & body.keys()
         assert "creator_job_id" not in body.get("context", {})
+        assert "approved_phase_boundary" not in body.get("context", {})
         assert (
             body["use_datasource_defaults"]
             and body["project_id"] == project

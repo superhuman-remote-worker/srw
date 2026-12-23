@@ -1443,6 +1443,18 @@ class TestPublicJobIngress:
         assert internal.context == {"kept": True}
         assert body.context == {"kept": True}
 
+    def test_an_approved_phase_cannot_be_seeded_at_creation(self):
+        seeded = {"approved_phase_boundary": "yes", "kept": True}
+        internal = SimpleNamespace(context=dict(seeded))
+        ingress.strip_raw_officer_claim_context(internal)
+        public = self._job(context=dict(seeded))
+        ingress.strip_public_job_reserved_markers(public)
+        body = JobCreate(description="seeded approval", context=dict(seeded))
+
+        assert internal.context == {"kept": True}
+        assert public.context == {"kept": True}
+        assert body.context == {"kept": True}
+
     def test_non_dict_context_is_left_alone(self):
         job = self._job(context=None, config_override=None)
         ingress.strip_public_job_reserved_markers(job)

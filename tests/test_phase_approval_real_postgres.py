@@ -358,3 +358,15 @@ async def test_a_second_feedback_during_the_wake_joins_the_first(
 
     context = await _awake(job)
     assert context["queued_feedback"] == f"{CHANGE}\n\n---\n\nAnd shorten Y."
+
+
+# --- Nobody brings an approval along -----------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_new_job_carries_no_approval(db):
+    created = await db.create_job("phases", context={**APPROVED, "note": "kept"})
+
+    context = await _context(db, created["id"])
+    assert context["note"] == "kept"
+    assert PHASE_APPROVAL_KEY not in context

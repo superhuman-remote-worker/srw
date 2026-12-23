@@ -313,6 +313,30 @@ async def test_pinned_an_approval_counts_for_its_own_stop_only(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("value", ["yes", ["tactical", 1], {"phase_number": 0}])
+async def test_pinned_a_value_that_names_no_stop_approves_nothing(tmp_path, value):
+    job = _job(tmp_path, "dependent")
+    first = await job.start()
+    # A refusal of the request would block every resume of the job.
+    request = JobResumeRequest.model_validate(
+        {"job_id": JOB_ID, PHASE_APPROVAL_KEY: value}
+    )
+    job.rebuild([])
+    agent = UniversalAgent.__new__(UniversalAgent)
+    agent._graph = job.graph
+
+    await agent._prepare_auto_continue_resume(
+        job_id=JOB_ID,
+        thread_config=job.thread,
+        updated_metadata={PHASE_APPROVAL_KEY: request.approved_phase_boundary},
+        stateless_worker=False,
+    )
+
+    state = (await job.graph.aget_state(job.thread)).values
+    assert state["freeze_data"] == first["freeze_data"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("notice", [None, "Your workspace was restored."])
 @pytest.mark.parametrize("boundary", ["strategic", "tactical"])
 async def test_pinned_a_crash_after_the_approval_keeps_it(tmp_path, boundary, notice):
@@ -413,12 +437,15 @@ class TestTheApproval:
     def test_any_other_stop_has_none(self, freeze):
         assert phase_approval_context(freeze) is None
 
-    def test_the_agent_of_a_vm_job_can_check_the_resume_that_carries_it(self):
+    @pytest.mark.parametrize(
+        "approval", [phase_approval_context(FREEZE)[PHASE_APPROVAL_KEY], "yes"]
+    )
+    def test_the_agent_of_a_vm_job_can_check_the_resume_that_carries_it(self, approval):
         """It hashes the resume it parsed and refuses one with another digest."""
         payload = {
             "job_id": JOB_ID,
             "previous_status": "paused",
-            **phase_approval_context(self.FREEZE),
+            PHASE_APPROVAL_KEY: approval,
         }
         parsed = JobResumeRequest.model_validate(payload)
 

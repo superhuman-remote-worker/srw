@@ -174,7 +174,7 @@ from orchestrator.security.crypto import (
 from shared.db_url import build_postgres_url, postgres_database_name
 from shared.job_freeze_types import AUTO_REDISPATCH_FREEZE_TYPES
 from shared.job_steering import context_delivery_key, queued_reply_key
-from shared.phase_boundary_approval import phase_approval_drop_sql
+from shared.phase_boundary_approval import PHASE_APPROVAL_KEY, phase_approval_drop_sql
 from shared.pinned_session_identity import PinnedJobRecipient, PinnedSessionBinding
 from shared.pinned_workspace_evidence import (
     canonical_virtual_binding,
@@ -5292,6 +5292,8 @@ class PostgresDB:
         # caller-provided job context may never seed/reset its counter or
         # forge a circuit-trip diagnostic.
         context.pop(_LEASE_RECOVERY_CONTEXT_KEY, None)
+        # Only a person's approval of a stop writes it, and a new job has none.
+        context.pop(PHASE_APPROVAL_KEY, None)
         if authoritative_officer_admission:
             if conn is None:
                 raise ValueError(

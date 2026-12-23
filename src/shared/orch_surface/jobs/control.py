@@ -53,6 +53,7 @@ _SERVER_OWNED_CREATE_CONTEXT_KEYS = _SERVER_OWNED_OFFICER_CONTEXT_KEYS | {
     "deliverable_contract_provenance",
     "prior_deliverable_contract",
     "required_pr_repositories",
+    "approved_phase_boundary",
 }
 
 
