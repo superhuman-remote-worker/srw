@@ -151,7 +151,7 @@ then moves to `processing` and ends as `completed`, `failed`, `cancelled`, or
 | `PUT /api/jobs/{id}/pause` | Pauses the job. It stays paused until you resume it. |
 | `POST /api/jobs/{id}/resume` | Resumes a paused or failed job. Optional body: `{"feedback": "…"}`. A job that has not started yet (`created`) while its workspace is still starting is left as it is (`200`, the message says it has not started), and with `feedback` the answer is `409` `job_not_started`. If that workspace ran out of time starting, the call replaces it and the job starts on the same storage. |
 | `POST /api/jobs/{id}/approve` | Approves a job in `pending_review`. Optional body: `{"notes": "…"}`. |
-| `PUT /api/jobs/{id}/cancel` | Cancels the job. |
+| `PUT /api/jobs/{id}/cancel` | Cancels the job. `"cleanup_pending": true` in the answer means the job is cancelled and its workspace is still being released in the background; there is no need to cancel again. |
 | `DELETE /api/jobs/{id}` | Deletes the job. Only its creator, the project owner or an admin can delete it. A job that still keeps its workspace, such as one in `pending_review`, answers `409` with the code `job_workspace_kept` and deletes nothing: cancel it first. For about a minute after the cancel, while its workspace is released, a delete answers `503` with `job_workspace_releasing`; send it again then. |
 
 `GET /api/jobs/{id}` and the job list also carry `workspace_lifecycle`, the

@@ -1213,6 +1213,14 @@ class JobControlOperations:
                     job_id,
                     exc,
                 )
+                if pinned_cancel_committed:
+                    # The job is cancelled. The lifecycle reconciler releases
+                    # the workspace of a finished job, and the checkpoint
+                    # retention pass prunes its thread, without a second
+                    # Cancel.
+                    job["status"] = "cancelled"
+                    await self._finish_cancel(job_id, job)
+                    return {"status": "cancelled", "cleanup_pending": True}
                 raise HTTPException(
                     status_code=503,
                     detail="Workspace authority retirement is incomplete",
