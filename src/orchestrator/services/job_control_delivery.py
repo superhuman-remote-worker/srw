@@ -13,7 +13,7 @@ import logging
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 
 from fastapi import HTTPException
 from orchestrator.schemas.job_runtime import JobStartRequest
@@ -138,6 +138,27 @@ async def _clear_delivered_workspace_notice(
     except Exception:
         dependencies.logger.warning(
             "Dispatch: could not clear the workspace notice of job %s",
+            job_id,
+            exc_info=True,
+        )
+
+
+async def _write_after_accept(
+    dependencies: "JobDeliveryDependencies",
+    job_id: str,
+    write: Awaitable[Any],
+) -> None:
+    """A write that follows the confirmed ownership of an accepted delivery.
+
+    The agent runs the job, so a failure must not become "not accepted": the
+    caller would queue the job again and a second agent would run it too.
+    """
+    try:
+        await write
+    except Exception:
+        dependencies.logger.warning(
+            "Dispatch: a write after the agent accepted job %s failed; "
+            "the job keeps running",
             job_id,
             exc_info=True,
         )
@@ -565,10 +586,14 @@ async def dispatch_job_to_agent(
             await record(ownership_confirmed=False)
             return False
         await _clear_delivered_workspace_notice(dependencies, job_id, notice_fields)
-        await dependencies.store.heartbeat(
-            agent_id=agent_id,
-            status="working",
-            current_job_id=job_id,
+        await _write_after_accept(
+            dependencies,
+            job_id,
+            dependencies.store.heartbeat(
+                agent_id=agent_id,
+                status="working",
+                current_job_id=job_id,
+            ),
         )
         await record(ownership_confirmed=True)
         dependencies.logger.info(
@@ -1507,16 +1532,24 @@ async def resume_job_on_agent(
         elif consumed_context:
             # Consumed only once ownership is confirmed, like the command
             # path: a lost CAS leaves the feedback for the next resume.
-            await dependencies.store.delete_job_context_keys(
-                job_id, list(consumed_context)
+            await _write_after_accept(
+                dependencies,
+                job_id,
+                dependencies.store.delete_job_context_keys(
+                    job_id, list(consumed_context)
+                ),
             )
         # The same for the workspace notice; a lost CAS keeps it pending.
         await _clear_delivered_workspace_notice(dependencies, job_id, notice_fields)
 
-        await dependencies.store.heartbeat(
-            agent_id=agent_id,
-            status="working",
-            current_job_id=job_id,
+        await _write_after_accept(
+            dependencies,
+            job_id,
+            dependencies.store.heartbeat(
+                agent_id=agent_id,
+                status="working",
+                current_job_id=job_id,
+            ),
         )
         await record(ownership_confirmed=True)
 

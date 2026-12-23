@@ -1939,6 +1939,26 @@ async def test_a_writer_that_raises_never_fails_an_accepted_start(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("commands_on", [True, False])
+async def test_a_failed_heartbeat_never_fails_an_accepted_start(
+    monkeypatch, commands_on
+):
+    from orchestrator.services import run_record_capture
+
+    record = AsyncMock(return_value=True)
+    monkeypatch.setattr(run_record_capture, "record_pinned_job_start", record)
+    store = _confirming_store()
+    store.heartbeat.side_effect = RuntimeError("database gone")
+
+    assert await dispatch_job_to_agent(
+        {"id": "job-1", "runtime_kind": "srw", "execution_lane": "pinned"},
+        {"id": "agent-1", "pod_ip": "10.0.0.1"},
+        dependencies=_recording_dispatch(store=store, commands_on=commands_on),
+    )
+    assert record.await_args.kwargs["ownership_confirmed"] is True
+
+
+@pytest.mark.asyncio
 async def test_a_database_that_refuses_the_row_never_fails_an_accepted_start():
     from orchestrator.services import run_record_starts
 

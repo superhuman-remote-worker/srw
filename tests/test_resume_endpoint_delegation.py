@@ -854,6 +854,26 @@ class TestResumeJobOnAgentRejection:
         resume_collaborators.conn.execute.assert_not_awaited()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("failing", ["delete_job_context_keys", "heartbeat"])
+    async def test_a_failed_write_after_acceptance_is_still_an_accepted_resume(
+        self, resume_collaborators, monkeypatch, failing
+    ):
+        """The agent runs the job: "not accepted" would queue it a second time."""
+        store = orchestrator.main.app.state.resources.postgres_db
+        monkeypatch.setattr(
+            store, failing, AsyncMock(side_effect=RuntimeError("database gone"))
+        )
+
+        assert (
+            await control_seams.resume_job_on_agent(
+                _job(context={"queued_feedback": "Use bullet points"}), _agent()
+            )
+            is True
+        )
+        store.delete_job_context_keys.assert_awaited_once()
+        store.heartbeat.assert_awaited_once()
+
+    @pytest.mark.asyncio
     async def test_rejected_resume_keeps_queued_feedback(self, resume_collaborators):
         _FakeAsyncClient.next_status = 409
 
