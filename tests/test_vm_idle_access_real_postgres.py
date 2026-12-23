@@ -1277,3 +1277,67 @@ async def test_ide_start_refuses_guest_io_if_operation_admission_loses_tab(
         )
         == 1
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tab_open", (True, False))
+async def test_job_ide_that_is_still_starting_keeps_its_open_tab(db, tab_open):
+    """A freshly booted VM: the start was taken, code-server is not up yet."""
+    from orchestrator.routers.ide import IdeDependencies, start_ide_session
+    from orchestrator.services.vm_ide_transport import VMIDEUnavailable
+    from orchestrator.services.vm_idle_access import VMIdleAccessStore
+
+    await db.execute("TRUNCATE vm_idle_access_leases, vm_idle_operations CASCADE")
+    owner, _, _ = await seed_wait(db)
+    user = {"id": str(uuid4())}
+    lease = await VMIdleAccessStore(db).request(
+        owner_kind="job", owner_id=str(owner), kind="ide", user_id=user["id"]
+    )
+    # Almost over: the tab polls once a minute while its page is hidden.
+    await db.execute(
+        "UPDATE vm_idle_access_leases SET "
+        "expires_at=clock_timestamp()+interval '20 seconds' WHERE id=$1",
+        lease["id"],
+    )
+
+    async def slow_start(*args, **kwargs):
+        if not tab_open:
+            await db.execute(
+                "UPDATE vm_idle_access_leases SET closed_at=clock_timestamp() WHERE id=$1",
+                lease["id"],
+            )
+        raise VMIDEUnavailable("ide_service_starting")
+
+    deps = IdeDependencies(
+        store=db,
+        ide_sessions=object(),
+        ide_proxy=object(),
+        vm_ide_transport=SimpleNamespace(start_and_probe=slow_start),
+        require_job_control=AsyncMock(
+            return_value=(user, await db.get_job(str(owner)))
+        ),
+    )
+    answer = await start_ide_session(
+        SimpleNamespace(), str(owner), lease_id=str(lease["id"]), dependencies=deps
+    )
+    row = await db.fetchrow(
+        "SELECT closed_at,expires_at>clock_timestamp()+interval '90 seconds' AS renewed "
+        "FROM vm_idle_access_leases WHERE id=$1",
+        lease["id"],
+    )
+    if tab_open:
+        assert answer == {
+            "status": "restoring",
+            "code_server_url": None,
+            "access_lease_id": str(lease["id"]),
+        }
+        assert row["closed_at"] is None and row["renewed"] is True
+    else:
+        assert answer["status"] == "unavailable"
+        assert row["closed_at"] is not None and row["renewed"] is False
+    # The hold of the start itself is over either way.
+    assert not await db.fetchval(
+        "SELECT EXISTS(SELECT 1 FROM vm_idle_access_leases WHERE owner_id=$1 "
+        "AND claimed_by LIKE '%:operation:%' AND closed_at IS NULL)",
+        owner,
+    )

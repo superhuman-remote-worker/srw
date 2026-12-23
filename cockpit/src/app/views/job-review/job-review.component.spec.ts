@@ -357,6 +357,37 @@ describe('JobReviewComponent delivery section', () => {
     }
   });
 
+  it.each(['the limit', 'leaving the page', 'showing another job', 'a second click'])('closes the tab that waits for a VM and its lease on %s', async way => {
+    await render(undefined, OPEN_STATUS, undefined, {status: 'waiting_for_reply', workspace_lifecycle: {state: 'suspended'}} as Partial<Job>);
+    api['startIdeSession'] = vi.fn()
+      .mockReturnValueOnce(of({status: 'restoring', access_lease_id: 'original-lease'}))
+      .mockReturnValue(of({status: 'restoring', access_lease_id: 'second-lease'}));
+    api['getIdeSession'] = vi.fn().mockReturnValue(of({status: 'restoring'}));
+    api['closeVmIdeLease'] = vi.fn(() => of(void 0));
+    const reserved = () => ({opener: null, document: {title: '', body: {textContent: ''}}, location: {href: ''}, close: vi.fn(), closed: false});
+    const [tab, second] = [reserved(), reserved()];
+    const opened = vi.spyOn(window, 'open')
+      .mockReturnValueOnce(tab as unknown as Window).mockReturnValue(second as unknown as Window);
+    vi.useFakeTimers();
+    try {
+      const component = fixture.componentInstance as any;
+      component.openVmIde(JOB_ID);
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(tab.close).not.toHaveBeenCalled();
+      if (way === 'the limit') vi.setSystemTime(Date.now() + 15 * 60_000);
+      if (way === 'leaving the page') fixture.destroy();
+      if (way === 'showing another job') component.open('another-job');
+      if (way === 'a second click') component.openVmIde(JOB_ID);
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(tab.close).toHaveBeenCalledTimes(1);
+      expect(api['closeVmIdeLease'].mock.calls).toEqual([[JOB_ID, 'original-lease']]);
+      expect(component.ideLoading()).toBe(way === 'a second click');
+      expect(second.close).not.toHaveBeenCalled();
+    } finally {
+      fixture.destroy(); opened.mockRestore(); vi.useRealTimers();
+    }
+  });
+
   it('links the real delivery and labels the scratch repository as a job workspace', async () => {
     const root = await render();
     const text = (root.textContent ?? '').replace(/\s+/g, ' ').trim();

@@ -50,6 +50,7 @@ import {
   jobStatusTone as sharedJobStatusTone,
 } from '../../core/util/job-status';
 import {JobListParams} from '../../core/models/audit.model';
+import {VmIdeTab, reserveVmIdeTab} from '../../core/util/vm-ide-tab';
 import {jobRunsInVm, workspaceLifecycleReasonKey} from '../../core/util/vm-lifecycle';
 import {workspaceCreationMessageKey, workspaceCreationMessageParams} from '../../core/util/workspace-creation';
 import {MultiSelectOption} from '../../ui/multi-select';
@@ -1304,6 +1305,8 @@ export class JobListComponent implements OnInit, OnDestroy {
   readonly exportingJobIds = signal<Set<string>>(new Set());
   readonly ideLoadingJobIds = signal<Set<string>>(new Set());
   private idePollingIntervals = new Map<string, ReturnType<typeof setInterval>>();
+  /** The tabs that wait for the IDE of a VM, by job. */
+  private readonly vmIdeTabs = new Map<string, VmIdeTab>();
   /**
    * One idempotency key per displayed recovery operation. A transport error
    * or 409 cannot tell us whether the write committed, so the key survives
@@ -1481,6 +1484,7 @@ export class JobListComponent implements OnInit, OnDestroy {
       clearInterval(interval);
     }
     this.idePollingIntervals.clear();
+    for (const ide of this.vmIdeTabs.values()) ide.abandon();
   }
 
   /** Page 1, not paused, not already loading, and the tab is visible. */
@@ -2028,87 +2032,29 @@ export class JobListComponent implements OnInit, OnDestroy {
     });
   }
 
-  /** A VM wake can outlast popup activation; reserve its tab in the click. */
+  /** The tab is opened in the click and waits there until the VM is awake. */
   private openVmIde(jobId: string): void {
-    const tab = window.open('', '_blank');
+    const tab = reserveVmIdeTab(this.transloco.translate('jobs.lifecycle.wakingTab'));
     if (!tab) {
       this.toast.warning(this.transloco.translate('jobs.lifecycle.popupBlocked'));
       return;
     }
-    tab.opener = null;
-    tab.document.title = this.transloco.translate('jobs.lifecycle.wakingTab');
-    tab.document.body.textContent = this.transloco.translate('jobs.lifecycle.wakingTab');
+    this.vmIdeTabs.get(jobId)?.abandon();
+    const ide = new VmIdeTab(jobId, tab, {
+      open: () => this.api.startIdeSession(jobId),
+      start: leaseId => this.api.startIdeSession(jobId, leaseId),
+      status: leaseId => this.api.getIdeSession(jobId, leaseId),
+      close: leaseId => this.api.closeVmIdeLease(jobId, leaseId),
+    }, messageKey => {
+      this.vmIdeTabs.delete(jobId);
+      this.removeIdeLoading(jobId);
+      if (messageKey) this.toast.warning(this.transloco.translate(messageKey));
+    });
+    this.vmIdeTabs.set(jobId, ide);
     const next = new Set(this.ideLoadingJobIds());
     next.add(jobId);
     this.ideLoadingJobIds.set(next);
-    this.api.startIdeSession(jobId).subscribe(result => {
-      const leaseId = result?.access_lease_id;
-      if (!result || !leaseId || result.status === 'unavailable' || result.status === 'failed') {
-        tab.close();
-        this.removeIdeLoading(jobId);
-        this.toast.warning(this.transloco.translate('jobs.lifecycle.ideUnavailable'));
-        return;
-      }
-      if (result.status === 'active' && result.code_server_url) {
-        tab.location.href = result.code_server_url;
-        this.removeIdeLoading(jobId);
-        return;
-      }
-      let attempts = 0;
-      // A woken VM does not run its IDE yet: this tab starts it once, and the
-      // answer ends the wait. A wake may take 15 minutes, which is 300 polls.
-      let activating = false;
-      const prior = this.idePollingIntervals.get(jobId);
-      if (prior) clearInterval(prior);
-      const interval = setInterval(() => {
-        if (tab.closed || ++attempts > 300) {
-          clearInterval(interval);
-          this.idePollingIntervals.delete(jobId);
-          this.removeIdeLoading(jobId);
-          if (!tab.closed) {
-            tab.close();
-            this.toast.warning(this.transloco.translate('jobs.lifecycle.wakeTimedOut'));
-          }
-          this.api.closeVmIdeLease(jobId, leaseId).subscribe();
-          return;
-        }
-        if (activating) return;
-        this.api.getIdeSession(jobId, leaseId).subscribe(status => {
-          if (tab.closed || activating) return;
-          if (status?.status === 'ready' && status.requires_activation) {
-            activating = true;
-            this.api.startIdeSession(jobId, leaseId).subscribe(started => {
-              if (tab.closed) return;
-              clearInterval(interval);
-              this.idePollingIntervals.delete(jobId);
-              this.removeIdeLoading(jobId);
-              if (started?.status === 'active' && started.access_lease_id === leaseId && started.code_server_url) {
-                tab.location.href = started.code_server_url;
-                return;
-              }
-              tab.close();
-              this.api.closeVmIdeLease(jobId, leaseId).subscribe();
-              this.toast.warning(this.transloco.translate('jobs.lifecycle.ideUnavailable'));
-            });
-            return;
-          }
-          if (status?.status === 'active' && status.code_server_url) {
-            clearInterval(interval);
-            this.idePollingIntervals.delete(jobId);
-            this.removeIdeLoading(jobId);
-            tab.location.href = status.code_server_url;
-          } else if (!status || status.status === 'unavailable' || status.status === 'failed') {
-            clearInterval(interval);
-            this.idePollingIntervals.delete(jobId);
-            this.removeIdeLoading(jobId);
-            tab.close();
-            this.api.closeVmIdeLease(jobId, leaseId).subscribe();
-            this.toast.warning(this.transloco.translate('jobs.lifecycle.ideUnavailable'));
-          }
-        });
-      }, 3000);
-      this.idePollingIntervals.set(jobId, interval);
-    });
+    ide.start();
   }
 
   readonly lifecycleReasonKey = workspaceLifecycleReasonKey;

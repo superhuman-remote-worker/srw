@@ -2748,3 +2748,45 @@ async def test_thread_ide_start_refuses_guest_io_if_operation_admission_loses_ta
         )
         == 1
     )
+
+
+@pytest.mark.asyncio
+async def test_thread_ide_that_is_still_starting_keeps_its_open_tab(db, monkeypatch):
+    from orchestrator.routers.thread_files import (
+        ThreadFilesDependencies,
+        start_thread_ide_session,
+    )
+    from orchestrator.services.vm_ide_transport import VMIDEUnavailable
+
+    await db.execute("TRUNCATE vm_idle_access_leases, vm_idle_operations CASCADE")
+    thread_id, _, _ = await ready_pinned_thread(db, monkeypatch)
+    user = {"id": str(uuid4()), "is_approved": True}
+    deps = ThreadFilesDependencies(
+        store=db,
+        container_provisioner=object(),
+        vm_provisioner=object(),
+        thread_workspace_backend=lambda *_: "vm",
+        require_stateless_workspace=lambda *_: "vm",
+        require_thread_owner=AsyncMock(
+            return_value=(user, await db.get_thread(str(thread_id)))
+        ),
+        vm_ide_transport=SimpleNamespace(
+            start_and_probe=AsyncMock(
+                side_effect=VMIDEUnavailable("ide_service_starting")
+            )
+        ),
+    )
+    answer = await start_thread_ide_session(
+        str(thread_id), SimpleNamespace(), dependencies=deps
+    )
+    tab = await db.fetchrow(
+        "SELECT id,closed_at FROM vm_idle_access_leases WHERE owner_id=$1 "
+        "AND claimed_by NOT LIKE '%:operation:%'",
+        thread_id,
+    )
+    assert answer == {
+        "status": "restoring",
+        "code_server_url": None,
+        "access_lease_id": str(tab["id"]),
+    }
+    assert tab["closed_at"] is None

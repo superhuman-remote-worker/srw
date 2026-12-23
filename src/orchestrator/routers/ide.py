@@ -289,6 +289,19 @@ async def start_ide_session(
             ):
                 raise VMIDEUnavailable("ide_runtime_changed")
         except (VMIDEUnavailable, VMIdleAccessLost) as exc:
+            # Started, not ready yet: the open tab polls on, on a renewed lease.
+            if str(exc) == "ide_service_starting" and await access.renew(
+                lease_id,
+                owner_kind="job",
+                owner_id=job_id,
+                kind="ide",
+                claimant=lease["claimed_by"],
+            ):
+                return {
+                    "status": "restoring",
+                    "code_server_url": None,
+                    "access_lease_id": lease_id,
+                }
             await access.close_for_user(
                 lease_id,
                 owner_kind="job",
@@ -457,6 +470,14 @@ async def get_ide_session(
             "access_lease_id": lease_id,
             "code_server_url": _vm_ide_url(job_id, lease_id),
             "expires_at": lease["expires_at"].isoformat(),
+        }
+    if lease_id is not None:
+        # The Job ended while its VM woke. A snapshot or its repository may
+        # still be there to open, but not for the tab that waits for the VM.
+        return {
+            "status": "unavailable",
+            "code_server_url": None,
+            "code": "ide_access_expired",
         }
     try:
         return await dependencies.ide_sessions.get_session_status(job_id)

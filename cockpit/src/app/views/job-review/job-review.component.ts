@@ -63,6 +63,7 @@ import {
   workspaceContractTitle as formatWorkspaceContractTitle,
   workspaceContractWarns as warnsForWorkspaceContract,
 } from '../../core/util/workspace-contract-presentation';
+import {VmIdeTab, reserveVmIdeTab} from '../../core/util/vm-ide-tab';
 import {jobRunsInVm} from '../../core/util/vm-lifecycle';
 import {jobWorkspaceUrl} from '../../core/util/job-workspace-url';
 import {jobHeading} from '../../core/util/job-name';
@@ -1146,6 +1147,8 @@ export class JobReviewComponent {
   private confirmTimeout: ReturnType<typeof setTimeout> | null = null;
   private lastApproveClick = -Infinity;
   private idePollingInterval: ReturnType<typeof setInterval> | null = null;
+  /** The tab that waits for the IDE of this job's VM. */
+  private vmIdeTab: VmIdeTab | null = null;
 
   feedbackText = '';
 
@@ -1176,6 +1179,7 @@ export class JobReviewComponent {
       document.removeEventListener('visibilitychange', onReturn);
       this.keepDraft();
       if (this.idePollingInterval) clearInterval(this.idePollingInterval);
+      this.vmIdeTab?.abandon();
       clearInterval(following);
     });
     this.api.getProjects().subscribe((projects) => {
@@ -1199,6 +1203,7 @@ export class JobReviewComponent {
 
   private open(jobId: string | null): void {
     this.keepDraft();
+    this.vmIdeTab?.abandon();
     // The first job is read with the page; a title that takes the focus is read then.
     this.announceNext = !!this.draftFor && !this.focusTitle;
     this.announcement.set('');
@@ -1593,87 +1598,30 @@ export class JobReviewComponent {
     }
   }
 
+  /** The tab is opened in the click and waits there until the VM is awake. */
   private openVmIde(jobId: string): void {
-    const tab = window.open('', '_blank');
+    const tab = reserveVmIdeTab(this.transloco.translate('jobs.lifecycle.wakingTab'));
     if (!tab) {
       this.resultMessage.set(this.transloco.translate('jobs.lifecycle.popupBlocked'));
       this.resultIsError.set(true);
       return;
     }
-    tab.opener = null;
-    tab.document.title = this.transloco.translate('jobs.lifecycle.wakingTab');
-    tab.document.body.textContent = this.transloco.translate('jobs.lifecycle.wakingTab');
-    this.ideLoading.set(true);
-    this.api.startIdeSession(jobId).subscribe(start => {
-      const leaseId = start?.access_lease_id;
-      if (!start || !leaseId || start.status === 'unavailable') {
-        tab.close();
-        this.ideLoading.set(false);
-        this.resultMessage.set(this.transloco.translate('jobs.lifecycle.ideUnavailable'));
+    this.vmIdeTab?.abandon();
+    this.vmIdeTab = new VmIdeTab(jobId, tab, {
+      open: () => this.api.startIdeSession(jobId),
+      start: leaseId => this.api.startIdeSession(jobId, leaseId),
+      status: leaseId => this.api.getIdeSession(jobId, leaseId),
+      close: leaseId => this.api.closeVmIdeLease(jobId, leaseId),
+    }, messageKey => {
+      this.vmIdeTab = null;
+      this.ideLoading.set(false);
+      if (messageKey) {
+        this.resultMessage.set(this.transloco.translate(messageKey));
         this.resultIsError.set(true);
-        return;
       }
-      if (start.status === 'active' && start.code_server_url) {
-        tab.location.href = start.code_server_url;
-        this.ideLoading.set(false);
-        return;
-      }
-      if (this.idePollingInterval) clearInterval(this.idePollingInterval);
-      this.idePollAttempts = 0;
-      // A woken VM does not run its IDE yet: this tab starts it once, and the
-      // answer ends the wait. A wake may take 15 minutes, which is 300 polls.
-      let activating = false;
-      this.idePollingInterval = setInterval(() => {
-        if (tab.closed || ++this.idePollAttempts > 300) {
-          if (this.idePollingInterval) clearInterval(this.idePollingInterval);
-          this.idePollingInterval = null;
-          this.ideLoading.set(false);
-          if (!tab.closed) {
-            tab.close();
-            this.resultMessage.set(this.transloco.translate('jobs.lifecycle.wakeTimedOut'));
-            this.resultIsError.set(true);
-          }
-          this.api.closeVmIdeLease(jobId, leaseId).subscribe();
-          return;
-        }
-        if (activating) return;
-        this.api.getIdeSession(jobId, leaseId).subscribe(status => {
-          if (tab.closed || activating) return;
-          if (status?.status === 'ready' && status.requires_activation) {
-            activating = true;
-            this.api.startIdeSession(jobId, leaseId).subscribe(started => {
-              if (tab.closed) return;
-              if (this.idePollingInterval) clearInterval(this.idePollingInterval);
-              this.idePollingInterval = null;
-              this.ideLoading.set(false);
-              if (started?.status === 'active' && started.access_lease_id === leaseId && started.code_server_url) {
-                tab.location.href = started.code_server_url;
-                return;
-              }
-              tab.close();
-              this.api.closeVmIdeLease(jobId, leaseId).subscribe();
-              this.resultMessage.set(this.transloco.translate('jobs.lifecycle.ideUnavailable'));
-              this.resultIsError.set(true);
-            });
-            return;
-          }
-          if (status?.status === 'active' && status.code_server_url) {
-            if (this.idePollingInterval) clearInterval(this.idePollingInterval);
-            this.idePollingInterval = null;
-            this.ideLoading.set(false);
-            tab.location.href = status.code_server_url;
-          } else if (!status || status.status === 'unavailable' || status.status === 'failed') {
-            if (this.idePollingInterval) clearInterval(this.idePollingInterval);
-            this.idePollingInterval = null;
-            this.ideLoading.set(false);
-            tab.close();
-            this.api.closeVmIdeLease(jobId, leaseId).subscribe();
-            this.resultMessage.set(this.transloco.translate('jobs.lifecycle.ideUnavailable'));
-            this.resultIsError.set(true);
-          }
-        });
-      }, 3000);
     });
+    this.ideLoading.set(true);
+    this.vmIdeTab.start();
   }
 
   private pollIdeSession(jobId: string): void {

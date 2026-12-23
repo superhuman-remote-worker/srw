@@ -12,6 +12,7 @@ from fastapi import FastAPI, HTTPException
 
 from orchestrator.routers.ide import (
     IdeDependencies,
+    get_ide_session,
     router,
     start_ide_session,
     stop_ide_session,
@@ -218,6 +219,56 @@ async def test_terminal_without_lease_preserves_snapshot_stop(status):
 
     store.acquire.assert_not_called()
     deps.ide_sessions.stop_session.assert_awaited_once_with(owner)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ("cancelled", "completed", "failed"))
+@pytest.mark.parametrize(
+    "vm",
+    (
+        None,
+        {},
+        *(
+            {"status": state}
+            for state in (
+                "pending",
+                "provisioning",
+                "ready",
+                "suspended",
+                "failed",
+                "deleted",
+            )
+        ),
+    ),
+    ids=lambda vm: "none" if vm is None else vm.get("status", "empty"),
+)
+async def test_waiting_tab_of_an_ended_job_is_told_so(status, vm):
+    """A snapshot or Git answers `available`, which a waiting tab never opens."""
+    job = {"status": status, "context": {} if vm is None else {"vm": vm}}
+    deps = IdeDependencies(
+        store=no_database_store(),
+        ide_sessions=SimpleNamespace(
+            get_session_status=AsyncMock(
+                return_value={"status": "available", "code_server_url": None}
+            )
+        ),
+        ide_proxy=object(),
+        require_job_access=AsyncMock(return_value=({"id": uuid4()}, job)),
+    )
+    owner = str(uuid4())
+
+    assert await get_ide_session(
+        SimpleNamespace(), owner, lease_id=str(uuid4()), dependencies=deps
+    ) == {
+        "status": "unavailable",
+        "code_server_url": None,
+        "code": "ide_access_expired",
+    }
+    deps.ide_sessions.get_session_status.assert_not_awaited()
+
+    # Without a lease nobody waits: the Job's files are still offered.
+    answer = await get_ide_session(SimpleNamespace(), owner, dependencies=deps)
+    assert answer["status"] == "available"
 
 
 @pytest.mark.asyncio

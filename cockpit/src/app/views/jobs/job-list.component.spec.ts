@@ -722,7 +722,7 @@ describe('JobListComponent — server-resolved tree', () => {
         opened.mockRestore();
         vi.useRealTimers();
       };
-      return {startIdeSession, getIdeSession, closeVmIdeLease, toast, tab, done};
+      return {component, fixture, opened, startIdeSession, getIdeSession, closeVmIdeLease, toast, tab, done};
     }
 
     it('completes cold VM IDE startup once on the original lease', async () => {
@@ -754,6 +754,45 @@ describe('JobListComponent — server-resolved tree', () => {
         expect(closeVmIdeLease).toHaveBeenCalledWith('vm', 'original-lease');
         // Whoever closed the tab knows why there is no IDE.
         expect(toast.warning).toHaveBeenCalledTimes(failure === 'lost reply' ? 1 : 0);
+      } finally {
+        done();
+      }
+    });
+
+    it('stops waiting after 15 minutes by the clock', async () => {
+      const {component, closeVmIdeLease, toast, tab, done} = clickOpen(of(active), {status: 'restoring'});
+      try {
+        vi.setSystemTime(Date.now() + 15 * 60_000);
+        await vi.advanceTimersByTimeAsync(3000);
+        expect(tab.close).toHaveBeenCalledTimes(1);
+        expect(closeVmIdeLease).toHaveBeenCalledExactlyOnceWith('vm', 'original-lease');
+        expect(toast.warning).toHaveBeenCalledExactlyOnceWith(en.jobs.lifecycle.wakeTimedOut);
+        expect(component.ideLoadingJobIds().has('vm')).toBe(false);
+      } finally {
+        done();
+      }
+    });
+
+    it.each(['leaving the list', 'a second click'])('closes the waiting tab and its lease on %s', async way => {
+      const {component, fixture, opened, startIdeSession, closeVmIdeLease, toast, tab, done} =
+        clickOpen(of({status: 'restoring', access_lease_id: 'second-lease'}), {status: 'restoring'});
+      const second = {...tab, document: {title: '', body: {textContent: ''}}, close: vi.fn()};
+      try {
+        await vi.advanceTimersByTimeAsync(3000);
+        if (way === 'leaving the list') {
+          fixture.destroy();
+        } else {
+          opened.mockReturnValue(second as unknown as Window);
+          component.openIde('vm');
+        }
+        expect(tab.close).toHaveBeenCalledTimes(1);
+        expect(closeVmIdeLease).toHaveBeenCalledExactlyOnceWith('vm', 'original-lease');
+        expect(toast.warning).not.toHaveBeenCalled();
+        if (way === 'a second click') {
+          expect(startIdeSession.mock.calls).toEqual([['vm'], ['vm']]);
+          expect(second.close).not.toHaveBeenCalled();
+          expect(component.ideLoadingJobIds().has('vm')).toBe(true);
+        }
       } finally {
         done();
       }

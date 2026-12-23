@@ -197,6 +197,19 @@ async def start_thread_ide_session(
         ):
             raise VMIDEUnavailable("ide_runtime_changed")
     except (VMIDEUnavailable, VMIdleAccessLost) as exc:
+        # Started, not ready yet: the open tab polls on, on a renewed lease.
+        if str(exc) == "ide_service_starting" and await access.renew(
+            lease_id,
+            owner_kind="thread",
+            owner_id=thread_id,
+            kind="ide",
+            claimant=lease["claimed_by"],
+        ):
+            return {
+                "status": "restoring",
+                "code_server_url": None,
+                "access_lease_id": lease_id,
+            }
         await access.close_for_user(
             lease_id,
             owner_kind="thread",

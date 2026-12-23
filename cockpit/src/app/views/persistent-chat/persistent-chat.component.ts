@@ -71,6 +71,7 @@ import {ToolCardView} from '../../core/models/tool-card.model';
 import {buildDelegateBatchMembers, DelegateBatchMember} from '../../core/models/delegate-batch.model';
 import {toolCardViewFromEvent} from '../../core/tools/tool-card-adapters';
 import {ApiService, IdeSessionStatus} from '../../core/services/api.service';
+import {VmIdeTab, reserveVmIdeTab} from '../../core/util/vm-ide-tab';
 import {workspaceLifecycleReasonKey, workspaceLifecycleSince} from '../../core/util/vm-lifecycle';
 import {workspaceCreationMessageKey, workspaceCreationMessageParams} from '../../core/util/workspace-creation';
 import {I18nService} from '../../core/services/i18n.service';
@@ -122,16 +123,6 @@ interface Suggestion {
     icon: string;
     en: string;
     de: string;
-}
-
-interface PendingVmIdeOpen {
-    threadId: string;
-    tab: Window;
-    leaseId: string | null;
-    timer: ReturnType<typeof setInterval> | null;
-    state: 'pending' | 'abandoned' | 'handedOff';
-    leaseCloseRequested: boolean;
-    applyLifecycle: ReturnType<PersistentChatService['captureWorkspaceLifecycleUpdate']>;
 }
 
 const HELP_COMMAND = '/help';
@@ -3669,7 +3660,7 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
     readonly workspaceCreationMessageKey = workspaceCreationMessageKey;
     readonly workspaceCreationMessageParams = workspaceCreationMessageParams;
     private idePollingTimer: ReturnType<typeof setInterval> | null = null;
-    private pendingVmIdeOpen: PendingVmIdeOpen | null = null;
+    private pendingVmIdeOpen: VmIdeTab | null = null;
     private vmIdeOpenDestroyed = false;
     private idePollingAttempts = 0;
 
@@ -3689,9 +3680,7 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
         effect(() => {
             const connected = this.chat.isConnected();
             const threadId = this.chat.threadId();
-            if (this.pendingVmIdeOpen && this.pendingVmIdeOpen.threadId !== threadId) {
-                this.abandonVmIdeOpen(this.pendingVmIdeOpen);
-            }
+            if (this.pendingVmIdeOpen?.ownerId !== threadId) this.pendingVmIdeOpen?.abandon();
             if (connected && threadId) {
                 this.startIdePolling(threadId);
             } else {
@@ -4126,7 +4115,7 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
         // Don't disconnect — keep session alive across navigation
         this.stopIdePolling();
         this.vmIdeOpenDestroyed = true;
-        if (this.pendingVmIdeOpen) this.abandonVmIdeOpen(this.pendingVmIdeOpen);
+        this.pendingVmIdeOpen?.abandon();
         if (this.startupTickInterval) {
             clearInterval(this.startupTickInterval);
             this.startupTickInterval = null;
@@ -5135,116 +5124,23 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
     openVmCodeServer(): void {
         const threadId = this.chat.threadId();
         if (!threadId || this.vmIdeOpenDestroyed) return;
-        const tab = window.open('', '_blank');
+        const tab = reserveVmIdeTab(this.transloco.translate('jobs.lifecycle.wakingTab'));
         if (!tab) {
             this.toast.warning(this.transloco.translate('jobs.lifecycle.popupBlocked'));
             return;
         }
-        tab.opener = null;
-        tab.document.title = this.transloco.translate('jobs.lifecycle.wakingTab');
-        tab.document.body.textContent = this.transloco.translate('jobs.lifecycle.wakingTab');
-        if (this.pendingVmIdeOpen) this.abandonVmIdeOpen(this.pendingVmIdeOpen);
-        const attempt: PendingVmIdeOpen = {
-            threadId, tab, leaseId: null, timer: null, state: 'pending',
-            leaseCloseRequested: false,
-            applyLifecycle: this.chat.captureWorkspaceLifecycleUpdate(threadId),
-        };
-        this.pendingVmIdeOpen = attempt;
-        // Keep the response callback after abandonment: the server may already
-        // have admitted a lease whose exact ID we still need to close.
-        this.api.startThreadIdeSession(threadId).subscribe(result => {
-            const leaseId = result?.access_lease_id;
-            attempt.leaseId = leaseId ?? null;
-            if (!this.isCurrentVmIdeOpen(attempt, result)) {
-                this.abandonVmIdeOpen(attempt);
-                return;
-            }
-            if (!result || !leaseId || result.status === 'unavailable') {
-                this.abandonVmIdeOpen(attempt);
-                this.toast.warning(this.transloco.translate('jobs.lifecycle.ideUnavailable'));
-                return;
-            }
-            if (result.status === 'active' && result.code_server_url) {
-                this.handOffVmIdeOpen(attempt, result.code_server_url);
-                return;
-            }
-            let attempts = 0;
-            // A woken VM does not run its IDE yet: this tab starts it once, and
-            // the answer ends the wait. A wake may take 15 minutes, 300 polls.
-            let activating = false;
-            attempt.timer = setInterval(() => {
-                if (!this.isCurrentVmIdeOpen(attempt)) {
-                    this.abandonVmIdeOpen(attempt);
-                    return;
-                }
-                if (++attempts > 300) {
-                    this.abandonVmIdeOpen(attempt);
-                    this.toast.warning(this.transloco.translate('jobs.lifecycle.wakeTimedOut'));
-                    return;
-                }
-                if (activating) return;
-                this.api.getThreadIdeStatus(threadId, leaseId).subscribe(status => {
-                    if (!this.isCurrentVmIdeOpen(attempt, status)) {
-                        this.abandonVmIdeOpen(attempt);
-                        return;
-                    }
-                    if (activating) return;
-                    if (status?.status === 'ready' && status.requires_activation) {
-                        activating = true;
-                        this.api.startThreadIdeSession(threadId, leaseId).subscribe(started => {
-                            if (!this.isCurrentVmIdeOpen(attempt, started)) {
-                                this.abandonVmIdeOpen(attempt);
-                                return;
-                            }
-                            if (started?.status === 'active' && started.access_lease_id === leaseId && started.code_server_url) {
-                                this.handOffVmIdeOpen(attempt, started.code_server_url);
-                                return;
-                            }
-                            this.abandonVmIdeOpen(attempt);
-                            this.toast.warning(this.transloco.translate('jobs.lifecycle.ideUnavailable'));
-                        });
-                        return;
-                    }
-                    if (status?.status === 'active' && status.code_server_url) {
-                        this.handOffVmIdeOpen(attempt, status.code_server_url);
-                    } else if (!status || status.status === 'unavailable' || status.status === 'failed') {
-                        this.abandonVmIdeOpen(attempt);
-                        this.toast.warning(this.transloco.translate('jobs.lifecycle.ideUnavailable'));
-                    }
-                });
-            }, 3000);
-        });
-    }
-
-    private isCurrentVmIdeOpen(attempt: PendingVmIdeOpen, status?: IdeSessionStatus | null): boolean {
-        return attempt.state === 'pending' && !this.vmIdeOpenDestroyed
-            && this.pendingVmIdeOpen === attempt && !attempt.tab.closed
-            && attempt.applyLifecycle(status?.workspace_lifecycle);
-    }
-
-    private abandonVmIdeOpen(attempt: PendingVmIdeOpen): void {
-        if (attempt.state === 'handedOff') return;
-        if (attempt.state === 'pending') {
-            attempt.state = 'abandoned';
-            if (!attempt.tab.closed) attempt.tab.close();
-        }
-        if (attempt.timer) clearInterval(attempt.timer);
-        attempt.timer = null;
-        if (this.pendingVmIdeOpen === attempt) this.pendingVmIdeOpen = null;
-        if (attempt.leaseId && !attempt.leaseCloseRequested) {
-            attempt.leaseCloseRequested = true;
-            this.api.closeThreadIdeLease(attempt.threadId, attempt.leaseId).subscribe();
-        }
-    }
-
-    private handOffVmIdeOpen(attempt: PendingVmIdeOpen, url: string): void {
-        attempt.state = 'handedOff';
-        if (attempt.timer) clearInterval(attempt.timer);
-        attempt.timer = null;
-        this.pendingVmIdeOpen = null;
-        // The Ready popup now owns its transport and lease independently of
-        // the Session view. Navigation must not revoke that active IDE tab.
-        attempt.tab.location.href = url;
+        this.pendingVmIdeOpen?.abandon();
+        const applyLifecycle = this.chat.captureWorkspaceLifecycleUpdate(threadId);
+        this.pendingVmIdeOpen = new VmIdeTab(threadId, tab, {
+            open: () => this.api.startThreadIdeSession(threadId),
+            start: leaseId => this.api.startThreadIdeSession(threadId, leaseId),
+            status: leaseId => this.api.getThreadIdeStatus(threadId, leaseId),
+            close: leaseId => this.api.closeThreadIdeLease(threadId, leaseId),
+        }, messageKey => {
+            this.pendingVmIdeOpen = null;
+            if (messageKey) this.toast.warning(this.transloco.translate(messageKey));
+        }, answer => applyLifecycle(answer?.workspace_lifecycle));
+        this.pendingVmIdeOpen.start();
     }
 
     /**
