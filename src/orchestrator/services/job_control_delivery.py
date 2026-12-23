@@ -49,6 +49,11 @@ from orchestrator.services.managed_repository_authority import (
     ManagedRepositoryAuthorityError,
 )
 from orchestrator.services.manifest_runtime_ownership import uses_srw_runtime
+from orchestrator.services.stored_config_check import (
+    REFUSAL_REASON as STORED_CONFIG_REFUSAL,
+    StoredConfigUnusable,
+    stored_config_check,
+)
 from orchestrator.services.workspace_tier_policy import LiteWorkspaceConfigError
 from shared.backend_kinds import LITE_BACKENDS
 from shared.connectors.builtin import needs_knowledge_profile
@@ -854,7 +859,8 @@ async def resume_job_on_agent(
 
         config_override = job.get("config_override")
         if isinstance(config_override, str):
-            config_override = json.loads(config_override)
+            with stored_config_check():
+                config_override = json.loads(config_override)
         # The override as stored: a flat resume's record diffs against it.
         stored_override = copy.deepcopy(config_override)
 
@@ -1062,20 +1068,21 @@ async def resume_job_on_agent(
                 )
                 return False
             try:
-                _resolved, _policy = apply_srw_delivery_bindings(
-                    frozen_blob, frozen_policy, config_override, network=network
-                )
-                if user_experts_enabled:
-                    await dependencies.enforce_dispatch_grants(
-                        _policy,
-                        runner_user_id=str(job["user_id"])
-                        if job.get("user_id")
-                        else None,
-                        project_ids=[str(job["project_id"])]
-                        if job.get("project_id")
-                        else [],
-                        runner_kind=str(job.get("runner_kind") or "user"),
+                with stored_config_check():
+                    _resolved, _policy = apply_srw_delivery_bindings(
+                        frozen_blob, frozen_policy, config_override, network=network
                     )
+                    if user_experts_enabled:
+                        await dependencies.enforce_dispatch_grants(
+                            _policy,
+                            runner_user_id=str(job["user_id"])
+                            if job.get("user_id")
+                            else None,
+                            project_ids=[str(job["project_id"])]
+                            if job.get("project_id")
+                            else [],
+                            runner_kind=str(job.get("runner_kind") or "user"),
+                        )
                 resolved_config = await inject_blob_credentials(
                     _resolved,
                     lambda co: dependencies.inject_dispatch_credentials(
@@ -1101,62 +1108,65 @@ async def resume_job_on_agent(
                 return False
         elif resolved_resume_supported or user_experts_enabled:
             try:
-                _rbase = canonical_config_name(job.get("config_name") or "worker_base")
-                _rcap: dict = {}
-                _skills_payload = await dependencies.gather_in_scope_skills(
-                    str(job["user_id"]) if job.get("user_id") else None,
-                    [str(job["project_id"])] if job.get("project_id") else None,
-                )
-                _req_override = await dependencies.seed_registry_model_overrides(
-                    config_override,
-                    user_id=str(job["user_id"]) if job.get("user_id") else None,
-                )
-                _rexpert_row = (
-                    await dependencies.store.get_expert_by_id(str(job["expert_id"]))
-                    if job.get("expert_id")
-                    else None
-                )
-                _rdefaults = await dependencies.resolve_default_models(
-                    job.get("user_id")
-                )
-                _resolved = resolve_config(
-                    base_config_name=_rbase,
-                    base_defaults=_rdefaults,
-                    expert_row=_rexpert_row,
-                    request_override=_req_override,
-                    expert_type="worker",
-                    capture=_rcap,
-                    skills=_skills_payload,
-                    model_limits=await catalog_model_limits(
-                        _rdefaults, expert_row=_rexpert_row
-                    ),
-                    db_refs=await dependencies.prefetch_roster_refs(
-                        expert_row=_rexpert_row,
-                        overrides=(config_override,),
-                        user_id=str(job["user_id"]) if job.get("user_id") else None,
-                        project_ids=[str(job["project_id"])]
-                        if job.get("project_id")
-                        else [],
-                    ),
-                )
-                from shared.runtime.core.skill_resolution import filter_bound_skills
-
-                filter_bound_skills(_resolved)
-
-                # Resume PEP (decision 9, B3): a grant revoked since dispatch
-                # must still block the resume. Keep this check before credential
-                # injection and delivery, and fail closed on an explicit denial.
-                if user_experts_enabled:
-                    await dependencies.enforce_dispatch_grants(
-                        _rcap["merged_fragment"],
-                        runner_user_id=(
-                            str(job["user_id"]) if job.get("user_id") else None
-                        ),
-                        project_ids=[str(job["project_id"])]
-                        if job.get("project_id")
-                        else [],
-                        runner_kind=str(job.get("runner_kind") or "user"),
+                with stored_config_check():
+                    _rbase = canonical_config_name(
+                        job.get("config_name") or "worker_base"
                     )
+                    _rcap: dict = {}
+                    _skills_payload = await dependencies.gather_in_scope_skills(
+                        str(job["user_id"]) if job.get("user_id") else None,
+                        [str(job["project_id"])] if job.get("project_id") else None,
+                    )
+                    _req_override = await dependencies.seed_registry_model_overrides(
+                        config_override,
+                        user_id=str(job["user_id"]) if job.get("user_id") else None,
+                    )
+                    _rexpert_row = (
+                        await dependencies.store.get_expert_by_id(str(job["expert_id"]))
+                        if job.get("expert_id")
+                        else None
+                    )
+                    _rdefaults = await dependencies.resolve_default_models(
+                        job.get("user_id")
+                    )
+                    _resolved = resolve_config(
+                        base_config_name=_rbase,
+                        base_defaults=_rdefaults,
+                        expert_row=_rexpert_row,
+                        request_override=_req_override,
+                        expert_type="worker",
+                        capture=_rcap,
+                        skills=_skills_payload,
+                        model_limits=await catalog_model_limits(
+                            _rdefaults, expert_row=_rexpert_row
+                        ),
+                        db_refs=await dependencies.prefetch_roster_refs(
+                            expert_row=_rexpert_row,
+                            overrides=(config_override,),
+                            user_id=str(job["user_id"]) if job.get("user_id") else None,
+                            project_ids=[str(job["project_id"])]
+                            if job.get("project_id")
+                            else [],
+                        ),
+                    )
+                    from shared.runtime.core.skill_resolution import filter_bound_skills
+
+                    filter_bound_skills(_resolved)
+
+                    # Resume PEP (decision 9, B3): a grant revoked since dispatch
+                    # must still block the resume. Keep this check before credential
+                    # injection and delivery, and fail closed on an explicit denial.
+                    if user_experts_enabled:
+                        await dependencies.enforce_dispatch_grants(
+                            _rcap["merged_fragment"],
+                            runner_user_id=(
+                                str(job["user_id"]) if job.get("user_id") else None
+                            ),
+                            project_ids=[str(job["project_id"])]
+                            if job.get("project_id")
+                            else [],
+                            runner_kind=str(job.get("runner_kind") or "user"),
+                        )
 
                 if experts_db_enabled and resolved_resume_supported:
                     resolved_config = await inject_blob_credentials(
@@ -1567,6 +1577,31 @@ async def resume_job_on_agent(
         )
         return True
 
+    except StoredConfigUnusable as unusable:
+        # Raised before anything was sent to the agent. The same row fails the
+        # same way at every dispatch, so the job ends with the cause instead
+        # of coming back at every tick.
+        dependencies.logger.error("Resume refused for job %s: %s", job_id, unusable)
+        try:
+            if not dependencies.completion_commands_enabled():
+                await dependencies.store.update_job_status(
+                    job_id, status="failed", error_message=str(unusable)
+                )
+            else:
+                await _refuse_resume(
+                    job,
+                    reason=STORED_CONFIG_REFUSAL,
+                    message=str(unusable),
+                    agent_id=agent_id,
+                    workspace_authority=workspace_authority,
+                    dependencies=dependencies,
+                )
+        except Exception:
+            # Callers expect a bool; the next dispatch refuses it again.
+            dependencies.logger.exception(
+                "Resume dispatch: refusal of job %s could not be recorded", job_id
+            )
+        return False
     except Exception as e:
         dependencies.logger.error(
             f"Dispatch: failed to resume job {job_id} on agent {agent_id}: {e}"

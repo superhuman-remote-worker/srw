@@ -51,6 +51,10 @@ from orchestrator.services.manifest_runtime_ownership import (
     require_srw_runtime,
     uses_srw_runtime,
 )
+from orchestrator.services.stored_config_check import (
+    StoredConfigUnusable,
+    stored_config_check,
+)
 from shared.operator_pause_hold import (
     OPERATOR_PAUSE_HOLD_CONTEXT_KEY,
     operator_pause_lift_already_consumed,
@@ -75,7 +79,6 @@ from orchestrator.services.vm_workspace_recovery_store import (
     completed_cleanup_outcome,
     complete_vm_cleanup_permit,
 )
-from shared.runtime.core.tool_policy import ToolPolicyError
 from shared.workspace_contract import resolve_workspace_contract
 
 
@@ -1422,58 +1425,58 @@ class JobControlOperations:
 
         # Resume PEP (decision 9, B3): re-check the runner's CURRENT grants against the
         # job's stored config before replaying it. Placed before the resume try so a 403
-        # is not downgraded by the broad handler below (fail closed on denial). The line
-        # that matters is "the stored configuration is unusable" vs "we could not reach
-        # storage" — NOT "known exception type" vs "unknown": a TRANSIENT failure (a DB
-        # blip reading the expert/grant rows) still proceeds, because the dispatch-time
-        # check already passed minutes ago and tolerating a hiccup is cheaper than
-        # refusing a resume over it; a PERMANENTLY UNUSABLE stored config fails closed
-        # instead, because the same row raises the same way on every future resume of
-        # this job, so nothing is "standing in" for a check that can never run. See the
-        # except clause below for exactly which exceptions land in which bucket.
+        # is not downgraded by the broad handler below (fail closed on denial). What a
+        # failure of the check itself means is stored_config_check's answer, the same as
+        # at dispatch: an outage still proceeds here, because the dispatcher checks again
+        # before anything runs; an unusable stored config is refused.
         if await self.dependencies.user_experts_enabled():
             try:
-                _rcap: dict = {"merged_fragment": canonical_policy}
-                if canonical_policy is None:
-                    _rco = job.get("config_override")
-                    if isinstance(_rco, str):
-                        _rco = json.loads(_rco)
-                    _rbase = self.dependencies.canonical_config_name(
-                        job.get("config_name") or "worker_base"
-                    )
-                    _rexpert_row = (
-                        await self.dependencies.store.get_expert_by_id(
-                            str(job["expert_id"])
+                with stored_config_check():
+                    _rcap: dict = {"merged_fragment": canonical_policy}
+                    if canonical_policy is None:
+                        _rco = job.get("config_override")
+                        if isinstance(_rco, str):
+                            _rco = json.loads(_rco)
+                        _rbase = self.dependencies.canonical_config_name(
+                            job.get("config_name") or "worker_base"
                         )
-                        if job.get("expert_id")
-                        else None
-                    )
-                    self.dependencies.resolve_config(
-                        base_config_name=_rbase,
-                        base_defaults=await self.dependencies.resolve_default_models(
-                            job.get("user_id")
-                        ),
-                        expert_row=_rexpert_row,
-                        request_override=_rco,
-                        expert_type="worker",
-                        capture=_rcap,
-                        db_refs=await self.dependencies.prefetch_roster_refs(
+                        _rexpert_row = (
+                            await self.dependencies.store.get_expert_by_id(
+                                str(job["expert_id"])
+                            )
+                            if job.get("expert_id")
+                            else None
+                        )
+                        self.dependencies.resolve_config(
+                            base_config_name=_rbase,
+                            base_defaults=await self.dependencies.resolve_default_models(
+                                job.get("user_id")
+                            ),
                             expert_row=_rexpert_row,
-                            overrides=(_rco,),
-                            user_id=str(job["user_id"]) if job.get("user_id") else None,
-                            project_ids=[str(job["project_id"])]
-                            if job.get("project_id")
-                            else [],
-                        ),
+                            request_override=_rco,
+                            expert_type="worker",
+                            capture=_rcap,
+                            db_refs=await self.dependencies.prefetch_roster_refs(
+                                expert_row=_rexpert_row,
+                                overrides=(_rco,),
+                                user_id=str(job["user_id"])
+                                if job.get("user_id")
+                                else None,
+                                project_ids=[str(job["project_id"])]
+                                if job.get("project_id")
+                                else [],
+                            ),
+                        )
+                    await self.dependencies.enforce_dispatch_grants(
+                        _rcap["merged_fragment"],
+                        runner_user_id=str(job["user_id"])
+                        if job.get("user_id")
+                        else None,
+                        project_ids=[str(job["project_id"])]
+                        if job.get("project_id")
+                        else [],
+                        runner_kind=str(job.get("runner_kind") or "user"),
                     )
-                await self.dependencies.enforce_dispatch_grants(
-                    _rcap["merged_fragment"],
-                    runner_user_id=str(job["user_id"]) if job.get("user_id") else None,
-                    project_ids=[str(job["project_id"])]
-                    if job.get("project_id")
-                    else [],
-                    runner_kind=str(job.get("runner_kind") or "user"),
-                )
             except GrantDenied as gd:
                 self.dependencies.logger.warning(
                     "Resume denied for job %s: %s", job_id, gd
@@ -1482,55 +1485,17 @@ class JobControlOperations:
                     status_code=403,
                     detail=self.dependencies.grant_violations_detail(gd.violations),
                 )
-            except (ToolPolicyError, ValueError, FileNotFoundError) as exc:
-                # The STORED CONFIGURATION IS UNUSABLE — a different failure class
-                # from "we could not reach storage" below, not a different set of
-                # exception types to keep in sync by hand as resolve_config grows
-                # new callees. Concretely, today, this bucket is: a malformed
-                # `tools` policy (ToolPolicyError); a stored config_override /
-                # expert-row config or prompts blob that is a string but not
-                # valid JSON (json.JSONDecodeError, a ValueError subclass); a
-                # merged config missing a field load_agent_config_from_dict
-                # requires (ValueError); or an unresolvable config file / $extends
-                # target (FileNotFoundError, raised deliberately by
-                # load_and_merge_config, not from a flaky mount). Every one of
-                # these raises identically on every future resume of this job —
-                # tolerating it would be a latch, not a flakiness allowance,
-                # because the check never ran at all. Fail closed. This is not a
-                # grants denial (403) — the caller's grants were never consulted —
-                # so say plainly that the stored config could not be resolved.
-                #
-                # Bare `ValueError` is deliberately broad and has ONE known
-                # overlap: `_enforce_dispatch_grants` reaches
-                # `list_grants_for_scopes`, which `json.loads` the
-                # `capability_grants.value_json` column — so a corrupted GLOBAL
-                # grant row would 409 every resume in that scope while blaming
-                # this job's own config. Accepted, not overlooked: the column is
-                # `jsonb NOT NULL` written only via `json.dumps(...)::jsonb`, so
-                # Postgres validates syntax on every write and reaching it needs
-                # DB-level corruption rather than any application path.
-                # If you ADD a call to this try block, check it cannot raise
-                # ValueError for a TRANSIENT reason — that would silently convert
-                # a tolerated blip into a refused resume. Scoping this handler to
-                # the config work alone (a second try around the grant check) is
-                # the structural fix if that ever becomes a real risk.
+            except StoredConfigUnusable as unusable:
+                # Not a grants denial (403): the caller's grants were never
+                # consulted, so the answer names the stored configuration.
                 self.dependencies.logger.warning(
-                    "Resume PEP: stored config for job %s cannot be resolved (%s); "
-                    "failing closed — the grant check could not run.",
-                    job_id,
-                    exc,
+                    "Resume refused for job %s: %s", job_id, unusable
                 )
-                raise HTTPException(
-                    status_code=409,
-                    detail=(
-                        "This job's stored configuration cannot be resolved, so "
-                        "its capability grants could not be re-checked: " + str(exc)
-                    ),
-                )
+                raise HTTPException(status_code=409, detail=str(unusable)) from unusable
             except Exception:
                 self.dependencies.logger.exception(
-                    "Resume PEP: grant re-check failed for job %s; proceeding "
-                    "(dispatch-time check stands)",
+                    "Resume PEP: grant re-check of job %s did not finish; "
+                    "proceeding (the dispatcher checks again)",
                     job_id,
                 )
 

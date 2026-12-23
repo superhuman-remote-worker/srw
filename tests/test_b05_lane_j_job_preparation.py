@@ -49,6 +49,7 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import asyncpg
 import pytest
 from fastapi import HTTPException
 
@@ -119,6 +120,7 @@ from orchestrator.services import workspace_lifecycle as workspace_lifecycle_mod
 from orchestrator.services import workspace_suspension as workspace_suspension_module
 from orchestrator.services import workspace_tier_policy as workspace_tier_policy_module
 from shared.runtime.core import model_registry as model_registry_module
+from shared.runtime.core.tool_policy import ToolPolicyError
 from orchestrator.services import model_grants as model_grants_module
 import functools
 
@@ -3254,6 +3256,36 @@ def _refuse_frozen_grant_denied(monkeypatch):
     return _bundle_job()
 
 
+def _refuse_unresolvable_config(monkeypatch):
+    _resolving_experts(monkeypatch, grants_on=True)
+
+    def broken(**_kwargs):
+        raise ToolPolicyError("tools.core: unsupported value None (NoneType).")
+
+    monkeypatch.setattr(config_resolver_module, "resolve_config", broken)
+    return _bundle_job()
+
+
+def _failing_grant_check(monkeypatch, error):
+    monkeypatch.setattr(
+        grant_enforcement_module,
+        "enforce_dispatch_grants",
+        AsyncMock(side_effect=error),
+    )
+
+
+def _refuse_failed_grant_check(monkeypatch):
+    _resolving_experts(monkeypatch, grants_on=True)
+    _failing_grant_check(monkeypatch, RuntimeError("unknown catalog type"))
+    return _bundle_job()
+
+
+def _refuse_frozen_failed_grant_check(monkeypatch):
+    _frozen_snapshot(monkeypatch, grants_on=True)
+    _failing_grant_check(monkeypatch, RuntimeError("unknown catalog type"))
+    return _bundle_job()
+
+
 def _refuse_model_unavailable(monkeypatch):
     _resolving_experts(monkeypatch, grants_on=False, model="MiniMax-M3")
     monkeypatch.setattr(
@@ -3322,6 +3354,9 @@ START_REFUSALS = {
     "missing_ssh_remote": _refuse_missing_ssh_remote,
     "grant_denied": _refuse_grant_denied,
     "grant_denied/frozen": _refuse_frozen_grant_denied,
+    "stored_config_unusable": _refuse_unresolvable_config,
+    "stored_config_unusable/grants": _refuse_failed_grant_check,
+    "stored_config_unusable/frozen": _refuse_frozen_failed_grant_check,
     "model_unavailable": _refuse_model_unavailable,
     "model_unavailable/frozen": _refuse_frozen_model_unavailable,
     "model_unavailable/flat": _refuse_flat_model_unavailable,
@@ -3363,6 +3398,53 @@ class TestStartRefusalsUnderCompletionCommands:
         )
         assert bundle_env.status_writes == []
         assert bundle_env.resolved_config_writes == []
+
+    @pytest.mark.asyncio
+    async def test_an_unusable_stored_config_names_its_cause(
+        self, bundle_env, monkeypatch
+    ):
+        refusal = await job_start_bundle.build_job_start_request(
+            _refuse_unresolvable_config(monkeypatch),
+            persist_dispatch_state=False,
+            dependencies=_start_bundle_deps(),
+        )
+
+        assert "stored configuration cannot be resolved" in refusal.message
+        assert "tools.core: unsupported value None" in refusal.message
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("persist", [True, False])
+    @pytest.mark.parametrize("frozen", [True, False])
+    @pytest.mark.parametrize(
+        "error",
+        [
+            ConnectionRefusedError("connection refused"),
+            TimeoutError(),
+            asyncpg.TooManyConnectionsError("too many clients"),
+            asyncpg.InterfaceError("connection is closed"),
+        ],
+        ids=lambda error: type(error).__name__,
+    )
+    async def test_an_outage_during_the_grant_check_neither_starts_nor_fails_the_job(
+        self, bundle_env, monkeypatch, error, frozen, persist
+    ):
+        """The job goes back to the queue: not failed, and never sent out on
+        its unchecked raw override."""
+        if frozen:
+            _frozen_snapshot(monkeypatch, grants_on=True)
+        else:
+            _resolving_experts(monkeypatch, grants_on=True)
+        _failing_grant_check(monkeypatch, error)
+
+        assert (
+            await job_start_bundle.build_job_start_request(
+                _bundle_job(),
+                persist_dispatch_state=persist,
+                dependencies=_start_bundle_deps(),
+            )
+            is None
+        )
+        assert bundle_env.status_writes == []
 
     @pytest.mark.asyncio
     async def test_a_workspace_still_coming_up_is_not_a_refusal(self, bundle_env):

@@ -38,6 +38,7 @@ from orchestrator.services.job_mutation_controls import (
     JobControlOperations,
 )
 from shared.pinned_session_identity import PinnedJobRecipient
+from shared.runtime.core.tool_policy import ToolPolicyError
 
 
 class _AsyncContext:
@@ -949,24 +950,31 @@ def _resume_refusal(case: str, *, commands_on: bool, monkeypatch):
             side_effect=LiteWorkspaceConfigError("no object store configured")
         )
         message = "no object store configured"
-    elif case == "grant_denied":
+    elif case in GRANT_CHECK_ERRORS:
+        error = GRANT_CHECK_ERRORS[case]
         values.update(
             user_experts_enabled=AsyncMock(return_value=True),
             gather_in_scope_skills=AsyncMock(return_value=[]),
             seed_registry_model_overrides=AsyncMock(return_value={}),
             resolve_default_models=AsyncMock(return_value={}),
             prefetch_roster_refs=AsyncMock(return_value={}),
-            enforce_dispatch_grants=AsyncMock(
-                side_effect=GrantDenied(["tools.shell not granted"])
-            ),
+            enforce_dispatch_grants=AsyncMock(side_effect=error),
         )
-        monkeypatch.setattr(
-            job_control_delivery_module,
-            "resolve_config",
-            lambda **kwargs: (kwargs["capture"].__setitem__("merged_fragment", {}))
-            or {"llm": {}},
-        )
-        message = "denied: tools.shell not granted"
+
+        def resolve(**kwargs):
+            if case == "stored_config_unusable":
+                raise ToolPolicyError("tools.shell: unsupported value True")
+            kwargs["capture"]["merged_fragment"] = {}
+            return {"llm": {}}
+
+        monkeypatch.setattr(job_control_delivery_module, "resolve_config", resolve)
+        message = {
+            "grant_denied": "denied: tools.shell not granted",
+            "stored_config_unusable": UNUSABLE_CONFIG
+            + "ToolPolicyError: tools.shell: unsupported value True",
+            "stored_config_unusable/grants": UNUSABLE_CONFIG
+            + "RuntimeError: unknown catalog type",
+        }.get(case)
     elif case == "model_unavailable":
         values["inject_dispatch_credentials"] = AsyncMock(
             side_effect=_unavailable_model()
@@ -1052,12 +1060,25 @@ def _resume_refusal(case: str, *, commands_on: bool, monkeypatch):
     return _delivery(**values), message
 
 
+UNUSABLE_CONFIG = (
+    "This job's stored configuration cannot be resolved or checked against its "
+    "capability grants, so the job cannot run: "
+)
+#: What the grant check answers in the cases that reach it.
+GRANT_CHECK_ERRORS = {
+    "grant_denied": GrantDenied(["tools.shell not granted"]),
+    "stored_config_unusable": None,
+    "stored_config_unusable/grants": RuntimeError("unknown catalog type"),
+    "grant_check_outage": ConnectionRefusedError("connection refused"),
+}
 #: Refusals the resume path writes with completion commands off.
 RESUME_REFUSALS = [
     "connector_unavailable",
     "lite_shell_connector",
     "lite_config",
     "grant_denied",
+    "stored_config_unusable",
+    "stored_config_unusable/grants",
     "model_unavailable",
 ]
 #: Definitive refusals the resume path routes only with completion commands
@@ -1146,7 +1167,9 @@ async def test_with_completion_commands_off_these_resume_refusals_stay_unwritten
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["workspace_waiting", "connector_bind_pending"])
+@pytest.mark.parametrize(
+    "case", ["workspace_waiting", "connector_bind_pending", "grant_check_outage"]
+)
 async def test_a_resume_that_must_wait_is_not_refused(case, monkeypatch):
     dependencies, _message = _resume_refusal(
         case, commands_on=True, monkeypatch=monkeypatch
