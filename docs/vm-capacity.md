@@ -203,6 +203,10 @@ A legacy `agent-vm-` guest without sufficient owner or reservation identity
 makes capacity unknown, including while deleting or without a launcher. Its
 absence from Pod requests cannot establish free installation or owner capacity.
 Golden-image VMs and unrelated guests keep their separate external accounting.
+SRW launchers in another namespace also remain external node demand, including
+when they carry that installation's reservation or generation markers. Those
+markers do not charge this installation's logical budget or hide their Pod
+requests. Unclassified markers in this installation still hold admission.
 
 The count backstop is separate from resource accounting. `observed` counts
 non-deleting `agent-vm-` objects, excluding golden-image VMs. Its configured
