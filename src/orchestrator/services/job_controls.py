@@ -1935,19 +1935,11 @@ class JobControlOperations:
                     await idle_store.schema_available()
                     and await idle_store.get_open_for_owner(job_id) is not None
                 ):
+                    context_merge = _resume_context_merge()
                     wake = await idle_store.request_wake(
                         job_id,
                         execution_requested=True,
-                        **(
-                            {
-                                "context_merge": {
-                                    "queued_feedback": request.feedback,
-                                    "queued_feedback_reason": feedback_reason,
-                                }
-                            }
-                            if request and request.feedback
-                            else {}
-                        ),
+                        **({"context_merge": context_merge} if context_merge else {}),
                     )
                     if wake is None:
                         raise HTTPException(

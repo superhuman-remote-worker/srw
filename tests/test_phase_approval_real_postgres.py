@@ -285,6 +285,35 @@ async def _awake(job) -> dict:
 
 
 @pytest.mark.asyncio
+async def test_a_resume_without_feedback_approves_the_stop_of_a_sleeping_job(
+    db, monkeypatch, tmp_path
+):
+    job = await _sleeping_vm_job(db, monkeypatch)
+
+    assert (await _resume(db, tmp_path, job.id))["status"] == "waking"
+
+    context = await _awake(job)
+    assert context[PHASE_APPROVAL_KEY] == APPROVED[PHASE_APPROVAL_KEY]
+    assert "queued_feedback" not in context
+
+
+@pytest.mark.asyncio
+async def test_opening_the_workspace_of_a_sleeping_job_approves_nothing(
+    db, monkeypatch
+):
+    job = await _sleeping_vm_job(db, monkeypatch)
+
+    assert await job.store.request_wake(
+        str(job.id),
+        execution_requested=False,
+        access_kind="ide",
+        access_claimant="reviewer",
+    )
+
+    assert PHASE_APPROVAL_KEY not in await _context(db, job.id)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("first", ["approve", "resume"])
 async def test_feedback_during_the_wake_takes_the_approval_back(
     db, monkeypatch, tmp_path, first
