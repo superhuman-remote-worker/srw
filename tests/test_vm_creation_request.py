@@ -198,6 +198,61 @@ async def test_lost_response_records_ambiguity_and_preserves_first_request(creat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("error", [httpx.ConnectError, httpx.ConnectTimeout])
+async def test_a_poll_that_never_reached_the_controller_keeps_waiting(
+    creator, caplog, error
+):
+    # A controller restart while a job waits for capacity: nothing was sent, so
+    # the job stays in its waiting state and the next poll asks again.
+    provisioner, sent = creator
+    await provisioner._create_http(**options())
+    assert provisioner._db.updates[-1]["status"] == "waiting_capacity"
+    written = deepcopy(provisioner._db.updates)
+    post = provisioner._http_client.post.side_effect
+
+    provisioner._http_client.post.side_effect = error("All connection attempts failed")
+    assert await provisioner._create_http(**options(), set_provisioning=False) is False
+    assert provisioner._db.updates == written
+    assert [r.levelname for r in caplog.records if "polls again" in r.message] == [
+        "WARNING"
+    ]
+
+    provisioner._http_client.post.side_effect = post
+    assert await provisioner._create_http(**options(), set_provisioning=False)
+    assert sent[0] == sent[1]
+    assert provisioner._db.updates[-1]["status"] == "waiting_capacity"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error,changes",
+    [
+        # A lost reply may have created a VM.
+        (httpx.ReadTimeout, {"set_provisioning": False}),
+        # A first create, not a poll. A Session's first create says
+        # set_provisioning=False too, and its caller settles the failure.
+        (httpx.ConnectError, {}),
+        (httpx.ConnectError, {"set_provisioning": False, "entity_type": "thread"}),
+    ],
+)
+async def test_other_transport_errors_still_fail_the_create(
+    creator, monkeypatch, error, changes
+):
+    provisioner, _ = creator
+    writes = []
+
+    async def write(entity_type, _job, _generation, updates):
+        writes.append((entity_type, updates.get("status")))
+        return True
+
+    monkeypatch.setattr(provisioner, "_set_context_if_generation", write)
+    provisioner._http_client.post.side_effect = error("no answer")
+
+    assert await provisioner._create_http(**options(), **changes) is False
+    assert writes[-1] == (changes.get("entity_type", "job"), "failed")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("authenticated", [True, False])
 async def test_rejection_facts_require_authenticated_same_generation_reply(
     creator, authenticated
