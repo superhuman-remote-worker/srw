@@ -1199,12 +1199,10 @@ export interface ResolvedDefaults {
   default_whisper_model?: string | null;
   default_tts_model?: string | null;
   default_embedding_model?: string | null;
-  embedding_provider?: string;
   persistent_agent?: {
     model?: string;
     permission_mode?: string;
     idle_timeout_minutes?: number;
-    workspace_backend?: string;
   };
 }
 
@@ -1225,7 +1223,6 @@ export interface UserSettings {
   /** User's chosen read-aloud voice (overrides the admin/per-language default). */
   default_tts_voice?: string | null;
   default_embedding_model?: string | null;
-  embedding_provider?: string | null;
   language?: 'en' | 'de-DE' | null;
   /** Admin "View as" scope: 'all' = fleet-wide (default), 'me' = own data only. */
   admin_view_mode?: 'me' | 'all' | null;
@@ -1265,8 +1262,6 @@ export interface ReadAloudSettings {
 export interface PersistentAgentSettings {
     model?: string | null;
     permission_mode?: string | null;
-    /** Default session workspace tier; null tracks the system default (virtual). */
-    workspace_backend?: 'virtual' | 'sandbox' | 'none' | null;
     idle_timeout_minutes?: number | null;
     // Headless controls. The backend reads these as direct children of
     // users.settings.persistent_agent (orchestrator/main.py create_thread
@@ -1470,7 +1465,6 @@ export interface CommunicationSettings {
   };
   channels?: {
     email?: boolean;
-    cockpit?: boolean;
     ntfy?: boolean;
     slack_webhook?: boolean;
     discord_webhook?: boolean;

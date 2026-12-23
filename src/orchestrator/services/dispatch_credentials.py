@@ -28,7 +28,8 @@ Three properties this module exists to keep, stated so they stay testable:
    write is ``setdefault``); an endpoint row is authoritative for its own
    transport and deliberately replaces a stale persisted one; the resolved key
    map is the last resort. Selection order for a *model* is: the section's own
-   pin, then the user setting, then the system capability default.
+   pin, then the user setting (for a capability the account page has a control
+   for), then the system capability default.
 3. **No model is routed by its name.** A model slot the registry cannot
    resolve gets no route and is reported (``inject_model_credentials`` returns
    the reason; the injectors raise ``ModelUnavailable``) — see
@@ -809,10 +810,35 @@ async def inject_env_key_credentials(
             env_keys.setdefault(f"{prefix}_API_KEY", resolved_keys[provider])
 
 
+def settle_embedding_transport(
+    env_keys: dict[str, Any], resolved_keys: Mapping[str, str] | None
+) -> None:
+    """Let the selected embedding model's endpoint decide where requests go.
+
+    With ``EMBEDDING_PROVIDER=openrouter`` the agent calls OpenRouter and
+    ignores ``EMBEDDING_BASE_URL``. Stored sessions still carry that name from
+    an account setting that is gone, and a reused agent process may hold it,
+    so it is overwritten as soon as an endpoint is known. A model served by
+    OpenRouter brings OpenRouter's URL as its endpoint.
+
+    The name stays where it is the only transport there is: next to an
+    OpenRouter key of the block's own (a project that brings its key), or when
+    the model resolved no endpoint.
+    """
+    provider = str(env_keys.get("EMBEDDING_PROVIDER") or "").lower()
+    if provider not in ("", "openrouter"):
+        return
+    if provider and env_keys.get("OPENROUTER_API_KEY"):
+        return
+    if env_keys.get("EMBEDDING_BASE_URL"):
+        env_keys["EMBEDDING_PROVIDER"] = "local"
+    elif provider and resolved_keys and "openrouter" in resolved_keys:
+        env_keys["OPENROUTER_API_KEY"] = resolved_keys["openrouter"]
+
+
 async def inject_search_credentials(
     config_override: dict[str, Any],
     *,
-    user_settings: dict[str, Any],
     user_id: str | None,
     resolved_keys: dict[str, str],
     dependencies: DispatchCredentialDependencies,
@@ -823,6 +849,9 @@ async def inject_search_credentials(
     Transport credentials stay in the per-dispatch override and are stripped
     before persistence by ``redact_config_override``. Adapter selection comes
     only from parsed ``params_json`` returned by the shared capability resolver.
+
+    The rows are the installation's defaults. An account has no control for
+    them, so a value it may still have stored is not read.
     """
 
     # Function-local on purpose: the shared resolver is the authority
@@ -842,7 +871,7 @@ async def inject_search_credentials(
     for capability in ("search", "fetch"):
         creds = await resolve_capability_credentials(
             capability=capability,
-            user_settings=user_settings,
+            user_settings={},
             user_id=user_id,
             resolved_keys=resolved_keys,
             postgres_db=dependencies.store,
@@ -901,7 +930,7 @@ async def inject_search_credentials(
     fallback = await resolve_capability_credentials(
         capability="search",
         setting_key="default_search_fallback_model",
-        user_settings=user_settings,
+        user_settings={},
         user_id=user_id,
         resolved_keys=resolved_keys,
         postgres_db=dependencies.store,
@@ -1401,16 +1430,13 @@ async def inject_thread_dispatch_credentials(
             "Thread dispatch: injected credentials for %s: %s", _label, _model
         )
 
-    # Embedding capability travels as flat env vars. Source provider/model from
-    # the (possibly stripped) persisted block first so re-injection on resume is
+    # Embedding capability travels as flat env vars. Source the model from the
+    # (possibly stripped) persisted block first so re-injection on resume is
     # stable, then user settings, then the system default. Unconditionally call
     # the env-key injector when a model is known: it is setdefault-based, so it
     # re-adds the stripped EMBEDDING_API_KEY without clobbering surviving
     # EMBEDDING_MODEL / EMBEDDING_BASE_URL.
     env_keys_block = config_override.setdefault("env_keys", {})
-    embedding_provider = env_keys_block.get("EMBEDDING_PROVIDER") or user_settings.get(
-        "embedding_provider"
-    )
     embedding_model = env_keys_block.get("EMBEDDING_MODEL") or user_settings.get(
         "default_embedding_model"
     )
@@ -1418,8 +1444,6 @@ async def inject_thread_dispatch_credentials(
         embedding_model = await dependencies.store.resolve_default_for_capability(
             "embedding"
         )
-    if embedding_provider:
-        env_keys_block.setdefault("EMBEDDING_PROVIDER", embedding_provider)
     if embedding_model:
         await inject_env_key_credentials(
             env_keys=env_keys_block,
@@ -1430,20 +1454,13 @@ async def inject_thread_dispatch_credentials(
             capability="embedding",
             dependencies=dependencies,
         )
-    if (
-        embedding_provider == "openrouter"
-        and resolved_keys
-        and "openrouter" in resolved_keys
-    ):
-        env_keys_block.setdefault("OPENROUTER_API_KEY", resolved_keys["openrouter"])
+    settle_embedding_transport(env_keys_block, resolved_keys)
     # The memory reranker travels the same way (RERANK_MODEL / _BASE_URL /
     # _API_KEY): the persisted block first so re-injection on resume is
-    # stable, then the user's pin, then the admin default for the ``rerank``
-    # capability. The agent rides the embedding transport when no RERANK_*
-    # keys arrive (single-router deployments), so this block is additive.
-    rerank_model = env_keys_block.get("RERANK_MODEL") or user_settings.get(
-        "default_rerank_model"
-    )
+    # stable, then the admin default for the ``rerank`` capability. The agent
+    # rides the embedding transport when no RERANK_* keys arrive
+    # (single-router deployments), so this block is additive.
+    rerank_model = env_keys_block.get("RERANK_MODEL")
     if not rerank_model:
         rerank_model = await dependencies.store.resolve_default_for_capability("rerank")
     if rerank_model:
@@ -1502,7 +1519,6 @@ async def inject_thread_dispatch_credentials(
 
     await inject_search_credentials(
         config_override,
-        user_settings=user_settings,
         user_id=user_id,
         resolved_keys=resolved_keys,
         dependencies=dependencies,
@@ -1542,4 +1558,5 @@ __all__ = [
     "nested_model_slots",
     "provider_of_model",
     "seed_registry_model_overrides",
+    "settle_embedding_transport",
 ]

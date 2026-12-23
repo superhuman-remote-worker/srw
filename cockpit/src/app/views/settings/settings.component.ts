@@ -831,34 +831,6 @@ const EXPIRY_OPTIONS = [
                       }
                     </app-select>
                   </app-form-field>
-                  <app-form-field
-                    [label]="'settings.preferences.embeddingProvider' | transloco"
-                    [hint]="'settings.preferences.embeddingProviderHint' | transloco"
-                  >
-                    <app-select
-                      [value]="prefEmbeddingProvider() ?? resolved().embedding_provider ?? ''"
-                      (changed)="
-                        onPrefChange(prefEmbeddingProvider, resolved().embedding_provider, $event)
-                      "
-                    >
-                      <option value="local">
-                        {{ 'settings.preferences.providerLocal' | transloco
-                        }}{{
-                          !prefEmbeddingProvider() && resolved().embedding_provider === 'local'
-                            ? ' (' + ('common.default' | transloco) + ')'
-                            : ''
-                        }}
-                      </option>
-                      <option value="openrouter">
-                        {{ 'settings.preferences.providerOpenrouter' | transloco
-                        }}{{
-                          !prefEmbeddingProvider() && resolved().embedding_provider === 'openrouter'
-                            ? ' (' + ('common.default' | transloco) + ')'
-                            : ''
-                        }}
-                      </option>
-                    </app-select>
-                  </app-form-field>
                 </div>
 
                 <div class="actions-row">
@@ -2809,7 +2781,6 @@ export class SettingsComponent implements OnInit, OnDestroy {
   readonly prefVisionModel = signal<string | null>(null);
   readonly prefWhisperModel = signal<string | null>(null);
   readonly prefEmbeddingModel = signal<string | null>(null);
-  readonly prefEmbeddingProvider = signal<string | null>(null);
   readonly savingPrefs = signal(false);
   readonly prefsSaved = signal(false);
 
@@ -2837,7 +2808,6 @@ export class SettingsComponent implements OnInit, OnDestroy {
       [this.prefVisionModel(), saved.default_vision_model],
       [this.prefWhisperModel(), saved.default_whisper_model],
       [this.prefEmbeddingModel(), saved.default_embedding_model],
-      [this.prefEmbeddingProvider(), saved.embedding_provider],
     ];
     return pairs.some(([current, stored]) => (current || null) !== (stored || null));
   });
@@ -2923,7 +2893,6 @@ export class SettingsComponent implements OnInit, OnDestroy {
         this.prefVisionModel.set(prefs.default_vision_model ?? null);
         this.prefWhisperModel.set(prefs.default_whisper_model ?? null);
         this.prefEmbeddingModel.set(prefs.default_embedding_model ?? null);
-        this.prefEmbeddingProvider.set(prefs.embedding_provider ?? null);
 
         // Seed the read-aloud rewrite draft (prefs only change on load/save, so
         // this never clobbers a mid-edit draft — same as the sub-objects below).
@@ -3218,7 +3187,6 @@ export class SettingsComponent implements OnInit, OnDestroy {
     settings['default_vision_model'] = this.prefVisionModel() || null;
     settings['default_whisper_model'] = this.prefWhisperModel() || null;
     settings['default_embedding_model'] = this.prefEmbeddingModel() || null;
-    settings['embedding_provider'] = this.prefEmbeddingProvider() || null;
 
     this.settingsService.updatePreferences(settings).subscribe({
       next: () => {
@@ -3429,7 +3397,6 @@ export class SettingsComponent implements OnInit, OnDestroy {
       },
       channels: {
         email: this.commChannelEmail(),
-        cockpit: true,
         ntfy: this.commChannelNtfy(),
         slack_webhook: this.commChannelSlack(),
         discord_webhook: this.commChannelDiscord(),

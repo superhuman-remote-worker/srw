@@ -1387,7 +1387,7 @@ class NotificationService:
 
     async def _get_user_channels(self, user_id: str) -> dict[str, bool]:
         """Load user's channel preferences from settings JSONB."""
-        defaults = {"email": True, "cockpit": True}
+        defaults = {"email": True}
         if not self._db:
             return defaults
         try:

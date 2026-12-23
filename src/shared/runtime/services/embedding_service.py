@@ -11,8 +11,9 @@ Provider-specific env vars:
 - local:       EMBEDDING_BASE_URL, EMBEDDING_API_KEY (falls back to OPENAI_API_KEY)
 - openrouter:  OPENROUTER_API_KEY
 
-Per-account provider override is injected by the orchestrator dispatcher
-via EMBEDDING_PROVIDER + the account's API key.
+A dispatched run carries the selected embedding model's endpoint and key as
+EMBEDDING_BASE_URL and EMBEDDING_API_KEY with EMBEDDING_PROVIDER=local, also for
+a model served by OpenRouter; "openrouter" is for an environment without one.
 """
 
 import asyncio

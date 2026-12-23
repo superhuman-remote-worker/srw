@@ -31,7 +31,6 @@ EXPECTED_DEFAULTS = {
     "default_whisper_model": "env-whisper",
     "default_tts_model": "registry-tts",
     "default_embedding_model": "registry-embedding",
-    "embedding_provider": "env-provider",
     "admin_view_mode": "all",
     "persistent_agent": {
         "model": "registry-chat",
@@ -252,10 +251,28 @@ async def test_empty_role_defaults_preserve_none_and_platform_fallbacks(
         default_whisper_model=None,
         default_tts_model=None,
         default_embedding_model=None,
-        embedding_provider="local",
     )
     expected["persistent_agent"]["model"] = None
     assert response.json()["_resolved"] == expected
+
+
+@pytest.mark.asyncio
+async def test_a_stored_setting_nothing_reads_is_not_shown(preferences_api):
+    """It has no effect any more, so the answer does not present it as one."""
+    preferences_api.db.get_user_settings.side_effect = lambda _user: {
+        "embedding_provider": "openrouter",
+        "default_search_model": "gone-from-the-catalog",
+        "default_fetch_model": "f",
+        "default_search_fallback_model": "s",
+        "default_citation_model": "c",
+        "default_rerank_model": "r",
+        "language": "en",
+    }
+    response = await request(preferences_api, "GET")
+    assert response.status_code == 200
+    body = response.json()
+    assert set(body) == {"language", "_resolved", "_unavailable"}
+    assert body["_unavailable"] == {}
 
 
 @pytest.mark.parametrize(
@@ -319,6 +336,9 @@ async def test_empty_role_defaults_preserve_none_and_platform_fallbacks(
             {
                 "language": "de-DE",
                 "default_chat_model": "removed",
+                # A Cockpit tab from before the update saves these along.
+                "embedding_provider": "openrouter",
+                "default_search_model": "gone-from-the-catalog",
                 "user_id": "other-user",
             },
             {"language": "de-DE"},
@@ -344,6 +364,8 @@ async def test_patch_forwards_only_explicit_fields_to_current_user(
     [
         {},
         {"unknown": 1},
+        {"embedding_provider": "openrouter"},
+        {"default_search_model": "removed"},
         {"default_chat_model": "removed"},
         {"default_session_model": "removed"},
         {"default_strategic_model": "removed"},
@@ -459,6 +481,8 @@ def test_focused_openapi_contract(preferences_api):
     assert "required" not in schema
     assert "default_chat_model" not in schema["properties"]
     assert "default_session_model" not in schema["properties"]
+    assert "embedding_provider" not in schema["properties"]
+    assert "default_search_model" not in schema["properties"]
     assert (
         "communication" in schema["properties"] and "language" in schema["properties"]
     )

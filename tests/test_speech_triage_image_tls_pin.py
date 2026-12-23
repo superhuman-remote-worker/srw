@@ -679,8 +679,10 @@ async def _inject_search(by_capability, config=None, fallback=None):
     ):
         out = await dc.inject_search_credentials(
             {} if config is None else config,
-            user_settings={}, user_id="u", resolved_keys={}, dependencies=deps,
-        )  # fmt: skip
+            user_id="u",
+            resolved_keys={},
+            dependencies=deps,
+        )
     return out, deps
 
 

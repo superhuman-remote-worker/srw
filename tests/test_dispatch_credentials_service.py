@@ -268,7 +268,6 @@ class TestInjectors:
         ) as resolver:
             out = await dc.inject_search_credentials(
                 {"research": {"search_fallback": {"provider": "stale"}}},
-                user_settings={},
                 user_id="u",
                 resolved_keys=dict(KEYS),
                 dependencies=_deps(),
@@ -309,7 +308,6 @@ class TestInjectors:
         ):
             out = await dc.inject_search_credentials(
                 {},
-                user_settings={},
                 user_id="u",
                 resolved_keys=dict(KEYS),
                 dependencies=_deps(),
@@ -394,10 +392,7 @@ class TestCredentialPrivacy:
         walk(out, "")
 
         assert found[ENDPOINT_KEY] == [".llm.api_key"]
-        assert found[OPENROUTER_KEY] == [
-            ".auxiliary.api_key",
-            ".env_keys.OPENROUTER_API_KEY",
-        ]
+        assert found[OPENROUTER_KEY] == [".auxiliary.api_key"]
         # The KB profile runs on the deployment's key, like every other slot.
         assert sorted(found[OPENAI_KEY]) == [
             ".env_keys.EMBEDDING_API_KEY",
@@ -765,12 +760,10 @@ class TestResolutionPrecedence:
         assert from_system["env_keys"]["EMBEDDING_MODEL"] == "sys-embed"
 
     @pytest.mark.asyncio
-    async def test_rerank_precedence_persisted_then_setting_then_system(
-        self, patched_main
-    ):
-        # The `rerank` catalog slot travels like embedding: persisted block,
-        # then the user's pin, then the admin default — and it is additive
-        # (no RERANK_* when nothing resolves; the agent then rides EMBEDDING_*).
+    async def test_rerank_precedence_persisted_then_system(self, patched_main):
+        # The `rerank` catalog slot: persisted block, then the admin default,
+        # whatever an account may still have stored — and it is additive (no
+        # RERANK_* when nothing resolves; the agent then rides EMBEDDING_*).
         patched_main.defaults.side_effect = _defaults(rerank="sys-rerank")
         with patch(
             "orchestrator.services.capability_credentials.resolve_capability_credentials",
@@ -783,7 +776,7 @@ class TestResolutionPrecedence:
                 user_settings={"default_rerank_model": "builtin-chat"},
                 dependencies=_deps(),
             )
-            from_setting = await dc.inject_thread_dispatch_credentials(
+            stale_setting = await dc.inject_thread_dispatch_credentials(
                 {},
                 user_id="u",
                 project_id="p",
@@ -800,7 +793,7 @@ class TestResolutionPrecedence:
         assert persisted["env_keys"]["RERANK_MODEL"] == "endpoint-chat"
         assert persisted["env_keys"]["RERANK_BASE_URL"] == ENDPOINT_BASE_URL
         assert persisted["env_keys"]["RERANK_API_KEY"] == ENDPOINT_KEY
-        assert from_setting["env_keys"]["RERANK_MODEL"] == "builtin-chat"
+        assert stale_setting["env_keys"]["RERANK_MODEL"] == "sys-rerank"
         assert from_system["env_keys"]["RERANK_MODEL"] == "sys-rerank"
         assert "RERANK_MODEL" not in (unpinned.get("env_keys") or {})
 
