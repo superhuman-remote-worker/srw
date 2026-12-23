@@ -599,6 +599,49 @@ async def test_delete_answers_503_when_the_retry_fails_too():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("workspace", ["ready", "deleted"])
+@pytest.mark.parametrize(
+    ("outcome", "status", "code", "said"),
+    [
+        ({"wait_s": 360}, 503, "vm_stop_unproven", "in about 6 minutes."),
+        ({"wait_s": 61}, 503, "vm_stop_unproven", "in about 2 minutes."),
+        ({"wait_s": 0}, 503, "vm_stop_unproven", "in about 1 minute."),
+        ({"by_hand": "start"}, 409, "vm_stop_needs_help", "virtctl start agent-vm-"),
+        ({"by_hand": "stop"}, 409, "vm_stop_needs_help", "virtctl stop agent-vm-"),
+        ({}, 503, None, "Workspace authority retirement is incomplete"),
+    ],
+)
+async def test_delete_says_what_a_vm_that_does_not_answer_needs(
+    workspace, outcome, status, code, said
+):
+    # "deleted": the job's own teardown settled, so Delete tries a second time.
+    from orchestrator.services.vm_provisioner import (
+        VMTeardownResult,
+        VMTeardownUnproven,
+    )
+
+    store = _delete_store(_job_row("completed", workspace))
+    result = VMTeardownResult("retry_pending", False, **outcome)
+    cleanup = AsyncMock(side_effect=VMTeardownUnproven("retry_pending", result))
+    operations = _fast_wait(_controls(store, archive_and_cleanup_workspace=cleanup))
+    operations._wait_for_completion_teardown = AsyncMock(
+        return_value=workspace == "deleted"
+    )
+
+    with pytest.raises(HTTPException) as raised:
+        await operations.delete(_JOB_ID, caller=_OWNER, job=_DELETE_JOB)
+
+    assert cleanup.await_count == 1 + (workspace == "deleted")
+    assert raised.value.status_code == status
+    detail = raised.value.detail
+    if code is None:
+        assert detail == said
+    else:
+        assert detail["code"] == code and said in detail["message"]
+    store.delete_job.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_delete_answers_checkpoint_cleanup_incomplete_without_retrying_retirement():
     # The workspace already reads deleted, so a wait would answer at once and
     # run the whole retirement again, with a second strict checkpoint prune.

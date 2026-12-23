@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock
 from uuid import UUID
 
 import pytest
+from fastapi import HTTPException
 
 from orchestrator.services import vm_provisioner as vm_provisioner_module
 from orchestrator.services.lifecycle import (
@@ -944,17 +945,14 @@ def _archive(db, controller):
     )
 
 
-async def _delete_by_person(db, controller, owner):
+def _controls(db, controller):
     from orchestrator.services.job_mutation_controls import JobControlOperations
 
     @asynccontextmanager
     async def vector_connection():
         yield SimpleNamespace(execute=AsyncMock())
 
-    person = await db.fetchval(
-        "INSERT INTO users(display_name,is_approved) VALUES('person',TRUE) RETURNING id"
-    )
-    control = JobControlOperations(
+    return JobControlOperations(
         SimpleNamespace(
             store=db,
             logger=logging.getLogger(__name__),
@@ -964,7 +962,13 @@ async def _delete_by_person(db, controller, owner):
             resolve_job_notifications=AsyncMock(),
         )
     )
-    return await control.delete(
+
+
+async def _delete_by_person(db, controller, owner):
+    person = await db.fetchval(
+        "INSERT INTO users(display_name,is_approved) VALUES('person',TRUE) RETURNING id"
+    )
+    return await _controls(db, controller).delete(
         str(owner),
         caller={"id": person, "is_admin": True},
         job=await db.get_job(str(owner)),
@@ -1062,6 +1066,64 @@ async def test_delete_takes_the_kept_disk_and_the_row_charged(charged_db, monkey
     assert (await _delete_by_person(db, controller, owner))["status"] == "deleted"
 
     assert not controller.disk_present
+    assert not await db.fetchval("SELECT EXISTS(SELECT 1 FROM jobs WHERE id=$1)", owner)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owns_disk", [False, True])
+@pytest.mark.parametrize("machine", ["off", "unreachable"])
+async def test_the_background_finishes_the_delete_of_an_unsaved_silent_vm(
+    charged_db, monkeypatch, machine, owns_disk
+):
+    """A person gives the files up, so nobody asks whether they are saved.
+
+    The passes after the click only finish the clean-up that the Delete opened.
+    """
+    db = charged_db
+    owner, controller, reconciler, _store = await _charged_job(
+        db, monkeypatch, status=None
+    )
+    monkeypatch.setattr(
+        vm_provisioner_module,
+        "retire_managed_repository_processes",
+        AsyncMock(return_value=False),
+    )
+    # The real one: it asks the controller, as the end of every clean-up does.
+    del controller.attest_vm_cleanup_stop
+    await controller.query_status(str(owner))
+    controller.owns_disk = owns_disk
+    controller.vmi_present = machine == "unreachable"
+    await _set_status(db, owner, "completed")
+    assert await _ask(db, owner, controller.identity) == "disk_not_saved"
+    background = _controls(db, controller).reconcile_terminal_vm_cleanups
+
+    async def deleted_by_person():
+        with pytest.raises(HTTPException) as refused:
+            await _delete_by_person(db, controller, owner)
+        return refused.value.detail["code"]
+
+    if owns_disk and machine == "unreachable":
+        assert await deleted_by_person() == "vm_stop_needs_help"
+        controller.vmi_present = False
+    assert await deleted_by_person() == "vm_stop_unproven"
+    for _ in range(2):
+        await _ticks(db, owner, reconciler, 2)
+        assert await background(limit=50) == 0
+    assert await _all_admissions(db, owner) == [("job_terminal_vm_release", None)]
+    assert controller.disk_present
+
+    await _time_passes(db, owner, STOP_WITHOUT_GUEST_SETTLE_S)
+    assert await background(limit=50) == 1
+    assert not controller.disk_present
+    assert controller.deletes == [{"purge_disk": False}] * (not owns_disk) + [
+        {"purge_disk": True}
+    ]
+    assert await _all_admissions(db, owner) == [
+        ("job_terminal_vm_release", "completed")
+    ]
+
+    # The Job itself goes with the person's next Delete.
+    assert (await _delete_by_person(db, controller, owner))["status"] == "deleted"
     assert not await db.fetchval("SELECT EXISTS(SELECT 1 FROM jobs WHERE id=$1)", owner)
 
 

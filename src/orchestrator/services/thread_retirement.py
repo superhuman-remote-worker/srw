@@ -58,6 +58,7 @@ from orchestrator.services.job_vm_final_save import (
     admit_job_disk_purge,
     purge_job_vm_disk,
 )
+from orchestrator.services.vm_provisioner import VMTeardownUnproven
 from orchestrator.services.vm_workspace_recovery_store import (
     acquire_vm_cleanup_permit,
     vm_cleanup_kwargs,
@@ -3709,6 +3710,7 @@ async def archive_and_cleanup_workspace(
                     )
                 ):
                     raise RuntimeError("terminal Job VM cleanup admission changed")
+                outcome = None
                 disposition = completed_cleanup_outcome(cleanup)
                 if disposition is None:
                     outcome = await vm_provisioner.release_vm_captured(
@@ -3750,7 +3752,7 @@ async def archive_and_cleanup_workspace(
                             provisioner=vm_provisioner,
                         )
                 if disposition != "completed":
-                    raise RuntimeError("VM exact teardown remains " + str(disposition))
+                    raise VMTeardownUnproven(str(disposition), outcome)
                 actions.append(
                     "vm compute released; rootdisk retained"
                     if retaining is not None or keep_open

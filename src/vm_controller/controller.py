@@ -658,6 +658,16 @@ def _owned_by(value: object, *, kind: str, uid: str) -> bool:
     )
 
 
+def _created_at(value: object) -> str | None:
+    """When Kubernetes made this object, as its API spells it."""
+    made = _metadata_value(value, "creationTimestamp")
+    if made is None:
+        made = _metadata_value(value, "creation_timestamp")
+    if isinstance(made, datetime):
+        made = made.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return made if isinstance(made, str) and made else None
+
+
 def _storage_volume_name(value: object, expected_name: str) -> str | None:
     """Return one volume name bound to the exact DV/PVC name."""
 
@@ -3270,14 +3280,17 @@ class VMController:
             and parent_cleanup["intent"].get("source") == "job_terminal_vm_release"
             and not ready_proof
         ):
+            allowed_runtime = None
+            if not vm_already_absent:
+                allowed_runtime = {"vm_name": vm_name, "vm_uid": admitted_vm_uid}
+                if parent_cleanup["intent"].get("purge_disk") is True:
+                    # The Job is deleted for good, and its guest does not answer.
+                    # The machine that still uses the disk goes with this VM.
+                    allowed_runtime |= await self._machine_of(vm_name)
             await self._qualify_cancel_retained_rootdisk(
                 job_id,
                 expected_rootdisk_pvc_uid,
-                allowed_runtime=(
-                    {"vm_name": vm_name, "vm_uid": admitted_vm_uid}
-                    if not vm_already_absent
-                    else None
-                ),
+                allowed_runtime=allowed_runtime,
             )
 
         try:
@@ -3500,8 +3513,9 @@ class VMController:
             # exact-absence probe must not promote a VM 404 to compute-stop
             # evidence while either same-name runtime object remains.
             vmi_absent = False
+            machine = {}
             try:
-                await asyncio.to_thread(
+                vmi = await asyncio.to_thread(
                     self.k8s_client.get_namespaced_custom_object,
                     group=KUBEVIRT_GROUP,
                     version=KUBEVIRT_VERSION,
@@ -3509,11 +3523,15 @@ class VMController:
                     plural=KUBEVIRT_VMI_PLURAL,
                     name=vm_name,
                 )
+                machine = {
+                    "vmi_uid": _safe_uid(_metadata_value(vmi, "uid")),
+                    "vmi_created_at": _created_at(vmi),
+                }
             except ApiException as vmi_error:
                 if vmi_error.status == 404:
                     vmi_absent = True
             launcher = await self._launcher(vm_name)
-            launcher_absent = launcher.get("launcher_absent") is True
+            launcher_absent = launcher.pop("launcher_absent", False)
             retained_rootdisk = None
             if (
                 workspace_storage is None
@@ -3538,7 +3556,8 @@ class VMController:
                 "vmi_absent": vmi_absent,
                 "launcher_absent": launcher_absent,
                 "runtime_absence_known": vmi_absent and launcher_absent,
-                **{k: v for k, v in launcher.items() if k == "launcher_node"},
+                **{k: v for k, v in machine.items() if v is not None},
+                **launcher,
                 **(
                     {
                         "launcher_node_ready_for_s": await self._node_ready_for_s(
@@ -3611,6 +3630,8 @@ class VMController:
             vmi_uid = _safe_uid(_metadata_value(vmi, "uid"))
             if vmi_uid is not None:
                 result["vmi_uid"] = vmi_uid
+            if (made := _created_at(vmi)) is not None:
+                result["vmi_created_at"] = made
             vmi_status = vmi.get("status", {})
             result["vmi_phase"] = vmi_status.get("phase")
             interfaces = vmi_status.get("interfaces") or []
@@ -3783,7 +3804,10 @@ class VMController:
         ``launcher_absent``: there is none. ``launcher_unscheduled``: none has a
         node, so nothing of this VM runs. ``launcher_node``: the one node that
         has them, also of a launcher whose guest does not run (yet).
+        ``launcher_vmi_uid`` and ``launcher_created_at``: the one machine they
+        belong to, and when the newest was made.
         """
+        found = {}
         if self.core_api is None:
             return {}
         try:
@@ -3796,15 +3820,27 @@ class VMController:
                 return {}
             if not pods.items:
                 return {"launcher_absent": True}
+            machines = {
+                _safe_uid(_object_value(reference, "uid"))
+                if _object_value(reference, "kind") == "VirtualMachineInstance"
+                else None
+                for pod in pods.items
+                for reference in _owner_references(pod) or [None]
+            }
+            if len(machines) == 1 and None not in machines:
+                found["launcher_vmi_uid"] = machines.pop()
+            made = [_created_at(pod) for pod in pods.items]
+            if None not in made:
+                found["launcher_created_at"] = max(made)
             names = {
                 _object_value(_object_value(pod, "spec", {}), "node_name") or None
                 for pod in pods.items
             }
             if names == {None}:
-                return {"launcher_unscheduled": True}
+                return {**found, "launcher_unscheduled": True}
             name = _safe_uid(names.pop()) if len(names) == 1 else None
             if name is None:
-                return {}
+                return found
             node = await asyncio.to_thread(self.core_api.read_node, name=name)
         except Exception as exc:
             log.log(
@@ -3813,9 +3849,42 @@ class VMController:
                 vm_name,
                 exc,
             )
-            return {}
+            return found
         uid = _safe_uid(_metadata_value(node, "uid"))
-        return {"launcher_node": {"name": name, "uid": uid}} if uid is not None else {}
+        if uid is not None:
+            found["launcher_node"] = {"name": name, "uid": uid}
+        return found
+
+    async def _machine_of(self, vm_name: str) -> dict:
+        """The UIDs of this VM's machine and of its one launcher Pod, if any."""
+        from kubernetes.client.exceptions import ApiException
+
+        try:
+            vmi = await asyncio.to_thread(
+                self.k8s_client.get_namespaced_custom_object,
+                group=KUBEVIRT_GROUP,
+                version=KUBEVIRT_VERSION,
+                namespace=VM_NAMESPACE,
+                plural=KUBEVIRT_VMI_PLURAL,
+                name=vm_name,
+            )
+        except ApiException as exc:
+            if exc.status != 404:
+                raise
+            return {}
+        pods = await asyncio.to_thread(
+            self.core_api.list_namespaced_pod,
+            namespace=VM_NAMESPACE,
+            label_selector=f"vm.kubevirt.io/name={vm_name}",
+        )
+        machine = {"vmi_uid": _safe_uid(_metadata_value(vmi, "uid"))}
+        launchers = _object_value(pods, "items") or []
+        if len(launchers) == 1:
+            machine |= {
+                "launcher_name": _metadata_value(launchers[0], "name"),
+                "launcher_uid": _safe_uid(_metadata_value(launchers[0], "uid")),
+            }
+        return machine
 
     async def _node_ready_for_s(self, launcher_node: Mapping[str, object]) -> int:
         """Seconds that exactly this node has been Ready without a break.

@@ -5202,6 +5202,69 @@ class TestLifecycleIdentityGeneration:
 
         assert status["launcher_absent"] is False
         assert status["launcher_node"] == {"name": "node-a", "uid": "node-uid-a"}
+        # A Pod without an owner or a time says neither.
+        assert not {"launcher_vmi_uid", "launcher_created_at"} & set(status)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("vm", ["there", "gone"])
+    @pytest.mark.parametrize("machine", ["there", "gone"])
+    async def test_status_says_which_machine_a_launcher_is_of_and_since_when(
+        self, controller, vm, machine
+    ):
+        """Two answers can arrive in the wrong order. These settle it."""
+        from datetime import datetime, timedelta, timezone
+
+        from vm_controller.controller import KUBEVIRT_VMI_PLURAL
+
+        job_id = SAMPLE_JOB_CONFIG["job_id"]
+        name = f"agent-vm-{job_id}"
+
+        def read(plural, **_kwargs):
+            if (machine if plural == KUBEVIRT_VMI_PLURAL else vm) == "gone":
+                raise _FakeApiException(404)
+            uid = "vmi-uid" if plural == KUBEVIRT_VMI_PLURAL else "admitted-vm-uid-001"
+            return {
+                "metadata": {
+                    "name": name,
+                    "uid": uid,
+                    "creationTimestamp": "2026-12-23T10:00:00Z",
+                },
+                "spec": {},
+                "status": {},
+            }
+
+        controller.k8s_client.get_namespaced_custom_object.side_effect = read
+        made = datetime(2026, 12, 23, 10, 0, 1, tzinfo=timezone.utc)
+        pods = self._launchers("node-a", "node-a")
+        for number, pod in enumerate(pods.items):
+            pod.metadata.creation_timestamp = made + timedelta(seconds=number)
+            pod.metadata.owner_references = [
+                types.SimpleNamespace(
+                    kind="VirtualMachineInstance", uid="vmi-uid", controller=True
+                )
+            ]
+        controller.core_api.list_namespaced_pod.return_value = pods
+        controller.core_api.read_node.return_value = self._node()
+
+        async def status():
+            return await controller._do_status(
+                job_id, PROVISION_GENERATION, exact_absence=True
+            )
+
+        answer = await status()
+        there = machine == "there"
+        assert answer.get("vmi_uid") == ("vmi-uid" if there else None)
+        assert answer.get("vmi_created_at") == (
+            "2026-12-23T10:00:00Z" if there else None
+        )
+        assert answer["launcher_vmi_uid"] == "vmi-uid"
+        assert answer["launcher_created_at"] == "2026-12-23T10:00:02Z"
+
+        # Pods of two machines on one node: only the newest time is sure.
+        pods.items[0].metadata.owner_references[0].uid = "another-vmi"
+        answer = await status()
+        assert "launcher_vmi_uid" not in answer
+        assert answer["launcher_created_at"] == "2026-12-23T10:00:02Z"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -9004,3 +9067,116 @@ class TestRenderDiskSize:
                 {"job_id": "test-id", "disk_size": "lots; rm -rf /"}
             )
         assert self._dv_storage(result) == "20Gi"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case", "sent"),
+    [
+        ("off", True),
+        ("running", True),
+        ("machine_without_launcher", True),
+        ("keeps_the_disk", False),
+        ("foreign_pod", False),
+        ("machine_of_another_vm", False),
+        ("launcher_of_another_machine", False),
+        ("two_launchers", False),
+    ],
+)
+async def test_the_outside_delete_of_a_job_that_is_deleted_for_good(
+    controller, case, sent
+):
+    """The disk is used by this VM's own machine, which goes with it.
+
+    A clean-up that keeps the disk still wants it unused, and nobody else may
+    use it in either case.
+    """
+    from uuid import uuid4
+
+    owner, pvc_uid, _dv, pvc = _wire_cancel_retention_disk(controller)
+    name, vm_uid, vmi_uid = f"agent-vm-{owner}", str(uuid4()), str(uuid4())
+    disk = {"claimName": pvc["metadata"]["name"]}
+    volumes = [{"name": "root", "persistentVolumeClaim": disk}]
+
+    def item(item_name, uid, spec, owned_by=None, labels=None):
+        kind, owner_uid = owned_by or (None, None)
+        refs = [{"kind": kind, "uid": owner_uid, "controller": True}]
+        return {
+            "metadata": {
+                "name": item_name,
+                "namespace": VM_NAMESPACE,
+                "uid": uid,
+                "labels": labels or {},
+                "ownerReferences": refs if owned_by is not None else [],
+            },
+            "spec": spec,
+        }
+
+    def launcher(of=vmi_uid):
+        return item(
+            f"virt-launcher-{uuid4()}",
+            str(uuid4()),
+            {"volumes": volumes},
+            ("VirtualMachineInstance", of),
+            {"vm.kubevirt.io/name": name},
+        )
+
+    vm = item(name, vm_uid, {"template": {"spec": {"volumes": volumes}}})
+    vm["metadata"]["annotations"] = {
+        "srw.io/provision-generation": PROVISION_GENERATION
+    }
+    of = str(uuid4()) if case == "machine_of_another_vm" else vm_uid
+    vmi = item(name, vmi_uid, {"volumes": volumes}, ("VirtualMachine", of))
+    pods = {
+        "off": [],
+        "machine_without_launcher": [],
+        "foreign_pod": [
+            launcher(),
+            item("backup", str(uuid4()), {"volumes": volumes}),
+        ],
+        "launcher_of_another_machine": [launcher(str(uuid4()))],
+        "two_launchers": [launcher(), launcher()],
+    }.get(case, [launcher()])
+
+    def listing(items):
+        return {"metadata": {"resourceVersion": "10"}, "items": items}
+
+    def read(plural, **_kwargs):
+        if plural == "virtualmachines":
+            return vm
+        if case == "off":
+            raise _FakeApiException(404)
+        return vmi
+
+    controller.k8s_client.get_namespaced_custom_object.side_effect = read
+    controller.k8s_client.list_namespaced_custom_object.side_effect = (
+        lambda plural, **_kwargs: listing(
+            [vm] if plural == "virtualmachines" else [vmi] * (case != "off")
+        )
+    )
+    controller.core_api.list_namespaced_pod.return_value = listing(pods)
+    delete = controller._do_delete(
+        owner,
+        purge_disk=False,
+        provision_generation=PROVISION_GENERATION,
+        expected_vm_uid=vm_uid,
+        expected_rootdisk_pvc_uid=pvc_uid,
+        parent_cleanup={
+            "admission_id": str(uuid4()),
+            "request_id": str(uuid4()),
+            "intent_digest": "sha256:" + "a" * 64,
+            "intent": {
+                "source": "job_terminal_vm_release",
+                "purge_disk": case != "keeps_the_disk",
+                "owner_kind": "job",
+                "owner_id": owner,
+            },
+        },
+    )
+
+    if sent:
+        assert (await delete)["rootdisk"] == "kept"
+    else:
+        with pytest.raises(RuntimeError, match="consumers are unproven"):
+            await delete
+    assert controller.k8s_client.delete_namespaced_custom_object.called is sent

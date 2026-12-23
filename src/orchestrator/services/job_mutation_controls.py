@@ -29,6 +29,7 @@ from orchestrator.services.manifest_runtime_ownership import (
     uses_srw_runtime,
 )
 from orchestrator.services.job_mutation_target import PinnedJobMutationTarget
+from orchestrator.services.vm_provisioner import VMTeardownUnproven
 from orchestrator.services.vm_workspace_policy import vm_needs_release
 from orchestrator.services.completion_teardown_replay import (
     CancelledContainerCompletionReplay,
@@ -77,6 +78,46 @@ _RELEASING_WORKSPACE_DELETE_MESSAGE = (
     "The job's workspace is still being released. "
     "Try deleting the job again in a minute."
 )
+# The guest of the job's VM does not answer. The VM is stopped from outside,
+# which goes on in the background too, or somebody must do something first.
+_VM_STOP_UNPROVEN_MESSAGE = (
+    "The job's VM does not answer, so it is being stopped from outside. Its disk "
+    "is deleted once the stop is proven. Try deleting the job again in about {wait}."
+)
+_VM_STOP_NEEDS_HELP_MESSAGES = {
+    "start": (
+        "The job's VM is switched off, and it is not known on which node it ran, so "
+        "its stop cannot be proven and its disk is kept. An operator has to start "
+        "it once: virtctl start agent-vm-{job_id}. Then delete the job again."
+    ),
+    "stop": (
+        "The job's VM does not answer. It is not stopped from outside, because its "
+        "disk would go before the stop is proven. An operator has to switch it off: "
+        "virtctl stop agent-vm-{job_id}. Then delete the job again."
+    ),
+}
+
+
+def _workspace_not_released(job_id: str, exc: Exception) -> HTTPException:
+    """The answer of a Delete that could not release the job's workspace."""
+    if isinstance(exc, VMTeardownUnproven) and exc.by_hand is not None:
+        message = _VM_STOP_NEEDS_HELP_MESSAGES[exc.by_hand].format(job_id=job_id)
+        return HTTPException(
+            status_code=409, detail={"code": "vm_stop_needs_help", "message": message}
+        )
+    if isinstance(exc, VMTeardownUnproven) and exc.wait_s is not None:
+        minutes = max(1, -(-exc.wait_s // 60))
+        wait = "1 minute" if minutes == 1 else f"{minutes} minutes"
+        return HTTPException(
+            status_code=503,
+            detail={
+                "code": "vm_stop_unproven",
+                "message": _VM_STOP_UNPROVEN_MESSAGE.format(wait=wait),
+            },
+        )
+    return HTTPException(
+        status_code=503, detail="Workspace authority retirement is incomplete"
+    )
 
 
 def _container_workspace_context(job: Mapping[str, Any]) -> dict[str, Any]:
@@ -496,10 +537,7 @@ class JobControlOperations:
                     d.logger.warning(
                         "Workspace cleanup is incomplete for job %s: %s", job_id, exc
                     )
-                    raise HTTPException(
-                        status_code=503,
-                        detail="Workspace authority retirement is incomplete",
-                    ) from exc
+                    raise _workspace_not_released(job_id, exc) from exc
                 d.logger.info(
                     "Job %s completion teardown settled its workspace while "
                     "Delete waited (%s); retrying retirement",
@@ -516,10 +554,7 @@ class JobControlOperations:
                         job_id,
                         retry_exc,
                     )
-                    raise HTTPException(
-                        status_code=503,
-                        detail="Workspace authority retirement is incomplete",
-                    ) from retry_exc
+                    raise _workspace_not_released(job_id, retry_exc) from retry_exc
 
             # Everything from here on cannot be undone, and the row delete at
             # the end refuses a workspace that was not released for good.

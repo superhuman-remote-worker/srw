@@ -1215,6 +1215,7 @@ async def test_non_sandbox_recovery_uses_the_captured_vm_actuator(monkeypatch, b
         "ssh_host": "192.0.2.44",
         "ssh_port": 22,
         "purge_disk": True,
+        "stop_without_guest": True,
         "entity_type": "thread",
         "capture_snapshot": False,
     }

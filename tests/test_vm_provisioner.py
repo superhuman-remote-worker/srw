@@ -3007,6 +3007,29 @@ async def test_the_launcher_node_travels_signed_and_comes_back_as_seconds(
         assert off.machine_absent and off.launcher_node_ready_for_s == 360
         answer["launcher_absent"] = False
         assert (await probe()).machine_absent is False
+        # The time of the machine counts before that of its launcher Pod.
+        answer.update(launcher_vmi_uid="vmi-uid", launcher_created_at="junk")
+        assert (await probe()).machine_started is None
+        answer["launcher_created_at"] = "2026-12-23T11:00:01+01:00"
+        assert (await probe()).machine_started == "2026-12-23T10:00:01Z"
+        answer["vmi_created_at"] = "2026-12-23T10:00:00Z"
+        assert (await probe()).machine_started == "2026-12-23T10:00:00Z"
+        # A new machine does not run where the launcher of the last one is.
+        answer.update(launcher_vmi_uid="last-vmi-uid", launcher_unscheduled=True)
+        newer = await probe()
+        assert (newer.vmi_uid, newer.launcher_unscheduled) == ("vmi-uid", False)
+        assert newer.identity.launcher_node is None
+        answer.update(launcher_vmi_uid="vmi-uid", launcher_unscheduled=False)
+        assert (await probe()).identity.launcher_node == node
+        answer.pop("vmi_uid")
+        assert (await probe()).vmi_uid == "vmi-uid"
+        # Also when only a launcher is left of a VM that is gone.
+        answer["status"] = "not_found"
+        gone = await probe()
+        assert (gone.vmi_uid, gone.machine_started) == (
+            "vmi-uid",
+            "2026-12-23T10:00:00Z",
+        )
         for broken in (None, "node-a", {"name": "node-a"}, {"name": "", "uid": "u"}):
             answer["launcher_node"] = broken
             assert (await probe()).identity.launcher_node is None
@@ -3053,4 +3076,6 @@ async def test_a_vm_outside_the_cluster_is_never_stopped_without_its_guest(
         )
     assert outcome == VMTeardownResult("process_zero_unproven", False)
     mock_nats_bridge.request_vm_delete.assert_not_awaited()
-    mock_db.merge_vm_context_if_provision_generation.assert_not_awaited()
+    # Where it runs is known now, but nothing says that it is being stopped.
+    for call in mock_db.merge_vm_context_if_provision_generation.await_args_list:
+        assert set(call.args[2]) == {"last_launcher"}
