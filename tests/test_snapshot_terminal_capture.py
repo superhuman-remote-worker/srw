@@ -33,6 +33,7 @@ from orchestrator.services.snapshot_service import (
     _tool_error_lines,
     snapshot_tmp_dir,
 )
+from shared.runtime.services.cloud_mount import UNSENT_FILES_DIR
 
 
 def _capture_process(*, stdout: list[bytes], returncode: int) -> MagicMock:
@@ -903,6 +904,8 @@ def test_strict_archive_omits_connector_credentials_and_keeps_user_ssh(
             ".cache/srw/rclone/t1/workspace/.bearer.token.Xy12AbCd": "bearer\n",
             ".cache/srw/rclone/t1/workspace/bearer-helper.sh": "exec cat token\n",
             ".cache/srw/rclone/t1/workspace/vfs-cache/vfs/r/notes.md": "cached\n",
+            # Files of a retired cloud folder that were never uploaded.
+            f"{UNSENT_FILES_DIR}/docs-20261223T200000Z/a/draft.odt": "only here\n",
         }
         for relative, content in fixture.items():
             path = home / relative
@@ -934,6 +937,7 @@ def test_strict_archive_omits_connector_credentials_and_keeps_user_ssh(
     for kept in (
         ".cache/srw/rclone/t1/workspace/bearer-helper.sh",
         ".cache/srw/rclone/t1/workspace/vfs-cache/vfs/r/notes.md",
+        f"{UNSENT_FILES_DIR}/docs-20261223T200000Z/a/draft.odt",
         ".ssh/config",
         ".ssh/id_ed25519",
         ".ssh/known_hosts",

@@ -305,8 +305,10 @@ def _resident_zero_command(thread_id: str) -> str:
 _srw_thread={thread}
 _srw_rclone_base="$HOME/.cache/srw/rclone/$_srw_thread"
 _srw_overlay_base="$HOME/.cache/srw/overlay/$_srw_thread"
-if [ -d "$_srw_rclone_base" ] && find "$_srw_rclone_base" -name resident.identity -type f -print -quit | grep -q .; then exit 84; fi
-if [ -d "$_srw_overlay_base" ] && find "$_srw_overlay_base" -name resident.identity -type f -print -quit | grep -q .; then exit 84; fi
+# Only there: a cached cloud file may have any name.
+for _srw_identity in "$_srw_rclone_base"/*/resident.identity "$_srw_overlay_base/resident.identity"; do
+  if [ -f "$_srw_identity" ]; then exit 84; fi
+done
 for _srw_cmdline in /proc/[0-9]*/cmdline; do
   _srw_pid=$(basename "$(dirname "$_srw_cmdline")")
   if [ ! -r "$_srw_cmdline" ]; then
@@ -327,9 +329,13 @@ echo '__SRW_TERMINAL_RESIDENTS_ZERO__'
 
 #: What the stale-identity cleanup of a sidecar Pod prints when done.
 SIDECAR_RCLONE_ZERO_MARKER = "__SRW_SIDECAR_RCLONE_ZERO__"
+#: How long that cleanup may take, the records of a large cache included.
+SIDECAR_CLEANUP_TIMEOUT_SECONDS = 90
 
 
-def _sidecar_stale_rclone_cleanup_command(thread_id: str) -> str:
+def _sidecar_stale_rclone_cleanup_command(
+    thread_id: str, *, put_aside: bool = True
+) -> str:
     """For a Pod whose folders its sidecars own (D7): prove no rclone of the
     thread runs in the workspace, then remove the thread's in-workspace
     rclone directory (identities, and the old rclone.conf with its obscured
@@ -338,12 +344,17 @@ def _sidecar_stale_rclone_cleanup_command(thread_id: str) -> str:
     reads one as a live rclone and End would answer 503 forever. Nothing in
     a sidecar Pod's workspace starts an rclone (an unprotected one has no
     /dev/fuse), so a process of the thread is a refusal, never removed.
-    Files that session's rclone never uploaded stay, as at every other pass
-    that retires a folder (``REMOVE_STATE_DIR_SHELL``)."""
+    Files that session's rclone never uploaded are put aside, as at every
+    other pass that retires a folder (``REMOVE_STATE_DIR_SHELL``), except by a
+    Delete."""
 
-    from shared.runtime.services.cloud_mount import REMOVE_STATE_DIR_SHELL
+    from shared.runtime.services.cloud_mount import (
+        REMOVE_STATE_DIR_SHELL,
+        UNSENT_FILES_DIR,
+    )
 
     thread = shlex.quote(str(UUID(str(thread_id))))
+    unsent = f'"$HOME/{UNSENT_FILES_DIR}"' if put_aside else '""'
     return f"""set -eu
 {REMOVE_STATE_DIR_SHELL}
 _srw_thread={thread}
@@ -361,16 +372,17 @@ for _srw_cmdline in /proc/[0-9]*/cmdline; do
   if printf '%s\n' "$_srw_args" | grep -F -- "$_srw_rclone_base/" >/dev/null; then exit 85; fi
 done
 # Proven unused: the whole directory goes, its identities and the old
-# rclone.conf with the obscured password included. Only files that were never
-# uploaded stay in the home folder.
+# rclone.conf with the obscured password included. Only unsent files that
+# cannot be put aside stay.
 for _srw_entry in "$_srw_rclone_base"/*/; do
   [ -d "$_srw_entry" ] || continue
-  _srw_entry=${{_srw_entry%/}}
-  _srw_remove_state_dir "$_srw_entry" "${{_srw_entry##*/}}"
+  _srw_remove_state_dir "${{_srw_entry%/}}" {unsent} || exit 0  # No marker: a refusal.
 done
-if ! find "$_srw_rclone_base" -path '*/vfs-cache/vfs/*' -type f -print -quit 2>/dev/null | grep -q .; then
-  rm -rf -- "$_srw_rclone_base"
-fi
+_srw_left=
+for _srw_entry in "$_srw_rclone_base"/*/; do
+  if [ -d "$_srw_entry" ]; then _srw_left=yes; fi
+done
+if [ -z "$_srw_left" ]; then rm -rf -- "$_srw_rclone_base"; fi
 echo '{SIDECAR_RCLONE_ZERO_MARKER}'
 """
 
@@ -540,11 +552,12 @@ async def retire_stateless_workspace_residents(
 
     With ``require_uploads`` a cloud folder that left the set or changed must
     have uploaded its files too, or this refuses with ``RcloneUploadsPending``
-    as the cause."""
+    as the cause; files whose client is dead are put aside in the home folder.
+    Without it (a Delete) they are given up."""
 
     from shared.runtime.services.cloud_mount import (
         RcloneMountManager,
-        warn_of_kept_files,
+        warn_of_unsent_files,
     )
     from shared.runtime.services.cloud_mount.sidecar import SidecarMountWatcher
     from shared.runtime.services.cloud_overlay import OverlayMountManager
@@ -595,11 +608,13 @@ async def retire_stateless_workspace_residents(
             counters.update(await watcher.retire_existing(drain=True))
             cleared = await asyncio.to_thread(
                 backend.exec_terminal_claim_resource,
-                _sidecar_stale_rclone_cleanup_command(authority.thread_id),
-                30,
+                _sidecar_stale_rclone_cleanup_command(
+                    authority.thread_id, put_aside=require_uploads
+                ),
+                SIDECAR_CLEANUP_TIMEOUT_SECONDS,
                 operation="stale in-workspace rclone state cleanup",
             )
-            warn_of_kept_files(authority.thread_id, str(cleared or ""))
+            warn_of_unsent_files(authority.thread_id, str(cleared or ""))
             if SIDECAR_RCLONE_ZERO_MARKER not in str(cleared or ""):
                 raise ShellRetirementUnavailable(
                     "stale in-workspace rclone state was not cleared"
