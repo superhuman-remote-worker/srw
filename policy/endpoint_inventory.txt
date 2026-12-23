@@ -631,7 +631,6 @@ GET    /api/users/{user_id}                                                     
 PUT    /api/users/{user_id}                                                             pat=admin           admin:_require_admin
 GET    /api/version                                                                     pat=any             gated:get_current_user
 GET    /api/vms                                                                         pat=admin           admin:_require_admin
-POST   /api/vms                                                                         pat=jobs:write      gated:require_job_control
 DELETE /api/vms/{job_id}                                                                pat=jobs:write      gated:require_job_access
 GET    /api/vms/{job_id}                                                                pat=jobs:write      gated:require_job_access
 GET    /api/voice/capabilities                                                          pat=chat:read       gated:require_approved_user

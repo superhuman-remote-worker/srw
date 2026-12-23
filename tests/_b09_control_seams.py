@@ -130,16 +130,6 @@ async def agent_release_job(
     )
 
 
-async def create_vm(request: Any, body: Any) -> Any:
-    return await job_controls.create_vm(
-        request,
-        body,
-        dependencies=controls_composition.job_control_route_dependencies(
-            main.app.state.resources
-        ),
-    )
-
-
 async def list_vms(request: Any) -> Any:
     return await job_controls.list_vms(
         request,

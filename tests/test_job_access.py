@@ -1849,34 +1849,12 @@ class TestJobMutationGates:
 # =============================================================================
 # P4f — VM lifecycle gates
 # =============================================================================
-# VMs are per-job, so they follow job visibility. The 3 endpoints all gate
-# on `body.job_id` / path `job_id` via `require_job_access`. DELETE adds the
+# VMs are per-job, so they follow job visibility. Both endpoints gate on the
+# path's `job_id` via `require_job_access`. DELETE adds the
 # destructive owner-or-admin check (mirrors DELETE /api/jobs/{id} from P4c).
 
 
 class TestVmLifecycleGates:
-    @pytest.mark.asyncio
-    async def test_create_vm_blocked_cross_user(
-        self, user_b, job_a, fake_db, fake_request
-    ):
-        from orchestrator.schemas.workspaces import VMCreateRequest
-        from tests._b09_control_seams import create_vm
-
-        body = VMCreateRequest(
-            job_id=str(job_a["id"]),
-            agent_config="scholar",
-        )
-        with (
-            _patch_caller_and_db(user_b, fake_db),
-            patch(
-                "orchestrator.services.vm_provisioner.vm_provisioner",
-                _make_dud("vm_provisioner"),
-            ),
-        ):
-            with pytest.raises(HTTPException) as exc:
-                await create_vm(fake_request, body)
-        assert exc.value.status_code == 403
-
     @pytest.mark.asyncio
     async def test_get_vm_status_blocked_cross_user(
         self, user_b, job_a, fake_db, fake_request

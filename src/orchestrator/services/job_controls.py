@@ -28,7 +28,6 @@ from orchestrator.schemas.job_controls import (
     SudoRuleCreateRequest,
     WorkspaceRecoveryRetryRequest,
 )
-from orchestrator.schemas.workspaces import VMCreateRequest
 from orchestrator.services import connector_credential_leases
 from orchestrator.services.grant_enforcement import GrantDenied
 from orchestrator.services.job_end_teardown import start_job_end_teardown
@@ -262,44 +261,6 @@ class JobControlOperations:
     """Authorized operation owner for VM, sudo, resume, and approval controls."""
 
     dependencies: JobControlDependencies
-
-    async def create_vm(
-        self, job: Mapping[str, Any], body: VMCreateRequest
-    ) -> dict[str, Any]:
-        """Provision a VM after the router has authorized job access."""
-
-        if worker_execution_held(job.get("context")):
-            raise HTTPException(status_code=409, detail=WORKER_EXECUTION_HOLD_MESSAGE)
-        assigned_backend = resolve_workspace_contract(job).assigned_backend
-        if assigned_backend != "vm":
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "code": "workspace_backend_conflict",
-                    "message": "Job is not assigned to the VM workspace tier",
-                    "assigned_backend": assigned_backend,
-                },
-            )
-        if not self.dependencies.vm_provisioner.is_available:
-            raise HTTPException(
-                status_code=503,
-                detail="VM provisioning not available (no NATS or K8s)",
-            )
-        success = await self.dependencies.vm_provisioner.create_vm(
-            job_id=body.job_id,
-            agent_config=body.agent_config,
-            vm_image=body.vm_image,
-            cpu_cores=body.cpu_cores,
-            memory=body.memory,
-            description=body.description,
-        )
-        if not success:
-            raise HTTPException(status_code=500, detail="Failed to create VM")
-        return {
-            "status": "provisioning",
-            "job_id": body.job_id,
-            "mode": self.dependencies.vm_provisioner.mode,
-        }
 
     async def list_vms(self) -> list[dict[str, Any]]:
         """Read VM projections after the router has enforced fleet admin."""
