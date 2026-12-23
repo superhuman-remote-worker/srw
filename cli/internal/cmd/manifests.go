@@ -97,7 +97,7 @@ func scopeQuery(scope map[string]string) url.Values {
 
 // manifestCall sends manifest files to one of the manifest routes.
 func (a *App) manifestCall(ctx context.Context, client *api.Client, route routes.Route, body map[string]any, files []manifestFile) (*api.Response, error) {
-	request := api.Request{Method: route.Method, Path: route.Path, Body: body, Known: true}
+	request := api.Request{Method: route.Method, Path: route.Path, Body: body, Known: true, Reads: route.Reads()}
 	response, err := client.Do(ctx, request)
 	if err != nil {
 		return nil, err
@@ -619,7 +619,7 @@ func (a *App) export(ctx context.Context, args []string, scope *scopeFlags, allo
 	var exported struct {
 		Source string `json:"source"`
 	}
-	request := api.Request{Method: routes.ManifestExport.Method, Path: routes.ManifestExport.Path, Body: body, Known: true}
+	request := api.Request{Method: routes.ManifestExport.Method, Path: routes.ManifestExport.Path, Body: body, Known: true, Reads: routes.ManifestExport.Reads()}
 	if err := client.JSON(ctx, request, &exported); err != nil {
 		return err
 	}

@@ -14,6 +14,16 @@ type Route struct {
 	Scope string
 }
 
+// Reads says that the route changes nothing although its method is POST. A
+// lost answer to such a call may be asked for again.
+func (r Route) Reads() bool {
+	switch r {
+	case ManifestValidate, ManifestPreview, ManifestExport:
+		return true
+	}
+	return false
+}
+
 // The routes of the commands built so far.
 var (
 	AuthMe  = Route{"GET", "/api/auth/me", "any"}

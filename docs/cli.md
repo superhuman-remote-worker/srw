@@ -338,6 +338,9 @@ format never depends on whether the output goes to a terminal.
 | 10 | `wait`: the job stopped and needs a person |
 | 130 | Interrupted |
 
+`srw validate`, `srw preview` and `srw export` change nothing, so they never
+end with code 6: a lost connection is tried again, and then it is code 7.
+
 Errors go to standard error: one line for a person, or
 `{"error": {...}}` when the command's output is JSON.
 

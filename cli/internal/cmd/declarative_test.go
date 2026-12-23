@@ -178,6 +178,32 @@ func TestAnOlderServerTakesOneFilePerCall(t *testing.T) {
 	}
 }
 
+// Validate, preview and export are POSTs that change nothing: a proxy's 502 is
+// an API that is away, never an unknown outcome. An apply stays one.
+func TestALostAnswerToAManifestCheckIsNotAnUnknownOutcome(t *testing.T) {
+	h := newHarness(t)
+	h.login()
+	badGateway := func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		w.Write([]byte("<html>Bad Gateway</html>"))
+	}
+	for _, path := range []string{"validate", "preview", "export"} {
+		h.handle("POST /api/manifests/"+path, badGateway)
+	}
+	h.record("GET /api/resources/"+storedUID, 200, storedView(storedUID, "Expert", "reviewer", false, map[string]any{}))
+	file := manifestFileIn(t, "a.yaml", expertYAML)
+	for _, args := range [][]string{{"validate", "-f", file}, {"preview", "-f", file}, {"export", storedUID}} {
+		if _, errOut, code := h.run("", args...); code != exit.Unreachable || strings.Contains(errOut, "may or may not have happened") {
+			t.Errorf("%s: %d %s", args[0], code, errOut)
+		}
+	}
+	h.record("POST /api/manifests/preview", 200, previewAnswer(3))
+	h.handle("POST /api/manifests/apply", badGateway)
+	if _, errOut, code := h.run("", "apply", "-f", file); code != exit.Unknown {
+		t.Errorf("apply: %d %s", code, errOut)
+	}
+}
+
 const (
 	expertKey = "Expert/Account/11111111-1111-1111-1111-111111111111/reviewer"
 	revision  = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"

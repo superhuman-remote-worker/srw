@@ -63,3 +63,17 @@ func TestTheTableHasNoDuplicate(t *testing.T) {
 		seen[key] = true
 	}
 }
+
+// A route that is wrongly called a read is sent again after a lost answer.
+func TestOnlyTheManifestChecksAreReadsAmongThePosts(t *testing.T) {
+	var reads []string
+	for _, route := range All {
+		if route.Reads() {
+			reads = append(reads, route.Method+" "+route.Path)
+		}
+	}
+	want := "POST /api/manifests/validate, POST /api/manifests/preview, POST /api/manifests/export"
+	if got := strings.Join(reads, ", "); got != want {
+		t.Errorf("reads: %s", got)
+	}
+}
