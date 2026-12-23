@@ -1345,9 +1345,8 @@ async def _preflight_job(
                 msg = f"Workspace container failed: {error}"
             else:
                 msg = (
-                    "Workspace container could not be created. Check "
-                    "orchestrator logs for details (image pull failures, "
-                    "insufficient resources, RBAC issues)."
+                    "Workspace container could not be created. "
+                    "Check the orchestrator logs for the reason."
                 )
             logger.error(
                 "Dispatcher: workspace ensure failed for job %s: %s. Failing job.",

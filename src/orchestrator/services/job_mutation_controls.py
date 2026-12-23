@@ -534,10 +534,12 @@ class JobControlOperations:
                 try:
                     history_complete = await reclaim_history(job_id)
                 except asyncio.TimeoutError:
-                    # Its workspace lock is held elsewhere; nothing is deleted.
+                    # Its workspace lock is held elsewhere, or the database
+                    # was too slow; nothing is deleted.
                     d.logger.warning(
                         "The workspace history of job %s is not complete: "
-                        "its workspace lock was not acquired in time",
+                        "its workspace lock, the lock's database connection "
+                        "or a statement timed out",
                         job_id,
                     )
                     history_complete = False

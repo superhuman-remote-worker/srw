@@ -538,8 +538,9 @@ async def test_dependencies_built_without_the_history_step_delete_as_before():
 
 
 @pytest.mark.asyncio
-async def test_a_history_lock_timeout_is_a_503_not_a_500():
-    # The workspace lock is held elsewhere for longer than the step waits.
+async def test_a_history_timeout_is_a_503_not_a_500(caplog):
+    # The workspace lock is held elsewhere for longer than the step waits, or
+    # the lock's connection or a statement of the step timed out.
     store = _delete_store(_job_row("cancelled", "deleted"))
     store.job_workspace_delete_blocker = AsyncMock(return_value=None)
     repository = AsyncMock(return_value=True)
@@ -559,6 +560,10 @@ async def test_a_history_lock_timeout_is_a_503_not_a_500():
     store.job_workspace_delete_blocker.assert_not_awaited()
     repository.assert_not_awaited()
     store.delete_job.assert_not_awaited()
+    # The step does not know which wait ran out, so the log names them all.
+    (warning,) = [r.getMessage() for r in caplog.records if "history" in r.getMessage()]
+    assert "timed out" in warning
+    assert all(wait in warning for wait in ("lock", "connection", "statement"))
 
 
 @pytest.mark.asyncio

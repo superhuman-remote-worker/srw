@@ -102,6 +102,23 @@ async def mutate_reused_endpoint(client, row):
     ]
 
 
+@pytest.mark.parametrize("call", ["quiesce_job_workspace(host=pod_ip)"])
+def test_scanner_detects_a_command_run_in_the_workspace(call):
+    script = _load_script()
+    source = f"async def release(pod_ip):\n    await {call}\n"
+    (site,) = script.sites_for_source("synthetic.py", source)
+    assert site.kind == "remote-effect"
+
+
+@pytest.mark.parametrize(
+    "call", ["store.acknowledge_pinned_thread_local_quiescence(pod_ip)"]
+)
+def test_scanner_ignores_a_record_of_such_a_command(call):
+    script = _load_script()
+    source = f"async def release(store, pod_ip):\n    await {call}\n"
+    assert script.sites_for_source("synthetic.py", source) == []
+
+
 def _classifications_of(rendered: str) -> list[str]:
     return [
         line.split()[-1]
