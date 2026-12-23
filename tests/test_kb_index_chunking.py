@@ -44,7 +44,29 @@ def _make_store():
     mock_db = AsyncMock()
     mock_embed = AsyncMock()
     mock_embed.embed = AsyncMock(return_value=[0.1, 0.2, 0.3])
+
+    # A connection taken from the pool records its statements on ``mock_db``.
+    @asynccontextmanager
+    async def transaction():
+        yield
+
+    @asynccontextmanager
+    async def acquire():
+        yield mock_db
+
+    mock_db.acquire = acquire
+    mock_db.transaction = transaction
     return KnowledgeStore(db=mock_db, embedding_service=mock_embed), mock_db, mock_embed
+
+
+def _inserted_rows(mock_db, table):
+    """The rows of the one batched INSERT into ``table``."""
+    [call] = [
+        c
+        for c in mock_db.executemany.call_args_list
+        if f"INSERT INTO {table}" in c[0][0]
+    ]
+    return call[0][1]
 
 
 # =============================================================================
@@ -913,15 +935,15 @@ class TestReplaceNoteChunks:
         # first call clears the note's existing chunks
         assert "DELETE FROM knowledge_chunks" in calls[0][0][0]
         assert calls[0][0][1] == note_row
-        # then one INSERT per chunk
-        insert_calls = [c for c in calls if "INSERT INTO knowledge_chunks" in c[0][0]]
-        assert len(insert_calls) == 2
-        first_insert = insert_calls[0]
-        assert "to_tsvector" in first_insert[0][0]  # search_doc populated at write
-        assert note_row in first_insert[0]
-        assert kb in first_insert[0]
-        assert "first" in first_insert[0]
-        assert "v1" in first_insert[0]
+        # then one batched INSERT with a row per chunk
+        rows = _inserted_rows(mock_db, "knowledge_chunks")
+        assert len(rows) == 2
+        insert_sql = mock_db.executemany.call_args[0][0]
+        assert "to_tsvector" in insert_sql  # search_doc populated at write
+        assert note_row in rows[0]
+        assert kb in rows[0]
+        assert "first" in rows[0]
+        assert "v1" in rows[0]
 
     @pytest.mark.asyncio
     async def test_empty_chunks_clears_and_returns_zero(self):
@@ -948,12 +970,8 @@ class TestReplaceNoteChunks:
             chunks=[{"chunk_ix": 0, "content": "c", "embedding": "[0.1,0.2]"}],
             embedding_version="v1",
         )
-        insert_call = [
-            c
-            for c in mock_db.execute.call_args_list
-            if "INSERT INTO knowledge_chunks" in c[0][0]
-        ][0]
-        assert [0.1, 0.2] in insert_call[0]
+        [row] = _inserted_rows(mock_db, "knowledge_chunks")
+        assert [0.1, 0.2] in row
 
 
 # =============================================================================
@@ -1139,9 +1157,9 @@ class TestReplaceNoteLinks:
         calls = mock_db.execute.call_args_list
         assert "DELETE FROM knowledge_links" in calls[0][0][0]
         assert calls[0][0][1] == note_row
-        insert_calls = [c for c in calls if "INSERT INTO knowledge_links" in c[0][0]]
-        assert len(insert_calls) == 2
-        first = insert_calls[0][0]
+        rows = _inserted_rows(mock_db, "knowledge_links")
+        assert len(rows) == 2
+        first = rows[0]
         assert note_row in first
         assert kb in first
         assert "note-a" in first  # source_id denormalized for query
@@ -1169,12 +1187,7 @@ class TestReplaceNoteLinks:
             targets=["b", "b", "c"],
         )
         assert n == 2  # one edge per distinct target
-        insert_calls = [
-            c
-            for c in mock_db.execute.call_args_list
-            if "INSERT INTO knowledge_links" in c[0][0]
-        ]
-        assert len(insert_calls) == 2
+        assert len(_inserted_rows(mock_db, "knowledge_links")) == 2
 
     @pytest.mark.asyncio
     async def test_default_rel_type_is_references(self):
@@ -1185,11 +1198,7 @@ class TestReplaceNoteLinks:
             source_id="a",
             targets=["b"],
         )
-        insert = [
-            c
-            for c in mock_db.execute.call_args_list
-            if "INSERT INTO knowledge_links" in c[0][0]
-        ][0][0]
+        [insert] = _inserted_rows(mock_db, "knowledge_links")
         assert "references" in insert
 
     @pytest.mark.asyncio
@@ -1211,12 +1220,8 @@ class TestReplaceNoteLinks:
             targets=[long_target],
         )
         assert n == 1
-        insert = [
-            c
-            for c in mock_db.execute.call_args_list
-            if "INSERT INTO knowledge_links" in c[0][0]
-        ][0][0]
-        source_id, target_id = insert[3], insert[4]
+        [insert] = _inserted_rows(mock_db, "knowledge_links")
+        source_id, target_id = insert[2], insert[3]
         assert len(target_id) == NOTE_ID_MAX
         assert target_id == long_target[:NOTE_ID_MAX]
         assert len(source_id) == NOTE_ID_MAX
@@ -1248,12 +1253,8 @@ class TestReplaceNoteLinks:
             source_id="a",
             targets=[exact],
         )
-        insert = [
-            c
-            for c in mock_db.execute.call_args_list
-            if "INSERT INTO knowledge_links" in c[0][0]
-        ][0][0]
-        assert insert[4] == exact
+        [insert] = _inserted_rows(mock_db, "knowledge_links")
+        assert insert[3] == exact
 
 
 class TestWalkRelatedNotes:

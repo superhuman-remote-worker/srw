@@ -1604,23 +1604,14 @@ class KnowledgeStore:
         """Replace a note's chunk rows wholesale — delete all, insert the new set.
 
         Called by the reindexer right after :meth:`upsert_kb_note`; the delete keeps
-        chunk_ix contiguous when a note shrinks. Each chunk is a dict with
+        chunk_ix contiguous when a note shrinks. One transaction: a failing insert
+        leaves the note's old chunks in place. Each chunk is a dict with
         ``chunk_ix``, ``content``, ``embedding`` (and optional ``heading_path``);
         ``search_doc`` is computed at write time so the sparse arm needs no trigger.
         Returns the number of chunks written.
         """
-        await self.db.execute(
-            "DELETE FROM knowledge_chunks WHERE note_row = $1",
-            note_row,
-        )
-        for ch in chunks:
-            await self.db.execute(
-                """
-                INSERT INTO knowledge_chunks
-                    (note_row, kb_id, chunk_ix, heading_path, content,
-                     embedding, search_doc, embedding_version)
-                VALUES ($1, $2, $3, $4, $5, $6, to_tsvector('english', $5), $7)
-                """,
+        rows = [
+            (
                 note_row,
                 kb_id,
                 ch["chunk_ix"],
@@ -1629,7 +1620,24 @@ class KnowledgeStore:
                 self._prepare_embedding(ch["embedding"]),
                 embedding_version,
             )
-        return len(chunks)
+            for ch in chunks
+        ]
+        async with self.db.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute(
+                    "DELETE FROM knowledge_chunks WHERE note_row = $1",
+                    note_row,
+                )
+                await conn.executemany(
+                    """
+                    INSERT INTO knowledge_chunks
+                        (note_row, kb_id, chunk_ix, heading_path, content,
+                         embedding, search_doc, embedding_version)
+                    VALUES ($1, $2, $3, $4, $5, $6, to_tsvector('english', $5), $7)
+                    """,
+                    rows,
+                )
+        return len(rows)
 
     async def delete_kb_note(self, kb_id: uuid.UUID, path: str) -> bool:
         """Remove a note by ``(kb_id, path)``; its chunks cascade away.
@@ -1709,20 +1717,17 @@ class KnowledgeStore:
 
         The files-canonical successor to the Neo4j relationship edges: the
         reindexer extracts body markdown link targets and rewrites this note's
-        edge set (delete all + re-insert, mirroring :meth:`replace_note_chunks`),
+        edge set (delete all + re-insert in one transaction, mirroring
+        :meth:`replace_note_chunks`),
         so :meth:`walk_related_notes` has a link table to walk. Targets are
         stored as slugs and resolved to note rows at read time — a link to a
         not-yet-indexed note is kept, and dead links simply fall out of the
         read-time join. Repeated targets collapse to one edge.
         Returns the number of edges written.
         """
-        await self.db.execute(
-            "DELETE FROM knowledge_links WHERE source_note_row = $1",
-            source_note_row,
-        )
         source_id = str(source_id)[:NOTE_ID_MAX]
         seen: set = set()
-        written = 0
+        rows: List[Tuple[Any, ...]] = []
         for target in targets:
             # Clamp BEFORE the dedupe so two targets differing only past the
             # bound collapse into the single edge they would both resolve to.
@@ -1743,20 +1748,22 @@ class KnowledgeStore:
             if target in seen:
                 continue
             seen.add(target)
-            await self.db.execute(
-                """
-                INSERT INTO knowledge_links
-                    (source_note_row, kb_id, source_id, target_id, rel_type)
-                VALUES ($1, $2, $3, $4, $5)
-                """,
-                source_note_row,
-                kb_id,
-                source_id,
-                target,
-                rel_type,
-            )
-            written += 1
-        return written
+            rows.append((source_note_row, kb_id, source_id, target, rel_type))
+        async with self.db.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute(
+                    "DELETE FROM knowledge_links WHERE source_note_row = $1",
+                    source_note_row,
+                )
+                await conn.executemany(
+                    """
+                    INSERT INTO knowledge_links
+                        (source_note_row, kb_id, source_id, target_id, rel_type)
+                    VALUES ($1, $2, $3, $4, $5)
+                    """,
+                    rows,
+                )
+        return len(rows)
 
     async def walk_related_notes(
         self,
