@@ -17,8 +17,10 @@ load-bearing translations:
   numbering the filtered subset would be wrong.
 
 Degraded behavior: ``is_available`` is startup-latched (connect/disconnect
-only); runtime DB loss surfaces as exceptions -> 500s; the per-endpoint degraded
-shapes live in ``main.py`` and stay verbatim.
+only), and an unavailable store reads as empty. A query that fails on an
+available store raises ``AuditReadError`` (503 at the routes), except in the
+reads that only decorate another answer: the counts, the time range, the claim
+timings, the graph tool calls and the cache version.
 """
 
 from __future__ import annotations
@@ -404,6 +406,20 @@ _STRICT_READ_FAILURES = (
     OSError,
     asyncio.TimeoutError,
 )
+
+
+def _raise_failed_read(read: str, exc: Exception) -> None:
+    """Raise ``AuditReadError`` for a read that failed.
+
+    Returns for a value PostgreSQL cannot take, such as an id that is no UUID or
+    an offset past bigint: it names no row, so the caller answers as for one that
+    does not exist. asyncpg refuses it before the query is sent, so that
+    ``DataError`` has no severity from the server.
+    """
+    logger.warning(f"{read} failed: {exc}")
+    if not (isinstance(exc, asyncpg.DataError) and exc.severity is None):
+        raise AuditReadError(f"audit store read failed: {exc}") from exc
+
 
 #: The date line SRW puts in every system message starts with this
 #: (``shared.runtime.core.loader.current_date_line``), and ``with_current_date``
@@ -1042,8 +1058,8 @@ class AuditStore:
                 "limit": effective_size,
                 "hasMore": has_more,
             }
-        except Exception as e:
-            logger.warning(f"get_job_audit failed: {e}")
+        except _STRICT_READ_FAILURES as e:
+            _raise_failed_read("get_job_audit", e)
             return empty
 
     async def get_audit_step(
@@ -1063,8 +1079,8 @@ class AuditStore:
                     _STITCH_CORE + " WHERE f.id = $2 LIMIT 1", job_id, int(step_id)
                 )
             return _audit_row_to_doc(row) if row else None
-        except Exception as e:
-            logger.warning(f"get_audit_step failed: {e}")
+        except _STRICT_READ_FAILURES as e:
+            _raise_failed_read("get_audit_step", e)
             return None
 
     async def get_audit_count(self, job_id: str) -> int:
@@ -1318,8 +1334,8 @@ class AuditStore:
                 "limit": effective_size,
                 "hasMore": (effective_skip + effective_size) < total,
             }
-        except Exception as e:
-            logger.warning(f"get_chat_history failed: {e}")
+        except _STRICT_READ_FAILURES as e:
+            _raise_failed_read("get_chat_history", e)
             return empty
 
     async def get_chat_entry(
@@ -1348,8 +1364,8 @@ class AuditStore:
                     eid,
                 )
             return self._chat_row_to_doc(row) if row else None
-        except Exception as e:
-            logger.warning(f"get_chat_entry failed: {e}")
+        except _STRICT_READ_FAILURES as e:
+            _raise_failed_read("get_chat_entry", e)
             return None
 
     @staticmethod
@@ -1419,8 +1435,8 @@ class AuditStore:
                     r["auxiliary_metadata"]
                 )
             return doc
-        except Exception as e:
-            logger.warning(f"get_request failed: {e}")
+        except _STRICT_READ_FAILURES as e:
+            _raise_failed_read("get_request", e)
             return None
 
     async def list_llm_requests(
@@ -1509,8 +1525,8 @@ class AuditStore:
                 "limit": limit,
                 "hasMore": (offset + limit) < total,
             }
-        except Exception as e:
-            logger.warning(f"list_llm_requests failed: {e}")
+        except _STRICT_READ_FAILURES as e:
+            _raise_failed_read("list_llm_requests", e)
             return empty
 
     async def list_claim_timings(self, job_id: str) -> List[Dict[str, Any]]:

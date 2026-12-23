@@ -13,6 +13,7 @@ import pytest
 from fastapi import HTTPException
 from starlette.requests import Request
 
+from orchestrator.database.audit_store import AuditReadError
 from orchestrator.routers import bench as bench_router
 from orchestrator.services.bench import (
     BenchStore,
@@ -22,6 +23,7 @@ from orchestrator.services.bench import (
     sweep_run,
     sweep_tick,
 )
+from orchestrator.services.job_audit import AUDIT_READ_FAILED
 from orchestrator.application import jobs as jobs_composition
 from orchestrator.security import access as access_module
 from orchestrator.services import job_mutation_controls as job_mutation_controls_module
@@ -526,6 +528,12 @@ async def test_report_uses_bound_reporting_collaborators(monkeypatch):
         gitea_client=forge,
         resolve_job_repo=resolve_job_repo,
     )
+
+    # A report with empty jobs would read as a result.
+    report.side_effect = AuditReadError("dsn secret")
+    with pytest.raises(HTTPException) as failed:
+        await bench_router.get_report(_request(dependencies), RUN_ID)
+    assert (failed.value.status_code, failed.value.detail) == (503, AUDIT_READ_FAILED)
 
 
 @pytest.mark.asyncio

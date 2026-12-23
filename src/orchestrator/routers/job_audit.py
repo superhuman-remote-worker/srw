@@ -2,11 +2,13 @@
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any, Literal, Optional
+from typing import Annotated, Any, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import AfterValidator
+from pydantic_core import PydanticCustomError
 
-from orchestrator.database.audit_store import AuditKind, FilterCategory
+from orchestrator.database.audit_store import AuditKind, AuditReadError, FilterCategory
 from orchestrator.security.access import (
     require_job_access,
     require_job_access_or_thread_owner,
@@ -16,6 +18,17 @@ from orchestrator.security.auth import require_approved_user
 from orchestrator.services import job_audit
 
 router = APIRouter()
+
+
+def _page_number(page: int) -> int:
+    if page == 0:
+        raise PydanticCustomError(
+            "page_number", "Pages start at 1; -1 is the last page."
+        )
+    return page
+
+
+PageNumber = Annotated[int, Query(ge=-1), AfterValidator(_page_number)]
 
 
 @dataclass(frozen=True)
@@ -36,7 +49,7 @@ def get_job_audit_dependencies(request: Request) -> JobAuditDependencies:
 async def get_job_audit(
     request: Request,
     job_id: str,
-    page: int = Query(default=1, ge=-1),
+    page: PageNumber = 1,
     page_size: int = Query(default=50, ge=1, le=200, alias="pageSize"),
     offset: Optional[int] = Query(default=None, ge=0),
     limit: Optional[int] = Query(default=None, ge=1, le=200),
@@ -175,6 +188,8 @@ async def get_request(
         return llm_doc
     except HTTPException:
         raise
+    except AuditReadError as e:
+        raise HTTPException(status_code=503, detail=job_audit.AUDIT_READ_FAILED) from e
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
 
@@ -201,7 +216,7 @@ async def get_audit_time_range(
 async def get_job_chat_history(
     request: Request,
     job_id: str,
-    page: int = Query(default=1, ge=-1),
+    page: PageNumber = 1,
     page_size: int = Query(default=50, ge=1, le=200, alias="pageSize"),
     offset: Optional[int] = Query(default=None, ge=0),
     limit: Optional[int] = Query(default=None, ge=1, le=200),

@@ -23,6 +23,8 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
+from orchestrator.database.audit_store import AuditReadError
+from orchestrator.services.job_audit import AUDIT_READ_FAILED
 from tests._mounted_router import mount_router
 
 
@@ -411,6 +413,16 @@ def test_an_audit_store_failure_is_a_500():
     resp = wire.client.get(f"/api/jobs/{JOB_ID}/llm-requests")
     assert resp.status_code == 500
     assert resp.json()["detail"] == "store down"
+
+
+def test_a_failed_audit_read_is_a_503_without_the_database_error():
+    reader = SimpleNamespace(
+        is_available=True,
+        list_llm_requests=AsyncMock(side_effect=AuditReadError("dsn secret")),
+    )
+    resp = _wire(audit_reader=reader).client.get(f"/api/jobs/{JOB_ID}/llm-requests")
+    assert resp.status_code == 503
+    assert resp.json() == {"detail": AUDIT_READ_FAILED}
 
 
 def test_llm_requests_refuse_a_caller_without_job_access():

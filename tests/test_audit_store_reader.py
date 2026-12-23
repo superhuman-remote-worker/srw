@@ -20,7 +20,10 @@ import pytest
 
 pytest.importorskip("testcontainers.postgres")
 
-from orchestrator.database.audit_store import AuditStore  # noqa: E402
+from orchestrator.database.audit_store import (  # noqa: E402
+    AuditReadError,
+    AuditStore,
+)
 from orchestrator.database.migrate import run_migrations  # noqa: E402
 from orchestrator.database.postgres import MIGRATIONS_AUDIT_DIR  # noqa: E402
 from agent.database.audit_writer import SyncAuditWriter  # noqa: E402
@@ -525,6 +528,35 @@ async def test_get_request_and_non_uuid(seeded):
         # Non-UUID job_id must degrade to empty, never 500.
         bad = await s.get_job_audit("not-a-uuid")
         assert bad["total"] == 0 and bad["entries"] == []
+        # Neither does a number past bigint: it names no row.
+        beyond = 2**63
+        assert await s.get_request(str(beyond)) is None
+        assert await s.get_audit_step(seeded["job"], beyond) is None
+        assert await s.get_chat_entry(seeded["job"], beyond) is None
+        assert (await s.get_job_audit(seeded["job"], offset=beyond))["entries"] == []
+    finally:
+        await s.disconnect()
+
+
+async def test_a_failed_read_is_not_an_empty_trail(pg_dsn):
+    """This database has no audit tables, so every query fails."""
+    job = str(uuid4())
+    s = await _store(pg_dsn)
+    try:
+        for read in (
+            lambda: s.get_job_audit(job),
+            lambda: s.get_audit_step(job, 1),
+            lambda: s.get_chat_history(job),
+            lambda: s.get_chat_entry(job, 1),
+            lambda: s.get_request(1),
+            lambda: s.list_llm_requests(job),
+        ):
+            with pytest.raises(AuditReadError):
+                await read()
+        # What only decorates another answer still degrades.
+        assert await s.get_audit_count(job) == 0
+        assert await s.get_audit_counts([job]) == {job: 0}
+        assert await s.get_audit_time_range(job) is None
     finally:
         await s.disconnect()
 

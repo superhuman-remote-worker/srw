@@ -29,6 +29,8 @@ import httpx
 from fastapi import HTTPException
 from fastapi.responses import PlainTextResponse
 
+from orchestrator.database.audit_store import AuditReadError
+from orchestrator.services.job_audit import AUDIT_READ_FAILED
 from shared.content_redaction import sanitize, sanitize_text
 from shared.run_queue import LANE_STATELESS
 
@@ -294,6 +296,8 @@ async def get_job_llm_requests(
             status=status,
         )
         return data
+    except AuditReadError as e:
+        raise HTTPException(status_code=503, detail=AUDIT_READ_FAILED) from e
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
 
