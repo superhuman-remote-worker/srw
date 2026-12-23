@@ -4415,6 +4415,11 @@ class VMIdleLifecycleService:
                 purge_disk=False,
                 capture_snapshot=False,
                 entity_type="job",
+                # The guest did not answer in an earlier pass.
+                stop_without_guest=(
+                    operation["phase"] == "release_held"
+                    and operation["reason"] == "process_zero_unproven"
+                ),
                 **vm_cleanup_kwargs(permit),
             )
             disposition = result.disposition

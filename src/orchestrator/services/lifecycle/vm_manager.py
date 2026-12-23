@@ -599,8 +599,12 @@ class VMInstanceManager:
         Requires the controller's ``VM_PERSISTENT_ROOTDISK``: without it the
         disk is still a dataVolumeTemplate the VM owns and cascade-deletes, so
         this degrades to the old behaviour rather than breaking.
+
+        The guest does not answer, so the VM may be stopped from outside.
         """
-        return await self._delete_in_scope(inst, source="give_up", purge_disk=False)
+        return await self._delete_in_scope(
+            inst, source="give_up", purge_disk=False, stop_without_guest=True
+        )
 
     async def resume_pending_cleanup(self, inst: Instance) -> str:
         """Settle an already-open exact VM delete before reaper fallback.
@@ -959,19 +963,30 @@ class VMInstanceManager:
         )
 
     async def _delete_in_scope(
-        self, inst: Instance, *, source: str, purge_disk: bool
+        self,
+        inst: Instance,
+        *,
+        source: str,
+        purge_disk: bool,
+        stop_without_guest: bool = False,
     ) -> bool:
         if self._completion_lifecycle is None:
-            return await self._delete_owned(inst, purge_disk=purge_disk)
+            return await self._delete_owned(
+                inst, purge_disk=purge_disk, stop_without_guest=stop_without_guest
+            )
         async with self._action_scope(inst, source=source) as (permit, _owns):
             if not permit.local:
                 return False
-            if not await self._delete_owned(inst, purge_disk=purge_disk):
+            if not await self._delete_owned(
+                inst, purge_disk=purge_disk, stop_without_guest=stop_without_guest
+            ):
                 return False
             permit.complete()
             return True
 
-    async def _delete_owned(self, inst: Instance, *, purge_disk: bool) -> bool:
+    async def _delete_owned(
+        self, inst: Instance, *, purge_disk: bool, stop_without_guest: bool = False
+    ) -> bool:
         if _is_stateless_instance(inst):
             return False
         if not self._provisioner_available():
@@ -1018,6 +1033,7 @@ class VMInstanceManager:
                         # An accepted delete is not a machine that is gone. A
                         # keep records that itself, in _record_kept_disk.
                         **({} if purge_disk else {"record_deleted_status": False}),
+                        **({"stop_without_guest": True} if stop_without_guest else {}),
                         **vm_cleanup_kwargs(cleanup),
                     )
             if isinstance(
@@ -1096,7 +1112,8 @@ class VMInstanceManager:
         have ended, so this looks at every open record:
 
         - A keep whose VM retires is repeated. The controller answers when
-          Kubernetes accepted a delete, not when the machine is gone.
+          Kubernetes accepted a delete, not when the machine is gone. A VM
+          whose guest does not answer is stopped from outside.
         - A purge that is done, VM and disk proven gone, is closed.
         - A delete that was never sent is taken back once its owner went on.
 
@@ -1178,6 +1195,8 @@ class VMInstanceManager:
                 entity_type=owner_kind,
                 capture_snapshot=False,
                 record_deleted_status=False,
+                # The VM of a keep retires: its guest was asked to stop before.
+                **({} if purge_disk else {"stop_without_guest": True}),
                 **vm_cleanup_kwargs(cleanup),
             )
         if outcome.disposition != "completed":

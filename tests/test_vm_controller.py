@@ -20,6 +20,7 @@ import hashlib
 import json
 import sys
 import types
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -5013,6 +5014,194 @@ class TestLifecycleIdentityGeneration:
             job_id, PROVISION_GENERATION, exact_absence=True
         )
         assert status["runtime_absence_known"] is False
+
+    @staticmethod
+    def _node(uid="node-uid-a", ready="True", since=None):
+        return types.SimpleNamespace(
+            metadata=types.SimpleNamespace(uid=uid),
+            status=types.SimpleNamespace(
+                conditions=[
+                    types.SimpleNamespace(
+                        type="MemoryPressure", status="False", last_transition_time=None
+                    ),
+                    types.SimpleNamespace(
+                        type="Ready", status=ready, last_transition_time=since
+                    ),
+                ]
+            ),
+        )
+
+    @staticmethod
+    def _launchers(*nodes):
+        return types.SimpleNamespace(
+            items=[
+                types.SimpleNamespace(spec=types.SimpleNamespace(node_name=node))
+                for node in nodes
+            ]
+        )
+
+    @pytest.mark.asyncio
+    async def test_status_names_the_launcher_node(self, controller):
+        job_id = SAMPLE_JOB_CONFIG["job_id"]
+        controller.k8s_client.get_namespaced_custom_object.return_value = {
+            "metadata": {"name": f"agent-vm-{job_id}", "uid": "admitted-vm-uid-001"},
+            "spec": {"terminationGracePeriodSeconds": 180},
+            "status": {"printableStatus": "Running", "activePods": {"pod-uid": "x"}},
+        }
+        controller.core_api.read_node.return_value = self._node()
+
+        async def status(*nodes, **kwargs):
+            controller.core_api.list_namespaced_pod.return_value = self._launchers(
+                *nodes
+            )
+            return await controller._do_status(job_id, PROVISION_GENERATION, **kwargs)
+
+        named = await status("node-a", exact_absence=True)
+        assert named["launcher_node"] == {"name": "node-a", "uid": "node-uid-a"}
+        assert named["shutdown_grace_s"] == 180
+        controller.core_api.read_node.assert_called_once_with(name="node-a")
+        controller.core_api.list_namespaced_pod.assert_called_once_with(
+            namespace=VM_NAMESPACE,
+            label_selector=f"vm.kubevirt.io/name=agent-vm-{job_id}",
+        )
+
+        # No launcher, not scheduled yet, on two nodes, or a node without a UID.
+        for nodes in ((), (None,), ("node-a", "node-b")):
+            assert "launcher_node" not in await status(*nodes, exact_absence=True)
+        controller.core_api.read_node.return_value = self._node(uid=None)
+        assert "launcher_node" not in await status("node-a", exact_absence=True)
+        controller.core_api.read_node.side_effect = _FakeApiException(404)
+        assert "launcher_node" not in await status("node-a", exact_absence=True)
+
+        # The ordinary status poll does not pay for it.
+        controller.core_api.read_node.reset_mock(side_effect=True)
+        assert "launcher_node" not in await status("node-a")
+        controller.core_api.read_node.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("node", "expected"),
+        [
+            ({"since": 400}, 400),
+            ({"since": 400, "wire": True}, 400),
+            ({"since": 10}, 10),
+            ({"since": 400, "ready": "False"}, 0),
+            ({"since": 400, "ready": "Unknown"}, 0),
+            ({"since": 400, "uid": "node-uid-b"}, 0),
+            ({"since": None}, 0),
+            # The node's clock is ahead of the controller's.
+            ({"since": -30}, 0),
+            (404, 0),
+        ],
+        ids=[
+            "ready",
+            "ready_wire",
+            "just_back",
+            "not_ready",
+            "unknown",
+            "other_uid",
+            "no_time",
+            "ahead",
+            "404",
+        ],
+    )
+    async def test_absent_status_says_how_long_that_node_is_ready(
+        self, controller, node, expected
+    ):
+        job_id = SAMPLE_JOB_CONFIG["job_id"]
+        controller.k8s_client.get_namespaced_custom_object.side_effect = (
+            _FakeApiException(404)
+        )
+        controller.core_api.list_namespaced_pod.return_value = self._launchers()
+        if node == 404:
+            controller.core_api.read_node.side_effect = _FakeApiException(404)
+        else:
+            since = node["since"]
+            if since is not None:
+                since = datetime.now(timezone.utc) - timedelta(seconds=since)
+                if node.get("wire"):
+                    since = since.isoformat().replace("+00:00", "Z")
+            controller.core_api.read_node.return_value = self._node(
+                uid=node.get("uid", "node-uid-a"),
+                ready=node.get("ready", "True"),
+                since=since,
+            )
+
+        status = await controller._do_status(
+            job_id,
+            PROVISION_GENERATION,
+            exact_absence=True,
+            launcher_node={"name": "node-a", "uid": "node-uid-a"},
+        )
+
+        assert status["status"] == "not_found"
+        assert status["launcher_node_ready_for_s"] == pytest.approx(expected, abs=2)
+        assert type(status["launcher_node_ready_for_s"]) is int
+        unasked = await controller._do_status(
+            job_id, PROVISION_GENERATION, exact_absence=True
+        )
+        assert "launcher_node_ready_for_s" not in unasked
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("transport", ["http", "nats"])
+    async def test_launcher_node_is_part_of_the_signed_request(
+        self, controller, transport
+    ):
+        from orchestrator.services.vm_provisioner import _http_lifecycle_query
+
+        job_id = SAMPLE_JOB_CONFIG["job_id"]
+        node = {"name": "node-a", "uid": "node-uid-a"}
+        controller._do_status = AsyncMock(
+            return_value={"job_id": job_id, "status": "not_found"}
+        )
+
+        async def ask(sent, signed=node):
+            """Whether the controller answered a request signed for ``signed``."""
+            controller._do_status.reset_mock()
+            encoded = json.dumps(sent, sort_keys=True, separators=(",", ":"))
+            payload = {
+                "job_id": job_id,
+                "provision_generation": PROVISION_GENERATION,
+                "exact_absence": True,
+            }
+            if transport == "nats":
+                request = sign_payload(
+                    {**payload, "launcher_node": signed},
+                    direction="request",
+                    operation="status",
+                    secret=LIFECYCLE_SECRET,
+                )
+                request["launcher_node"] = sent
+                await controller.handle_status_query(
+                    make_nats_msg(request, reply="reply.node")
+                )
+                return controller._do_status.await_count == 1
+            query = {
+                "provision_generation": PROVISION_GENERATION,
+                "exact_absence": "true",
+                "launcher_node": encoded,
+                **_http_lifecycle_query(
+                    {
+                        **payload,
+                        "launcher_node": json.dumps(
+                            signed, sort_keys=True, separators=(",", ":")
+                        ),
+                    },
+                    operation="status",
+                    secret=LIFECYCLE_SECRET,
+                ),
+            }
+            response = await controller.http_status(
+                types.SimpleNamespace(match_info={"job_id": job_id}, query=query)
+            )
+            assert response.status in {200, 401}
+            return response.status == 200
+
+        with patch("vm_controller.controller.LIFECYCLE_HMAC_SECRET", LIFECYCLE_SECRET):
+            assert await ask(node)
+            assert controller._do_status.await_args.kwargs["launcher_node"] == node
+            assert not await ask({**node, "uid": "node-uid-b"})
+            controller._do_status.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_signed_exact_absence_can_prove_released_retained_pvc(

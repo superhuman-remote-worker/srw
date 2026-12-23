@@ -3421,8 +3421,14 @@ class VMController:
         exact_absence: bool = False,
         workspace_storage: dict | None = None,
         retained_ready_stop_candidate: Mapping[str, object] | None = None,
+        launcher_node: Mapping[str, object] | None = None,
     ) -> dict:
-        """Query KubeVirt for a VM's current status."""
+        """Query KubeVirt for a VM's current status.
+
+        ``exact_absence`` also names the node of a VM that is there. A caller
+        that deletes the VM sends that ``launcher_node`` back later, to learn
+        for how long the node has been in contact since.
+        """
         from kubernetes.client.exceptions import ApiException
 
         vm_name = f"agent-vm-{job_id}"
@@ -3540,6 +3546,15 @@ class VMController:
                 "launcher_absent": launcher_absent,
                 "runtime_absence_known": vmi_absent and launcher_absent,
                 **(
+                    {
+                        "launcher_node_ready_for_s": await self._node_ready_for_s(
+                            launcher_node
+                        )
+                    }
+                    if launcher_node is not None
+                    else {}
+                ),
+                **(
                     {"retained_rootdisk": retained_rootdisk}
                     if retained_rootdisk is not None
                     else {}
@@ -3636,6 +3651,14 @@ class VMController:
                 wait=False,
             )
             result["rootdisk_identity_known"] = rootdisk_known
+            node = await self._launcher_node(vm_name)
+            if node is not None:
+                result["launcher_node"] = node
+            grace = _object_value(
+                _object_value(vmi, "spec", {}), "terminationGracePeriodSeconds"
+            )
+            if type(grace) is int and grace > 0:
+                result["shutdown_grace_s"] = grace
         else:
             # Preserve the ordinary status response/call shape.  Only the
             # explicit teardown probe may publish an authenticated absence bit.
@@ -3733,6 +3756,63 @@ class VMController:
             ):
                 result["retention_preflight"] = proof
         return result
+
+    async def _launcher_node(self, vm_name: str) -> dict[str, str] | None:
+        """The one node that has this VM's launcher Pod, or None if unclear."""
+        if self.core_api is None:
+            return None
+        try:
+            pods = await asyncio.to_thread(
+                self.core_api.list_namespaced_pod,
+                namespace=VM_NAMESPACE,
+                label_selector=f"vm.kubevirt.io/name={vm_name}",
+            )
+            names = {
+                _object_value(_object_value(pod, "spec", {}), "node_name")
+                for pod in pods.items
+            }
+            if len(names) != 1:
+                return None
+            name = _safe_uid(names.pop())
+            if name is None:
+                return None
+            node = await asyncio.to_thread(self.core_api.read_node, name=name)
+        except Exception:
+            return None
+        uid = _safe_uid(_metadata_value(node, "uid"))
+        return {"name": name, "uid": uid} if uid is not None else None
+
+    async def _node_ready_for_s(self, launcher_node: Mapping[str, object]) -> int:
+        """Seconds that exactly this node has been Ready without a break.
+
+        0 when it is not Ready, is another machine of the same name, is gone or
+        cannot be read.
+        """
+        if self.core_api is None or not isinstance(launcher_node, Mapping):
+            return 0
+        name = _safe_uid(launcher_node.get("name"))
+        uid = _safe_uid(launcher_node.get("uid"))
+        if name is None or uid is None:
+            return 0
+        try:
+            node = await asyncio.to_thread(self.core_api.read_node, name=name)
+            if _safe_uid(_metadata_value(node, "uid")) != uid:
+                return 0
+            conditions = _object_value(_object_value(node, "status", {}), "conditions")
+            for condition in conditions or []:
+                if _object_value(condition, "type") != "Ready":
+                    continue
+                if _object_value(condition, "status") != "True":
+                    return 0
+                since = _object_value(
+                    condition, "last_transition_time"
+                ) or _object_value(condition, "lastTransitionTime")
+                if isinstance(since, str):
+                    since = datetime.fromisoformat(since.replace("Z", "+00:00"))
+                return max(0, int((datetime.now(timezone.utc) - since).total_seconds()))
+        except Exception:
+            log.debug("Node %s could not be read", name, exc_info=True)
+        return 0
 
     async def _provisioning_status_evidence(
         self,
@@ -6960,6 +7040,11 @@ class VMController:
                     else {}
                 ),
                 **(
+                    {"launcher_node": data["launcher_node"]}
+                    if data.get("launcher_node") is not None
+                    else {}
+                ),
+                **(
                     {"workspace_storage": data["workspace_storage"]}
                     if data.get("workspace_storage") is not None
                     else {}
@@ -7546,6 +7631,11 @@ class VMController:
                     if "retained_ready_stop_candidate" in request.query
                     else {}
                 ),
+                **(
+                    {"launcher_node": request.query["launcher_node"]}
+                    if "launcher_node" in request.query
+                    else {}
+                ),
             },
             operation="status",
         )
@@ -7567,6 +7657,11 @@ class VMController:
                         )
                     }
                     if request_payload.get("retained_ready_stop_candidate") is not None
+                    else {}
+                ),
+                **(
+                    {"launcher_node": json.loads(request_payload["launcher_node"])}
+                    if request_payload.get("launcher_node") is not None
                     else {}
                 ),
                 **(

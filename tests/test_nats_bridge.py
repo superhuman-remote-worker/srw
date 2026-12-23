@@ -666,6 +666,19 @@ class TestQueryVmStatus:
         assert payload["workspace_storage"] == binding
 
     @pytest.mark.asyncio
+    async def test_query_asks_about_the_launcher_node(self, bridge, mock_nc):
+        node = {"name": "node-a", "uid": "node-uid-a"}
+        mock_nc.request.return_value = MagicMock(data=b"{}")
+        await bridge.query_vm_status(
+            "test-job",
+            provision_generation="00000000-0000-4000-8000-000000000324",
+            exact_absence=True,
+            launcher_node=node,
+        )
+        payload = json.loads(mock_nc.request.call_args.args[1])
+        assert payload["launcher_node"] == node
+
+    @pytest.mark.asyncio
     async def test_query_returns_status_dict(self, bridge, mock_nc):
         response_data = {
             "job_id": "test-job-789",

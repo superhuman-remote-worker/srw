@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -24,6 +25,7 @@ from orchestrator.services.lifecycle import (
     VMInstanceManager,
 )
 from orchestrator.services.vm_provisioner import (
+    STOP_WITHOUT_GUEST_SETTLE_S,
     VMProvisioner,
     VMTeardownIdentity,
     VMTeardownResult,
@@ -70,7 +72,8 @@ class ControllerFake(VMProvisioner):
 
     ``terminating`` counts the probes after an accepted delete that still see
     the machine: the controller answers 200 when Kubernetes accepted the
-    delete, not when the machine is gone.
+    delete, not when the machine is gone. ``ready_for_s`` is how long ``node``
+    has been in contact with the cluster.
     """
 
     def __init__(self, identity: dict, *, terminating: int = 0):
@@ -81,11 +84,15 @@ class ControllerFake(VMProvisioner):
         self.terminating = terminating
         self.deletes: list[dict] = []
         self.before_delete = None
+        self.node: dict | None = {"name": "node-a", "uid": str(uuid4())}
+        self.ready_for_s = 86400
 
     async def list_vms(self, **_kwargs):
         return None
 
-    async def _probe_vm_teardown_identity(self, _owner, generation, **_kwargs):
+    async def _probe_vm_teardown_identity(
+        self, _owner, generation, *, launcher_node=None, **_kwargs
+    ):
         disk = self.identity["pvc_uid"] if self.disk_present else None
         assert generation == self.identity["generation"]
         if not self.vm_present and self.terminating:
@@ -105,6 +112,7 @@ class ControllerFake(VMProvisioner):
                     ssh_host="10.42.0.91",
                     ssh_port=22,
                     credential_runtime_started=True,
+                    launcher_node=self.node,
                 ),
                 rootdisk_identity_known=True,
             )
@@ -115,6 +123,11 @@ class ControllerFake(VMProvisioner):
             runtime_absence_known=True,
             vmi_absent=True,
             launcher_absent=True,
+            launcher_node_ready_for_s=(
+                self.ready_for_s
+                if launcher_node is not None and launcher_node == self.node
+                else 0
+            ),
         )
 
     async def _delete_http(
@@ -628,11 +641,7 @@ async def test_a_record_whose_owner_was_deleted_is_left_alone_quietly(db, caplog
 @pytest.mark.asyncio
 @COMMANDS
 async def test_a_session_keep_is_finished_once_the_machine_is_gone(db, commands):
-    """An ended Session whose VM could not be saved keeps its disk.
-
-    The process stop still has to reach the VM (faked here). A VM that nothing
-    reaches any more is not deleted at all; that is an open issue.
-    """
+    """An ended Session whose VM could not be saved keeps its disk."""
     thread, identity = await _session(db)
     await db.execute(
         "UPDATE threads SET metadata=jsonb_set(metadata,'{vm,snapshot_attempts}','5') "
@@ -946,6 +955,375 @@ async def test_a_save_from_before_the_last_run_is_not_the_final_one(db, commands
     await reconciler.tick()
     assert saves == [True, True]
     assert controller.deletes == [{"purge_disk": True}]
+
+
+# --- a VM that nothing reaches any more ------------------------------------
+
+
+async def _unreachable(db, monkeypatch, *, commands=False, **controller):
+    """A waiting Job. Five saves of its VM have failed and SSH does not answer."""
+    owner, route, identity = await _waiting_job(db)
+    await _set_vm(db, owner, snapshot_attempts=5)
+    monkeypatch.setattr(
+        vm_provisioner_module,
+        "retire_managed_repository_processes",
+        AsyncMock(return_value=False),
+    )
+    fake = ControllerFake(identity, **controller)
+    manager, reconciler, _saves = _build(db, fake, commands=commands)
+    manager._tcp_probe = AsyncMock(return_value=False)
+    return owner, route, identity, fake, manager, reconciler
+
+
+async def _marker(db, owner):
+    return (await _vm(db, owner)).get("stop_without_guest")
+
+
+async def _time_passes(db, owner, seconds):
+    marker = await _marker(db, owner)
+    for key in ("sent_at", "gone_at"):
+        if marker[key] is not None:
+            marker[key] -= seconds
+    await _set_vm(db, owner, stop_without_guest=marker)
+
+
+async def _receipt(db, owner, identity):
+    return await db.managed_repository_workspace_process_zero_is_current(
+        str(owner),
+        owner_kind="job",
+        scope="vm",
+        provisioner="vm",
+        runtime_incarnation=identity["generation"],
+    )
+
+
+def _warnings(caplog, text):
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno >= logging.WARNING and text in record.getMessage()
+    ]
+
+
+@pytest.mark.asyncio
+@COMMANDS
+async def test_an_unreachable_vm_is_freed_and_its_disk_kept(db, monkeypatch, commands):
+    from orchestrator.services.vm_creation_preflight import VMCreationPreflightStore
+    from tests.test_vm_creation_preflight_real_postgres import candidate
+
+    owner, route, identity, controller, manager, reconciler = await _unreachable(
+        db, monkeypatch, commands=commands
+    )
+    before = []
+
+    async def remember():
+        before.append(await _marker(db, owner))
+
+    controller.before_delete = remember
+
+    await reconciler.tick()
+
+    assert controller.deletes == [{"purge_disk": False}]
+    # Written before the delete was sent, or a crash would forget the node.
+    assert before == [
+        {
+            "version": 1,
+            "generation": identity["generation"],
+            "vm_uid": identity["vm_uid"],
+            "node": controller.node,
+            "shutdown_s": None,
+            "sent_at": before[0]["sent_at"],
+            "gone_at": None,
+        }
+    ]
+    assert before[0]["sent_at"] == pytest.approx(time.time(), abs=60)
+    await _reply(db, owner, route)
+    for _ in range(2):
+        assert await manager.settle_open_deletes() == 0
+    assert not await _receipt(db, owner, identity)
+    assert await _admissions(db, owner) == [("lifecycle_vm_delete", None)]
+    assert (await _vm(db, owner))["status"] == "retiring_process_zero"
+    assert await _dispatch(db, controller, owner, 1000.0) == "recovery_held"
+
+    await _time_passes(db, owner, STOP_WITHOUT_GUEST_SETTLE_S)
+
+    assert await manager.settle_open_deletes() == 1
+    vm = await _vm(db, owner)
+    assert (vm["status"], vm["rootdisk"]) == ("deleted", "kept")
+    assert await _receipt(db, owner, identity)
+    assert await _admissions(db, owner) == [("lifecycle_vm_delete", "completed")]
+    assert controller.deletes == [{"purge_disk": False}]
+    assert await _dispatch(db, controller, owner, 2000.0) == "completed"
+    request, fresh = candidate(owner)
+    value = await VMCreationPreflightStore(db).begin(
+        job_id=str(owner), request=request, fresh_context=fresh
+    )
+    assert value["expected_pvc_uid"] == identity["pvc_uid"]
+
+
+@pytest.mark.asyncio
+async def test_an_unreachable_vm_of_an_ended_session_is_freed(db, monkeypatch):
+    thread, identity = await _session(db)
+    await db.execute(
+        "UPDATE threads SET metadata=jsonb_set(metadata,'{vm,snapshot_attempts}','5') "
+        "WHERE id=$1",
+        thread,
+    )
+    monkeypatch.setattr(
+        vm_provisioner_module,
+        "retire_managed_repository_processes",
+        AsyncMock(return_value=False),
+    )
+    controller = ControllerFake(identity)
+    manager, reconciler, _saves = _build(db, controller)
+    manager._tcp_probe = AsyncMock(return_value=False)
+
+    await reconciler.tick()
+    assert controller.deletes == [{"purge_disk": False}]
+    await db.execute(
+        "UPDATE threads SET metadata=jsonb_set(metadata,"
+        "'{vm,stop_without_guest,gone_at}','1000') WHERE id=$1",
+        thread,
+    )
+
+    assert await manager.settle_open_deletes() == 1
+    metadata = await db.fetchval("SELECT metadata FROM threads WHERE id=$1", thread)
+    vm = (json.loads(metadata) if isinstance(metadata, str) else metadata)["vm"]
+    assert (vm["status"], vm["rootdisk"]) == ("deleted", "kept")
+    assert controller.disk_present
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("node", ["not_ready", "other_uid"])
+@pytest.mark.parametrize("runtime", ["gone", "terminating"])
+async def test_a_vm_on_a_lost_node_is_never_called_stopped(
+    db, monkeypatch, caplog, node, runtime
+):
+    """A Pod stays Terminating there, unless a person forces it away."""
+    owner, _route, identity, controller, manager, reconciler = await _unreachable(
+        db, monkeypatch, terminating=100 if runtime == "terminating" else 0
+    )
+
+    with caplog.at_level(logging.WARNING):
+        await reconciler.tick()
+        if node == "not_ready":
+            controller.ready_for_s = 0
+        else:
+            controller.node = {"name": "node-a", "uid": str(uuid4())}
+        assert _warnings(caplog, "node-a") == []
+        await _time_passes(db, owner, 3600)
+        for _ in range(3):
+            assert await manager.settle_open_deletes() == 0
+
+    assert not await _receipt(db, owner, identity)
+    assert await _admissions(db, owner) == [("lifecycle_vm_delete", None)]
+    assert len(_warnings(caplog, "node-a")) == 1
+    assert str(owner) in _warnings(caplog, "node-a")[0]
+    assert controller.disk_present
+    assert "rootdisk" not in await _vm(db, owner)
+
+
+@pytest.mark.asyncio
+async def test_a_node_that_has_just_come_back_proves_nothing_yet(
+    db, monkeypatch, caplog
+):
+    """The Pod was deleted by force while the node had no contact.
+
+    The guest ran on. The node is Ready again before its kubelet has stopped
+    the containers of a Pod the API no longer knows.
+    """
+    owner, _route, identity, controller, manager, reconciler = await _unreachable(
+        db, monkeypatch
+    )
+    await reconciler.tick()
+    await _time_passes(db, owner, 3600)
+
+    with caplog.at_level(logging.WARNING):
+        for ready_for_s in (10, STOP_WITHOUT_GUEST_SETTLE_S - 1):
+            controller.ready_for_s = ready_for_s
+            assert await manager.settle_open_deletes() == 0
+            assert not await _receipt(db, owner, identity)
+    assert _warnings(caplog, "node-a") == []
+
+    controller.ready_for_s = STOP_WITHOUT_GUEST_SETTLE_S
+    assert await manager.settle_open_deletes() == 1
+    assert await _receipt(db, owner, identity)
+
+
+@pytest.mark.asyncio
+async def test_the_wait_starts_again_when_the_machine_is_seen_again(db, monkeypatch):
+    owner, _route, identity, controller, manager, reconciler = await _unreachable(
+        db, monkeypatch
+    )
+    await reconciler.tick()
+    await _time_passes(db, owner, 3600)
+
+    controller.terminating = 1
+    assert await manager.settle_open_deletes() == 0
+    assert (await _marker(db, owner))["gone_at"] is None
+
+    assert await manager.settle_open_deletes() == 0
+    assert (await _marker(db, owner))["gone_at"] == pytest.approx(time.time(), abs=60)
+    assert not await _receipt(db, owner, identity)
+
+
+@pytest.mark.asyncio
+async def test_no_delete_is_sent_when_the_node_is_unknown(db, monkeypatch):
+    owner, _route, _identity, controller, manager, reconciler = await _unreachable(
+        db, monkeypatch
+    )
+    controller.node = None
+
+    await reconciler.tick()
+    assert await manager.settle_open_deletes() == 0
+
+    assert controller.deletes == []
+    assert await _marker(db, owner) is None
+
+
+@pytest.mark.asyncio
+async def test_a_stop_that_holds_the_launcher_is_left_to_finish(db, monkeypatch):
+    from orchestrator.services.vm_pre_ssh_stop_store import VMPreSSHStopStore
+
+    owner, _route, _identity, controller, _manager, reconciler = await _unreachable(
+        db, monkeypatch
+    )
+    monkeypatch.setattr(VMPreSSHStopStore, "has_intent", AsyncMock(return_value=True))
+
+    await reconciler.tick()
+
+    assert controller.deletes == []
+    assert await _marker(db, owner) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("marked", [False, True])
+async def test_the_outside_stop_never_purges(db, monkeypatch, marked):
+    owner, _route, identity, controller, _manager, reconciler = await _unreachable(
+        db, monkeypatch
+    )
+    if marked:
+        await reconciler.tick()
+        controller.vm_present = True
+        controller.deletes.clear()
+
+    outcome = await controller.release_vm_captured(
+        str(owner),
+        await controller.capture_vm_teardown_identity(str(owner)),
+        purge_disk=True,
+        capture_snapshot=False,
+        stop_without_guest=True,
+    )
+
+    assert outcome == VMTeardownResult("process_zero_unproven", False)
+    assert controller.deletes == []
+    assert not await _receipt(db, owner, identity)
+
+
+@pytest.mark.asyncio
+async def test_a_restart_between_marker_and_delete_goes_on(db, monkeypatch):
+    owner, _route, _identity, controller, manager, reconciler = await _unreachable(
+        db, monkeypatch
+    )
+    controller.before_delete = AsyncMock(side_effect=RuntimeError("killed here"))
+    await reconciler.tick()
+    marker = await _marker(db, owner)
+    assert controller.deletes == [] and marker is not None
+    controller.before_delete = None
+    await _time_passes(db, owner, 60)
+
+    # Whoever comes next goes on from the marker, also without the argument.
+    outcome = await controller.release_vm_captured(
+        str(owner),
+        await controller.capture_vm_teardown_identity(str(owner)),
+        purge_disk=False,
+        capture_snapshot=False,
+        record_deleted_status=False,
+    )
+
+    assert outcome == VMTeardownResult("retry_pending", False)
+    assert controller.deletes == [{"purge_disk": False}]
+    assert (await _marker(db, owner))["sent_at"] == marker["sent_at"] - 60
+
+
+@pytest.mark.asyncio
+async def test_the_marker_follows_the_vm_to_another_node(db, monkeypatch):
+    """KubeVirt started it again elsewhere before the delete was sent."""
+    owner, _route, _identity, controller, manager, reconciler = await _unreachable(
+        db, monkeypatch
+    )
+    await reconciler.tick()
+    await _time_passes(db, owner, 3600)
+    assert (await _marker(db, owner))["gone_at"] is not None
+    controller.vm_present = True
+    controller.node = {"name": "node-b", "uid": str(uuid4())}
+    controller.before_delete = AsyncMock(side_effect=RuntimeError("not accepted"))
+
+    with pytest.raises(RuntimeError):
+        await controller.release_vm_captured(
+            str(owner),
+            await controller.capture_vm_teardown_identity(str(owner)),
+            purge_disk=False,
+            capture_snapshot=False,
+            record_deleted_status=False,
+        )
+
+    marker = await _marker(db, owner)
+    assert marker["node"] == controller.node
+    assert marker["gone_at"] is None
+    assert marker["sent_at"] == pytest.approx(time.time(), abs=60)
+    controller.before_delete = None
+    assert await manager.settle_open_deletes() == 0
+    assert controller.deletes == [{"purge_disk": False}] * 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disk", ["missing", "another"])
+async def test_a_missing_disk_is_not_recorded_as_kept(db, monkeypatch, caplog, disk):
+    owner, _route, identity, controller, manager, reconciler = await _unreachable(
+        db, monkeypatch
+    )
+    await reconciler.tick()
+    await _time_passes(db, owner, 3600)
+    if disk == "missing":
+        controller.disk_present = False
+    else:
+        controller.identity = {**identity, "pvc_uid": str(uuid4())}
+
+    with caplog.at_level(logging.WARNING):
+        for _ in range(3):
+            assert await manager.settle_open_deletes() == 0
+
+    assert not await _receipt(db, owner, identity)
+    assert "rootdisk" not in await _vm(db, owner)
+    assert await _admissions(db, owner) == [("lifecycle_vm_delete", None)]
+    named = _warnings(caplog, "is missing")
+    assert len(named) == 1
+    assert str(owner) in named[0] and identity["pvc_uid"] in named[0]
+
+
+@pytest.mark.asyncio
+async def test_a_reachable_vm_is_stopped_over_ssh_as_before(db):
+    owner, _route, identity = await _waiting_job(db)
+    await _set_vm(db, owner, snapshot_attempts=5)
+    controller = ControllerFake(identity)
+    manager, reconciler, _saves = _build(db, controller)
+    manager._tcp_probe = AsyncMock(return_value=False)
+
+    await reconciler.tick()
+
+    assert controller.deletes == [{"purge_disk": False}]
+    assert await _marker(db, owner) is None
+    assert (await _vm(db, owner))["rootdisk"] == "kept"
+    assert await _receipt(db, owner, identity)
+
+
+def test_the_wait_covers_a_longer_shutdown_of_the_vm():
+    settle = vm_provisioner_module._outside_stop_settle_s
+    assert STOP_WITHOUT_GUEST_SETTLE_S >= 180 + 30
+    for shutdown_s in (None, 30, 180):
+        assert settle({"shutdown_s": shutdown_s}) == STOP_WITHOUT_GUEST_SETTLE_S
+    assert settle({"shutdown_s": 600}) == STOP_WITHOUT_GUEST_SETTLE_S + 420
 
 
 def test_the_fake_controller_keeps_the_real_signature():

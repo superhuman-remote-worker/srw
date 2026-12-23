@@ -1598,3 +1598,77 @@ async def test_wake_ready_execution_enqueue_and_close_are_one_replayable_commit(
         await db.fetchval("SELECT phase FROM vm_idle_operations WHERE id=$1", op["id"])
         == "ready"
     )
+
+
+@pytest.mark.asyncio
+async def test_an_unreachable_stateless_vm_falls_asleep_on_the_second_try(
+    db, monkeypatch
+):
+    from unittest.mock import AsyncMock
+
+    from orchestrator.services import vm_provisioner
+    from orchestrator.services.vm_workspace_recovery_store import (
+        VMWorkspaceRecoveryStore,
+    )
+    from tests.test_vm_lifecycle_cleanup_real_postgres import ControllerFake
+
+    for key, value in {
+        "WORKSPACE_IDLE_RELEASE_ENABLED": "true",
+        "VM_CREATION_RETRY_ENABLED": "true",
+        "VM_REMOTE_OPERATION_PROTOCOL_ENABLED": "true",
+        "VM_MODE": "same-cluster",
+        "VM_CONTROLLER_URL": "http://controller.invalid",
+        "VM_PERSISTENT_ROOTDISK": "true",
+        "VM_LIFECYCLE_HMAC_SECRET": "x" * 64,
+    }.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(
+        vm_provisioner,
+        "retire_managed_repository_processes",
+        AsyncMock(return_value=False),
+    )
+    await _schema(db)
+    owner, idle, identity = await seed_wait(db)
+    module = import_module("orchestrator.services.vm_idle_lifecycle")
+    operation = await module.VMIdleLifecycleStore(db).admit_release(
+        str(owner),
+        episode_id=idle.episode_id,
+        revision=idle.revision,
+        identity=identity,
+    )
+    # Only this operation: nothing else is nominated.
+    monkeypatch.setenv("WORKSPACE_IDLE_RELEASE_ENABLED", "false")
+    controller = ControllerFake(identity)
+    controller.connect(db)
+    service = module.VMIdleLifecycleService(
+        db, controller, VMWorkspaceRecoveryStore(db)
+    )
+
+    async def one_pass():
+        await db.execute(
+            "UPDATE vm_idle_operations SET retry_after=clock_timestamp() WHERE id=$1",
+            operation["id"],
+        )
+        await service.reconcile_once()
+        return tuple(
+            await db.fetchrow(
+                "SELECT phase,reason FROM vm_idle_operations WHERE id=$1",
+                operation["id"],
+            )
+        )
+
+    assert await one_pass() == ("release_held", "process_zero_unproven")
+    assert controller.deletes == []
+
+    assert await one_pass() == ("release_held", "retry_pending")
+    assert controller.deletes == [{"purge_disk": False}]
+    assert await one_pass() == ("release_held", "retry_pending")
+
+    await db.execute(
+        "UPDATE jobs SET context=jsonb_set(context,"
+        "'{vm,stop_without_guest,gone_at}','1000') WHERE id=$1",
+        owner,
+    )
+    assert (await one_pass())[0] == "suspended"
+    assert controller.deletes == [{"purge_disk": False}]
+    assert controller.disk_present

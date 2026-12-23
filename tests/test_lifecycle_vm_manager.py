@@ -1685,6 +1685,7 @@ class TestGiveUp:
             entity_type="job",
             capture_snapshot=False,
             record_deleted_status=False,
+            stop_without_guest=True,
         )
 
     @pytest.mark.asyncio
@@ -1699,6 +1700,7 @@ class TestGiveUp:
             entity_type="thread",
             capture_snapshot=False,
             record_deleted_status=False,
+            stop_without_guest=True,
         )
 
     @pytest.mark.asyncio
@@ -1831,6 +1833,7 @@ class TestChurnRegression:
             entity_type="job",
             capture_snapshot=False,
             record_deleted_status=False,
+            stop_without_guest=True,
         )
         assert report["vm"]["reap_forced"] == 1
 

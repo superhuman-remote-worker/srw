@@ -2909,3 +2909,109 @@ async def test_thread_cleanup_attestation_uses_thread_owner_and_whole_runtime_ab
     )
     assert proof["vmi_uid"] == candidate["vmi_uid"]
     assert proof["pvc_disposition"] == ("purged" if purge_disk else "retained")
+
+
+@pytest.mark.asyncio
+async def test_the_launcher_node_travels_signed_and_comes_back_as_seconds(
+    provisioner_with_nats, mock_nats_bridge
+):
+    from types import SimpleNamespace
+
+    from orchestrator.services.vm_lifecycle_auth import sign_payload, verify_payload
+    from vm_controller.controller import _authenticated_http_payload
+
+    secret = b"test-lifecycle-secret-32-bytes!!"
+    provisioner_with_nats._lifecycle_hmac_secret = secret
+    provisioner_with_nats._controller_url = "http://vm-controller"
+    provisioner_with_nats._storage_context = AsyncMock(return_value=None)
+    mock_nats_bridge.is_available = False
+    node = {"name": "node-a", "uid": "node-uid-a"}
+    answer = {}
+
+    async def get(_path, *, params, timeout):
+        sent = {
+            key: params[key]
+            for key in ("provision_generation", "launcher_node")
+            if key in params
+        }
+        signed = _authenticated_http_payload(
+            SimpleNamespace(query=params),
+            {"job_id": "j1", "exact_absence": True, **sent},
+            operation="status",
+        )
+        assert verify_payload(
+            signed, direction="request", operation="status", secret=secret
+        )
+        response = MagicMock(status_code=200)
+        response.json.return_value = sign_payload(
+            {"job_id": "j1", "provision_generation": PROVISION_GENERATION, **answer},
+            direction="response",
+            operation="status",
+            secret=secret,
+            correlation_id=params["lifecycle_auth_request_id"],
+        )
+        get.sent = sent
+        return response
+
+    provisioner_with_nats._http_client = SimpleNamespace(get=get)
+
+    async def probe(**kwargs):
+        return await provisioner_with_nats._probe_vm_teardown_identity(
+            "j1", PROVISION_GENERATION, **kwargs
+        )
+
+    with patch.dict(os.environ, {"VM_MODE": "same-cluster"}):
+        answer.update(
+            vm_uid="vm-uid", launcher_node={**node, "x": 1}, shutdown_grace_s=240
+        )
+        present = await probe()
+        assert "launcher_node" not in get.sent
+        assert present.identity.launcher_node == node
+        assert present.shutdown_grace_s == 240
+        for broken in (None, "node-a", {"name": "node-a"}, {"name": "", "uid": "u"}):
+            answer["launcher_node"] = broken
+            assert (await probe()).identity.launcher_node is None
+
+        answer.clear()
+        answer.update(status="not_found", launcher_node_ready_for_s=360)
+        absent = await probe(launcher_node=node)
+        assert json.loads(get.sent["launcher_node"]) == node
+        assert absent.launcher_node_ready_for_s == 360
+        for broken in (None, True, "360", -1, 1.5):
+            answer["launcher_node_ready_for_s"] = broken
+            absent = await probe(launcher_node=node)
+            assert absent.launcher_node_ready_for_s == 0
+
+
+@pytest.mark.asyncio
+async def test_a_vm_outside_the_cluster_is_never_stopped_without_its_guest(
+    provisioner_with_nats, mock_nats_bridge, mock_db
+):
+    from orchestrator.services.vm_provisioner import VMTeardownResult
+
+    mock_db.managed_repository_workspace_process_zero_is_current.return_value = False
+    mock_nats_bridge.query_vm_status.side_effect = None
+    mock_nats_bridge.query_vm_status.return_value = {
+        "_identity_authenticated": True,
+        "status": "running",
+        "provision_generation": PROVISION_GENERATION,
+        "vm_uid": "captured-vm-uid",
+        "rootdisk_pvc_uid": "captured-root-uid",
+        "rootdisk_identity_known": True,
+        "credential_runtime_started": True,
+        "launcher_node": {"name": "node-a", "uid": "node-uid-a"},
+    }
+    with patch(
+        "orchestrator.services.vm_provisioner.retire_managed_repository_processes",
+        AsyncMock(return_value=False),
+    ):
+        outcome = await provisioner_with_nats.release_vm_captured(
+            "j1",
+            await provisioner_with_nats.capture_vm_teardown_identity("j1"),
+            purge_disk=False,
+            capture_snapshot=False,
+            stop_without_guest=True,
+        )
+    assert outcome == VMTeardownResult("process_zero_unproven", False)
+    mock_nats_bridge.request_vm_delete.assert_not_awaited()
+    mock_db.merge_vm_context_if_provision_generation.assert_not_awaited()

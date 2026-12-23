@@ -499,6 +499,7 @@ class NatsBridge:
         exact_absence: bool = False,
         workspace_storage: dict | None = None,
         retained_ready_stop_candidate: Mapping[str, Any] | None = None,
+        launcher_node: Mapping[str, str] | None = None,
     ) -> Optional[dict]:
         """Query live VM status via NATS request/reply.
 
@@ -537,6 +538,8 @@ class NatsBridge:
             from shared.vm_workspace_storage import storage_binding
 
             payload["workspace_storage"] = storage_binding(workspace_storage)
+        if launcher_node is not None:
+            payload["launcher_node"] = dict(launcher_node)
         if retained_ready_stop_candidate is not None:
             from shared.vm_cancel_retention import valid_ready_retention_candidate
 
