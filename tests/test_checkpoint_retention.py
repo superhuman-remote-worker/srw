@@ -10,6 +10,7 @@ knowledge-history/done/cross_pod_resume_cold_starts_checkpoint_not_replicated.md
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 import time
 from contextlib import asynccontextmanager
@@ -1063,6 +1064,45 @@ class TestRetentionTick:
         assert all(call.kwargs["keep_going"] is is_leader for call in calls)
         # One history across passes: the second pass sees the first's bytes.
         assert len(_records(caplog, logging.WARNING, "grows faster")) == 1
+
+    @pytest.mark.asyncio
+    async def test_the_sweeper_logs_its_pace_once_and_again_when_it_changes(
+        self, monkeypatch, caplog
+    ):
+        monkeypatch.setenv("CHECKPOINT_RETENTION_INTERVAL_S", "0")
+        shutdown = asyncio.Event()
+        # 0.0: a pass that never got to pace (not a postgres checkpointer).
+        rates = [0.0, 1048576.0, 1048576.0, 2097152.0]
+        db = MagicMock()
+
+        async def _pass(keep_n, **kwargs):
+            done = db.run_checkpoint_retention_pass.await_count
+            if done == len(rates):
+                shutdown.set()
+            if done == 3:
+                # From the next pass on, an operator's own rate.
+                monkeypatch.setenv("CHECKPOINT_PRUNE_WAL_RATE_BYTES_S", "2097152")
+            return dataclasses.replace(
+                _retention_pass(), wal_rate_bytes_s=rates[done - 1]
+            )
+
+        db.run_checkpoint_retention_pass = AsyncMock(side_effect=_pass)
+
+        with caplog.at_level(logging.INFO, logger=checkpoint_retention.logger.name):
+            await asyncio.wait_for(
+                checkpoint_retention.run_retention_sweeper(db, shutdown, lambda: True),
+                timeout=5,
+            )
+
+        assert [
+            record.getMessage()
+            for record in _records(caplog, logging.INFO, "WAL bytes per second")
+        ] == [
+            "checkpoint retention: the prune aims to stay under 1048576 WAL bytes "
+            "per second (automatic)",
+            "checkpoint retention: the prune aims to stay under 2097152 WAL bytes "
+            "per second (CHECKPOINT_PRUNE_WAL_RATE_BYTES_S)",
+        ]
 
     @pytest.mark.asyncio
     async def test_per_thread_info_line(self, caplog):
