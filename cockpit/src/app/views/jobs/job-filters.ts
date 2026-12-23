@@ -358,6 +358,8 @@ export interface JobFilterToken {
   value?: string;
   labelKey: string;
   labelParams?: Record<string, unknown>;
+  /** i18n key of the word `{{value}}` stands for in the label. */
+  valueKey?: string;
 }
 
 /** Long enough to disambiguate in practice, short enough to read as a stub. */
@@ -391,7 +393,7 @@ export function activeFilterTokens(
       kind: 'status',
       value,
       labelKey: 'jobs.filter.token.status',
-      labelParams: {value},
+      valueKey: `jobs.status.${value}`,
     });
   }
 
@@ -411,7 +413,7 @@ export function activeFilterTokens(
         kind: 'origin',
         value,
         labelKey: 'jobs.filter.token.origin',
-        labelParams: {value},
+        valueKey: `jobs.origin.${value}`,
       });
     }
   }

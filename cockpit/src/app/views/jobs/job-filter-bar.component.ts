@@ -104,18 +104,15 @@ import {JobFilterToken, JobListFilters, KNOWN_JOB_STATUSES} from './job-filters'
             [attr.aria-label]="t('jobs.filter.appliedGroup')"
           >
             @for (token of tokens(); track token.id) {
+              @let label = t(token.labelKey, token.valueKey ? {value: t(token.valueKey)} : token.labelParams ?? {});
               <button
                 #tokenButton
                 type="button"
                 class="job-token"
-                [attr.aria-label]="
-                  t('jobs.filter.removeToken', {
-                    filter: t(token.labelKey, token.labelParams ?? {}),
-                  })
-                "
+                [attr.aria-label]="t('jobs.filter.removeToken', {filter: label})"
                 (click)="onRemove(token, $index)"
               >
-                <span aria-hidden="true">{{ t(token.labelKey, token.labelParams ?? {}) }}</span>
+                <span aria-hidden="true">{{ label }}</span>
                 <span class="job-token__x" aria-hidden="true">×</span>
               </button>
             }
