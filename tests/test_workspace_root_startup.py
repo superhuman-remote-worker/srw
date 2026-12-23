@@ -209,6 +209,15 @@ def test_a_workspace_link_does_not_give_away_its_target(workspace):
     assert workspace.sh("stat -c %U /etc/ssh") == "root"
 
 
+def test_a_root_owned_workspace_folder_is_given_back(workspace):
+    """``sudo`` in the workspace, or an older image, can leave it to root."""
+    workspace.sh("install -d -o root -g root -m 0755 ~agent-host/workspace")
+    workspace.start()
+    assert workspace.sh("stat -c '%U %G' ~agent-host/workspace") == (
+        "agent-host agent-host"
+    )
+
+
 def test_the_ide_credential_is_the_agents_and_private(workspace):
     workspace.start()
     config = "/var/lib/code-server/.srw-auth.yaml"

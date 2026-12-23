@@ -62,6 +62,9 @@ fi
 # ---------------------------------------------------------------------------
 su -s /bin/sh agent-host -c \
     'PATH=$SRW_AGENT_RUNTIME_PATH; export PATH; mkdir -p /home/agent-host/workspace'
+# sudo or an older image can have left the folder to root. -h: a link the agent
+# put in its place changes hands itself, never what it points to.
+chown -h agent-host:agent-host /home/agent-host/workspace
 
 # ---------------------------------------------------------------------------
 # 1c. Link the image's Playwright browsers into ~/.cache/ms-playwright, where
