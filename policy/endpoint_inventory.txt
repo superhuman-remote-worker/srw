@@ -326,7 +326,7 @@ POST   /api/jobs/{job_id}/ide                                                   
 GET    /api/jobs/{job_id}/live-sessions                                                 pat=jobs:read       gated:require_job_access
 GET    /api/jobs/{job_id}/live-sessions/{session_id}/events                             pat=jobs:read       gated:require_job_access
 GET    /api/jobs/{job_id}/live-sessions/{session_id}/stream                             pat=jobs:read       gated:require_job_access
-GET    /api/jobs/{job_id}/llm-requests                                                  pat=jobs:read       gated:require_job_access
+GET    /api/jobs/{job_id}/llm-requests                                                  pat=jobs:read       gated:require_job_access_or_thread_owner
 GET    /api/jobs/{job_id}/logs                                                          pat=jobs:read       gated:require_job_access
 POST   /api/jobs/{job_id}/loop-plan                                                     pat=refused         internal:require_internal
 GET    /api/jobs/{job_id}/memories                                                      pat=knowledge:read  gated:require_job_access
@@ -545,7 +545,7 @@ PATCH  /api/projects/{project_id}/repositories/{repo_id}                        
 GET    /api/projects/{project_id}/run-records                                           pat=jobs:read       gated:require_project_member
 GET    /api/projects/{project_id}/workspace-defaults                                    pat=jobs:read       gated:require_project_member
 PUT    /api/projects/{project_id}/workspace-defaults                                    pat=admin           gated:require_project_owner
-GET    /api/requests/{doc_id}                                                           pat=jobs:read       gated:require_job_access
+GET    /api/requests/{doc_id}                                                           pat=jobs:read       gated:require_job_access_or_thread_owner
 PUT    /api/resource-secrets/{name}                                                     pat=admin           gated:require_approved_user
 GET    /api/resources                                                                   pat=jobs:read       gated:require_approved_user
 DELETE /api/resources/{resource_id}                                                     pat=resources:write gated:require_approved_user

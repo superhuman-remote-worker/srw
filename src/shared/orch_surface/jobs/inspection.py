@@ -944,7 +944,8 @@ async def list_llm_requests(
     specific request.
 
     Args:
-        job_id: Job UUID
+        job_id: Job UUID, or a session's thread ID to list that session's
+            requests
         limit: Maximum entries to return (max 100, default 20)
         offset: Pagination offset (default: 0)
         call_type: Only calls of this type: main (the agent's own turns),

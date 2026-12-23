@@ -913,6 +913,36 @@ async def require_thread_owner(
     return user, thread
 
 
+async def require_job_access_or_thread_owner(
+    request: Request,
+    db,
+    work_id: str,
+    *,
+    job_gate: Callable[..., Awaitable[Any]] = require_job_access,
+    thread_gate: Callable[..., Awaitable[Any]] = require_thread_owner,
+) -> None:
+    """Require caller to be able to read the model requests of ``work_id``.
+
+    The audit store files a session's calls under ``job_id = thread_id``. An
+    id that is no job is therefore tried as a thread, whose content only its
+    owner and admins read; an access token also needs ``chat:read`` for it,
+    because the routes themselves ask for the job scope. Raises the job's 404
+    when the id is neither.
+    """
+    try:
+        await job_gate(request, db, work_id)
+        return
+    except HTTPException as exc:
+        if exc.status_code != 404:
+            raise
+        not_found = exc
+    try:
+        user, _ = await thread_gate(request, db, work_id)
+    except HTTPException as exc:
+        raise (not_found if exc.status_code == 404 else exc) from None
+    token_scopes.require_scopes(user, "chat:read")
+
+
 # =============================================================================
 # Specialized helpers — multi-table or service-backed
 # =============================================================================

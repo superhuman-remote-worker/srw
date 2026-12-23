@@ -7,7 +7,11 @@ from typing import Any, Literal, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from orchestrator.database.audit_store import AuditKind, FilterCategory
-from orchestrator.security.access import require_job_access
+from orchestrator.security.access import (
+    require_job_access,
+    require_job_access_or_thread_owner,
+    require_thread_owner,
+)
 from orchestrator.security.auth import require_approved_user
 from orchestrator.services import job_audit
 
@@ -21,6 +25,7 @@ class JobAuditDependencies:
     require_admin: Callable[..., Awaitable[Any]]
     require_approved_user: Callable[..., Awaitable[Any]] = require_approved_user
     require_job_access: Callable[..., Awaitable[Any]] = require_job_access
+    require_thread_owner: Callable[..., Awaitable[Any]] = require_thread_owner
 
 
 def get_job_audit_dependencies(request: Request) -> JobAuditDependencies:
@@ -141,6 +146,8 @@ async def get_request(
 
     Gated by the caller's access to the request's underlying job — admins
     pass; otherwise the embedded `job_id` is run through `require_job_access`.
+    A session's request carries the thread ID there: its owner and admins read
+    it, and an access token also needs `chat:read`.
     Requests without a `job_id` (legacy) are admin-only.
     """
     if not dependencies.audit_reader.is_available:
@@ -156,8 +163,12 @@ async def get_request(
             raise HTTPException(status_code=404, detail=f"Request '{doc_id}' not found")
         job_id = llm_doc.get("job_id")
         if job_id:
-            await dependencies.require_job_access(
-                request, dependencies.store, str(job_id)
+            await require_job_access_or_thread_owner(
+                request,
+                dependencies.store,
+                str(job_id),
+                job_gate=dependencies.require_job_access,
+                thread_gate=dependencies.require_thread_owner,
             )
         else:
             await dependencies.require_admin(request)
