@@ -2247,19 +2247,19 @@ async def list_threads(
     The same rule as the jobs list: an admin sees the whole installation's
     sessions, a regular user only their own. An admin who chose "Only my
     data" arrives here with ``is_admin`` already off (the view-as header),
-    and a project-scoped MCP token never reaches another user's sessions:
-    a session belongs to no project it could be scoped to.
+    and a project-scoped MCP token never reaches another user's sessions. Of
+    its owner's it gets the ones of its project.
     """
     try:
         if user is None:
             user = await dependencies.require_approved_user(request, dependencies.store)
+        token_project = mcp_scope_project_id(user)
         threads = await dependencies.store.list_threads(
             user_id=str(user["id"]),
             project_id=project_id,
             status=status,
-            include_other_users=(
-                user.get("is_admin") is True and mcp_scope_project_id(user) is None
-            ),
+            include_other_users=user.get("is_admin") is True and token_project is None,
+            token_project_id=None if token_project is None else str(token_project),
         )
         # The cloud button opens the session's outbox folder; no mount row
         # stands in for it (main cloud slices 3 and 4).

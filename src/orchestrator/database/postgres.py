@@ -916,6 +916,32 @@ def _completion_sweep_exclusion_clause(
     )
 
 
+def _session_in_project_sql(thread: str, project: str) -> str:
+    """SQL predicate: the session belongs to this project and to no other.
+
+    ``services.thread_project_authorization.session_in_project`` over the row
+    aliased ``thread``, for a list; ``project`` is a uuid expression. Change
+    both together.
+    """
+
+    mounts = (
+        f"SELECT 1 FROM thread_mounts m WHERE m.thread_id = {thread}.id "
+        "AND m.mount_kind IN ('project', 'project_default') AND m.source_ref"
+    )
+    legacy = f"{thread}.metadata->'project_ids'"
+    return (
+        f"(NOT EXISTS ({mounts} <> {project}) "
+        f"AND ({thread}.project_id = {project} "
+        f"OR ({thread}.project_id IS NULL "
+        f"AND (EXISTS ({mounts} = {project}) "
+        f"OR CASE WHEN jsonb_typeof({legacy}) = 'array' "
+        f"THEN {legacy} @> to_jsonb({project}::text) "
+        f"AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements_text({legacy}) v "
+        f"WHERE v.value NOT IN ('', {project}::text)) "
+        "ELSE false END))))"
+    )
+
+
 def _completion_control_active_sql(context_expression: str) -> str:
     """SQL predicate for a live or malformed control marker.
 
@@ -41443,6 +41469,7 @@ class PostgresDB:
         status: str | None = None,
         *,
         include_other_users: bool = False,
+        token_project_id: str | None = None,
     ) -> List[Dict[str, Any]]:
         """List SESSION threads with optional filters.
 
@@ -41461,6 +41488,9 @@ class PostgresDB:
 
         A session without an owner (its user was deleted) is one of the
         others: only an admin may open it (``require_thread_owner``).
+
+        ``token_project_id`` is the project the caller's token is restricted
+        to: only sessions the token may open are listed.
         """
         conditions = ["kind = 'session'"]
         params = []
@@ -41480,6 +41510,10 @@ class PostgresDB:
         if status:
             conditions.append(f"status = ${idx}")
             params.append(status)
+            idx += 1
+        if token_project_id:
+            conditions.append(_session_in_project_sql("threads", f"${idx}::uuid"))
+            params.append(token_project_id)
             idx += 1
 
         where = f"WHERE {' AND '.join(conditions)}"

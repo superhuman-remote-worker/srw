@@ -2877,7 +2877,8 @@ async def list_persistent_threads(
     """List the authenticated user's sessions; an admin sees every user's.
 
     Returns every session with its status, config, and activity info: the
-    caller's 50 newest and, for an admin, other users' 50 newest too.
+    caller's 50 newest and, for an admin, other users' 50 newest too. A token
+    restricted to one project lists the caller's sessions of that project.
     Use filters to narrow results.
 
     Args:
