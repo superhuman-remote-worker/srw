@@ -270,6 +270,18 @@ class PodError(Exception):
         return f"{head} ({detail})" if detail else head
 
 
+def _cancel_requested() -> bool:
+    """Whether a ``CancelledError`` in the running task is a cancel of that task.
+
+    Closing an ``aiohttp`` session cancels what its requests wait for (a DNS
+    lookup, a free connection), so a request that is still under way when the
+    session ends raises ``CancelledError`` in a task nobody cancelled.
+    """
+
+    task = asyncio.current_task()
+    return task is not None and task.cancelling() > 0
+
+
 async def _json_body(resp: aiohttp.ClientResponse) -> Dict[str, Any]:
     try:
         body = await resp.json(content_type=None)
@@ -375,6 +387,10 @@ class PodClient:
                 return resp.status, await _json_body(resp)
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
             raise PodError(0, "unreachable", type(exc).__name__) from None
+        except asyncio.CancelledError:
+            if _cancel_requested():
+                raise
+            raise PodError(0, "unreachable", "client closed") from None
 
     async def _control(
         self, suffix: str, body: Optional[Dict[str, Any]] = None
@@ -536,6 +552,13 @@ class PodClient:
                 self.session_id,
                 type(exc).__name__,
             )
+        except asyncio.CancelledError:
+            if _cancel_requested():
+                raise
+            logger.warning(
+                "live session %s: journal write failed: client closed",
+                self.session_id,
+            )
 
     async def close(self) -> None:
         for http in (self._pod_http, self._stream_http, self._journal_http):
@@ -691,6 +714,12 @@ class LiveVoiceDriver:
         return self.running
 
     @property
+    def ended(self) -> bool:
+        """Whether nothing can be said in the session any more."""
+
+        return self.close_reason is not None or self._finished
+
+    @property
     def end_reason(self) -> Optional[str]:
         """Why the session is over for this job; ``None`` for a detach."""
 
@@ -773,17 +802,20 @@ class LiveVoiceDriver:
         question = self.questions.get(delegation_id)
         if question is None:
             return {"result": "unknown_question", "reply_to": delegation_id}
-        if self.close_reason is not None or self._finished:
-            return {
-                "result": "session_ended",
-                "reply_to": delegation_id,
-                "error": "the session has ended; handle it as a follow-up",
-            }
+        session_ended = {
+            "result": "session_ended",
+            "reply_to": delegation_id,
+            "error": "the session has ended; handle it as a follow-up",
+        }
+        if self.ended:
+            return session_ended
         late = question["status"] in ("follow_up",)
         sent = await self._append(
             AppendKind.COMMENTARY, text, delegation_id, journal_kind="answer"
         )
         if not sent:
+            if self.ended:
+                return session_ended
             return {
                 "result": "error",
                 "reply_to": delegation_id,
@@ -858,7 +890,7 @@ class LiveVoiceDriver:
     # -- internals ---------------------------------------------------------
     @property
     def _live(self) -> bool:
-        return self.connected and self.close_reason is None and not self._finished
+        return self.connected and not self.ended
 
     def _spawn(self, coro: Awaitable[Any]) -> None:
         task = asyncio.ensure_future(coro)

@@ -10,11 +10,13 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import socket
 import time
 from pathlib import Path
 from typing import Any, Dict
 from unittest.mock import AsyncMock, MagicMock
 
+import aiohttp
 import pytest
 import pytest_asyncio
 
@@ -522,6 +524,123 @@ class TestLiveSubagent:
         await pod.wait_for(lambda: "transfer" in {r["kind"] for r in pod.job_rows(sid)})
         pod.close(sid)
         await runtime.wait_agent(handle, 10)
+        await runtime.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("is_answer", [True, False])
+    async def test_a_hangup_while_a_message_is_sent_ends_the_session_not_the_job(
+        self, tmp_path, pod, is_answer
+    ):
+        sid = pod.open_session()
+        ctx = parent_with_session(tmp_path, pod, sid)
+        runtime = runtime_for(ctx, ledger=StrictLedger())
+        handle = await start_voice(runtime)
+        await pod.wait_for(lambda: pod.session(sid).attached == 1)
+        pod.say(sid, "caller", "Can someone call me back?")
+        delegation_id = pod.delegate(sid)
+        assert (await runtime.wait_agent(handle, 10))["result"] == "question"
+
+        gate = pod.session(sid).append_gate = asyncio.Event()
+        sending = asyncio.create_task(
+            runtime.message_agent(
+                handle,
+                "Yes, this afternoon.",
+                reply_to=delegation_id if is_answer else None,
+            )
+        )
+        await pod.wait_for(lambda: pod.session(sid).appends_waiting == 1)
+        pod.close(sid)
+        try:
+            sent = await asyncio.wait_for(sending, 10)
+        finally:
+            gate.set()
+
+        assert sent["result"] == "session_ended"
+        assert "follow-up" in sent["error"]
+        assert (await runtime.wait_agent(handle, 10))["result"] == "ready"
+        report = report_of(runtime, handle)
+        assert "[unanswered] Can someone call me back?" in report
+        assert "## Follow-ups to handle now" in report
+        await runtime.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("message", ["answer", "steer", "transfer"])
+    async def test_a_hangup_while_the_pod_is_looked_up_does_not_cancel_the_job(
+        self, tmp_path, pod, monkeypatch, message
+    ):
+        # Closing an aiohttp session cancels the DNS lookup a request waits
+        # for: the request ends in a CancelledError nobody asked for.
+        looking_up = asyncio.Event()
+        hold = False
+
+        async def resolve(_self, host, port=0, family=0):
+            if hold:
+                looking_up.set()
+                await asyncio.Event().wait()
+            return [
+                {
+                    "hostname": host,
+                    "host": "127.0.0.1",
+                    "port": port,
+                    "family": socket.AF_INET,
+                    "proto": 0,
+                    "flags": 0,
+                }
+            ]
+
+        monkeypatch.setattr(aiohttp.DefaultResolver, "resolve", resolve)
+        sid = pod.open_session(transfer_target="tel:+10000000000")
+        ctx = parent_with_session(tmp_path, pod, sid)
+        ctx._live_lease = LiveLease(
+            token=LEASE,
+            connector_id="conn-1",
+            connection_url=pod.url.replace("127.0.0.1", "voice-pod.test"),
+        )
+        runtime = runtime_for(ctx, ledger=StrictLedger())
+        handle = await start_voice(runtime)
+        await pod.wait_for(lambda: pod.session(sid).attached == 1)
+        pod.say(sid, "caller", "Can someone call me back?")
+        delegation_id = pod.delegate(sid)
+        assert (await runtime.wait_agent(handle, 10))["result"] == "question"
+        driver = runtime._background[handle].driver
+        # The idle connection and the cached address have expired.
+        await driver._client._pod_http.close()
+
+        hold = True
+        sending = asyncio.create_task(
+            {
+                "answer": lambda: runtime.message_agent(
+                    handle, "Yes, this afternoon.", reply_to=delegation_id
+                ),
+                "steer": lambda: runtime.message_agent(handle, "Ask for a name."),
+                "transfer": driver.transfer,
+            }[message]()
+        )
+        await asyncio.wait_for(looking_up.wait(), 5)
+        pod.close(sid)
+        sent = await asyncio.wait_for(sending, 10)
+
+        expected = "error" if message == "transfer" else "session_ended"
+        assert sent["result"] == expected
+        await runtime.close()
+
+    @pytest.mark.asyncio
+    async def test_a_cancelled_job_still_cancels_the_message_it_sends(
+        self, tmp_path, pod
+    ):
+        sid = pod.open_session()
+        ctx = parent_with_session(tmp_path, pod, sid)
+        runtime = runtime_for(ctx, ledger=StrictLedger())
+        handle = await start_voice(runtime)
+        await pod.wait_for(lambda: pod.session(sid).attached == 1)
+
+        gate = pod.session(sid).append_gate = asyncio.Event()
+        sending = asyncio.create_task(runtime.message_agent(handle, "Ask for a name."))
+        await pod.wait_for(lambda: pod.session(sid).appends_waiting == 1)
+        sending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(sending, 10)
+        gate.set()
         await runtime.close()
 
     @pytest.mark.asyncio
