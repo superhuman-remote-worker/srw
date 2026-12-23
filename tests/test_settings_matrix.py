@@ -1,5 +1,6 @@
 """Tests for settings matrix: model-family-specific inference defaults."""
 
+import json
 from pathlib import Path
 from unittest.mock import patch
 
@@ -1284,3 +1285,35 @@ class TestExtraBodyPassthrough:
         assert cfg.model == "MiniMax-M3"
         assert cfg.extra_body == {"reasoning_split": True}
         assert not hasattr(cfg, "tactical")
+
+
+def _reasoning_level_enums(node) -> list[list[str]]:
+    if isinstance(node, list):
+        return [enum for item in node for enum in _reasoning_level_enums(item)]
+    if not isinstance(node, dict):
+        return []
+    found = [enum for value in node.values() for enum in _reasoning_level_enums(value)]
+    level = node.get("reasoning_level")
+    if isinstance(level, dict) and "enum" in level:
+        found.append(level["enum"])
+    return found
+
+
+@pytest.mark.parametrize(
+    "schema", ["config/schema.json", "cockpit/src/assets/schema.json"]
+)
+def test_the_schemas_accept_every_effort_level_a_family_offers(schema):
+    root = Path(__file__).resolve().parents[1]
+    enums = _reasoning_level_enums(json.loads((root / schema).read_text()))
+    assert len(enums) == 3
+    assert all(enum == list(loader._EFFORT_LADDER) for enum in enums)
+
+    matrix = yaml.safe_load((root / "config/model_config_matrix.yaml").read_text())
+    offered = {
+        option
+        for family in matrix.values()
+        if isinstance(family, dict)
+        and (family.get("reasoning") or {}).get("method") == "effort_enum"
+        for option in family["reasoning"]["options"]
+    }
+    assert "max" in offered and offered <= set(loader._EFFORT_LADDER)

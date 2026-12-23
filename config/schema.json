@@ -123,7 +123,7 @@
         },
         "reasoning_level": {
           "type": "string",
-          "enum": ["none", "minimal", "low", "medium", "high", "xhigh"],
+          "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
           "default": "high",
           "description": "Reasoning depth for models that support it"
         },
@@ -2371,7 +2371,7 @@
         },
         "reasoning_level": {
           "type": "string",
-          "enum": ["none", "minimal", "low", "medium", "high", "xhigh"],
+          "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
           "default": "high",
           "description": "Reasoning effort level for summarization. Only injected in prompt when reasoning_method is 'prompt'."
         },
@@ -2809,7 +2809,7 @@
         },
         "reasoning_level": {
           "type": "string",
-          "enum": ["none", "minimal", "low", "medium", "high", "xhigh"],
+          "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
           "description": "Reasoning depth override"
         },
         "reasoning_method": {
