@@ -35,7 +35,7 @@ from orchestrator.schemas.thread_transport import (
     ThreadInterruptRequest,
     UnknownToolResultDecisionRequest,
 )
-from orchestrator.security.access import log_security_event
+from orchestrator.security.access import log_security_event, require_personal_scope
 from orchestrator.services import pinned_forwarding
 from orchestrator.services.stateless_input_admission import (
     StatelessInputDependencies,
@@ -134,6 +134,11 @@ async def thread_input(
     # re-loads the thread and re-applies the same checks).
     lane_thread = await pinned_forwarding.load_thread_for_owner(
         thread_id, user, store=store
+    )
+    # A session is personal: a token restricted to one project can't write
+    # into it, as ``require_thread_owner`` decides for every other route here.
+    await require_personal_scope(
+        request, store, user, resource_type="thread", resource_id=thread_id
     )
     if lane_thread.get("execution_lane") == LANE_STATELESS:
         if not body.content or not isinstance(body.content, str):
