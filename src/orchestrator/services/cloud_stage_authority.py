@@ -377,7 +377,7 @@ def _broadcast_cloud_stage_result(result: Mapping[str, Any] | None) -> None:
     if user_id:
         from orchestrator.services.notification_feed import notification_feed
 
-        notification_feed.broadcast(user_id, "cloud.diff_staged", result["event"])
+        notification_feed.publish_cloud_diff_staged(user_id, result["event"])
 
 
 __all__ = [

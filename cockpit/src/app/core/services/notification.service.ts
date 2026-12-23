@@ -60,8 +60,9 @@ export interface CloudDiffStagedEvent {
     thread_id: string;
     session_runtime_generation: string;
     staged_epoch: number;
-    file_count: number;
-    counts: { added: number; modified: number; deleted: number };
+    /** Absent when the event came through another orchestrator replica. */
+    file_count?: number;
+    counts?: { added: number; modified: number; deleted: number };
     mount_id: string;
 }
 

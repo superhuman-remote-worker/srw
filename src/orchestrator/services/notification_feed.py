@@ -152,6 +152,43 @@ class NotificationFeedService:
         }
         if extra.get("backend") == "vm":
             event["backend"] = "vm"
+        self._queue_wire_event(event)
+
+    def publish_cloud_diff_staged(self, user_id: str, data: dict[str, Any]) -> None:
+        """Deliver locally now; tell the other replicas which summary to re-read.
+
+        The counts stay local: the Cockpit takes this event as a wake-up only
+        and reads the staged summary itself.
+        """
+        self.broadcast(user_id, "cloud.diff_staged", data)
+        owner = _uuid(user_id)
+        thread = _uuid(data.get("thread_id"))
+        generation = _uuid(data.get("session_runtime_generation"))
+        mount = _uuid(data.get("mount_id"))
+        epoch = data.get("staged_epoch")
+        if not (
+            self._bridge_running
+            and owner
+            and thread
+            and generation
+            and mount
+            and type(epoch) is int
+        ):
+            return
+        self._queue_wire_event(
+            {
+                "v": 1,
+                "origin": self._origin,
+                "kind": "cloud_diff_staged",
+                "user_id": owner,
+                "thread_id": thread,
+                "session_runtime_generation": generation,
+                "staged_epoch": epoch,
+                "mount_id": mount,
+            }
+        )
+
+    def _queue_wire_event(self, event: dict[str, Any]) -> None:
         payload = json.dumps(event, separators=(",", ":"))
         try:
             self._outbound.put_nowait(payload)
@@ -180,6 +217,9 @@ class NotificationFeedService:
         if event.get("kind") == "resync":
             self._close_sse_streams()
             return
+        if event.get("kind") == "cloud_diff_staged":
+            self._receive_cloud_diff_staged(event)
+            return
         if event.get("kind") != "lifecycle":
             return
         if "backend" in event and event["backend"] != "vm":
@@ -204,6 +244,25 @@ class NotificationFeedService:
         if event.get("backend") == "vm":
             data["backend"] = "vm"
         self.broadcast(owner, "session.lifecycle", data)
+
+    def _receive_cloud_diff_staged(self, event: dict[str, Any]) -> None:
+        owner = _uuid(event.get("user_id"))
+        thread = _uuid(event.get("thread_id"))
+        generation = _uuid(event.get("session_runtime_generation"))
+        mount = _uuid(event.get("mount_id"))
+        epoch = event.get("staged_epoch")
+        if not (owner and thread and generation and mount and type(epoch) is int):
+            return
+        self.broadcast(
+            owner,
+            "cloud.diff_staged",
+            {
+                "thread_id": thread,
+                "session_runtime_generation": generation,
+                "staged_epoch": epoch,
+                "mount_id": mount,
+            },
+        )
 
     async def _publish_lifecycle(self, db: Any, shutdown: asyncio.Event) -> None:
         pending: str | None = None

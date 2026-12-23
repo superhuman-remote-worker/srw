@@ -918,7 +918,7 @@ class TestBroadcastCloudStageResult:
             }
         )
 
-        feed.broadcast.assert_not_called()
+        feed.publish_cloud_diff_staged.assert_not_called()
 
     def test_a_settled_publication_reaches_the_owner_feed(self, monkeypatch):
         feed = MagicMock()
@@ -930,8 +930,8 @@ class TestBroadcastCloudStageResult:
             {"event": {"thread_id": THREAD}, "publication": {"user_id": USER}}
         )
 
-        feed.broadcast.assert_called_once_with(
-            USER, "cloud.diff_staged", {"thread_id": THREAD}
+        feed.publish_cloud_diff_staged.assert_called_once_with(
+            USER, {"thread_id": THREAD}
         )
 
     @pytest.mark.parametrize(
@@ -946,7 +946,7 @@ class TestBroadcastCloudStageResult:
 
         cloud_stage_authority._broadcast_cloud_stage_result(result)
 
-        feed.broadcast.assert_not_called()
+        feed.publish_cloud_diff_staged.assert_not_called()
 
     def test_a_publication_without_a_user_is_dropped(self, monkeypatch):
         feed = MagicMock()
@@ -958,7 +958,7 @@ class TestBroadcastCloudStageResult:
             {"event": {"thread_id": THREAD}, "publication": {}}
         )
 
-        feed.broadcast.assert_not_called()
+        feed.publish_cloud_diff_staged.assert_not_called()
 
 
 # =============================================================================
