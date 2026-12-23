@@ -43,6 +43,7 @@ const USER_ID = '55555555-5555-4555-8555-555555555555';
 const OTHER_USER_ID = '66666666-6666-4666-8666-666666666666';
 const DEFAULT_PROJECT_ID = '22222222-2222-4222-8222-000000000005'; // "Ada's Project" in the fixture
 const VIEWER_PROJECT_ID = '22222222-2222-4222-8222-000000000002'; // "Research": the caller only views it
+const LONG_NAME_PROJECT_ID = '22222222-2222-4222-8222-000000000001'; // "Platform"
 const NEW_THREAD_ID = '77777777-7777-4777-8777-777777777777';
 
 const MIME_TYPES = new Map([
@@ -74,8 +75,15 @@ if (!existsSync(resolve(DIST_ROOT, 'index.html'))) {
  * @property {Record<string, unknown>} preferences  the body of GET /api/settings/preferences
  * @property {'ok'|'refuse'} create                  POST /api/persistent/threads
  * @property {'ok'|'refuse'} defaults                POST /api/persistent/threads/preview
+ * @property {object[]} threads                      GET /api/persistent/threads
+ * @property {string} cloud                          the state of GET /api/me/cloud-root
+ * @property {string} [projectName]                  "Platform"'s name, for a long one
  */
-const DEFAULT_SCENARIO = {legion: 'fixture', preferences: {}, create: 'ok', defaults: 'ok'};
+// The line above the input at its fullest: a Container because of the Expert's
+// shell, and the offer to connect a cloud nobody connected yet.
+const DEFAULT_SCENARIO = {
+  legion: 'fixture', preferences: {}, create: 'ok', defaults: 'ok', threads: [], cloud: 'not_connected',
+};
 
 let state = freshState();
 
@@ -252,7 +260,14 @@ async function answerApi(req, res, method, pathname, query) {
     return true;
   }
   if (pathname === '/api/persistent/threads' && method === 'GET') {
-    return json(res, 200, {threads: []});
+    return json(res, 200, {threads: state.scenario.threads});
+  }
+  if (pathname === '/api/me/cloud-root' && method === 'GET') {
+    return json(res, 200, {
+      supported: true, reason: null, state: state.scenario.cloud, connector_id: null, name: 'My cloud',
+      account_id: null, granted_at: null, client_name: null, revoked_at: null, revoked_reason: null,
+      failure: null, connecting: null,
+    });
   }
   if (pathname === '/api/projects' && method === 'GET') {
     return json(res, 200, projects());
@@ -266,7 +281,9 @@ async function answerApi(req, res, method, pathname, query) {
     }
     return json(res, 200, {
       project_ids: body.project_ids ?? [],
-      workspace_backend: 'virtual',
+      workspace_backend: 'sandbox',
+      workspace_sources: {tier: 'expert_shell', template: 'builtin'},
+      workspace_template_name: 'container-full',
       datasource_ids: [],
     });
   }
@@ -625,7 +642,7 @@ function projects() {
     .filter((c) => c.project_id !== null)
     .map((c) => ({
       id: c.project_id,
-      name: c.project_name,
+      name: c.project_id === LONG_NAME_PROJECT_ID && state.scenario.projectName ? state.scenario.projectName : c.project_name,
       status: 'active',
       is_default: c.project_id === DEFAULT_PROJECT_ID,
       created_at: now,

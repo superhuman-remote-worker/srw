@@ -91,6 +91,7 @@ import {CitationsPanelComponent} from './citations-panel/citations-panel.compone
 import {CloudReviewDialogComponent} from '../job-diff-review/cloud-review-dialog.component';
 import {CloudReviewBannerComponent} from './cloud-review-banner/cloud-review-banner.component';
 import {CloudFoldersNoticeComponent} from './cloud-folders-notice/cloud-folders-notice.component';
+import {DraftTargetComponent} from './draft-target/draft-target.component';
 import {McpQuestionCardComponent} from './mcp-question-card/mcp-question-card.component';
 import {SshConnectPanelComponent} from './ssh-connect-panel/ssh-connect-panel.component';
 import {ChatEmptyStateComponent, type DisplayedSuggestion} from './chat-empty-state/chat-empty-state.component';
@@ -1193,6 +1194,7 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
         CloudReviewDialogComponent,
         CloudReviewBannerComponent,
     CloudFoldersNoticeComponent,
+        DraftTargetComponent,
         McpQuestionCardComponent,
         SshConnectPanelComponent,
         ChatEmptyStateComponent,
@@ -2503,6 +2505,9 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
            This block used to be removed entirely on 'ended', which stranded a
            half-typed message as unreadable, uneditable state. -->
       <div class="composer-wrap">
+        @if (chat.isDraftSession()) {
+          <app-draft-target />
+        }
         <app-session-followups (reviewDraft)="restoreFollowUp($event)" (edit)="editFollowUp($event)"
                                [editingId]="editing()?.id" [editDisabled]="!!recall() || voiceStripShown() || !canCompose()" />
         <div class="turn-strip" [class.has-turn]="showStop()">
@@ -4744,7 +4749,9 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
             this.settingsRequested.emit(undefined);
         } else if (action === 'advanced') {
             saveDraft(this.composerDraftSlot(), this.inputText);
-            void this.router.navigate(['/sessions/new']);
+            // The form opens in the project this chat shows.
+            const project = this.chat.draftProjectId();
+            void this.router.navigate(['/sessions/new'], project ? {queryParams: {project}} : undefined);
         }
     }
 

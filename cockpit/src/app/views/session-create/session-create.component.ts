@@ -7,9 +7,10 @@ import {Component, computed, effect, inject, Injector, OnInit, signal, untracked
 import {ActivatedRoute, Router} from '@angular/router';
 import {HttpClient, HttpContext, HttpParams} from '@angular/common/http';
 import {VIEW_AS_OVERRIDE} from '../../core/interceptors/view-as.interceptor';
-import {pickOwnDefaultProject} from '../../core/util/own-default-project';
-import {firstValueFrom} from 'rxjs';
+import {pickNewWorkProject} from '../../core/util/new-work-project';
+import {firstValueFrom, forkJoin} from 'rxjs';
 import {environment} from '../../core/environment';
+import {SessionListService} from '../../core/services/session-list.service';
 import {UserService} from '../../core/services/user.service';
 import {AgentSettingsComponent} from '../../views/agent-settings/agent-settings.component';
 import {ExpertPickerComponent} from '../../views/agent-settings/expert-picker.component';
@@ -28,7 +29,7 @@ import {AppInputComponent} from '../../ui/input';
 import {AppChipComponent} from '../../ui/chip';
 import {AppIconComponent} from '../../ui/icon';
 import {AppFormFieldComponent} from '../../ui/form-field';
-import {EffectiveModels, EligibleDatasource, Expert, ExpertDefaultsResponse, ExpertTemplateSource, NetworkTier, ProjectMemberRole} from '../../core/models/api.model';
+import {EffectiveModels, EligibleDatasource, Expert, ExpertDefaultsResponse, ExpertTemplateSource, NetworkTier, ProjectMemberRole, Thread} from '../../core/models/api.model';
 
 interface Project {
   id: string;
@@ -415,6 +416,7 @@ export class SessionCreateComponent implements OnInit {
   // being null there is equivalent to "no `from` param".
   private readonly route = inject(ActivatedRoute, {optional: true});
   private readonly userService = inject(UserService);
+  private readonly sessions = inject(SessionListService);
   private readonly modelService = inject(ModelService);
   private readonly errorMessages = inject(ErrorMessageService);
   private readonly api = inject(ApiService);
@@ -548,6 +550,8 @@ export class SessionCreateComponent implements OnInit {
   private threadPrefill: SessionCreatePrefill | null | undefined = undefined;
   private projectSelectionTouched = false;
   private projectsLoaded = false;
+  /** The user's own sessions, read with the projects: the last one's project is the default. */
+  private recentSessions: Thread[] = [];
   private modelPrefillApplied = false;
   private readonly prefillThreadDatasourceIds = signal<string[] | null>(null);
   /** Null keeps the connector picker's normal server-default behavior; a
@@ -655,11 +659,15 @@ export class SessionCreateComponent implements OnInit {
    *  source thread was on is the one exception — see
    *  `resolveArchivedPrefillProjects`. */
   private loadProjects(userId: string): void {
-    this.http.get<Project[]>(`${environment.apiUrl}/projects?user_id=${userId}&status=active`, {
-      context: new HttpContext().set(VIEW_AS_OVERRIDE, 'mine'),
-    }).subscribe({
-      next: (projects) => {
+    forkJoin([
+      this.http.get<Project[]>(`${environment.apiUrl}/projects?user_id=${userId}&status=active`, {
+        context: new HttpContext().set(VIEW_AS_OVERRIDE, 'mine'),
+      }),
+      this.sessions.readOwn(),
+    ]).subscribe({
+      next: ([projects, sessions]) => {
         this.projects.set(projects);
+        this.recentSessions = sessions;
         this.projectsLoaded = true;
         this.applyProjectPrefillOrDefault();
         this.loadEffectiveDefault();
@@ -700,13 +708,19 @@ export class SessionCreateComponent implements OnInit {
           this.loadToolPreview();
         }
         // A project the source thread had but this account can't see any more is dropped, not
-        // replaced by the personal project, as before. A merely archived one is kept.
+        // replaced by the default one, as before. A merely archived one is kept.
         this.resolveArchivedPrefillProjects(survivors.length ? [] : [wanted]);
         return;
       }
-      // The source thread had no project at all: fall through to the personal project.
+      // The source thread had no project at all: fall through to the default.
     }
-    const defaultProject = pickOwnDefaultProject(projects, this.userService.currentUser()?.default_project_id);
+    // As New chat: the project the page names (its Settings button passes the
+    // one it shows), else where the user last worked.
+    const user = this.userService.currentUser();
+    const defaultProject = pickNewWorkProject(projects, {
+      named: this.route?.snapshot.queryParamMap.get('project'),
+      sessions: this.recentSessions, userId: user?.id, ownDefaultProjectId: user?.default_project_id,
+    });
     if (defaultProject) {
       this.selectedProjectIds.set(new Set([defaultProject.id]));
       // Refresh eligible datasources now that a project is selected.

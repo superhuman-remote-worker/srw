@@ -26,10 +26,13 @@ import {
 function createFixture(options: {
   draft?: boolean;
   threadId?: string;
+  /** The URL's `?project=`. */
+  project?: string;
   thread?: Record<string, unknown>;
 } = {}): {
   component: ChatPageComponent;
   params: BehaviorSubject<ReturnType<typeof convertToParamMap>>;
+  queryParams: BehaviorSubject<ReturnType<typeof convertToParamMap>>;
   chat: {
     threadId: ReturnType<typeof signal<string | null>>;
     isConnected: ReturnType<typeof signal<boolean>>;
@@ -65,6 +68,7 @@ function createFixture(options: {
   const params = new BehaviorSubject(
     convertToParamMap(options.threadId ? {threadId: options.threadId} : {}),
   );
+  const queryParams = new BehaviorSubject(convertToParamMap(options.project ? {project: options.project} : {}));
   const chat = {
     threadId: signal<string | null>(null),
     deletedThreadId: signal<string | null>(null),
@@ -123,6 +127,7 @@ function createFixture(options: {
         useValue: {
           snapshot: {data: {draft: options.draft === true}},
           paramMap: params.asObservable(),
+          queryParamMap: queryParams.asObservable(),
         },
       },
       {provide: Router, useValue: router},
@@ -145,6 +150,7 @@ function createFixture(options: {
   return {
     component: TestBed.inject(ChatPageComponent),
     params,
+    queryParams,
     chat,
     canvas,
     viewport,
@@ -270,10 +276,23 @@ describe('ChatPageComponent Canvas route selection', () => {
     expect(canvas.selectThread).toHaveBeenCalledOnce();
     expect(canvas.selectThread).toHaveBeenCalledWith(null);
     expect(chat.enterDraftSession).toHaveBeenCalledOnce();
+    expect(chat.enterDraftSession).toHaveBeenCalledWith(null);
     expect(chat.connect).not.toHaveBeenCalled();
 
     params.next(convertToParamMap({threadId: 'ignored-on-draft-route'}));
     expect(canvas.selectThread).toHaveBeenCalledOnce();
+  });
+
+  it('opens a new chat in the project the URL names, again when it changes', () => {
+    const {component, queryParams, chat} = createFixture({draft: true, project: 'p-hotel'});
+    component.ngOnInit();
+    expect(chat.enterDraftSession.mock.calls).toEqual([['p-hotel']]);
+
+    // New chat in the rail, from this very page: the same component, no project.
+    queryParams.next(convertToParamMap({}));
+    // Any other parameter leaves the draft alone.
+    queryParams.next(convertToParamMap({utm: 'x'}));
+    expect(chat.enterDraftSession.mock.calls).toEqual([['p-hotel'], [null]]);
   });
 
   it('does not reconnect a ready session whose EventSource has not opened yet', () => {

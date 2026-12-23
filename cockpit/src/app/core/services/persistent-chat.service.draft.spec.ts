@@ -51,6 +51,8 @@ const isInput = (url: unknown) => String(url).endsWith('/input');
 
 function createService(opts: {
     projects?: any[];
+    /** The user's own sessions; 'fail' refuses the read. */
+    sessions?: any[] | 'fail';
     datasourceIds?: string[];
     createFails?: boolean;
     createError?: unknown;
@@ -62,6 +64,11 @@ function createService(opts: {
     const mockHttp: any = {
         get: vi.fn().mockImplementation((url: string) => {
             if (url.includes('/projects')) return of(opts.projects ?? []);
+            if (url.endsWith('/persistent/threads') && opts.sessions) {
+                return opts.sessions === 'fail'
+                    ? throwError(() => new Error('threads unavailable'))
+                    : of({threads: opts.sessions});
+            }
             if (url.endsWith('/state')) return of({
                 thread_id: 't-new', snapshot_source: 'durable_journal',
                 event_cursor: {epoch: 1, seq: 0}, replay_cursor: {epoch: 1, seq: 0},
@@ -101,6 +108,9 @@ function createService(opts: {
         getNewestCachedCreatedAt: vi.fn().mockResolvedValue(null),
         upsertThreadMessages: vi.fn().mockResolvedValue(undefined),
         clearThreadMessages: vi.fn().mockResolvedValue(undefined),
+        getSubmissions: vi.fn().mockResolvedValue(undefined),
+        saveSubmissions: vi.fn().mockResolvedValue(undefined),
+        clearSubmissions: vi.fn().mockResolvedValue(undefined),
     };
     const mockToast: any = {
         show: vi.fn(), info: vi.fn(), success: vi.fn(), warning: vi.fn(), danger: vi.fn(),
@@ -217,7 +227,7 @@ describe('PersistentChatService — instant-landing draft sessions', () => {
 
     it('first send creates the thread with a minimal body and carries the message', async () => {
         const ctx = createService({
-            projects: [{id: 'p-def', is_default: true, user_role: 'owner'}, {id: 'p2'}],
+            projects: [{id: 'p-def', is_default: true, user_role: 'owner'}, {id: 'p2'}, {id: 'p3'}],
             datasourceIds: ['compatible-auto'],
         });
         ctx.service.enterDraftSession();
@@ -364,7 +374,7 @@ describe('PersistentChatService — instant-landing draft sessions', () => {
     });
 
     it('omits project_ids when there is no default project', async () => {
-        const ctx = createService({projects: [{id: 'p2'}]});
+        const ctx = createService({projects: [{id: 'p2'}, {id: 'p3'}]});
         ctx.service.enterDraftSession();
         await flushTick();
 
@@ -703,6 +713,88 @@ describe('PersistentChatService — instant-landing draft sessions', () => {
         await flushTick();
         expect(createPosts(ctx)).toHaveLength(1);
         expect(ctx.service.isVmSession()).toBe(true);
+    });
+
+    describe('the project a draft opens in', () => {
+        const personal = {id: 'p-mine', name: "Me's Project", is_default: true, user_role: 'owner', status: 'active'};
+        const hotel = {id: 'p-hotel', name: 'Hotel Lindenhafen', is_default: false, user_role: 'editor', status: 'active'};
+        const lab = {id: 'p-lab', name: 'Lab', is_default: false, user_role: 'owner', status: 'active'};
+        const inHotel = {id: 't1', user_id: 'u1', project_id: 'p-hotel', last_activity: '2026-12-02T10:00:00Z'};
+
+        async function enter(opts: Parameters<typeof createService>[0], named?: string) {
+            const ctx = createService(opts);
+            TestBed.inject(UserService).currentUser.set({
+                id: 'u1', display_name: 'Me', avatar_color: 'x', default_project_id: 'p-mine',
+            });
+            ctx.service.enterDraftSession(named);
+            await flushTick();
+            return ctx;
+        }
+        const previews = (ctx: ReturnType<typeof createService>) =>
+            ctx.mockHttp.post.mock.calls.filter((c: any) => String(c[0]).endsWith('/preview')).map((c: any) => c[1]);
+
+        it('is the one the user last had a Session in, and the thread is created there', async () => {
+            const ctx = await enter({projects: [personal, hotel, lab], sessions: [inHotel]});
+            expect(ctx.service.draftProjectId()).toBe('p-hotel');
+            expect(ctx.service.draftProjects().map((p) => p.id)).toEqual(['p-mine', 'p-hotel', 'p-lab']);
+
+            await ctx.service.sendMessage('hello');
+            await flushTick();
+            expect(createPosts(ctx)[0][1]).toMatchObject({project_ids: ['p-hotel']});
+        });
+
+        it('reads the sessions self-scoped, so an administrator gets their own', async () => {
+            const ctx = await enter({projects: [personal], sessions: []});
+            const read = ctx.mockHttp.get.mock.calls.find((c: any) => String(c[0]).endsWith('/persistent/threads'));
+            expect(read[1].context.get(VIEW_AS_OVERRIDE)).toBe('mine');
+        });
+
+        it('is the project the page names, before the last one', async () => {
+            const ctx = await enter({projects: [personal, hotel, lab], sessions: [inHotel]}, 'p-lab');
+            expect(ctx.service.draftProjectId()).toBe('p-lab');
+        });
+
+        it('is the last one when the page names one the user cannot use', async () => {
+            const ctx = await enter({projects: [personal, hotel, lab], sessions: [inHotel]}, 'p-archived');
+            expect(ctx.service.draftProjectId()).toBe('p-hotel');
+            expect(ctx.service.draftDefaultsError()).toBe(false);
+        });
+
+        it('still opens when the sessions cannot be read', async () => {
+            const ctx = await enter({projects: [personal, hotel, lab], sessions: 'fail'});
+            expect(ctx.service.draftProjectId()).toBe('p-mine');
+            expect(ctx.service.draftDefaultsError()).toBe(false);
+        });
+
+        it('follows the choice on the landing, and a later retry keeps it', async () => {
+            const ctx = await enter({projects: [personal, hotel, lab], sessions: [inHotel]});
+            ctx.service.setDraftWorkspaceChoice({
+                kind: 'ref', ref: {name: 'big', scope: {kind: 'Project', name: 'p-hotel'}}, backend: 'sandbox', label: 'big',
+            });
+            await flushTick();
+
+            ctx.service.setDraftProject('p-lab');
+            expect(ctx.service.draftProjectId()).toBe('p-lab');
+            await flushTick();
+            // The other project's own template does not come along.
+            expect(ctx.service.draftWorkspaceChoice()).toEqual({kind: 'default'});
+            expect(previews(ctx).at(-1)).toEqual({project_ids: ['p-lab'], use_datasource_defaults: true});
+
+            await ctx.service.retryDraftDefaults();
+            expect(ctx.service.draftProjectId()).toBe('p-lab');
+            await ctx.service.sendMessage('hello');
+            await flushTick();
+            expect(createPosts(ctx)[0][1]).toMatchObject({project_ids: ['p-lab']});
+        });
+
+        it('starts over on the next landing', async () => {
+            const ctx = await enter({projects: [personal, hotel, lab], sessions: [inHotel]});
+            ctx.service.setDraftProject('p-lab');
+            await flushTick();
+            ctx.service.enterDraftSession();
+            await flushTick();
+            expect(ctx.service.draftProjectId()).toBe('p-hotel');
+        });
     });
 
     describe('network', () => {

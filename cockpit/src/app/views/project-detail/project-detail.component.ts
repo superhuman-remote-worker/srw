@@ -197,6 +197,13 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
               </app-badge>
             </div>
           </div>
+          <!-- On every tab: a chat about this project starts in it. An
+               archived project takes no new session. -->
+          @if (!isArchived()) {
+            <app-button variant="secondary" size="sm" data-testid="project-new-chat" (clicked)="startChatInProject()">
+              {{ 'nav.newChat' | transloco }}
+            </app-button>
+          }
         </div>
 
         @if (renameError(); as message) {
@@ -4041,6 +4048,10 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
     this.api.deleteProject(this.projectId).subscribe((res) => {
       if (res) this.router.navigate(['/projects']);
     });
+  }
+
+  startChatInProject(): void {
+    this.router.navigate(['/'], { queryParams: { project: this.projectId } });
   }
 
   createJobInProject(): void {

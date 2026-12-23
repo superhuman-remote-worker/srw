@@ -31,9 +31,18 @@ which stages the agent's changes to it for review; the level is chosen at
 creation. Use the focused protected-cloud guide before relying on it.
 
 A new chat (**New chat** in the rail) starts a session too: type and send,
-and the session starts with the defaults. **Settings** in a new chat's header
-opens the same **New Session** form and carries the typed text into the
-session it creates.
+and the session starts with the defaults. The line above the message box names
+the project and the workspace the session will use; both can be changed there.
+The project is the one on screen when the chat was opened from a project (its
+**New chat** button, or **New chat** in the rail while its page is open),
+otherwise the project of the user's last session, otherwise their only project
+besides the personal one, otherwise the personal project. **New Session** and
+**New Job** start with the same project. A Container named with "because this
+Expert uses a shell" means the default would have been Virtual, but the
+expert runs commands, which Virtual cannot. If the user has never connected
+their cloud, the line also offers to connect it; until then new sessions start
+without it. **Settings** in a new chat's header opens the same **New Session**
+form and carries the typed text into the session it creates.
 
 ## What the session agent can do
 

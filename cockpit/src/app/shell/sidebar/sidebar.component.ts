@@ -122,8 +122,9 @@ function pathOf(url: string): string {
           @default {
             <div class="rail-primary">
               <!-- Always the draft landing, never a thread — see the April
-                   2026 hijack regression in coding_agent_ui_assessment.md §3. -->
-              <a class="rail-nav" routerLink="/" routerLinkActive="active"
+                   2026 hijack regression in coding_agent_ui_assessment.md §3.
+                   From a project's page, a new chat in that project. -->
+              <a class="rail-nav" routerLink="/" [queryParams]="newChatParams()" routerLinkActive="active"
                  [routerLinkActiveOptions]="exactPath">
                 <app-icon size="md">edit_square</app-icon>
                 <span class="rail-nav-label">{{ 'nav.newChat' | transloco }}</span>
@@ -776,6 +777,12 @@ export class SidebarComponent {
   );
 
   private readonly currentPath = computed(() => pathOf(this.currentUrl()));
+
+  /** The project whose page is open, for New chat; null anywhere else. */
+  readonly newChatParams = computed(() => {
+    const project = /^\/projects\/([^/]+)/.exec(this.currentPath())?.[1];
+    return project ? {project: decodeURIComponent(project)} : null;
+  });
 
   readonly railView = computed(() => railViewFor(this.currentPath(), this.viewport.isMobile()));
 

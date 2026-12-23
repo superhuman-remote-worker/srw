@@ -298,7 +298,11 @@ async def create_job(
             instead of retrying the same override.
         context: Additional context dictionary
         project_id: Project UUID to file the job under. Omit to use the
-            caller's own project lineage. Membership is validated
+            caller's own project lineage. Pass it when the work belongs to
+            another project than yours, for example because it is about that
+            project's files or follows up on one of its jobs: a job sees the
+            files, connectors and knowledge of the project it is filed under,
+            and of no other. Membership is validated
             server-side, so only projects the caller can access are accepted.
         priority: Dispatch priority from 0 (low) to 10 (high), default 5
         required_deliverables: Immutable deliverable contract — workspace-

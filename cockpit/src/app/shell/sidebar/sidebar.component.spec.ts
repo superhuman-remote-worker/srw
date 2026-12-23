@@ -134,6 +134,17 @@ describe('SidebarComponent rail view', () => {
     expect(railViewFor('/settings/general', true)).toBe('settings');
   });
 
+  it('opens New chat in the project whose page is on screen, and nowhere else', () => {
+    const {component, router} = create({url: '/projects/p-1?tab=jobs'});
+    expect(component.newChatParams()).toEqual({project: 'p-1'});
+    navigate(router, '/projects/p-2/officer/conference');
+    expect(component.newChatParams()).toEqual({project: 'p-2'});
+    for (const url of ['/projects', '/', '/?project=p-1', '/jobs']) {
+      navigate(router, url);
+      expect(component.newChatParams()).toBeNull();
+    }
+  });
+
   it('matches whole path segments, not bare prefixes', () => {
     expect(railViewFor('/settingsfoo')).toBe('main');
     expect(railViewFor('/administrator')).toBe('main');

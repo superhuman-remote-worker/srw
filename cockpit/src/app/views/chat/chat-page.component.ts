@@ -700,7 +700,13 @@ export class ChatPageComponent implements OnInit, OnDestroy {
     ngOnInit(): void {
         if (this.isDraftRoute) {
             this.canvas.selectThread(null);
-            this.chat.enterDraftSession();
+            // `/` and `/?project=<id>` are one route, so the component stays
+            // when only the project changes: each opens its own new chat.
+            this.route.queryParamMap.pipe(
+                map(params => params.get('project')),
+                distinctUntilChanged(),
+                takeUntilDestroyed(this.destroyRef),
+            ).subscribe(projectId => this.chat.enterDraftSession(projectId));
             return;
         }
 

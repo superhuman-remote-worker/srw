@@ -7,14 +7,15 @@ import {workspaceCreationFields, workspacePreviewConfig} from "../agent-settings
 import {AfterViewInit, Component, computed, effect, ElementRef, inject, Injector, linkedSignal, OnInit, signal, untracked, ViewChild} from '@angular/core';
 import {ActivatedRoute, Router} from '@angular/router';
 import {ApiService} from '../../core/services/api.service';
-import {pickOwnDefaultProject} from '../../core/util/own-default-project';
+import {pickNewWorkProject} from '../../core/util/new-work-project';
 import type {SessionToolGroupsResponse} from '../../core/services/api.service';
 import {CapabilitiesService} from '../../core/services/capabilities.service';
 import {FileHandlingService} from '../../core/services/file-handling.service';
 import {JobArtifactService} from '../../core/services/job-artifact.service';
+import {SessionListService} from '../../core/services/session-list.service';
 import {UserService} from '../../core/services/user.service';
 import {ErrorMessageService} from '../../core/services/error-message.service';
-import {EffectiveModels, EligibleDatasource, Expert, ExpertDefaultsResponse, ExpertDetail, ExpertTemplateSource, JobCreateRequest, NetworkTier, Project} from '../../core/models/api.model';
+import {EffectiveModels, EligibleDatasource, Expert, ExpertDefaultsResponse, ExpertDetail, ExpertTemplateSource, JobCreateRequest, NetworkTier, Project, Thread} from '../../core/models/api.model';
 import {FilePreview, UploadStatus} from '../../core/models/file.model';
 import {hasGrant} from '../agent-settings/capability-gates';
 import {AgentSettingsComponent} from '../agent-settings/agent-settings.component';
@@ -27,6 +28,7 @@ import {TranslocoPipe} from '@jsverse/transloco';
 import {AppButtonComponent} from '../../ui/button';
 import {AppIconButtonComponent} from '../../ui/icon-button';
 import {AppIconComponent} from '../../ui/icon';
+import {forkJoin} from 'rxjs';
 import {ViewportService} from '../../core/services/viewport.service';
 
 /**
@@ -1167,6 +1169,9 @@ export class JobCreateComponent implements OnInit, AfterViewInit {
   private readonly route = inject(ActivatedRoute);
   private readonly router = inject(Router);
   private readonly userService = inject(UserService);
+  private readonly sessions = inject(SessionListService);
+  /** The user's own sessions, read with the projects: the last one's project is the default. */
+  private recentSessions: Thread[] = [];
   private readonly errors = inject(ErrorMessageService);
   private readonly modelService = inject(ModelService);
   readonly fileService = inject(FileHandlingService);
@@ -1632,9 +1637,13 @@ export class JobCreateComponent implements OnInit, AfterViewInit {
    *  so listing it is offering a guaranteed 409. The one exception is a project
    *  named explicitly by `?project=` — see `resolveDeepLinkedProject`. */
   private loadProjects(userId: string): void {
-    this.api.getProjects(userId, ['active'], { selfScoped: true }).subscribe({
-      next: (projects) => {
+    forkJoin([
+      this.api.getProjects(userId, ['active'], { selfScoped: true }),
+      this.sessions.readOwn(),
+    ]).subscribe({
+      next: ([projects, sessions]) => {
         this.projects.set(projects);
+        this.recentSessions = sessions;
         const qp = this.route.snapshot.queryParamMap.get('project');
         if (qp && projects.some((p) => p.id === qp)) {
           this.selectedProjectId.set(qp);
@@ -1678,11 +1687,15 @@ export class JobCreateComponent implements OnInit, AfterViewInit {
     });
   }
 
-  /** Never lands on an archived project by accident: one is only ever in this
-   *  list because the user named it explicitly. */
+  /** The project New chat would open in. Never lands on an archived one by
+   *  accident: one is only ever in this list because the user named it
+   *  explicitly. */
   private selectDefaultProject(projects: Project[]): void {
     const selectable = projects.filter((p) => p.status !== 'archived');
-    const defaultProject = pickOwnDefaultProject(selectable, this.userService.currentUser()?.default_project_id);
+    const user = this.userService.currentUser();
+    const defaultProject = pickNewWorkProject(selectable, {
+      sessions: this.recentSessions, userId: user?.id, ownDefaultProjectId: user?.default_project_id,
+    });
     this.selectedProjectId.set(defaultProject?.id ?? selectable[0]?.id ?? null);
   }
 

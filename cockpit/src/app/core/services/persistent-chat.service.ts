@@ -11,7 +11,7 @@ import {
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { HttpClient, HttpContext } from '@angular/common/http';
 import { VIEW_AS_OVERRIDE } from '../interceptors/view-as.interceptor';
-import { pickOwnDefaultProject } from '../util/own-default-project';
+import { pickNewWorkProject } from '../util/new-work-project';
 import { filter, firstValueFrom, map, Observable, Subscription, tap, timeout } from 'rxjs';
 import { environment } from '../environment';
 import { newRequestId } from '../util/request-id';
@@ -67,6 +67,7 @@ import { projectSubmissions, restoredPrompt } from './submission-history';
 import type { FollowUpAction, SessionSubmission, SubmissionIntent } from '../models/session-submission.model';
 import { IndexedDbService } from './indexed-db.service';
 import { NotificationService } from './notification.service';
+import { SessionListService } from './session-list.service';
 import { classifySseProbeFailure, sseRetryDelayMs } from './sse-recovery';
 import { classifyResumeError, ConfigDriftItem } from './resume-error';
 import { reduce, ReducerAction } from './turn-reducer';
@@ -864,6 +865,7 @@ export class PersistentChatService {
   private readonly canvas = inject(CanvasService);
   private readonly capabilities = inject(CapabilitiesService);
   private readonly userService = inject(UserService);
+  private readonly sessions = inject(SessionListService);
   /** Uploads started when a file was ATTACHED, before the user committed to
    *  sending it (knowledge-base/knowledge/features/session_attachment_send_flow.md §5.4). Owned
    *  by a root service, not this one: an uncommitted upload has a different
@@ -2056,6 +2058,11 @@ export class PersistentChatService {
   readonly isDraftSession = signal(false);
   // Resolve the default project and session admission before enabling Send.
   private draftProjectIds: string[] | null = null;
+  /** The project the draft asks for: the URL's, then the picked one, then the
+   *  one the draft opened in, so a retry never moves it. Null: not known yet. */
+  private draftProjectWanted: string | null = null;
+  /** The user's active projects, for the landing's project choice. */
+  readonly draftProjects = signal<Project[]>([]);
   /** Stable, reviewable default selection for the landing draft. Null while
    * the default-project/workspace context is unresolved. */
   readonly draftDatasourceIds = signal<string[] | null>(null);
@@ -3005,8 +3012,12 @@ export class PersistentChatService {
    * the server-side session stays alive and resumable from the sessions
    * list. Nothing is created server-side until the first send
    * (_createFromDraftSession).
+   *
+   * `projectId` is the project the page named (`/?project=<id>`); without one,
+   * or with one the user cannot use, the draft opens where the user last
+   * worked (core/util/new-work-project.ts).
    */
-  enterDraftSession(): void {
+  enterDraftSession(projectId: string | null = null): void {
     this.disconnect();
     this.dispatch({ type: 'reset', threadId: null });
     this.threadId.set(null);
@@ -3028,6 +3039,7 @@ export class PersistentChatService {
     // (retryDraftDefaults must NOT reset draftProjectId: a Project template choice retries,
     // and the picker would drop the choice when the Project id went null.)
     this.draftProjectId.set(null);
+    this.draftProjectWanted = projectId;
     this.draftWorkspacePreview.set(null);
     this.draftNetworkPreview.set(null);
     this.isDraftSession.set(true);
@@ -3049,17 +3061,24 @@ export class PersistentChatService {
       // A raw read, kept deliberately: this context is fail-closed, and the
       // try/catch below is what turns a failure into "defaults unavailable"
       // rather than a believable "no project". `status=active` matches the
-      // other create pickers — a draft can only ever target the account
-      // default, which is never archivable anyway.
-      const projects = await firstValueFrom(
-        this.http.get<Project[]>(`${environment.apiUrl}/projects?status=active`, {
-          // Self-scoped: an admin's fleet list holds every user's default project.
-          context: new HttpContext().set(VIEW_AS_OVERRIDE, 'mine'),
-        }),
-      );
+      // other create pickers: an archived project takes no new session.
+      const [projects, sessions] = await Promise.all([
+        firstValueFrom(
+          this.http.get<Project[]>(`${environment.apiUrl}/projects?status=active`, {
+            // Self-scoped: an admin's fleet list holds every user's default project.
+            context: new HttpContext().set(VIEW_AS_OVERRIDE, 'mine'),
+          }),
+        ),
+        firstValueFrom(this.sessions.readOwn()),
+      ]);
       if (generation !== this.draftDefaultsGeneration || !this.isDraftSession()) return;
-      const defaultProject = pickOwnDefaultProject(projects, this.userService.currentUser()?.default_project_id);
-      this.draftProjectIds = defaultProject ? [defaultProject.id] : [];
+      this.draftProjects.set(projects);
+      const user = this.userService.currentUser();
+      const project = pickNewWorkProject(projects, {
+        named: this.draftProjectWanted, sessions, userId: user?.id, ownDefaultProjectId: user?.default_project_id,
+      });
+      this.draftProjectWanted = project?.id ?? null;
+      this.draftProjectIds = project ? [project.id] : [];
       this.draftProjectId.set(this.draftProjectIds?.[0] ?? null);
       const body = this.draftCreationContext();
       if (!this.draftConnectorsEnabled()) {
@@ -3120,6 +3139,21 @@ export class PersistentChatService {
 
   setDraftConnectorsEnabled(enabled: boolean): void {
     this.draftConnectorsEnabled.set(enabled);
+    void this.retryDraftDefaults();
+  }
+
+  /** The landing's project choice: it also decides the default Expert, the
+   *  workspace default and the connectors, so everything is resolved again. */
+  setDraftProject(projectId: string): void {
+    if (projectId === this.draftProjectId()) return;
+    this.draftProjectWanted = projectId;
+    // Shown at once: the choice is the user's, whatever the preview answers.
+    this.draftProjectId.set(projectId);
+    // A template of the project left behind means nothing in the new one.
+    const choice = this.draftWorkspaceChoice();
+    if (choice.kind === 'ref' && choice.ref.scope.kind === 'Project') {
+      this.draftWorkspaceChoice.set({kind: 'default'});
+    }
     void this.retryDraftDefaults();
   }
 

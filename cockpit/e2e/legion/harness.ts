@@ -38,6 +38,12 @@ export interface Scenario {
   create?: 'ok' | 'refuse';
   /** POST /api/persistent/threads/preview (the draft's defaults). */
   defaults?: 'ok' | 'refuse';
+  /** The rows of GET /api/persistent/threads: where the user last worked. */
+  threads?: Record<string, unknown>[];
+  /** The user's own cloud root; a new chat offers to connect `not_connected`. */
+  cloud?: 'not_connected' | 'connected' | 'failed';
+  /** A longer name for the project "Platform". */
+  projectName?: string;
   /** ISO opening time of the live session's optional third turn. */
   turnStartedAt?: string;
 }
@@ -200,14 +206,15 @@ export function textLines(locator: Locator): Promise<number> {
  *   375x667 leave 6 px of the scroller's bottom padding to scroll. It
  *   predates the legion, which made that landing shorter.
  * - `recovery`: a refused first send shows the queued message as a turn above
- *   the recovery card (unchanged by this feature); on a 375x667 phone the
- *   chat scrolls by 31 px (53 px in German), with Retry sending in view.
+ *   the recovery card; on a 375x667 phone the chat scrolls by 79 px (101 px in
+ *   German), with Retry sending in view. 48 px of it are the row above the
+ *   input that keeps the project changeable, which can be what was refused.
  *
  * Every other state and size keeps a strictly zero scroll.
  */
 export const KNOWN_OVERFLOW: Readonly<Record<'starter' | 'recovery', Readonly<Record<string, number>>>> = {
   starter: {'layout-phone-375-de': 6},
-  recovery: {'layout-phone-375': 31, 'layout-phone-375-de': 53},
+  recovery: {'layout-phone-375': 79, 'layout-phone-375-de': 101},
 };
 
 /**

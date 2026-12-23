@@ -578,6 +578,15 @@ describe('ProjectDetailPageComponent repository access', () => {
   });
 });
 
+describe('ProjectDetailPageComponent new chat', () => {
+  it('opens a new chat in this project', () => {
+    const {component} = createComponent();
+    component.startChatInProject();
+    const router = (component as unknown as {router: {navigate: ReturnType<typeof vi.fn>}}).router;
+    expect(router.navigate).toHaveBeenCalledExactlyOnceWith(['/'], {queryParams: {project: 'project-a'}});
+  });
+});
+
 describe('ProjectDetailPageComponent archive lifecycle', () => {
   it('writes nothing until the confirmation is accepted', () => {
     // The raw confirm() this replaced was a browser dialog the app could
