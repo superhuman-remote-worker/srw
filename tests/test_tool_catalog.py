@@ -26,7 +26,7 @@ assert 'workspace' in config_tool_categories()
 assert 'job_complete' in expand_category_true('core')
 assert expand_category_true('mcp') == ['*']
 assert categorize_tool_names(['read_file']) == {'workspace': ['read_file']}
-assert 'tasks' in code_granted_categories()
+assert 'tasks' not in code_granted_categories()
 assert 'srw_cloud_status' in code_granted_tools()
 
 for prefix in (

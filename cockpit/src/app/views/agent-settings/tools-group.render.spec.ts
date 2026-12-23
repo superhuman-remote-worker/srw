@@ -306,8 +306,8 @@ describe('ToolsGroupComponent rendering', () => {
   });
 
   it('a bound-but-locked category renders CHECKED and locked, never blocked', () => {
-    // `product_help` and `tasks` are unconditional persistent-session
-    // floors, so every single session has two of these. Drawing a block glyph
+    // `product_help` is an unconditional persistent-session floor, so every
+    // single session has one of these. Drawing a block glyph
     // over tools the agent is actively holding is the same class of lie as the
     // checkbox this control replaces, pointed the other way — and it recolours
     // the "you cannot change this" sentence into "this is off".
@@ -413,7 +413,7 @@ describe('ToolsGroupComponent rendering', () => {
   });
 
   it('a locked-ON row whose category config cannot add offers NO add control', () => {
-    // `product_help` and `tasks` are wholly grant:"code" — `true`
+    // `product_help` is wholly grant:"code" — `true`
     // expands to nothing there, so an Add button would be a write boundary 400
     // dressed as an affordance. Silence is the honest render.
     const fixture = mount({
@@ -597,6 +597,29 @@ describe('ToolsGroupComponent rendering', () => {
     fixture.componentInstance.toggleCategory('shell');
     fixture.detectChanges();
     expect(fixture.componentInstance.getOverrides()).toEqual({});
+  });
+
+  it('the task list of a session can be switched off', () => {
+    const fixture = mount({
+      mode: 'live',
+      resolved: response({
+        categories: {
+          tasks: cat({state: 'on', settable: true, tools: ['task_add', 'task_complete', 'task_list']}),
+        },
+      }),
+    });
+    fixture.componentInstance.prefillFromResolved(fixture.componentInstance.resolved()!.categories!);
+    fixture.detectChanges();
+
+    const box = rowFor(fixture, 'Task List').querySelector(
+      'input[type="checkbox"]',
+    ) as HTMLInputElement;
+    expect(box.checked).toBe(true);
+    expect(box.disabled).toBe(false);
+    box.click();
+    fixture.detectChanges();
+
+    expect(fixture.componentInstance.getOverrides()).toEqual({tools: {tasks: []}});
   });
 
   it('clicking a settable box repaints the row and emits the diff', () => {

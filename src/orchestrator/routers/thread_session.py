@@ -580,7 +580,7 @@ async def get_thread_tool_groups(
     D6: **the answer comes from the agent.** The orchestrator asks the bound
     pod what it bound and serves that; it does not recompute it. Only the agent
     sees the runtime injection layer (``persistent_session._load_tools_for_backend``
-    appends the session-task trio, the product guide, the fleet/catalog/workflow
+    appends the product guide, the fleet/catalog/workflow
     lists, ``srw_cloud_status``, the officer pair, the datasource categories),
     ``filter_tools_by_backend``, and ``load_tools``'s per-tool fallback. A
     config-only view over-reports by dozens of names, and the divergence

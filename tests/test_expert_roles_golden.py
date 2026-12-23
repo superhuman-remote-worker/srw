@@ -143,6 +143,9 @@ _POST_SPLIT_OVERLAY_ADDITIONS: dict[str, tuple[str, ...]] = {
         "tools.image_generation",
         "interactive.proactive_visuals",
         "knowledge_injection",
+        # 2026-12-23: the session overlay grants the task list, which the
+        # runtime used to add on its own (differs from the dataclass default).
+        "tools.tasks",
     ),
 }
 #: Keys later work packages DELETED from an overlay after the baseline was

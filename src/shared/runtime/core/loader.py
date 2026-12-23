@@ -2451,13 +2451,10 @@ class ToolsConfig:
     # loop's checkpoint critic (knowledge-base/knowledge/features/loop_campaign_scheduling.md).
     loop: List[str] = field(default_factory=list)
     # Registry categories that had no field until 2026-08-02, so a
-    # `tools.product_help:` / `tools.tasks:` key parsed and did nothing.
-    # Both are wholly `grant: "code"` (bound by the persistent-session floors
-    # at src/api/persistent_session.py), so `true` expands to [] and the fields
-    # grant nothing new — `load_tools` already binds their tools when named
-    # under any key, because it groups by registry metadata rather than by the
-    # key a name arrived under. Having the field makes the natural key work and
-    # makes the vocabulary agreement testable.
+    # `tools.product_help:` key parsed and did nothing. It is wholly
+    # `grant: "code"` (bound by the persistent-session floor in
+    # agent/api/persistent_session.py), so `true` expands to [] and the field
+    # grants nothing new.
     product_help: List[str] = field(default_factory=list)
     # The agent's own task list (task_add, task_complete, task_list); named
     # `session_task` until 2026-12.

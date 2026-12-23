@@ -229,7 +229,7 @@ class TestCodeGrants:
                 assert TOOL_REGISTRY[name].get("grant") == "code", name
 
     def test_code_granted_count_is_pinned(self):
-        """48 = 40 (the reviewed repo_pr_status read + the repo_checkout
+        """45 = 37 (the reviewed repo_pr_status read + the repo_checkout
         write) + the four personal memory tools and the three past-session
         tools, bound only from a session's stored grant (personal memory
         §4.3, §4.5) + sql_export, which the PostgreSQL connector binds next
@@ -240,7 +240,7 @@ class TestCodeGrants:
         Bump the number only after checking the new arrival really belongs to
         a connector — the derived test above is what proves membership.
         """
-        assert len(_classified("code")) == 48
+        assert len(_classified("code")) == 45
 
     def test_no_shipped_config_names_a_code_granted_tool(self):
         """A config naming one is either dead text or a misunderstanding.

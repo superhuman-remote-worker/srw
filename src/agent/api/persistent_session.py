@@ -64,6 +64,7 @@ from agent.services.cloud_sync.protected_lower import is_protected_reader_transp
 from agent.tools import ToolContext, load_tools, apply_instruction_enforcement
 from agent.tools.context import SessionRuntimeFacts
 from agent.tools.description_manager import apply_description_overrides
+from shared.tool_catalog.definitions import TASK_LIST_TOOL_NAMES
 
 logger = logging.getLogger(__name__)
 
@@ -733,7 +734,7 @@ class PersistentSession:
             self.config,
             is_strategic=False,
             model=self.config.llm.model or "",
-            tool_names=[t.name for t in self.tools] if self.tools else None,
+            tool_names=[t.name for t in self.tools or []],
             prompt_type="interactive",
             officer_talk=bool(talk_mode(self.personal_memory_grant)),
             # A stateless session cannot run a background child; the
@@ -3195,11 +3196,6 @@ class PersistentSession:
         all_names = expand_tool_wildcards(get_all_tool_names(self.config))
         tool_names = [n for n in all_names if n not in _EXCLUDED_TOOLS]
 
-        # Always include session task tools in persistent mode
-        for name in ["task_add", "task_complete", "task_list"]:
-            if name not in tool_names:
-                tool_names.append(name)
-
         # The managed product guide is a persistent-session floor, independent
         # of expert/catalog feature flags and workspace tier.
         from shared.runtime.core.skill_resolution import (
@@ -3462,20 +3458,17 @@ class PersistentSession:
                 ", ".join(unbound),
             )
 
-        if not self.tools:
+        if not self.tools and self._history_has_tool_calls():
             # Floor rule (live_session_settings.md Slice B, provider research):
-            # never rebind to an EMPTY toolset when history may contain tool
-            # calls — proxies 400, Anthropic degrades to empty responses,
-            # strict chat templates crash. Structurally the session task tools
-            # are always appended above, so this only fires if every candidate
-            # failed to instantiate — keep a minimal built-in belt anyway.
+            # never bind an EMPTY toolset while the history holds tool calls —
+            # proxies 400, Anthropic degrades to empty responses, strict chat
+            # templates crash. A history without tool calls is an ordinary
+            # chat request, so a session configured to have no tools gets none.
             logger.warning(
-                "Toolset resolved empty — binding minimal session task tools "
-                "(never-bind-zero floor)"
+                "Toolset resolved empty while the history holds tool calls — "
+                "binding the task list tools (never-bind-zero floor)"
             )
-            self.tools = load_tools(
-                ["task_add", "task_complete", "task_list"], self.tool_context
-            )
+            self.tools = load_tools(list(TASK_LIST_TOOL_NAMES), self.tool_context)
 
         # Degraded knowledge availability (officer_knowledge_plane.md §3.1,
         # K1): when a background officer's granted KB tools could not bind
@@ -3571,6 +3564,24 @@ class PersistentSession:
         self._refresh_runtime_facts(final_tool_names)
 
         logger.info(f"Loaded {len(self.tools)} tools for persistent session")
+
+    def _history_has_tool_calls(self) -> bool:
+        """True when the conversation the model will be sent holds a tool call
+        or a tool result."""
+        return any(
+            getattr(message, "tool_calls", None)
+            or getattr(message, "type", None) == "tool"
+            for message in self.messages
+        )
+
+    def ensure_tool_floor(self) -> None:
+        """Apply the floor of :meth:`_load_tools_for_backend` before a turn.
+
+        Tools are bound at setup, before the stored history is read back, so
+        an empty toolset is looked at again once the history is there.
+        """
+        if self.tool_context and not self.tools and self._history_has_tool_calls():
+            self.resetup_tools_for_backend()
 
     def resetup_tools_for_backend(self) -> None:
         """Re-derive + rebind the toolset after a live backend swap.
@@ -3812,7 +3823,12 @@ class PersistentSession:
 
     def _bind_tools(self) -> None:
         """Bind tools to LLM."""
-        if not self._llm or not self.tools:
+        if not self._llm or self.tools is None:
+            return
+        if not self.tools:
+            # No tools at all: the plain model. An empty `tools` list is an
+            # invalid request, and a set bound earlier must not stay.
+            self.llm_with_tools = self._llm
             return
 
         bind_kwargs = {}

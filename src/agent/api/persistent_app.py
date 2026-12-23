@@ -142,6 +142,7 @@ from shared.thread_presence import (
 from shared.session_retirement import update_stateless_claim_status
 from shared.session_activation import activation_owner
 from shared.row_identity import _coerce_row_id
+from shared.tool_catalog.definitions import TASK_LIST_TOOL_NAMES
 from shared.workspace_upgrade import (
     UPGRADE_ALREADY_RUNNING,
     UPGRADE_FAILED,
@@ -5869,6 +5870,8 @@ def _loop_current_tools() -> tuple[Any, Any]:
         logger.warning(
             "Heartbeat fan-out advertisement could not be applied", exc_info=True
         )
+    if not _session.tools:
+        _session.ensure_tool_floor()
     return _session.llm_with_tools, _session.tools
 
 
@@ -6175,7 +6178,7 @@ async def _loop_on_tool_result(
 
     # Broadcast task state after task tool calls
     if (
-        tool_name in ("task_add", "task_complete", "task_list")
+        tool_name in TASK_LIST_TOOL_NAMES
         and _session is not None
         and _session.session_task_manager
     ):

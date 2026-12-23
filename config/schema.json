@@ -1589,7 +1589,7 @@
           ]
         },
         "tasks": {
-          "description": "The agent's own task list (src/agent/tools/core/session_task_tools.py). The old name session_task is still read as tasks, with a deprecation warning. Machine-owned: every tool here is code-granted (persistent session, unconditional (src/agent/api/persistent_session.py)), so `true` resolves to [] and the key is better deleted than declared. Policy, not membership: true / false / {only: [...]} / {except: [...]}, or a bare list.",
+          "description": "The agent's own task list (src/agent/tools/core/session_task_tools.py). Every session has it unless a config switches it off (false or []). The old name session_task is still read as tasks, with a deprecation warning. Policy, not membership: true / false / {only: [...]} / {except: [...]}, or a bare list.",
           "oneOf": [
             {
               "type": "boolean"

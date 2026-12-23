@@ -329,6 +329,9 @@ SESSION_TASK_METADATA: Dict[str, Dict[str, Any]] = {
     },
 }
 
+#: The task list tools, in the order they are declared.
+TASK_LIST_TOOL_NAMES: tuple[str, ...] = tuple(SESSION_TASK_METADATA)
+
 
 # core/todo
 TODO_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
