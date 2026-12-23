@@ -2224,7 +2224,19 @@ describe('the shared waiting list', () => {
     try {
       fixture.detectChanges();
       const el = fixture.nativeElement as HTMLElement;
-      expect(el.querySelector('[data-testid="chat-resume-queue"]')).toBeTruthy();
+      // Asleep, the server refuses to resume the queue: a message wakes the
+      // session first.
+      const resume = el.querySelector('[data-testid="chat-resume-queue"]') as HTMLElement & {disabled: boolean};
+      expect(resume.disabled).toBe(false);
+      expect(resume.getAttribute('title')).toBeNull();
+      chat.threadStatus.set('suspended');
+      fixture.detectChanges();
+      expect(resume.disabled).toBe(true);
+      expect(resume.getAttribute('title')).toBe('chat.followUp.resumeAsleep');
+      chat.threadStatus.set('active');
+      fixture.detectChanges();
+      expect(resume.disabled).toBe(false);
+      expect(resume.getAttribute('title')).toBeNull();
       const edit = vi.fn();
       fixture.componentInstance.edit.subscribe(edit);
       el.querySelector('[data-testid="chat-edit-submission"]')!.dispatchEvent(new Event('clicked'));

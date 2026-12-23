@@ -45,7 +45,8 @@ import { AppIconButtonComponent } from '../../ui/icon-button';
                   | transloco:{count: submissions.queued().length} }}</strong>
             @if (submissions.paused() && !submissions.uncertain()) {
               <app-button variant="secondary" size="sm" data-testid="chat-resume-queue"
-                          [disabled]="submissions.busy() || chat.isParked() || chat.isInterrupting()"
+                          [disabled]="submissions.busy() || chat.isParked() || chat.isInterrupting() || asleep()"
+                          [attr.title]="asleep() ? ('chat.followUp.resumeAsleep' | transloco) : null"
                           (clicked)="submissions.mutate({type: 'resume'})">
                 {{ 'chat.followUp.resume' | transloco }}
               </app-button>
@@ -138,6 +139,8 @@ export class SessionFollowupsComponent {
   })));
   readonly edit = output<SessionSubmission>();
   readonly editDisabled = input(false);
+  /** The server refuses to resume the queue of a sleeping session. */
+  readonly asleep = computed(() => this.chat.threadStatus() === 'suspended');
   readonly editingId = input<string | undefined>();
 
   remove(item: SessionSubmission): void {

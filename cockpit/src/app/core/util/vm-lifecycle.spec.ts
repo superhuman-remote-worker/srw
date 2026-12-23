@@ -9,6 +9,7 @@ describe('workspaceLifecycleReasonKey', () => {
   });
 
   it('maps the reasons a container session\'s workspace is held or retried for', () => {
+    expect(workspaceLifecycleReasonKey('volume_missing')).toBe('jobs.lifecycle.reason.volumeMissing');
     expect(workspaceLifecycleReasonKey('cluster_refused')).toBe('jobs.lifecycle.reason.clusterRefused');
     expect(workspaceLifecycleReasonKey('release_failed')).toBe('jobs.lifecycle.reason.releaseFailed');
     expect(workspaceLifecycleReasonKey('store_unreachable')).toBe('jobs.lifecycle.reason.storeUnreachable');

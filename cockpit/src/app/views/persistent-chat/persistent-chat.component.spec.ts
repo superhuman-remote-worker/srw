@@ -676,14 +676,14 @@ describe('onRenameSession', () => {
  * Same .call() convention as onRenameSession above.
  */
 describe('disconnectAndLeave', () => {
-    function makeHost(endSession: () => Promise<unknown>) {
+    function makeHost(endSession: () => Promise<unknown>, endRefusal: string | null = null) {
         const isDisconnecting = signal(false);
         const navigate = vi.fn().mockResolvedValue(true);
         const danger = vi.fn();
         const warning = vi.fn();
         const host = {
             isDisconnecting,
-            chat: {endSession: vi.fn(endSession)},
+            chat: {endSession: vi.fn(endSession), endRefusal: () => endRefusal},
             router: {navigate},
             toast: {danger, warning},
             errors: {translate: (_e: unknown, fallback?: string) => fallback},
@@ -716,6 +716,14 @@ describe('disconnectAndLeave', () => {
         expect(danger).not.toHaveBeenCalled();
         expect(navigate).not.toHaveBeenCalled();
         expect(isDisconnecting()).toBe(false);
+    });
+
+    it('shows the sentence of the API when files are still uploading', async () => {
+        const {host, warning} = makeHost(() => Promise.resolve('retryable'), 'Files are still uploading.');
+
+        await PersistentChatComponent.prototype.disconnectAndLeave.call(host);
+
+        expect(warning).toHaveBeenCalledExactlyOnceWith('Files are still uploading.');
     });
 
     it('leaves after an accepted End', async () => {

@@ -9867,6 +9867,30 @@ describe('PersistentChatService — stateless End (busy, retryable, pending retr
     expect(ctx.sseInstances[0].close).not.toHaveBeenCalled();
   });
 
+  it('hands on the sentence of the API only when files are still uploading', async () => {
+    const sentence = 'Files of the cloud folder are still uploading. Try again when they are done.';
+    const uploading = () => throwError(() => ({ status: 503, error: { detail: sentence } }));
+    const ctx = createService();
+    ctx.mockHttp.get.mockImplementation(
+      sessionGetWithMeta(() => ({ execution_lane: 'stateless' })),
+    );
+    await ctx.service.connect('thread-stateless-uploading');
+    fireSseOpen(ctx.sseInstances[0]);
+
+    ctx.mockHttp.delete.mockReturnValue(uploading());
+    await expect(ctx.service.endSession()).resolves.toBe('retryable');
+    expect(ctx.service.endRefusal()).toBe(sentence);
+
+    // Any other fence names a step of the server: the app says it in its words.
+    ctx.mockHttp.delete.mockReturnValue(retryableFence());
+    await expect(ctx.service.endSession()).resolves.toBe('retryable');
+    expect(ctx.service.endRefusal()).toBeNull();
+
+    ctx.mockHttp.delete.mockReturnValue(uploading());
+    await ctx.service.sendMessage('/done');
+    await vi.waitFor(() => expect(ctx.service.error()).toBe(sentence));
+  });
+
   it('keeps a stateless session live when the fenced End had not started', async () => {
     const ctx = createService();
     ctx.mockHttp.get.mockImplementation(

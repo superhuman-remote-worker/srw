@@ -5210,7 +5210,7 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
             // turn (`kept`), or cleanup has not finished and End is
             // the retry (`retryable`). Stay, with End usable again.
             if (outcome === 'retryable') {
-                this.toast.warning(this.transloco.translate('errors.sessions.endRetryable'));
+                this.toast.warning(this.chat.endRefusal() ?? this.transloco.translate('errors.sessions.endRetryable'));
             }
             this.isDisconnecting.set(false);
             return;

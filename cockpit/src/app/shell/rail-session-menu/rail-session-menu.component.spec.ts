@@ -40,6 +40,7 @@ function create(
   const chat = {
     threadId: signal(opts.connectedThreadId ?? null),
     endSession: vi.fn().mockResolvedValue('done'),
+    endRefusal: signal<string | null>(null),
     resumeSession: vi.fn().mockResolvedValue(undefined),
   };
   const sessions = {refresh: vi.fn().mockResolvedValue(undefined), removeLocal: vi.fn()};
@@ -152,6 +153,22 @@ describe('RailSessionMenuComponent', () => {
       await component.end();
       expect(toast.warning).toHaveBeenCalledWith('nav.sessionMenu.endRetryable');
       expect(toast.danger).not.toHaveBeenCalled();
+    });
+
+    it('shows the sentence of the API when files are still uploading', async () => {
+      const sentence = 'Files of the cloud folder are still uploading. Try again when they are done.';
+      const other = create();
+      other.http.delete.mockReturnValueOnce(throwError(() => ({status: 503, error: {detail: sentence}})));
+      other.component.target.set(thread());
+      await other.component.end();
+      expect(other.toast.warning).toHaveBeenCalledExactlyOnceWith(sentence);
+
+      const open = create({connectedThreadId: 't1'});
+      open.chat.endSession.mockResolvedValue('retryable');
+      open.chat.endRefusal.set(sentence);
+      open.component.target.set(thread());
+      await open.component.end();
+      expect(open.toast.warning).toHaveBeenCalledExactlyOnceWith(sentence);
     });
   });
 

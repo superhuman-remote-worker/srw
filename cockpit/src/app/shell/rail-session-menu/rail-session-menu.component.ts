@@ -24,7 +24,7 @@ import {
   type MemoryReviewRequest,
   PersonalMemoryService,
 } from '../../core/services/personal-memory.service';
-import {PersistentChatService} from '../../core/services/persistent-chat.service';
+import {PersistentChatService, endRefusedForUploads} from '../../core/services/persistent-chat.service';
 import {classifyResumeError} from '../../core/services/resume-error';
 import {SessionListService} from '../../core/services/session-list.service';
 import {AppButtonComponent} from '../../ui/button';
@@ -424,7 +424,7 @@ export class RailSessionMenuComponent implements AfterViewInit, OnDestroy {
       // session's controls and asks before stopping a busy turn.
       try {
         if ((await this.chat.endSession()) === 'retryable') {
-          this.toast.warning(this.transloco.translate('nav.sessionMenu.endRetryable'));
+          this.toast.warning(this.chat.endRefusal() ?? this.transloco.translate('nav.sessionMenu.endRetryable'));
         }
       } catch (e) {
         this.toast.danger(this.errors.translate(e, 'errors.sessions.endFailed'));
@@ -447,7 +447,7 @@ export class RailSessionMenuComponent implements AfterViewInit, OnDestroy {
       if ((e as {status?: number})?.status === 503) {
         // The retirement fence: End may already have begun, and choosing it
         // again is the retry.
-        this.toast.warning(this.transloco.translate('nav.sessionMenu.endRetryable'));
+        this.toast.warning(endRefusedForUploads(e) ?? this.transloco.translate('nav.sessionMenu.endRetryable'));
       } else {
         this.toast.danger(this.errors.translate(e, 'errors.sessions.endFailed'));
       }

@@ -697,6 +697,20 @@ const CONFIG_UPDATE_ACK_TIMEOUT_MS = 30_000;
  */
 export type EndSessionOutcome = 'done' | 'kept' | 'retryable';
 
+/**
+ * The API's own sentence for an End refused because files of a cloud folder
+ * are still uploading (thread_retirement.py), to be shown as it is. Null for
+ * any other refusal: those name a step of the server, and the app says them
+ * in its own words.
+ */
+export function endRefusedForUploads(err: unknown): string | null {
+  const detail = (err as { error?: { detail?: unknown } } | null)?.error?.detail;
+  return typeof detail === 'string' &&
+    detail.startsWith('Files of the cloud folder are still uploading.')
+    ? detail
+    : null;
+}
+
 /** Outcome of one `updateConfig` request — resolved, never rejected, so a
  *  caller can always settle its own optimistic state. */
 export type ConfigUpdateOutcome =
@@ -1642,6 +1656,9 @@ export class PersistentChatService {
    *  or a release held. Null for any other Session (a VM Session has
    *  workspaceLifecycle). */
   readonly containerLifecycle = signal<WorkspaceLifecycleView | null>(null);
+  /** What to show for the last `retryable` End instead of the general text
+   *  (`endRefusedForUploads`). */
+  readonly endRefusal = signal<string | null>(null);
   readonly workspaceCreation = signal<WorkspaceCreationView | null>(null);
   /** The Session read's in-place upgrade state (stateless C1; C2 shares it).
    *  Unknown phases are carried through; only `failed` is acted on here. */
@@ -5022,7 +5039,7 @@ export class PersistentChatService {
       if (outcome === 'kept') {
         this.dispatch({ type: 'remove_turn', id: line });
       } else if (outcome === 'retryable') {
-        this.error.set(this.transloco.translate('errors.sessions.endRetryable'));
+        this.error.set(this.endRefusal() ?? this.transloco.translate('errors.sessions.endRetryable'));
       }
     } catch (err: unknown) {
       const detail = (err as { error?: { detail?: unknown } })?.error?.detail;
@@ -6210,6 +6227,7 @@ export class PersistentChatService {
         // The End may have begun durably (the row then projects a pending
         // retirement → `ending`) or not at all; the row says which.
         await this.loadThreadMeta(threadId, generation, { fresh: true });
+        this.endRefusal.set(endRefusedForUploads(err));
         return 'retryable';
       }
       // A pinned End can commit before its response is lost. Only a positive
