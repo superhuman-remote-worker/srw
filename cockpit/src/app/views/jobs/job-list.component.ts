@@ -77,7 +77,7 @@ import {JobCloudAction, jobCloudAction} from '../../core/util/job-cloud';
 import {newRequestId} from '../../core/util/request-id';
 import {jobWorkspaceUrl} from '../../core/util/job-workspace-url';
 import {JOB_TITLE_MAX_LENGTH, jobDisplayName, jobMayStillBeNamed, jobNameSuggestion} from '../../core/util/job-name';
-import {plansInPhases, worksWithoutPhases} from '../../core/util/phases';
+import {worksWithoutPhases} from '../../core/util/phases';
 import {AppInlineEditableTextComponent} from '../../ui/inline-editable-text';
 import {mayChangeJob, projectRoles} from '../../core/util/job-control';
 import {uuidParam} from '../../core/util/uuid-param';
@@ -350,15 +350,6 @@ export type {JobCloudAction};
                       {{ row.job.id }}
                       @if (row.isChild && row.job.config_name) {
                         <span class="config-badge">{{ row.job.config_name }}</span>
-                      }
-                      <!-- Jobs that plan in phases only: off is the default,
-                           and an unknown value (null) gets no badge either. -->
-                      @if (plansInPhases(row.job)) {
-                        <span
-                          class="config-badge phases-badge"
-                          data-testid="job-phases-badge"
-                          [title]="'jobs.tooltip.phasesBadge' | transloco"
-                        >{{ 'jobs.phasesBadge' | transloco }}</span>
                       }
                     </div>
                     @if (row.job.workspace_contract) {
@@ -952,11 +943,6 @@ export type {JobCloudAction};
         color: var(--accent-color);
         margin-left: 2px;
         flex-shrink: 0;
-      }
-
-      .config-badge.phases-badge {
-        background: color-mix(in srgb, var(--info) 15%, transparent);
-        color: var(--info);
       }
 
       .delegation-badge {
@@ -1729,8 +1715,6 @@ export class JobListComponent implements OnInit, OnDestroy {
   readonly jobName = jobDisplayName;
   readonly jobNameSuggestion = jobNameSuggestion;
   readonly jobTitleMaxLength = JOB_TITLE_MAX_LENGTH;
-  /** Rows of jobs that plan in phases carry a badge. */
-  readonly plansInPhases = plansInPhases;
 
   /** Rename from the row's pencil: shown at once, put back if the server refuses. */
   onRenameJob(job: JobSummary, title: string): void {

@@ -275,41 +275,26 @@ describe('typed workspace creation on job rows', () => {
   });
 });
 
-describe('phases badge on job rows', () => {
+describe('phases on job rows', () => {
   beforeAll(async () => {
     await ɵresolveComponentResources(() => Promise.resolve(''));
   });
   afterEach(() => TestBed.resetTestingModule());
 
-  it('marks jobs that plan in phases only; direct and unknown jobs carry no badge', async () => {
+  it('says nothing about phases in the row; the expanded row has it', async () => {
     const {fixture} = mountLogic({rendered: true, api: {
       getJobsPage: vi.fn().mockReturnValue(of(page([
         job('phased-job', {phases: true}),
         job('direct-job', {phases: false}),
-        job('unknown-job', {phases: null}),
-        job('older-job'),
       ]))),
     }});
     fixture.detectChanges();
     await new Promise((resolve) => setTimeout(resolve, 0));
     fixture.detectChanges();
 
-    const rows = [...(fixture.nativeElement as HTMLElement).querySelectorAll('tr:not(.detail-row)')]
-      .filter((row) => row.querySelector('.job-id'));
-    const badgeFor = (id: string) => rows
-      .find((row) => row.querySelector('.job-id')?.textContent?.includes(id))
-      ?.querySelector('[data-testid="job-phases-badge"]');
-    expect(rows).toHaveLength(4);
-    const badge = badgeFor('phased-job');
-    // The stub pipe renders the key; the real one renders en.jobs.phasesBadge.
-    expect(badge?.textContent?.trim()).toBe('jobs.phasesBadge');
-    expect(badge?.getAttribute('title')).toBe('jobs.tooltip.phasesBadge');
-    expect(en.jobs.phasesBadge).toBe('Phases');
-    expect(de.jobs.phasesBadge).toBe('Phasen');
-    expect(badge?.classList.contains('config-badge')).toBe(true);
-    expect(badgeFor('direct-job')).toBeNull();
-    expect(badgeFor('unknown-job')).toBeNull();
-    expect(badgeFor('older-job')).toBeNull();
+    const ids = [...(fixture.nativeElement as HTMLElement).querySelectorAll('.job-id')]
+      .map((cell) => cell.textContent?.trim());
+    expect(ids).toEqual(['phased-job', 'direct-job']);
   });
 });
 
