@@ -322,6 +322,9 @@ _RULES: tuple[_Rule, ...] = (
     _prefix("/api/workspace-cache", _CATALOG),
     _prefix("/api/workspace-instances", _CATALOG),
     # -- Account and operator surfaces the vocabulary does not name ---------
+    # The caller's own grants and default models, which decide its jobs.
+    _exact("/api/users/me/capabilities", _ANY, "GET"),
+    _exact("/api/settings/preferences", _JOBS, "GET"),
     _prefix("/api/users", _ADMIN),
     _prefix("/api/settings", _ADMIN),
     # A user's own cloud root: connecting it grants SRW their whole account.

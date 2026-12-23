@@ -562,7 +562,7 @@ GET    /api/session-runtime/personal-memory                                     
 POST   /api/session-runtime/personal-memory/edits                                       pat=refused         internal:require_internal_service
 GET    /api/sessions/{thread_id}/connection                                             pat=chat:write      gated:require_approved_user
 POST   /api/sessions/{thread_id}/prepare                                                pat=chat:write      gated:require_approved_user
-GET    /api/settings/preferences                                                        pat=admin           gated:require_approved_user
+GET    /api/settings/preferences                                                        pat=jobs:read       gated:require_approved_user
 PATCH  /api/settings/preferences                                                        pat=admin           gated:require_approved_user
 GET    /api/settings/tts/library                                                        pat=admin           gated:require_approved_user
 POST   /api/settings/tts/library/add                                                    pat=admin           gated:require_approved_user
@@ -624,7 +624,7 @@ GET    /api/usage/timeseries                                                    
 GET    /api/usage/v2                                                                    pat=jobs:read       gated:user_can_access_job_or_thread
 GET    /api/users                                                                       pat=admin           gated:require_approved_user
 POST   /api/users                                                                       pat=admin           admin:_require_admin
-GET    /api/users/me/capabilities                                                       pat=admin           gated:require_approved_user
+GET    /api/users/me/capabilities                                                       pat=any             gated:require_approved_user
 GET    /api/users/me/product-capabilities                                               pat=admin           gated:require_thread_owner
 DELETE /api/users/{user_id}                                                             pat=admin           admin:_require_admin
 GET    /api/users/{user_id}                                                             pat=admin           gated:require_approved_user

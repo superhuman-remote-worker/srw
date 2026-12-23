@@ -193,6 +193,23 @@ def _build_app(store: _Store) -> FastAPI:
     async def delete_workspace_cache(request: Request, artifact_id: str):
         return await _as_user(request)
 
+    # The caller's own grants and preferences, beside other users' records.
+    @app.get("/api/users/me/capabilities")
+    async def own_capabilities(request: Request):
+        return await _as_user(request)
+
+    @app.get("/api/users/{user_id}")
+    async def get_user(request: Request, user_id: str):
+        return await _as_user(request)
+
+    @app.get("/api/settings/preferences")
+    async def get_preferences(request: Request):
+        return await _as_user(request)
+
+    @app.patch("/api/settings/preferences")
+    async def update_preferences(request: Request):
+        return await _as_user(request)
+
     # Include-prefixed: newer FastAPI hands the resolver the router-local
     # route ("/{job_id}") and keeps the prefixed template elsewhere.
     jobs = APIRouter()
@@ -378,6 +395,31 @@ class TestRoutesWhoseMethodUndersellsThem:
             (["jobs:read"], "HEAD", "/api/vms", 403),
             (["jobs:read"], "GET", "/api/vms", 403),
             (["admin"], "HEAD", "/api/vms", 200),
+        ],
+    )
+    async def test_scope(self, store, client, scopes, method, path, status):
+        token = store.mint("api", scopes=scopes)
+        async with client:
+            response = await client.request(method, path, headers=_bearer(token))
+        assert response.status_code == status, response.text
+
+
+CAPABILITIES = "/api/users/me/capabilities"
+PREFERENCES = "/api/settings/preferences"
+
+
+class TestATokenReadsItsOwnersGrantsAndPreferences:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("scopes", "method", "path", "status"),
+        [
+            (["jobs:read"], "GET", CAPABILITIES, 200),
+            (["chat:write"], "GET", CAPABILITIES, 200),
+            (["jobs:read"], "GET", PREFERENCES, 200),
+            (["chat:write"], "GET", PREFERENCES, 403),
+            (["jobs:read", "jobs:write"], "PATCH", PREFERENCES, 403),
+            (["jobs:read"], "GET", "/api/users/someone-else", 403),
+            (["admin"], "PATCH", PREFERENCES, 200),
         ],
     )
     async def test_scope(self, store, client, scopes, method, path, status):

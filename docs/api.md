@@ -54,7 +54,8 @@ answer carries `credential`: `method` (`pat` for a token), the token's
 `token_name`, its `scopes` and `expires_at`. `GET /api/version` returns the
 installation's `release_version`, `source_revision`, the
 `manifest_api_versions` it accepts and, when set, the Cockpit's address as
-`cockpit_url`. Both routes work with any token.
+`cockpit_url`. `GET /api/users/me/capabilities` returns what its owner may use
+(the resolved grants). These routes work with any token.
 
 **Rotate** creates a replacement token with the same name, scopes and expiry.
 The old token keeps working for 24 hours so you can switch your tool over.
@@ -65,7 +66,7 @@ A token with the `admin` scope can be rotated only while you are an admin.
 
 | Scope | Allows |
 |---|---|
-| `jobs:read` | Listing and reading jobs and automations, including a job's run record and a project's run record export; reading your [legion](#your-legion); reading projects, experts, skills, connectors, models and manifests; validating, previewing and exporting manifests. |
+| `jobs:read` | Listing and reading jobs and automations, including a job's run record and a project's run record export; reading your [legion](#your-legion); reading projects, experts, skills, connectors, models and manifests; reading your own preferences, with your default models; validating, previewing and exporting manifests. |
 | `jobs:write` | Creating, renaming, pausing, resuming, cancelling, approving and deleting jobs; creating and changing automations. |
 | `chat:read` | Reading sessions, their message history and their run records; with `jobs:read`, your sessions in the legion and the archived model requests of your sessions. |
 | `chat:write` | Starting sessions and sending messages. |
