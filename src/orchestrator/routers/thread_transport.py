@@ -35,7 +35,7 @@ from orchestrator.schemas.thread_transport import (
     ThreadInterruptRequest,
     UnknownToolResultDecisionRequest,
 )
-from orchestrator.security.access import log_security_event, require_personal_scope
+from orchestrator.security.access import log_security_event
 from orchestrator.services import pinned_forwarding
 from orchestrator.services.stateless_input_admission import (
     StatelessInputDependencies,
@@ -49,6 +49,9 @@ from orchestrator.services.thread_interrupt_inbox import (
     InterruptAdmissionError,
     admit_thread_interrupt,
     find_existing_thread_interrupt,
+)
+from orchestrator.services.thread_project_authorization import (
+    require_session_in_token_project,
 )
 from orchestrator.services.thread_turn_locks import ThreadTurnLocks
 
@@ -135,11 +138,7 @@ async def thread_input(
     lane_thread = await pinned_forwarding.load_thread_for_owner(
         thread_id, user, store=store
     )
-    # A session is personal: a token restricted to one project can't write
-    # into it, as ``require_thread_owner`` decides for every other route here.
-    await require_personal_scope(
-        request, store, user, resource_type="thread", resource_id=thread_id
-    )
+    await require_session_in_token_project(request, store, user, lane_thread)
     if lane_thread.get("execution_lane") == LANE_STATELESS:
         if not body.content or not isinstance(body.content, str):
             raise HTTPException(

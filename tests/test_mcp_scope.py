@@ -454,7 +454,7 @@ class TestMcpHeadersStashScope:
 
 
 # =============================================================================
-# POST /api/persistent/threads/{id}/input — a session is personal
+# POST /api/persistent/threads/{id}/input — the token's own project
 # =============================================================================
 
 
@@ -464,7 +464,9 @@ class TestSessionInputScoped:
 
     THREAD = "33333333-3333-3333-3333-333333333333"
 
-    async def _post(self, monkeypatch, user, *, scope, lane, thread_owner=None):
+    async def _post(
+        self, monkeypatch, user, *, scope, lane, thread_owner=None, project_id=None
+    ):
         from types import SimpleNamespace
 
         import httpx
@@ -492,12 +494,14 @@ class TestSessionInputScoped:
                 return_value={
                     "id": self.THREAD,
                     "user_id": thread_owner or user["id"],
+                    "project_id": project_id,
                     "status": "active",
                     "execution_lane": lane,
                     "total_turns": 0,
                     "metadata": {},
                 }
             ),
+            list_thread_mounts=AsyncMock(return_value=[]),
             record_security_event=_audit,
         )
 
@@ -547,11 +551,16 @@ class TestSessionInputScoped:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("lane", ["stateless", "pinned"])
-    async def test_a_project_token_cannot_write_into_its_owners_session(
-        self, monkeypatch, user_a, project_a, lane
+    @pytest.mark.parametrize("elsewhere", [None, "another"])
+    async def test_a_project_token_cannot_write_into_a_session_outside_its_project(
+        self, monkeypatch, user_a, project_a, lane, elsewhere
     ):
         response, admitted, events = await self._post(
-            monkeypatch, user_a, scope=f"project:{project_a['id']}", lane=lane
+            monkeypatch,
+            user_a,
+            scope=f"project:{project_a['id']}",
+            lane=lane,
+            project_id=elsewhere and "99999999-9999-4999-8999-999999999999",
         )
         assert response.status_code == 403, response.text
         assert response.json()["detail"] == "Access denied by MCP token scope"
@@ -559,6 +568,22 @@ class TestSessionInputScoped:
         assert [(e["resource_type"], e["resource_id"]) for e in events] == [
             ("thread", self.THREAD)
         ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("lane", "status"), [("stateless", 200), ("pinned", 409)])
+    async def test_a_project_token_still_writes_into_its_own_projects_session(
+        self, monkeypatch, user_a, project_a, lane, status
+    ):
+        response, admitted, _events = await self._post(
+            monkeypatch,
+            user_a,
+            scope=f"project:{project_a['id']}",
+            lane=lane,
+            project_id=project_a["id"],
+        )
+        # 409 is the fake pinned path answering, so the gate let it through.
+        assert response.status_code == status, response.text
+        assert admitted == ["hello" if lane == "stateless" else self.THREAD]
 
     @pytest.mark.asyncio
     async def test_a_user_token_still_writes(self, monkeypatch, user_a):
