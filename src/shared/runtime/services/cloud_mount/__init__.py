@@ -39,6 +39,9 @@ _RESIDENT_HEAL = "__SRW_RCLONE_RESIDENT_HEAL__"
 #: one its index now gives it (a folder ahead of it left the set).
 _RESIDENT_RC = "__SRW_RCLONE_RESIDENT_RC__"
 _RESIDENT_IDENTITY_VERSION = "1"
+#: What a terminal script prints before it refuses because a resident did not
+#: confirm that it has no upload left.
+_UPLOADS_PENDING = "__SRW_UPLOADS_PENDING__"
 #: How long (0.5 s rounds) a resident no longer in the set is given to upload
 #: what it holds before it is stopped: at a claim, and at End.
 _UNPLANNED_DRAIN_ROUNDS_CLAIM = 20
@@ -186,6 +189,13 @@ def resident_spec_record(mount: dict[str, Any]) -> dict[str, Any]:
 
 class RcloneMountError(RuntimeError):
     """Raised when a lazy cloud mount cannot be started."""
+
+
+class RcloneUploadsPending(RcloneMountError):
+    """A resident did not confirm that it uploaded all its files.
+
+    It is busy, does not answer, or has no control address. Nothing of its
+    folder was stopped, unmounted or removed, so End can be tried again."""
 
 
 class RcloneMountCleanFailure(RcloneMountError):
@@ -724,7 +734,9 @@ echo "{_OK}"
         self._mounts_by_id = mounts_by_id
         self._mount_index_by_id = mount_index_by_id
 
-    async def retire_existing(self, *, drain: bool = True) -> dict[str, int]:
+    async def retire_existing(
+        self, *, drain: bool = True, require_uploads: bool = False
+    ) -> dict[str, int]:
         """Strictly drain and remove already-resident mounts without starting any.
 
         Public stateless End reconstructs this manager from the same
@@ -732,6 +744,11 @@ echo "{_OK}"
         ``start_all``: an absent resident is success, while starting one would
         create new writeback work during snapshot retirement.  Every mutation
         runs through RemoteBackend's terminal-token adoption primitive.
+
+        A folder of the set that still uploads always refuses
+        (:class:`RcloneUploadsPending`). With ``require_uploads`` a folder
+        that left the set or changed refuses too; without it, that folder is
+        stopped after its drain rounds, uploaded or not.
         """
 
         if self.cloud_cfg.get("driver") != "rclone":
@@ -758,6 +775,7 @@ echo "{_OK}"
                     expected,
                     drain_rounds=(_UNPLANNED_DRAIN_ROUNDS_TERMINAL if drain else 0),
                     retire_changed=True,
+                    require_drained=require_uploads,
                 ),
                 timeout=300,
             )
@@ -825,6 +843,7 @@ echo "{_OK}"
         *,
         drain_rounds: int,
         retire_changed: bool,
+        require_drained: bool = False,
     ) -> str:
         """The script of :meth:`retire_unplanned_sync` and End's first pass.
 
@@ -835,9 +854,11 @@ echo "{_OK}"
         planned directories are kept; with ``retire_changed`` (End) one
         whose resident identity has another spec digest goes too. Each
         resident gets ``drain_rounds`` half-second rounds to report no
-        upload in flight before it is stopped. The directory is removed only
-        once no process and no mount of it is left; one that stays is
-        reported (exit 85) and retried."""
+        upload in flight before it is stopped. With ``require_drained`` one
+        that did not report so (busy, no answer, no control address) is left
+        as it is, process, mount and files, and reported as an upload that is
+        pending. The directory is removed only once no process and no mount
+        of it is left; one that stays is reported (exit 85) and retried."""
         base = self.workspace_backend.resolve_home_path(
             f".cache/srw/rclone/{self.thread_id}"
         )
@@ -860,6 +881,7 @@ keep_names={shlex.quote(keep_names)}
 keep_specs={shlex.quote(keep_specs)}
 retire_changed={"yes" if retire_changed else "no"}
 drain_rounds={int(drain_rounds)}
+require_drained={"yes" if require_drained else "no"}
 if [ ! -d "$base" ]; then echo "{_OK}"; exit 0; fi
 _srw_keep() {{
   case " $keep_names " in *" $1 "*) ;; *) return 1 ;; esac
@@ -939,17 +961,26 @@ $(_srw_target_of "$_srw_args")"
     _srw_addr=$(_srw_arg_after "$_srw_args" --rc-addr)
     _srw_user=$(_srw_arg_after "$_srw_args" --rc-user)
     _srw_pass=$(_srw_arg_after "$_srw_args" --rc-pass)
+    _srw_drained=
     if [ -n "$_srw_addr" ]; then
       _srw_round=0
       while [ "$_srw_round" -lt "$drain_rounds" ]; do
         if _srw_core=$(timeout 5 rclone rc --rc-addr "$_srw_addr" --rc-user "$_srw_user" --rc-pass "$_srw_pass" core/stats 2>/dev/null) &&
            _srw_vfs=$(timeout 5 rclone rc --rc-addr "$_srw_addr" --rc-user "$_srw_user" --rc-pass "$_srw_pass" vfs/stats 2>/dev/null) &&
            python3 -c {shlex.quote(_TERMINAL_DRAIN_STATUS_PY)} "$_srw_core" "$_srw_vfs" 2>/dev/null; then
+          _srw_drained=yes
           break
         fi
         _srw_round=$((_srw_round + 1))
         sleep 0.5
       done
+    fi
+    if [ "$require_drained" = yes ] && [ "$_srw_drained" != yes ]; then
+      # Said at once: the caller's time may end at a later folder.
+      echo "{_UPLOADS_PENDING}"
+      return 1
+    fi
+    if [ -n "$_srw_addr" ]; then
       timeout 10 rclone rc --rc-addr "$_srw_addr" --rc-user "$_srw_user" --rc-pass "$_srw_pass" core/quit >/dev/null 2>&1 || true
     fi
     for _srw_i in $(seq 1 20); do _srw_runs "$_srw_pid" "$_srw_conf" || break; sleep 0.1; done
@@ -1904,6 +1935,7 @@ if [ -e "/proc/$_srw_pid" ]; then
       fi
       sleep 0.5
     done
+    [ "$_srw_drained" = yes ] || echo "{_UPLOADS_PENDING}"
     [ "$_srw_drained" = yes ] || exit 89
   fi
   timeout 10 rclone rc --rc-addr "$expected_rc" --rc-user {shlex.quote(state.rc_user)} --rc-pass "$_srw_pass" core/quit >/dev/null 2>&1 || true
@@ -2153,11 +2185,17 @@ echo "{_OK}"
             raise RcloneMountError(
                 "terminal rclone cleanup has no terminal resource fence"
             )
+        # RemoteBackend answers a non-zero exit with an error that does not
+        # hold the output, so the script's exit code is reported in the output.
         output = execute(
-            command,
+            f"({command}) || echo {shlex.quote(name)} exited with code $?",
             timeout=outer_timeout,
             operation=f"terminal rclone cleanup {name}",
         )
+        if _UPLOADS_PENDING in output:
+            raise RcloneUploadsPending(
+                f"{name}: a cloud folder did not confirm its uploads"
+            )
         if _OK not in output or _FAILED in output:
             raise RcloneMountError(output.strip() or "terminal rclone cleanup failed")
         return output
@@ -2331,6 +2369,7 @@ def _coerce_ignore_lines(value: Any) -> list[str]:
 __all__ = [
     "RcloneCacheUsage",
     "RcloneMountError",
+    "RcloneUploadsPending",
     "RcloneMountCleanFailure",
     "RcloneMountManager",
     "RcloneMountState",

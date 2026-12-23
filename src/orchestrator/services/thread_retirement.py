@@ -582,6 +582,7 @@ async def reconcile_stateless_thread_retirement(
         retire_stateless_workspace_residents,
         verify_stateless_workspace_residents_retired,
     )
+    from shared.runtime.services.cloud_mount import RcloneUploadsPending
     from shared.session_retirement import (
         mark_session_claim_eviction_requested,
         stateless_retirement_release_authorized,
@@ -1312,6 +1313,9 @@ async def reconcile_stateless_thread_retirement(
                     current,
                     terminal_token=terminal_token,
                     cloud_mount_cfg=terminal_cloud_mount_cfg,
+                    # A Delete gives up what a folder that left the set has not
+                    # uploaded; that upload may never finish.
+                    require_uploads=not permanent and not ahead_of_permanent_delete,
                 )
             except ShellRetirementUnavailable as exc:
                 cause = exc.__cause__
@@ -1329,7 +1333,12 @@ async def reconcile_stateless_thread_retirement(
                 )
                 raise HTTPException(
                     status_code=503,
-                    detail="Workspace resident retirement is not yet acknowledged",
+                    detail=(
+                        "Files of the cloud folder are still uploading. "
+                        "Try again when they are done."
+                        if isinstance(cause, RcloneUploadsPending)
+                        else "Workspace resident retirement is not yet acknowledged"
+                    ),
                 ) from exc
             # The resident protocol's final command independently proves the
             # exact workspace has no managed-repository credential agents.

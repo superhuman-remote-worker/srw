@@ -12,6 +12,7 @@ import pytest
 from fastapi import HTTPException
 
 import orchestrator.main as main
+from orchestrator.application import controls as controls_composition
 from orchestrator.services.container_provisioner import WorkspaceCleanupOutcome
 from orchestrator.security import access as access_module
 from orchestrator.services import agent_provisioner as agent_provisioner_module
@@ -2234,3 +2235,264 @@ async def test_a_replacement_or_unknown_runtime_never_consults_the_receipt(
     assert exc_info.value.status_code == 503
     db.acknowledge_stateless_thread_runtime_process_zero.assert_not_awaited()
     provisioner.release_workspace.assert_not_awaited()
+
+
+UPLOADS_PENDING_DETAIL = (
+    "Files of the cloud folder are still uploading. Try again when they are done."
+)
+
+
+class _EndingStore:
+    """One Session whose Begin already closed its queue. An acknowledgement
+    moves it on, as the row does; ``permanent`` is the pending End's intent."""
+
+    def __init__(self, *, permanent: bool = False, disposition: str = "ended"):
+        self.thread = _unacknowledged_retiring_thread(permanent=permanent)
+        self.thread["status"] = disposition
+        self.marker = self.thread["metadata"]["_stateless_claim_retirement"]
+        if disposition == "suspended":
+            self.marker.update(disposition="suspended", process_stage_started=True)
+        self.list_thread_mounts = AsyncMock(return_value=[])
+        self.record_managed_repository_workspace_process_zero = AsyncMock(
+            return_value=True
+        )
+        self.finish_stateless_thread_workspace_retirement = AsyncMock(return_value=True)
+        self.stateless_session_workspace_ensure_lock = _owned_lock
+        self.get_stateless_thread_lifecycle_authority = AsyncMock(
+            return_value={
+                **_lifecycle_authority(),
+                "retirement_pending": True,
+                "retirement_token": "8",
+            }
+        )
+        self.mark_thread_ended_by_user = AsyncMock(
+            return_value="2026-12-23T12:00:00+00:00"
+        )
+        self.clear_thread_ended_by_user = AsyncMock(return_value=True)
+
+    async def get_thread(self, _thread_id):
+        return deepcopy(self.thread)
+
+    async def begin_stateless_thread_workspace_retirement(self, *_args, **_kwargs):
+        return {
+            **_awaiting_residents(permanent=self.marker["permanent"]),
+            "resident_acknowledged": self.marker["residents_retired"],
+            "remote_acknowledged": self.marker["remote_retired"],
+        }
+
+    def _acknowledge(self, stage: str, key: str) -> bool:
+        self.marker[f"{stage}_retired"] = True
+        self.marker[f"{stage}_retired_by"] = "protocol"
+        self.thread["metadata"][key] = {
+            "kind": "protocol",
+            "terminal_token": 8,
+            "workspace_generation": GENERATION,
+            "endpoint_generation": GENERATION,
+            "runtime_incarnation": RUNTIME,
+            "host_key_fingerprint": FINGERPRINT,
+        }
+        return True
+
+    async def acknowledge_stateless_thread_resident_retirement(self, *_a, **_k):
+        return self._acknowledge("residents", "_stateless_resident_retirement_ack")
+
+    async def acknowledge_stateless_thread_shell_retirement(self, *_a, **_k):
+        return self._acknowledge("remote", "_stateless_shell_retirement_ack")
+
+
+@pytest.fixture
+def ending_session(monkeypatch):
+    """Everything around the resident stage of an End, faked."""
+    from orchestrator.services import stateless_session_retirement as retirement_service
+
+    authority = SimpleNamespace(
+        workspace_generation=GENERATION,
+        runtime_incarnation=RUNTIME,
+        host_key_fingerprint=FINGERPRINT,
+    )
+    proof = SimpleNamespace(authority=authority, as_dict=lambda: {})
+    provisioner = SimpleNamespace(
+        workspace_pod_authority=AsyncMock(return_value="exact_live"),
+        capture_terminal_workspace_identity=AsyncMock(
+            return_value=container_provisioner_module.WorkspaceTeardownIdentity(
+                pod_uid=RUNTIME,
+                pvc_uid="44444444-4444-4444-8444-444444444444",
+                service_uid="55555555-5555-4555-8555-555555555555",
+                pod_ip="10.0.0.8",
+                ssh_host_key_fingerprint=FINGERPRINT,
+            )
+        ),
+        prepare_workspace_cleanup_intent=AsyncMock(
+            return_value={
+                "resources_captured_at": "2026-12-23T00:00:00+00:00",
+                "reclaim_shared_resources": False,
+            }
+        ),
+        release_workspace=AsyncMock(return_value=True),
+    )
+
+    def install(store, residents):
+        monkeypatch.setattr(main.app.state.resources, "postgres_db", store)
+        monkeypatch.setattr(
+            container_provisioner_module, "container_provisioner", provisioner
+        )
+        monkeypatch.setattr(
+            access_module,
+            "require_thread_owner",
+            AsyncMock(side_effect=lambda *_a, **_k: ({"sub": "user-1"}, store.thread)),
+        )
+        monkeypatch.setattr(
+            officer_conference_module, "conclude_conference_if_any", AsyncMock()
+        )
+        monkeypatch.setattr(
+            retirement_service, "retire_stateless_workspace_residents", residents
+        )
+        for name in (
+            "retire_stateless_session_shell",
+            "verify_stateless_workspace_residents_retired",
+        ):
+            monkeypatch.setattr(
+                retirement_service, name, AsyncMock(return_value=authority)
+            )
+
+    return SimpleNamespace(install=install, provisioner=provisioner, proof=proof)
+
+
+def _uploads_pending():
+    from orchestrator.services.stateless_session_retirement import (
+        ShellRetirementUnavailable,
+    )
+    from shared.runtime.services.cloud_mount import RcloneUploadsPending
+
+    error = ShellRetirementUnavailable(
+        "workspace resident cleanup was not acknowledged"
+    )
+    error.__cause__ = RcloneUploadsPending("uploads pending")
+    return error
+
+
+@pytest.mark.asyncio
+async def test_end_answers_503_while_uploads_are_pending(ending_session) -> None:
+    store = _EndingStore()
+    ending_session.install(store, AsyncMock(side_effect=_uploads_pending()))
+
+    with pytest.raises(HTTPException) as refused:
+        await control_seams.end_thread(THREAD_ID, SimpleNamespace(), force=False)
+
+    assert refused.value.status_code == 503
+    assert refused.value.detail == UPLOADS_PENDING_DETAIL
+    store.finish_stateless_thread_workspace_retirement.assert_not_awaited()
+    ending_session.provisioner.prepare_workspace_cleanup_intent.assert_not_awaited()
+    ending_session.provisioner.release_workspace.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_end_works_once_the_uploads_are_done(ending_session) -> None:
+    store = _EndingStore()
+    residents = AsyncMock(side_effect=[_uploads_pending(), ending_session.proof])
+    ending_session.install(store, residents)
+
+    with pytest.raises(HTTPException) as refused:
+        await control_seams.end_thread(THREAD_ID, SimpleNamespace(), force=False)
+    assert refused.value.detail == UPLOADS_PENDING_DETAIL
+    result = await control_seams.end_thread(THREAD_ID, SimpleNamespace(), force=False)
+
+    assert result == {"status": "ended"}
+    assert residents.await_count == 2
+    ending_session.provisioner.release_workspace.assert_awaited_once()
+    store.finish_stateless_thread_workspace_retirement.assert_awaited_once_with(
+        THREAD_ID
+    )
+
+
+@pytest.mark.asyncio
+async def test_another_resident_failure_keeps_its_own_answer(ending_session) -> None:
+    from orchestrator.services.stateless_session_retirement import (
+        ShellRetirementUnavailable,
+    )
+
+    store = _EndingStore()
+    ending_session.install(
+        store, AsyncMock(side_effect=ShellRetirementUnavailable("no answer"))
+    )
+    with pytest.raises(HTTPException) as refused:
+        await control_seams.end_thread(THREAD_ID, SimpleNamespace(), force=False)
+    assert refused.value.status_code == 503
+    assert refused.value.detail == (
+        "Workspace resident retirement is not yet acknowledged"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "options,required",
+    [
+        ({"force": False, "permanent": False}, True),
+        ({"force": True, "permanent": False}, True),
+        ({"force": True, "permanent": True}, False),
+        (
+            {"force": True, "permanent": False, "ahead_of_permanent_delete": True},
+            False,
+        ),
+        (
+            {
+                "force": False,
+                "permanent": False,
+                "disposition": "suspended",
+                "store_answers": AsyncMock(return_value=True),
+                "pod_attests": AsyncMock(return_value=True),
+            },
+            True,
+        ),
+    ],
+    ids=("soft", "soft_forced", "delete", "account_deletion", "idle_release"),
+)
+async def test_who_requires_the_uploads(ending_session, options, required) -> None:
+    residents = AsyncMock(side_effect=_uploads_pending())
+    ending_session.install(
+        _EndingStore(
+            permanent=options["permanent"],
+            disposition=options.get("disposition", "ended"),
+        ),
+        residents,
+    )
+    with pytest.raises(HTTPException):
+        await thread_retirement_module.reconcile_stateless_thread_retirement(
+            THREAD_ID,
+            dependencies=controls_composition.thread_retirement_operations(
+                main.app.state.resources
+            ).dependencies,
+            **options,
+        )
+    residents.assert_awaited_once()
+    assert residents.await_args.kwargs["require_uploads"] is required
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("require_uploads,rule", [(True, "yes"), (False, "no")])
+async def test_the_resident_stage_hands_the_upload_rule_to_the_folders(
+    require_uploads, rule
+) -> None:
+    from orchestrator.services import stateless_session_retirement as retirement_service
+    from shared.runtime.services.cloud_mount import RcloneUploadsPending
+
+    backend = MagicMock()
+    backend.resolve_home_path.side_effect = lambda path: f"/home/agent-host/{path}"
+    backend.exec_terminal_claim_resource.side_effect = lambda command, *_a, **_k: (
+        "__SRW_UPLOADS_PENDING__\n" if "retire_unplanned" in command else ""
+    )
+    with (
+        patch.object(
+            retirement_service, "_build_terminal_backend", return_value=backend
+        ),
+        pytest.raises(retirement_service.ShellRetirementUnavailable) as raised,
+    ):
+        await retirement_service.retire_stateless_workspace_residents(
+            _unacknowledged_retiring_thread(permanent=False),
+            terminal_token=8,
+            cloud_mount_cfg=None,
+            require_uploads=require_uploads,
+        )
+    assert isinstance(raised.value.__cause__, RcloneUploadsPending)
+    script = backend.write_home_file.call_args.args[1]
+    assert f"\nrequire_drained={rule}\n" in script
