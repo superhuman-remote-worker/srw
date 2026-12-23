@@ -2103,6 +2103,73 @@ async def test_a_failure_that_is_not_about_uploads_keeps_its_exit_code(
         _stop(resident)
 
 
+class _LocalShellBackend(_TmpHomeBackend):
+    """``exec_command`` as RemoteBackend's: it answers stdout only. Every
+    other way to run or write something in the workspace is refused."""
+
+    def __init__(self, home: Path, env: dict[str, str]) -> None:
+        super().__init__(home)
+        self.env = env
+
+    def exec_command(self, command: str, timeout: int = 30) -> str:
+        return subprocess.run(
+            ["bash", "-c", command], env=self.env, text=True, capture_output=True
+        ).stdout
+
+    def _refused(self, *_args, **_kwargs):
+        raise AssertionError("the question changes nothing in the workspace")
+
+    write_home_file = exec_claim_resource = exec_terminal_claim_resource = _refused
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("in_the_set", [True, False])
+@pytest.mark.parametrize(
+    "rc_result,done",
+    [("busy", False), ("unreachable", False), ("missing_rc", False), ("idle", True)],
+)
+async def test_the_question_for_uploads_reads_and_changes_nothing(
+    tmp_path, in_the_set, rc_result, done
+):
+    manager, base, target, env, resident = _unplanned_resident(tmp_path, rc_result)
+    if in_the_set:
+        manager.cloud_cfg = _cloud_mount_cfg()
+        manager.cloud_cfg["mounts"][0]["workspace_name"] = "docs"
+        assert manager._state_for_mount(
+            manager.cloud_cfg["mounts"][0], 0
+        ).state_dir == (str(base))
+    home = tmp_path / "home"
+    manager.workspace_backend = _LocalShellBackend(home, env)
+    before = sorted(home.rglob("*"))
+    try:
+        assert await manager.uploads_are_done() is done
+        assert resident.poll() is None
+        assert not (tmp_path / "quit-called").exists()
+        assert sorted(home.rglob("*")) == before
+        assert (base / "pending-upload").read_text() == "preserve these bytes"
+        assert (tmp_path / "mounts").read_text() == f"srw-thread-1-docs: {target}\n"
+    finally:
+        _stop(resident)
+
+
+@pytest.mark.asyncio
+async def test_a_question_that_was_cut_off_is_not_an_answer(tmp_path):
+    backend = FakeRemoteBackend()
+    backend.exec_command = lambda command, timeout: ""
+    manager = RcloneMountManager(
+        thread_id="thread-12345678",
+        cloud_cfg=_cloud_mount_cfg(),
+        workspace_backend=backend,
+        workspace_root=Path("/workspace"),
+    )
+    assert await manager.uploads_are_done() is False
+    # Without a resident there is nothing to wait for.
+    manager.workspace_backend = _LocalShellBackend(
+        tmp_path / "home", _sweep_env(tmp_path, [])
+    )
+    assert await manager.uploads_are_done() is True
+
+
 @pytest.mark.asyncio
 async def test_a_failed_script_is_not_done_because_its_output_says_ok():
     backend = FakeFencedRemoteBackend()
@@ -2127,7 +2194,9 @@ def test_a_control_address_that_never_answers_ends_the_wait(
 ):
     """The wait ends by the clock, before the script's own limit kills it: End
     learns why it is refused, and a Delete goes on."""
-    monkeypatch.setattr(cloud_mount_module, "_UNPLANNED_DRAIN_SECONDS", 1)
+    # Bash counts whole seconds of the clock: with 1 the wait can be over
+    # before the first question.
+    monkeypatch.setattr(cloud_mount_module, "_UNPLANNED_DRAIN_SECONDS", 3)
     manager, base, _target, env, resident = _unplanned_resident(tmp_path, "hangs")
     asked = tmp_path / "asked"
     with Path(env["BASH_ENV"]).open("a") as bash_env:

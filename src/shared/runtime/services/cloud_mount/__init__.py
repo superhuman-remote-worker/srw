@@ -61,6 +61,31 @@ _TERMINAL_DRAIN_STATUS_PY = (
     'd["uploadsInProgress"] == 0; ok=core_ok and vfs_ok; '
     "raise SystemExit(0 if ok else 1)"
 )
+#: How a script finds the residents of a state directory and asks one of them
+#: for its uploads: the pass that retires them, and the question that does not.
+_RESIDENT_SHELL = f"""_srw_arg_after() {{
+  printf '%s\\n' "$1" | awk -v flag="$2" 'take {{ print; exit }} $0 == flag {{ take = 1 }}'
+}}
+_srw_procs_of() {{
+  for _srw_cmdline in /proc/[0-9]*/cmdline; do
+    # argv[0] without a fork: only an rclone is read further.
+    IFS= read -r -d '' _srw_argv0 < "$_srw_cmdline" 2>/dev/null || continue
+    [ "${{_srw_argv0##*/}}" = rclone ] || continue
+    _srw_args=$(tr '\\0' '\\n' < "$_srw_cmdline" 2>/dev/null) || continue
+    printf '%s\\n' "$_srw_args" | grep -Fqx -- mount || continue
+    printf '%s\\n' "$_srw_args" | grep -Fqx -- "$1" || continue
+    _srw_found=${{_srw_cmdline#/proc/}}
+    printf '%s\\n' "${{_srw_found%/cmdline}}"
+  done
+}}
+_srw_uploaded() {{
+  # The resident at this address, user and password has nothing left to upload.
+  [ -n "$1" ] || return 1
+  _srw_core=$(timeout 5 rclone rc --rc-addr "$1" --rc-user "$2" --rc-pass "$3" core/stats 2>/dev/null) &&
+    _srw_vfs=$(timeout 5 rclone rc --rc-addr "$1" --rc-user "$2" --rc-pass "$3" vfs/stats 2>/dev/null) &&
+    python3 -c {shlex.quote(_TERMINAL_DRAIN_STATUS_PY)} "$_srw_core" "$_srw_vfs" 2>/dev/null
+}}
+"""
 
 _CACHE_FLAG_MAP = {
     "vfs_cache_mode": "--vfs-cache-mode",
@@ -797,6 +822,39 @@ echo "{_OK}"
         await asyncio.to_thread(_retire)
         return {"rclone_mounts": len(expected), "rclone_processes": 0}
 
+    async def uploads_are_done(self) -> bool:
+        """Whether every resident of this thread's workspace, of the set or
+        not, says that it has nothing left to upload.
+
+        Read-only: nothing is stopped, unmounted, removed or written, and no
+        claim on the workspace is needed. A resident that uploads, does not
+        answer or has no control address makes this False at once, and so
+        does a workspace whose answer is cut off."""
+        output = await asyncio.to_thread(
+            self.workspace_backend.exec_command,
+            f"bash -c {shlex.quote(self._upload_question_script())}",
+            timeout=60,
+        )
+        return _OK in output and _UPLOADS_PENDING not in output
+
+    def _upload_question_script(self) -> str:
+        base = self.workspace_backend.resolve_home_path(
+            f".cache/srw/rclone/{self.thread_id}"
+        )
+        return f"""set -u
+base={shlex.quote(base)}
+{_RESIDENT_SHELL}for _srw_entry in "$base"/*/; do
+  for _srw_pid in $(_srw_procs_of "${{_srw_entry}}rclone.conf"); do
+    _srw_args=$(tr '\\0' '\\n' < "/proc/$_srw_pid/cmdline" 2>/dev/null) || continue
+    if ! _srw_uploaded "$(_srw_arg_after "$_srw_args" --rc-addr)" "$(_srw_arg_after "$_srw_args" --rc-user)" "$(_srw_arg_after "$_srw_args" --rc-pass)"; then
+      echo "{_UPLOADS_PENDING}"
+      exit 0
+    fi
+  done
+done
+echo "{_OK}"
+"""
+
     def retire_unplanned_sync(self, planned: list[RcloneMountState]) -> bool:
         """Stop and remove every resident of this thread's workspace that
         ``planned`` does not name: its rclone process (given a short while
@@ -897,24 +955,9 @@ _srw_keep() {{
   case " $keep_specs " in *" $1=$_srw_spec "*) return 0 ;; esac
   return 1
 }}
-_srw_arg_after() {{
-  printf '%s\\n' "$1" | awk -v flag="$2" 'take {{ print; exit }} $0 == flag {{ take = 1 }}'
-}}
-_srw_target_of() {{
+{_RESIDENT_SHELL}_srw_target_of() {{
   # rclone ... mount <remote:root> <target> ...
   printf '%s\\n' "$1" | awk 'seen == 2 {{ print; exit }} seen == 1 {{ seen = 2; next }} $0 == "mount" {{ seen = 1 }}'
-}}
-_srw_procs_of() {{
-  for _srw_cmdline in /proc/[0-9]*/cmdline; do
-    # argv[0] without a fork: only an rclone is read further.
-    IFS= read -r -d '' _srw_argv0 < "$_srw_cmdline" 2>/dev/null || continue
-    [ "${{_srw_argv0##*/}}" = rclone ] || continue
-    _srw_args=$(tr '\\0' '\\n' < "$_srw_cmdline" 2>/dev/null) || continue
-    printf '%s\\n' "$_srw_args" | grep -Fqx -- mount || continue
-    printf '%s\\n' "$_srw_args" | grep -Fqx -- "$1" || continue
-    _srw_found=${{_srw_cmdline#/proc/}}
-    printf '%s\\n' "${{_srw_found%/cmdline}}"
-  done
 }}
 _srw_runs() {{
   [ -r "/proc/$1/cmdline" ] && tr '\\0' '\\n' < "/proc/$1/cmdline" 2>/dev/null | grep -Fqx -- "$2"
@@ -971,9 +1014,7 @@ $(_srw_target_of "$_srw_args")"
     if [ -n "$_srw_addr" ]; then
       _srw_round=0
       while [ "$_srw_round" -lt "$drain_rounds" ] && [ "$SECONDS" -lt "$drain_seconds" ]; do
-        if _srw_core=$(timeout 5 rclone rc --rc-addr "$_srw_addr" --rc-user "$_srw_user" --rc-pass "$_srw_pass" core/stats 2>/dev/null) &&
-           _srw_vfs=$(timeout 5 rclone rc --rc-addr "$_srw_addr" --rc-user "$_srw_user" --rc-pass "$_srw_pass" vfs/stats 2>/dev/null) &&
-           python3 -c {shlex.quote(_TERMINAL_DRAIN_STATUS_PY)} "$_srw_core" "$_srw_vfs" 2>/dev/null; then
+        if _srw_uploaded "$_srw_addr" "$_srw_user" "$_srw_pass"; then
           _srw_drained=yes
           break
         fi

@@ -69,6 +69,7 @@ from orchestrator.services.stateless_workspace_scheduler import (
     StatelessWorkspaceScheduleDependencies,
     schedule_stateless_workspace_ensure,
 )
+from orchestrator.services.thread_projection import redact_thread_metadata
 from orchestrator.services.thread_retirement import (
     ThreadRetirementOperations,
     end_thread_flow,
@@ -84,6 +85,7 @@ from orchestrator.services.workspace_tier_policy import (
     thread_workspace_backend,
 )
 from shared.run_queue import UNIT_KIND_SESSION_TURN, claim_unit
+from shared.runtime.core.workspace_backend import WorkspaceUnavailableError
 from tests import _b09_control_seams as control_seams
 from tests import test_ide_access_lease as ide_lease_tests
 from tests import test_stateless_end_resume_restore_real_postgres as end_resume
@@ -248,6 +250,33 @@ async def with_a_cloud_folder(database, case):
     )
 
 
+def answer_uploads(monkeypatch, *answers):
+    """The workspace's answers to the read-only question for uploads, one per
+    question: "done", "pending", or "none" (it does not answer)."""
+    asked = []
+    left = list(answers)
+
+    class Workspace:
+        def resolve_home_path(self, relative_path):
+            return f"/home/agent-host/{relative_path}"
+
+        def exec_command(self, command, timeout=30):
+            asked.append(command)
+            answer = left.pop(0)
+            if answer == "none":
+                raise WorkspaceUnavailableError("no route to host")
+            return {
+                "done": "__SRW_RCLONE_MOUNT_OK__\n",
+                "pending": "__SRW_UPLOADS_PENDING__\n",
+            }[answer]
+
+        def retire(self):
+            pass
+
+    monkeypatch.setattr(protocol, "_workspace_backend", lambda _authority: Workspace())
+    return asked
+
+
 async def admit(database, case, content="hello again"):
     return await admit_stateless_input(
         await database.get_thread(case.thread_id),
@@ -273,6 +302,7 @@ def assert_no_pending_release(state):
 async def test_release_then_message_restores_the_session(database, actor, monkeypatch):
     case = await idle_case(database, actor, monkeypatch)
     await with_a_cloud_folder(database, case)
+    asked = answer_uploads(monkeypatch, "done")
 
     outcome = await case.service.release_session(case.thread_id)
 
@@ -321,6 +351,7 @@ async def test_release_then_message_restores_the_session(database, actor, monkey
     assert stage.marked is True
     assert stage.cloud_mount_cfg is not None
     assert stage.cloud_mount_cfg["mounts"] == DELIVERED_MOUNTS
+    assert len(asked) == 1
 
     # A message wakes the Session; the ensure restores its files.
     await admit(database, case)
@@ -459,6 +490,93 @@ async def test_a_store_that_does_not_answer_cancels_the_release_before_the_proce
     # The Session serves on: a message is admitted and queued.
     await admit(database, case)
     assert await queue_state(database, case) == "queued"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", ("pending", "none"))
+async def test_files_still_uploading_cancel_the_release_before_the_process_stage(
+    database, actor, monkeypatch, answer
+):
+    case = await idle_case(database, actor, monkeypatch)
+    await with_a_cloud_folder(database, case)
+    asked = answer_uploads(monkeypatch, answer, "done")
+    count = AsyncMock(wraps=database.count_stateless_thread_idle_release_failure)
+    monkeypatch.setattr(database, "count_stateless_thread_idle_release_failure", count)
+
+    assert await case.service.release_session(case.thread_id) == ReleaseOutcome(
+        "skipped", "uploads_pending"
+    )
+
+    assert len(asked) == 1
+    thread = await database.get_thread(case.thread_id)
+    assert thread["status"] == "awaiting_user"
+    assert thread["awaiting_user_since"] == case.awaiting_user_since
+    state = metadata(thread)
+    assert_no_pending_release(state)
+    record = state["last_idle_release"]
+    assert (record["outcome"], record["reason"]) == ("cancelled", "uploads_pending")
+    assert redact_thread_metadata(thread)["container_lifecycle"] is None
+    count.assert_not_awaited()
+    assert case.process_stage == []
+    case.release_snapshots.capture_vm_snapshot.assert_not_awaited()
+    assert state["workspace_container"]["status"] == "ready"
+    assert case.pod_deletes == []
+    # It is offered again, and falls asleep once the uploads are done.
+    assert case.thread_id in await due(database, limit=10)
+    assert await case.service.release_session(case.thread_id) == ReleaseOutcome(
+        "released", "ok"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_message_is_admitted_after_uploads_kept_the_session_awake(
+    database, actor, monkeypatch
+):
+    case = await idle_case(database, actor, monkeypatch)
+    await with_a_cloud_folder(database, case)
+    answer_uploads(monkeypatch, "pending")
+    await case.service.release_session(case.thread_id)
+
+    await admit(database, case)
+
+    assert await queue_state(database, case) == "queued"
+
+
+@pytest.mark.asyncio
+async def test_a_write_after_the_question_is_refused_past_the_mark(
+    database, actor, monkeypatch
+):
+    """The question answered "done", then the agent's shell wrote a file: the
+    strict check past the mark refuses as before, and the next pass finishes
+    without asking again."""
+    case = await idle_case(database, actor, monkeypatch, fail_first=True)
+    await with_a_cloud_folder(database, case)
+    asked = answer_uploads(monkeypatch, "done")
+
+    assert await case.service.release_session(case.thread_id) == ReleaseOutcome(
+        "abandoned", "protocol_stage"
+    )
+    state = metadata(await database.get_thread(case.thread_id))
+    assert state["_stateless_claim_retirement"]["process_stage_started"] is True
+    assert case.pod_deletes == []
+
+    assert await case.service.release_session(case.thread_id) == ReleaseOutcome(
+        "released", "ok"
+    )
+    assert len(asked) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_session_without_a_cloud_folder_falls_asleep_unasked(
+    database, actor, monkeypatch
+):
+    case = await idle_case(database, actor, monkeypatch)
+    asked = answer_uploads(monkeypatch)
+
+    assert await case.service.release_session(case.thread_id) == ReleaseOutcome(
+        "released", "ok"
+    )
+    assert asked == []
 
 
 @pytest.mark.asyncio

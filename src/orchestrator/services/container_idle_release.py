@@ -47,8 +47,9 @@ settles the Pod and finishes the release, which leaves the Session asleep
 (``suspended``, its workspace asleep with the restore marker). Before the
 mark a release can be cancelled (by a snapshot store that does not answer
 or refuses a write, a Pod that is not the exact live one its marker names,
-or the feature switched off), which leaves the Session as it was; a Session
-whose Pod is not live is not begun at all, and neither is one whose home
+a cloud folder that has files left to upload or does not say, or the feature
+switched off), which leaves the Session as it was; a Session whose Pod is
+not live is not begun at all, and neither is one whose home
 folder is larger than the snapshot store accepts or holds an entry the
 capture cannot read (measured before anything is written; such a Session
 stays warm). After the
