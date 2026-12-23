@@ -9,8 +9,9 @@ enforces.
 Layer order is the contract and is not reordered here:
 ``session_base`` -> account/system fallback (:func:`resolve_session_account_defaults`)
 -> DB expert (``metadata.expert_id``) -> project-expert link override -> thread
-``config_override`` -> credential injection. Sessions RE-RESOLVE on every
-(re)attach; there is no freeze.
+``config_override`` -> credential injection. A session with an execution
+snapshot gets that frozen config on every (re)attach; only a session from before
+snapshots re-resolves the layers.
 
 Properties moved unchanged:
 

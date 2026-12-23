@@ -186,13 +186,12 @@ def test_interactive_prompt_says_where_a_save_lands(prompt_path: Path):
 
 
 def test_protected_cloud_sweep_covers_all_interactive_variants():
-    """Guards the glob: all four shipped interactive variants must be swept."""
+    """Guards the glob: every interactive prompt the model matrix names is swept."""
     names = {p.name for p in _INTERACTIVE_PROMPTS}
-    expected = {
-        "systemprompt_interactive.txt",
-        "systemprompt_interactive_deepseek.txt",
-        "systemprompt_interactive_glm.txt",
-        "systemprompt_interactive_gpt_5.txt",
-    }
+    matrix = (_REPO_ROOT / "config/model_config_matrix.yaml").read_text()
+    expected = set(
+        re.findall(r"^ +systemprompt_interactive: +(\S+)", matrix, re.MULTILINE)
+    )
+    assert "systemprompt_interactive.txt" in expected
     missing = expected - names
     assert not missing, f"interactive variants missing from sweep: {missing}"

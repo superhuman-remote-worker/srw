@@ -140,8 +140,9 @@ export function browserReplacementTargetMatches(
         <as-split-area [size]="rightAreaSize()" [minSize]="viewport.isMobile() ? 100 : 25"
                        [maxSize]="viewport.isMobile() ? 100 : 75"
                        [visible]="rightAreaVisible()">
-          <!-- Canvas stays mounted while settings covers it — an @if would
-               destroy the renderer (iframe state, unsaved edits). -->
+          <!-- The pane stays mounted while settings covers it, which keeps
+               unsaved edits. The content it shows does not: an interactive
+               page reloads when settings closes. -->
           <div id="canvas-panel" class="canvas-panel"
                [style.display]="settingsOpen() ? 'none' : ''"
                [attr.inert]="canvasAreaHidden() ? '' : null"

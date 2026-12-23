@@ -221,7 +221,10 @@ def _read_bundled_skill(
             continue
         rel_path = path.relative_to(skill_dir).as_posix()
         validate_skill_path(rel_path)
-        bundled_files[rel_path] = path.read_text(encoding="utf-8")
+        try:
+            bundled_files[rel_path] = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue  # not text; the catalog leaves it out as well
     frontmatter, _ = parse_skill_md(bundled_files["SKILL.md"])
     name, _description = skill_identity(frontmatter)
     if name != skill_name:

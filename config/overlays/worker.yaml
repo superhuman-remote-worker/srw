@@ -155,7 +155,6 @@ limits:
     # WITHOUT the watchdog (U3 B.6) — children are bounded by their own
     # turn/token/staleness budgets, set per roster entry.
     orchestrator: 120
-    canvas: 120
     workflows: 120
     loop: 120
     agent_catalog: 120

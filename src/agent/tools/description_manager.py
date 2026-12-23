@@ -123,7 +123,7 @@ class DescriptionManager:
             "",
         ]
 
-        # Category order (matches src/tools/ packages)
+        # These first, then every other category alphabetically.
         category_order = [
             "workspace",
             "core",
@@ -139,6 +139,7 @@ class DescriptionManager:
             "communication",
             "other",
         ]
+        category_order += sorted(set(categories) - set(category_order))
 
         for category in category_order:
             if category not in categories:

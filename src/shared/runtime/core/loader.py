@@ -3895,6 +3895,7 @@ def load_agent_config(
         permission_mode=normalize_permission_mode(
             interactive_data.get("permission_mode", DEFAULT_PERMISSION_MODE)
         ),
+        narration_mode=interactive_data.get("narration_mode") or "auto",
         idle_timeout_minutes=interactive_data.get("idle_timeout_minutes", 30),
         proactive_visuals=interactive_data.get("proactive_visuals", True) is not False,
     )
@@ -4205,6 +4206,7 @@ def load_agent_config_from_dict(
         permission_mode=normalize_permission_mode(
             interactive_data.get("permission_mode", DEFAULT_PERMISSION_MODE)
         ),
+        narration_mode=interactive_data.get("narration_mode") or "auto",
         idle_timeout_minutes=interactive_data.get("idle_timeout_minutes", 30),
         proactive_visuals=interactive_data.get("proactive_visuals", True) is not False,
     )

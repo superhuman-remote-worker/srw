@@ -165,8 +165,10 @@ _POST_SPLIT_OVERLAY_REMOVALS: dict[str, tuple[str, ...]] = {
     # removed, so its interval and its auxiliary task left the shared root
     # (and the worker overlay's enable). WP6 (D36): the TTL-pinned tier was
     # retired, so default_ttl and the reranker's keep_pinned_first left too.
+    # Jobs bind no canvas tool, so its batch ceiling left the worker overlay.
     "worker": (
         "limits.tool_category_timeouts.delegation",
+        "limits.tool_category_timeouts.canvas",
         "workspace.backend",
         "memory.reranker.model",
         "context_management.keep_recent_tool_results",
