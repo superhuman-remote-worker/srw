@@ -342,6 +342,14 @@ databases:
 
 These are examples to measure against, not recommendations for every install.
 
+**After a large cleanup, expect a second wave of WAL.** SRW removes old job
+checkpoints at a limited pace, but the vacuum that PostgreSQL runs afterwards
+has its own pace. In one measured case the cleanup deleted 7 GB at about 4 MB/s
+of WAL, and the vacuum then wrote about 6.6 GB at 12 MB/s. This happens once,
+on the first upgrade to a release that cleans up an old backlog. If your WAL
+archive is slow or the volume is small, watch the archive for an hour after the
+cleanup has finished.
+
 ---
 
 ## Quick start (evaluation, single command)
@@ -2490,6 +2498,13 @@ they are, and changing values later has no effect on them:
   in the install notes. Rename that user in Keycloak; see
   [The first administrator has no Git account](../docs/troubleshooting.md#the-first-administrator-has-no-git-account).
 
+### Officers stop once when you leave 0.1.0 or older
+
+An officer's Pod from chart 0.1.0 or older ends its Session when the upgrade
+replaces it. SRW then stands the officer down, keeps its state and tells its
+owner. Commission each officer again after the upgrade; it continues with the
+state it had. Later releases replace an officer's Pod without this step.
+
 ### Migration 0185 pinned-runtime cutover
 
 Migration 0185 is not rolling-compatible with pre-0185 pinned-runtime writers.
@@ -2516,6 +2531,38 @@ commits, never roll back to an image with old pinned-runtime writers; roll
 forward instead. Verify the migration ledger and lifecycle smoke tests before
 reopening admission, then clear the acknowledgement on a later all-new-version
 upgrade.
+
+**An installation on 0.0.23 or older cannot take this step directly.** Those
+releases left the name of a deleted agent Pod on every ended or suspended
+Session. Migration 0185 refuses such a row, whatever you drain first, and the
+orchestrator then restarts with
+`dirty migration '0185_thread_runtime_generation_retirement.sql'`. Nothing is
+lost: the whole batch of migrations was rolled back. Clear the old names, after
+a backup and with no agent Pod running. You can do it before the upgrade, or
+after it has stopped here:
+
+```sql
+-- in the app database: psql -U srw -d srw
+BEGIN;
+-- Keep what is removed: it is the only record of those Pods.
+CREATE TABLE IF NOT EXISTS threads_agent_pod_before_0185 AS
+  SELECT id, status, metadata->'agent_pod' AS agent_pod
+    FROM public.threads WHERE metadata ? 'agent_pod';
+UPDATE public.threads
+   SET metadata = metadata - 'agent_pod'
+ WHERE metadata ? 'agent_pod'
+   AND agent_id IS NULL
+   AND status NOT IN ('active', 'awaiting_user');
+-- Only when the migration has already failed; otherwise this removes nothing.
+DELETE FROM schema_migrations
+ WHERE filename = '0185_thread_runtime_generation_retirement.sql'
+   AND success = FALSE;
+COMMIT;
+```
+
+Then restart the orchestrator, or start the upgrade. A row that still has an
+`agent_id` was not drained: end that Session first. When everything works, drop
+the table `threads_agent_pod_before_0185`.
 
 ### Moving the bundled Gitea from SQLite to Postgres
 
