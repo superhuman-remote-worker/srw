@@ -663,9 +663,11 @@ async def resume_thread(
     # protected-marked thread permanently mount-less. Re-engage here
     # whenever there's no ACTIVE grant on record — via the same registry
     # ``_schedule_protected_engage`` uses at create, so a concurrent attach
-    # can await this task exactly like it would the create-time one.
+    # can await this task exactly like it would the create-time one. The
+    # folder is the thread owner's, never the caller's: an admin may resume it.
     if (
-        protected_cloud_marker_state(metadata) == "on"
+        thread.get("user_id")
+        and protected_cloud_marker_state(metadata) == "on"
         and _is_protected_cloud_mode_enabled()
     ):
         ro_row = await postgres_db.get_ro_mount_by_thread(thread_id)
@@ -675,7 +677,7 @@ async def resume_thread(
             )
             _schedule_protected_engage(
                 thread_id,
-                user_id=str(user["id"]),
+                user_id=str(thread["user_id"]),
                 mount_rows=resume_mount_rows,
                 runtime_generation=resume_runtime_authority.generation,
             )
