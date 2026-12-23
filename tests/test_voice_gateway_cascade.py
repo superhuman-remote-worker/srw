@@ -409,6 +409,24 @@ async def test_the_voice_comes_back_after_sentences_without_sound(call, fakes):
 
 
 @pytest.mark.asyncio
+async def test_a_sentence_without_sound_is_not_in_the_transcript(call, fakes):
+    # Its text was given to the next sentence's audio, so the transcript was
+    # one sentence behind what the caller heard, and the line stayed busy.
+    fakes.silent = 1
+    say = "Greet the caller now with exactly these words, then listen: "
+    await call.append(
+        "instructions", say + '"Der erste Satz. Der zweite Satz. Der dritte Satz."'
+    )
+    await call.until(lambda: len(fakes.tts_inputs) == 3)
+    await call.quiet()
+    assert [t.strip() for t in call.transcripts("assistant")] == [
+        "Der zweite Satz.",
+        "Der dritte Satz.",
+    ]
+    assert not call.engine.output.speaking()
+
+
+@pytest.mark.asyncio
 async def test_a_fact_is_answered_by_the_voice(call, fakes):
     fakes.stt_texts = ["Ab wann kann ich einchecken?"]
     fakes.llm_replies = ["Der Check-in ist ab fünfzehn Uhr."]
