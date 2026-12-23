@@ -19,7 +19,17 @@ import os
 import re
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Literal, NamedTuple, Optional, Sequence, Union
+from typing import (
+    Annotated,
+    Any,
+    Dict,
+    List,
+    Literal,
+    NamedTuple,
+    Optional,
+    Sequence,
+    Union,
+)
 
 import httpx
 import yaml
@@ -55,6 +65,7 @@ from agent.core.redaction_write_guard import (
 from agent.services.knowledge.bindings import KnowledgeBinding, split_note_handle
 from agent.tools.context import ToolContext
 from agent.tools.network_access import offline_network, runs_on
+from agent.tools.vocabulary import KEEP_ORDER
 from shared.runtime.knowledge.chunker import embedding_version_for_service
 from shared.runtime.knowledge.gardener import (
     Finding,
@@ -2371,7 +2382,7 @@ def create_kb_tools(
         description: Optional[str] = None,
         tags: Optional[List[str]] = None,
         keywords: Optional[List[str]] = None,
-        confidence: Optional[NoteConfidenceValue] = None,
+        confidence: Optional[Annotated[NoteConfidenceValue, KEEP_ORDER]] = None,
         priority: PriorityValue = "normal",
         links: Optional[List[dict]] = None,
         retrieval_messages: Optional[List[str]] = None,
@@ -2769,9 +2780,9 @@ def create_kb_tools(
         note: str,
         content: Optional[str] = None,
         append: Optional[str] = None,
-        status: Optional[NoteStatusValue] = None,
-        confidence: Optional[NoteConfidenceValue] = None,
-        priority: Optional[PriorityValue] = None,
+        status: Optional[Annotated[NoteStatusValue, KEEP_ORDER]] = None,
+        confidence: Optional[Annotated[NoteConfidenceValue, KEEP_ORDER]] = None,
+        priority: Optional[Annotated[PriorityValue, KEEP_ORDER]] = None,
         add_tags: Optional[List[str]] = None,
         add_links: Optional[List[dict]] = None,
         remove_tags: Optional[List[str]] = None,
@@ -3084,9 +3095,9 @@ def create_kb_tools(
 
     @tool
     def kb_list(
-        type: Optional[NoteTypeValue] = None,
+        type: Optional[Annotated[NoteTypeValue, KEEP_ORDER]] = None,
         tag: Optional[str] = None,
-        status: Optional[NoteStatusValue] = None,
+        status: Optional[Annotated[NoteStatusValue, KEEP_ORDER]] = None,
         job_id: Optional[str] = None,
         kb: Optional[str] = None,
     ) -> str:

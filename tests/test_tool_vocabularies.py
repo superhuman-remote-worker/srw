@@ -24,7 +24,8 @@ Note ``tests/test_graph.py::TestEditCitationTool`` mocks the engine wholesale,
 so it structurally cannot catch any of this.
 """
 
-from typing import get_args
+import typing
+from typing import Literal, Optional, get_args
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -269,6 +270,49 @@ class TestSchemaConstraints:
             f"vocabulary (its docstring is stripped by defer_to_workspace)"
         )
         assert set(enum) == expected
+
+
+class TestEnumOrder:
+    """The bound tool list is part of the provider's prompt cache prefix, so an
+    enum's values must keep one order for the life of the process."""
+
+    def test_optional_vocabularies_keep_their_declared_order(self):
+        """``typing`` caches ``Optional[...]`` by equality, and two Literals
+        with the same values in another order are equal. The openai package has
+        ``Optional[Literal["low", "medium", "high"]]``, and while that was
+        cached ``edit_citation.confidence`` took its order."""
+        import inspect
+
+        from agent.tools.citation import sources
+        from agent.tools.knowledge import knowledge_tools as kb
+
+        optional_params = {
+            ("list_citations", "status"): sources.VerificationStatusValue,
+            ("edit_citation", "confidence"): sources.ConfidenceValue,
+            ("edit_citation", "extraction_method"): sources.ExtractionMethodValue,
+            ("get_annotations", "type"): sources.AnnotationTypeValue,
+            ("search_library", "source_type"): sources.SourceTypeValue,
+            ("kb_write", "confidence"): kb.NoteConfidenceValue,
+            ("kb_update", "status"): kb.NoteStatusValue,
+            ("kb_update", "confidence"): kb.NoteConfidenceValue,
+            ("kb_update", "priority"): kb.PriorityValue,
+            ("kb_list", "type"): kb.NoteTypeValue,
+            ("kb_list", "status"): kb.NoteStatusValue,
+        }
+        for clear in typing._cleanups:
+            clear()
+        for values in optional_params.values():
+            Optional[Literal[tuple(reversed(get_args(values)))]]
+
+        kb_params = inspect.signature(kb.create_kb_tools).parameters
+        built = sources.create_source_tools(MagicMock()) + kb.create_kb_tools(
+            *[MagicMock()] * len(kb_params)
+        )
+        tools = {t.name: t for t in built}
+        for (tool_name, param), values in optional_params.items():
+            assert _enum_of(tools[tool_name], param) == list(get_args(values)), (
+                f"{tool_name}.{param}"
+            )
 
 
 class TestOtherToolConstraints:
