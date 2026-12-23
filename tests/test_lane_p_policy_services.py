@@ -668,6 +668,27 @@ class TestToolOverrideBoundary:
         assert toolpolicy.session_tool_group_disabled_markers({"tools": "nope"}) == {}
         assert toolpolicy.session_tool_group_disabled_markers(None) == {}
 
+    def test_disabled_markers_are_exactly_the_groups_the_read_api_reports_off(self):
+        config = {
+            "tools": {
+                "job_control": [],
+                "job_inspection": ["get_job"],
+                "agent_catalog": None,
+                "canvas": [],
+                "catalog_authoring": [],
+            }
+        }
+        enabled = toolpolicy.session_tool_group_enablement(config)
+        assert toolpolicy.session_tool_group_disabled_markers(config) == {
+            marker: True
+            for group, marker in toolpolicy.SESSION_TOOL_DISABLED_MARKERS.items()
+            if not enabled[group]
+        }
+        assert toolpolicy.session_tool_group_disabled_markers(config) == {
+            toolpolicy.SESSION_TOOL_DISABLED_MARKERS[group]: True
+            for group in ("job_control", "canvas")
+        }
+
     def test_fleet_tools_override_reads_the_orchestrator_category(self):
         assert (
             toolpolicy.validated_session_fleet_tools_override(

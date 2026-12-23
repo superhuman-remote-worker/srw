@@ -452,13 +452,11 @@ def workflows_explicitly_disabled(
 def session_tool_group_disabled_markers(
     config_override: dict[str, Any] | None,
 ) -> dict[str, bool]:
-    tools = (config_override or {}).get("tools")
-    if not isinstance(tools, dict):
-        return {}
+    enabled = session_tool_group_enablement(config_override)
     return {
         marker: True
         for group, marker in SESSION_TOOL_DISABLED_MARKERS.items()
-        if tools.get(group) == []
+        if not enabled[group]
     }
 
 
