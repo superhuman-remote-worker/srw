@@ -809,8 +809,9 @@ func (a *App) lifecycleCommands() []*cobra.Command {
 				"cleaned up its workspace. Until then resume is refused as a conflict; run it\n"+
 				"again a minute later.\n\n"+
 				"A failed or cancelled job whose files could not be saved keeps its workspace,\n"+
-				"and resume is refused until they are saved. --discard-unsaved-files gives them\n"+
-				"up: they are lost for good, and the job starts again from its Git repository.",
+				"and resume is refused until they are saved. The job's IDE can open them then;\n"+
+				"the resumed job itself starts again from its Git repository.\n"+
+				"--discard-unsaved-files gives them up: they are lost for good.",
 			routes.JobResume, "feedback", "feedback", "What the job should do differently"),
 		a.lifecycleCommand("approve", "Approve a job that stopped for review",
 			"Approve a job that stopped for a person. A job that stopped at the end of its\n"+

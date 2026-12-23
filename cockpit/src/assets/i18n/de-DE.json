@@ -1005,7 +1005,7 @@
     "confirmCancelConfirm": "Job abbrechen",
     "unsavedResume": {
       "title": "Die Dateien dieses Jobs sind noch nicht gespeichert",
-      "message": "SRW behält den Arbeitsbereich des Jobs und versucht gerade erneut, seine Dateien zu speichern. Warten Sie einige Minuten und setzen Sie den Job dann fort, um sie zu behalten. Oder setzen Sie ihn jetzt ohne diese Dateien fort: Der Arbeitsbereich wird gelöscht, seine nicht gespeicherten Dateien gehen endgültig verloren, und der Job beginnt wieder aus seinem Git-Repository.",
+      "message": "SRW behält den Arbeitsbereich des Jobs und versucht gerade erneut, seine Dateien zu speichern. Sobald sie gespeichert sind, können Sie sie in der IDE des Jobs öffnen. Ein fortgesetzter Job beginnt immer wieder aus seinem Git-Repository. Kopieren Sie deshalb vorher, was Sie brauchen. Oder setzen Sie ihn jetzt ohne diese Dateien fort: Der Arbeitsbereich wird gelöscht, und seine nicht gespeicherten Dateien gehen endgültig verloren.",
       "dismiss": "Warten",
       "confirm": "Ohne diese Dateien fortsetzen"
     },

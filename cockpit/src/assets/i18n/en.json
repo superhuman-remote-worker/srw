@@ -1005,7 +1005,7 @@
     "confirmCancelConfirm": "Cancel job",
     "unsavedResume": {
       "title": "The files of this job are not saved yet",
-      "message": "SRW keeps the job's workspace and is trying again now to save its files. Wait a few minutes and resume again to keep them. Or resume now without them: the workspace is deleted, its unsaved files are lost for good, and the job starts again from its Git repository.",
+      "message": "SRW keeps the job's workspace and is trying again now to save its files. Once they are saved, you can open them in the job's IDE. A resumed job always starts again from its Git repository, so copy what you need before you resume it. Or resume now without them: the workspace is deleted and its unsaved files are lost for good.",
       "dismiss": "Wait",
       "confirm": "Resume without these files"
     },

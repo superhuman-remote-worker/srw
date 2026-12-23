@@ -772,9 +772,11 @@ says how often it tries again and for how long. `reason_code` in
 
 **Fix.** Repair the cause. SRW saves the files at its next try, which can be a
 day away; pressing **Resume** on a failed or cancelled Job makes it try at
-once. To give the files up and go on with the Job, press **Resume** and choose
-**Resume without these files** (`srw resume JOB --discard-unsaved-files`): the
-Job starts again from its Git repository. Deleting the Job deletes them too.
+once. Open the Job's IDE then and copy what you need before you resume the Job:
+a resumed Job starts again from its Git repository, without the saved files. To
+give the files up and go on at once, press **Resume** and choose **Resume
+without these files** (`srw resume JOB --discard-unsaved-files`). Deleting the
+Job deletes them too.
 If either says that the clean-up of the workspace is not finished
 (`Workspace cleanup is still pending`), the workspace runs but does not answer:
 SRW deletes it once it answers again or its containers have ended, because its

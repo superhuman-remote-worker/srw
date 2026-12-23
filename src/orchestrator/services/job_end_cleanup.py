@@ -61,8 +61,11 @@ def workspace_cleanup_in_progress() -> HTTPException:
 
 
 def workspace_files_not_saved() -> HTTPException:
-    """A new workspace would start without the files that are only in the kept
-    one."""
+    """A new workspace would replace the kept one, the only copy of these files.
+
+    Once they are saved the job's IDE can open them. The resumed job does not get
+    them back: it starts from its Git repository.
+    """
 
     return HTTPException(
         status_code=409,
@@ -72,10 +75,11 @@ def workspace_files_not_saved() -> HTTPException:
                 "The files of this job's workspace could not be saved yet, so "
                 "its workspace is kept and the job cannot start a new one. SRW "
                 "tries to save them again now: resume the job in a few minutes. "
-                "If it stays like this, an administrator has to check the "
-                "snapshot store. To go on without these files, resume the job "
-                "with discard_unsaved_files: true; they are deleted then, and "
-                "the job starts again from its Git repository."
+                "Once they are saved, the job's IDE can open them; the resumed "
+                "job itself starts again from its Git repository. If it stays "
+                "like this, an administrator has to check the snapshot store. "
+                "To go on without these files, resume the job with "
+                "discard_unsaved_files: true; they are deleted then."
             ),
         },
     )

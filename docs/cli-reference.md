@@ -978,8 +978,9 @@ cleaned up its workspace. Until then resume is refused as a conflict; run it
 again a minute later.
 
 A failed or cancelled job whose files could not be saved keeps its workspace,
-and resume is refused until they are saved. --discard-unsaved-files gives them
-up: they are lost for good, and the job starts again from its Git repository.
+and resume is refused until they are saved. The job's IDE can open them then;
+the resumed job itself starts again from its Git repository.
+--discard-unsaved-files gives them up: they are lost for good.
 ```
 
 | Flag | Meaning |
