@@ -24,6 +24,7 @@ import yaml
 from langchain_core.messages import HumanMessage
 
 from shared.declared_outcomes import OUTCOME_KEY
+from shared.task_status import TASK_STATUS_KEY, could_not_do
 from shared.deliverable_contract import (
     KB_DELIVERABLE_PREFIX,
     PR_DELIVERABLE_PREFIX,
@@ -1357,7 +1358,9 @@ def finalize_job(
     """Finalize the job after job_complete is called.
 
     Behavior depends on autonomy level:
-    - full: Write job_completion.json directly, auto-complete (no freeze)
+    - full: Write job_completion.json directly, auto-complete (no freeze).
+      A decision that says the task could not be done reports ``failed``
+      instead (shared.task_status)
     - All others: Write job_frozen.json with freeze_type="job_complete"
 
     Actions:
@@ -1497,9 +1500,12 @@ def finalize_job(
             pass
 
     if autonomy == "full":
-        # Full autonomy: auto-complete without freezing
+        # Full autonomy: end without freezing. No person looks at this job
+        # before it ends, so a task the agent says it could not do must not
+        # be reported as a finished one.
+        task_not_done = could_not_do(final_data)
         completion_data = {
-            "status": "job_completed",
+            "status": "failed" if task_not_done else "job_completed",
             "timestamp": datetime.now().isoformat(),
             "summary": final_data.get("summary", "Job completed"),
             "deliverables": final_data.get("deliverables", []),
@@ -1513,6 +1519,8 @@ def finalize_job(
             # The outcome a job with declared outcomes ended with
             # (shared.declared_outcomes); the orchestrator reads it from here.
             completion_data[OUTCOME_KEY] = final_data[OUTCOME_KEY]
+        if task_not_done:
+            completion_data[TASK_STATUS_KEY] = final_data[TASK_STATUS_KEY]
         if "citations" in final_data:
             completion_data["citations"] = final_data["citations"]
         if "evidence" in final_data:
@@ -1530,7 +1538,9 @@ def finalize_job(
         )
 
         logger.info(
-            f"[{job_id}] JOB AUTO-COMPLETED (autonomy=full): {completion_data['summary']}"
+            f"[{job_id}] JOB "
+            f"{'COULD NOT DO ITS TASK' if task_not_done else 'AUTO-COMPLETED'} "
+            f"(autonomy=full): {completion_data['summary']}"
         )
         logger.info(f"[{job_id}] Deliverables: {completion_data['deliverables']}")
 
@@ -1572,9 +1582,14 @@ def finalize_job(
         if todo_manager:
             todo_manager.archive("final")
 
+        ended = (
+            "[JOB_FAILED] Job ended: its task could not be done (autonomy=full)."
+            if task_not_done
+            else "[JOB_COMPLETED] Job auto-completed (autonomy=full)."
+        )
         completion_msg = HumanMessage(
             content=(
-                f"[JOB_COMPLETED] Job auto-completed (autonomy=full).\n"
+                f"{ended}\n"
                 f"Wrote: {output_path}\n"
                 f"Summary: {completion_data['summary']}\n"
                 f"Deliverables: {len(completion_data['deliverables'])} files\n"
@@ -1586,7 +1601,7 @@ def finalize_job(
             success=True,
             state_updates={
                 "messages": [completion_msg],
-                "goal_achieved": True,
+                "goal_achieved": not task_not_done,
                 "should_stop": True,
                 "is_final_phase": False,
             },
@@ -1609,6 +1624,9 @@ def finalize_job(
         freeze_data["notes"] = final_data["notes"]
     if OUTCOME_KEY in final_data:
         freeze_data[OUTCOME_KEY] = final_data[OUTCOME_KEY]
+    if could_not_do(final_data):
+        # The job waits for a person as any other; the review shows this.
+        freeze_data[TASK_STATUS_KEY] = final_data[TASK_STATUS_KEY]
     if "citations" in final_data:
         freeze_data["citations"] = final_data["citations"]
     if "evidence" in final_data:

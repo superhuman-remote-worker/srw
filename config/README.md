@@ -519,8 +519,8 @@ under `review`. Autonomy applies to jobs only; sessions and subagents ignore it.
 | `guided` | freeze | freeze | - | freeze |
 | `dependent` | freeze | freeze | freeze | freeze |
 
-- **`full`** — Fully autonomous. Never freezes. On `job_complete`, the agent writes `job_completion.json` directly and the orchestrator marks the job `completed` (or starts the critic when `verification.enabled`).
-- **`review`** (default) — Runs freely through all phases but freezes after `job_complete` for human review before marking as completed.
+- **`full`** — Fully autonomous. Never freezes. On `job_complete`, the agent writes `job_completion.json` directly and the orchestrator marks the job `completed` (or starts the critic when `verification.enabled`). When the agent says it could not do the task (`job_complete` with `task_status: could_not_do`), the job ends `failed` with the agent's summary as the reason, and no critic starts.
+- **`review`** (default) — Runs freely through all phases but freezes after `job_complete` for human review before marking as completed. A job that could not do its task stops for review as well, and the review says so.
 - **`partial`** — Freezes after the first strategic phase boundary for early feedback, then runs freely. Freezes again at `job_complete`.
 - **`guided`** — Freezes at every strategic phase boundary for review. Tactical phases run freely. Freezes at `job_complete`.
 - **`dependent`** — Freezes at every phase boundary (strategic and tactical). Maximum human oversight.

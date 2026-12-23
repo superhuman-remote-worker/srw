@@ -4595,6 +4595,7 @@
       "created": "Created: {{date}}"
     },
     "summaryEmpty": "No summary provided",
+    "taskNotDone": "The agent says it could not do the task.",
     "noFrozenData": "No frozen job data available",
     "links": {
       "sourceRepository": "Source repository",

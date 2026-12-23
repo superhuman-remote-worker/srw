@@ -13,6 +13,7 @@ import re
 from typing import Any
 
 from shared.permission_modes import normalize_permission_mode
+from shared.task_status import TASK_STATUS_KEY, could_not_do
 
 
 def _mask_url(url: str) -> str:
@@ -1491,6 +1492,9 @@ def format_frozen_job(job_id: str, data: dict[str, Any]) -> str:
     """Format frozen job review data."""
     lines = [f"Frozen job review: {job_id}\n"]
 
+    if could_not_do(data):
+        lines.append("Task status: the agent could not do the task\n")
+
     if data.get("summary"):
         lines.append(f"Summary:\n{data['summary']}\n")
 
@@ -1512,7 +1516,7 @@ def format_frozen_job(job_id: str, data: dict[str, Any]) -> str:
         lines.append(f"Agent notes:\n{data['notes']}")
 
     # Include any other top-level fields
-    skip = {"summary", "confidence", "deliverables", "notes"}
+    skip = {"summary", "confidence", "deliverables", "notes", TASK_STATUS_KEY}
     for key, value in data.items():
         if key not in skip:
             if isinstance(value, str) and len(value) > 300:
@@ -1769,6 +1773,8 @@ def format_completion_report(job_id: str, data: dict[str, Any]) -> str:
     if data.get("source_revision"):
         lines.append(f"Completion revision: {str(data['source_revision'])[:12]}")
     lines.append("")
+    if could_not_do(report):
+        lines.append("Task status: the agent could not do the task\n")
     if report.get("summary"):
         lines.append(f"Summary:\n{report['summary']}\n")
     if report.get("confidence") is not None:

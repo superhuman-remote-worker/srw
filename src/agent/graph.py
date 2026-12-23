@@ -178,6 +178,7 @@ from agent.core.workspace import WorkspaceManager
 from shared.runtime.core.workspace_backend import WorkspaceUnavailableError
 from shared.runtime.llm.exceptions import ContextOverflowError
 from shared.job_steering import queued_reply_key
+from shared.task_status import could_not_do
 from shared.tool_arg_coercion import coerce_tool_args
 from agent.llm.response_guards import is_degenerate_response
 from agent.managers import TodoManager, TodoStatus, PlanManager, MemoryManager
@@ -4612,6 +4613,14 @@ def create_check_goal_node(
             goal_achieved = state.get("goal_achieved", False)
             decision = "goal_achieved" if goal_achieved else "frozen"
             reason = "job_completed" if goal_achieved else "job_frozen_for_review"
+            stop_report = state.get("freeze_data")
+            if (
+                isinstance(stop_report, dict)
+                and stop_report.get("status") == "failed"
+                and could_not_do(stop_report)
+            ):
+                # Full autonomy: nobody reviews it, the job ends as failed.
+                reason = "job_could_not_do_its_task"
 
             logger.info(
                 f"[{job_id}] Stop signal detected (goal_achieved={goal_achieved}) "

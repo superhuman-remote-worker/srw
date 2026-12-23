@@ -54,6 +54,7 @@ from orchestrator.services.project_loop_spawn import (
 )
 from orchestrator.services.session_wake import notify_officer
 from shared.runtime.services.knowledge_store import age_moving_notes
+from shared.task_status import could_not_do_reason
 
 logger = logging.getLogger(__name__)
 
@@ -705,7 +706,7 @@ async def prepare_atomic_project_loop_advance(
     statuses = await dependencies.store.get_loop_stage_member_statuses(stage_ids)
     expectation = LoopAdvanceExpectation.from_rows(loop, statuses)
     failed = bool(result.get("error")) or job.get("status") == "failed"
-    raw_error = result.get("error")
+    raw_error = result.get("error") or could_not_do_reason(result.get("freeze_data"))
     if isinstance(raw_error, Mapping):
         raw_error = raw_error.get("message") or str(dict(raw_error))
     member_error = (str(raw_error) if raw_error else "job failed") if failed else None
@@ -1500,7 +1501,7 @@ async def advance_loop_member(
     failed = bool(result.get("error")) or job.get("status") == "failed"
     # The agent's error may be a structured dict (e.g. the cooldown fail-fast);
     # loop last_error and the retro want the human message, not the dict.
-    _err = result.get("error")
+    _err = result.get("error") or could_not_do_reason(result.get("freeze_data"))
     if isinstance(_err, dict):
         _err = _err.get("message") or str(_err)
     member_error = (str(_err) if _err else "job failed") if failed else None

@@ -34,6 +34,7 @@ from agent.tools.context import ToolContext
 from agent.tools.core.todo import close_last_pending_todo
 
 from shared.declared_outcomes import OUTCOME_KEY, declared_outcomes
+from shared.task_status import TASK_COULD_NOT_DO, TASK_DONE, TASK_STATUS_KEY
 from shared.tool_catalog.definitions import (
     JOB_TOOLS_METADATA as JOB_TOOLS_METADATA,
 )
@@ -64,12 +65,14 @@ _missing_deliverable_refused: set = set()
 JOB_COMPLETE_DESCRIPTION_WITHOUT_TODO_TOOL = """End the job and hand in its result.
 
 Call this when the task in the brief is done, or when it cannot be done (then
-say so in the summary). This call ends the job.
+set task_status and say why in the summary). This call ends the job.
 
 Args:
     summary: What was done, and anything that could not be done (2-5 sentences)
     deliverables: The files you created or changed, as workspace paths. List
         only files that exist; an empty list is valid.
+    task_status: "done" (default), or "could_not_do" when the task could not
+        be done. The summary then says what stopped you.
     confidence: Your confidence that the task is done (0.0-1.0, default 1.0)
     notes: Optional notes about limitations, edge cases, or recommendations
     evidence: Optional declared evidence entries for supervision review.
@@ -174,11 +177,13 @@ def create_job_tools(context: ToolContext) -> List[Any]:
         evidence: Optional[List[Dict[str, str]]] = None,
         tool_call_id: Optional[str] = None,
         outcome: Optional[str] = None,
+        task_status: str = TASK_DONE,
     ) -> str:
         """What ``job_complete`` does, for every variant of the tool.
 
         ``outcome`` is set only by the variant an expert with declared
-        outcomes gets (``shared.declared_outcomes``).
+        outcomes gets (``shared.declared_outcomes``). ``task_status`` is kept
+        only when it says the task could not be done (``shared.task_status``).
         """
         try:
             # A job without todo_complete closes its one task with this call:
@@ -365,6 +370,12 @@ def create_job_tools(context: ToolContext) -> List[Any]:
                     "Re-call job_complete with the corrected list."
                 )
 
+            if task_status == TASK_COULD_NOT_DO:
+                # The number means "how sure the task is done". A model that
+                # leaves the default must not hand in a task it could not do
+                # with 100% beside it.
+                confidence = 0.0
+
             # Delivery: Markdown deliverables get footnote definitions for the
             # citation handles they use, and the report states which citations
             # are still unverified (citation engine overhaul WP4).
@@ -387,6 +398,8 @@ def create_job_tools(context: ToolContext) -> List[Any]:
                 final_data["notes"] = notes
             if outcome is not None:
                 final_data[OUTCOME_KEY] = outcome
+            if task_status == TASK_COULD_NOT_DO:
+                final_data[TASK_STATUS_KEY] = TASK_COULD_NOT_DO
             if citation_delivery and citation_delivery["citations"]["total"]:
                 final_data["citations"] = citation_delivery["citations"]
             # E4: declared evidence rides the freeze into the completion
@@ -410,8 +423,11 @@ def create_job_tools(context: ToolContext) -> List[Any]:
                 from agent.api.orchestrator_client import CompletionDecisionError
 
                 # The outcome is sent only when the expert declares outcomes,
-                # so every other job's journal call is what it always was.
+                # the task status only when the task could not be done, so
+                # every other job's journal call is what it always was.
                 outcome_fields = {OUTCOME_KEY: outcome} if outcome is not None else {}
+                if TASK_STATUS_KEY in final_data:
+                    outcome_fields[TASK_STATUS_KEY] = final_data[TASK_STATUS_KEY]
                 try:
                     journal = await client.record_completion_decision(
                         job_id=context.job_id,
@@ -468,6 +484,8 @@ def create_job_tools(context: ToolContext) -> List[Any]:
             citation_line = _citation_delivery_line(citation_delivery)
             if outcome is not None:
                 citation_line += f"\nOutcome: {outcome}"
+            if task_status == TASK_COULD_NOT_DO:
+                citation_line += "\nTask status: could not be done"
             if not todo_tool_bound:
                 warning_line = ""
                 if validation_warnings:
@@ -527,6 +545,7 @@ def create_job_tools(context: ToolContext) -> List[Any]:
     async def job_complete(
         summary: str,
         deliverables: List[str],
+        task_status: Literal["done", "could_not_do"] = "done",
         confidence: float = 1.0,
         notes: Optional[str] = None,
         evidence: Optional[List[Dict[str, str]]] = None,
@@ -545,6 +564,8 @@ def create_job_tools(context: ToolContext) -> List[Any]:
         Args:
             summary: Brief description of what was accomplished across all phases (2-5 sentences)
             deliverables: List of ALL output files created during the job
+            task_status: "done" (default), or "could_not_do" when the task could
+                not be done. The summary then says what stopped you.
             confidence: Overall confidence the job is truly complete (0.0-1.0, default 1.0)
             notes: Optional notes about limitations, edge cases, or recommendations
             evidence: Optional declared evidence entries for supervision review.
@@ -558,7 +579,13 @@ def create_job_tools(context: ToolContext) -> List[Any]:
             Confirmation that phase is marked as final, or error if in tactical phase
         """
         return await _complete(
-            summary, deliverables, confidence, notes, evidence, tool_call_id
+            summary,
+            deliverables,
+            confidence,
+            notes,
+            evidence,
+            tool_call_id,
+            task_status=task_status,
         )
 
     # Python 3.12 retains docstring indentation that 3.13 strips. Keep
@@ -614,6 +641,7 @@ def _job_complete_with_outcome(
         summary: str,
         deliverables: List[str],
         outcome: outcome_type,  # type: ignore[valid-type]
+        task_status: Literal["done", "could_not_do"] = "done",
         confidence: float = 1.0,
         notes: Optional[str] = None,
         evidence: Optional[List[Dict[str, str]]] = None,
@@ -627,6 +655,7 @@ def _job_complete_with_outcome(
             evidence,
             tool_call_id,
             outcome=outcome,
+            task_status=task_status,
         )
 
     job_complete.metadata = {

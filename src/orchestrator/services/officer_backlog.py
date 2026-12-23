@@ -23,8 +23,9 @@ the stable durable-post row lock, and a unique index on ``(project_id, ticket)``
 over non-terminal jobs refuses a racing second claim outright.
 
 **Failures and outages are different things.** The pool breaker counts job
-failures only. An honest ``goal_achieved=false`` never trips it — punishing a
-truthful negative report is how you train a fleet to stop filing them — and
+failures only. An honest "I could not do the task" (``task_status`` of
+``job_complete``) never trips it — punishing a truthful negative report is how
+you train a fleet to stop filing them — and
 neither does a KB outage, a usage-ledger hiccup, or an exception in this module.
 Infra problems log and retry; they never open a breaker.
 """
@@ -71,6 +72,7 @@ from orchestrator.services.work_categories import (
     resolve_expert,
 )
 from shared.backlog_tags import READY_TAG, category_tag
+from shared.task_status import could_not_do
 
 logger = logging.getLogger(__name__)
 
@@ -275,10 +277,11 @@ def evaluate_breaker(
 
     ``recent`` is the pool's terminal ticket-claiming jobs, newest first. The
     breaker opens when the two most recent outcomes on DISTINCT tickets are both
-    ``failed`` — a chain, not an incident. Returns None when it should not trip,
-    including when it already tripped on this same newest failure: re-deriving
-    from history alone would re-open the breaker forever once those two rows
-    stop changing.
+    ``failed`` — a chain, not an incident. A job that failed because its agent
+    said it could not do the task ran as it should: it is no link in that
+    chain. Returns None when it should not trip, including when it already
+    tripped on this same newest failure: re-deriving from history alone would
+    re-open the breaker forever once those two rows stop changing.
     """
     outcomes: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -292,7 +295,7 @@ def evaluate_breaker(
             break
     if len(outcomes) < BREAKER_FAILURES:
         return None
-    if any(job.get("status") != "failed" for job in outcomes):
+    if any(job.get("status") != "failed" or could_not_do(job) for job in outcomes):
         return None
     newest = str(outcomes[0].get("id"))
     prior = (state.get("backlog_breakers") or {}).get(pool) or {}

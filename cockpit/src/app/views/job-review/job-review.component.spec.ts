@@ -458,6 +458,19 @@ describe('JobReviewComponent delivery section', () => {
       expect(toast.danger).not.toHaveBeenCalled();
     });
 
+    it('says that the agent could not do the task, and only then', async () => {
+      frozen = {summary: 'No shell tool.', confidence: 0, task_status: 'could_not_do'};
+      let host = await render();
+      expect(host.querySelector('.task-not-done')?.textContent?.trim()).toBe(
+        'The agent says it could not do the task.',
+      );
+
+      TestBed.resetTestingModule();
+      frozen = {summary: 'Unsure about the result.', confidence: 0};
+      host = await render();
+      expect(host.querySelector('.task-not-done')).toBeNull();
+    });
+
     it('saves a file the summary links to', async () => {
       frozen = {summary: 'See [the report](output/report.md).'};
       const root = await render();

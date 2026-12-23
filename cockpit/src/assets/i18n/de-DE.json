@@ -4595,6 +4595,7 @@
       "created": "Erstellt: {{date}}"
     },
     "summaryEmpty": "Keine Zusammenfassung vorhanden",
+    "taskNotDone": "Der Agent gibt an, dass er die Aufgabe nicht erledigen konnte.",
     "noFrozenData": "Keine eingefrorenen Job-Daten verfügbar",
     "links": {
       "sourceRepository": "Quell-Repository",

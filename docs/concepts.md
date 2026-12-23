@@ -184,7 +184,7 @@ off with the chart value `canvas.sharedBrowser.enabled: false`.
 | `pending_review` | The agent stopped for a person: the work is done under an autonomy level that requires review, or it reached a phase boundary where its autonomy level pauses. Approving continues or completes it. |
 | `paused` | Stopped, to be resumed — for example after its agent went offline, during a model or memory outage, or when its workspace must be upgraded. The orchestrator dispatches such jobs again from their last checkpoint. |
 | `completed` | Finished, either on its own under **Full** autonomy or after approval. |
-| `failed` | Ended with an error, or a retry limit was exhausted. |
+| `failed` | Ended with an error, a retry limit was exhausted, or the agent said under **Full** autonomy that it could not do the task. |
 
 You may also see `cancelled` (stopped by a person), `reviewing` (a critic is
 verifying the result), `waiting` (waiting for delegated work) and
@@ -229,6 +229,10 @@ each user may choose.
 
 A job without phases stops once, at its end: `partial`, `guided` and
 `dependent` then behave like `review`.
+
+An agent that could not do its task says so when it ends the job. Under `full`
+the job is then `failed`, with the agent's reason as its error. At every other
+level it stops for review, and the review says so.
 
 A job at `full` also applies its own changes to the project's cloud folder when
 it completes, where the other levels show them to the owner as a diff first.

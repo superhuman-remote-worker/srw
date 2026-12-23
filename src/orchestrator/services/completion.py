@@ -35,6 +35,7 @@ from shared.job_freeze_types import (
     ERROR_IMMUNE_FREEZE_TYPES,
     SUBJOB_REDISPATCH_FREEZE_TYPES,
 )
+from shared.task_status import could_not_do, could_not_do_reason
 
 logger = logging.getLogger(__name__)
 
@@ -1713,6 +1714,12 @@ def llm_outage_backoff_seconds(
     return delay
 
 
+def _is_loop_job(job: dict[str, Any]) -> bool:
+    from orchestrator.services.project_loops import job_loop_id
+
+    return bool(job_loop_id(job))
+
+
 def determine_job_status(
     job: dict[str, Any],
     result: dict[str, Any],
@@ -1756,6 +1763,21 @@ def determine_job_status(
         or freeze_type == "job_complete"
         or fd.get("status") == "job_completed"
     )
+
+    # The agent ended the job itself and said the task could not be done
+    # (``job_complete``'s explicit ``task_status``, never its confidence or its
+    # words). Under full autonomy it reports ``status: failed``: no person and
+    # no critic follows, so the job must not end as a success. A loop job
+    # never waits for a person either. Every other job goes on to review
+    # below, where the reviewer sees the task status. An error in the same
+    # report (a workspace that went away at the end) does not replace the
+    # agent's own reason.
+    if (
+        should_stop
+        and could_not_do(fd)
+        and (fd.get("status") == "failed" or _is_loop_job(job))
+    ):
+        return ("failed", could_not_do_reason(fd))
 
     if error:
         error_msg = (
@@ -1887,9 +1909,7 @@ def determine_job_status(
     # its retro), never `pending_review`. Found live: a campaign member that
     # finished without freeze_data wedged the P1 smoke loop.
     # knowledge-base/knowledge/features/loop_campaign_scheduling.md.
-    from orchestrator.services.project_loops import job_loop_id
-
-    is_loop_job = bool(job_loop_id(job))
+    is_loop_job = _is_loop_job(job)
 
     # Job completion (any autonomy level)
     if is_completion:
@@ -2158,7 +2178,8 @@ def format_verification_instructions(
             target_config=config_name,
             target_description=description,
             deliverables_list=deliverables_list,
-            agent_summary=freeze_data.get("summary", "*(no summary provided)*"),
+            agent_summary=could_not_do_reason(freeze_data)
+            or freeze_data.get("summary", "*(no summary provided)*"),
             agent_confidence=confidence_str,
             prior_findings=prior_findings
             or "No open findings from previous rounds were supplied.",

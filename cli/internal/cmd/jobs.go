@@ -1226,7 +1226,7 @@ func (a *App) describeJob(ctx context.Context, typed string) error {
 	// A finished job's report repeats what it handed over; print it once.
 	if frozen != nil && (report == nil || report["report"] == nil) {
 		fmt.Fprintf(a.Out, "\nHanded over when it stopped:\n")
-		printFields(a.Out, frozen, "summary", "deliverables", "confidence", "notes", "type", "reason")
+		printFields(a.Out, frozen, "task_status", "summary", "deliverables", "confidence", "notes", "type", "reason")
 	}
 	if report != nil {
 		if body := report["report"]; body != nil {

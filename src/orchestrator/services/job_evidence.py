@@ -40,6 +40,7 @@ from PIL import Image, UnidentifiedImageError
 
 from orchestrator.services.deliverable_gate import normalize_deliverable_path
 from shared.content_redaction import sanitize
+from shared.task_status import TASK_COULD_NOT_DO, TASK_STATUS_KEY, could_not_do
 
 logger = logging.getLogger(__name__)
 
@@ -223,7 +224,12 @@ def _completion_report_payload(
         if not isinstance(candidate, dict):
             continue
         if candidate.get("summary") or candidate.get("deliverables"):
+            # Only a job that said it could not do its task has the key.
+            task_status = (
+                {TASK_STATUS_KEY: TASK_COULD_NOT_DO} if could_not_do(candidate) else {}
+            )
             return {
+                **task_status,
                 "summary": candidate.get("summary"),
                 "deliverables": candidate.get("deliverables") or [],
                 "confidence": candidate.get("confidence"),

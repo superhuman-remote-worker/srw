@@ -45,6 +45,7 @@ from shared.session_subagent_authority import (
 )
 from shared.session_subagent_batch import session_subagent_batch_delivery_id
 from shared.session_attach_cleanup_identity import PreSetupWorkspaceIdentity
+from shared.task_status import could_not_do_reason
 from shared.workspace_upgrade import WORKSPACE_UPGRADE_SEED_CAPABILITY
 from shared import run_record_executor_identity
 
@@ -4002,6 +4003,7 @@ class OrchestratorClient:
         confidence: float,
         notes: Optional[str] = None,
         outcome: Optional[str] = None,
+        task_status: Optional[str] = None,
     ) -> dict[str, Any]:
         """Durably journal the job_complete decision before the tool returns.
 
@@ -4027,6 +4029,10 @@ class OrchestratorClient:
             # Only a job whose expert declares outcomes sends one
             # (shared.declared_outcomes); every other body is unchanged.
             payload["outcome"] = outcome
+        if task_status is not None:
+            # Only a job that could not do its task sends one
+            # (shared.task_status).
+            payload["task_status"] = task_status
         try:
             response = await self._client.post(url, json=payload)
         except httpx.RequestError as e:
@@ -4627,7 +4633,8 @@ class OrchestratorClient:
                 target_config=config_name,
                 target_description=description,
                 deliverables_list=deliverables_list,
-                agent_summary=freeze_data.get("summary", "*(no summary provided)*"),
+                agent_summary=could_not_do_reason(freeze_data)
+                or freeze_data.get("summary", "*(no summary provided)*"),
                 agent_confidence=confidence_str,
             )
         except KeyError as e:

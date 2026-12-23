@@ -37367,6 +37367,7 @@ class PostgresDB:
                                live.completion_outcome_kind,
                                claim.completion_outcome_kind_at_delete
                            ) AS completion_outcome_kind,
+                           live.freeze_data->>'task_status' AS task_status,
                            claim.claimed_at AS created_at,
                            COALESCE(live.updated_at, claim.job_deleted_at,
                                     claim.claimed_at) AS updated_at,

@@ -43,6 +43,7 @@ interface FrozenJobData {
   summary?: string;
   deliverables?: string[];
   confidence?: number;
+  task_status?: string;    // "could_not_do" when the agent says it could not do the task; absent otherwise
   notes?: string;
   phase_number?: number;
   frozen_at?: string;
@@ -286,6 +287,9 @@ export function deliverableFilePath(deliverable: string): string | null {
           @if (frozenData()) {
             <div class="section">
               <div class="section-header">{{ 'jobReview.sections.summary' | transloco }}</div>
+              @if (frozenData()!.task_status === 'could_not_do') {
+                <div class="task-not-done" role="status">{{ 'jobReview.taskNotDone' | transloco }}</div>
+              }
               @if (frozenData()!.summary; as summary) {
                 <markdown
                   class="summary-text"
@@ -719,6 +723,13 @@ export function deliverableFilePath(deliverable: string): string | null {
       .summary-text.muted {
         color: var(--text-muted);
         font-style: italic;
+      }
+
+      .task-not-done {
+        margin-bottom: 6px;
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--warning);
       }
 
       /* Confidence */

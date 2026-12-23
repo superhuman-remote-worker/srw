@@ -375,7 +375,8 @@ srw apply -f experts/
 srw run -f task.md --expert reviewer --autonomy full --wait --timeout 2h
 ```
 
-- `--autonomy full` lets the job complete without a person. Without it the
+- `--autonomy full` lets the job complete without a person. A job whose agent
+  could not do the task then ends as failed, so `--wait` reports it. Without it the
   job stops for review and `--wait` exits with 10. If a review is what you
   want, `srw wait JOB --for status=pending_review` exits with 0 at that
   point.
