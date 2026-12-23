@@ -39,6 +39,9 @@ TERMINAL_JOB_STATUSES = frozenset(
 )
 TERMINAL_RUN_STATUSES = frozenset({"done", "cancelled"})
 TAIL_ANOMALY_FRACTION = 0.15
+# Longer than this between two main requests and the job probably sat out a
+# provider outage: far past the retries of one call.
+OUTAGE_GAP_MINUTES = 15
 SWEEP_SECONDS = int(os.getenv("BENCH_SWEEP_SECONDS", "30"))
 # Cross-replica sweep claim, hashed server-side via hashtext(). Mirrored in
 # orchestrator/database/lock_ids.py for the collision audit.
@@ -936,6 +939,8 @@ def analyze_job_metrics(
         "tail_anomaly": False,
         "tail_requests": 0,
         "tail_req": 0,
+        "max_request_gap_minutes": None,
+        "outage_suspect": False,
     }
     if not normalized_requests:
         result.update(analyze_claim_metrics(claim_timings, job_wall_seconds=None))
@@ -944,6 +949,16 @@ def analyze_job_metrics(
     t0 = normalized_requests[0]["ts"]
     t1 = normalized_requests[-1]["ts"]
     job_wall_seconds = max(0.0, (t1 - t0).total_seconds())
+    max_gap_minutes = max(
+        (
+            (later["ts"] - earlier["ts"]).total_seconds() / 60
+            for earlier, later in zip(normalized_requests, normalized_requests[1:])
+        ),
+        default=None,
+    )
+    if max_gap_minutes is not None:
+        result["max_request_gap_minutes"] = round(max_gap_minutes, 3)
+        result["outage_suspect"] = max_gap_minutes > OUTAGE_GAP_MINUTES
     input_tokens = [
         int(request.get("input_tokens") or 0) for request in normalized_requests
     ]
@@ -1090,7 +1105,9 @@ def build_aggregates(
             clean = [
                 row
                 for row in terminal
-                if row.get("classification") != "infra" and not row.get("tail_anomaly")
+                if row.get("classification") != "infra"
+                and not row.get("tail_anomaly")
+                and not row.get("outage_suspect")
             ]
             metrics = {
                 "wall_minutes": metric_summary(
@@ -1134,6 +1151,9 @@ def build_aggregates(
                 ),
                 "tail_anomaly_jobs": sum(
                     1 for row in terminal if row.get("tail_anomaly")
+                ),
+                "outage_suspect_jobs": sum(
+                    1 for row in terminal if row.get("outage_suspect")
                 ),
                 "included_jobs": len(clean),
                 "metrics": metrics,
@@ -1224,6 +1244,7 @@ async def compute_bench_report(
 __all__ = [
     "BenchStateError",
     "BenchStore",
+    "OUTAGE_GAP_MINUTES",
     "SWEEP_SECONDS",
     "TAIL_ANOMALY_FRACTION",
     "TERMINAL_JOB_STATUSES",

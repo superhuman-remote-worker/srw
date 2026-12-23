@@ -222,12 +222,67 @@ def test_no_first_llm_request_is_classified_as_infra():
         "tail_anomaly": False,
         "tail_requests": 0,
         "tail_req": 0,
+        "max_request_gap_minutes": None,
+        "outage_suspect": False,
         "claims": None,
         "setup_s": None,
         "handoff_dead_s": None,
         "overhead_pct": None,
         "mcp_attached": None,
     }
+
+
+def _job_with_gap(gap: timedelta, *, status: str = "completed") -> dict:
+    """Steady requests, one ``gap`` in the middle of them."""
+    start = datetime(2026, 8, 5, 11, 40, tzinfo=timezone.utc)
+    before = [_request(start + timedelta(minutes=i)) for i in range(5)]
+    after = [_request(before[-1]["ts"] + gap + timedelta(minutes=i)) for i in range(5)]
+    return analyze_job_metrics(
+        job_id="job-gap",
+        status=status,
+        requests=after + before,
+        phase_events=[],
+    )
+
+
+def test_a_job_that_stalled_mid_run_is_an_outage_suspect():
+    stalled = _job_with_gap(timedelta(minutes=178), status="failed")
+    assert stalled["max_request_gap_minutes"] == 178.0
+    assert stalled["outage_suspect"] is True
+    assert stalled["classification"] == "job"
+
+    steady = _job_with_gap(timedelta(minutes=15))
+    assert steady["max_request_gap_minutes"] == 15.0
+    assert steady["outage_suspect"] is False
+
+
+def test_a_single_request_has_no_gap():
+    row = analyze_job_metrics(
+        job_id="job-one",
+        status="completed",
+        requests=[_request(datetime(2026, 8, 5, tzinfo=timezone.utc))],
+        phase_events=[],
+    )
+    assert row["max_request_gap_minutes"] is None
+    assert row["outage_suspect"] is False
+
+
+def test_aggregates_exclude_outage_suspects_and_count_them():
+    spec = {"tasks": [{"id": "S4"}], "arms": [{"name": "default"}], "replicates": 2}
+    jobs = [
+        {**_job_with_gap(gap, status=status), "task": "S4", "arm": "default"}
+        for gap, status in (
+            (timedelta(minutes=2), "completed"),
+            (timedelta(minutes=178), "failed"),
+        )
+    ]
+
+    [aggregate] = build_aggregates(spec, jobs)
+
+    assert aggregate["terminal_jobs"] == 2
+    assert aggregate["outage_suspect_jobs"] == 1
+    assert aggregate["included_jobs"] == 1
+    assert aggregate["metrics"]["wall_minutes"] == {"median": 10, "min": 10, "max": 10}
 
 
 def test_aggregates_exclude_infra_and_tail_anomalies():
