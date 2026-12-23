@@ -213,7 +213,7 @@ the commit the job ended on; it does not take the agent's word for it.
 | `summary`, `notes`, `outcome` | What the agent wrote, or `null`. |
 | `checks` | What the agent says it checked: `title`, `status` (`passed`, `failed`, `not_checked`), `detail`, and the `evidence_ids` of the files that show it. |
 | `deliverables` | Each named deliverable with its `status`: `found`, `empty`, `missing` or `not_checked`. For the last one `reason` says why: the file is in an attached repository (`in_repository`), it is a knowledge note or a pull request, or the job's repository could not be read (`storage_unavailable`). A `found` file over 25 MB has the reason `too_large`: it is there, but the content request answers `413`. A symbolic link does not count as a file. |
-| `evidence` | Screenshots, reports, recordings and other files that show the result. `origin` is `declared` when the agent listed the file and `collected` when it only left it in the workspace's `evidence/` folder. |
+| `evidence` | Screenshots, reports, recordings and other files that show the result. `origin` is `declared` when the agent listed the file and `collected` when it only left it in the workspace's `evidence/` folder. When the agent listed evidence, copies of a listed file and files unchanged since an earlier round are not collected. |
 | `review` | The reviewing agent's last word (`approved` or `returned`), the number of rounds and its open findings, or `null`. |
 | `citations` | How many citations the job has and how many are verified, or `null`. |
 
