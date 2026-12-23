@@ -1,5 +1,6 @@
 import type {
   JobResult,
+  JobResultCheck,
   JobResultDeliverable,
   JobResultEvidence,
   JobResultPreview,
@@ -78,11 +79,11 @@ function names(values: string[], lang: string): string {
 }
 
 /**
- * The verdict in sentences: first what stands against the result, by name,
- * then what is known, each with the one who vouches for it: SRW looked for the
- * files, the agent reports its checks, a second agent reviewed. A fact that
- * only repeats a reason is left out. The agent's own estimate appears only as
- * a doubt (`agent_unsure`); a high one is never mentioned.
+ * The verdict in sentences: first what stands against the result, by name and
+ * each from the one who vouches for it, then what SRW found when it looked for
+ * the files. Checks and reviews that went well are counted on their own rows
+ * below the files, so they are not said here again. The agent's own estimate
+ * appears only as a doubt (`agent_unsure`); a high one is never mentioned.
  */
 export function verdictLines(
   result: JobResult,
@@ -104,7 +105,10 @@ export function verdictLines(
         return [];
     }
   };
+  const blocked = result.verdict.reasons.some((reason) => reason.code === 'review_blocking');
   for (const reason of result.verdict.reasons) {
+    // Beside a point that must be fixed, a remark is only counted on its row.
+    if (reason.code === 'review_findings' && blocked) continue;
     lines.push({
       // A review can end without approval and without naming a point.
       key:
@@ -143,28 +147,61 @@ export function verdictLines(
     fact('platform', 'fact.pullRequest', {number: pullRequest});
   }
 
-  const passed = result.checks.filter((c) => c.status === 'passed').length;
-  const failed = result.checks.filter((c) => c.status === 'failed').length;
-  const skipped = result.checks.filter((c) => c.status === 'not_checked').length;
-  if (passed > 0 && failed === 0) {
-    fact('agent', plural('fact.checksPassed', passed), {count: passed});
-  } else if (
+  if (
     result.checks.length === 0 &&
     !result.verdict.reasons.some((reason) => reason.code === 'nothing_to_check')
   ) {
     fact('agent', 'fact.noChecks');
   }
-  if (skipped > 0) fact('agent', plural('fact.checksSkipped', skipped), {count: skipped});
-  // "Verified" leaves out quotes nobody checked too, so the rest is not
-  // called wrong; the Sources section has the same number.
-  const citations = result.citations;
-  if (citations && citations.verified < citations.total) {
-    fact('platform', 'fact.citationsSome', {...citations});
-  }
-  if (result.review?.state === 'approved' && result.review.open_findings.length === 0) {
-    fact('reviewer', 'fact.reviewClean');
-  }
   return lines;
+}
+
+export interface RowCount {
+  key: string;
+  count: number;
+  tone: 'problem' | 'look' | 'plain';
+}
+
+const counts = (rows: RowCount[]): RowCount[] => rows.filter((row) => row.count > 0);
+
+/** "1 failed, 3 passed, 1 not checked": the agent's checks on one line. */
+export function checkCounts(checks: JobResultCheck[]): RowCount[] {
+  const of = (status: JobResultCheck['status']) => checks.filter((c) => c.status === status).length;
+  return counts([
+    {key: 'checks.count.failed', count: of('failed'), tone: 'problem'},
+    {key: 'checks.count.passed', count: of('passed'), tone: 'plain'},
+    {key: 'checks.count.not_checked', count: of('not_checked'), tone: 'plain'},
+  ]);
+}
+
+/** What the reviewing agent left open, on one line. */
+export function reviewCounts(review: NonNullable<JobResult['review']>): RowCount[] {
+  const blocking = review.open_findings.filter((finding) => finding.blocking).length;
+  const remarks = review.open_findings.length - blocking;
+  if (blocking + remarks === 0) {
+    return review.state === 'approved'
+      ? [{key: 'review.count.none', count: 0, tone: 'plain'}]
+      : [{key: 'review.count.returned', count: 0, tone: 'look'}];
+  }
+  return counts([
+    {key: plural('review.count.mustFix', blocking), count: blocking, tone: 'problem'},
+    {key: plural('review.count.remark', remarks), count: remarks, tone: 'plain'},
+  ]);
+}
+
+const bare = (text: string): string => text.replace(/[\s.…]+$/u, '');
+
+/**
+ * The task as the page shows it under the title, or null when the title says
+ * it all. A job nobody named takes its title from the task's first line,
+ * which is then not repeated.
+ */
+export function taskText(description: string | null | undefined, title: string): string | null {
+  const task = description?.trim() ?? '';
+  if (!task || bare(task) === bare(title)) return null;
+  const [first, ...rest] = task.split('\n');
+  const more = rest.join('\n').trim();
+  return more && bare(first) === bare(title) ? more : task;
 }
 
 /** The verdict's paragraphs: one voice each, what stands against it first. */

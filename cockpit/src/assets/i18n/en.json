@@ -4574,10 +4574,9 @@
     },
     "loading": "Loading...",
     "sections": {
-      "job": "Details",
-      "summary": "Summary",
-      "agentNotes": "Notes from the agent",
-      "delivery": "Where to find it"
+      "job": "Job details",
+      "summary": "Summary from the agent",
+      "agentNotes": "Notes from the agent"
     },
     "meta": {
       "jobId": "Job ID",
@@ -4715,13 +4714,7 @@
       "elsewhere_one": "The deliverable is stored elsewhere, so SRW did not check it.",
       "elsewhere_other": "The {{count}} deliverables are stored elsewhere, so SRW did not check them.",
       "pullRequest": "The work is in pull request #{{number}}.",
-      "noChecks": "The agent reports no checks.",
-      "citationsSome": "{{verified}} of {{total}} quotes were found in their source.",
-      "checksPassed_one": "The agent reports 1 check, passed.",
-      "checksPassed_other": "The agent reports {{count}} checks, all passed.",
-      "checksSkipped_one": "1 point was left unchecked.",
-      "checksSkipped_other": "{{count}} points were left unchecked.",
-      "reviewClean": "A second agent reviewed it and has no open points."
+      "noChecks": "The agent reports no checks."
     },
     "pause": {
       "title": "Paused between two phases",
@@ -4771,7 +4764,7 @@
       },
       "pull_request": {
         "title": "Delivered as a pull request",
-        "text": "Open it from the links below the files."
+        "text": "Open it under Next steps."
       },
       "storage_unavailable": {
         "title": "{{name}} was not checked",
@@ -4814,15 +4807,42 @@
       "title": "What the agent checked",
       "passed": "Passed",
       "failed": "Failed",
-      "not_checked": "Not checked"
+      "not_checked": "Not checked",
+      "count": {
+        "passed": "{{count}} passed",
+        "failed": "{{count}} failed",
+        "not_checked": "{{count}} not checked"
+      }
     },
-    "task": "The task",
+    "part": {
+      "task": "Task",
+      "result": "Result",
+      "status": "Where it stands",
+      "next": "Next steps"
+    },
+    "task": {
+      "more": "Show the whole task",
+      "less": "Show less"
+    },
+    "next": {
+      "code": "Code",
+      "workspace": "Workspace",
+      "projectFolder": "Project folder"
+    },
     "cloud": {
       "title": "Cloud folder",
       "hint": "Copies the deliverables into a cloud folder shared with the job's owner. Evidence stays here."
     },
     "review": {
       "title": "Second review",
+      "count": {
+        "none": "No open points",
+        "returned": "Not accepted",
+        "mustFix_one": "1 point to fix",
+        "mustFix_other": "{{count}} points to fix",
+        "remark_one": "1 remark",
+        "remark_other": "{{count}} remarks"
+      },
       "mustFix": "Must fix:",
       "remark": "Remark:",
       "clean": "Another agent reviewed the result. It has no open points after round {{rounds}}.",

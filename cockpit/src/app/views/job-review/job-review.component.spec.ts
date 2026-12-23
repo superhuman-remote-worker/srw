@@ -323,7 +323,7 @@ describe('JobReviewComponent delivery section', () => {
     const root = await render();
     const text = (root.textContent ?? '').replace(/\s+/g, ' ').trim();
 
-    expect(text).toContain(en.jobReview.sections.delivery);
+    expect(text).toContain(en.jobResult.next.code);
     expect(text).toContain('Source repository');
     expect(text).toContain('Branch design/hotel-rheinland-theme');
     expect(text).toContain('Pull request #1 Open');
@@ -554,6 +554,37 @@ describe('JobReviewComponent delivery section', () => {
       expect(root.querySelector('.verdict-title')?.textContent?.trim()).toBe(
         en.jobResult.verdict.waiting.problem,
       );
+    });
+
+    it('reads from the task over the result to what to do now', async () => {
+      handedIn = readyFixture as JobResult;
+      const root = await render(undefined, OPEN_STATUS, undefined, {
+        title: 'Translate the guide',
+        description: 'Into Dutch and Danish.',
+      });
+      expect(Array.from(root.querySelectorAll('h2')).map((h) => h.textContent?.trim())).toEqual([
+        en.jobResult.part.task,
+        en.jobResult.part.result,
+        en.jobResult.part.next,
+      ]);
+      expect(fixture.componentInstance.task()).toBe('Into Dutch and Danish.');
+      // Every action is in the last part.
+      const next = root.querySelector('.part--next')!;
+      for (const action of ['review-approve', 'review-request-changes']) {
+        expect(next.querySelector(`[data-testid="${action}"]`)).not.toBeNull();
+      }
+    });
+
+    it('opens a row by itself only when it holds what stands against the result', async () => {
+      const open = (root: HTMLElement) =>
+        ['result-checks', 'result-review'].map(
+          (id) => root.querySelector<HTMLDetailsElement>(`[data-testid="${id}"]`)?.open,
+        );
+      handedIn = readyFixture as JobResult;
+      expect(open(await render())).toEqual([false, false]);
+      TestBed.resetTestingModule();
+      handedIn = problemFixture as JobResult;
+      expect(open(await render())).toEqual([true, true]);
     });
 
     it('makes sending back the plain next step when something is missing', async () => {

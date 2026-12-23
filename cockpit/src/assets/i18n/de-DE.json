@@ -4574,10 +4574,9 @@
     },
     "loading": "Wird geladen …",
     "sections": {
-      "job": "Details",
-      "summary": "Zusammenfassung",
-      "agentNotes": "Notizen des Agenten",
-      "delivery": "Wo Sie es finden"
+      "job": "Job-Details",
+      "summary": "Zusammenfassung des Agenten",
+      "agentNotes": "Notizen des Agenten"
     },
     "meta": {
       "jobId": "Job-ID",
@@ -4715,13 +4714,7 @@
       "elsewhere_one": "Das Ergebnis liegt an anderer Stelle, SRW hat es daher nicht geprüft.",
       "elsewhere_other": "Die {{count}} Ergebnisse liegen an anderer Stelle, SRW hat sie daher nicht geprüft.",
       "pullRequest": "Die Arbeit liegt im Pull Request #{{number}}.",
-      "noChecks": "Der Agent meldet keine Prüfungen.",
-      "citationsSome": "{{verified}} von {{total}} Zitaten wurden in ihrer Quelle gefunden.",
-      "checksPassed_one": "Der Agent meldet 1 Prüfung, bestanden.",
-      "checksPassed_other": "Der Agent meldet {{count}} Prüfungen, alle bestanden.",
-      "checksSkipped_one": "1 Punkt blieb ungeprüft.",
-      "checksSkipped_other": "{{count}} Punkte blieben ungeprüft.",
-      "reviewClean": "Ein zweiter Agent hat das Ergebnis geprüft; kein Punkt ist offen."
+      "noChecks": "Der Agent meldet keine Prüfungen."
     },
     "pause": {
       "title": "Pause zwischen zwei Phasen",
@@ -4771,7 +4764,7 @@
       },
       "pull_request": {
         "title": "Als Pull Request geliefert",
-        "text": "Öffnen Sie ihn über die Links unter den Dateien."
+        "text": "Öffnen Sie ihn unter Nächste Schritte."
       },
       "storage_unavailable": {
         "title": "{{name}} wurde nicht geprüft",
@@ -4814,15 +4807,42 @@
       "title": "Was der Agent geprüft hat",
       "passed": "Erfolgreich",
       "failed": "Fehlgeschlagen",
-      "not_checked": "Nicht geprüft"
+      "not_checked": "Nicht geprüft",
+      "count": {
+        "passed": "{{count}} bestanden",
+        "failed": "{{count}} fehlgeschlagen",
+        "not_checked": "{{count}} nicht geprüft"
+      }
     },
-    "task": "Die Aufgabe",
+    "part": {
+      "task": "Aufgabe",
+      "result": "Ergebnis",
+      "status": "Aktueller Stand",
+      "next": "Nächste Schritte"
+    },
+    "task": {
+      "more": "Ganze Aufgabe anzeigen",
+      "less": "Weniger anzeigen"
+    },
+    "next": {
+      "code": "Code",
+      "workspace": "Arbeitsbereich",
+      "projectFolder": "Projektordner"
+    },
     "cloud": {
       "title": "Cloud-Ordner",
       "hint": "Kopiert die Ergebnisse in einen Cloud-Ordner, der mit der Person geteilt wird, der der Job gehört. Nachweise bleiben hier."
     },
     "review": {
       "title": "Zweite Prüfung",
+      "count": {
+        "none": "Keine offenen Punkte",
+        "returned": "Nicht akzeptiert",
+        "mustFix_one": "1 Punkt zu beheben",
+        "mustFix_other": "{{count}} Punkte zu beheben",
+        "remark_one": "1 Anmerkung",
+        "remark_other": "{{count}} Anmerkungen"
+      },
       "mustFix": "Muss behoben werden:",
       "remark": "Anmerkung:",
       "clean": "Ein anderer Agent hat das Ergebnis geprüft. Nach Runde {{rounds}} ist nichts offen.",

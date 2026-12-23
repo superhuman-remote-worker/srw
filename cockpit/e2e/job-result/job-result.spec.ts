@@ -70,7 +70,7 @@ test('saves a file under its own name', async ({page}) => {
   await page.locator('[data-item=dl_pdf]').click();
   const [download] = await Promise.all([
     page.waitForEvent('download'),
-    page.locator('.viewer').getByRole('button', {name: 'Download'}).click(),
+    page.locator('.viewer .bar').getByRole('button', {name: 'Download'}).click(),
   ]);
   expect(download.suggestedFilename()).toBe('checkout-report.pdf');
   expect(readFileSync(await download.path()).subarray(0, 4).toString()).toBe('%PDF');
@@ -78,9 +78,42 @@ test('saves a file under its own name', async ({page}) => {
 
 test('a check leads to its evidence', async ({page}) => {
   await openResult(page, JOB.ready);
-  await page.getByTestId('result-checks').getByRole('button', {name: 'On a phone'}).click();
+  const checks = page.getByTestId('result-checks');
+  await expect(checks.locator('summary')).toContainText('4 passed');
+  await checks.locator('summary').click();
+  await checks.getByRole('button', {name: 'On a phone'}).click();
   await expect(page.locator(viewer)).toHaveText('On a phone');
   await expect(page.locator('.viewer')).toBeInViewport({ratio: 0.5});
+});
+
+test('a long task opens cut, and whole on demand', async ({page}) => {
+  await openResult(page, JOB.report);
+  const task = page.getByTestId('result-task');
+  await expect(task.locator('.text')).not.toBeEmpty();
+  const height = async () => (await task.locator('.text').boundingBox())!.height;
+  const cut = await height();
+  await task.getByRole('button', {name: 'Show the whole task'}).click();
+  await expect.poll(height).toBeGreaterThan(cut);
+  await task.getByRole('button', {name: 'Show less'}).click();
+  await expect.poll(height).toBe(cut);
+  // A task that fits offers nothing more.
+  await openResult(page, JOB.problem);
+  await expect(task.locator('.text')).toBeVisible();
+  await expect(task.getByRole('button')).toHaveCount(0);
+});
+
+test('the decision is in reach from the start and rests among the next steps', async ({page}) => {
+  await openResult(page, JOB.ready);
+  const approve = page.getByTestId('review-approve').getByRole('button');
+  await expect(approve).toBeInViewport({ratio: 1});
+  await expect(page.locator('#result-next')).not.toBeInViewport();
+  await page.locator('.scroll').evaluate((element) => element.scrollTo(0, 9999));
+  await expect(page.locator('#result-next')).toBeInViewport({ratio: 1});
+  const [heading, dock, export_] = await Promise.all(
+    [page.locator('#result-next'), page.locator('.dock'), page.getByTestId('review-export')].map((l) => l.boundingBox()),
+  );
+  expect(dock!.y).toBeGreaterThanOrEqual(heading!.y + heading!.height);
+  expect(dock!.y + dock!.height).toBeLessThanOrEqual(export_!.y);
 });
 
 test('approves in two clicks and goes on to the next job', async ({page}) => {
@@ -196,10 +229,18 @@ test('a picture that cannot be decoded says so', async ({page}) => {
 
 test('after a decision the page is back at the verdict', async ({page}) => {
   await openResult(page, JOB.problem);
+  await expect(page.locator('.viewer .picture img')).toBeVisible();
   await page.locator('.scroll').evaluate((element) => element.scrollTo(0, 9999));
   const approve = page.getByTestId('review-approve').getByRole('button');
-  const before = await approve.boundingBox();
-  await approve.click();
+  const before = (await approve.boundingBox())!;
+  const [x, y] = [before.x + before.width / 2, before.y + before.height / 2];
+  // The app's page transition covers the page at first, and `click()` would
+  // scroll about to get past it.
+  await expect
+    .poll(() => page.evaluate(([x, y]) => !!document.elementFromPoint(x, y)?.closest('button'), [x, y]))
+    .toBe(true);
+  await page.mouse.click(x, y);
+  await expect(approve.locator('.labels > :not(.unused)')).toHaveText('Click again to approve');
   expect(await approve.boundingBox()).toEqual(before);
   await approve.click();
   await expect(page.locator('.verdict-title')).toBeInViewport();

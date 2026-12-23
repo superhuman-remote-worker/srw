@@ -8,6 +8,7 @@ import type {JobResult} from '../../core/models/job-result.model';
 import {
   DeskItem,
   ResultPhase,
+  checkCounts,
   deskItems,
   downloadName,
   formatBytes,
@@ -15,7 +16,9 @@ import {
   itemFacts,
   leadItem,
   resultPhase,
+  reviewCounts,
   rowName,
+  taskText,
   verdictLines,
   verdictParagraphs,
   verdictTitleKey,
@@ -33,12 +36,9 @@ function text(bundle: Record<string, unknown>, key: string): unknown {
 const keys = (result: JobResult) => verdictLines(result, 'en').map((line) => line.key);
 
 describe('verdictLines', () => {
-  it('states what is in place, and what was not checked, for a ready result', () => {
-    expect(keys(ready)).toEqual([
-      'fact.deliverablesAll_other',
-      'fact.checksPassed_other',
-      'fact.checksSkipped_one',
-      'fact.reviewClean',
+  it('says only what SRW found for a ready result; the rest is counted on its own rows', () => {
+    expect(verdictLines(ready, 'en').map((line) => [line.source, line.key])).toEqual([
+      ['platform', 'fact.deliverablesAll_other'],
     ]);
   });
 
@@ -49,23 +49,24 @@ describe('verdictLines', () => {
       params: {names: 'handoff.md'},
       tone: 'problem',
     });
-    const firstFact = lines.findIndex((line) => line.tone === 'plain');
-    expect(lines.slice(firstFact).every((line) => line.tone === 'plain')).toBe(true);
-    // A result with a failed check never reads "all passed", and the reasons
-    // are not said a second time as counts.
-    expect(lines.map((line) => line.key).filter((key) => /deliverables|checksPassed/.test(key))).toEqual([]);
+    // With a file missing, nothing says the files are in place.
+    expect(lines.every((line) => line.tone !== 'plain')).toBe(true);
   });
 
   it('gives each voice one paragraph', () => {
     const paragraphs = verdictParagraphs(verdictLines(problem, 'en'));
     expect(paragraphs.map((p) => [p.source, p.lines.map((line) => line.key)])).toEqual([
-      [
-        'platform',
-        ['reason.deliverable_missing_one', 'reason.evidence_unavailable_one', 'fact.citationsSome'],
-      ],
-      ['agent', ['reason.check_failed_one', 'reason.agent_unsure_one', 'fact.checksSkipped_one']],
-      ['reviewer', ['reason.review_blocking_one', 'reason.review_findings_one']],
+      ['platform', ['reason.deliverable_missing_one', 'reason.evidence_unavailable_one']],
+      ['agent', ['reason.check_failed_one', 'reason.agent_unsure_one']],
+      // A remark beside a point to fix is counted on the review's row.
+      ['reviewer', ['reason.review_blocking_one']],
     ]);
+  });
+
+  it('names a remark when it is all the reviewer left', () => {
+    const reasons = problem.verdict.reasons.filter((reason) => reason.code === 'review_findings');
+    const result: JobResult = {...problem, verdict: {state: 'look', reasons}};
+    expect(keys(result)).toContain('reason.review_findings_one');
   });
 
   it('counts a deliverable kept elsewhere apart from the ones that were checked', () => {
@@ -98,7 +99,7 @@ describe('verdictLines', () => {
     expect(keys(result)).toEqual(['reason.deliverable_unchecked_other', 'fact.noChecks']);
   });
 
-  it('never leaves a verdict without a sentence', () => {
+  it('says so when there is nothing on the rows below either', () => {
     const bare: JobResult = {...ready, checks: [], review: null, deliverables: []};
     expect(keys(bare)).toEqual(['fact.noChecks']);
     const line = verdictLines(bare, 'en', 12)[0];
@@ -109,22 +110,6 @@ describe('verdictLines', () => {
       verdict: {state: 'look', reasons: [{code: 'nothing_to_check', count: 1}]},
     };
     expect(keys(nothing)).toEqual(['reason.nothing_to_check_one']);
-  });
-
-  it('puts each fact under the one who vouches for it', () => {
-    const facts = verdictLines(ready, 'en').map((line) => [line.source, line.key]);
-    expect(facts).toEqual([
-      ['platform', 'fact.deliverablesAll_other'],
-      ['agent', 'fact.checksPassed_other'],
-      ['agent', 'fact.checksSkipped_one'],
-      ['reviewer', 'fact.reviewClean'],
-    ]);
-  });
-
-  it('mentions quotes only when some were not found', () => {
-    expect(keys(ready)).not.toContain('fact.citationsSome');
-    const line = verdictLines(problem, 'en').find((l) => l.key === 'fact.citationsSome');
-    expect(line?.params).toEqual({total: 12, verified: 11});
   });
 
   it('does not count zero remarks when a review ended without approval', () => {
@@ -147,6 +132,47 @@ describe('verdictLines', () => {
   });
 });
 
+describe('the rows below the files', () => {
+  const row = (counts: {key: string; count: number}[]) => counts.map(({key, count}) => [key, count]);
+
+  it('counts the checks, what failed first, and leaves out what there is none of', () => {
+    expect(row(checkCounts(problem.checks))[0]).toEqual(['checks.count.failed', 1]);
+    expect(checkCounts(ready.checks).map(({key}) => key)).toEqual([
+      'checks.count.passed',
+      'checks.count.not_checked',
+    ]);
+    expect(checkCounts([])).toEqual([]);
+  });
+
+  it('tells a clean review from one that ended without approval', () => {
+    expect(row(reviewCounts(problem.review!))).toEqual([
+      ['review.count.mustFix_one', 1],
+      ['review.count.remark_one', 1],
+    ]);
+    const review = {rounds: 1, open_findings: []};
+    expect(row(reviewCounts({...review, state: 'approved'}))).toEqual([['review.count.none', 0]]);
+    expect(row(reviewCounts({...review, state: 'returned'}))).toEqual([['review.count.returned', 0]]);
+  });
+});
+
+describe('taskText', () => {
+  it('is left out when the title says it all', () => {
+    expect(taskText('Translate the guide.', 'Translate the guide')).toBeNull();
+    expect(taskText('  ', 'Translate the guide')).toBeNull();
+    expect(taskText(null, 'x')).toBeNull();
+  });
+
+  it('does not repeat a first line that became the title', () => {
+    expect(taskText('Translate the guide\n\nDutch and Danish.', 'Translate the guide')).toBe('Dutch and Danish.');
+  });
+
+  it('is whole when the title shortened its first line, or has its own words', () => {
+    const long = 'Look through the feedback forms and tell me what people say\nKeep it short.';
+    expect(taskText(long, 'Look through the feedback forms…')).toBe(long);
+    expect(taskText('Dutch and Danish.', 'Translate the guide')).toBe('Dutch and Danish.');
+  });
+});
+
 describe('every sentence the page can say exists in both languages', () => {
   const codes = [
     'deliverable_missing', 'deliverable_empty', 'check_failed', 'review_blocking',
@@ -157,9 +183,11 @@ describe('every sentence the page can say exists in both languages', () => {
     ...codes.flatMap((code) => [`reason.${code}_one`, `reason.${code}_other`]),
     'fact.deliverablesAll_one', 'fact.deliverablesAll_two', 'fact.deliverablesAll_other',
     'fact.elsewhere_one', 'fact.elsewhere_other',
-    'fact.elsewhereMore_one', 'fact.elsewhereMore_other', 'fact.checksPassed_one',
-    'fact.checksPassed_other', 'fact.checksSkipped_one',
-    'fact.checksSkipped_other', 'fact.reviewClean', 'fact.noChecks', 'fact.citationsSome',
+    'fact.elsewhereMore_one', 'fact.elsewhereMore_other', 'fact.noChecks',
+    'checks.count.passed', 'checks.count.failed', 'checks.count.not_checked',
+    'review.count.none', 'review.count.returned', 'review.count.mustFix_one',
+    'review.count.mustFix_other', 'review.count.remark_one', 'review.count.remark_other',
+    'part.task', 'part.result', 'part.status', 'part.next', 'task.more', 'task.less',
     'fact.pullRequest', 'none.title', 'none.titleEnded', 'none.text', 'none.textEnded',
     'failed.stale', 'viewer.damaged', 'verdict.sentBack',
     'reason.review_returned',

@@ -181,7 +181,7 @@ export function freshJobs() {
       job: job(1, {
         title: 'Redesign the membership page',
         description:
-          'Redesign /membership. Visitors cannot tell the plans apart and have to print a PDF to join.\n\nLead with the Family plan, let people switch between monthly and yearly, and answer the questions the front desk gets every day. Keep the prices in one place. Open a pull request against main.',
+          'Redesign /membership. Visitors cannot tell the plans apart and have to print a PDF to join. Lead with the Family plan, let people switch between monthly and yearly, and answer the questions the front desk gets every day. Keep the prices in one place. Open a pull request against main.',
         repo_name: 'job-00000001',
         gitea_url: 'https://git.example.invalid/srw/job-00000001',
         context: {pull_request: PULL_REQUEST},
@@ -195,7 +195,8 @@ export function freshJobs() {
     {
       job: job(2, {
         title: 'Find out where people leave the membership checkout',
-        description: 'Find out where people leave the membership checkout, with numbers. Two pages at most.',
+        description:
+          'People start the membership checkout and do not finish it. Find out at which step they leave and why, with numbers from the last three months.\n\nWrite it up in two pages at most, as Markdown and as a PDF for the board. Start with the one change to make first. Back every number with its source.\n\nLeave out the ticket shop; that is a different checkout.',
         expert_display_name: 'Researcher',
         repo_name: 'job-00000002',
         gitea_url: 'https://git.example.invalid/srw/job-00000002',
@@ -215,7 +216,7 @@ export function freshJobs() {
       files: {dl_report: 'report.md', dl_pdf: 'report.pdf'},
     },
     {
-      job: job(3, {title: 'Add a gift option to the checkout', description: 'Add a gift option to the checkout.'}),
+      job: job(3, {title: 'Add a gift option to the checkout', description: 'Let people buy a membership for someone else: a checkbox in the checkout, a message, and the day the card is sent. The gift card itself must print on one page.'}),
       frozen: {freeze_type: 'job_complete'},
       result: result(3, {
         verdict: {
@@ -253,7 +254,7 @@ export function freshJobs() {
       job: job(4, {
         status: 'completed',
         title: 'Redesign the opening hours page',
-        description: 'Redesign the opening hours page.',
+        description: 'Visitors call to ask when the last entry is. Put opening hours, last entry and feeding times into one table, mark today, and show the holidays separately.',
         created_at: '2026-12-20T08:20:00Z',
         completed_at: '2026-12-20T09:41:00Z',
       }),
@@ -270,7 +271,7 @@ export function freshJobs() {
       files: {dl_hours: 'opening-hours.html', ev_hours: 'opening-hours.png'},
     },
     {
-      job: job(5, {title: 'Move the ticket shop to the new payment provider', description: 'Move the ticket shop to the new payment provider.'}),
+      job: job(5, {title: 'Move the ticket shop to the new payment provider', description: 'The contract with the old provider ends in March. Move the ticket shop, the box office and the monthly report to the new one, without a day on which nobody can pay.'}),
       frozen: {
         freeze_type: 'phase_boundary',
         summary: 'The plan has four steps. Phase 1 listed every place that talks to the old provider: the shop, the box office and the monthly report.',
@@ -279,7 +280,7 @@ export function freshJobs() {
       files: {},
     },
     {
-      job: job(6, {title: 'Measure how fast the live cameras load', description: 'Measure how fast the live cameras load.'}),
+      job: job(6, {title: 'Measure how fast the live cameras load', description: 'Visitors say the live cameras take long to start. Measure how long each of the six takes on a phone and on a computer, and write down which one is slowest and why.'}),
       frozen: {freeze_type: 'vm_upgrade_required', command: 'sudo apt-get install -y ffmpeg'},
       result: null,
       files: {},
@@ -300,13 +301,13 @@ export function freshJobs() {
       files: {},
     },
     {
-      job: job(8, {title: 'Translate the visitor guide', description: 'Translate the visitor guide.'}),
+      job: job(8, {title: 'Translate the visitor guide', description: 'Translate the visitor guide into Dutch and Danish. Keep the names of the animals as the signs in the house have them.'}),
       frozen: {freeze_type: 'job_complete', summary: 'The guide is translated into Dutch and Danish.'},
       result: 'failing',
       files: {},
     },
     {
-      job: job(9, {status: 'processing', title: 'Update the staff list', description: 'Update the staff list.'}),
+      job: job(9, {status: 'processing', title: 'Update the staff list', description: 'The staff page still names people who left. Compare it with the list from the office and correct names, roles and photos.'}),
       result: null,
       files: {},
     },

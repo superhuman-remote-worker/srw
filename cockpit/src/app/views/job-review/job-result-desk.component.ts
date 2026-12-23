@@ -135,7 +135,7 @@ const BROKEN: ReadonlySet<DeskItem['state']> = new Set<DeskItem['state']>(['miss
   styles: `
     :host { display: block; min-width: 0; }
 
-    .desk { position: relative; display: grid; grid-template-columns: 264px minmax(0, 1fr); height: clamp(340px, 100vh - 384px, 760px); overflow: hidden; border: 1px solid var(--border-hairline); border-radius: var(--radius-surface); background: var(--panel-bg); }
+    .desk { position: relative; display: grid; grid-template-columns: 264px minmax(0, 1fr); height: clamp(340px, 100vh - 440px, 720px); overflow: hidden; border: 1px solid var(--border-hairline); border-radius: var(--radius-surface); background: var(--panel-bg); }
     .desk--single { grid-template-columns: minmax(0, 1fr); }
 
     .files { display: flex; flex-direction: column; min-width: 0; min-height: 0; border-right: 1px solid var(--border-hairline); }
