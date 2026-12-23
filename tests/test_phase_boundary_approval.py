@@ -399,6 +399,33 @@ async def test_pinned_feedback_wins_over_an_approval(tmp_path):
     assert _boundary(state) == ("strategic", 0)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lane", ["pinned", "stateless"])
+async def test_an_approved_plan_without_todos_is_planned_and_reviewed_again(
+    tmp_path, lane
+):
+    """The phase finished with nothing staged, so no tactical phase can start.
+    The job does not stop at the same review again before it worked."""
+    job = _job(tmp_path, "dependent")
+    job.rebuild([tool_call("todo_complete", {"notes": "ok"}, "call_plan_1")])
+    first = await job.start()
+    assert _boundary(first) == ("strategic", 0)
+    assert not first["staged_todos"]
+
+    async def approve(stop, script):
+        if lane == "pinned":
+            return await _dispatch(job, script, approved=stop["freeze_data"])
+        return await _claim(job, script, resume_id=stop["freeze_data"]["timestamp"])
+
+    plan_again = tool_call("todo_complete", {"notes": "ok"}, "call_plan_2")
+    second = await approve(first, [_stage(), plan_again])
+    assert _boundary(second) == ("strategic", 0)
+    assert len(job.llm.requests) == 2
+    assert len(second["staged_todos"]) == len(TODOS)
+
+    assert _boundary(await approve(second, _finish_todos())) == ("tactical", 1)
+
+
 class TestTheApproval:
     FREEZE = {
         "status": "pending_review",
