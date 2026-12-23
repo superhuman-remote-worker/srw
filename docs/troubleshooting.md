@@ -780,6 +780,27 @@ If either says that the clean-up of the workspace is not finished
 SRW deletes it once it answers again or its containers have ended, because its
 processes may still use the Job's repository credentials.
 
+## Resume says the workspace is still being cleaned up
+
+**Symptom.** A Job failed or was cancelled, and **Resume** answers that the
+workspace of its last run is still being cleaned up
+(`workspace_cleanup_in_progress`).
+
+**Cause.** SRW saves the Job's files and deletes its workspace pod before the
+Job can start again with a new one. That takes a minute or a few, longer for a
+large home folder. When the orchestrator restarted in between, its background
+clean-up takes over about ten minutes later.
+
+**Fix.** Press **Resume** again. If the answer stays the same for more than
+half an hour, look at the pod: `kubectl -n srw get pod -l srw/job-id=JOB_ID -o wide`.
+A pod that runs but does not answer is deleted only once it answers again or
+its containers have ended, because its processes may still use the Job's
+repository credentials; the usual cause is a node that is down.
+
+A Job that was resumed during its clean-up by an older version of SRW stays
+**Paused** and never starts. Press **Resume** once: it takes the status its
+last run ended with, its clean-up starts again, and the next **Resume** works.
+
 ## The IDE says it opened from the Git repository
 
 **Symptom.** The IDE of a Job that has ended shows **Opened from the Git

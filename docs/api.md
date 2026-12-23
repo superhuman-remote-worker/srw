@@ -228,6 +228,15 @@ repeat the resume then. A workspace that runs but does not answer is deleted
 only once it answers again or its containers have ended.
 `DELETE /api/jobs/{id}` deletes the workspace with the job.
 
+When a job fails or is cancelled, SRW saves the files of its workspace and
+deletes it. Until that is done, `POST /api/jobs/{id}/resume` answers `409` with
+`"code": "workspace_cleanup_in_progress"` and changes nothing: send the resume
+again a minute later. When the job's end was cut off, for example by a restart
+of the orchestrator, the background clean-up takes over about ten minutes
+later. If the answer stays the same for more than half an hour, an
+administrator has to check the workspace: one that runs but does not answer is
+deleted only once it answers again or its containers have ended.
+
 `GET /api/jobs/{id}` and the job list also carry `workspace_creation`, the
 start of the job's container workspace. It is `null` when no start is under
 way. A job whose workspace does not start keeps its status (`created`, or

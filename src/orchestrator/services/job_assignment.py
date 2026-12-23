@@ -9,6 +9,7 @@ from typing import Any, Awaitable, Callable, Protocol
 from fastapi import HTTPException
 
 from orchestrator.services.dispatch_guards import resume_lane_applies
+from orchestrator.services.job_end_cleanup import refuse_during_workspace_cleanup
 from orchestrator.services.job_workspace_restore_record import arm_git_rebuild_notice
 from orchestrator.services.job_workspace_runtime import WORKSPACE_CONTEXT_KEYS
 from orchestrator.services.job_workspace_wake import (
@@ -70,6 +71,9 @@ class JobAssignmentDependencies:
     #: A job's provider-minted credentials before its claim (connector
     #: drivers C5, ``connector_minted_credentials.job_mint_gate``).
     job_mint_gate: Callable[[Any], Awaitable[tuple[str, str | None]]] = _no_mint_gate
+    #: The job-end teardown, for a job whose last end nobody finished
+    #: (``job_end_cleanup``).
+    archive_and_cleanup_workspace: Callable[[str], Awaitable[list[str]]] | None = None
 
 
 class JobAssignmentOperations:
@@ -103,6 +107,12 @@ class JobAssignmentOperations:
                 )
 
             await dependencies.guard_completion_control(job_id, source="manual_assign")
+            await refuse_during_workspace_cleanup(
+                store,
+                job_id,
+                job,
+                teardown=dependencies.archive_and_cleanup_workspace,
+            )
             # An admin assignment is an explicit resume: it may lift the
             # operator pause hold it observed here, and only that one.
             operator_pause_lift = operator_pause_lift_token(job)

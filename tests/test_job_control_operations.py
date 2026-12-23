@@ -1708,6 +1708,9 @@ async def test_resume_of_a_cancelled_job_whose_volume_went_with_it_arms_the_git_
     # new, empty claim and the agent clones again.
     monkeypatch.setenv("WORKSPACE_IDLE_RELEASE_ENABLED", "false")
     store, operations = _resume_of_a_missing_workspace(tmp_path)
+    # And that clean-up is finished.
+    conn = store.acquire.return_value.__aenter__.return_value
+    conn.fetchval = AsyncMock(return_value=False)
     success = AsyncMock()
 
     with patch(

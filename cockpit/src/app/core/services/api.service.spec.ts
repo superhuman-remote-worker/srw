@@ -14,6 +14,8 @@ import type {ThreadUploadedFile, ThreadUploadEvent} from '../models/file.model';
 import type {Job, JobCreateRequest} from '../models/api.model';
 import {WorkspaceTemplateDocument} from '../models/workspace-template.model';
 import jobListPage from '../models/fixtures/job-list-page.json';
+import de from '../../../assets/i18n/de-DE.json';
+import en from '../../../assets/i18n/en.json';
 
 describe('ApiService.createJob public wire contract', () => {
   let api: ApiService;
@@ -97,6 +99,40 @@ describe('ApiService.resumeJob with files that are not saved', () => {
     expect(refused).toHaveBeenCalledTimes(1);
     expect(error).toHaveBeenCalledTimes(1);
     expect(answers).toEqual([null, null]);
+    http.verify();
+  });
+});
+
+describe('ApiService.resumeJob while the last workspace is cleaned up', () => {
+  it.each([
+    ['en', en, 'still being cleaned up. Try again in a minute.'],
+    ['de', de, 'wird noch aufgeräumt. Versuchen Sie es in einer Minute noch einmal.'],
+  ])('says so in %s and offers nothing else', (_language, texts, sentence) => {
+    const danger = vi.fn();
+    const translate = (key: string) =>
+      key.split('.').reduce<unknown>((node, part) => (node as Record<string, unknown> | undefined)?.[part], texts) ?? key;
+    TestBed.resetTestingModule();
+    TestBed.configureTestingModule({providers: [
+      ApiService, ErrorMessageService, provideHttpClient(), provideHttpClientTesting(),
+      {provide: AppToastService, useValue: {danger, success: vi.fn()}},
+      {provide: TranslocoService, useValue: {translate}},
+    ]});
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const http = TestBed.inject(HttpTestingController);
+    const refused = vi.fn();
+    const answers: unknown[] = [];
+
+    TestBed.inject(ApiService).resumeJob('job-1', 'go on', undefined, {refused})
+      .subscribe((answer) => answers.push(answer));
+    http.expectOne((item) => item.url.endsWith('/jobs/job-1/resume')).flush(
+      {detail: {code: 'workspace_cleanup_in_progress', message: 'server text'}},
+      {status: 409, statusText: 'Conflict'},
+    );
+
+    expect(answers).toEqual([null]);
+    expect(refused).not.toHaveBeenCalled();
+    expect(danger).toHaveBeenCalledTimes(1);
+    expect(danger.mock.calls[0][0]).toContain(sentence);
     http.verify();
   });
 });

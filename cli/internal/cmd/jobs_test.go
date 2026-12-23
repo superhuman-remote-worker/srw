@@ -1154,6 +1154,25 @@ func TestResumeWithoutUnsavedFiles(t *testing.T) {
 	}
 }
 
+// A job that has just ended is refused until its workspace is cleaned up. The
+// server's sentence says what to do, and srw does not send the resume again.
+func TestResumeWhileTheLastWorkspaceIsCleanedUp(t *testing.T) {
+	h := newHarness(t)
+	h.login()
+	h.record("GET "+jobRoute("/progress"), 200, map[string]any{"status": "failed", "state": "failed"})
+	refused := h.record("POST "+jobRoute("/resume"), 409, map[string]any{"detail": map[string]any{
+		"code":    "workspace_cleanup_in_progress",
+		"message": "The workspace of this job's last run is still being cleaned up. Try again in a minute."}})
+	_, errOut, code := h.run("", "resume", jobID)
+	if code != exit.Conflict || len(*refused) != 1 {
+		t.Fatalf("code %d after %d requests: %s", code, len(*refused), errOut)
+	}
+	want(t, errOut, "still being cleaned up. Try again in a minute.")
+	if strings.Contains(errOut, "discard-unsaved-files") {
+		t.Errorf("offers to give files up that are being saved:\n%s", errOut)
+	}
+}
+
 func TestDescribeJobSaysUntilWhenItsFilesAreKept(t *testing.T) {
 	for _, until := range []any{nil, "2027-03-23T10:00:00+00:00"} {
 		h := newHarness(t)

@@ -29,7 +29,6 @@ from orchestrator.schemas.job_controls import (
     WorkspaceRecoveryRetryRequest,
 )
 from orchestrator.database.unsaved_workspace import (
-    UnsavedWorkspaces,
     unsaved_workspace_record,
 )
 from orchestrator.database.workspace_start_retry import (
@@ -37,6 +36,11 @@ from orchestrator.database.workspace_start_retry import (
 )
 from orchestrator.services import connector_credential_leases
 from orchestrator.services.grant_enforcement import GrantDenied
+from orchestrator.services.completion_control import COMPLETION_FINALIZING_DETAIL
+from orchestrator.services.job_end_cleanup import (
+    refuse_during_workspace_cleanup,
+    workspace_cleanup_in_progress,
+)
 from orchestrator.services.job_end_teardown import start_job_end_teardown
 from orchestrator.services.job_projection import (
     public_live_vm_status,
@@ -47,6 +51,7 @@ from orchestrator.services.job_workspace_restore_record import (
     arm_git_rebuild_notice,
     reset_restore_hold,
 )
+from orchestrator.services.job_workspace_runtime import job_needs_vm
 from orchestrator.services.job_workspace_wake import (
     QUEUED_BEHIND_THE_WAKE_FEEDBACK_REASON,
     WORKSPACE_ASLEEP_MESSAGE,
@@ -1229,6 +1234,33 @@ class JobControlOperations:
                 },
             )
 
+    @staticmethod
+    def _refuse_during_stateless_cleanup(
+        job: Mapping[str, Any], context: Mapping[str, Any]
+    ) -> None:
+        """409 while a stateless job's Cancel or Delete is not finished."""
+
+        cancelling = context.get("_stateless_cancel_cleanup_pending") is True
+        if context.get("_stateless_delete_pending") is True or (
+            cancelling and job_needs_vm(dict(job))
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="Job lifecycle cleanup is already in progress",
+            )
+        if cancelling:
+            raise workspace_cleanup_in_progress()
+
+    async def _refuse_during_workspace_cleanup(
+        self, job_id: str, job: Mapping[str, Any]
+    ) -> None:
+        await refuse_during_workspace_cleanup(
+            self.dependencies.store,
+            job_id,
+            job,
+            teardown=self.dependencies.archive_and_cleanup_workspace,
+        )
+
     async def _resume_job_internal(
         self,
         job_id: str,
@@ -1357,7 +1389,21 @@ class JobControlOperations:
                     project_id=project_id,
                 )
                 trip_ack_actor = actor.audit_payload()
-        await self.dependencies.completion_control.guard(job_id, source="public_resume")
+        try:
+            await self.dependencies.completion_control.guard(
+                job_id, source="public_resume"
+            )
+        except HTTPException as finalizing:
+            # The report of the last run also cleans up its workspace. Say so
+            # while that is what the person waits for; a parked report (an
+            # administrator has to act) keeps its own answer.
+            if (
+                finalizing.detail == COMPLETION_FINALIZING_DETAIL
+                and job["status"] in ("failed", "cancelled")
+                and unsaved_workspace_record(job.get("context")) is None
+            ):
+                await self._refuse_during_workspace_cleanup(job_id, job)
+            raise
 
         # Resume PEP (decision 9, B3): re-check the runner's CURRENT grants against the
         # job's stored config before replaying it. Placed before the resume try so a 403
@@ -1442,18 +1488,10 @@ class JobControlOperations:
                     resume_context = json.loads(resume_context)
                 except (TypeError, ValueError):
                     resume_context = {}
-            if (
-                job.get("execution_lane") == "stateless"
-                and isinstance(resume_context, dict)
-                and (
-                    resume_context.get("_stateless_delete_pending") is True
-                    or resume_context.get("_stateless_cancel_cleanup_pending") is True
-                )
+            if job.get("execution_lane") == "stateless" and isinstance(
+                resume_context, dict
             ):
-                raise HTTPException(
-                    status_code=409,
-                    detail="Job lifecycle cleanup is already in progress",
-                )
+                self._refuse_during_stateless_cleanup(job, resume_context)
 
             # Allow resuming jobs in any status except completed
             # This handles cancelled jobs (user wants to retry) and cases where
@@ -1485,28 +1523,7 @@ class JobControlOperations:
                     )
                 job = {**job, **refreshed}
                 resume_context = _job_context(job)
-            elif unsaved is not None:
-                # A new workspace would start without the files that are only
-                # in the kept one, so save them first: this Resume makes the
-                # next try due now.
-                await UnsavedWorkspaces(self.dependencies.store).try_now(job_id)
-                raise HTTPException(
-                    status_code=409,
-                    detail={
-                        "code": "workspace_files_not_saved",
-                        "message": (
-                            "The files of this job's workspace could not be saved "
-                            "yet, so its workspace is kept and the job cannot "
-                            "start a new one. SRW tries to save them again now: "
-                            "resume the job in a few minutes. If it stays like "
-                            "this, an administrator has to check the snapshot "
-                            "store. To go on without these files, resume the "
-                            "job with discard_unsaved_files: true; they are "
-                            "deleted then, and the job starts again from its "
-                            "Git repository."
-                        ),
-                    },
-                )
+            await self._refuse_during_workspace_cleanup(job_id, job)
 
             # Honest [FEEDBACK_RESUME] banner cause for this explicit resume
             # path, derived from the status the job is actually leaving. A
@@ -1670,17 +1687,9 @@ class JobControlOperations:
                         refreshed
                         and refreshed.get("execution_lane") == "stateless"
                         and isinstance(refreshed_context, dict)
-                        and (
-                            refreshed_context.get("_stateless_delete_pending") is True
-                            or refreshed_context.get(
-                                "_stateless_cancel_cleanup_pending"
-                            )
-                            is True
-                        )
                     ):
-                        raise HTTPException(
-                            status_code=409,
-                            detail="Job lifecycle cleanup is already in progress",
+                        self._refuse_during_stateless_cleanup(
+                            refreshed, refreshed_context
                         )
                     if operator_pause_lift_already_consumed(
                         refreshed, operator_pause_lift, feedback=feedback

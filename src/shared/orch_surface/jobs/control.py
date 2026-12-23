@@ -175,8 +175,11 @@ async def resume_job_with_feedback(
     Use it when the plan itself is wrong; for a mid-run course correction use
     send_message_to_job (non-destructive, lands in the worker's next LLM turn
     with urgent=true). Completed jobs and jobs terminalized as
-    blocked/undelivered cannot be resumed. If the originally assigned agent is
-    unavailable, the orchestrator auto-selects a ready agent.
+    blocked/undelivered cannot be resumed. A job that has just failed or was
+    cancelled is refused with workspace_cleanup_in_progress until its workspace
+    is cleaned up: nothing has changed, try again in a minute. If the
+    originally assigned agent is unavailable, the orchestrator auto-selects a
+    ready agent.
 
     Args:
         job_id: Job UUID to resume

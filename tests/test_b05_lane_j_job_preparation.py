@@ -400,6 +400,11 @@ def _job_assignment_deps() -> job_assignment_routes.JobAssignmentDependencies:
             main.app.state.resources,
         ),
         job_mint_gate=connector_minted_credentials_module.job_mint_gate,
+        archive_and_cleanup_workspace=(
+            controls_composition.thread_retirement_operations(
+                main.app.state.resources
+            ).archive_and_cleanup_workspace
+        ),
     )
 
 
@@ -4387,6 +4392,8 @@ class TestAssignRouteBehaviour:
 #   _SETTING   a callable reading ``resources.settings.<name>`` per call
 #   _VM_MODE   a callable reading ``vm_provisioner.mode`` per call
 #   _DELIVERY  forwards to ``controls.job_delivery_operations(resources).<op>``
+#   _RETIREMENT the operation of ``controls.thread_retirement_operations(
+#              resources)``, read when the factory runs
 #   _ADMIN     ``access.require_admin`` bound to this application's resources
 #   _CATALOGUE forwards to ``catalogue.expert_catalog_service(resources)
 #              .gather_in_scope_skills`` per call
@@ -4402,6 +4409,7 @@ _RESOURCE = "resource"
 _SETTING = "setting"
 _VM_MODE = "vm_mode"
 _DELIVERY = "delivery"
+_RETIREMENT = "retirement"
 _ADMIN = "admin"
 _CATALOGUE = "catalogue"
 _CONSTANT = "constant"
@@ -4908,6 +4916,13 @@ LATE_BINDING_TABLE = [
         (connector_minted_credentials_module, "job_mint_gate"),
         None,
     ),
+    (
+        _job_assignment_deps,
+        "archive_and_cleanup_workspace",
+        _RETIREMENT,
+        "archive_and_cleanup_workspace",
+        None,
+    ),
 ]
 
 # Nested dependency objects; their own fields are proven through their factory.
@@ -5067,6 +5082,22 @@ class TestLateBoundResolution:
                 controls_composition, "job_delivery_operations", delivery_operations
             )
             assert getattr(_build(factory, side), field)({}, {}) is sentinel
+            assert seen == [resources]
+            return
+        if mode == _RETIREMENT:
+            sentinel = object()
+            seen = []
+
+            def retirement_operations(application_resources):
+                seen.append(application_resources)
+                return SimpleNamespace(**{owner: sentinel})
+
+            monkeypatch.setattr(
+                controls_composition,
+                "thread_retirement_operations",
+                retirement_operations,
+            )
+            assert getattr(_build(factory, side), field) is sentinel
             assert seen == [resources]
             return
         if mode == _ADMIN:

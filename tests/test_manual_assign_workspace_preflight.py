@@ -11,6 +11,7 @@ import pytest
 import orchestrator.main as main
 from orchestrator.application import access as access_composition
 from orchestrator.application import controls as controls_composition
+from orchestrator.services import job_assignment as job_assignment_module
 from orchestrator.services import job_dispatcher as job_dispatcher_module
 from orchestrator.services import (
     job_workspace_authority as job_workspace_authority_module,
@@ -87,6 +88,11 @@ def collaborators(monkeypatch):
         AsyncMock(return_value=True),
     )
     monkeypatch.setattr(job_dispatcher_module, "trigger_dispatch", MagicMock())
+    # No workspace of an earlier run is being cleaned up; that refusal is
+    # tests/test_job_resume_during_teardown_real_postgres.py's.
+    monkeypatch.setattr(
+        job_assignment_module, "refuse_during_workspace_cleanup", AsyncMock()
+    )
     delivery = SimpleNamespace(
         dispatch=AsyncMock(return_value=True),
         resume=AsyncMock(return_value=True),
