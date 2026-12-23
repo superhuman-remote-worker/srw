@@ -3604,6 +3604,25 @@ class UniversalAgent:
             logger.warning(f"VM workspace seeding failed: {e}")
             return False
 
+    def _add_snapshot_files_the_clone_lacks(self, job_id: str, backend) -> List[str]:
+        """Complete a freshly cloned workspace from the agent's phase snapshot.
+
+        What the job pushed wins: only files the clone does not have are added.
+        The checkpoint is left alone, so the to-do list stays the one the graph
+        last saved (it lives in the checkpoint; no code reads it back from
+        ``todos.yaml``) and the job does not go back to the phase boundary.
+        Never raises.
+        """
+        try:
+            snapshots = PhaseSnapshotManager(job_id, workspace_backend=backend)
+            latest = snapshots.get_latest_snapshot()
+            if latest is None:
+                return []
+            return snapshots.fill_missing_files(latest.phase_number)
+        except Exception as e:
+            logger.warning(f"Completing the clone from the snapshot failed: {e}")
+            return []
+
     async def _hydrate_dispatched_config(
         self,
         job_id: str,
@@ -3697,6 +3716,9 @@ class UniversalAgent:
         # Fresh capture per job: files we write on top of the pod's git clone,
         # re-asserted if a pod re-provision drops them (see the reconnect hook).
         self._agent_seed_files = {}
+        # True when this resume rebuilt the workspace from the job's
+        # repository: its files then win over the agent's phase snapshot.
+        self._workspace_cloned_on_resume = False
 
         # Resolve upload-sourced instructions.md eagerly, once, before any of
         # the branches below (fresh init, resume-with-existing-workspace,
@@ -4238,13 +4260,6 @@ class UniversalAgent:
                 )
             )
 
-        # VM recovery: seed fresh VM workspace from last snapshot if needed
-        _seeded_from_snapshot = False
-        if resume and workspace_backend and workspace_backend.supports_shell:
-            _seeded_from_snapshot = self._reseed_from_snapshot_if_fresh(
-                job_id, workspace_backend
-            )
-
         # G2: reattached remote workspace (PVC reattach on crash-recovery). The
         # working tree already lives on the REMOTE backend root, so the
         # local-path gates below would miss it. Detect a real working tree on the backend
@@ -4254,12 +4269,11 @@ class UniversalAgent:
         # `resume`, so any content present belongs to THIS job's continuation
         # (PVCs are owner-keyed by UUID).
         # See knowledge-base/knowledge/features/workspace_pvc_branch_a_implementation.md (G2 / Phase 2).
+        _shell_workspace = bool(
+            workspace_backend and getattr(workspace_backend, "supports_shell", False)
+        )
         _reattached = False
-        if (
-            resume
-            and workspace_backend
-            and getattr(workspace_backend, "supports_shell", False)
-        ):
+        if resume and _shell_workspace:
             try:
                 _reattached = workspace_backend.exists(".git")
             except Exception as e:
@@ -4336,14 +4350,25 @@ class UniversalAgent:
         # Pod handoff: clone workspace from Gitea if resuming on a new pod
         # (no git working tree yet — G2 above already preserved and returned
         # for any tree that has one).
+        #
+        # The clone comes before the phase snapshot this agent may hold: git
+        # refuses a root that already has files, and what the job pushed wins
+        # over the agent's own copy.
         if resume and metadata.get("git_remote_url") and not _backend_has(".git"):
-            from agent.managers.git_manager import GitManager
+            from agent.core.workspace import _CLONE_ATTEMPTS, _clone_repo_with_retry
 
             logger.info(f"Pod handoff: cloning workspace for job {job_id}")
-            git_mgr = GitManager.clone(
+            # On an empty root a second attempt can succeed, and the phase
+            # snapshot is no substitute for what the job pushed. A root that
+            # holds the job's files refuses every clone, so one try is enough.
+            _root_is_empty = _shell_workspace and not workspace_is_seeded(
+                self._workspace_manager.backend
+            )
+            git_mgr = _clone_repo_with_retry(
                 metadata["git_remote_url"],
                 self._workspace_manager.path,
                 backend=self._workspace_manager.backend,
+                attempts=_CLONE_ATTEMPTS if _root_is_empty else 1,
             )
             if git_mgr:
                 # Land on the branch this job owns. `create=True` because the
@@ -4364,6 +4389,10 @@ class UniversalAgent:
                 if metadata.get("repositories"):
                     self._workspace_manager._clone_auxiliary_repos()
 
+                if _shell_workspace:
+                    self._workspace_cloned_on_resume = True
+                    self._add_snapshot_files_the_clone_lacks(job_id, workspace_backend)
+
                 self._todo_manager = TodoManager(
                     workspace=self._workspace_manager,
                     min_todos=self.config.phase_settings.min_todos,
@@ -4378,6 +4407,22 @@ class UniversalAgent:
                 f"Pod handoff clone failed for job {job_id}, falling through to normal init"
             )
 
+        # A workspace that lost its content and has no repository to come back
+        # from (a VM with an empty disk) starts from the agent's last phase
+        # snapshot. So does one whose clone failed, except where the init below
+        # refuses to work without the repository: it must find the root empty
+        # to try the clone again and to name the real reason.
+        _seeded_from_snapshot = False
+        if (
+            resume
+            and _shell_workspace
+            and not _backend_has(".git")
+            and not (metadata.get("git_remote_url") and metadata.get("repositories"))
+        ):
+            _seeded_from_snapshot = self._reseed_from_snapshot_if_fresh(
+                job_id, workspace_backend
+            )
+
         # Check if resuming an existing workspace. Content probe via the real
         # backend (the seeded-content marker — the same probe the VM snapshot
         # seeding uses): preserves a seeded-but-git-less workspace instead of
@@ -4385,10 +4430,7 @@ class UniversalAgent:
         # `rm -rf`. Probing a virtual file instead would answer "unseeded"
         # forever and wipe every git-less resume.
         if resume and workspace_is_seeded(self._workspace_manager.backend):
-            logger.info(
-                f"[{job_id}] workspace_init_path="
-                f"{'snapshot' if _seeded_from_snapshot else 'existing'}"
-            )
+            logger.info(f"[{job_id}] workspace_init_path=existing")
             logger.info(f"Resuming job {job_id} with existing workspace")
             # instructions.md is virtual (knowledge-base/knowledge/features/virtual_directories.md)
             # and cannot go missing; the upload source (if any) was already
@@ -4425,7 +4467,9 @@ class UniversalAgent:
             return metadata or {}
 
         # Initialize workspace (creates directories)
-        if resume:
+        if resume and _seeded_from_snapshot:
+            logger.info(f"[{job_id}] workspace_init_path=snapshot")
+        elif resume:
             # Every resume source struck out: no reattached tree, no job-repo
             # clone (git_remote_url absent or clone failed), no snapshot.
             # Loudly distinguishable from a legitimate first dispatch —
@@ -6028,7 +6072,12 @@ class UniversalAgent:
             f"(iteration={latest_snapshot.iteration})"
         )
 
-        if not snapshot_manager.recover_to_phase(latest_snapshot.phase_number):
+        # The checkpoint goes back to the phase boundary; the files of a
+        # workspace that was just cloned stay as the job pushed them.
+        if not snapshot_manager.recover_to_phase(
+            latest_snapshot.phase_number,
+            keep_existing_files=getattr(self, "_workspace_cloned_on_resume", False),
+        ):
             logger.warning(
                 f"Failed to recover from phase {latest_snapshot.phase_number} snapshot, starting fresh"
             )

@@ -18,13 +18,16 @@ import logging
 import shutil
 from dataclasses import dataclass, asdict
 from datetime import datetime, UTC
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import List, Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from agent.core.workspace import WorkspaceManager
 
 logger = logging.getLogger(__name__)
+
+# The workspace files a snapshot carries, next to the archive/ directory.
+SNAPSHOT_FILES = ("workspace.md", "plan.md", "todos.yaml")
 
 
 @dataclass
@@ -256,7 +259,7 @@ class PhaseSnapshotManager:
             if workspace_manager:
                 workspace_path = workspace_manager.path
 
-            files_to_copy = ["workspace.md", "plan.md", "todos.yaml"]
+            files_to_copy = list(SNAPSHOT_FILES)
             if self._backend and self._backend.supports_shell:
                 # Remote backend: read files over SSH/SFTP and save locally
                 for filename in files_to_copy:
@@ -285,11 +288,14 @@ class PhaseSnapshotManager:
                     archive_files = self._backend.list_dir("archive")
                     if archive_files:
                         archive_dst.mkdir(parents=True, exist_ok=True)
-                        for af in archive_files:
-                            remote_path = f"archive/{af}"
+                        for remote_path in archive_files:
+                            # Listed relative to the workspace root.
+                            name = PurePosixPath(remote_path).name
                             try:
-                                content = self._backend.read_file(remote_path)
-                                (archive_dst / af).write_text(content, encoding="utf-8")
+                                content = self._backend.read_file(f"archive/{name}")
+                                (archive_dst / name).write_text(
+                                    content, encoding="utf-8"
+                                )
                             except Exception:
                                 pass  # Skip binary or unreadable files
                         logger.debug(
@@ -387,6 +393,7 @@ class PhaseSnapshotManager:
         phase_number: int,
         checkpoint_path: Optional[Path] = None,
         workspace_manager: Optional["WorkspaceManager"] = None,
+        keep_existing_files: bool = False,
     ) -> bool:
         """Recover job state to a specific phase snapshot.
 
@@ -399,6 +406,9 @@ class PhaseSnapshotManager:
             phase_number: Phase to recover to
             checkpoint_path: Path to LangGraph checkpoint DB to restore
             workspace_manager: WorkspaceManager for file restoration
+            keep_existing_files: Only add the workspace files that are missing
+                (a workspace cloned from the job's repository: what was pushed
+                wins). The checkpoint DB is restored either way.
 
         Returns:
             True if recovery succeeded, False otherwise
@@ -443,8 +453,16 @@ class PhaseSnapshotManager:
                     f"[{self.job_id}] No checkpoint.db in phase {phase_number} snapshot"
                 )
 
+            if keep_existing_files:
+                self.fill_missing_files(phase_number, workspace_path=workspace_path)
+                logger.info(
+                    f"[{self.job_id}] Recovered to phase {phase_number} "
+                    f"(iteration={snapshot.iteration}), workspace files kept"
+                )
+                return True
+
             # 2. Restore workspace files (remote: push to VM; local: copy to disk)
-            files_to_restore = ["workspace.md", "plan.md", "todos.yaml"]
+            files_to_restore = list(SNAPSHOT_FILES)
             if self._backend and self._backend.supports_shell:
                 # Remote backend: push snapshot files to VM
                 for filename in files_to_restore:
@@ -512,6 +530,62 @@ class PhaseSnapshotManager:
                 f"[{self.job_id}] Failed to recover to phase {phase_number}: {e}"
             )
             return False
+
+    def fill_missing_files(
+        self, phase_number: int, workspace_path: Optional[Path] = None
+    ) -> List[str]:
+        """Add a snapshot's workspace files where the workspace has none.
+
+        For a workspace that was just cloned from the job's repository: the
+        clone is what the job pushed last, so nothing in it is replaced, and
+        the checkpoint DB is not touched. Never raises.
+
+        Returns:
+            The workspace-relative paths that were written.
+        """
+        snapshot_dir = self._snapshots_dir / f"phase_{phase_number}"
+        remote = bool(self._backend and self._backend.supports_shell)
+        root = workspace_path or self._workspace_path
+
+        names = [name for name in SNAPSHOT_FILES if (snapshot_dir / name).is_file()]
+        archive_dir = snapshot_dir / "archive"
+        if archive_dir.is_dir():
+            names += sorted(
+                f"archive/{entry.name}"
+                for entry in archive_dir.iterdir()
+                if entry.is_file()
+            )
+
+        added: List[str] = []
+        for name in names:
+            try:
+                if remote:
+                    if self._backend.exists(name):
+                        continue
+                    if "/" in name:
+                        self._backend.mkdir(name.rsplit("/", 1)[0])
+                    self._backend.write_file(
+                        name, (snapshot_dir / name).read_text(encoding="utf-8")
+                    )
+                else:
+                    dst = root / name
+                    if dst.exists():
+                        continue
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(snapshot_dir / name, dst)
+                added.append(name)
+            except Exception as e:
+                # An unreadable probe counts as "it is there": never replace.
+                logger.warning(
+                    f"[{self.job_id}] Could not add {name} from the phase "
+                    f"{phase_number} snapshot: {e}"
+                )
+        if added:
+            logger.info(
+                f"[{self.job_id}] Added {len(added)} file(s) the workspace did not "
+                f"have from the phase {phase_number} snapshot: {added}"
+            )
+        return added
 
     def delete_snapshots_after(self, phase_number: int) -> int:
         """Delete all snapshots after a given phase number.
