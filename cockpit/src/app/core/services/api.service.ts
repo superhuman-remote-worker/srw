@@ -216,6 +216,8 @@ export interface IdeSessionStatus {
   status: 'unavailable' | 'available' | 'ready' | 'restoring' | 'active' | 'idle' | 'expired' | 'failed';
   code_server_url?: string | null;
   access_lease_id?: string;
+  /** The VM is awake and its IDE is not running: start it on this lease. */
+  requires_activation?: boolean;
   workspace_lifecycle?: WorkspaceLifecycleView | null;
   /** The IDE was opened from the Git repository: files that were never
    *  committed are missing. */
@@ -2238,11 +2240,14 @@ export class ApiService {
   }
 
   /**
-   * Start an IDE session for a job (restores snapshot into a fresh VM).
+   * Start an IDE session for a job (restores snapshot into a fresh VM). With
+   * the lease of an earlier start, start the IDE of the woken VM on that lease.
    */
-  startIdeSession(jobId: string): Observable<IdeSessionStatus | null> {
+  startIdeSession(jobId: string, leaseId?: string): Observable<IdeSessionStatus | null> {
     return this.http
-      .post<IdeSessionStatus>(`${this.baseUrl}/jobs/${jobId}/ide`, {})
+      .post<IdeSessionStatus>(`${this.baseUrl}/jobs/${jobId}/ide`, {}, {
+        params: leaseId ? {lease_id: leaseId} : {},
+      })
       .pipe(
         catchError((error) => {
           console.error(`Failed to start IDE session for ${jobId}:`, error);
@@ -2423,10 +2428,12 @@ export class ApiService {
             );
     }
 
-    /** A user gesture admits one pinned VM IDE tab and may wake its workspace. */
-    startThreadIdeSession(threadId: string): Observable<IdeSessionStatus | null> {
+    /** A user gesture admits one pinned VM IDE tab and may wake its workspace.
+     *  With that tab's lease, start the IDE of the woken VM on it. */
+    startThreadIdeSession(threadId: string, leaseId?: string): Observable<IdeSessionStatus | null> {
         return this.http.post<IdeSessionStatus>(
             `${this.baseUrl}/persistent/threads/${threadId}/ide`, {},
+            {params: leaseId ? {lease_id: leaseId} : {}},
         ).pipe(catchError(() => of(null)));
     }
 

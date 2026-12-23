@@ -196,6 +196,7 @@ async def start_ide_session(
     job_id: str,
     body: IdeSessionRequest | None = None,
     *,
+    lease_id: str | None = None,
     dependencies: IdeDependencies = Depends(get_ide_dependencies),
 ) -> dict[str, Any]:
     """Start or get an IDE session for a job.
@@ -204,6 +205,9 @@ async def start_ide_session(
     the IDE edits its workspace. Idempotent: if a session is already active,
     returns it.
     If restoring, returns current progress status.
+
+    ``lease_id`` names the connection an earlier start admitted while the VM
+    slept: the IDE starts on exactly that one, and no other is ever minted.
     """
     user, job = await dependencies.require_job_control(
         request, dependencies.store, job_id
@@ -211,7 +215,7 @@ async def start_ide_session(
     if body is None:
         body = IdeSessionRequest()
 
-    from orchestrator.services.vm_idle_access import VMIdleAccessStore
+    from orchestrator.services.vm_idle_access import VMIdleAccessLost, VMIdleAccessStore
     from orchestrator.services.vm_ide_transport import (
         VMIDEUnavailable,
         matches_admitted_runtime,
@@ -223,9 +227,18 @@ async def start_ide_session(
         if not await idle.schema_available():
             raise HTTPException(status_code=503, detail="VM access is unavailable")
         access = VMIdleAccessStore(dependencies.store)
-        lease = await access.request(
-            owner_kind="job", owner_id=job_id, kind="ide", user_id=str(user["id"])
-        )
+        if lease_id is None:
+            lease = await access.request(
+                owner_kind="job", owner_id=job_id, kind="ide", user_id=str(user["id"])
+            )
+        else:
+            lease = await access.inspect_for_user(
+                lease_id,
+                owner_kind="job",
+                owner_id=job_id,
+                kind="ide",
+                user_id=str(user["id"]),
+            )
         if lease is None:
             raise HTTPException(status_code=409, detail="VM access authority changed")
         lease_id = str(lease["id"])
@@ -255,19 +268,27 @@ async def start_ide_session(
                 status_code=503, detail="VM IDE transport is unavailable"
             )
         try:
-            proof = await dependencies.vm_ide_transport.start_and_probe(
-                job_id,
+            # The tab may close or expire while the guest command runs. This
+            # hold is not the tab's, so a sleep waits until the start is done.
+            async with access.ide_operation(
+                lease_id,
                 owner_kind="job",
-                expected_generation=lease["provision_generation"],
-                expected_vm_uid=lease["vm_uid"],
-            )
+                owner_id=job_id,
+                user_id=str(user["id"]),
+            ):
+                proof = await dependencies.vm_ide_transport.start_and_probe(
+                    job_id,
+                    owner_kind="job",
+                    expected_generation=lease["provision_generation"],
+                    expected_vm_uid=lease["vm_uid"],
+                )
             if not matches_admitted_runtime(
                 proof,
                 lease["provision_generation"],
                 lease["vm_uid"],
             ):
                 raise VMIDEUnavailable("ide_runtime_changed")
-        except VMIDEUnavailable as exc:
+        except (VMIDEUnavailable, VMIdleAccessLost) as exc:
             await access.close_for_user(
                 lease_id,
                 owner_kind="job",
@@ -275,6 +296,8 @@ async def start_ide_session(
                 kind="ide",
                 user_id=str(user["id"]),
             )
+            if isinstance(exc, VMIdleAccessLost):
+                raise HTTPException(status_code=409, detail={"code": str(exc)}) from exc
             return {"status": "unavailable", "code_server_url": None, "code": exc.code}
         if (
             await access.inspect_for_user(
@@ -305,6 +328,10 @@ async def start_ide_session(
             "expires_at": lease["expires_at"].isoformat(),
         }
 
+    if lease_id is not None:
+        # The Job ended while its VM woke. A snapshot restore is another
+        # workspace, which this connection never asked for.
+        raise HTTPException(status_code=409, detail="VM access authority changed")
     try:
         result = await dependencies.ide_sessions.start_session(
             job_id=job_id,
@@ -344,6 +371,14 @@ async def get_ide_session(
     if _vm_job(job):
         active = await idle.get_open_for_owner(job_id)
         if active is not None:
+            # An admitted idle stop is not a requested restoration. A stale
+            # tab must finish polling instead of waiting for a nonexistent wake.
+            if lease_id is not None and active.get("wake_requested") is not True:
+                return {
+                    "status": "unavailable",
+                    "code_server_url": None,
+                    "code": "ide_access_expired",
+                }
             return {
                 "status": "restoring",
                 "code_server_url": None,
@@ -384,6 +419,23 @@ async def get_ide_session(
             ):
                 raise VMIDEUnavailable("ide_runtime_changed")
         except VMIDEUnavailable as exc:
+            if exc.code == "ide_service_not_started":
+                if (
+                    await VMIdleAccessStore(dependencies.store).inspect_for_user(
+                        lease_id,
+                        owner_kind="job",
+                        owner_id=job_id,
+                        kind="ide",
+                        user_id=str(user["id"]),
+                    )
+                    is not None
+                ):
+                    return {
+                        "status": "ready",
+                        "code_server_url": None,
+                        "access_lease_id": lease_id,
+                        "requires_activation": True,
+                    }
             return {"status": "unavailable", "code_server_url": None, "code": exc.code}
         if (
             await VMIdleAccessStore(dependencies.store).inspect_for_user(

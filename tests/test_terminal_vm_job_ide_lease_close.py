@@ -10,7 +10,12 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI, HTTPException
 
-from orchestrator.routers.ide import IdeDependencies, router, stop_ide_session
+from orchestrator.routers.ide import (
+    IdeDependencies,
+    router,
+    start_ide_session,
+    stop_ide_session,
+)
 from orchestrator.services.vm_idle_access import VMIdleAccessStore
 from tests.test_vm_idle_lifecycle_real_postgres import (
     _schema_applied,
@@ -213,6 +218,26 @@ async def test_terminal_without_lease_preserves_snapshot_stop(status):
 
     store.acquire.assert_not_called()
     deps.ide_sessions.stop_session.assert_awaited_once_with(owner)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ("cancelled", "completed", "failed"))
+async def test_waiting_tab_of_an_ended_job_never_starts_a_snapshot_workspace(status):
+    """The Job ended while its VM woke: the tab's second start has no VM left."""
+    owner = str(uuid4())
+    store = no_database_store()
+    deps = dependencies(
+        store, {"id": uuid4()}, {"status": status, "context": {"vm": {}}}
+    )
+    deps.ide_sessions.start_session = AsyncMock()
+
+    with pytest.raises(HTTPException) as refused:
+        await start_ide_session(
+            SimpleNamespace(), owner, lease_id=str(uuid4()), dependencies=deps
+        )
+
+    assert refused.value.status_code == 409
+    deps.ide_sessions.start_session.assert_not_awaited()
 
 
 @pytest.mark.asyncio

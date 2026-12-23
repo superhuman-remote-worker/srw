@@ -576,3 +576,40 @@ async def test_websocket_handshake_keeps_immediate_coalesced_server_frames():
         assert await channel.recv() == "welcome"
         assert await channel.recv() == "ready"
     assert reader.reads == 1
+
+
+@pytest.mark.asyncio
+async def test_status_distinguishes_stopped_loopback_from_ssh_failure_without_starting():
+    from orchestrator.services.vm_ide_transport import VMIDETransport, VMIDEUnavailable
+
+    proof = _proof()
+    connection = SimpleNamespace(
+        run=AsyncMock(),
+        open_connection=AsyncMock(
+            side_effect=ChannelOpenError(OPEN_CONNECT_FAILED, "Connection refused")
+        ),
+    )
+    transport = VMIDETransport(
+        SimpleNamespace(attest_workspace_runtime=AsyncMock(return_value=proof)),
+        pool=_Pool(connection),
+        key_path="/private/key",
+    )
+    with pytest.raises(VMIDEUnavailable, match="ide_service_not_started"):
+        await transport.probe(
+            "job-1",
+            owner_kind="job",
+            expected_generation=proof.workspace_generation,
+            expected_vm_uid=proof.vm_uid,
+        )
+    connection.run.assert_not_awaited()
+    connection.open_connection.side_effect = ChannelOpenError(
+        OPEN_ADMINISTRATIVELY_PROHIBITED, "Denied"
+    )
+    with pytest.raises(VMIDEUnavailable, match="ide_guest_transport_unavailable"):
+        await transport.probe(
+            "job-1",
+            owner_kind="job",
+            expected_generation=proof.workspace_generation,
+            expected_vm_uid=proof.vm_uid,
+        )
+    connection.run.assert_not_awaited()

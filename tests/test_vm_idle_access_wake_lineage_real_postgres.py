@@ -939,3 +939,187 @@ async def test_closed_wake_cannot_admit_a_new_tab_for_an_unrelated_ready_vm(db):
         )
         is None
     )
+
+
+@pytest.mark.asyncio
+async def test_actual_cold_ide_requires_explicit_activation_of_original_lease(db):
+    from unittest.mock import AsyncMock
+    from orchestrator.routers.ide import (
+        IdeDependencies,
+        get_ide_session,
+        start_ide_session,
+    )
+    from orchestrator.services.vm_ide_transport import VMIDEUnavailable
+
+    await _schema(db)
+    owner, episode, identity, _ = await seed_final_review(db)
+    user = str(uuid4())
+    await access_only_cycle(db, owner, episode, identity, access_user_id=user)
+    lease = await db.fetchrow(
+        "SELECT * FROM vm_idle_access_leases WHERE owner_id=$1 AND claimed_by LIKE $2",
+        owner,
+        user + ":%",
+    )
+    before = dict(lease)
+    queue = dict(await db.fetchrow("SELECT * FROM run_queue WHERE unit_id=$1", owner))
+    job_before = dict(
+        await db.fetchrow(
+            "SELECT status,workspace_idle_episode,workspace_idle_revision FROM jobs WHERE id=$1",
+            owner,
+        )
+    )
+    started = False
+
+    async def probe(*args, **kw):
+        if not started:
+            raise VMIDEUnavailable("ide_service_not_started")
+        return SimpleNamespace(
+            workspace_generation=str(kw["expected_generation"]),
+            vm_uid=str(kw["expected_vm_uid"]),
+        )
+
+    async def start(*args, **kw):
+        nonlocal started
+        started = True
+        return await probe(*args, **kw)
+
+    transport = SimpleNamespace(
+        probe=AsyncMock(side_effect=probe), start_and_probe=AsyncMock(side_effect=start)
+    )
+    deps = IdeDependencies(
+        store=db,
+        ide_sessions=SimpleNamespace(),
+        ide_proxy=SimpleNamespace(),
+        vm_ide_transport=transport,
+        require_job_access=(
+            gate := AsyncMock(return_value=({"id": user}, await db.get_job(str(owner))))
+        ),
+        require_job_control=gate,
+    )
+    status = await get_ide_session(
+        SimpleNamespace(), str(owner), lease_id=str(lease["id"]), dependencies=deps
+    )
+    assert status["status"] == "ready" and status["requires_activation"] is True
+    transport.start_and_probe.assert_not_awaited()
+    activated = await start_ide_session(
+        SimpleNamespace(), str(owner), lease_id=str(lease["id"]), dependencies=deps
+    )
+    assert activated["status"] == "active" and activated["access_lease_id"] == str(
+        lease["id"]
+    )
+    # Exercise real FastAPI query binding as well as the direct entrypoints.
+    import httpx
+    from fastapi import FastAPI
+    from orchestrator.routers.ide import router
+
+    app = FastAPI()
+    app.state.ide_dependencies_factory = lambda: deps
+    app.include_router(router)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        wire = await client.post(
+            f"/api/jobs/{owner}/ide", params={"lease_id": str(lease["id"])}, json={}
+        )
+    assert wire.status_code == 200 and wire.json()["access_lease_id"] == str(
+        lease["id"]
+    )
+
+    assert (
+        await get_ide_session(
+            SimpleNamespace(), str(owner), lease_id=str(lease["id"]), dependencies=deps
+        )
+    )["status"] == "active"
+    assert (
+        dict(
+            await db.fetchrow(
+                "SELECT * FROM vm_idle_access_leases WHERE id=$1", lease["id"]
+            )
+        )
+        == before
+    )
+    assert (
+        await db.fetchval(
+            "SELECT count(*) FROM vm_idle_access_leases WHERE owner_id=$1 AND claimed_by NOT LIKE '%:operation:%'",
+            owner,
+        )
+        == 1
+    )
+    assert (
+        dict(await db.fetchrow("SELECT * FROM run_queue WHERE unit_id=$1", owner))
+        == queue
+    )
+    assert (
+        dict(
+            await db.fetchrow(
+                "SELECT status,workspace_idle_episode,workspace_idle_revision FROM jobs WHERE id=$1",
+                owner,
+            )
+        )
+        == job_before
+    )
+
+    assert (
+        await db.fetchval(
+            "SELECT count(*) FROM vm_idle_access_leases WHERE owner_id=$1 "
+            "AND claimed_by LIKE '%:operation:%' AND closed_at IS NOT NULL",
+            owner,
+        )
+        == 2
+    )
+    assert not await db.fetchval(
+        "SELECT EXISTS(SELECT 1 FROM vm_idle_access_leases WHERE owner_id=$1 "
+        "AND claimed_by LIKE '%:operation:%' AND closed_at IS NULL)",
+        owner,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refusal", ["other_user", "closed", "expired", "other_owner"])
+async def test_ide_activation_never_replaces_refused_original_lease(db, refusal):
+    from unittest.mock import AsyncMock
+    from orchestrator.routers.ide import IdeDependencies, start_ide_session
+    from orchestrator.services.vm_idle_access import VMIdleAccessStore
+
+    await _schema(db)
+    owner, _, _, _ = await seed_final_review(db)
+    user = str(uuid4())
+    lease = await VMIdleAccessStore(db).request(
+        owner_kind="job", owner_id=str(owner), kind="ide", user_id=user
+    )
+    if refusal == "closed":
+        assert await VMIdleAccessStore(db).close_for_user(
+            str(lease["id"]),
+            owner_kind="job",
+            owner_id=str(owner),
+            kind="ide",
+            user_id=user,
+        )
+    elif refusal == "expired":
+        await db.execute(
+            "UPDATE vm_idle_access_leases SET acquired_at=clock_timestamp()-interval '10 minutes',expires_at=clock_timestamp()-interval '1 second' WHERE id=$1",
+            lease["id"],
+        )
+    elif refusal == "other_owner":
+        owner, _, _, _ = await seed_final_review(db)
+    transport = SimpleNamespace(start_and_probe=AsyncMock())
+    deps = IdeDependencies(
+        store=db,
+        ide_sessions=SimpleNamespace(),
+        ide_proxy=SimpleNamespace(),
+        vm_ide_transport=transport,
+        require_job_control=AsyncMock(
+            return_value=(
+                {"id": str(uuid4()) if refusal == "other_user" else user},
+                await db.get_job(str(owner)),
+            )
+        ),
+    )
+    count = await db.fetchval("SELECT count(*) FROM vm_idle_access_leases")
+    with pytest.raises(HTTPException) as raised:
+        await start_ide_session(
+            SimpleNamespace(), str(owner), lease_id=str(lease["id"]), dependencies=deps
+        )
+    assert raised.value.status_code == 409
+    transport.start_and_probe.assert_not_awaited()
+    assert await db.fetchval("SELECT count(*) FROM vm_idle_access_leases") == count

@@ -56,6 +56,16 @@ describe('ApiService.createJob public wire contract', () => {
     await expect(pending).resolves.toEqual(response);
   });
 
+  it.each(['job', 'session'])('posts an IDE activation with the original %s lease', async (kind) => {
+    const pending = firstValueFrom(kind === 'job' ? api.startIdeSession('owner', 'original-lease') : api.startThreadIdeSession('owner', 'original-lease'));
+    const request = httpMock.expectOne(item => item.url.endsWith('/owner/ide'));
+    expect(request.request.method).toBe('POST');
+    expect(request.request.params.get('lease_id')).toBe('original-lease');
+    expect(request.request.body).toEqual({});
+    request.flush({status: 'active', access_lease_id: 'original-lease'});
+    await expect(pending).resolves.toMatchObject({access_lease_id: 'original-lease'});
+  });
+
   it('propagates structured refusal details without retrying or replacing them', async () => {
     const detail = {code: 'contract_conflict', message: 'Review the contract', paths: ['output/report.txt']};
     const pending = firstValueFrom(api.createJob({description: 'Rejected draft', datasource_ids: []}));

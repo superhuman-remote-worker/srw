@@ -511,7 +511,18 @@ class VMIDETransport:
             ) as connection:
                 if await self._attest(owner_id, owner_kind) != initial:
                     raise VMIDEUnavailable("ide_runtime_changed")
-                if not await _probe_code_server(connection):
+                try:
+                    healthy = await _probe_code_server(connection)
+                except Exception as exc:
+                    if (
+                        isinstance(exc, asyncssh.ChannelOpenError)
+                        and exc.code == asyncssh.OPEN_CONNECT_FAILED
+                    ):
+                        if await self._attest(owner_id, owner_kind) != initial:
+                            raise VMIDEUnavailable("ide_runtime_changed") from exc
+                        raise VMIDEUnavailable("ide_service_not_started") from exc
+                    raise
+                if not healthy:
                     raise VMIDEUnavailable("ide_service_unavailable")
                 if await self._attest(owner_id, owner_kind) != initial:
                     raise VMIDEUnavailable("ide_runtime_changed")

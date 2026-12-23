@@ -6,7 +6,7 @@ import {HttpTestingController, provideHttpClientTesting} from '@angular/common/h
 import {TestBed} from '@angular/core/testing';
 import {ActivatedRoute, Router} from '@angular/router';
 import {TranslocoService, TranslocoTestingModule} from '@jsverse/transloco';
-import {BehaviorSubject, Subject, of, throwError} from 'rxjs';
+import {BehaviorSubject, Observable, Subject, of, throwError} from 'rxjs';
 import {liveSessionFixture} from '../../core/models/fixtures/live-session.fixture';
 import {LiveSession} from '../../core/models/live-session.model';
 import {afterEach, beforeAll, beforeEach, describe, expect, it, vi} from 'vitest';
@@ -687,6 +687,77 @@ describe('JobListComponent — server-resolved tree', () => {
     expect(
       component.getWorkspaceUrl(job('j1', {repo_name: 'job-647db6e7', gitea_url: giteaUrl}) as JobSummary),
     ).toBe(giteaUrl);
+  });
+
+  describe('the IDE of a sleeping VM', () => {
+    const cold = {status: 'ready', requires_activation: true, access_lease_id: 'original-lease'};
+    const active = {status: 'active', access_lease_id: 'original-lease', code_server_url: 'https://example.test/ide'};
+
+    /** One click on "Open IDE"; the VM is asleep and the server admits one lease. */
+    function clickOpen(activation: Observable<any>, poll: unknown) {
+      vi.useFakeTimers();
+      const startIdeSession = vi.fn()
+        .mockReturnValueOnce(of({status: 'restoring', access_lease_id: 'original-lease'}))
+        .mockReturnValue(activation);
+      const getIdeSession = vi.fn().mockReturnValue(of(poll));
+      const closeVmIdeLease = vi.fn(() => of(void 0));
+      const toast = {warning: vi.fn()};
+      const {fixture, component} = mountLogic({
+        api: {startIdeSession, getIdeSession, closeVmIdeLease} as Partial<ApiService>,
+        providers: [{provide: AppToastService, useValue: toast}],
+      });
+      fixture.detectChanges();
+      component.jobs.set([job('vm', {
+        status: 'waiting', workspace_lifecycle: {state: 'suspended'},
+        workspace_contract: {assigned_backend: 'vm', state: 'waiting'},
+      }) as JobSummary]);
+      const tab = {
+        opener: null, document: {title: '', body: {textContent: ''}},
+        location: {href: ''}, close: vi.fn(), closed: false,
+      };
+      const opened = vi.spyOn(window, 'open').mockReturnValue(tab as unknown as Window);
+      component.openIde('vm');
+      const done = () => {
+        fixture.destroy();
+        opened.mockRestore();
+        vi.useRealTimers();
+      };
+      return {startIdeSession, getIdeSession, closeVmIdeLease, toast, tab, done};
+    }
+
+    it('completes cold VM IDE startup once on the original lease', async () => {
+      const {startIdeSession, getIdeSession, tab, done} = clickOpen(of(active), {status: 'restoring'});
+      try {
+        await vi.advanceTimersByTimeAsync(360_000);
+        expect(tab.close).not.toHaveBeenCalled();
+        getIdeSession.mockReturnValue(of(cold));
+        await vi.advanceTimersByTimeAsync(9000);
+        expect(startIdeSession.mock.calls).toEqual([['vm'], ['vm', 'original-lease']]);
+        expect(tab.location.href).toBe('https://example.test/ide');
+        expect(tab.close).not.toHaveBeenCalled();
+      } finally {
+        done();
+      }
+    });
+
+    it.each(['lost reply', 'closed tab'])('does not replay cold IDE activation after %s', async failure => {
+      const activation = new Subject<any>();
+      const {startIdeSession, closeVmIdeLease, toast, tab, done} = clickOpen(activation, cold);
+      try {
+        await vi.advanceTimersByTimeAsync(12_000);
+        expect(startIdeSession.mock.calls).toEqual([['vm'], ['vm', 'original-lease']]);
+        if (failure === 'closed tab') tab.closed = true;
+        activation.next(failure === 'lost reply' ? null : active);
+        await vi.advanceTimersByTimeAsync(12_000);
+        expect(startIdeSession).toHaveBeenCalledTimes(2);
+        expect(tab.location.href).toBe('');
+        expect(closeVmIdeLease).toHaveBeenCalledWith('vm', 'original-lease');
+        // Whoever closed the tab knows why there is no IDE.
+        expect(toast.warning).toHaveBeenCalledTimes(failure === 'lost reply' ? 1 : 0);
+      } finally {
+        done();
+      }
+    });
   });
 
   it('opens a suspended VM IDE from the click and uses the admitted URL', () => {

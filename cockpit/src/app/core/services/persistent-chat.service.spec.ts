@@ -15220,9 +15220,11 @@ describe('PersistentChatComponent — pending VM IDE ownership', () => {
     expect(host.api.closeThreadIdeLease).toHaveBeenCalledExactlyOnceWith(threadId, leaseId);
   });
 
-  it('already closes the pending lease at the existing five-minute polling timeout', async () => {
+  it('closes the pending lease at the fifteen-minute polling timeout', async () => {
     pending();
-    await vi.advanceTimersByTimeAsync(303_000);
+    await vi.advanceTimersByTimeAsync(900_000);
+    expect(tab.closed).toBe(false);
+    await vi.advanceTimersByTimeAsync(3000);
     expect(host.api.closeThreadIdeLease).toHaveBeenCalledExactlyOnceWith(threadId, leaseId);
     expect(tab.closed).toBe(true);
     expect(host.toast.warning).toHaveBeenCalledWith('jobs.lifecycle.wakeTimedOut');

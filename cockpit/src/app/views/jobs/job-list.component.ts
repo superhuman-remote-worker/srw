@@ -2055,10 +2055,13 @@ export class JobListComponent implements OnInit, OnDestroy {
         return;
       }
       let attempts = 0;
+      // A woken VM does not run its IDE yet: this tab starts it once, and the
+      // answer ends the wait. A wake may take 15 minutes, which is 300 polls.
+      let activating = false;
       const prior = this.idePollingIntervals.get(jobId);
       if (prior) clearInterval(prior);
       const interval = setInterval(() => {
-        if (tab.closed || ++attempts > 100) {
+        if (tab.closed || ++attempts > 300) {
           clearInterval(interval);
           this.idePollingIntervals.delete(jobId);
           this.removeIdeLoading(jobId);
@@ -2069,7 +2072,26 @@ export class JobListComponent implements OnInit, OnDestroy {
           this.api.closeVmIdeLease(jobId, leaseId).subscribe();
           return;
         }
+        if (activating) return;
         this.api.getIdeSession(jobId, leaseId).subscribe(status => {
+          if (tab.closed || activating) return;
+          if (status?.status === 'ready' && status.requires_activation) {
+            activating = true;
+            this.api.startIdeSession(jobId, leaseId).subscribe(started => {
+              if (tab.closed) return;
+              clearInterval(interval);
+              this.idePollingIntervals.delete(jobId);
+              this.removeIdeLoading(jobId);
+              if (started?.status === 'active' && started.access_lease_id === leaseId && started.code_server_url) {
+                tab.location.href = started.code_server_url;
+                return;
+              }
+              tab.close();
+              this.api.closeVmIdeLease(jobId, leaseId).subscribe();
+              this.toast.warning(this.transloco.translate('jobs.lifecycle.ideUnavailable'));
+            });
+            return;
+          }
           if (status?.status === 'active' && status.code_server_url) {
             clearInterval(interval);
             this.idePollingIntervals.delete(jobId);

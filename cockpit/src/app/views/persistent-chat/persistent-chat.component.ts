@@ -5169,19 +5169,40 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
                 return;
             }
             let attempts = 0;
+            // A woken VM does not run its IDE yet: this tab starts it once, and
+            // the answer ends the wait. A wake may take 15 minutes, 300 polls.
+            let activating = false;
             attempt.timer = setInterval(() => {
                 if (!this.isCurrentVmIdeOpen(attempt)) {
                     this.abandonVmIdeOpen(attempt);
                     return;
                 }
-                if (++attempts > 100) {
+                if (++attempts > 300) {
                     this.abandonVmIdeOpen(attempt);
                     this.toast.warning(this.transloco.translate('jobs.lifecycle.wakeTimedOut'));
                     return;
                 }
+                if (activating) return;
                 this.api.getThreadIdeStatus(threadId, leaseId).subscribe(status => {
                     if (!this.isCurrentVmIdeOpen(attempt, status)) {
                         this.abandonVmIdeOpen(attempt);
+                        return;
+                    }
+                    if (activating) return;
+                    if (status?.status === 'ready' && status.requires_activation) {
+                        activating = true;
+                        this.api.startThreadIdeSession(threadId, leaseId).subscribe(started => {
+                            if (!this.isCurrentVmIdeOpen(attempt, started)) {
+                                this.abandonVmIdeOpen(attempt);
+                                return;
+                            }
+                            if (started?.status === 'active' && started.access_lease_id === leaseId && started.code_server_url) {
+                                this.handOffVmIdeOpen(attempt, started.code_server_url);
+                                return;
+                            }
+                            this.abandonVmIdeOpen(attempt);
+                            this.toast.warning(this.transloco.translate('jobs.lifecycle.ideUnavailable'));
+                        });
                         return;
                     }
                     if (status?.status === 'active' && status.code_server_url) {

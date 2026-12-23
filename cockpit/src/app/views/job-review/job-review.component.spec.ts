@@ -335,6 +335,28 @@ describe('JobReviewComponent delivery section', () => {
     return fixture.nativeElement as HTMLElement;
   }
 
+  it('completes cold VM IDE startup once on the original review lease', async () => {
+    await render(undefined, OPEN_STATUS, undefined, {status: 'waiting_for_reply', workspace_lifecycle: {state: 'suspended'}} as Partial<Job>);
+    api['startIdeSession'] = vi.fn().mockReturnValueOnce(of({status: 'restoring', access_lease_id: 'original-lease'})).mockReturnValue(of({status: 'active', access_lease_id: 'original-lease', code_server_url: 'https://example.test/ide'}));
+    api['getIdeSession'] = vi.fn().mockReturnValue(of({status: 'restoring'}));
+    api['closeVmIdeLease'] = vi.fn(() => of(void 0));
+    const tab = {opener: null, document: {title: '', body: {textContent: ''}}, location: {href: ''}, close: vi.fn(), closed: false};
+    const opened = vi.spyOn(window, 'open').mockReturnValue(tab as unknown as Window);
+    vi.useFakeTimers();
+    try {
+      (fixture.componentInstance as any).openVmIde(JOB_ID);
+      await vi.advanceTimersByTimeAsync(360_000);
+      expect(tab.close).not.toHaveBeenCalled();
+      api['getIdeSession'].mockReturnValue(of({status: 'ready', requires_activation: true, access_lease_id: 'original-lease'}));
+      await vi.advanceTimersByTimeAsync(9000);
+      expect(api['startIdeSession'].mock.calls).toEqual([[JOB_ID], [JOB_ID, 'original-lease']]);
+      expect(tab.location.href).toBe('https://example.test/ide');
+      expect(tab.close).not.toHaveBeenCalled();
+    } finally {
+      fixture.destroy(); opened.mockRestore(); vi.useRealTimers();
+    }
+  });
+
   it('links the real delivery and labels the scratch repository as a job workspace', async () => {
     const root = await render();
     const text = (root.textContent ?? '').replace(/\s+/g, ' ').trim();

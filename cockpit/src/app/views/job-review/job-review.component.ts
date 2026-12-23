@@ -1620,8 +1620,11 @@ export class JobReviewComponent {
       }
       if (this.idePollingInterval) clearInterval(this.idePollingInterval);
       this.idePollAttempts = 0;
+      // A woken VM does not run its IDE yet: this tab starts it once, and the
+      // answer ends the wait. A wake may take 15 minutes, which is 300 polls.
+      let activating = false;
       this.idePollingInterval = setInterval(() => {
-        if (tab.closed || ++this.idePollAttempts > this.maxIdePollAttempts) {
+        if (tab.closed || ++this.idePollAttempts > 300) {
           if (this.idePollingInterval) clearInterval(this.idePollingInterval);
           this.idePollingInterval = null;
           this.ideLoading.set(false);
@@ -1633,7 +1636,27 @@ export class JobReviewComponent {
           this.api.closeVmIdeLease(jobId, leaseId).subscribe();
           return;
         }
+        if (activating) return;
         this.api.getIdeSession(jobId, leaseId).subscribe(status => {
+          if (tab.closed || activating) return;
+          if (status?.status === 'ready' && status.requires_activation) {
+            activating = true;
+            this.api.startIdeSession(jobId, leaseId).subscribe(started => {
+              if (tab.closed) return;
+              if (this.idePollingInterval) clearInterval(this.idePollingInterval);
+              this.idePollingInterval = null;
+              this.ideLoading.set(false);
+              if (started?.status === 'active' && started.access_lease_id === leaseId && started.code_server_url) {
+                tab.location.href = started.code_server_url;
+                return;
+              }
+              tab.close();
+              this.api.closeVmIdeLease(jobId, leaseId).subscribe();
+              this.resultMessage.set(this.transloco.translate('jobs.lifecycle.ideUnavailable'));
+              this.resultIsError.set(true);
+            });
+            return;
+          }
           if (status?.status === 'active' && status.code_server_url) {
             if (this.idePollingInterval) clearInterval(this.idePollingInterval);
             this.idePollingInterval = null;
