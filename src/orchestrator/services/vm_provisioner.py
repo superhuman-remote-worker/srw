@@ -2321,8 +2321,12 @@ class VMProvisioner:
         purge_disk: bool = True,
         entity_type: str = "job",
         parent_cleanup: Mapping[str, Any] | None = None,
+        record_deleted_status: bool = True,
     ) -> VMTeardownResult:
-        """Delete only the VM/rootdisk incarnation captured in an intent."""
+        """Delete only the VM/rootdisk incarnation captured in an intent.
+
+        ``record_deleted_status=False``: see :meth:`_delete_http`.
+        """
 
         binding = await self._storage_context(job_id) if entity_type == "job" else None
         if binding is not None:
@@ -2383,6 +2387,7 @@ class VMProvisioner:
             **(
                 {"parent_cleanup": parent_cleanup} if parent_cleanup is not None else {}
             ),
+            **({} if record_deleted_status else {"record_deleted_status": False}),
         )
         reprobe = await self._probe_vm_teardown_identity(job_id, generation)
         reclassification = self._classify_captured_probe(
@@ -2663,8 +2668,12 @@ class VMProvisioner:
         purge_disk: bool = True,
         capture_snapshot: bool = True,
         parent_cleanup: Mapping[str, Any] | None = None,
+        record_deleted_status: bool = True,
     ) -> VMTeardownResult:
-        """Best-effort archive, then release only the captured VM incarnation."""
+        """Best-effort archive, then release only the captured VM incarnation.
+
+        ``record_deleted_status=False``: see :meth:`_delete_http`.
+        """
 
         binding = await self._storage_context(job_id) if entity_type == "job" else None
         if binding is not None:
@@ -2797,6 +2806,7 @@ class VMProvisioner:
                 purge_disk=False,
                 entity_type="job",
                 parent_cleanup=parent_cleanup,
+                **({} if record_deleted_status else {"record_deleted_status": False}),
             )
         if classification == "completed":
             contained = bool(
@@ -2864,6 +2874,7 @@ class VMProvisioner:
                     if parent_cleanup is not None
                     else {}
                 ),
+                **({} if record_deleted_status else {"record_deleted_status": False}),
             )
 
         if (
@@ -3015,6 +3026,11 @@ class VMProvisioner:
                             purge_disk=False,
                             entity_type="job",
                             parent_cleanup=parent_cleanup,
+                            **(
+                                {}
+                                if record_deleted_status
+                                else {"record_deleted_status": False}
+                            ),
                         )
                 return VMTeardownResult("process_zero_unproven", False)
             # Never learn a new host key from the candidate endpoint. The SSH
@@ -3038,6 +3054,11 @@ class VMProvisioner:
                             purge_disk=False,
                             entity_type="job",
                             parent_cleanup=parent_cleanup,
+                            **(
+                                {}
+                                if record_deleted_status
+                                else {"record_deleted_status": False}
+                            ),
                         )
                 return VMTeardownResult("process_zero_unproven", False)
         reprobe = await self._probe_vm_teardown_identity(job_id, generation)
@@ -3069,6 +3090,7 @@ class VMProvisioner:
             **(
                 {"parent_cleanup": parent_cleanup} if parent_cleanup is not None else {}
             ),
+            **({} if record_deleted_status else {"record_deleted_status": False}),
         )
 
     async def delete_orphan_vm_captured(

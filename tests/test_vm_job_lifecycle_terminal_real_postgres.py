@@ -33,7 +33,7 @@ async def _completed_lifecycle_purge(store_db, monkeypatch, *, process_zero=True
     )
     owner_id = retry["job_id"]
     await store_db.execute(
-        "UPDATE jobs SET status='pending_review',"
+        "UPDATE jobs SET status='completed',"
         "context=jsonb_set(context,'{vm,status}',"
         "'\"retiring_process_zero\"'::jsonb) WHERE id=$1",
         owner_id,
@@ -101,7 +101,7 @@ async def _completed_lifecycle_purge(store_db, monkeypatch, *, process_zero=True
         metadata={
             "scope": "job",
             "execution_lane": "pinned",
-            "job_status": "pending_review",
+            "job_status": "completed",
             "vm_status": "retiring_process_zero",
         },
     )

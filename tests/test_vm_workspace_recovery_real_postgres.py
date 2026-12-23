@@ -227,12 +227,12 @@ async def insert_leased_job(
 
 
 async def insert_cleanup_owner_job(app_pg) -> UUID:
-    """A cleanup admission for a Job needs a live owner, even without a retry."""
+    """A cleanup admission for a Job needs an owner row that may be cleaned up."""
     job_id = uuid4()
     async with app_pg.acquire() as conn:
         await conn.execute(
             "INSERT INTO jobs (id, description, status, execution_lane) "
-            "VALUES ($1, 'cleanup owner', 'processing', 'stateless')",
+            "VALUES ($1, 'cleanup owner', 'completed', 'stateless')",
             job_id,
         )
     return job_id

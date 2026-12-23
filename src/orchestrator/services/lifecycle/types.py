@@ -112,8 +112,12 @@ class InstanceLifecycleManager(Protocol):
         """
         ...
 
-    async def delete(self, inst: Instance, grace_s: int) -> None:
-        """Force termination. Bypasses graceful drain semantics."""
+    async def delete(self, inst: Instance, grace_s: int) -> bool | None:
+        """Force termination. Bypasses graceful drain semantics.
+
+        False means nothing is confirmed deleted; True or None (a manager that
+        does not report) lets the caller count it.
+        """
         ...
 
 

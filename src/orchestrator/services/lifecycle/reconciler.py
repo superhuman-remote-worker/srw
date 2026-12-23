@@ -325,8 +325,8 @@ class InstanceLifecycleReconciler:
                     # intent for its deterministic request ID.
                     return
             if not await manager.is_dirty(inst):
-                await manager.delete(inst, grace_s=0)
-                if permit.local:
+                deleted = await manager.delete(inst, grace_s=0)
+                if permit.local and deleted is not False:
                     stats["reaped"] += 1
                 return
             if await manager.is_reachable(inst):
@@ -334,8 +334,8 @@ class InstanceLifecycleReconciler:
                 if not permit.local:
                     return
                 if ref:
-                    await manager.delete(inst, grace_s=0)
-                    if permit.local:
+                    deleted = await manager.delete(inst, grace_s=0)
+                    if permit.local and deleted is not False:
                         stats["reaped"] += 1
                 else:
                     await manager.record_attempt(inst)
