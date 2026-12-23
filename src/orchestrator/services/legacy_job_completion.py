@@ -1131,8 +1131,12 @@ async def complete_job_legacy(
                         )
                 if vm_deleted:
                     # Replace context.vm only after exact retirement.  The
-                    # controller keeps the deterministic rootdisk; the next
-                    # dispatch mints a new provision generation.
+                    # controller keeps the deterministic rootdisk, unless the
+                    # VM owned it; the next dispatch mints a new provision
+                    # generation.
+                    disk_went = await vm_provisioner.rootdisk_went_with_vm(
+                        "job", job_id
+                    )
                     await postgres_db.merge_job_context(
                         job_id,
                         {
@@ -1140,7 +1144,7 @@ async def complete_job_legacy(
                                 "requested": True,
                                 "recovering": True,
                                 "previous_error": "workspace_unavailable",
-                                "rootdisk": "kept",
+                                "rootdisk": None if disk_went is True else "kept",
                             }
                         },
                     )

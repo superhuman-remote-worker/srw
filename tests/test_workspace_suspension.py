@@ -3825,6 +3825,7 @@ def make_vm_service(*, host="100.64.0.235", port=22):
     vm_prov.capture_vm_teardown_identity = AsyncMock(return_value=identity)
     vm_prov.attest_workspace_runtime = AsyncMock(return_value=attestation)
     vm_prov.revalidate_vm_teardown_identity = AsyncMock(return_value="matched")
+    vm_prov.rootdisk_went_with_vm = AsyncMock(return_value=False)
 
     async def release_vm_captured(
         owner_id,
@@ -4159,6 +4160,25 @@ class TestVmSuspendRidesThePersistentRootdisk:
         ) in svc._db.merge_thread_vm_context_if_provision_generation.await_args_list:
             merged.update(call.args[2])
         assert merged.get("rootdisk") == "kept"
+
+    @pytest.mark.asyncio
+    async def test_suspend_does_not_call_a_disk_kept_that_the_vm_owned(
+        self, monkeypatch
+    ):
+        """A VM from before the setting. Its restore must extract the snapshot."""
+        monkeypatch.setenv("VM_PERSISTENT_ROOTDISK", "true")
+        svc, vm_prov = make_vm_service()
+        svc._db.get_thread = AsyncMock(return_value=make_vm_thread())
+        vm_prov.rootdisk_went_with_vm = AsyncMock(return_value=True)
+
+        await svc.suspend_thread_workspace("tid-vm")
+
+        merged = {}
+        for (
+            call
+        ) in svc._db.merge_thread_vm_context_if_provision_generation.await_args_list:
+            merged.update(call.args[2])
+        assert merged["rootdisk"] is None
 
     @pytest.mark.asyncio
     async def test_stopped_vm_projection_failure_stays_suspending(self, monkeypatch):

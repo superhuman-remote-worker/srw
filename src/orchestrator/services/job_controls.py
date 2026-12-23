@@ -65,11 +65,9 @@ from shared.worker_execution_hold import (
 from shared.worker_queue import hold_worker_batch_for_preflight
 from shared.pinned_job_delivery import stamp_pinned_resume_input_ids
 from shared.container_recovery import CONTAINER_CREATING_STATUSES
-from orchestrator.services.vm_workspace_recovery_store import (
-    acquire_vm_cleanup_permit,
-    vm_cleanup_kwargs,
-    completed_cleanup_outcome,
-    complete_vm_cleanup_permit,
+from orchestrator.services.job_vm_final_save import (
+    admit_job_disk_purge,
+    purge_job_vm_disk,
 )
 from shared.runtime.core.tool_policy import ToolPolicyError
 from shared.workspace_contract import resolve_workspace_contract
@@ -371,107 +369,45 @@ class JobControlOperations:
                     job_id, entity_type="job"
                 )
             )
-            from orchestrator.services.vm_job_retained_disk_purge import (
-                acquire_job_retained_disk_purge,
+            permit, retained = await admit_job_disk_purge(
+                self.dependencies.recovery_store, job_id=job_id, identity=identity
             )
-
-            retained = await acquire_job_retained_disk_purge(
-                self.dependencies.recovery_store,
-                job_id=job_id,
-                identity=identity,
-            )
-            if retained is None:
-                permit = await acquire_vm_cleanup_permit(
-                    self.dependencies.recovery_store,
-                    owner_kind="job",
-                    owner_id=job_id,
-                    identity=identity,
-                    source="public_vm_delete",
-                    purge_disk=True,
-                )
         except Exception as exc:
             raise HTTPException(
                 status_code=409,
                 detail="VM cleanup authority is temporarily unavailable",
             ) from exc
-        if retained is not None:
-            return await self._delete_retained_job_vm(job_id, identity, retained)
         if not permit.allowed:
             raise HTTPException(
                 status_code=409,
                 detail=(
-                    "Close active workspace access, then retry VM cleanup"
+                    "VM retained-disk purge authority is held"
+                    if retained
+                    else "Close active workspace access, then retry VM cleanup"
                     if permit.reason == "active_workspace_access"
                     else "VM cleanup is held for workspace recovery"
                 ),
             )
-        disposition = completed_cleanup_outcome(permit)
-        if disposition is None:
-            outcome = await self.dependencies.vm_provisioner.release_vm_captured(
-                job_id,
-                identity,
-                entity_type="job",
-                purge_disk=True,
-                capture_snapshot=False,
-                **vm_cleanup_kwargs(permit),
-            )
-            disposition = outcome.disposition
-            if disposition in {"completed", "identity_superseded"}:
-                try:
-                    await complete_vm_cleanup_permit(
-                        self.dependencies.recovery_store,
-                        permit,
-                        outcome=disposition,
-                        provisioner=self.dependencies.vm_provisioner,
-                    )
-                except ResourceAdmissionError as exc:
-                    raise HTTPException(
-                        status_code=409,
-                        detail="VM cleanup physical stop is not yet proven",
-                    ) from exc
-        elif disposition == "completed":
-            # A replayed cleanup outcome still owes its exact resource debit
-            # if the prior process died between controller stop and settlement.
-            try:
-                await complete_vm_cleanup_permit(
-                    self.dependencies.recovery_store,
-                    permit,
-                    outcome=disposition,
-                    provisioner=self.dependencies.vm_provisioner,
-                )
-            except ResourceAdmissionError as exc:
-                raise HTTPException(
-                    status_code=409,
-                    detail="VM cleanup physical stop is not yet proven",
-                ) from exc
-        if disposition != "completed":
-            raise HTTPException(status_code=500, detail="Failed to delete VM")
-        return {"status": "deleting", "job_id": job_id}
-
-    async def _delete_retained_job_vm(self, job_id, identity, permit):
-        """Purge the disk after its old immutable retained compute stop."""
-
-        if not permit.allowed:
-            raise HTTPException(
-                status_code=409, detail="VM retained-disk purge authority is held"
-            )
-        from orchestrator.services.vm_job_retained_disk_purge import (
-            execute_job_retained_disk_purge,
-        )
-
         try:
-            await execute_job_retained_disk_purge(
+            disposition = await purge_job_vm_disk(
                 self.dependencies.recovery_store,
                 self.dependencies.vm_provisioner,
                 job_id=job_id,
                 identity=identity,
                 permit=permit,
+                retained=retained,
             )
         except ResourceAdmissionError as exc:
             raise HTTPException(
                 status_code=409,
-                detail="VM retained-disk purge is not yet proven",
+                detail=(
+                    "VM retained-disk purge is not yet proven"
+                    if retained
+                    else "VM cleanup physical stop is not yet proven"
+                ),
             ) from exc
+        if disposition != "completed":
+            raise HTTPException(status_code=500, detail="Failed to delete VM")
         return {"status": "deleting", "job_id": job_id}
 
     async def resume_job(

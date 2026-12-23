@@ -1509,7 +1509,11 @@ class WorkspaceSuspensionService:
                         "VM suspension process-zero retirement is incomplete"
                     )
                 if disk_survives_teardown:
-                    suspended_ctx["rootdisk"] = "kept"
+                    # A VM from before the setting took its own disk with it.
+                    went = await self._vm_provisioner.rootdisk_went_with_vm(
+                        "job", job_id
+                    )
+                    suspended_ctx["rootdisk"] = None if went is True else "kept"
                 if not await self._db.merge_vm_context_if_provision_generation(
                     job_id,
                     vm_identity.provision_generation,
@@ -3054,7 +3058,10 @@ class WorkspaceSuspensionService:
                 # Optimistic; the vm.lifecycle.status handler overwrites it
                 # with what the controller actually did. Restore reads it to
                 # decide whether to extract a snapshot over the disk.
-                suspended_ctx["rootdisk"] = "kept"
+                went = await self._vm_provisioner.rootdisk_went_with_vm(
+                    "thread", thread_id
+                )
+                suspended_ctx["rootdisk"] = None if went is True else "kept"
                 if not await self._db.merge_thread_vm_context_if_provision_generation(
                     thread_id,
                     vm_identity.provision_generation,

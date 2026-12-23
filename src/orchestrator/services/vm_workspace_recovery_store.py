@@ -549,12 +549,16 @@ async def acquire_vm_cleanup_permit(
     identity: Any,
     source: str,
     purge_disk: bool,
+    ended_owner_only: bool = False,
+    purges_job_disk: bool = False,
+    store_configured: bool = True,
     _conn: Any = None,
     _purge_successor: tuple[str, UUID] | None = None,
 ) -> CleanupPermit:
     """Admit one exact VM/PVC cleanup intent through recovery authority.
 
     ``_purge_successor`` is only for ``acquire_pinned_thread_retirement_cleanup_permit``.
+    The other arguments are those of ``acquire_cleanup_permit_on_conn``.
     """
 
     canonical_owner, pvc_uid, request_id, intent_digest, resource_intent = (
@@ -576,6 +580,10 @@ async def acquire_vm_cleanup_permit(
     )
     if _purge_successor is not None:
         arguments["purge_successor"] = _purge_successor
+    if ended_owner_only:
+        arguments["ended_owner_only"] = True
+    if purges_job_disk:
+        arguments |= {"purges_job_disk": True, "store_configured": store_configured}
     if _conn is None:
         permit = await recovery_store.acquire_cleanup_permit(**arguments)
     else:
@@ -1767,6 +1775,8 @@ class VMWorkspaceRecoveryStore:
         expected_vm_uid: str | None = None,
         purge_successor: tuple[str, UUID] | None = None,
         ended_owner_only: bool = False,
+        purges_job_disk: bool = False,
+        store_configured: bool = True,
     ) -> CleanupPermit:
         """Serialize destructive admission with recovery and its exact disk pin."""
         async with self.db.acquire() as conn:
@@ -1785,6 +1795,8 @@ class VMWorkspaceRecoveryStore:
                     expected_vm_uid=expected_vm_uid,
                     purge_successor=purge_successor,
                     ended_owner_only=ended_owner_only,
+                    purges_job_disk=purges_job_disk,
+                    store_configured=store_configured,
                 )
 
     async def resume_open_lifecycle_vm_delete(
@@ -2204,6 +2216,57 @@ class VMWorkspaceRecoveryStore:
         )
         return True
 
+    async def open_job_terminal_keep(self, job_id: str, identity: Any) -> bool:
+        """An open ``job_terminal_vm_release`` of exactly this VM keeps its disk.
+
+        A keep and a purge have the same request ID; only the recorded intent
+        tells them apart. Asking for the other one is refused.
+        """
+        owner_id, _pvc_uid, request_id, intent_digest, _ = vm_cleanup_request_identity(
+            owner_kind="job",
+            owner_id=job_id,
+            identity=identity,
+            source="job_terminal_vm_release",
+            purge_disk=False,
+        )
+        async with self.db.acquire() as conn:
+            return bool(
+                await conn.fetchval(
+                    "SELECT EXISTS(SELECT 1 FROM vm_workspace_cleanup_admissions "
+                    "WHERE owner_kind='job' AND owner_id=$1 AND request_id=$2 "
+                    "AND intent_digest=$3 AND completed_at IS NULL)",
+                    owner_id,
+                    request_id,
+                    intent_digest,
+                )
+            )
+
+    @staticmethod
+    async def _unsaved_job_disk(
+        conn: Any, job_id: UUID, *, store_configured: bool
+    ) -> str | None:
+        """Why the disk of this locked Job may not go. Without a Job it may."""
+        from orchestrator.services.job_vm_final_save import (
+            OTHER_WRITERS_SQL,
+            job_disk_decision,
+        )
+
+        job = await conn.fetchrow(
+            f"SELECT status::text AS status,context,{OTHER_WRITERS_SQL} AS others "
+            "FROM jobs WHERE id=$1",
+            job_id,
+        )
+        if job is None:
+            return None
+        if job["status"] not in _ENDED_JOB_STATUSES:
+            return "job_not_ended"
+        decision = job_disk_decision(
+            _json(job["context"]) or {},
+            store_configured=store_configured,
+            others=job["others"],
+        )
+        return None if decision == "purge" else "disk_not_saved"
+
     async def acquire_cleanup_permit_on_conn(
         self,
         conn: Any,
@@ -2220,6 +2283,8 @@ class VMWorkspaceRecoveryStore:
         expected_vm_uid: str | None = None,
         purge_successor: tuple[str, UUID] | None = None,
         ended_owner_only: bool = False,
+        purges_job_disk: bool = False,
+        store_configured: bool = True,
         _retained_purge_bootstrap: Any = None,
     ) -> CleanupPermit:
         """Serialize destructive admission with recovery and its exact disk pin.
@@ -2227,7 +2292,14 @@ class VMWorkspaceRecoveryStore:
         A ``lifecycle_vm_*`` source acts on a listing that is minutes old once a
         save has run, so the locked owner is read again: a Job that runs or is
         about to, and a Session that has not ended, keep their VM. With
-        ``ended_owner_only`` (a purge of the disk) the Job must have ended.
+        ``ended_owner_only`` (a purge of the disk) the Job must have ended; that
+        is asked for every source.
+
+        ``purges_job_disk``: this clean-up deletes the disk of a Job and is not
+        a person's delete. A new one is refused until the files are proven
+        saved (``job_vm_final_save``); an open one was granted under this rule
+        and is only repeated. ``store_configured`` is False when there is no
+        snapshot store at all.
 
         ``purge_successor`` is ``(keep_digest, successor_request_id)``: when
         ``request_id`` already holds exactly that keep admission for this owner,
@@ -2297,7 +2369,9 @@ class VMWorkspaceRecoveryStore:
                         "Canonical workspace ownership changed during cleanup admission.",
                     )
                 owner_id = canonical_owner
-        if owner_kind == "job" and source.startswith("lifecycle_vm_"):
+        if owner_kind == "job" and (
+            source.startswith("lifecycle_vm_") or ended_owner_only
+        ):
             # The idle releaser owns the exact agent-first, then VM-stop path.
             # Share its Job row lock so a cleanup admitted first is seen by
             # nomination, and nomination first makes ordinary cleanup stand
@@ -2652,6 +2726,12 @@ class VMWorkspaceRecoveryStore:
                 pvc_uid=pvc_uid,
             )
             return permit
+        if owner_kind == "job" and purges_job_disk:
+            refusal = await self._unsaved_job_disk(
+                conn, owner_id, store_configured=store_configured
+            )
+            if refusal is not None:
+                return CleanupPermit(allowed=False, reason=refusal)
         admission_id = uuid4()
         await conn.execute(
             "INSERT INTO vm_workspace_cleanup_admissions "

@@ -247,6 +247,7 @@ async def test_a_charged_keep_gives_its_capacity_back_once_the_vm_is_gone(
         lifecycle_available=True,
         capture_vm_teardown_identity=AsyncMock(return_value=identity),
         attest_vm_cleanup_stop=AsyncMock(return_value=proof),
+        rootdisk_went_with_vm=AsyncMock(return_value=False),
         release_vm_captured=AsyncMock(
             side_effect=[
                 VMTeardownResult("retry_pending", False),

@@ -40,15 +40,25 @@ from orchestrator.services.completion_lifecycle import (
     LifecycleRouteDecision,
 )
 from orchestrator.services.blocking_effect import joined_blocking_call
+from orchestrator.services.job_vm_final_save import (
+    OTHER_WRITERS_SQL,
+    claim_digest,
+    failed_save,
+    job_disk_decision,
+    job_vm_is_saved,
+    save_job_vm,
+    save_tries,
+)
 from orchestrator.services.ssh_helpers import orchestrator_can_reach
 from orchestrator.services.vm_provisioner import (
     VMTeardownIdentity,
     VMTeardownResult,
-    job_vm_save_is_final,
 )
 from orchestrator.services.vm_workspace_recovery_store import (
     RETIRING_VM_STATUSES,
     VMWorkspaceRecoveryStore,
+    WorkspaceRecoveryControlConflict,
+    acquire_vm_cleanup_permit,
     bind_vm_cleanup_permit,
     vm_cleanup_kwargs,
     cleanup_intent_digest,
@@ -56,6 +66,7 @@ from orchestrator.services.vm_workspace_recovery_store import (
     lifecycle_vm_cleanup_identity,
 )
 from shared.vm_resource_admission import ResourceAdmissionError
+from shared.workspace_contract import WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY
 
 from orchestrator.services.lifecycle.types import Instance
 from orchestrator.services.lifecycle.workspace_manager import (
@@ -213,6 +224,8 @@ class VMInstanceManager:
         self._clock = time.monotonic
         # Open clean-ups that need a person, each named once in the log.
         self._reported_admissions: set[UUID] = set()
+        # Ended Jobs whose VM or disk stays because it is not saved, likewise.
+        self._reported_unsaved: set[str] = set()
 
     @property
     def completion_lifecycle_ownership_enabled(self) -> bool:
@@ -383,9 +396,19 @@ class VMInstanceManager:
         ``vm_status == 'suspended'`` means the VM was already snapshotted to S3
         and torn down, so there is nothing left to lose — treat as clean.
         Never reads ``last_activity`` (contaminated by context merges).
+
+        An ended Job is clean when its disk may go (``job_vm_final_save``). One
+        with nothing to save still goes the long way when it does not answer:
+        a purge needs a guest that stops, ``give_up`` does not.
         """
         if inst.metadata.get("vm_status") == "suspended":
             return False
+        if self._is_ended_job(inst):
+            if inst.metadata.get("disk_decision") != "purge":
+                return True
+            return not inst.metadata.get("disk_saved") and not (
+                await self.is_reachable(inst)
+            )
         if inst.metadata.get("open_vm_delete"):
             return True
         thread_status = inst.metadata.get("thread_status")
@@ -395,9 +418,10 @@ class VMInstanceManager:
             if snap_turns is None:
                 return turns > 0
             return turns > snap_turns
-        if self._is_terminal(inst):
-            return inst.metadata.get("snapshot_status") != "available"
         return True
+
+    def _is_ended_job(self, inst: Instance) -> bool:
+        return inst.metadata.get("scope") == "job" and self._is_terminal(inst)
 
     async def _tcp_probe(self, host: str, port: int) -> bool:
         """One-shot TCP connect with a short timeout. Overridable in tests."""
@@ -447,10 +471,78 @@ class VMInstanceManager:
         # ORCHESTRATOR_HAS_TAILNET_ROUTE escape hatch via orchestrator_can_reach
         # (see knowledge-history/done/golden_image_cold_import_fails_inflight_vm_jobs.md §C
         # and vm_ssh_readiness_probe_unroutable_from_orchestrator.md §F4).
+        if inst.metadata.get("disk_goes_with_vm"):
+            return False
         host = inst.metadata.get("ssh_host")
         if host and not orchestrator_can_reach(host):
             return True
         return (inst.metadata.get("snapshot_attempts") or 0) >= self._max_attempts()
+
+    async def next_save_step(self, inst: Instance) -> str:
+        """What the reaper does with an ended Job whose files are not saved.
+
+        "save": try, "wait": the pause after the last failed try has not
+        passed, "give_up": the tries are used up, also when the VM answers. A VM
+        whose disk goes with it is never given up: it runs on until a save
+        succeeds or a person deletes the Job.
+        """
+        if not self._is_ended_job(inst):
+            return "save"
+        step = "save"
+        if await self.attempts_exhausted(inst):
+            takes_disk = False
+            if inst.metadata.get("disk_decision") != "purge":
+                takes_disk = await self._takes_its_disk(inst)
+            if takes_disk is False:
+                return "give_up"
+            if takes_disk is None:
+                step = "wait"
+            else:
+                inst.metadata["disk_goes_with_vm"] = True
+                self._report_unsaved(
+                    inst.bound_to,
+                    "VM of ended job %s stays: its files could not be saved and its "
+                    "disk would go with it. It is tried again; delete the Job to "
+                    "free the VM",
+                )
+        if time.time() < (inst.metadata.get("save_retry_at") or 0):
+            step = "wait"
+        if step == "wait":
+            permit = inst.metadata.get("_completion_lifecycle_permit")
+            if isinstance(permit, LifecycleActionPermit):
+                permit.skip("vm_save_not_due", settled=True)
+        return step
+
+    async def _takes_its_disk(
+        self, inst: Instance, identity: VMTeardownIdentity | None = None
+    ) -> bool | None:
+        try:
+            async with asyncio.timeout(LIFECYCLE_EXTERNAL_TIMEOUT_SECONDS):
+                identity = (
+                    identity
+                    or inst.metadata.get("_completion_lifecycle_vm_identity")
+                    or await self._provisioner.capture_vm_teardown_identity(
+                        inst.bound_to, entity_type="job"
+                    )
+                )
+                return await self._provisioner.vm_takes_its_disk(
+                    inst.bound_to, identity
+                )
+        except Exception:
+            logger.exception("Disk of VM %s could not be asked for", inst.id)
+            return None
+
+    def _report_unsaved(self, job_id: Any, message: str) -> None:
+        if str(job_id) not in self._reported_unsaved:
+            self._reported_unsaved.add(str(job_id))
+            logger.warning(message, job_id)
+
+    def _store_configured(self) -> bool:
+        """A store that is down for now is configured; its save has only failed."""
+        return self._snapshot is not None and bool(
+            getattr(self._snapshot, "is_available", False)
+            or getattr(self._snapshot, "needs_reprobe", False)
+        )
 
     @staticmethod
     def _legacy_permit(inst: Instance) -> LifecycleActionPermit:
@@ -560,7 +652,10 @@ class VMInstanceManager:
         return await self._completion_lifecycle.refresh(permit)
 
     async def record_attempt(self, inst: Instance) -> None:
-        """Persist an incremented snapshot-attempt counter to the bound VM ctx."""
+        """Persist an incremented snapshot-attempt counter to the bound VM ctx.
+
+        For an ended Job also when the next try is due.
+        """
         if _is_stateless_instance(inst):
             return
         if self._db is None:
@@ -568,7 +663,12 @@ class VMInstanceManager:
         bound = inst.bound_to
         if not bound:
             return
-        nxt = (inst.metadata.get("snapshot_attempts") or 0) + 1
+        tries = inst.metadata.get("snapshot_attempts") or 0
+        updates: dict[str, Any] = {"snapshot_attempts": tries + 1}
+        if self._is_ended_job(inst):
+            updates = failed_save(
+                tries, inst.metadata.get("claim_digest"), now=time.time()
+            )
         permit = inst.metadata.get("_completion_lifecycle_permit")
         if isinstance(
             permit, LifecycleActionPermit
@@ -576,11 +676,9 @@ class VMInstanceManager:
             return
         try:
             if inst.metadata.get("scope") == "thread":
-                await self._db.merge_thread_vm_context(
-                    bound, {"snapshot_attempts": nxt}
-                )
+                await self._db.merge_thread_vm_context(bound, updates)
             else:
-                await self._db.merge_vm_context(bound, {"snapshot_attempts": nxt})
+                await self._db.merge_vm_context(bound, updates)
         except Exception:
             logger.exception("Failed to record snapshot attempt for VM %s", inst.id)
             return
@@ -588,7 +686,7 @@ class VMInstanceManager:
             permit.complete()
 
     async def give_up(self, inst: Instance, grace_s: int) -> bool:
-        """Escape hatch: dirty + unreachable + attempts exhausted.
+        """Escape hatch: dirty and attempts exhausted.
 
         Delete the VM but KEEP its rootdisk. This fires precisely when the VM
         holds state we could not snapshot, so the disk is the only surviving
@@ -598,13 +696,18 @@ class VMInstanceManager:
 
         Requires the controller's ``VM_PERSISTENT_ROOTDISK``: without it the
         disk is still a dataVolumeTemplate the VM owns and cascade-deletes, so
-        this degrades to the old behaviour rather than breaking.
+        this degrades to the old behaviour rather than breaking. For an ended
+        Job such a keep needs the same proof as a purge.
 
-        The guest does not answer, so the VM may be stopped from outside.
+        The guest may not answer, so the VM may be stopped from outside.
         """
-        return await self._delete_in_scope(
+        freed = await self._delete_in_scope(
             inst, source="give_up", purge_disk=False, stop_without_guest=True
         )
+        if freed and self._is_ended_job(inst):
+            # The reaper's own warning names it; the kept-disk sweep need not.
+            self._reported_unsaved.add(str(inst.bound_to))
+        return freed
 
     async def resume_pending_cleanup(self, inst: Instance) -> str:
         """Settle an already-open exact VM delete before reaper fallback.
@@ -856,17 +959,34 @@ class VMInstanceManager:
                     == "matched"
                 )
 
-            async with asyncio.timeout(LIFECYCLE_EXTERNAL_TIMEOUT_SECONDS):
-                ok = await self._snapshot.capture_vm_snapshot(
-                    job_id=bound,
-                    ssh_host=exact_host,
-                    ssh_port=int(exact_port),
-                    source_type="vm",
-                    entity_type="threads" if is_thread else "jobs",
-                    work_marker=inst.metadata.get("total_turns"),
-                    expected_host_key_fingerprint=exact_fingerprint,
-                    capture_authority=capture_authority,
-                )
+            ok = False
+            if not is_thread:
+                try:
+                    async with asyncio.timeout(LIFECYCLE_EXTERNAL_TIMEOUT_SECONDS):
+                        ok = await save_job_vm(
+                            self._db,
+                            self._snapshot,
+                            job_id=bound,
+                            identity=identity,
+                            still_current=capture_authority,
+                        )
+                except Exception:
+                    # Also a failed save: the ordinary one below may still work.
+                    logger.exception("Whole save failed for VM of job %s", bound)
+            # An ended Job's disk goes with this save, so it must be the whole
+            # one. The others keep their disk, and an ordinary save is enough.
+            if not ok and not self._is_ended_job(inst):
+                async with asyncio.timeout(LIFECYCLE_EXTERNAL_TIMEOUT_SECONDS):
+                    ok = await self._snapshot.capture_vm_snapshot(
+                        job_id=bound,
+                        ssh_host=exact_host,
+                        ssh_port=int(exact_port),
+                        source_type="vm",
+                        entity_type="threads" if is_thread else "jobs",
+                        work_marker=inst.metadata.get("total_turns"),
+                        expected_host_key_fingerprint=exact_fingerprint,
+                        capture_authority=capture_authority,
+                    )
             if ok:
                 if isinstance(identity, VMTeardownIdentity):
                     async with asyncio.timeout(LIFECYCLE_EXTERNAL_TIMEOUT_SECONDS):
@@ -1009,14 +1129,21 @@ class VMInstanceManager:
                         bound,
                         entity_type=owner_kind,
                     )
-            cleanup = await self._admit_destructive_cleanup(
-                owner_kind=owner_kind,
-                owner_id=bound,
-                identity=identity,
-                source="delete",
-                purge_disk=purge_disk,
-                permit=permit,
-            )
+            if (
+                not purge_disk
+                and self._is_ended_job(inst)
+                and inst.metadata.get("open_vm_delete") != "keep"
+            ):
+                cleanup = await self._admit_ended_job_keep(inst, identity, permit)
+            else:
+                cleanup = await self._admit_destructive_cleanup(
+                    owner_kind=owner_kind,
+                    owner_id=bound,
+                    identity=identity,
+                    source="delete",
+                    purge_disk=purge_disk,
+                    permit=permit,
+                )
             if cleanup is None:
                 return False
             replayed = completed_cleanup_outcome(cleanup)
@@ -1081,8 +1208,12 @@ class VMInstanceManager:
         open record is finished by ``settle_open_deletes``; the other way
         round nothing would name the disk any more.
         """
+        went = await self._provisioner.rootdisk_went_with_vm(owner_kind, owner_id)
         if not await self._merge_vm_record(
-            owner_kind, owner_id, identity, {"status": "deleted", "rootdisk": "kept"}
+            owner_kind,
+            owner_id,
+            identity,
+            {"status": "deleted", "rootdisk": None if went is True else "kept"},
         ):
             logger.warning(
                 "Kept rootdisk of %s %s was not recorded: its VM record changed",
@@ -1349,6 +1480,62 @@ class VMInstanceManager:
                 logger.exception("Orphan VM delete failed: %s", entity_id)
         return reaped
 
+    async def _kept_disks(self) -> list[Any]:
+        """The kept rootdisks of ended Jobs that have no VM. All pages: most of
+        them can be disks that may not go."""
+        found: list[Any] = []
+        after = None
+        while True:
+            async with self._db.acquire() as conn:
+                page = await conn.fetch(
+                    f"""
+                    SELECT id::text AS id, status::text AS status,
+                           execution_lane,
+                           context->'vm' AS vm_context,
+                           jsonb_build_object(
+                               'vm', context->'vm',
+                               'snapshot', context->'snapshot',
+                               $4::text, context->$4::text) AS context,
+                           {OTHER_WRITERS_SQL} AS other_writers,
+                           EXISTS(SELECT 1 FROM vm_workspace_cleanup_admissions a
+                               JOIN vm_resource_cleanup_stop_receipts s
+                                 ON s.cleanup_admission_id=a.id
+                               WHERE a.owner_kind='job' AND a.owner_id=jobs.id
+                                 AND a.source='lifecycle_vm_delete'
+                                 AND s.stop_evidence->>'pvc_disposition'='retained'
+                           ) AS kept_while_waiting,
+                           EXISTS(SELECT 1 FROM vm_workspace_cleanup_admissions a
+                               WHERE a.owner_kind='job' AND a.owner_id=jobs.id
+                                 AND a.source='lifecycle_vm_kept_disk'
+                                 AND a.completed_at IS NULL) AS purge_admitted
+                    FROM jobs
+                    WHERE status = ANY($1::text[])
+                      AND context->'vm'->>'rootdisk' = 'kept'
+                      AND COALESCE(context->'vm'->>'status','') = ANY($2::text[])
+                      AND execution_lane IS DISTINCT FROM 'stateless'
+                      AND COALESCE(context->'_job_terminal_vm_cleanup'->>'retention_policy','') <> '4'
+                      AND NOT EXISTS (SELECT 1 FROM vm_job_cancel_retention_authorities a
+                          WHERE a.job_id=jobs.id AND a.policy_version=4 AND NOT
+                          public.vm_job_cancel_retention_discharged(a.cleanup_admission_id))
+                      AND NOT EXISTS (SELECT 1 FROM vm_idle_operations retained
+                          WHERE retained.owner_kind='job' AND retained.owner_id=jobs.id
+                            AND retained.provision_generation::text=jobs.context->'vm'->>'provision_generation'
+                            AND retained.pvc_uid::text=jobs.context->'vm'->>'rootdisk_pvc_uid'
+                            AND retained.storage_disposition='retention_unknown')
+                      AND ($3::uuid IS NULL OR id > $3::uuid)
+                    ORDER BY id
+                    LIMIT 100
+                    """,
+                    list(_TERMINAL_JOB_STATUSES),
+                    ["", *_TORN_DOWN_VM_STATUSES, *_PARKED_VM_STATUSES],
+                    after,
+                    WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY,
+                )
+            found += page or []
+            if len(page or []) < 100:
+                return found
+            after = page[-1]["id"]
+
     async def purge_kept_disks(self) -> int:
         """Reclaim rootdisks kept for a recovery that is never coming.
 
@@ -1371,72 +1558,49 @@ class VMInstanceManager:
 
         The marker outlives the next VM's start, so a VM the reaper still lists
         is left to the reaper: it saves first, and it waits for an open IDE.
+
+        A disk goes only when its files are proven saved (``job_vm_final_save``).
+        The others stay until a person deletes the Job, each named once in the
+        log.
         """
         if not self._provisioner_available() or self._db is None:
             return 0
-        sweepable = ["", *_TORN_DOWN_VM_STATUSES, *_PARKED_VM_STATUSES]
         try:
-            async with self._db.acquire() as conn:
-                if self._completion_lifecycle is None:
-                    rows = await conn.fetch(
-                        """
-                        SELECT id::text AS id, execution_lane
-                        FROM jobs
-                        WHERE status = ANY($1::text[])
-                          AND context->'vm'->>'rootdisk' = 'kept'
-                          AND COALESCE(context->'vm'->>'status','') = ANY($2::text[])
-                          AND execution_lane IS DISTINCT FROM 'stateless'
-                          AND COALESCE(context->'_job_terminal_vm_cleanup'->>'retention_policy','') <> '4'
-                          AND NOT EXISTS (SELECT 1 FROM vm_job_cancel_retention_authorities a
-                              WHERE a.job_id=jobs.id AND a.policy_version=4 AND NOT
-                              public.vm_job_cancel_retention_discharged(a.cleanup_admission_id))
-                          AND NOT EXISTS (SELECT 1 FROM vm_idle_operations retained
-                              WHERE retained.owner_kind='job' AND retained.owner_id=jobs.id
-                                AND retained.provision_generation::text=jobs.context->'vm'->>'provision_generation'
-                                AND retained.pvc_uid::text=jobs.context->'vm'->>'rootdisk_pvc_uid'
-                                AND retained.storage_disposition='retention_unknown')
-                        LIMIT 100
-                        """,
-                        list(_TERMINAL_JOB_STATUSES),
-                        sweepable,
-                    )
-                else:
-                    rows = await conn.fetch(
-                        """
-                        SELECT id::text AS id, status::text AS status,
-                               execution_lane,
-                               context->'vm' AS vm_context
-                        FROM jobs
-                        WHERE status = ANY($1::text[])
-                          AND context->'vm'->>'rootdisk' = 'kept'
-                          AND COALESCE(context->'vm'->>'status','') = ANY($2::text[])
-                          AND execution_lane IS DISTINCT FROM 'stateless'
-                          AND COALESCE(context->'_job_terminal_vm_cleanup'->>'retention_policy','') <> '4'
-                          AND NOT EXISTS (SELECT 1 FROM vm_job_cancel_retention_authorities a
-                              WHERE a.job_id=jobs.id AND a.policy_version=4 AND NOT
-                              public.vm_job_cancel_retention_discharged(a.cleanup_admission_id))
-                          AND NOT EXISTS (SELECT 1 FROM vm_idle_operations retained
-                              WHERE retained.owner_kind='job' AND retained.owner_id=jobs.id
-                                AND retained.provision_generation::text=jobs.context->'vm'->>'provision_generation'
-                                AND retained.pvc_uid::text=jobs.context->'vm'->>'rootdisk_pvc_uid'
-                                AND retained.storage_disposition='retention_unknown')
-                        LIMIT 100
-                        """,
-                        list(_TERMINAL_JOB_STATUSES),
-                        sweepable,
-                    )
+            rows = await self._kept_disks()
         except Exception:
             logger.exception("Kept-disk sweep: query failed")
             return 0
 
         purged = 0
-        for row in rows or []:
+        for row in rows:
             # SQL owns the normal filter; retain an exact application-side
             # belt for mocked/stale readers and future query refactors.
             if row.get("execution_lane") == "stateless":
                 continue
             job_id = row["id"] if isinstance(row, dict) else row.get("id")
             if not job_id:
+                continue
+            # An admitted purge is finished: open, it holds Resume and Delete.
+            if (
+                not row.get("purge_admitted")
+                and job_disk_decision(
+                    _coerce_jsonb(row.get("context")),
+                    store_configured=self._store_configured(),
+                    others=row.get("other_writers"),
+                )
+                != "purge"
+            ):
+                self._report_unsaved(
+                    job_id,
+                    "Rootdisk of ended job %s is kept: it is not proven that its "
+                    "files were saved. "
+                    + (
+                        # PostgreSQL accepts no Delete after such a clean-up.
+                        "It was kept while the Job waited, so it cannot be freed yet"
+                        if row.get("kept_while_waiting")
+                        else "Delete the Job to free it"
+                    ),
+                )
                 continue
             if self._completion_lifecycle is None:
                 try:
@@ -1616,6 +1780,14 @@ class VMInstanceManager:
                 source=f"lifecycle_vm_{source}"[:64],
                 intent_digest=cleanup_intent_digest(resource_intent),
                 **({"ended_owner_only": True} if purge_disk else {}),
+                **(
+                    {
+                        "purges_job_disk": True,
+                        "store_configured": self._store_configured(),
+                    }
+                    if purge_disk and owner_kind == "job"
+                    else {}
+                ),
             )
         except Exception:
             logger.exception(
@@ -1648,6 +1820,54 @@ class VMInstanceManager:
         )
         if isinstance(permit, LifecycleActionPermit):
             permit.skip("workspace_recovery_hold", settled=True)
+        return None
+
+    async def _admit_ended_job_keep(
+        self, inst: Instance, identity: VMTeardownIdentity, permit: Any
+    ) -> Any | None:
+        """Admit the release of an ended Job's VM whose disk is kept.
+
+        Under the source of the Job's own end, because only after such a keep
+        PostgreSQL accepts the later purge of the disk and the delete of the
+        Job. A crash leaves it to the minute pass over ended Jobs.
+        """
+        job_id = str(inst.bound_to)
+        reason = None
+        cleanup = None
+        if await self._db.pinned_ready_cancel_retention_held(job_id):
+            reason = "pinned_ready_cancel_retention_held"
+        else:
+            try:
+                cleanup = await acquire_vm_cleanup_permit(
+                    self._workspace_recovery_store,
+                    owner_kind="job",
+                    owner_id=job_id,
+                    identity=identity,
+                    source="job_terminal_vm_release",
+                    purge_disk=False,
+                    ended_owner_only=True,
+                    purges_job_disk=await self._takes_its_disk(inst, identity)
+                    is not False,
+                    store_configured=self._store_configured(),
+                )
+            except WorkspaceRecoveryControlConflict as exc:
+                # The Job's end has its own purge of this VM open.
+                reason = exc.code
+        if cleanup is not None and not cleanup.allowed:
+            reason = cleanup.reason or "workspace_recovery_unresolved"
+        elif cleanup is not None and inst.metadata.get("terminal_marker"):
+            if not await self._db.bind_terminal_vm_cleanup_admission(
+                job_id,
+                expected_generation=identity.provision_generation,
+                admission_id=cleanup.admission_id,
+                pvc_uid=identity.rootdisk_pvc_uid,
+            ):
+                reason = "terminal_vm_cleanup_marker_changed"
+        if reason is None:
+            return cleanup
+        logger.info("VM cleanup held for job %s (%s)", job_id, reason)
+        if isinstance(permit, LifecycleActionPermit):
+            permit.skip(reason, settled=True)
         return None
 
     async def _complete_destructive_cleanup(
@@ -1703,15 +1923,21 @@ class VMInstanceManager:
         try:
             async with self._db.acquire() as conn:
                 job_rows = await conn.fetch(
-                    """
+                    f"""
                     SELECT id, status, context, updated_at, freeze_data,
                            execution_lane,
                            (assigned_agent_id IS NULL) AS unassigned,
-                           (freeze_data IS NULL) AS freeze_free
+                           (freeze_data IS NULL) AS freeze_free,
+                           CASE WHEN status = ANY($1::text[])
+                                 AND NOT COALESCE(
+                                     context->'vm'->>'status', '') = ANY($2::text[])
+                                THEN {OTHER_WRITERS_SQL} END AS other_writers
                     FROM jobs
                     WHERE context->'vm' IS NOT NULL
-                      AND context->'vm' <> '{}'::jsonb
-                    """
+                      AND context->'vm' <> '{{}}'::jsonb
+                    """,
+                    list(_TERMINAL_JOB_STATUSES),
+                    list(_TORN_DOWN_VM_STATUSES),
                 )
                 thread_rows = await conn.fetch(
                     """
@@ -1729,6 +1955,9 @@ class VMInstanceManager:
             ctx = _coerce_jsonb(r.get("context"))
             vm_ctx = _coerce_jsonb(ctx.get("vm"))
             if not vm_ctx:
+                continue
+            if ctx.get("inherits_parent_workspace") in (True, "true"):
+                # Works in its parent's VM. Only the parent's row owns it.
                 continue
             # Mirror get_dispatchable_jobs: created/paused + unassigned +
             # freeze-free == the dispatcher owns this VM's bring-up. Carried to
@@ -1756,7 +1985,11 @@ class VMInstanceManager:
                     "ide_session_status": _coerce_jsonb(ctx.get("ide_session")).get(
                         "status"
                     ),
-                    "snapshot_status": self._job_save_status(ctx),
+                    "ended_job": (
+                        self._ended_job_state(ctx, r.get("other_writers"))
+                        if r.get("status") in _TERMINAL_JOB_STATUSES
+                        else {}
+                    ),
                 }
             )
         for r in thread_rows:
@@ -1775,21 +2008,22 @@ class VMInstanceManager:
                         "status"
                     ),
                     "total_turns": r.get("total_turns") or 0,
-                    "snapshot_status": _coerce_jsonb(md.get("snapshot")).get("status"),
                 }
             )
         return rows
 
-    @staticmethod
-    def _job_save_status(context: dict[str, Any]) -> str | None:
-        """``available`` only for a save of the last run on the present VM."""
-        saved = _coerce_jsonb(context.get("snapshot"))
-        status = saved.get("status")
-        if status == "available" and not job_vm_save_is_final(
-            {**context, "snapshot": saved, "vm": _coerce_jsonb(context.get("vm"))}
-        ):
-            return "outdated"
-        return status
+    def _ended_job_state(self, context: dict[str, Any], others: Any) -> dict[str, Any]:
+        """What the reaper must know about the files of an ended Job."""
+        return {
+            "disk_decision": job_disk_decision(
+                context, store_configured=self._store_configured(), others=others
+            ),
+            "disk_saved": job_vm_is_saved(context, others),
+            "snapshot_attempts": save_tries(context),
+            "save_retry_at": _coerce_jsonb(context.get("vm")).get("save_retry_at"),
+            "claim_digest": claim_digest(context),
+            "terminal_marker": context.get("_job_terminal_vm_cleanup") is not None,
+        }
 
     def _row_to_instance(self, row: dict[str, Any]) -> Instance | None:
         scope = row["scope"]
@@ -1826,7 +2060,7 @@ class VMInstanceManager:
             # Reap-path inputs (mirror WorkspaceInstanceManager).
             "last_snapshot_turns": vm_ctx.get("last_snapshot_turns"),
             "snapshot_attempts": vm_ctx.get("snapshot_attempts") or 0,
-            "snapshot_status": row.get("snapshot_status"),
+            **(row.get("ended_job") or {}),
         }
         if self._completion_lifecycle is not None:
             metadata.update(
@@ -1863,6 +2097,9 @@ class VMInstanceManager:
     ) -> bool:
         """True if a non-terminal child job shares this parent's VM.
 
+        Scholars and critics carry ``inherits_parent_workspace`` and no VM record
+        of their own, so that flag counts too.
+
         Mirrors ``WorkspaceInstanceManager._live_shared_child_exists``: a critic
         verification subjob inherits the parent's ``context.vm`` at spawn
         (``_trigger_verification_on_complete`` copies it) and SSHes into the
@@ -1883,11 +2120,12 @@ class VMInstanceManager:
                             SELECT 1 FROM jobs
                             WHERE parent_job_id = $1::uuid
                               AND status NOT IN ('completed', 'failed', 'cancelled')
-                              AND COALESCE(
+                              AND (context->>'inherits_parent_workspace' = 'true'
+                                   OR COALESCE(
                                     context->'vm'->>'vm_name',
                                     context->'vm'->>'name',
                                     context->'vm'->>'ssh_host'
-                                  ) = $2
+                                  ) = $2)
                         )
                         """,
                         parent_job_id,

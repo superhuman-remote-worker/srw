@@ -54,6 +54,10 @@ from orchestrator.services.workspace_suspension import (
 from orchestrator.services.vm_thread_legacy_absence import (
     settle_legacy_failed_vm_absence,
 )
+from orchestrator.services.job_vm_final_save import (
+    admit_job_disk_purge,
+    purge_job_vm_disk,
+)
 from orchestrator.services.vm_workspace_recovery_store import (
     acquire_vm_cleanup_permit,
     vm_cleanup_kwargs,
@@ -3667,6 +3671,17 @@ async def archive_and_cleanup_workspace(
                     raise RuntimeError(
                         "terminal VM rootdisk belongs to idle review release"
                     )
+                # The reaper gave this VM up and stopped in between. Its keep
+                # is finished as a keep, whatever a purge would be allowed.
+                keep_open = (
+                    purge_disk
+                    and await recovery_store.open_job_terminal_keep(
+                        entity_id, teardown_identity
+                    )
+                    is True
+                )
+                if keep_open:
+                    purge_disk = False
                 cleanup = retaining
                 if cleanup is None:
                     cleanup = await acquire_vm_cleanup_permit(
@@ -3703,12 +3718,30 @@ async def archive_and_cleanup_workspace(
                         ssh_port=vm_ctx.get("ssh_port"),
                         purge_disk=purge_disk,
                         **(
-                            {"capture_snapshot": False} if retaining is not None else {}
+                            {"capture_snapshot": False}
+                            if retaining is not None or keep_open
+                            else {}
                         ),
-                        **({"stop_without_guest": True} if by_person else {}),
+                        **(
+                            {"stop_without_guest": True}
+                            if by_person or keep_open
+                            else {}
+                        ),
+                        **({"record_deleted_status": False} if keep_open else {}),
                         **vm_cleanup_kwargs(cleanup),
                     )
                     disposition = outcome.disposition
+                    if keep_open and disposition == "completed":
+                        # Before the clean-up is closed: nothing else names a
+                        # disk that was kept.
+                        went = await vm_provisioner.rootdisk_went_with_vm(
+                            "job", entity_id
+                        )
+                        await postgres_db.merge_vm_context_if_provision_generation(
+                            entity_id,
+                            teardown_identity.provision_generation,
+                            {"status": "deleted", "rootdisk": None if went else "kept"},
+                        )
                     if disposition in {"completed", "identity_superseded"}:
                         await complete_vm_cleanup_permit(
                             recovery_store,
@@ -3720,7 +3753,7 @@ async def archive_and_cleanup_workspace(
                     raise RuntimeError("VM exact teardown remains " + str(disposition))
                 actions.append(
                     "vm compute released; rootdisk retained"
-                    if retaining is not None
+                    if retaining is not None or keep_open
                     else "vm released"
                 )
 
@@ -3786,6 +3819,35 @@ async def archive_and_cleanup_workspace(
                     permit=purge,
                 )
                 actions.append("retained vm rootdisk permanently deleted")
+
+        if by_person and vm_ctx and vm_provisioner.lifecycle_available:
+            # Also a disk whose VM is gone, saved or not. The clean-up above may
+            # have kept it a moment ago.
+            vm_ctx = _get_vm_context(await postgres_db.get_job(entity_id) or {})
+            if (
+                vm_ctx.get("rootdisk") == "kept"
+                and not _vm_needs_release(vm_ctx)
+                and vm_ctx.get("workspace_storage") is None
+            ):
+                identity = await vm_provisioner.capture_vm_teardown_identity(entity_id)
+                permit, retained = await admit_job_disk_purge(
+                    recovery_store, job_id=entity_id, identity=identity
+                )
+                if not permit.allowed:
+                    raise RuntimeError("kept Job VM rootdisk purge remains held")
+                disposition = await purge_job_vm_disk(
+                    recovery_store,
+                    vm_provisioner,
+                    job_id=entity_id,
+                    identity=identity,
+                    permit=permit,
+                    retained=retained,
+                )
+                if disposition != "completed":
+                    raise RuntimeError(
+                        "kept Job VM rootdisk purge remains " + str(disposition)
+                    )
+                actions.append("kept vm rootdisk permanently deleted")
 
         if (
             ws_ctx

@@ -43,7 +43,8 @@ def _allow_cleanup_store():
     return SimpleNamespace(
         acquire_cleanup_permit=AsyncMock(
             return_value=SimpleNamespace(allowed=True, admission_id=None)
-        )
+        ),
+        open_job_terminal_keep=AsyncMock(return_value=False),
     )
 
 

@@ -575,7 +575,7 @@ async def test_public_vm_delete_stands_down_before_recovery_owned_cleanup(
             return_value=None,
         ),
         patch(
-            "orchestrator.services.job_controls.acquire_vm_cleanup_permit",
+            "orchestrator.services.job_vm_final_save.acquire_vm_cleanup_permit",
             new_callable=AsyncMock,
         ) as acquire,
     ):
@@ -661,12 +661,12 @@ async def test_public_vm_delete_unallocated_job_keeps_ordinary_cleanup_path(
     operations.dependencies.recovery_store.db = SimpleNamespace(acquire=scope)
     with (
         patch(
-            "orchestrator.services.job_controls.acquire_vm_cleanup_permit",
+            "orchestrator.services.job_vm_final_save.acquire_vm_cleanup_permit",
             new_callable=AsyncMock,
             return_value=SimpleNamespace(allowed=True, completed_outcome=None),
         ) as acquire,
         patch(
-            "orchestrator.services.job_controls.complete_vm_cleanup_permit",
+            "orchestrator.services.job_vm_final_save.complete_vm_cleanup_permit",
             new_callable=AsyncMock,
         ) as complete,
     ):
@@ -708,7 +708,7 @@ async def test_public_vm_delete_retains_cleanup_permit_on_ambiguous_outcome(
             return_value=None,
         ),
         patch(
-            "orchestrator.services.job_controls.acquire_vm_cleanup_permit",
+            "orchestrator.services.job_vm_final_save.acquire_vm_cleanup_permit",
             new_callable=AsyncMock,
         ) as acquire,
     ):

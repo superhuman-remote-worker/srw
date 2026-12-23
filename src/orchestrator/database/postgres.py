@@ -39149,8 +39149,10 @@ class PostgresDB:
                 UPDATE jobs
                    SET status = 'processing',
                        freeze_data = NULL,
+                       -- The claim can stay the same here, so a save from
+                       -- before this moment must lose its mark.
                        context = jsonb_set(
-                           COALESCE(context, '{{}}'::jsonb),
+                           COALESCE(context, '{{}}'::jsonb) #- '{{vm,final_save}}',
                            '{{{WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY}}}',
                            {authority_sql},
                            true

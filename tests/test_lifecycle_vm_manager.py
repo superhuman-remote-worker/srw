@@ -73,6 +73,8 @@ def _make_manager(
         )
     )
     provisioner.revalidate_vm_teardown_identity = AsyncMock(return_value="matched")
+    provisioner.vm_takes_its_disk = AsyncMock(return_value=False)
+    provisioner.rootdisk_went_with_vm = AsyncMock(return_value=False)
     provisioner.delete_vm_captured = AsyncMock(
         return_value=VMTeardownResult("completed", True)
     )
@@ -686,7 +688,8 @@ class TestStatelessVMLifecycleRefusal:
         report = await InstanceLifecycleReconciler([mgr]).tick()
 
         assert report["vm"]["reaped"] == 1
-        snapshot.capture_vm_snapshot.assert_awaited_once()
+        # Nobody ever claimed it, so its disk holds nothing to save.
+        snapshot.capture_vm_snapshot.assert_not_awaited()
         provisioner.release_vm_captured.assert_awaited_once_with(
             "job-stateless",
             provisioner.capture_vm_teardown_identity.return_value,
@@ -1563,15 +1566,35 @@ class TestIsDirty:
         assert await mgr.is_dirty(inst) is False
 
     @pytest.mark.asyncio
-    async def test_terminal_job_with_snapshot_is_clean(self):
+    @pytest.mark.parametrize(
+        ("decision", "saved", "reachable", "dirty"),
+        [
+            ("purge", True, False, False),
+            ("purge", False, True, False),
+            # Nothing to save, but only give_up frees a VM that does not answer.
+            ("purge", False, False, True),
+            ("save", False, True, True),
+            (None, None, True, True),
+        ],
+    )
+    async def test_ended_job_is_clean_when_its_disk_may_go(
+        self, decision, saved, reachable, dirty
+    ):
         mgr, *_ = _make_manager()
+        mgr._tcp_probe = AsyncMock(return_value=reachable)
         inst = Instance(
             kind="vm",
             id="x",
             bound_to="j1",
-            metadata={"job_status": "completed", "snapshot_status": "available"},
+            metadata={
+                "scope": "job",
+                "job_status": "completed",
+                "ssh_host": "10.0.0.5",
+                "disk_decision": decision,
+                "disk_saved": saved,
+            },
         )
-        assert await mgr.is_dirty(inst) is False
+        assert await mgr.is_dirty(inst) is dirty
 
     @pytest.mark.asyncio
     async def test_job_without_snapshot_is_dirty(self):
@@ -2579,6 +2602,8 @@ class TestKeptDiskSweep:
         mgr, provisioner, _, _, db = _make_manager(
             job_rows=[job], completion_commands_enabled=True
         )
+        # Without a store nothing can be saved, and the disk goes as before.
+        mgr._snapshot = None
         provisioner.release_vm_captured.return_value = VMTeardownResult(
             "retry_pending", False
         )

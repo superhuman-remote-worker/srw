@@ -956,9 +956,10 @@ async def test_the_kept_disk_sweep_leaves_a_live_vm_to_the_reaper(db, commands):
     assert controller.deletes == []
     assert controller.disk_present
 
-    # Reachable again: saved first, then taken.
+    # Reachable again, and the pause is over: saved first, then taken.
     manager._tcp_probe = AsyncMock(return_value=True)
     manager._reach_cache.clear()
+    await _set_vm(db, owner, save_retry_at=0)
     await reconciler.tick()
 
     assert saves == [True]

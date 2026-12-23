@@ -67,6 +67,7 @@ STOP_WITHOUT_GUEST_SETTLE_S = (
 )
 _STOP_WITHOUT_GUEST_KEY = "stop_without_guest"
 _LAST_LAUNCHER_KEY = "last_launcher"
+_OWNED_ROOTDISK_KEY = "rootdisk_goes_with_vm"
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,7 +105,7 @@ class _VMTeardownProbe:
     retained_rootdisk: Mapping[str, Any] | None = None
     shutdown_grace_s: int | None = None
     launcher_node_ready_for_s: int = 0
-    rootdisk_outlives_vm: bool = False
+    rootdisk_outlives_vm: bool | None = None
     ran_before: bool = False
     vmi_uid: str | None = None
     launcher_unscheduled: bool = False
@@ -280,6 +281,12 @@ def _extract_vm_context(job: dict) -> dict:
     return ctx.get("vm", {})
 
 
+def rootdisk_went(vm: Mapping[str, Any]) -> bool:
+    """Whether the present disk in this VM record goes, or went, with its VM."""
+    noted = vm.get(_OWNED_ROOTDISK_KEY)
+    return noted is not None and noted == vm.get("rootdisk_pvc_uid")
+
+
 def job_vm_save_is_final(context: Mapping[str, Any]) -> bool:
     """True when the Job's save holds everything its VM has done.
 
@@ -287,6 +294,8 @@ def job_vm_save_is_final(context: Mapping[str, Any]) -> bool:
     Job that waited may have been saved and then have worked on, on the same VM.
     That claim is known by its lease, which ends a few minutes after it, so a
     very short run counts as not saved. Saving it once more is harmless.
+
+    It does not decide about a disk: see ``job_vm_final_save``.
     """
     snapshot = context.get("snapshot") or {}
     if (
@@ -305,9 +314,13 @@ def job_vm_save_is_final(context: Mapping[str, Any]) -> bool:
     try:
         saved_at = epoch(snapshot.get("created_at"))
         work_began = float((context.get("vm") or {}).get("provisioned_at") or 0)
-        claim = context.get(WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY) or {}
-        if claim.get("lease_expires_at"):
-            work_began = max(work_began, epoch(claim["lease_expires_at"]))
+        claim = context.get(WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY)
+        if claim is not None:
+            # A pinned claim has the first one, a stateless claim the second.
+            leases = [claim.get("lease_expires_at"), claim.get("queue_leased_until")]
+            if not any(leases):
+                return False
+            work_began = max(work_began, *(epoch(lease) for lease in leases if lease))
     except (AttributeError, TypeError, ValueError):
         return False
     return saved_at >= work_began
@@ -1665,7 +1678,11 @@ class VMProvisioner:
             launcher_absent=result.get("launcher_absent") is True,
             shutdown_grace_s=_whole_seconds(result.get("shutdown_grace_s")) or None,
             launcher_node_ready_for_s=launcher_node_ready_for_s,
-            rootdisk_outlives_vm=result.get("rootdisk_outlives_vm") is True,
+            rootdisk_outlives_vm=(
+                result.get("rootdisk_outlives_vm")
+                if type(result.get("rootdisk_outlives_vm")) is bool
+                else None
+            ),
             # Silence is no "never", as it is no "yes" for the disk above.
             ran_before=result.get("ran_before") is not False,
             vmi_uid=_safe_vm_uid(result.get("vmi_uid")),
@@ -2533,6 +2550,78 @@ class VMProvisioner:
             == "completed"
         )
 
+    async def vm_takes_its_disk(
+        self, job_id: str, identity: VMTeardownIdentity
+    ) -> bool | None:
+        """Whether every delete of this VM deletes its disk too.
+
+        None: the controller does not say it now. A VM that is gone, or is not
+        this one any more, takes nothing.
+        """
+        generation = _provision_generation(identity.provision_generation)
+        if generation is None:
+            return None
+        probe = await self._probe_vm_teardown_identity(job_id, generation)
+        if probe.disposition == "unknown":
+            return None
+        if (
+            probe.disposition != "present"
+            or probe.identity is None
+            or probe.identity.vm_uid != identity.vm_uid
+        ):
+            return False
+        return self._owns_disk(probe)
+
+    async def _record_gone_disk(
+        self,
+        entity_type: str,
+        job_id: str,
+        identity: VMTeardownIdentity,
+        probe: _VMTeardownProbe,
+        *,
+        purge_disk: bool,
+    ) -> None:
+        """Correct the VM's record when this clean-up is done and its disk gone.
+
+        A purge ends what an earlier clean-up of the same Job kept. A keep that
+        finds no disk had a VM that owned it.
+        """
+        if (
+            probe.identity is None
+            or probe.identity.rootdisk_pvc_uid is not None
+            or identity.rootdisk_pvc_uid is None
+        ):
+            return
+        if not purge_disk:
+            await self._note_owned_disk(entity_type, job_id, identity)
+        elif (
+            entity_type == "job"
+            and (await self._current_vm_context(entity_type, job_id)).get("rootdisk")
+            == "kept"
+        ):
+            await self._set_context_if_generation(
+                entity_type, job_id, identity.provision_generation, {"rootdisk": None}
+            )
+
+    async def _note_owned_disk(
+        self, entity_type: str, job_id: str, identity: VMTeardownIdentity
+    ) -> bool:
+        """Note that this disk goes with its VM, or is gone already."""
+        return await self._set_context_if_generation(
+            entity_type,
+            job_id,
+            identity.provision_generation,
+            {_OWNED_ROOTDISK_KEY: identity.rootdisk_pvc_uid},
+        )
+
+    async def rootdisk_went_with_vm(self, entity_type: str, entity_id: str) -> bool:
+        """Whether a delete that asked to keep the disk could not keep it.
+
+        Read from the VM's own record, where it was written before the delete
+        was sent. The caller then records no kept disk.
+        """
+        return rootdisk_went(await self._current_vm_context(entity_type, entity_id))
+
     async def delete_vm_captured(
         self,
         job_id: str,
@@ -2594,8 +2683,23 @@ class VMProvisioner:
             return VMTeardownResult("identity_superseded", False)
         if classification == "completed":
             await self._record_retained_detach(job_id, binding)
+            await self._record_gone_disk(
+                entity_type, job_id, identity, probe, purge_disk=purge_disk
+            )
             return VMTeardownResult("completed", True)
         if classification != "matched":
+            return VMTeardownResult("identity_unknown", False)
+        if (
+            not purge_disk
+            and binding is None
+            and probe.disposition == "present"
+            and (
+                probe.rootdisk_outlives_vm is False
+                # An older controller does not say it.
+                or not (probe.rootdisk_outlives_vm or vm_persistent_rootdisk_enabled())
+            )
+            and not await self._note_owned_disk(entity_type, job_id, identity)
+        ):
             return VMTeardownResult("identity_unknown", False)
         await self._delete_vm_with_identity(
             job_id,
@@ -2615,6 +2719,9 @@ class VMProvisioner:
         )
         if reclassification == "completed":
             await self._record_retained_detach(job_id, binding)
+            await self._record_gone_disk(
+                entity_type, job_id, identity, reprobe, purge_disk=purge_disk
+            )
             return VMTeardownResult("completed", True)
         if reclassification == "superseded":
             return VMTeardownResult("identity_superseded", False)
@@ -3091,6 +3198,9 @@ class VMProvisioner:
                 )
             if contained:
                 await self._record_retained_detach(job_id, binding)
+                await self._record_gone_disk(
+                    entity_type, job_id, identity, probe, purge_disk=purge_disk
+                )
                 # Found already released (by an upgrade's abort, E4b): the
                 # runtime is proven absent, so record it as a delete does. A
                 # later permanent delete requires that record.
@@ -4988,6 +5098,7 @@ class VMProvisioner:
         """
         return {
             "snapshot_attempts": 0,
+            "save_retry_at": None,
             "ssh_host": None,
             "ssh_port": None,
             "ssh_registration_id": None,

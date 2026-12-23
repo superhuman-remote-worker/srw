@@ -2435,12 +2435,14 @@ class TestCapturedVmTeardown:
         )
 
         assert (outcome.disposition, outcome.deleted) == ("completed", True)
+        # Its disk is gone too, so nobody may record it as kept.
+        written = [{"rootdisk_goes_with_vm": identity.rootdisk_pvc_uid}]
         if entity_type == "thread":
-            provisioner_with_db._set_context_if_generation.assert_awaited_once_with(
-                "thread", "owner-1", PROVISION_GENERATION, {"status": "deleted"}
-            )
-        else:
-            provisioner_with_db._set_context_if_generation.assert_not_awaited()
+            written.append({"status": "deleted"})
+        assert [
+            call.args
+            for call in provisioner_with_db._set_context_if_generation.await_args_list
+        ] == [(entity_type, "owner-1", PROVISION_GENERATION, new) for new in written]
 
     @pytest.mark.asyncio
     async def test_a_thread_vm_gone_but_not_recorded_deleted_is_retried(
@@ -2982,9 +2984,11 @@ async def test_the_launcher_node_travels_signed_and_comes_back_as_seconds(
         assert "launcher_node" not in get.sent
         assert present.identity.launcher_node == node
         assert present.shutdown_grace_s == 240
-        # Unless the controller says so, the disk may go with the VM.
-        assert present.rootdisk_outlives_vm is False
-        for said, outlives in ((True, True), (False, False), ("true", False)):
+        # Unless the controller says so, the disk may go with the VM. That it did
+        # not say it is kept apart: then nobody notes that the disk went.
+        assert present.rootdisk_outlives_vm is None
+        assert provisioner_with_nats._owns_disk(present) is True
+        for said, outlives in ((True, True), (False, False), ("true", None)):
             answer["rootdisk_outlives_vm"] = said
             assert (await probe()).rootdisk_outlives_vm is outlives
         # Silence is no "never ran".

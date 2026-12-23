@@ -2061,13 +2061,18 @@ async def test_recovery_delete_without_runtime_identity_fails_closed(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("release_disposition", "expected_reset"),
-    (("completed", True), ("process_zero_unproven", False)),
+    ("release_disposition", "expected_reset", "vm_owned_its_disk"),
+    (
+        ("completed", True, False),
+        ("completed", True, True),
+        ("process_zero_unproven", False, False),
+    ),
 )
 async def test_vm_recovery_retires_exact_runtime_before_context_reset(
     monkeypatch: pytest.MonkeyPatch,
     release_disposition: str,
     expected_reset: bool,
+    vm_owned_its_disk: bool,
 ) -> None:
     from orchestrator.services.vm_provisioner import (
         VMTeardownIdentity,
@@ -2137,6 +2142,11 @@ async def test_vm_recovery_retires_exact_runtime_before_context_reset(
         "release_vm_captured",
         AsyncMock(side_effect=release),
     )
+    monkeypatch.setattr(
+        vm_provisioner_module.vm_provisioner,
+        "rootdisk_went_with_vm",
+        AsyncMock(return_value=vm_owned_its_disk),
+    )
     database.merge_job_context.side_effect = merge
 
     result = await b08_helpers.complete_job_legacy(
@@ -2172,7 +2182,7 @@ async def test_vm_recovery_retires_exact_runtime_before_context_reset(
                     "requested": True,
                     "recovering": True,
                     "previous_error": "workspace_unavailable",
-                    "rootdisk": "kept",
+                    "rootdisk": None if vm_owned_its_disk else "kept",
                 }
             },
         )

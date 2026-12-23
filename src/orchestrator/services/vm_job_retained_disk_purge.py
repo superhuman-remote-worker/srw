@@ -528,6 +528,14 @@ async def complete_job_retained_disk_purge(store, permit, *, outcome, provisione
             "WHERE id=$1 AND completed_at IS NULL",
             permit.admission_id,
         )
+        # An earlier clean-up of the same Job recorded the disk as kept.
+        await conn.execute(
+            "UPDATE jobs SET context=jsonb_set(context,'{vm,rootdisk}','null') "
+            "WHERE id=$1 AND context->'vm'->>'rootdisk'='kept' "
+            "AND context->'vm'->>'provision_generation'=$2",
+            UUID(candidate["job_id"]),
+            candidate["provision_generation"],
+        )
         if await conn.fetchval(
             "SELECT to_regclass('public.vm_job_cancel_retention_authorities') IS NOT NULL"
         ) and await conn.fetchval(

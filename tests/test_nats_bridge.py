@@ -2407,6 +2407,31 @@ class TestRootdiskDispositionIsRecorded:
         assert ctx["rootdisk"] == "kept"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("owner", ["job", "thread"])
+    @pytest.mark.parametrize("same_disk", [True, False])
+    async def test_a_disk_that_the_vm_owned_is_not_called_kept(
+        self, bridge_with_db, mock_db, owner, same_disk
+    ):
+        """The controller repeats what it was asked for. The orchestrator noted
+        before the delete that this disk goes with its VM."""
+        vm = {
+            "rootdisk_pvc_uid": "disk-a",
+            "rootdisk_goes_with_vm": "disk-a" if same_disk else "disk-of-an-older-vm",
+        }
+        row = {"id": "x1", "context": {"vm": vm}, "metadata": json.dumps({"vm": vm})}
+        thread = owner == "thread"
+        mock_db.get_thread = AsyncMock(return_value=row if thread else None)
+        mock_db.get_job = AsyncMock(return_value=None if thread else row)
+
+        await bridge_with_db._on_vm_lifecycle_status(
+            make_msg({"job_id": "x1", "status": "deleted", "rootdisk": "kept"})
+        )
+
+        merge = mock_db.merge_thread_vm_context if thread else mock_db.merge_vm_context
+        ctx = merge.await_args.args[1]
+        assert ctx["rootdisk"] == (None if same_disk else "kept")
+
+    @pytest.mark.asyncio
     async def test_purged_disk_overwrites_an_optimistic_keep(
         self, bridge_with_db, mock_db
     ):

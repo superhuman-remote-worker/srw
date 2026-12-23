@@ -3492,6 +3492,14 @@ class IdeSessionService:
                     identity=identity,
                     source="ide_session_vm_delete",
                     purge_disk=True,
+                    purges_job_disk=True,
+                    store_configured=bool(
+                        self._snapshot_service is not None
+                        and (
+                            self._snapshot_service.is_available
+                            or self._snapshot_service.needs_reprobe
+                        )
+                    ),
                 )
                 if not permit.allowed:
                     return False
