@@ -13,7 +13,8 @@ What travels with them:
   all-or-nothing: one without the other is a 400.
 * :func:`notification_sse_events` — the live stream. Its first byte is a
   ``: open`` comment so ``EventSource.onopen`` fires at once and buffering
-  proxies do not idle-timeout before the 30 s keepalive.
+  proxies do not idle-timeout before the first ``ping`` event, sent after 30 s
+  without a frame.
 * :func:`get_notification_detail` — the row plus its source's presentation
   payload, loaded through the ``source_kind`` registry so the centre never
   learns what a job or a sudo request *is*, plus the row's deferred channel
@@ -58,6 +59,10 @@ from orchestrator.services.notification_service import (
 )
 
 logger = logging.getLogger(__name__)
+
+# The Cockpit reopens a stream that stayed silent for two of these and a bit
+# (SSE_SILENCE_TIMEOUT_MS in cockpit notification.service.ts).
+SSE_PING_INTERVAL_SECONDS = 30
 
 
 @dataclass
@@ -154,17 +159,21 @@ async def notification_sse_events(
         try:
             # Kickstart: flush immediately so EventSource.onopen fires at once and
             # buffering proxies (Cloudflare Tunnel, Traefik) don't idle-timeout
-            # before the first byte — otherwise the next byte is the 30s keepalive
+            # before the first byte — otherwise the next byte is the 30s ping
             # below. Comments (`:`-prefixed) are ignored by EventSource.
             yield ": open\n\n"
             while True:
                 try:
-                    event = await asyncio.wait_for(queue.get(), timeout=30)
+                    event = await asyncio.wait_for(
+                        queue.get(), timeout=SSE_PING_INTERVAL_SECONDS
+                    )
                     if event is None:
                         break  # bridge lost its LISTEN authority; EventSource reconnects
                     yield f"data: {json.dumps(event)}\n\n"
                 except asyncio.TimeoutError:
-                    yield ": keepalive\n\n"
+                    # A named event, not a comment: the browser hides comments
+                    # from the page, which then cannot tell quiet from dead.
+                    yield "event: ping\ndata: {}\n\n"
                 except asyncio.CancelledError:
                     break
         finally:
