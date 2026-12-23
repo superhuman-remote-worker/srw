@@ -103,6 +103,8 @@ class Fakes:
         #: delegation), kept out of ``tts_inputs`` too.
         self.hold_requests = 0
         self.ms_per_char = 40
+        #: So many of the next sentences are answered without any audio.
+        self.silent = 0
 
     async def transcriptions(self, request: web.Request) -> web.Response:
         form = await request.post()
@@ -176,6 +178,9 @@ class Fakes:
             self.hold_requests += 1
         else:
             self.tts_inputs.append(body["input"])
+            if self.silent:
+                self.silent -= 1
+                return web.Response(content_type="audio/pcm")
         pcm = tone(len(body["input"]) * self.ms_per_char / 1000, rate=24_000, freq=330)
         response = web.StreamResponse(headers={"Content-Type": "audio/pcm"})
         await response.prepare(request)
@@ -381,6 +386,26 @@ async def test_short_sentences_play_back_to_back(call, fakes):
     spoken = sum(len(t) for t in fakes.tts_inputs) * fakes.ms_per_char
     assert call.port.played_ms() >= 0.9 * spoken
     assert len(call.port.voice_starts) == 1  # no silence between them
+
+
+@pytest.mark.asyncio
+async def test_the_voice_comes_back_after_sentences_without_sound(call, fakes):
+    # Pipecat stops asking a TTS for good after three such sentences in a
+    # row; the caller then heard nothing for the rest of the call.
+    fakes.silent = 3
+    say = "Greet the caller now with exactly these words, then listen: "
+    await call.append("instructions", say + '"Guten Tag. Hier ist das Hotel. Hallo."')
+    await call.until(lambda: len(fakes.tts_inputs) == 3)
+    await call.quiet()
+    assert call.port.played_ms() == 0
+
+    fakes.stt_texts = ["Hallo, ist da jemand?"]
+    fakes.llm_replies = ["Ja, ich bin da."]
+    call.port.say(tone(1.0))
+    await call.until(lambda: call.transcripts("assistant"))
+    await call.quiet()
+    assert fakes.tts_inputs[3:] == ["Ja, ich bin da."]
+    assert call.port.played_ms() > 0
 
 
 @pytest.mark.asyncio
