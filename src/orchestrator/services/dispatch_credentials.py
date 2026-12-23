@@ -45,6 +45,7 @@ invocation by a main factory — never captured at import (R1.B05 §P1).
 from __future__ import annotations
 
 import json
+import logging
 import os
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -122,6 +123,11 @@ _SECTION_ROUTE_KEYS = (
     "extra_headers",
     "tls_pinned_cert",
 )
+
+
+#: ``(slot prefix, endpoint id)`` of the unreadable keys this process already
+#: reported. One broken key is one ERROR, not one per dispatch of every job.
+_reported_unreadable_keys: set[tuple[str, str]] = set()
 
 
 def clear_section_route(section: dict[str, Any]) -> None:
@@ -688,6 +694,7 @@ async def inject_env_key_credentials(
                 pin_error = None
             except ValueError as exc:
                 pin_wire, pin_error = UNREADABLE_PIN, exc
+            slot = (prefix, str(meta.endpoint_id))
             if base_url and not api_key:
                 # The endpoint is configured but its stored key didn't decrypt
                 # (get_user_llm_endpoint -> _decrypt_stored already logged the
@@ -697,7 +704,10 @@ async def inject_env_key_credentials(
                 # mode in knowledge-history/done/embedding_key_missing_silently_disables_memory_and_kb.md.
                 if pin_wire:
                     env_keys[pin_name] = pin_wire
-                dependencies.logger.error(
+                reported = slot in _reported_unreadable_keys
+                _reported_unreadable_keys.add(slot)
+                dependencies.logger.log(
+                    logging.INFO if reported else logging.ERROR,
                     "Dispatch: %s endpoint %s resolved a base_url but no usable "
                     "api_key (decrypt failed or empty) — not injecting "
                     "%s_BASE_URL/_API_KEY; re-add the key in Admin → Models.",
@@ -706,6 +716,7 @@ async def inject_env_key_credentials(
                     prefix,
                 )
                 return
+            _reported_unreadable_keys.discard(slot)
             if pin_error is not None:
                 # A pin that can't be read is never treated as no pin: like a
                 # key that did not decrypt, the slot gets no transport from

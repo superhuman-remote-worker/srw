@@ -65,6 +65,14 @@ def _isolate_encryption_cipher_cache():
 
 
 @pytest.fixture(autouse=True)
+def _isolate_reported_unreadable_keys():
+    """A broken endpoint key is an ERROR once per process: here, once per test."""
+    module = sys.modules.get("orchestrator.services.dispatch_credentials")
+    if module is not None:
+        module._reported_unreadable_keys.clear()
+
+
+@pytest.fixture(autouse=True)
 def _isolate_pinned_write_fence():
     """Keep the agent's process-wide pinned transcript fence per-test.
 

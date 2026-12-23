@@ -329,3 +329,17 @@ class TestStoreReportsWhetherAKeyIsStored:
         assert row["api_key"] is None
         assert row["api_key_stored"] is True
         assert any("Failed to decrypt" in r.getMessage() for r in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_reading_the_same_broken_key_again_is_no_second_error(self, caplog):
+        def broken() -> str:
+            _, nonce, _ = encrypt("other").split(":")
+            return f"v1:{nonce}:{encrypt('sk-real').split(':')[2]}"
+
+        caplog.set_level(logging.DEBUG)
+        first, second = broken(), broken()
+        for stored in (first, first, second):
+            await self._db(stored).get_user_llm_endpoint(KEYLESS_ID)
+        assert [
+            r.levelno for r in caplog.records if "Failed to decrypt" in r.getMessage()
+        ] == [logging.ERROR, logging.INFO, logging.ERROR]

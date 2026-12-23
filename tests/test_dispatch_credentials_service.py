@@ -466,6 +466,40 @@ class TestCredentialPrivacy:
         _no_secret_in_logs(caplog)
 
     @pytest.mark.asyncio
+    async def test_a_broken_key_is_one_error_until_it_decrypts_again(
+        self, patched_main, caplog
+    ):
+        """An ERROR on every dispatch buries the real failures."""
+        caplog.set_level(logging.DEBUG)
+        row = {"id": ENDPOINT_ID, "base_url": ENDPOINT_BASE_URL, "api_key": None}
+        patched_main.endpoints.side_effect = None
+        patched_main.endpoints.return_value = row
+
+        async def dispatch(prefix: str) -> list[int]:
+            caplog.clear()
+            env: dict = {}
+            await dc.inject_env_key_credentials(
+                env_keys=env,
+                prefix=prefix,
+                model_id="endpoint-chat",
+                user_id="u",
+                resolved_keys={},
+                capability="tts",
+                dependencies=_deps(),
+            )
+            assert (f"{prefix}_API_KEY" in env) is bool(row["api_key"])
+            return [r.levelno for r in caplog.records if ENDPOINT_ID in r.getMessage()]
+
+        assert await dispatch("TTS") == [logging.ERROR]
+        assert await dispatch("TTS") == [logging.INFO]
+        # Another slot on the same endpoint is another missing capability.
+        assert await dispatch("WHISPER") == [logging.ERROR]
+        row["api_key"] = ENDPOINT_KEY
+        assert await dispatch("TTS") == []
+        row["api_key"] = None
+        assert await dispatch("TTS") == [logging.ERROR]
+
+    @pytest.mark.asyncio
     async def test_redaction_removes_every_injected_secret(self, patched_main):
         """The persistence/response boundary sees none of them."""
         patched_main.defaults.side_effect = _capability_default

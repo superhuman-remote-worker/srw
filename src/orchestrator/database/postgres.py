@@ -2122,6 +2122,10 @@ def _encrypt_optional(value: str | None) -> str | None:
     return encrypt(value)
 
 
+#: Ciphertexts whose failed decryption this process already reported.
+_undecryptable_values: set[str] = set()
+
+
 def _decrypt_stored(value: str | None, *, field: str) -> str | None:
     """Decrypt a credential after fetch. NULL stays NULL.
 
@@ -2141,7 +2145,16 @@ def _decrypt_stored(value: str | None, *, field: str) -> str | None:
     try:
         return decrypt(value)
     except DecryptionError as exc:
-        logger.error("Failed to decrypt %s: %s", field, exc)
+        # The same ciphertext fails on every read (a model endpoint's key on
+        # every dispatch): one ERROR per process, until the key is replaced.
+        reported = value in _undecryptable_values
+        _undecryptable_values.add(value)
+        logger.log(
+            logging.INFO if reported else logging.ERROR,
+            "Failed to decrypt %s: %s",
+            field,
+            exc,
+        )
         return None
 
 
