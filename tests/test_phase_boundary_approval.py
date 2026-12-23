@@ -159,3 +159,18 @@ async def test_feedback_is_no_approval(tmp_path):
 
     assert state["approved_tactical_phase"] is None
     assert _boundary(state)[1] == 1
+
+
+@pytest.mark.asyncio
+async def test_an_approval_after_a_feedback_round_goes_on(tmp_path):
+    job = _job(tmp_path, "dependent")
+    await job.start()
+    # The feedback round ends at the same strategic boundary.
+    state = await _claim(
+        job, [_stage()], resume_id="feedback-1", feedback="Use a shorter text."
+    )
+    assert _boundary(state) == ("strategic", 0)
+
+    state = await _claim(job, _finish_todos(), resume_id="approval-1")
+
+    assert _boundary(state) == ("tactical", 1)
