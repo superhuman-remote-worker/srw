@@ -7,7 +7,8 @@ those rows at write time.
 
 Source: OpenRouter's public model catalog (``openrouter.ai/api/v1/models`` — no
 auth), which publishes per-model ``pricing.prompt`` / ``pricing.completion`` /
-``pricing.input_cache_read`` as USD-*per-token* decimal strings.
+``pricing.input_cache_read`` / ``pricing.input_cache_write`` as USD-*per-token*
+decimal strings.
 
 Mapping: each catalog model resolves to an OpenRouter price by its admin-set
 ``params_json.pricing_id`` (Admin → Models) when present, else by the model id
@@ -77,18 +78,25 @@ class LlmTokenPrices:
     prompt: Decimal
     completion: Decimal
     cached_prompt: Optional[Decimal] = None
+    cache_write_prompt: Optional[Decimal] = None
 
     def rates(self) -> dict[str, Decimal]:
         """Usage-ledger unit → effective rate.
 
-        Missing cache-read prices fall back to the full prompt rate. That keeps
-        token accounting exact while conservatively avoiding understated costs.
+        Missing cache prices fall back to the full prompt rate. For reads that
+        conservatively avoids understated costs; a provider without a write
+        price bills a write as ordinary input.
         """
         return {
             "prompt-token": self.prompt,
             "completion-token": self.completion,
             "cached-prompt-token": (
                 self.cached_prompt if self.cached_prompt is not None else self.prompt
+            ),
+            "cache-write-prompt-token": (
+                self.cache_write_prompt
+                if self.cache_write_prompt is not None
+                else self.prompt
             ),
         }
 
@@ -249,8 +257,11 @@ async def fetch_openrouter_prices(
         prompt = _price(pricing.get("prompt"))
         completion = _price(pricing.get("completion"))
         cached_prompt = _price(pricing.get("input_cache_read"))
+        cache_write = _price(pricing.get("input_cache_write"))
         if mid and prompt is not None and completion is not None:
-            out[str(mid)] = LlmTokenPrices(prompt, completion, cached_prompt)
+            out[str(mid)] = LlmTokenPrices(
+                prompt, completion, cached_prompt, cache_write
+            )
     return out
 
 

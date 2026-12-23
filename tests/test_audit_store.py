@@ -16,6 +16,7 @@ container, so partition-creation tests don't interfere with one another.
 
 from __future__ import annotations
 
+import json
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -33,6 +34,9 @@ from types import SimpleNamespace  # noqa: E402
 from orchestrator.database.migrate import run_migrations  # noqa: E402
 from orchestrator.database.postgres import MIGRATIONS_AUDIT_DIR  # noqa: E402
 from orchestrator.services import audit_partitions, workspace_metering  # noqa: E402
+from orchestrator.services.audit_usage import (  # noqa: E402
+    materialize_llm_usage_from_audit,
+)
 from orchestrator.services.infrastructure_metering.materializer import (  # noqa: E402
     build_usage_plan,
 )
@@ -1279,6 +1283,7 @@ class TestUsageLedger:
                 [
                     ev("opus", 100, "prompt-token", "b1", d_b),
                     ev("opus", 25, "cached-prompt-token", "b1", d_b),
+                    ev("opus", 30, "cache-write-prompt-token", "b1", d_b),
                     ev("opus", 20, "completion-token", "b2", d_b),
                     ev("opus", 40, "prompt-token", "a1", d_a),
                     ev("opus", 2, "vcpu-hour", "a2", d_a),  # compute → not a token
@@ -1291,9 +1296,10 @@ class TestUsageLedger:
             rows = await ledger.query_timeseries(group_by="model", **window)
             by = {(r["day"], r["key"]): r for r in rows}
             day_a, day_b = d_a.date().isoformat(), d_b.date().isoformat()
-            # tokens = prompt + cached prompt + completion summed; rows ascend by day
-            assert by[(day_b, "opus")]["tokens"] == 145.0
-            assert by[(day_b, "opus")]["events"] == 3
+            # tokens = prompt + cached prompt + cache write + completion summed;
+            # rows ascend by day
+            assert by[(day_b, "opus")]["tokens"] == 175.0
+            assert by[(day_b, "opus")]["events"] == 4
             assert (
                 by[(day_a, "opus")]["tokens"] == 40.0
             )  # vcpu-hour excluded from tokens
@@ -1302,6 +1308,61 @@ class TestUsageLedger:
             assert [r["day"] for r in rows] == sorted(r["day"] for r in rows)
             with pytest.raises(ValueError):
                 await ledger.query_timeseries(group_by="evil", **window)
+
+    async def test_cache_writes_are_read_from_the_archived_usage(self, pg_dsn):
+        class _App:
+            def acquire(self):
+                return self
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_a):
+                return False
+
+            async def fetch(self, *_a):
+                return []
+
+        class _Ledger:
+            is_available = True
+
+            async def record_events(self, events):
+                self.events = events
+                return len(events)
+
+        async with _audit_pool(pg_dsn) as pool:
+            now = datetime.now(timezone.utc)
+            shapes = [
+                {"usage_metadata": {"input_token_details": {"cache_creation": 30}}},
+                {
+                    "usage_metadata": {
+                        "input_token_details": {
+                            "cache_creation": 0,
+                            "ephemeral_5m_input_tokens": 20,
+                            "ephemeral_1h_input_tokens": 10,
+                        }
+                    }
+                },
+                {"token_usage": {"prompt_tokens_details": {"cache_write_tokens": 30}}},
+            ]
+            for metrics in shapes:
+                metrics.setdefault("usage_metadata", {})["input_tokens"] = 100
+                await pool.execute(
+                    "INSERT INTO llm_requests "
+                    "(job_id, model, timestamp, request, response, metrics) "
+                    "VALUES ($1, 'm', $2, '{}'::jsonb, '{}'::jsonb, $3::jsonb)",
+                    uuid4(),
+                    now,
+                    json.dumps(metrics),
+                )
+            ledger = _Ledger()
+            await materialize_llm_usage_from_audit(
+                pool, _App(), ledger, min_age_s=0, now=now + timedelta(minutes=1)
+            )
+        assert [(e.unit, e.quantity) for e in ledger.events] == [
+            ("prompt-token", 70),
+            ("cache-write-prompt-token", 30),
+        ] * 3
 
     async def test_unavailable_pool_noop(self):
         # No DB needed: a ledger with no audit pool no-ops (non-load-bearing tier).

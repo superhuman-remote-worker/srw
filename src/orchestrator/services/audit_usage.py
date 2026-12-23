@@ -17,9 +17,11 @@ depend on the read pool carrying a jsonb codec):
 Cost: none is written here. Cost-free token rows are emitted per call;
 :meth:`UsageLedger.record_events` snapshots the $/token rate from
 ``usage_rates`` (seeded from OpenRouter — see ``openrouter_pricing.py``) exactly
-as it priced the gateway rows. OpenAI-protocol cache reads are split into
-``prompt-token`` (uncached) + ``cached-prompt-token`` (cache read) so the two
-prompt rows sum to the provider's total prompt count. Reasoning tokens are a
+as it priced the gateway rows. The prompt is split into ``prompt-token``
+(neither read from nor written to a cache), ``cached-prompt-token`` (cache read)
+and ``cache-write-prompt-token`` (cache write, which Claude and newer OpenAI
+models bill above the input price), so the prompt rows sum to the provider's
+total prompt count. Reasoning tokens are a
 *subset* of the completion total (billed at the completion rate), so they ride in
 ``details`` for observability, never as a separate priced row (that would
 double-count cost).
@@ -115,6 +117,14 @@ SELECT id, job_id, agent_type, call_type, model, timestamp,
        metrics->'usage_metadata'->>'output_tokens'  AS um_output,
        metrics->'usage_metadata'->'output_token_details'->>'reasoning'
                                                    AS um_reasoning,
+       metrics->'token_usage'->'prompt_tokens_details'->>'cache_write_tokens'
+                                                   AS m_cache_write,
+       metrics->'usage_metadata'->'input_token_details'->>'cache_creation'
+                                                   AS um_cache_write,
+       metrics->'usage_metadata'->'input_token_details'
+              ->>'ephemeral_5m_input_tokens'       AS um_cache_write_5m,
+       metrics->'usage_metadata'->'input_token_details'
+              ->>'ephemeral_1h_input_tokens'       AS um_cache_write_1h,
        metadata->>'input_tokens'                    AS md_input,
        metadata->>'output_tokens'                   AS md_output,
        metadata->>'cached_tokens'                   AS md_cached,
@@ -337,6 +347,7 @@ async def materialize_llm_usage_from_audit(
     """Materialize ``llm_requests`` rows after ``since_ts`` into ``usage_events``.
 
     Emits cost-free ``prompt-token`` / ``cached-prompt-token`` /
+    ``cache-write-prompt-token`` /
     ``completion-token`` rows (the ledger prices them from ``usage_rates``),
     attributed to the row's user/project.
     Advances the cursor only over a contiguous run of rows older than
@@ -398,7 +409,13 @@ async def materialize_llm_usage_from_audit(
         cached = min(
             _first_int(r["m_cached"], r["m_cached_norm"], r["md_cached"]), prompt
         )
-        uncached_prompt = prompt - cached
+        # langchain-anthropic reports the total as 0 when the reply splits the
+        # write by cache lifetime.
+        written = _first_int(r["um_cache_write"], r["m_cache_write"]) or (
+            _first_int(r["um_cache_write_5m"]) + _first_int(r["um_cache_write_1h"])
+        )
+        written = min(written, prompt - cached)
+        uncached_prompt = prompt - cached - written
         is_session = (r["agent_type"] or "") == _SESSION_AGENT_TYPE
         user_id, project_id = owners.get(r["job_id"], (None, None))
         reasoning = _first_int(r["m_reasoning"], r["um_reasoning"])
@@ -416,6 +433,8 @@ async def materialize_llm_usage_from_audit(
             details["reasoning_tokens"] = reasoning
         if cached:
             details["cached_prompt_tokens"] = cached
+        if written:
+            details["cache_write_prompt_tokens"] = written
         common = dict(
             category="llm",
             resource=resource,
@@ -435,6 +454,10 @@ async def materialize_llm_usage_from_audit(
         if cached:
             events.append(
                 UsageEvent(quantity=cached, unit="cached-prompt-token", **common)
+            )
+        if written:
+            events.append(
+                UsageEvent(quantity=written, unit="cache-write-prompt-token", **common)
             )
         if completion:
             events.append(

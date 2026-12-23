@@ -54,6 +54,7 @@ JOB_USAGE_LAG_SECONDS = 180
 JOB_USAGE_TOKEN_UNITS = {
     "prompt-token": "prompt_tokens",
     "cached-prompt-token": "cached_prompt_tokens",
+    "cache-write-prompt-token": "prompt_tokens",  # input not read from the cache
     "completion-token": "completion_tokens",
 }
 

@@ -235,6 +235,15 @@ class TestFetch:
                             "pricing": {"prompt": "-1", "completion": "-1"},
                         },
                         {"id": "nopricing"},  # no pricing block → skipped
+                        {
+                            "id": "anthropic/claude-opus-5.6",
+                            "pricing": {
+                                "prompt": "0.000004",
+                                "completion": "0.00002",
+                                "input_cache_read": "0.0000002",
+                                "input_cache_write": "0.000005",
+                            },
+                        },
                     ]
                 },
             )
@@ -246,6 +255,12 @@ class TestFetch:
             Decimal("0.00000025"),
         )
         assert prices["free/model"] == LlmTokenPrices(Decimal("0"), Decimal("0"))
+        assert prices["anthropic/claude-opus-5.6"].rates() == {
+            "prompt-token": Decimal("0.000004"),
+            "completion-token": Decimal("0.00002"),
+            "cached-prompt-token": Decimal("0.0000002"),
+            "cache-write-prompt-token": Decimal("0.000005"),
+        }
         assert "variable/model" not in prices
         assert "nopricing" not in prices
 
@@ -266,6 +281,7 @@ class TestSyncLlmRates:
             Decimal("0.0000025"),
             Decimal("0.00001"),
             Decimal("0.00000025"),
+            Decimal("0.000003125"),
         )
     }
     _TS = datetime(2026, 7, 1, tzinfo=timezone.utc)
@@ -279,7 +295,7 @@ class TestSyncLlmRates:
             prices=self._PRICES,
             now=self._TS,
         )
-        assert n == 3
+        assert n == 4
         assert ("gpt-5.5", "prompt-token", Decimal("0.0000025")) in conn.inserts
         assert ("gpt-5.5", "completion-token", Decimal("0.00001")) in conn.inserts
         assert (
@@ -309,6 +325,7 @@ class TestSyncLlmRates:
                 Decimal("0.0000030"),
                 Decimal("0.00001"),
                 Decimal("0.00000025"),
+                Decimal("0.000003125"),
             )
         }
         n2 = await sync_llm_rates(FakePool(conn), models, prices=bumped, now=self._TS)
@@ -316,7 +333,7 @@ class TestSyncLlmRates:
         assert ("gpt-5.5", "prompt-token", Decimal("0.0000030")) in conn.inserts
 
     @pytest.mark.asyncio
-    async def test_missing_cache_read_price_falls_back_to_prompt_rate(self):
+    async def test_missing_cache_prices_fall_back_to_prompt_rate(self):
         conn = FakeConn()
         n = await sync_llm_rates(
             FakePool(conn),
@@ -329,10 +346,15 @@ class TestSyncLlmRates:
             },
             now=self._TS,
         )
-        assert n == 3
+        assert n == 4
         assert (
             "gpt-5.5",
             "cached-prompt-token",
+            Decimal("0.0000025"),
+        ) in conn.inserts
+        assert (
+            "gpt-5.5",
+            "cache-write-prompt-token",
             Decimal("0.0000025"),
         ) in conn.inserts
 
@@ -370,7 +392,7 @@ class TestSyncLlmRates:
             prices=self._PRICES,
             now=self._TS,
         )
-        assert n == 3
+        assert n == 4
         assert ("gpt-5.5", "prompt-token", Decimal("0.0000025")) in conn.inserts
 
     @pytest.mark.asyncio
@@ -388,7 +410,7 @@ class TestSyncLlmRates:
             },
             now=self._TS,
         )
-        assert n == 3
+        assert n == 4
         assert ("claude-opus-5-5", "prompt-token", Decimal("0.000004")) in conn.inserts
         assert (
             "claude-opus-5-5",
@@ -406,7 +428,7 @@ class TestSyncLlmRates:
             prices=self._PRICES,
             now=self._TS,
         )
-        assert n == 3
+        assert n == 4
 
     @pytest.mark.asyncio
     async def test_ambiguous_suffix_left_unpriced(self):
@@ -486,7 +508,7 @@ class TestSyncCatalogLlmRates:
         n = await sync_catalog_llm_rates(
             FakePool(conn), list_models, prices=self._PRICES, now=self._TS
         )
-        assert n == 3  # gpt-5.5 prompt + cached prompt + completion; gemma unpriced
+        assert n == 4  # gpt-5.5's four token units; gemma unpriced
         assert ("gpt-5.5", "prompt-token", Decimal("0.000005")) in conn.inserts
         assert not any(r == "gemma-4-moe" for r, *_ in conn.inserts)
 
@@ -525,11 +547,12 @@ class TestFirstRateBackdating:
             now=self.SYNC,
             created_at={"gpt-5.5": self.CREATED},
         )
-        assert n == 3
+        assert n == 4
         assert conn.effective_from == {
             ("gpt-5.5", "prompt-token"): [self.CREATED],
             ("gpt-5.5", "completion-token"): [self.CREATED],
             ("gpt-5.5", "cached-prompt-token"): [self.CREATED],
+            ("gpt-5.5", "cache-write-prompt-token"): [self.CREATED],
         }
 
     @pytest.mark.asyncio
@@ -545,7 +568,10 @@ class TestFirstRateBackdating:
         )
         bumped = {
             "openai/gpt-5.5": LlmTokenPrices(
-                Decimal("0.0000030"), Decimal("0.00001"), Decimal("0.00000025")
+                Decimal("0.0000030"),
+                Decimal("0.00001"),
+                Decimal("0.00000025"),
+                Decimal("0.000003125"),
             )
         }
         n = await sync_llm_rates(
@@ -697,7 +723,7 @@ class TestPricingSyncLoop:
 
         assert timeline.fetched_at == [0.0]
         assert set(timeline.waits) == {60.0}, "the catalog is checked every minute"
-        assert len(timeline.conn.inserts) == 3
+        assert len(timeline.conn.inserts) == 4
 
     @pytest.mark.asyncio
     async def test_prices_are_refreshed_every_six_hours(self):

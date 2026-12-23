@@ -195,6 +195,27 @@ describe('AdminUsageComponent refresh shell', () => {
     expect(c.modelRows()[0].label).toBe('gemma');
   });
 
+  it('counts input written to a cache as input, not as a cache hit', () => {
+    const c = TestBed.inject(AdminUsageComponent);
+    const units = {
+      'prompt-token': {quantity: 10, cost_usd: 0, events: 1},
+      'cached-prompt-token': {quantity: 25, cost_usd: 0, events: 1},
+      'cache-write-prompt-token': {quantity: 65, cost_usd: 0, events: 1},
+      'completion-token': {quantity: 20, cost_usd: 0, events: 1},
+    };
+    (c as any).usage.usage.set({available: true, total_cost_usd: 0,
+      by_category: Object.entries(units).map(([unit, u]) => ({category: 'llm', unit, ...u}))});
+    (c as any).usage.breakdown = (dim: string) => ({available: true, group_by: dim,
+      rows: [{key: 'k', label: 'k', events: 4, cost_usd: 0, units}]});
+
+    expect(c.promptTokens()).toBe(100);
+    expect(c.tokensTotal()).toBe(120);
+    expect(c.cacheHitRatio()).toBe(0.25);
+    expect(c.modelRows()[0]).toMatchObject({prompt: 100, cached: 25, cacheHit: 0.25});
+    expect(c.projectRows()[0].tokens).toBe(120);
+    expect(c.userRows()[0].prompt).toBe(100);
+  });
+
   describe('dailyBars', () => {
     const day = (date: string, completed: number) =>
       ({date, jobs_created: completed, jobs_completed: completed, jobs_failed: 0, jobs_cancelled: 0});

@@ -359,10 +359,10 @@ call's input is read from it: on the routes above, typically 85 to 99 percent.
 Anthropic keeps a cache entry for five minutes after its last use, so a
 conversation that waits longer than that writes it again.
 
-Usage counts input read from the cache separately, at the provider's cached
-price. A cache write is counted as ordinary input. For Claude, a write costs
-1.25 times the input price, so the cost SRW shows for Claude is slightly lower
-than the provider's bill.
+Usage counts input read from the cache and input written to it separately, each
+at the provider's price. Claude and OpenAI's models since GPT-5.6 charge 1.25
+times the input price for a write; many others charge nothing extra. Where no
+cache price is listed, SRW uses the input price.
 
 ## Fully self-hosted models
 

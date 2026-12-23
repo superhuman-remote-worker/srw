@@ -11,8 +11,8 @@ Design: ``knowledge-base/knowledge/features/observability_and_quotas.md`` ("The 
 ledger" + "The rate table"). Two pieces:
 
 - :class:`UsageRates` — effective-dated $/unit resolver over the app-DB
-  ``usage_rates`` table. LLM rates (prompt/cached-prompt/completion-token) are
-  auto-seeded from OpenRouter's catalog by
+  ``usage_rates`` table. LLM rates (prompt/cached-prompt/cache-write-prompt/
+  completion-token) are auto-seeded from OpenRouter's catalog by
   ``openrouter_pricing.llm_pricing_sync_loop``; compute rates (vcpu/gib-hour) are
   still unseeded. An unpriced (category, resource, unit) resolves to ``None`` →
   the quantity is metered immediately and ``cost_usd`` stays NULL until a rate
@@ -44,10 +44,12 @@ logger = logging.getLogger(__name__)
 
 PROMPT_TOKEN_UNIT = "prompt-token"
 CACHED_PROMPT_TOKEN_UNIT = "cached-prompt-token"
+CACHE_WRITE_PROMPT_TOKEN_UNIT = "cache-write-prompt-token"
 COMPLETION_TOKEN_UNIT = "completion-token"
 LLM_TOKEN_UNITS = (
     PROMPT_TOKEN_UNIT,
     CACHED_PROMPT_TOKEN_UNIT,
+    CACHE_WRITE_PROMPT_TOKEN_UNIT,
     COMPLETION_TOKEN_UNIT,
 )
 
@@ -106,7 +108,7 @@ def cache_hit_ratio_from_rows(rows: Sequence[Dict[str, Any]]) -> float:
         if r.get("category") not in (None, "llm"):
             continue
         qty = float(r.get("quantity") or 0.0)
-        if r.get("unit") == PROMPT_TOKEN_UNIT:
+        if r.get("unit") in (PROMPT_TOKEN_UNIT, CACHE_WRITE_PROMPT_TOKEN_UNIT):
             uncached += qty
         elif r.get("unit") == CACHED_PROMPT_TOKEN_UNIT:
             cached += qty
@@ -1277,7 +1279,8 @@ class UsageLedger:
             f"{col} AS key, "
             "COALESCE(SUM(quantity) FILTER "
             "(WHERE unit IN "
-            "('prompt-token', 'cached-prompt-token', 'completion-token')), 0) "
+            "('prompt-token', 'cached-prompt-token', 'cache-write-prompt-token', "
+            "'completion-token')), 0) "
             "AS tokens, "
             "COALESCE(SUM(cost_usd), 0) AS cost_usd, "
             f"{NET_EVENT_COUNT_SQL} AS events "
@@ -1421,6 +1424,7 @@ __all__ = [
     "UsageLedger",
     "PROMPT_TOKEN_UNIT",
     "CACHED_PROMPT_TOKEN_UNIT",
+    "CACHE_WRITE_PROMPT_TOKEN_UNIT",
     "COMPLETION_TOKEN_UNIT",
     "LLM_TOKEN_UNITS",
     "V1_USAGE_COMPAT_PREDICATE",

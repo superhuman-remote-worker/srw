@@ -1002,14 +1002,22 @@ export class AdminUsageComponent implements OnInit, OnDestroy {
     const total = uncachedPrompt + cachedPrompt;
     return total > 0 ? cachedPrompt / total : 0;
   }
+  /** Input that was not read from a cache. A cache write has a unit of its own
+   * because providers price it differently. */
+  private uncachedPrompt(units: Record<string, {quantity: number}> | undefined): number {
+    return this.unitQty(units, 'prompt-token')
+      + this.unitQty(units, 'cache-write-prompt-token');
+  }
+  private readonly uncachedPromptTokens = computed(() =>
+    this.qty('llm', 'prompt-token') + this.qty('llm', 'cache-write-prompt-token'));
   readonly promptTokens = computed(() =>
-    this.qty('llm', 'prompt-token') + this.qty('llm', 'cached-prompt-token'));
+    this.uncachedPromptTokens() + this.cachedPromptTokens());
   readonly cachedPromptTokens = computed(() => this.qty('llm', 'cached-prompt-token'));
   readonly completionTokens = computed(() => this.qty('llm', 'completion-token'));
   readonly tokensTotal = computed(() => this.promptTokens() + this.completionTokens());
   readonly cacheHitRatio = computed(() =>
     this.summary()?.cache_hit_ratio
-      ?? this.cacheRatio(this.qty('llm', 'prompt-token'), this.cachedPromptTokens()));
+      ?? this.cacheRatio(this.uncachedPromptTokens(), this.cachedPromptTokens()));
   readonly vcpuHours = computed(() =>
     this.typedQty('compute', 'scheduler-request', 'vcpu-hour')
       ?? this.qty('compute', 'vcpu-hour'));
@@ -1083,18 +1091,18 @@ export class AdminUsageComponent implements OnInit, OnDestroy {
 
   readonly modelRows = computed(() => (this.usage.breakdown('model')?.rows ?? []).map((r) => ({
     label: r.label,
-    prompt: this.unitQty(r.units, 'prompt-token')
+    prompt: this.uncachedPrompt(r.units)
       + this.unitQty(r.units, 'cached-prompt-token'),
     cached: this.unitQty(r.units, 'cached-prompt-token'),
     cacheHit: r.cache_hit_ratio ?? this.cacheRatio(
-      this.unitQty(r.units, 'prompt-token'),
+      this.uncachedPrompt(r.units),
       this.unitQty(r.units, 'cached-prompt-token')),
     completion: this.unitQty(r.units, 'completion-token'),
     events: r.events, cost: r.cost_usd,
   })));
   readonly projectRows = computed(() => (this.usage.breakdown('project')?.rows ?? []).map((r) => ({
     label: r.label,
-    tokens: this.unitQty(r.units, 'prompt-token')
+    tokens: this.uncachedPrompt(r.units)
       + this.unitQty(r.units, 'cached-prompt-token')
       + this.unitQty(r.units, 'completion-token'),
     vcpu: this.unitQty(r.units, 'vcpu-hour'),
@@ -1109,7 +1117,7 @@ export class AdminUsageComponent implements OnInit, OnDestroy {
     return rows.map((r) => ({
       label: r.label,
       role: r.is_admin ? 'Admin' : 'User',
-      prompt: this.unitQty(r.units, 'prompt-token')
+      prompt: this.uncachedPrompt(r.units)
         + this.unitQty(r.units, 'cached-prompt-token'),
       completion: this.unitQty(r.units, 'completion-token'),
       vcpu: this.unitQty(r.units, 'vcpu-hour'),

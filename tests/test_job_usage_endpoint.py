@@ -216,6 +216,17 @@ class TestFoldJobUsage:
         assert llm["total_tokens"] == 10500
         assert llm["cache_hit_ratio"] == pytest.approx(0.9)
 
+    def test_cache_writes_are_input_that_was_not_read_from_the_cache(self):
+        rows = [
+            _row(unit="prompt-token", quantity=400.0),
+            _row(unit="cache-write-prompt-token", quantity=600.0),
+            _row(unit="cached-prompt-token", quantity=9000.0),
+        ]
+        llm = m.fold_job_usage(rows)["llm"]
+        assert llm["prompt_tokens"] == 1000
+        assert llm["total_tokens"] == 10000
+        assert llm["cache_hit_ratio"] == pytest.approx(0.9)
+
     def test_non_llm_quantities_never_enter_the_token_count(self):
         """gib-hours are not tokens; a naive sum over quantity would say they are."""
         rows = [
