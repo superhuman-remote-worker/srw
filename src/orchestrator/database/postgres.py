@@ -68530,14 +68530,30 @@ class PostgresDB:
         return row is not None
 
     async def release_inbound_email(self, email_message_id: str) -> None:
-        """Give the claim of :meth:`claim_inbound_email` back.
+        """Give the claim of :meth:`claim_inbound_email` back after a refusal.
 
         Only for a mail whose reply was refused before anything was written; a
-        later poll can then claim and route it.
+        later poll can then claim and route it. The refusal is noted in a row of
+        its own (see :meth:`inbound_email_was_refused`), which no claim meets.
         """
-        async with self.acquire() as conn:
+        async with self.acquire() as conn, conn.transaction():
             await conn.execute(
                 "DELETE FROM processed_inbound_emails WHERE email_message_id = $1",
+                email_message_id,
+            )
+            await conn.execute(
+                "INSERT INTO processed_inbound_emails (email_message_id) "
+                "VALUES ('refused:' || $1::text) "
+                "ON CONFLICT (email_message_id) DO NOTHING",
+                email_message_id,
+            )
+
+    async def inbound_email_was_refused(self, email_message_id: str) -> bool:
+        """Whether a job ever refused this mail, also before a restart."""
+        async with self.acquire() as conn:
+            return await conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM processed_inbound_emails "
+                "WHERE email_message_id = 'refused:' || $1::text)",
                 email_message_id,
             )
 

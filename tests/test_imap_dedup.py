@@ -77,6 +77,11 @@ async def test_distinct_emails_each_claim(db):
 async def test_a_released_claim_can_be_won_again(db):
     assert await db.claim_inbound_email(MSG_ID) is True
     assert await db.claim_inbound_email("<other@x>") is True
-    await db.release_inbound_email(MSG_ID)
-    assert await db.claim_inbound_email(MSG_ID) is True
+    assert await db.inbound_email_was_refused(MSG_ID) is False
+    for _ in range(2):
+        await db.release_inbound_email(MSG_ID)
+        assert await db.claim_inbound_email(MSG_ID) is True
     assert await db.claim_inbound_email("<other@x>") is False
+    # The refusal outlives the claim and a restart of the poller.
+    assert await db.inbound_email_was_refused(MSG_ID) is True
+    assert await db.inbound_email_was_refused("<other@x>") is False

@@ -233,7 +233,13 @@ async def route_inbound_reply(
         # An operator pause hold survives the internal resume: the message is
         # queued behind it and reaches the worker only after an explicit
         # resume, so report that instead of an immediate delivery.
-        resumed = await dependencies.store.get_job(job_id)
+        try:
+            resumed = await dependencies.store.get_job(job_id)
+        except Exception:
+            logger.exception(
+                "reply delivered, but job %s could not be read again", job_id[:8]
+            )
+            return strategy
         if resumed and operator_pause_hold_present(resumed.get("context")):
             return "queued_until_resume"
         return strategy
@@ -256,9 +262,7 @@ async def route_inbound_reply(
 
     answers_open_route = False
 
-    async def _delivered(strategy: str) -> tuple[str, int]:
-        # Record "delivered" only after the selected context/resume mutation
-        # won its command-aware CAS. A losing control remains a clean 409.
+    async def _settle_question() -> None:
         # Any answer — cockpit, mail, officer — settles the thread's feed rows
         # (D6): the deferred "nobody answered" mail must not go out after this.
         await dependencies.notifier.resolve_source(
@@ -279,6 +283,8 @@ async def route_inbound_reply(
                 note="user replied on open route",
                 dependencies=dependencies,
             )
+
+    async def _record() -> None:
         await dependencies.store.log_message(
             job_id=job_id,
             user_id=user_id,
@@ -289,6 +295,21 @@ async def route_inbound_reply(
             status="delivered",
             email_message_id=email_message_id,
         )
+
+    async def _delivered(strategy: str) -> tuple[str, int]:
+        # Record "delivered" only after the selected context/resume mutation
+        # won its command-aware CAS. A losing control remains a clean 409. The
+        # worker has the text from here on: an error now must not look like a
+        # refusal, or the person sends it a second time.
+        await _settle_question()
+        try:
+            await _record()
+        except Exception:
+            logger.exception(
+                "reply delivered, but not recorded for job %s thread %s",
+                job_id[:8],
+                thread_id,
+            )
         return strategy, sequence
 
     # Check if job is waiting for a reply on this thread
@@ -363,7 +384,10 @@ async def route_inbound_reply(
                         job_id[:8],
                         exc_info=True,
                     )
-            return await _delivered("recorded_after_disposition")
+            # No worker gets this text: the record is its delivery.
+            await _record()
+            await _settle_question()
+            return "recorded_after_disposition", sequence
         if (
             resolver_kind == "user"
             and route_state == "resolved_by_officer"
