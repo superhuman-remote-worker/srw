@@ -29,6 +29,7 @@ import json
 import logging
 import os
 import re
+import time
 import unicodedata
 import uuid
 from datetime import datetime, timezone
@@ -1779,6 +1780,7 @@ class CitationEngine:
         if not service:
             return
 
+        started = time.monotonic()
         try:
             cnt = await self.db.fetchval(
                 "SELECT COUNT(*) FROM source_embeddings WHERE source_id = $1 AND job_id = $2",
@@ -1793,7 +1795,8 @@ class CitationEngine:
             reason_type = self._classify_embed_failure(e)
             log.warning(
                 f"Auto-embed failed for source [{source_id}] "
-                f"({reason_type}), skipping: {e}"
+                f"({reason_type}) after {time.monotonic() - started:.2f} s, "
+                f"skipping: {e}"
             )
             await self._set_embedding_state(
                 source_id, "failed", reason_type=reason_type, reason=str(e)
@@ -1812,13 +1815,16 @@ class CitationEngine:
             if not service:
                 raise RuntimeError("Embedding service not available")
 
+        started = time.monotonic()
         chunks = self._get_chunker().chunk(content)
         if not chunks:
             return 0
 
         # SRW's embedding service is async; pgvector codec on the pool connection
         # encodes List[float] → vector(4096) directly.
+        service_started = time.monotonic()
         embeddings = await service.embed_batch(chunks)
+        service_seconds = time.monotonic() - service_started
 
         async with self.db.acquire() as conn:
             for idx, (chunk_text, embedding) in enumerate(
@@ -1838,7 +1844,13 @@ class CitationEngine:
                     embedding,
                 )
 
-        log.info(f"Embedded source [{source_id}]: {len(chunks)} chunks")
+        log.info(
+            "Embedded source [%s]: %d chunks in %.2f s (embedding service %.2f s)",
+            source_id,
+            len(chunks),
+            time.monotonic() - started,
+            service_seconds,
+        )
         await self._set_embedding_state(source_id, "complete", chunks=len(chunks))
         return len(chunks)
 
