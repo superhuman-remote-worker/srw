@@ -538,7 +538,7 @@ This token needs `jobs:read` and `jobs:write`.
 | `403` | The token lacks the scope, or your user cannot access the job, project or automation. |
 | `404` | The resource does not exist or is not visible to you. |
 | `409` | The request conflicts with the current state, for example run-now on an automation whose project is archived. |
-| `422` | The body does not match the schema. The response names the field. |
+| `422` | The body does not match the schema. The response names the field, not the value you sent. |
 
 If an endpoint behaves differently from this page or the reference, please
 [open an issue](https://github.com/superhuman-remote-worker/srw/issues).

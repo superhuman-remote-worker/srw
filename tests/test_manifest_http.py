@@ -5,8 +5,10 @@ from unittest.mock import AsyncMock, Mock
 
 from fastapi import FastAPI, HTTPException
 from httpx import ASGITransport, AsyncClient
+from pydantic import BaseModel, ConfigDict
 import pytest
 
+from orchestrator.application import http as http_application
 from orchestrator.routers.manifests import ManifestDependencies, router
 from orchestrator.services.manifests import ManifestService
 from orchestrator.security import auth as auth_module
@@ -123,6 +125,56 @@ async def test_credential_validation_never_echoes_invalid_secret_values():
         assert resources.put_secret.await_args.kwargs["values"] == {
             "key": "private-sentinel"
         }
+
+
+class _Connector(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path,request_body,loc",
+    [
+        # The natural mistake: the manifest itself instead of its JSON envelope.
+        (
+            "/api/manifests/validate",
+            {
+                "content": "apiKey: private-sentinel",
+                "headers": {"Content-Type": "application/yaml"},
+            },
+            ["body"],
+        ),
+        (
+            "/api/manifests/validate",
+            {"json": {"sourec": "private-sentinel"}},
+            ["body", "sourec"],
+        ),
+        ("/connector", {"json": {"token": "private-sentinel"}}, ["body", "token"]),
+        ("/connector", {"json": {"name": ["private-sentinel"]}}, ["body", "name"]),
+    ],
+)
+async def test_a_refused_body_is_not_echoed(path, request_body, loc):
+    """On every route: a wrongly shaped body can hold a credential, and the
+    answer ends up in terminals and CI logs."""
+    app = make_app()
+
+    @app.post("/connector")
+    async def create(body: _Connector):
+        return {}
+
+    http_application.install(app)
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.post(path, **request_body)
+
+    assert response.status_code == 422
+    assert "private-sentinel" not in response.text
+    errors = response.json()["detail"]
+    assert loc in [error["loc"] for error in errors]
+    assert all(error["msg"] and error["type"] for error in errors)
 
 
 @pytest.mark.asyncio

@@ -21,6 +21,8 @@ from uuid import UUID
 
 import asyncpg
 from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
@@ -92,6 +94,23 @@ async def unknown_model_handler(
             ),
         },
     )
+
+
+async def request_validation_handler(
+    request: Request, exc: RequestValidationError
+) -> JSONResponse:
+    """FastAPI's own 422 without each error's ``input``, the refused value.
+
+    A body in the wrong shape comes back whole there, and it can hold a
+    credential; the answer ends up in terminals and CI logs. Pydantic's
+    ``hide_input_in_errors`` covers only the exception's text, not
+    ``errors()``.
+    """
+    errors = [
+        {key: value for key, value in error.items() if key != "input"}
+        for error in exc.errors()
+    ]
+    return JSONResponse(status_code=422, content={"detail": jsonable_encoder(errors)})
 
 
 async def gitea_path_error_handler(
@@ -312,6 +331,7 @@ def install(app: FastAPI) -> None:
         expose_headers=["ETag", "X-Canvas-Content-ETag", "X-Canvas-Mutation-Changed"],
     )
 
+    app.add_exception_handler(RequestValidationError, request_validation_handler)
     app.add_exception_handler(UnknownModelError, unknown_model_handler)
     app.add_exception_handler(GiteaPathError, gitea_path_error_handler)
     app.add_exception_handler(NetworkTierRefused, network_tier_error_handler)
