@@ -1,11 +1,14 @@
 """Files a cloud folder's rclone never uploaded survive every pass that
-retires the folder: End, an idle release and a claim.
+retires the folder: End, an idle release and a claim. They are put aside in the
+home folder, where no rclone finds them.
 
 rclone (1.75.2 is shipped) keeps each cached file twice under its cache
 directory: the bytes in ``vfs/<remote>/<path>`` and a JSON record in
 ``vfsMeta/<remote>/<path>``, whose ``Dirty`` is true from the first write until
-the upload is through. A new rclone with the same cache directory and remote
-uploads what is ``Dirty``. The records below have the shape that version writes.
+the upload is through, and whose ``Rs`` are the ranges that are there. A new
+rclone with the same cache directory and remote would send what is ``Dirty``
+over whatever the cloud has by then. The records below have the shape that
+version writes.
 
 The scripts run in a real shell on temporary folders; ``rclone``, the mount
 table and the unmount commands are the stubs of ``test_rclone_mount_manager``.
@@ -13,6 +16,8 @@ table and the unmount commands are the stubs of ``test_rclone_mount_manager``.
 
 import json
 import logging
+import os
+import re
 import subprocess
 from dataclasses import replace
 from pathlib import Path
@@ -20,6 +25,7 @@ from pathlib import Path
 import pytest
 
 import shared.runtime.services.cloud_mount as cloud_mount
+from orchestrator.services import stateless_session_retirement
 from shared.runtime.services.cloud_mount import (
     RcloneMountManager,
     RcloneUploadsPending,
@@ -46,7 +52,9 @@ export -f findmnt
 """
 
 
-def cached(base: Path, path: str, *, dirty: bool, data: bytes = b"bytes") -> Path:
+def cached(
+    base: Path, path: str, *, dirty: bool, data: bytes = b"bytes", ranges=None
+) -> Path:
     """One file of the folder ``docs`` in rclone's cache, and its record."""
     file = base / "vfs-cache/vfs" / REMOTE / path
     file.parent.mkdir(parents=True, exist_ok=True)
@@ -59,7 +67,10 @@ def cached(base: Path, path: str, *, dirty: bool, data: bytes = b"bytes") -> Pat
                 "ModTime": "2026-12-23T20:11:05.120301947+01:00",
                 "ATime": "2026-12-23T20:11:05.120301947+01:00",
                 "Size": len(data),
-                "Rs": [{"Pos": 0, "Size": len(data)}],
+                "Rs": [
+                    {"Pos": start, "Size": size}
+                    for start, size in ([(0, len(data))] if ranges is None else ranges)
+                ],
                 "Fingerprint": "" if dirty else f"{len(data)},2026-12-23 19:11:05",
                 "Dirty": dirty,
             },
@@ -76,13 +87,31 @@ def tree(base: Path) -> list[str]:
     )
 
 
-def both(*paths: str) -> list[str]:
-    """What stays of the state directory for the unsent files ``paths``."""
-    return sorted(
-        f"vfs-cache/{kind}/{REMOTE}/{path}"
-        for kind in ("vfs", "vfsMeta")
-        for path in paths
-    )
+def aside(home: Path) -> dict[str, dict[str, bytes]]:
+    """What was put aside: for each directory its files."""
+    root = home / "unsent-cloud-files"
+    if not root.exists():
+        return {}
+    assert root.stat().st_mode & 0o777 == 0o700
+    found = {}
+    for directory in root.iterdir():
+        assert directory.stat().st_mode & 0o777 == 0o700
+        found[directory.name] = {
+            str(path.relative_to(directory)): path.read_bytes()
+            for path in directory.rglob("*")
+            if not path.is_dir()
+        }
+    return found
+
+
+NAME = re.compile(r"docs-\d{8}T\d{6}Z(-\d+)?")
+
+
+def the_files(home: Path) -> dict[str, bytes]:
+    """The files of the one retirement of ``docs``."""
+    ((name, files),) = aside(home).items()
+    assert NAME.fullmatch(name)
+    return files
 
 
 class Folder:
@@ -112,12 +141,14 @@ class Folder:
         self.asking = r._LocalShellBackend(self.home, self.env)
 
     def _run(self, command: str, timeout: int = 30) -> str:
+        # Like a stateless Session's: a failed script has no output.
         return subprocess.run(
             ["bash", "-c", command],
             env=self.env,
             text=True,
             capture_output=True,
             timeout=60,
+            check=True,
         ).stdout
 
     def manager(self, backend, mounts=()) -> RcloneMountManager:
@@ -143,6 +174,19 @@ class Folder:
     async def question(self) -> bool:
         return await self.manager(self.asking).uploads_are_done()
 
+    def shell(self, lines: str) -> None:
+        """Lines every script of this workspace reads first."""
+        with Path(self.env["BASH_ENV"]).open("a") as bash_env:
+            bash_env.write(f"\n{lines}\n")
+
+    def without(self, command: str, status: int = 127) -> None:
+        self.shell(f"{command}() {{ return {status}; }}\nexport -f {command}")
+
+    @property
+    def gone(self) -> bool:
+        """No state directory is left that a mount or a later pass could meet."""
+        return list(self.base.parent.glob("docs*")) == []
+
 
 @pytest.fixture
 def folder(tmp_path, monkeypatch):
@@ -165,12 +209,11 @@ def attached(folder: Folder) -> dict:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("way", ("end", "claim", "delete"))
-async def test_a_dead_client_leaves_its_unsent_files_and_nothing_else(
-    folder, caplog, way
-):
-    unsent = cached(folder.base, "reports/draft.odt", dirty=True, data=b"only here")
+@pytest.mark.parametrize("way", ("end", "claim"))
+async def test_the_unsent_files_of_a_dead_client_are_put_aside(folder, caplog, way):
+    cached(folder.base, "reports/draft.odt", dirty=True, data=b"only here")
     cached(folder.base, "new file.txt", dirty=True)
+    cached(folder.base, "empty.txt", dirty=True, data=b"")
     cached(folder.base, "reports/read.pdf", dirty=False)
     cached(folder.base, "music/song.ogg", dirty=False)
 
@@ -178,15 +221,31 @@ async def test_a_dead_client_leaves_its_unsent_files_and_nothing_else(
     assert await folder.question() is True
     await getattr(folder, way)()
 
-    assert unsent.read_bytes() == b"only here"
-    assert tree(folder.base) == both("new file.txt", "reports/draft.odt")
-    assert not (folder.base / "vfs-cache/vfs" / REMOTE / "music").exists()
-    # Its mount and its link are gone.
+    assert the_files(folder.home) == {
+        "reports/draft.odt": b"only here",
+        "new file.txt": b"bytes",
+        "empty.txt": b"",
+    }
+    # Its state directory, its mount and its link are gone.
+    assert folder.gone
     assert (folder.tmp_path / "mounts").read_text() == ""
     assert not folder.link.is_symlink()
     (warning,) = warnings(caplog)
     assert "thread-12345678" in warning
-    assert "2 file(s)" in warning and '"docs"' in warning
+    assert "3 file(s)" in warning and '"docs"' in warning
+    (name,) = aside(folder.home)
+    assert f"unsent-cloud-files/{name}" in warning
+    assert "incomplete" not in warning
+
+
+@pytest.mark.asyncio
+async def test_a_delete_puts_nothing_aside(folder, caplog):
+    cached(folder.base, "draft.odt", dirty=True)
+
+    await folder.delete()
+
+    assert folder.gone and aside(folder.home) == {}
+    assert warnings(caplog) == []
 
 
 @pytest.mark.asyncio
@@ -196,51 +255,49 @@ async def test_without_an_unsent_file_the_directory_goes_as_before(folder, caplo
 
     await getattr(folder, way)()
 
-    assert not folder.base.exists()
+    assert folder.gone and aside(folder.home) == {}
     assert warnings(caplog) == []
 
 
 @pytest.mark.asyncio
-async def test_kept_files_hold_nothing_up_until_the_folder_is_mounted_again(
-    folder, caplog
-):
-    unsent = cached(folder.base, "draft.odt", dirty=True, data=b"only here")
-    await folder.end()
-    assert len(warnings(caplog)) == 1
-
-    # Asleep, awake without the folder, asleep and ended again.
-    for _ in range(2):
-        await folder.claim()
-        assert await folder.question() is True
+async def test_a_second_retirement_gets_its_own_directory(folder, caplog):
+    folder.shell("date() { echo 20261223T200000Z; }\nexport -f date")
+    for data in (b"first", b"second"):
+        cached(folder.base, "draft.odt", dirty=True, data=data)
         await folder.end()
-    assert unsent.read_bytes() == b"only here"
-    assert tree(folder.base) == both("draft.odt")
-    assert len(warnings(caplog)) == 1
-
-    # Attached again: the claim keeps the directory, and the folder's rclone
-    # starts on the cache that holds the files.
-    mount = attached(folder)
-    await folder.claim([mount])
-    assert tree(folder.base) == both("draft.odt")
-    manager = folder.manager(folder.claiming, [mount])
-    state = manager._state_for_mount(mount, 0)
-    assert state.state_dir == str(folder.base)
-    assert state.remote_name == REMOTE
-    script = manager._mount_script(mount, state)
-    assert str(folder.base / "vfs-cache") in script
-    # Uploaded, then detached: nothing is left to keep.
-    cached(folder.base, "draft.odt", dirty=False)
-    (folder.base / "rclone.conf").write_text("new\n")
+    # Nothing of it holds up a sleep, a wake or the next End.
+    assert await folder.question() is True
     await folder.claim()
-    assert not folder.base.exists()
+    await folder.end()
+
+    assert aside(folder.home) == {
+        "docs-20261223T200000Z": {"draft.odt": b"first"},
+        "docs-20261223T200000Z-2": {"draft.odt": b"second"},
+    }
+    assert len(warnings(caplog)) == 2
 
 
 @pytest.mark.asyncio
-async def test_a_claim_keeps_what_the_client_it_stops_did_not_upload(
+async def test_the_folder_attached_again_starts_without_them(folder):
+    cached(folder.base, "draft.odt", dirty=True, data=b"only here")
+    await folder.end()
+
+    mount = attached(folder)
+    await folder.claim([mount])
+    manager = folder.manager(folder.claiming, [mount])
+    state = manager._state_for_mount(mount, 0)
+    # The same state directory, and nothing in it that its rclone could send.
+    assert state.state_dir == str(folder.base)
+    assert not folder.base.exists()
+    assert the_files(folder.home) == {"draft.odt": b"only here"}
+
+
+@pytest.mark.asyncio
+async def test_a_claim_puts_aside_what_the_client_it_stops_did_not_upload(
     tmp_path, monkeypatch, caplog
 ):
     manager, base, target, env, resident = r._unplanned_resident(tmp_path, "busy")
-    unsent = cached(base, "draft.odt", dirty=True, data=b"only here")
+    cached(base, "draft.odt", dirty=True, data=b"only here")
     cached(base, "read.pdf", dirty=False)
     monkeypatch.setattr(cloud_mount, "_UNPLANNED_DRAIN_ROUNDS_CLAIM", 2)
     backend = r._TmpHomeBackend(tmp_path / "home")
@@ -256,8 +313,8 @@ async def test_a_claim_keeps_what_the_client_it_stops_did_not_upload(
     finally:
         r._stop(resident)
 
-    assert unsent.read_bytes() == b"only here"
-    assert tree(base) == both("draft.odt")
+    assert the_files(tmp_path / "home") == {"draft.odt": b"only here"}
+    assert not base.exists()
     assert (tmp_path / "mounts").read_text() == ""
     assert len(warnings(caplog)) == 1
 
@@ -282,31 +339,31 @@ async def test_a_live_client_that_has_not_uploaded_still_refuses_the_end(
 
 
 @pytest.mark.asyncio
-async def test_a_file_written_after_the_last_answer_is_kept(
+async def test_a_file_written_after_the_last_answer_is_put_aside(
     tmp_path, monkeypatch, caplog
 ):
     """The client said "nothing to upload" and was stopped; a shell wrote a
     file in between."""
     manager, base, _target, env, resident = r._unplanned_resident(tmp_path, "idle")
-    unsent = cached(base, "late.txt", dirty=True, data=b"late")
+    cached(base, "late.txt", dirty=True, data=b"late")
     manager.workspace_backend = r._terminal_backend(tmp_path, env, monkeypatch)
     try:
         await manager.retire_existing(require_uploads=True)
         resident.wait(timeout=5)
     finally:
         r._stop(resident)
-    assert unsent.read_bytes() == b"late"
-    assert tree(base) == both("late.txt")
+    assert the_files(tmp_path / "home") == {"late.txt": b"late"}
+    assert not base.exists()
     assert len(warnings(caplog)) == 1
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("way", ("end", "claim"))
-@pytest.mark.parametrize("record", ("missing", "torn", "unreadable", "no_mark"))
+@pytest.mark.parametrize("record", ("missing", "torn", "unreadable", "no_mark", "list"))
 async def test_a_file_whose_record_cannot_be_read_counts_as_unsent(
     folder, caplog, way, record
 ):
-    file = cached(folder.base, "draft.odt", dirty=False, data=b"who knows")
+    cached(folder.base, "draft.odt", dirty=False, data=b"who knows")
     cached(folder.base, "read.pdf", dirty=False)
     mark = folder.base / "vfs-cache/vfsMeta" / REMOTE / "draft.odt"
     if record == "missing":
@@ -315,49 +372,308 @@ async def test_a_file_whose_record_cannot_be_read_counts_as_unsent(
         mark.write_text('{\n\t"ModTime": "2026-12-2')
     elif record == "unreadable":
         mark.chmod(0)
+    elif record == "list":
+        mark.write_text("[]\n")
     else:
         mark.write_text('{"Size": 9}\n')
 
     await getattr(folder, way)()
 
-    assert file.read_bytes() == b"who knows"
-    assert not (folder.base / "vfs-cache/vfs" / REMOTE / "read.pdf").exists()
-    assert not any((folder.base / name).exists() for name in CREDENTIALS)
+    assert the_files(folder.home) == {"draft.odt": b"who knows"}
+    assert folder.gone
     (warning,) = warnings(caplog)
     assert "1 file(s)" in warning
 
 
+def with_a_hole(path: Path) -> None:
+    with path.open("wb") as stream:
+        stream.truncate(1 << 20)
+        stream.seek((1 << 20) - 4096)
+        stream.write(b"x" * 4096)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("way", ("end", "claim"))
-async def test_the_whole_cache_stays_when_no_record_can_be_read(folder, caplog, way):
-    cached(folder.base, "draft.odt", dirty=True)
-    cached(folder.base, "read.pdf", dirty=False)
-    with Path(folder.env["BASH_ENV"]).open("a") as bash_env:
-        bash_env.write("\npython3() { return 127; }\nexport -f python3\n")
+async def test_a_file_that_is_there_only_in_part_says_so(folder, caplog, way):
+    cached(folder.base, "whole.bin", dirty=True, data=b"0123456789")
+    cached(
+        folder.base,
+        "in two.bin",
+        dirty=True,
+        data=b"0123456789",
+        ranges=[(5, 5), (0, 6)],
+    )
+    cached(folder.base, "a/tail.bin", dirty=True, data=b"0123456789", ranges=[(4, 6)])
+    cached(
+        folder.base,
+        "a/gap.bin",
+        dirty=True,
+        data=b"0123456789",
+        ranges=[(0, 4), (6, 4)],
+    )
+    cached(folder.base, "none.bin", dirty=True, data=b"0123456789", ranges=[])
+    # Killed while the file was written: rclone has the record of the first write.
+    cached(folder.base, "cut.bin", dirty=True, data=b"0123456789")
+    (folder.base / "vfs-cache/vfsMeta" / REMOTE / "cut.bin").write_text(
+        '{"Size": 0, "Rs": null, "Fingerprint": "", "Dirty": true}'
+    )
+    # Without a record only the holes can tell.
+    with_a_hole(cached(folder.base, "a/no record.bin", dirty=True))
+    (folder.base / "vfs-cache/vfsMeta" / REMOTE / "a/no record.bin").unlink()
 
     await getattr(folder, way)()
 
-    assert tree(folder.base) == both("draft.odt", "read.pdf")
+    assert sorted(the_files(folder.home)) == [
+        "a/gap.bin.incomplete",
+        "a/no record.bin.incomplete",
+        "a/tail.bin.incomplete",
+        "cut.bin.incomplete",
+        "in two.bin",
+        "none.bin.incomplete",
+        "whole.bin",
+    ]
     (warning,) = warnings(caplog)
-    assert "2 file(s)" in warning
+    assert "7 file(s)" in warning and ".incomplete" in warning
+    for name in ("a/gap.bin", "a/no record.bin", "a/tail.bin", "cut.bin", "none.bin"):
+        assert f'"{name}"' in warning
+    assert "whole.bin" not in warning
+
+
+def test_files_put_aside_are_named_when_another_folder_does_not_stop(folder, caplog):
+    cached(folder.base, "draft.odt", dirty=True, data=b"only here")
+    (folder.base.parent / "other").mkdir()
+    (folder.tmp_path / "mounts").write_text("srw-thread-1-other: /cloud/other\n")
+    folder.env["SRW_TEST_STUCK"] = "1"
+
+    assert folder.manager(folder.claiming).retire_unplanned_sync([]) is False
+
+    assert the_files(folder.home) == {"draft.odt": b"only here"}
+    assert len(warnings(caplog)) == 1
+    assert "exited with code 85" in caplog.text
 
 
 @pytest.mark.asyncio
-async def test_a_changed_folder_of_the_set_keeps_its_unsent_files_at_end(
+async def test_no_file_put_aside_takes_the_place_of_another(folder):
+    cached(folder.base, "a", dirty=True, data=b"0123456789", ranges=[(0, 2)])
+    cached(folder.base, "a.incomplete", dirty=True, data=b"its own")
+    file = cached(folder.base, "b", dirty=True, data=b"docs")
+    other = folder.base / "vfs-cache/vfs/srw-thread-1-older/b"
+    other.parent.mkdir()
+    other.write_bytes(file.read_bytes() + b" of another remote")
+
+    await folder.end()
+
+    files = the_files(folder.home)
+    assert sorted(files.values()) == [
+        b"0123456789",
+        b"docs",
+        b"docs of another remote",
+        b"its own",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_move_that_fails_leaves_the_rest_to_the_whole_cache(folder, caplog):
+    long = "n" * 250  # No room for ".incomplete".
+    cached(folder.base, long, dirty=True, data=b"0123456789", ranges=[(0, 2)])
+    cached(folder.base, "draft.odt", dirty=True, data=b"only here")
+    cached(folder.base, "report.odt", dirty=True, data=b"this too")
+
+    await folder.end()
+
+    kept = aside(folder.home)
+    contents = [data for files in kept.values() for data in files.values()]
+    for data in (b"0123456789", b"only here", b"this too"):
+        assert contents.count(data) == 1
+    assert folder.gone
+    # Every place is named.
+    said = "\n".join(warnings(caplog))
+    assert all(f'"unsent-cloud-files/{name}"' in said for name in kept)
+
+
+@pytest.mark.asyncio
+async def test_a_name_from_the_cloud_cannot_write_its_own_log_line(folder, caplog):
+    cached(folder.base, "a\nERROR all is lost", dirty=True, data=b"12", ranges=[])
+    cached(folder.base, os.fsdecode(b"\xff.txt"), dirty=True, data=b"12", ranges=[])
+
+    await folder.end()
+
+    (warning,) = warnings(caplog)
+    assert "\n" not in warning
+    warning.encode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("way", ("end", "claim"))
+@pytest.mark.parametrize("broken", ("missing", "failing"))
+async def test_without_python_the_whole_cache_is_put_aside(folder, caplog, way, broken):
+    cached(folder.base, "draft.odt", dirty=True)
+    cached(folder.base, "read.pdf", dirty=False)
+    folder.without("python3", 127 if broken == "missing" else 1)
+
+    await getattr(folder, way)()
+
+    ((name, files),) = aside(folder.home).items()
+    assert re.fullmatch(r"docs-\d{8}T\d{6}Z-cache", name)
+    assert sorted(files) == [
+        f"vfs-cache/{kind}/{REMOTE}/{file}"
+        for kind in ("vfs", "vfsMeta")
+        for file in ("draft.odt", "read.pdf")
+    ]
+    assert folder.gone
+    (warning,) = warnings(caplog)
+    assert f"unsent-cloud-files/{name}" in warning
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("way", ("end", "claim"))
+@pytest.mark.parametrize("status", (127, 1))
+@pytest.mark.parametrize("python", (True, False))
+async def test_nothing_is_lost_when_find_is_missing_or_fails(
+    folder, way, status, python
+):
+    cached(folder.base, "draft.odt", dirty=True, data=b"only here")
+    folder.without("find", status)
+    if not python:
+        folder.without("python3")
+
+    await getattr(folder, way)()
+
+    ((_, files),) = aside(folder.home).items()
+    assert b"only here" in files.values()
+    assert folder.gone
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("way", ("end", "claim"))
+async def test_a_directory_that_cannot_be_searched_is_not_empty(folder, way):
+    """What the search cannot see is put aside unseen."""
+    file = cached(folder.base, "closed/draft.odt", dirty=True, data=b"only here")
+    file.parent.chmod(0)
+    try:
+        await getattr(folder, way)()
+    finally:
+        for closed in folder.home.rglob("closed"):
+            closed.chmod(0o700)
+
+    ((_, files),) = aside(folder.home).items()
+    assert b"only here" in files.values()
+    assert folder.gone
+
+
+def cannot_be_moved(folder, why):
+    if why == "read_only":
+        (folder.home / "unsent-cloud-files").mkdir(mode=0o500)
+    elif why == "other_file_system":
+        # A move would copy.
+        (folder.home / "unsent-cloud-files").mkdir()
+        folder.without("python3", 1)
+        folder.shell("stat() { echo ${@: -1}; }\nexport -f stat")
+    elif why == "a_file_is_there":
+        (folder.home / "unsent-cloud-files").write_text("mine\n")
+    else:
+        # A full disk: no new directory, and nothing renamed into one.
+        folder.without("python3", 1)
+        folder.shell(
+            "mkdir() { case $* in *unsent-cloud-files*) return 1 ;; esac; "
+            'command mkdir "$@"; }\nexport -f mkdir'
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("way", ("end", "claim"))
+@pytest.mark.parametrize(
+    "why", ("read_only", "a_file_is_there", "other_file_system", "disk_full")
+)
+async def test_files_that_cannot_be_moved_stay_out_of_reach_and_end_goes_on(
+    folder, caplog, way, why
+):
+    cached(folder.base, "draft.odt", dirty=True, data=b"only here")
+    cannot_be_moved(folder, why)
+
+    await getattr(folder, way)()
+
+    # Their state directory has another name, which no mount uses, and holds
+    # nothing else: no identity that would refuse the End, no credential.
+    (stays,) = folder.base.parent.glob("docs*")
+    assert re.fullmatch(r"docs\.unsent-\d{8}T\d{6}Z", stays.name)
+    assert [path.name for path in stays.iterdir()] == ["vfs-cache"]
+    assert (stays / "vfs-cache/vfs" / REMOTE / "draft.odt").read_bytes() == b"only here"
+    (warning,) = warnings(caplog)
+    assert stays.name in warning
+
+    # Said once. The next pass tries again.
+    await folder.claim([attached(folder)])
+    await folder.end()
+    assert len(warnings(caplog)) == 1
+    assert [path.name for path in folder.base.parent.glob("docs*")] == [stays.name]
+    if why == "read_only":
+        (folder.home / "unsent-cloud-files").chmod(0o700)
+        await folder.claim()
+        assert the_files(folder.home) == {"draft.odt": b"only here"}
+        assert folder.gone
+        assert len(warnings(caplog)) == 2
+
+
+@pytest.mark.asyncio
+async def test_when_not_even_a_rename_works_nothing_is_removed(folder, caplog):
+    cached(folder.base, "draft.odt", dirty=True, data=b"only here")
+    folder.without("python3", 1)
+    # The stub of the mount table needs its own.
+    folder.shell(
+        'mv() { case $* in */mounts.new*) command mv "$@" ;; *) return 1 ;; esac; }\n'
+        "export -f mv"
+    )
+    before = tree(folder.base)
+
+    with pytest.raises(cloud_mount.RcloneMountError, match="exited with code 85"):
+        await folder.end()
+
+    assert tree(folder.base) == before
+    assert '"docs" cannot be put aside' in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_changed_folder_of_the_set_puts_its_unsent_files_aside_at_end(
     folder, caplog
 ):
     """The Pod was replaced and the folder's description changed since: its
     rclone is dead and its identity names another one."""
-    unsent = cached(folder.base, "draft.odt", dirty=True, data=b"only here")
+    cached(folder.base, "draft.odt", dirty=True, data=b"only here")
     (folder.base / "resident.identity").write_text(
         f"1|{'a' * 64}|active|{'c' * 32}|4194399|residentPass_123456789012345\n"
     )
 
     await folder.end([attached(folder)])
 
-    assert unsent.read_bytes() == b"only here"
-    assert tree(folder.base) == both("draft.odt")
+    assert the_files(folder.home) == {"draft.odt": b"only here"}
+    assert folder.gone
     assert len(warnings(caplog)) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_cloud_file_named_like_an_identity_does_not_hold_the_end_up(folder):
+    """A folder that is still in the set keeps its cache (its client goes on
+    with it at the next wake); a file in there is no resident."""
+    mount = attached(folder)
+    state = folder.manager(folder.terminal, [mount])._state_for_mount(mount, 0)
+    (folder.base / "resident.identity").write_text(
+        f"1|{state.resident_spec_digest}|active|{'c' * 32}|4194399|"
+        "residentPass_123456789012345\n"
+    )
+    file = cached(folder.base, "backup/resident.identity", dirty=True)
+
+    await folder.end([mount])
+
+    assert file.exists()
+
+
+def test_the_limits_of_the_step_that_puts_aside_end_before_the_scripts():
+    limit = cloud_mount._PUT_ASIDE_SECONDS
+    script = cloud_mount.REMOVE_STATE_DIR_SHELL
+    assert f" {limit} python3" in script
+    # The shortest call that runs it: the clean-up for a Pod with sidecars.
+    assert limit * 2 < stateless_session_retirement.SIDECAR_CLEANUP_TIMEOUT_SECONDS
 
 
 def test_a_planned_folder_whose_address_hangs_says_so_in_time(tmp_path, monkeypatch):

@@ -709,15 +709,31 @@ page is open is released after the page is closed.
 
 **Cause.** The folder's client in the workspace is gone, for example because
 the pod was replaced, or it was stopped after the folder was detached, and it
-had not uploaded these files yet. They are kept in the session's home folder,
-under `.cache/srw/rclone/<session>/<folder>/vfs-cache/vfs`. The session itself
-is not held up.
+had not uploaded these files yet. When the folder is retired (at the next
+message without it, or at End), they are moved to
+`unsent-cloud-files/<folder>-<time>/` in the session's home folder, with the
+same paths as in the cloud folder. The session itself is not held up.
 
-**Fix.** Attach the same folder again under the same name and send the session
-a message: the new client uploads the files. A file that was changed in the
-cloud since is overwritten. To get at the files without the cloud, copy them
-out of that directory in the session's terminal. A permanent Delete of the
-session removes them.
+**Fix.** Nothing uploads these files, also not when the folder is attached
+again: the cloud may have newer versions by now. Look through them in the
+session's terminal and copy what is still wanted, for example into the attached
+folder. The warning names the directory.
+
+- A name that ends in `.incomplete` marks a file that may not be whole: only a
+  part of it was in the workspace, or it was still being written.
+- `unsent-cloud-files/<folder>-<time>-cache/` is the client's whole cache. It is
+  kept like that when nothing could tell which files were uploaded. The files
+  are under `vfs-cache/vfs`, uploaded ones among them.
+- A path that ends in `.unsent-<time>` under `.cache/srw/rclone` is such a cache
+  that could not be moved, for example because the disk is full. Make room; the
+  next End or message moves it.
+
+If the log says `the unsent files of the cloud folder "…" cannot be put aside`,
+not even that directory could be renamed. Nothing was removed, and End answers
+503. Make the home folder writable and end the session again.
+
+Delete the directory when nobody needs it any more. A permanent Delete of the
+session removes it with everything else.
 
 ## The workspace pod of an ended session stays
 

@@ -865,12 +865,16 @@ def test_a_protected_sidecar_shape_needs_the_marker():
     )
 
 
-@pytest.mark.parametrize("shell", ("sh", "bash"))
-def test_the_stale_rclone_cleanup_keeps_only_files_that_were_never_uploaded(
-    tmp_path, shell
+@pytest.mark.parametrize(
+    ("shell", "missing"),
+    (("sh", None), ("bash", None), ("sh", "find"), ("sh", "python3")),
+)
+def test_the_stale_rclone_cleanup_puts_files_that_were_never_uploaded_aside(
+    tmp_path, shell, missing
 ):
-    """A Session from before the sidecars, restored onto such a Pod."""
-    import os
+    """A Session from before the sidecars, restored onto such a Pod: no rclone
+    of its workspace will ever start on that cache again."""
+    import shutil
     import subprocess
 
     from orchestrator.services import stateless_session_retirement as retirement
@@ -883,28 +887,119 @@ def test_the_stale_rclone_cleanup_keeps_only_files_that_were_never_uploaded(
         (base / name / "resident.identity").write_text("old\n")
         (base / name / "rclone.conf").write_text("[m0]\npass = obscured\n")
     (base / "scripts/nonce").mkdir(parents=True)
-    unsent.cached(base / "docs", "draft.odt", dirty=True)
+    unsent.cached(base / "docs", "draft.odt", dirty=True, data=b"only here")
     unsent.cached(base / "docs", "read.pdf", dirty=False)
-    unsent.cached(base / "read", "read.pdf", dirty=False)
-    script = retirement._sidecar_stale_rclone_cleanup_command(thread)
+    if missing is None:
+        unsent.cached(base / "read", "read.pdf", dirty=False)
+    commands = tmp_path / "bin"
+    commands.mkdir()
+    for name in (
+        "sh bash python3 find timeout mv mkdir rm rmdir date tr grep id awk "
+        "basename dirname"
+    ).split():
+        if name != missing:
+            (commands / name).symlink_to(shutil.which(name, path="/usr/bin:/bin"))
 
-    def clean_up():
+    def clean_up(put_aside=True):
         done = subprocess.run(
-            [shell, "-c", script],
-            env={**os.environ, "HOME": str(tmp_path)},
+            [
+                shutil.which(shell),
+                "-c",
+                retirement._sidecar_stale_rclone_cleanup_command(
+                    thread, put_aside=put_aside
+                ),
+            ],
+            env={"HOME": str(tmp_path), "PATH": str(commands)},
             capture_output=True,
             text=True,
             timeout=60,
         )
         assert done.returncode == 0, done.stderr
         assert retirement.SIDECAR_RCLONE_ZERO_MARKER in done.stdout
-        assert unsent.tree(base / "docs") == unsent.both("draft.odt")
-        assert [path.name for path in base.iterdir()] == ["docs"]
-        return "__SRW_UNSENT_KEPT__ 1 docs" in done.stdout
+        assert not base.exists()
+        return done.stdout
 
-    assert clean_up() is True
-    # Kept already: said once.
-    assert clean_up() is False
+    said = clean_up()
+    ((_, files),) = unsent.aside(tmp_path).items()
+    if missing == "python3":
+        assert b"only here" in files.values() and len(files) == 4
+    else:
+        assert files == {"draft.odt": b"only here"}
+    assert said.count("__SRW_UNSENT__ {") == 1
+
+    if missing:
+        return
+
+    # A Delete gives the files up with the rest of the home folder.
+    before = unsent.aside(tmp_path)
+    unsent.cached(base / "docs", "more.odt", dirty=True)
+    assert "__SRW_UNSENT__" not in clean_up(put_aside=False)
+    assert unsent.aside(tmp_path) == before
+
+
+@pytest.mark.parametrize("shell", ("sh", "bash"))
+def test_the_stale_rclone_cleanup_goes_on_when_files_cannot_be_moved(tmp_path, shell):
+    import os
+    import subprocess
+
+    from orchestrator.services import stateless_session_retirement as retirement
+    from tests.cloud_mount import test_rclone_unsent_files as unsent
+
+    thread = "33333333-3333-4333-8333-333333333333"
+    base = tmp_path / ".cache/srw/rclone" / thread
+    (base / "docs").mkdir(parents=True)
+    (base / "docs/resident.identity").write_text("old\n")
+    (base / "docs/rclone.conf").write_text("[m0]\npass = obscured\n")
+    unsent.cached(base / "docs", "draft.odt", dirty=True, data=b"only here")
+    (tmp_path / "unsent-cloud-files").write_text("a file of the person\n")
+
+    done = subprocess.run(
+        [shell, "-c", retirement._sidecar_stale_rclone_cleanup_command(thread)],
+        env={**os.environ, "HOME": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert done.returncode == 0, done.stderr
+    assert retirement.SIDECAR_RCLONE_ZERO_MARKER in done.stdout
+    assert done.stdout.count("__SRW_UNSENT__ {") == 1
+    (stays,) = base.iterdir()
+    assert stays.name.startswith("docs.unsent-")
+    assert unsent.tree(stays) == [
+        f"vfs-cache/{kind}/{unsent.REMOTE}/draft.odt" for kind in ("vfs", "vfsMeta")
+    ]
+
+
+def test_only_the_identity_of_a_state_directory_is_a_resident(tmp_path, monkeypatch):
+    """The zero proof of End: a cached cloud file may have any name."""
+    import os
+    import subprocess
+
+    from orchestrator.services import stateless_session_retirement as retirement
+    from tests.cloud_mount import test_rclone_unsent_files as unsent
+
+    monkeypatch.setattr(retirement, "_browser_ide_zero_command", lambda: "")
+    thread = "33333333-3333-4333-8333-333333333333"
+    folder = tmp_path / ".cache/srw/rclone" / thread / "docs"
+    overlay = tmp_path / ".cache/srw/overlay" / thread
+    overlay.mkdir(parents=True)
+    unsent.cached(folder, "backup/resident.identity", dirty=True)
+
+    def proof():
+        return subprocess.run(
+            ["sh", "-c", retirement._resident_zero_command(thread)],
+            env={**os.environ, "HOME": str(tmp_path)},
+            capture_output=True,
+            text=True,
+            timeout=60,
+        ).returncode
+
+    assert proof() == 0
+    for identity in (folder / "resident.identity", overlay / "resident.identity"):
+        identity.write_text("1|\n")
+        assert proof() == 84
+        identity.unlink()
 
 
 def test_the_stale_rclone_cleanup_removes_the_directory_and_refuses_a_live_rclone(
