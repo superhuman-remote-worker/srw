@@ -84,6 +84,91 @@ class TestInstructionsClobber:
         assert ws.read_file("instructions.md") == "TEMPLATE"
 
 
+class TestExpertInstructions:
+    """The instructions of an expert stored as a row are the job's brief.
+
+    The full path: the orchestrator's resolver writes the blob, the worker
+    rebuilds its config from it and serves instructions.md.
+    """
+
+    TOOLS = ["read_file", "write_file", "next_phase_todos", "todo_complete"]
+
+    def _served(self, tmp_path, **resolve):
+        from orchestrator.services.config_resolver import resolve_config
+        from shared.runtime.core.loader import load_config_from_resolved
+
+        config = load_config_from_resolved(resolve_config(**resolve))
+        ws = WorkspaceManager(job_id="t", backend=FilesystemTestBackend(tmp_path))
+        agent = _bare_agent(ws, config=config)
+        agent._deploy_instruction_files(self.TOOLS)
+        return ws.read_file("instructions.md")
+
+    @staticmethod
+    def _row(text, **extra):
+        return {
+            "expert_type": "worker",
+            "config": {"llm": {"model": "deepseek-flash"}},
+            "prompts": {"instructions": text},
+            **extra,
+        }
+
+    @pytest.mark.parametrize("phases", [True, False])
+    def test_stored_instructions_are_served_verbatim(self, tmp_path, phases):
+        # A person's text is no template: braces stay as written, and a block
+        # that would not even parse must not stop the job.
+        text = 'Write {"id": {{ 7 * 7 }}} and {% if has_shell %} {# keep #} {%'
+
+        served = self._served(
+            tmp_path,
+            base_config_name="worker_base",
+            expert_row=self._row(text),
+            expert_type="worker",
+            request_override={"phases": phases},
+        )
+
+        assert served == text
+
+    def test_edited_copy_of_a_bundled_expert_serves_the_edit(self, tmp_path):
+        served = self._served(
+            tmp_path,
+            base_config_name="worker_base",
+            expert_row=self._row("MY OWN METHOD", harness_asset_name="developer"),
+            expert_type="worker",
+        )
+
+        assert served == "MY OWN METHOD"
+
+    def test_unedited_copy_of_a_bundled_expert_reads_like_the_original(self, tmp_path):
+        """A copy carries the bundled file's text, whose template blocks are
+        the framework's: they are resolved, as for the bundled expert."""
+        from shared.runtime.core.loader import get_project_root
+
+        source = get_project_root() / "config/experts/developer/instructions.md"
+        text = source.read_text(encoding="utf-8")
+        assert "{%" in text
+
+        copy = self._served(
+            tmp_path / "copy",
+            base_config_name="worker_base",
+            expert_row=self._row(text, harness_asset_name="developer"),
+            expert_type="worker",
+        )
+        original = self._served(tmp_path / "original", base_config_name="developer")
+
+        assert copy == original
+        assert "{%" not in copy
+
+    def test_blank_stored_instructions_keep_the_default(self, tmp_path):
+        served = self._served(
+            tmp_path,
+            base_config_name="worker_base",
+            expert_row=self._row("  \n"),
+            expert_type="worker",
+        )
+
+        assert served.lstrip().startswith("#")
+
+
 class TestBoundSkillCapabilityRendering:
     """Bound skills must see the post-backend, actually loaded tool palette."""
 

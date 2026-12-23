@@ -7341,10 +7341,30 @@ def get_subagent_system_prompt(
     return with_current_date(rendered)
 
 
+def authored_instructions(config: AgentConfig) -> Optional[str]:
+    """The instructions text of an expert stored as a row, or None.
+
+    The resolver puts it with the expert's other prompts and names it in
+    ``_db_prompt_keys``; ``_resolved_instructions`` holds the text from disk.
+    It is user text: serve it verbatim, never through the template renderer.
+    An unedited copy of a bundled expert carries that expert's own file, which
+    is a framework template, so it does not count as authored.
+    """
+    if "instructions" not in (config.extra.get("_db_prompt_keys") or ()):
+        return None
+    text = (config.extra.get("_resolved_prompts") or {}).get("instructions") or ""
+    from_disk = (config.extra.get("_resolved_instructions") or {}).get("instructions")
+    if not text.strip() or text == from_disk:
+        return None
+    return text
+
+
 def load_instructions(config: AgentConfig, model: str = "") -> str:
     """Load the instructions template for the agent.
 
     Uses InstructionMatrixResolver for model-aware instruction resolution.
+    The text of an expert stored as a row is no template and is not returned
+    here; see ``authored_instructions``.
 
     Args:
         config: Agent configuration

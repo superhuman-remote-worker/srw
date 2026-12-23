@@ -5507,6 +5507,7 @@ class UniversalAgent:
         """
         from shared.runtime.core.loader import (
             FileResolver,
+            authored_instructions,
             render_instruction_content,
             load_instructions,
         )
@@ -5537,6 +5538,9 @@ class UniversalAgent:
             return self._resolved_instructions_md
 
         def _rendered_template():
+            authored = authored_instructions(self.config)
+            if authored is not None:
+                return authored
             content = load_instructions(self.config, model=self.config.llm.model)
             return render_instruction_content(
                 content,
