@@ -4490,8 +4490,19 @@ def create_handle_transition_node(
         # ``version_upgrade`` and let the orchestrator pause and
         # re-dispatch the same job context onto a fresh-version pod.
         # The check fires regardless of transition success — even a
-        # rejected transition is a fine point to hand off.
-        if _is_drain_requested():
+        # rejected transition is a fine point to hand off. A transition that
+        # froze the job itself keeps its freeze: it stops the job as well, and
+        # replacing it would lose a verdict or the approval the job waits for.
+        drain_requested = _is_drain_requested()
+        own_freeze = updates.get("freeze_data")
+        if drain_requested and own_freeze is not None:
+            logger.info(
+                f"[{job_id}] Drain intent at phase boundary — the job already "
+                f"stops with a {own_freeze.get('freeze_type')} freeze, which is kept"
+            )
+            # As below: a stale mid-phase error must not turn this into a failure.
+            updates["error"] = None
+        elif drain_requested:
             upgrade_freeze = {
                 "freeze_type": "version_upgrade",
                 "phase": phase_str,
