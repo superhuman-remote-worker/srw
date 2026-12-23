@@ -503,11 +503,14 @@ class CanvasSetResult:
     ``strict_removed`` names the tags the strict renderer removes from the
     presented file (the ``X-Canvas-Strict-Removed`` advisory), filtered to
     the closed vocabulary below; empty when nothing is removed or the
-    orchestrator predates the advisory."""
+    orchestrator predates the advisory. ``unchanged`` says that the Canvas
+    already showed exactly this (``X-Canvas-Unchanged``); the set still
+    published a new revision, so ``changed`` stays true."""
 
     state: dict[str, Any]
     changed: bool
     strict_removed: tuple[str, ...] = ()
+    unchanged: bool = False
 
 
 #: The tags the orchestrator's advisory may name (its strict forbid lists
@@ -2560,7 +2563,10 @@ class OrchestratorClient:
             )
         )
         return CanvasSetResult(
-            state=data, changed=changed, strict_removed=strict_removed
+            state=data,
+            changed=changed,
+            strict_removed=strict_removed,
+            unchanged=response.headers.get("X-Canvas-Unchanged") == "true",
         )
 
     async def clear_thread_canvas(self, thread_id: str) -> CanvasClearResult | None:
