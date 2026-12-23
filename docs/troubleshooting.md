@@ -708,7 +708,13 @@ finishes it when the store answers again.
 A pod that has stopped (an eviction, a node drain) has lost its home folder at
 once, so it is not kept, except while an End is still at work: that End may
 have read the home folder already. If End was cut off after it stored the
-snapshot, the next End finds it in the store and records it.
+snapshot, the next End finds it in the store and records it. So before the
+orchestrator removes a stopped pod, it asks the store for that snapshot. The pod
+stays while the snapshot is there and not recorded, and also while the store
+does not answer. Then it can hold up a drain of its node, and the orchestrator
+warns once for each pod
+`The stopped workspace Pod of session … stays`: make the store answer, or delete
+the session.
 
 If the pod is gone or has stopped and no snapshot is recorded or found, End and
 Resume answer `Required emptyDir snapshot was not durably captured`, and the
@@ -717,8 +723,9 @@ its home folder is recorded`. Such a session cannot be resumed. In v0.6.1 and
 earlier the clean-up itself could remove the pod before the snapshot was
 recorded, so look before you delete the session: a complete archive may be in
 the bucket of the snapshot store under `threads/<session>/history/`, as
-`env.tar.zst` with a `manifest.json` beside it. Copy it if somebody needs the
-files. **Deleting the session removes it.**
+`env.tar.zst` with a `manifest.json` beside it. Archives of earlier Ends can be
+there too: compare `created_at` in the manifests with the time of the End. Copy
+the archive if somebody needs the files. **Deleting the session removes it.**
 
 If End answers `Required emptyDir snapshot could not be looked up in the store`,
 nothing is known about the files yet. Check that the store answers; the

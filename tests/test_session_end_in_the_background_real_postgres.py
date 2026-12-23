@@ -2,7 +2,8 @@
 
 The Pod of such an End is kept for its snapshot
 (``test_session_end_snapshot_hold_real_postgres``) until it has stopped: from
-then on its home folder is gone, and keeping it saves nothing. The background
+then on its home folder is gone, and keeping it saves nothing, unless the End
+stored its snapshot and was cut off before it was recorded. The background
 End takes up every End that has begun to stop the Session's processes and did
 not finish, gives a large home folder more time on each attempt, and says once
 which Sessions have lost their files. An archive that End has already read
@@ -22,7 +23,9 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
+from botocore.exceptions import ClientError, EndpointConnectionError
 
+from orchestrator.services import container_provisioner as provisioning
 from orchestrator.services import snapshot_service as snapshots
 from orchestrator.services import stale_agent_detector as detector
 from orchestrator.services import stateless_session_retirement as protocol
@@ -79,12 +82,20 @@ def no_snapshot_recorded(case):
     )
 
 
-def warnings(caplog):
+def warnings(caplog, of=detector):
     return [
         record.getMessage()
         for record in caplog.records
-        if record.name == detector.__name__ and record.levelno >= logging.WARNING
+        if record.name == of.__name__ and record.levelno >= logging.WARNING
     ]
+
+
+def manifest_of_this_end(case):
+    """Where the End that was cut off, or failed, stores its manifest."""
+    generation = case.snapshots.capture_vm_snapshot.await_args.kwargs[
+        "terminal_generation"
+    ]
+    return f"threads/{case.thread_id}/history/completion-{generation}/manifest.json"
 
 
 # --- The hold ends with its Pod ----------------------------------------------
@@ -100,6 +111,7 @@ async def test_the_cleanup_takes_a_pod_that_has_stopped(
 
     assert await hold.clean_up(case) == hold.DONE
 
+    assert case.store.asked == [manifest_of_this_end(case)]
     assert "pod" not in case.cluster.objects
     case.snapshots.capture_vm_snapshot = AsyncMock(return_value=True)
     await refused_as_lost(database, case, actor)
@@ -213,6 +225,8 @@ async def test_a_pod_that_stops_between_the_stages_of_an_end(
 
     assert await hold.clean_up(case) == hold.DONE
 
+    # With a volume there is no snapshot to ask for.
+    assert len(case.store.asked) == (0 if volume else 1)
     assert "pod" not in case.cluster.objects
     assert ("pvc" in case.cluster.objects) is volume
     if volume:
@@ -298,6 +312,7 @@ async def test_a_pod_that_stops_after_its_home_folder_was_read(
 ):
     if who == "person":
         case = await sessions.idle_session(database, actor, monkeypatch)
+        hold.with_the_store_of_its_pod(case)
         seen = the_pod_stops_while_the_archive_is_checked(case)
         assert await end_resume.end(case, database) == {"status": "ended"}
     else:
@@ -414,6 +429,122 @@ async def test_an_archive_in_the_store_is_recorded_after_the_pod_vanished(
     await restored(database, case, actor)
 
 
+# --- The clean-up asks the store before it lets a stopped Pod go -------------
+
+
+async def end_with_its_archive_in_the_store(database, actor, monkeypatch):
+    case = await end_that_did_not_record_its_snapshot(
+        database, actor, monkeypatch, "stopped"
+    )
+    case.store.keys.add(manifest_of_this_end(case))
+    the_store_answers(case, True, "available")
+    return case
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("who", ("person", "background"))
+async def test_the_cleanup_leaves_a_stopped_pod_whose_snapshot_is_stored(
+    database, actor, monkeypatch, caplog, who
+):
+    case = await end_with_its_archive_in_the_store(database, actor, monkeypatch)
+    # An archive of an earlier End says nothing about this one.
+    case.store.keys.add(
+        f"threads/{case.thread_id}/history/completion-{uuid4()}/manifest.json"
+    )
+
+    with caplog.at_level(logging.WARNING):
+        assert await hold.clean_up(case) == hold.LEFT_FOR_LATER
+        assert await hold.clean_up(case) == hold.LEFT_FOR_LATER
+    assert case.store.asked == [manifest_of_this_end(case)] * 2
+    assert warnings(caplog, provisioning) == []
+
+    if who == "person":
+        assert await end_resume.end(case, database) == {"status": "ended"}
+    else:
+        await hold.run_the_detector(database, case, monkeypatch, sweeps=3, pause=1)
+    await hold.assert_ended_with_its_snapshot(database, case)
+    await restored(database, case, actor)
+
+
+def _refused(code):
+    return ClientError({"Error": {"Code": code}}, "HeadObject")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    (
+        EndpointConnectionError(endpoint_url="http://store"),
+        _refused("403"),
+        _refused("503"),
+        None,  # It has not answered since the start of the orchestrator.
+    ),
+    ids=("unreachable", "refused", "unwell", "not_answered_yet"),
+)
+@pytest.mark.parametrize("stored", (True, False))
+async def test_a_stopped_pod_waits_until_the_store_answers(
+    database, actor, monkeypatch, caplog, error, stored
+):
+    case = await end_with_its_archive_in_the_store(database, actor, monkeypatch)
+    if not stored:
+        case.store.keys.clear()
+    case.store.error = error
+    case.service._available = error is not None
+
+    with caplog.at_level(logging.WARNING, logger=provisioning.__name__):
+        for _ in range(3):
+            assert await hold.clean_up(case) == hold.LEFT_FOR_LATER
+
+    assert "pod" in case.cluster.objects
+    # Once for this Pod, not at each pass.
+    (warning,) = warnings(caplog, provisioning)
+    assert warning.startswith(
+        f"The stopped workspace Pod of session {case.thread_id} stays, and can "
+        "hold up a drain of its node: whether the snapshot of its home folder is "
+        "in the store could not be asked"
+    )
+
+    case.store.error = None
+    case.service._available = True
+    if stored:
+        assert await hold.clean_up(case) == hold.LEFT_FOR_LATER
+        assert await end_resume.end(case, database) == {"status": "ended"}
+        await hold.assert_ended_with_its_snapshot(database, case)
+        await restored(database, case, actor)
+    else:
+        assert await hold.clean_up(case) == hold.DONE
+        assert "pod" not in case.cluster.objects
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ("not_configured", "no_service"))
+async def test_without_a_store_a_stopped_pod_goes(database, actor, monkeypatch, how):
+    case = await hold.end_without_a_snapshot(database, actor, monkeypatch)
+    pod_stops(case)
+    if how == "not_configured":
+        case.service._available, case.service._store_settings = False, None
+    else:
+        case.provisioner._snapshot_service = None
+
+    assert await hold.clean_up(case) == hold.DONE
+
+    assert case.store.asked == []
+
+
+@pytest.mark.asyncio
+async def test_the_store_is_not_asked_for_the_snapshot_of_a_delete(
+    database, actor, monkeypatch
+):
+    case = await end_that_died_between_its_stages(
+        database, actor, monkeypatch, permanent=True
+    )
+    pod_stops(case)
+
+    assert await hold.clean_up(case) == hold.DONE
+
+    assert case.store.asked == []
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("how", ("stopped", "absent"))
 @pytest.mark.parametrize(
@@ -527,6 +658,7 @@ async def end_that_died_between_its_stages(
     """The orchestrator stopped after the Session's residents were retired and
     before its shell was."""
     case = await sessions.idle_session(database, actor, monkeypatch, pvc_enabled=volume)
+    hold.with_the_store_of_its_pod(case)
 
     async def died(*args, **kwargs):
         raise asyncio.CancelledError()

@@ -11,12 +11,14 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from botocore.exceptions import ClientError
 
 from orchestrator.services.snapshot_service import (
     CAPTURE_STOPPED_ERROR,
@@ -24,6 +26,7 @@ from orchestrator.services.snapshot_service import (
     CREDENTIAL_EXCLUDE_PATTERNS,
     SNAPSHOT_LIMIT_FACTOR,
     SnapshotService,
+    SnapshotStoreUnreachable,
     _may_record_failure,
     _read_stream_tail,
     _snapshot_tar_pipeline,
@@ -2691,3 +2694,70 @@ async def test_the_check_of_the_archive_has_what_is_left_of_the_attempt(
 
     # The check is the last thing that is waited for with a limit.
     assert at_least <= limits[-1] <= at_most
+
+
+def _asked_store(answer=None):
+    service = SnapshotService()
+    service._available = True
+    service._bucket = "snapshots"
+    # The data client may wait for minutes; the question goes to the other one.
+    service._s3 = None
+    service._s3_check = MagicMock()
+    service._s3_check.head_object.side_effect = answer
+    return service
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("answer", "stored"),
+    (
+        (None, True),
+        (ClientError({"Error": {"Code": "404"}}, "HeadObject"), False),
+        (ClientError({"Error": {"Code": "403"}}, "HeadObject"), None),
+        (ConnectionError("no route to host"), None),
+    ),
+)
+async def test_the_question_for_a_terminal_snapshot_is_one_small_request(
+    answer, stored
+):
+    service = _asked_store(answer)
+    generation = str(uuid.uuid4())
+
+    async def ask():
+        return await service.terminal_snapshot_is_stored(
+            "thread-1", entity_type="threads", terminal_generation=generation
+        )
+
+    if stored is None:
+        with pytest.raises(type(answer)):
+            await ask()
+    else:
+        assert await ask() is stored
+
+    # Its manifest: the last object that a capture writes.
+    service._s3_check.head_object.assert_called_once_with(
+        Bucket="snapshots",
+        Key=f"threads/thread-1/history/completion-{generation}/manifest.json",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("configured", (True, False))
+async def test_only_a_store_that_is_not_configured_has_no_terminal_snapshot_unasked(
+    configured,
+):
+    service = _asked_store()
+    service._available = False
+    service._store_settings = {"endpoint": "http://store"} if configured else None
+
+    async def ask():
+        return await service.terminal_snapshot_is_stored(
+            "thread-1", entity_type="threads", terminal_generation=str(uuid.uuid4())
+        )
+
+    if configured:
+        with pytest.raises(SnapshotStoreUnreachable):
+            await ask()
+    else:
+        assert await ask() is False
+    service._s3_check.head_object.assert_not_called()
