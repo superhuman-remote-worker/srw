@@ -423,6 +423,42 @@ async def test_stateless_end_flushes_sidecar_folders_and_proves_no_workspace_rcl
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer,done",
+    [
+        (None, True),
+        ({"state": "incomplete", "pending": 4}, False),
+        ({"state": "incomplete", "pending": -1}, False),
+        # Still at it when the question's time is over.
+        ({"state": "draining"}, False),
+    ],
+)
+async def test_an_idle_release_asks_the_sidecars_for_their_uploads(
+    answer, done, monkeypatch
+):
+    from orchestrator.services import stateless_session_retirement as retirement
+    from tests.test_managed_repository_agent_lifecycle import _terminal_thread
+
+    monkeypatch.setattr(retirement, "UPLOAD_QUESTION_SECONDS", 0.01)
+    workspace = _Workspace(["project"])
+    workspace.status[0] = {"state": "mounted"}
+    workspace.live = {"project"}
+    workspace.drain_answer = answer
+    workspace.retire = MagicMock()
+    with patch.object(retirement, "_workspace_backend", return_value=workspace):
+        assert (
+            await retirement.workspace_uploads_are_done(
+                _terminal_thread(), terminal_token=9, cloud_mount_cfg=_cfg("project")
+            )
+            is done
+        )
+    # Before the point of no return nothing runs under the terminal token.
+    assert workspace.terminal == []
+    assert any("/srw/cloud-control/drain" in c for c in workspace.commands)
+    workspace.retire.assert_called_once_with()
+
+
+@pytest.mark.asyncio
 async def test_an_older_agents_turn_is_not_refused_on_a_sidecar_pod():
     """An agent image from before D7 reads only cloud_mount, cloud_sync,
     nc_session_folder and cloud_sync_degraded. The poll of a sidecar Pod

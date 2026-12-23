@@ -2496,3 +2496,49 @@ async def test_the_resident_stage_hands_the_upload_rule_to_the_folders(
     assert isinstance(raised.value.__cause__, RcloneUploadsPending)
     script = backend.write_home_file.call_args.args[1]
     assert f"\nrequire_drained={rule}\n" in script
+
+
+@pytest.mark.asyncio
+async def test_a_session_without_a_cloud_folder_is_not_asked_for_uploads() -> None:
+    from orchestrator.services import stateless_session_retirement as retirement_service
+
+    with patch.object(retirement_service, "_workspace_backend") as backend:
+        assert await retirement_service.workspace_uploads_are_done(
+            _unacknowledged_retiring_thread(permanent=False),
+            terminal_token=8,
+            cloud_mount_cfg=None,
+        )
+    backend.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ("no_answer", "no_endpoint"))
+async def test_a_workspace_that_cannot_be_asked_has_uploads_pending(failure) -> None:
+    from orchestrator.services import stateless_session_retirement as retirement_service
+
+    thread = _unacknowledged_retiring_thread(permanent=False)
+    if failure == "no_endpoint":
+        thread["metadata"]["workspace_container"]["pod_ip"] = None
+    backend = MagicMock()
+    backend.resolve_home_path.side_effect = OSError("no route")
+    with patch.object(retirement_service, "_workspace_backend", return_value=backend):
+        assert not await retirement_service.workspace_uploads_are_done(
+            thread,
+            terminal_token=8,
+            cloud_mount_cfg={"driver": "rclone", "mounts": []},
+        )
+
+
+def test_the_question_for_uploads_does_not_take_the_shells_token() -> None:
+    """The terminal scripts adopt the release's token in the workspace; a
+    release that is given back must not have."""
+    from orchestrator.services import stateless_session_retirement as retirement_service
+
+    authority = retirement_service.resolve_shell_retirement_authority(
+        _unacknowledged_retiring_thread(permanent=False), terminal_token=8
+    )
+    with patch.object(retirement_service, "RemoteBackend") as backend:
+        retirement_service._workspace_backend(authority)
+        backend.return_value.set_shell_owner_token.assert_not_called()
+        retirement_service._build_terminal_backend(authority)
+        backend.return_value.set_shell_owner_token.assert_called_once_with(8)

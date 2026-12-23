@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import shlex
 from dataclasses import dataclass
 from typing import Any
@@ -36,8 +37,13 @@ from shared.runtime.core.managed_repository import (
 )
 
 
+logger = logging.getLogger(__name__)
+
 SHELL_RETIREMENT_ACK_KEY = "_stateless_shell_retirement_ack"
 RESIDENT_RETIREMENT_ACK_KEY = "_stateless_resident_retirement_ack"
+#: How long an idle release waits for a Pod's sidecars to say that nothing is
+#: left to upload. Idle ones answer within two or three seconds.
+UPLOAD_QUESTION_SECONDS = 10.0
 
 
 class ShellRetirementUnavailable(RuntimeError):
@@ -227,8 +233,10 @@ def shell_retirement_ack_matches(
         return False
 
 
-def _build_terminal_backend(authority: ShellRetirementAuthority) -> RemoteBackend:
-    backend = RemoteBackend(
+def _workspace_backend(authority: ShellRetirementAuthority) -> RemoteBackend:
+    """The attested workspace, without a claim on its shell's record."""
+
+    return RemoteBackend(
         host=authority.host,
         port=authority.port,
         username="agent-host",
@@ -239,6 +247,10 @@ def _build_terminal_backend(authority: ShellRetirementAuthority) -> RemoteBacken
         runtime_incarnation=authority.runtime_incarnation,
         expected_host_key_fingerprint=authority.host_key_fingerprint,
     )
+
+
+def _build_terminal_backend(authority: ShellRetirementAuthority) -> RemoteBackend:
+    backend = _workspace_backend(authority)
     backend.set_shell_owner_token(authority.terminal_token)
     return backend
 
@@ -394,6 +406,58 @@ done
 {_browser_ide_zero_command()}
 echo '__SRW_TERMINAL_BROWSER_IDE_ZERO__'
 """
+
+
+async def workspace_uploads_are_done(
+    thread: dict[str, Any],
+    *,
+    terminal_token: int,
+    cloud_mount_cfg: dict[str, Any] | None,
+) -> bool:
+    """Whether no cloud folder of the attested workspace has files to upload.
+
+    An idle release asks before its point of no return. The question stops,
+    unmounts and removes nothing and leaves the shell's record alone, so a
+    release that is given back leaves the Session as it was; a Pod's sidecars
+    are asked for a flush, which their rclones do by themselves anyway. A
+    workspace that does not answer counts as not done. Without a cloud folder
+    nothing is asked."""
+
+    from shared.runtime.services.cloud_mount import RcloneMountManager
+    from shared.runtime.services.cloud_mount.sidecar import SidecarMountWatcher
+
+    if not cloud_mount_cfg:
+        return True
+    backend: Any = None
+    try:
+        backend = _workspace_backend(
+            resolve_shell_retirement_authority(thread, terminal_token=terminal_token)
+        )
+        options = dict(
+            thread_id=str(thread["id"]),
+            cloud_cfg=dict(cloud_mount_cfg),
+            workspace_backend=backend,
+            workspace_root="/home/agent-host/workspace",
+        )
+        if cloud_mount_cfg.get("delivery") == "sidecar":
+            done, _pending = await asyncio.to_thread(
+                SidecarMountWatcher(**options).request_drain, UPLOAD_QUESTION_SECONDS
+            )
+            return done
+        return await RcloneMountManager(**options).uploads_are_done()
+    except Exception as exc:
+        logger.info(
+            "Session %s could not be asked for its uploads: %s",
+            thread.get("id"),
+            type(exc).__name__,
+        )
+        return False
+    finally:
+        if backend is not None:
+            try:
+                await asyncio.to_thread(backend.retire)
+            except Exception:
+                pass
 
 
 async def retire_stateless_workspace_residents(
@@ -605,4 +669,5 @@ __all__ = [
     "retire_stateless_workspace_residents",
     "shell_retirement_ack_matches",
     "verify_stateless_workspace_residents_retired",
+    "workspace_uploads_are_done",
 ]

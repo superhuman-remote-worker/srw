@@ -539,15 +539,17 @@ async def reconcile_stateless_thread_retirement(
     Pod (never forced, never permanent) up to the point where its processes
     are stopped: Begin answers ``busy`` with a reason instead of raising; the
     preflight drives no creation or restore; before the resident stage the
-    release asks ``store_answers`` whether the snapshot store answers and
+    release asks ``store_answers`` whether the snapshot store answers,
     ``pod_attests`` whether the Pod is the exact live one the marker names,
-    and goes on only through
+    and the Pod whether its cloud folders have files left to upload, and goes
+    on only through
     :meth:`~orchestrator.database.postgres.PostgresDB.mark_stateless_thread_idle_release_process_stage`
-    (a no from either cancels the release, which leaves the Session as it
-    was; a refused cancel ends the pass without the mark). A retry past the
-    mark asks neither. After the shell stage it returns ``quiesced`` with the marker's
-    token, Pod UID and host key; the caller captures, verifies, settles and
-    finishes. The release block and End's finish never run for it.
+    (a no from any of them cancels the release, which leaves the Session as
+    it was; a refused cancel ends the pass without the mark). A retry past
+    the mark asks none of them. After the shell stage it returns ``quiesced``
+    with the marker's token, Pod UID and host key; the caller captures,
+    verifies, settles and finishes. The release block and End's finish never
+    run for it.
 
     Only a soft End a person asked for ends a woken Session whose restore
     Pod the cluster refused through that refusal, keeping its snapshot. A
@@ -581,6 +583,7 @@ async def reconcile_stateless_thread_retirement(
         retire_stateless_session_shell,
         retire_stateless_workspace_residents,
         verify_stateless_workspace_residents_retired,
+        workspace_uploads_are_done,
     )
     from shared.runtime.services.cloud_mount import RcloneUploadsPending
     from shared.session_retirement import (
@@ -1233,15 +1236,29 @@ async def reconcile_stateless_thread_retirement(
         ):
             return {"state": "cancelled", "reason": idle_release_stop_reason(current)}
         if pending.get("process_stage_started") is not True:
-            # Before the mark: the snapshot store must answer, and the Pod
-            # must be the exact live one the marker names. Otherwise the
-            # release gives itself back; a refused cancel (End or Delete took
-            # the release over) ends the pass too. Neither reaches the mark.
+            # Before the mark: the snapshot store must answer, the Pod must be
+            # the exact live one the marker names, and its cloud folders must
+            # have uploaded their files. Otherwise the release gives itself
+            # back; a refused cancel (End or Delete took the release over)
+            # ends the pass too. Neither reaches the mark.
             give_back = None
             if not await store_answers():
                 give_back = "store_unreachable"
             elif not await pod_attests():
                 give_back = "pod_not_live"
+            elif not await workspace_uploads_are_done(
+                current,
+                terminal_token=terminal_token,
+                cloud_mount_cfg=await _build_agent_cloud_mount(
+                    current,
+                    mount_rows=await postgres_db.list_thread_mounts(thread_id),
+                    metadata=thread_metadata_object(current),
+                    terminal_retirement_token=terminal_token,
+                ),
+            ):
+                # A write may still follow this answer: the strict check of
+                # the resident stage stays.
+                give_back = "uploads_pending"
             if give_back is not None:
                 if await postgres_db.cancel_stateless_thread_idle_release(
                     thread_id, terminal_token=terminal_token, reason=give_back
