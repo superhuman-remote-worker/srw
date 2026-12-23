@@ -13,6 +13,7 @@ Key Features:
 """
 
 import asyncio
+import functools
 from copy import deepcopy
 import hashlib
 import json
@@ -5550,8 +5551,10 @@ class UniversalAgent:
                 return inline
             return self._resolved_instructions_md
 
+        # Rendered once: a virtual file is read, and listed, many times a job.
+        @functools.cache
         def _rendered_template():
-            authored = authored_instructions(self.config)
+            authored = authored_instructions(self.config, loaded_tool_names)
             if authored is not None:
                 return authored
             content = load_instructions(self.config, model=self.config.llm.model)

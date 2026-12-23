@@ -91,17 +91,30 @@ class TestExpertInstructions:
     rebuilds its config from it and serves instructions.md.
     """
 
-    TOOLS = ["read_file", "write_file", "next_phase_todos", "todo_complete"]
+    PHASE_TOOLS = ["next_phase_todos", "todo_complete"]
+    TEMPLATED = ["bughunter", "curator", "designer", "developer", "engineer"]
 
-    def _served(self, tmp_path, **resolve):
+    def _workspace(self, tmp_path, *, phases=True, **resolve):
         from orchestrator.services.config_resolver import resolve_config
         from shared.runtime.core.loader import load_config_from_resolved
 
+        resolve.setdefault("request_override", {"phases": phases})
         config = load_config_from_resolved(resolve_config(**resolve))
         ws = WorkspaceManager(job_id="t", backend=FilesystemTestBackend(tmp_path))
         agent = _bare_agent(ws, config=config)
-        agent._deploy_instruction_files(self.TOOLS)
-        return ws.read_file("instructions.md")
+        tools = ["read_file", "write_file", *(self.PHASE_TOOLS if phases else [])]
+        agent._deploy_instruction_files(tools)
+        return ws
+
+    def _served(self, tmp_path, **resolve):
+        return self._workspace(tmp_path, **resolve).read_file("instructions.md")
+
+    @staticmethod
+    def _bundled(expert):
+        from shared.runtime.core.loader import get_project_root
+
+        path = get_project_root() / f"config/experts/{expert}/instructions.md"
+        return path.read_text(encoding="utf-8")
 
     @staticmethod
     def _row(text, **extra):
@@ -113,17 +126,21 @@ class TestExpertInstructions:
         }
 
     @pytest.mark.parametrize("phases", [True, False])
-    def test_stored_instructions_are_served_verbatim(self, tmp_path, phases):
-        # A person's text is no template: braces stay as written, and a block
-        # that would not even parse must not stop the job.
-        text = 'Write {"id": {{ 7 * 7 }}} and {% if has_shell %} {# keep #} {%'
-
+    @pytest.mark.parametrize(
+        "text",
+        [
+            'Write {"id": {{ 7 * 7 }}} and {# keep #} as typed.',
+            # Someone else's template language, quoted in a person's own text.
+            "Write loops as {% for host in hosts %}{{ host }}{% endfor %}.",
+        ],
+    )
+    def test_stored_instructions_are_served_verbatim(self, tmp_path, phases, text):
         served = self._served(
             tmp_path,
+            phases=phases,
             base_config_name="worker_base",
             expert_row=self._row(text),
             expert_type="worker",
-            request_override={"phases": phases},
         )
 
         assert served == text
@@ -138,25 +155,112 @@ class TestExpertInstructions:
 
         assert served == "MY OWN METHOD"
 
-    def test_unedited_copy_of_a_bundled_expert_reads_like_the_original(self, tmp_path):
-        """A copy carries the bundled file's text, whose template blocks are
-        the framework's: they are resolved, as for the bundled expert."""
-        from shared.runtime.core.loader import get_project_root
-
-        source = get_project_root() / "config/experts/developer/instructions.md"
-        text = source.read_text(encoding="utf-8")
+    @pytest.mark.parametrize("phases", [True, False])
+    @pytest.mark.parametrize("expert", TEMPLATED)
+    @pytest.mark.parametrize("added", ["", "Always answer in {braces}.\n"])
+    def test_a_copy_of_a_bundled_expert_reads_like_the_original(
+        self, tmp_path, expert, phases, added
+    ):
+        """A copy stores the bundled file with its template blocks. They are
+        resolved as for the bundled expert, also once a line was added."""
+        text = self._bundled(expert)
         assert "{%" in text
 
         copy = self._served(
             tmp_path / "copy",
+            phases=phases,
             base_config_name="worker_base",
-            expert_row=self._row(text, harness_asset_name="developer"),
+            expert_row=self._row(text + added, harness_asset_name=expert),
             expert_type="worker",
         )
-        original = self._served(tmp_path / "original", base_config_name="developer")
+        original = self._served(
+            tmp_path / "original", phases=phases, base_config_name=expert
+        )
 
-        assert copy == original
+        assert copy == original + added
         assert "{%" not in copy
+
+    @pytest.mark.parametrize("asset", ["developer", None])
+    def test_a_copy_older_than_the_bundled_file_keeps_its_own_text(
+        self, tmp_path, asset
+    ):
+        """Without an asset (a copy from before copies named theirs) the text
+        on disk is the framework's default."""
+        phased = "{% if has_tool('next_phase_todos') %}PHASED{% else %}PLAIN{% endif %}"
+        text = f"# An older method\n\n{phased}\n"
+
+        served = {
+            phases: self._served(
+                tmp_path / str(phases),
+                phases=phases,
+                base_config_name="worker_base",
+                expert_row=self._row(text, harness_asset_name=asset),
+                expert_type="worker",
+            )
+            for phases in (True, False)
+        }
+
+        assert served == {
+            True: "# An older method\n\nPHASED\n",
+            False: "# An older method\n\nPLAIN\n",
+        }
+
+    @pytest.mark.parametrize("asset", ["developer", None])
+    def test_custom_instructions_of_a_new_job_read_like_the_expert(
+        self, tmp_path, asset
+    ):
+        """New Job prefills the bundled text and sends the edit as an inline
+        expert."""
+        from orchestrator.schemas.inline_expert import InlineExpertSelection
+        from orchestrator.services.inline_expert import admit_inline_expert
+
+        config = {"prompts": {"instructions": self._bundled("developer") + "\nMINE\n"}}
+        if asset:
+            config["asset_name"] = asset
+        selection = InlineExpertSelection.model_validate(
+            {"inline": {"runtime": {"adapter": "srw/v1", "config": config}}}
+        )
+        row = admit_inline_expert(selection.inline, role="worker", trusted_image="img")
+
+        served = self._served(
+            tmp_path / "inline",
+            phases=False,
+            base_config_name="worker_base",
+            expert_row=row,
+            expert_type="worker",
+        )
+
+        original = self._served(
+            tmp_path / "original", phases=False, base_config_name="developer"
+        )
+        assert served == original + "\nMINE\n"
+
+    @pytest.mark.parametrize(
+        "broken",
+        [
+            "{% if has_shell %}no end",
+            "{{ has_tool.__code__.co_consts }}{% if has_shell %}x{% endif %}",
+        ],
+    )
+    def test_a_broken_template_is_served_as_stored(self, tmp_path, caplog, broken):
+        text = self._bundled("developer") + broken
+
+        with caplog.at_level("WARNING"):
+            ws = self._workspace(
+                tmp_path,
+                base_config_name="worker_base",
+                expert_row=self._row(text, harness_asset_name="developer"),
+                expert_type="worker",
+            )
+            assert ws.read_file("instructions.md") == text
+            assert ws.read_file("instructions.md") == text
+
+        warnings = [
+            r
+            for r in caplog.records
+            if "stored instructions as stored" in r.getMessage()
+        ]
+        assert [r.levelname for r in warnings] == ["WARNING"]
 
     def test_blank_stored_instructions_keep_the_default(self, tmp_path):
         served = self._served(

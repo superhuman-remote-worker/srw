@@ -7343,30 +7343,46 @@ def get_subagent_system_prompt(
     return with_current_date(rendered)
 
 
-def authored_instructions(config: AgentConfig) -> Optional[str]:
-    """The instructions text of an expert stored as a row, or None.
+# A condition of the bundled instruction files. All their template blocks test
+# the job's tools, so it tells a copy of one from a text of the person's own
+# that quotes some other template language.
+_BUNDLED_INSTRUCTION_BLOCK = re.compile(r"\{%[^%]*\bhas_(?:tool|shell)\b")
 
-    The resolver puts it with the expert's other prompts and names it in
+
+def authored_instructions(config: AgentConfig, tool_names: List[str]) -> Optional[str]:
+    """The instructions of an expert stored as a row, or None without any.
+
+    The resolver puts the text with the expert's other prompts and names it in
     ``_db_prompt_keys``; ``_resolved_instructions`` holds the text from disk.
-    It is user text: serve it verbatim, never through the template renderer.
-    An unedited copy of a bundled expert carries that expert's own file, which
-    is a framework template, so it does not count as authored.
+    It is served verbatim, with one exception: a copy of a bundled expert
+    stores that expert's template, so its blocks are resolved like the
+    original's (sandboxed and bounded, and the template sees only the tool
+    names). One that cannot be rendered is served as stored.
     """
     if "instructions" not in (config.extra.get("_db_prompt_keys") or ()):
         return None
     text = (config.extra.get("_resolved_prompts") or {}).get("instructions") or ""
-    from_disk = (config.extra.get("_resolved_instructions") or {}).get("instructions")
-    if not text.strip() or text == from_disk:
+    if not text.strip():
         return None
-    return text
+    from_disk = (config.extra.get("_resolved_instructions") or {}).get("instructions")
+    if "{%" not in (from_disk or "") or not _BUNDLED_INSTRUCTION_BLOCK.search(text):
+        return text
+    origin = f"expert {getattr(config, 'agent_id', '?')!r} stored instructions"
+    try:
+        return render_instruction_content(text, tool_names, origin=origin)
+    except Exception as exc:
+        logger.warning(
+            "Serving the %s as stored, template blocks included: %s", origin, exc
+        )
+        return text
 
 
 def load_instructions(config: AgentConfig, model: str = "") -> str:
     """Load the instructions template for the agent.
 
     Uses InstructionMatrixResolver for model-aware instruction resolution.
-    The text of an expert stored as a row is no template and is not returned
-    here; see ``authored_instructions``.
+    The text of an expert stored as a row is not returned here; see
+    ``authored_instructions``.
 
     Args:
         config: Agent configuration
