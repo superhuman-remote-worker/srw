@@ -3287,6 +3287,7 @@
           }
         },
         "imagePullTimeoutSeconds": {"type": "integer", "minimum": 60, "maximum": 3600},
+        "startRetries": {"type": "integer", "minimum": 0},
         "networkPolicy": {
           "type": "object",
           "properties": {

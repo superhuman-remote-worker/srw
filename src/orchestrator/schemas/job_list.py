@@ -73,6 +73,22 @@ class WorkspaceCreationView(BaseModel):
     exit_code: int | None = Field(
         description="Workspace container exit code; set only for readiness/attention/container_exited."
     )
+    automatic_retries: int = Field(
+        default=0,
+        description=(
+            "How often SRW has already started this workspace again by itself "
+            "because it ran out of time (pull_deadline, readiness_deadline, "
+            "ssh_deadline). Counted per start of the job."
+        ),
+    )
+    automatic_retries_left: int = Field(
+        default=0,
+        description=(
+            "How often it still will. 0 with state attention means the job "
+            "waits for a person: resume it (after one of the three "
+            "deadlines) or cancel it."
+        ),
+    )
 
 
 class PublicJobListItem(BaseModel):

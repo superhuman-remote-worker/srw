@@ -1185,6 +1185,9 @@ func (a *App) describeJob(ctx context.Context, typed string) error {
 	if tier := text(job, "network_tier"); tier != "" {
 		fmt.Fprintf(table, "Network:\t%s\n", networkLine(tier, text(job, "network_tier_source")))
 	}
+	if creation, ok := job["workspace_creation"].(map[string]any); ok {
+		fmt.Fprintf(table, "Workspace:\t%s\n", workspaceStartLine(creation, id))
+	}
 	expert, project := text(job, "expert_display_name"), text(job, "project_id")
 	if listed := a.jobListRow(ctx, client, id); listed != nil {
 		if expert == "" {
@@ -1239,6 +1242,34 @@ func (a *App) describeJob(ctx context.Context, typed string) error {
 		}
 	}
 	return nil
+}
+
+// startTimeouts are the reasons of a workspace start that ran out of time.
+// The server replaces such a workspace by itself for a while; after that a
+// resume does. A new start does not help against any other reason.
+var startTimeouts = map[string]string{
+	"pull_deadline":      "its image was not pulled in time",
+	"readiness_deadline": "it was not ready in time",
+	"ssh_deadline":       "its SSH check was not finished in time",
+}
+
+// workspaceStartLine says where the start of a job's workspace is (the
+// server's workspace_creation), and who has to act when it stopped.
+func workspaceStartLine(creation map[string]any, id string) string {
+	state, _ := creation["state"].(string)
+	reason, _ := creation["reason_code"].(string)
+	if state != "attention" {
+		return dash(state) + " (" + dash(reason) + ")"
+	}
+	timeout, late := startTimeouts[reason]
+	if !late {
+		return "did not start (" + dash(reason) + "); a new start would fail the same way"
+	}
+	line := "did not start: " + timeout + " (" + reason + "); "
+	if left, _ := creation["automatic_retries_left"].(float64); left > 0 {
+		return line + "SRW starts it again by itself"
+	}
+	return line + "start it again with `srw resume job/" + id + "`"
 }
 
 // The Cockpit's names for the networks, and for where a job's network came

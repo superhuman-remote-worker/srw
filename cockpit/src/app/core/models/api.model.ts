@@ -2709,6 +2709,10 @@ export interface WorkspaceCreationView {
   readiness_deadline_at: string | null;
   /** The workspace container's exit code; set only for readiness/attention/container_exited. */
   exit_code: number | null;
+  /** Jobs only: how often SRW already started this workspace again by itself because it ran out of time. */
+  automatic_retries?: number;
+  /** Jobs only: how often it still will. 0 in `attention` means the job waits for a person. */
+  automatic_retries_left?: number;
 }
 
 /** A Session's in-place workspace upgrade (stateless lane; C1 and C2). */

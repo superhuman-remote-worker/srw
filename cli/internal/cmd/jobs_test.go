@@ -1093,6 +1093,45 @@ func TestDescribeJob(t *testing.T) {
 	}
 }
 
+// A job whose workspace does not start keeps the status created, so describe
+// says why, and whether somebody has to act.
+func TestDescribeJobSaysWhyItsWorkspaceDoesNotStart(t *testing.T) {
+	for _, test := range []struct {
+		creation any
+		line     string
+	}{
+		{nil, ""},
+		{map[string]any{"state": "starting", "reason_code": "scheduled", "automatic_retries_left": 2}, "starting (scheduled)"},
+		{map[string]any{"state": "attention", "reason_code": "ssh_deadline", "automatic_retries": 1, "automatic_retries_left": 1},
+			"did not start: its SSH check was not finished in time (ssh_deadline); SRW starts it again by itself"},
+		{map[string]any{"state": "attention", "reason_code": "ssh_deadline", "automatic_retries": 2, "automatic_retries_left": 0},
+			"start it again with `srw resume job/" + jobID + "`"},
+		// An older server does not count its retries: it makes none.
+		{map[string]any{"state": "attention", "reason_code": "readiness_deadline"}, "start it again with `srw resume job/" + jobID + "`"},
+		{map[string]any{"state": "attention", "reason_code": "invalid_image", "automatic_retries_left": 0},
+			"did not start (invalid_image); a new start would fail the same way"},
+	} {
+		h := newHarness(t)
+		h.login()
+		h.record("GET /api/jobs/"+jobID, 200, map[string]any{"id": jobID, "workspace_creation": test.creation})
+		h.record("GET "+jobRoute("/progress"), 200, map[string]any{"status": "created", "state": "waiting"})
+		h.record("GET "+jobRoute("/todos"), 404, map[string]any{"detail": "none"})
+		h.record("GET "+jobRoute("/frozen"), 404, map[string]any{"detail": "none"})
+		h.record("GET "+jobRoute("/completion-report"), 404, map[string]any{"detail": "none"})
+		out, errOut, code := h.run("", "describe", "job", jobID)
+		if code != 0 {
+			t.Fatal(errOut)
+		}
+		if test.line == "" {
+			if strings.Contains(out, "Workspace:") {
+				t.Errorf("a workspace line without a start:\n%s", out)
+			}
+			continue
+		}
+		want(t, out, "Workspace:", test.line)
+	}
+}
+
 func step(number int, kind string, done bool, extra map[string]any) map[string]any {
 	entry := map[string]any{"step_number": number, "step_type": kind, "timestamp": "2026-11-17T09:00:0" + string(rune('0'+number)) + "Z", "started_at": "x"}
 	if done {

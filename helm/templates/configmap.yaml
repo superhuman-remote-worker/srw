@@ -890,6 +890,8 @@ data:
   WORKSPACE_STARTUP_GATE: {{ include "srw.workspaceStartupGateJson" . | quote }}
   WORKSPACE_CUSTOM_IMAGES_PRIVILEGED: {{ ternary "true" "false" .Values.workspace.customImages.privileged | quote }}
   WORKSPACE_IMAGE_PULL_TIMEOUT_SECONDS: {{ .Values.workspace.imagePullTimeoutSeconds | int | quote }}
+  # New starts of a Job's workspace that ran out of time; 0 waits for a person.
+  WORKSPACE_START_RETRIES: {{ .Values.workspace.startRetries | int | quote }}
   # A memory-killed Job's next Resume doubles its memory limit once, up to this.
   # Empty switches it off.
   WORKSPACE_MEMORY_GROW_MAX: {{ .Values.workspace.memoryGrowth.max | default "" | quote }}

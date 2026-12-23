@@ -1585,7 +1585,10 @@ matches the chart's `appVersion`, which exists only for released charts.
 startup receipts for Jobs and stateless Sessions. Scheduling waits do not spend
 readiness, image-pull or SSH budgets. The exact Pod's scheduling transition starts
 immutable budgets; authenticated Ready settles the receipt. An expired budget
-leaves an attention state with normal Cancel/End controls. A Job whose workspace
+leaves an attention state with normal Cancel/End controls. A Job's workspace
+that ran out of time is replaced on the same volume without a person, at most
+`workspace.startRetries` times (default `2`) per start of the Job; after that
+the Job waits in attention for a Resume or a Cancel. A Job whose workspace
 container exits on its own before its first Ready gets that attention at once,
 with the exit code (`container_exited`); a container the cluster stopped
 (for example `OOMKilled`, an evicted Pod or `ContainerStatusUnknown`) still waits for the budget. A Job's execution

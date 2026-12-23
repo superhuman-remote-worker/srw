@@ -55,6 +55,7 @@ from orchestrator.services.workspace_lifecycle import (
     SessionWorkspaceObservationYielded,
     WorkspaceOwner,
 )
+from orchestrator.services.workspace_start_retry import retry_timed_out_job_starts
 from orchestrator.services.workspace_suspension import (
     WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY,
 )
@@ -535,6 +536,22 @@ class WorkspaceInstanceManager:
             if result.state is WakeState.WAKING:
                 continued += 1
         return continued
+
+    async def retry_timed_out_starts(self) -> int:
+        """Start again the job workspaces that ran out of time starting.
+
+        Called once per tick, before :meth:`reap_orphans`, whose sweep
+        finishes a retirement this call only admitted. See
+        :mod:`orchestrator.services.workspace_start_retry`.
+        """
+
+        if self._db is None or not self._provisioner_ready():
+            return 0
+        return await retry_timed_out_job_starts(
+            store=self._db,
+            provisioner=self._provisioner,
+            completion_commands_enabled=self._completion_commands_enabled,
+        )
 
     def _idle_release_owns(self, inst: Instance) -> bool:
         """Whether the container idle release, not the reaper, decides this Pod.

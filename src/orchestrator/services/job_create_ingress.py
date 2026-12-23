@@ -78,6 +78,8 @@ _SERVER_OWNED_RAW_CREATE_CONTEXT_KEYS = (
         # it; a seeded one would park a job (or an agent's child) forever.
         OPERATOR_PAUSE_HOLD_CONTEXT_KEY,
         LAST_OPERATOR_PAUSE_HOLD_CONTEXT_KEY,
+        # The count of automatic new starts; only the retry itself writes it.
+        "_workspace_start_retry",
         # Only a person's approval of the stop it names writes it.
         PHASE_APPROVAL_KEY,
         # The main cloud's checkout and outbox are decided by admission from
@@ -173,6 +175,7 @@ PUBLIC_JOB_CONTEXT_RESERVED_KEYS = {
     "workspace_container",
     OPERATOR_PAUSE_HOLD_CONTEXT_KEY,
     LAST_OPERATOR_PAUSE_HOLD_CONTEXT_KEY,
+    "_workspace_start_retry",
     PHASE_APPROVAL_KEY,
 }
 

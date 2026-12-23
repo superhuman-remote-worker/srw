@@ -3710,6 +3710,13 @@ workspace:
   # to this budget. orchestrator.containerStartupStageAuthority.enabled frees
   # the slot after one observation.
   imagePullTimeoutSeconds: 600
+  # -- How often a Job's workspace that ran out of time while starting (its
+  # image pull, its readiness or the SSH check) is started again without a
+  # person, on the same storage. Counted per start of the Job; after that the
+  # Job waits until someone resumes or cancels it. 0 waits for a person at
+  # once. Needs orchestrator.containerStartupStageAuthority.enabled, which
+  # records these deadlines.
+  startRetries: 2
   # -- Access mode for the shared workspace PVC. Production uses
   # ReadWriteMany (Longhorn). Single-node clusters with RWO-only storage
   # (k3s local-path) can override to "ReadWriteOnce".

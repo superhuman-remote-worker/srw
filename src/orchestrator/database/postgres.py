@@ -122,6 +122,13 @@ from orchestrator.database.job_end_snapshot_hold import (
     JobEndCleanupHoldWrite,
     job_end_snapshot_hold_sql,
 )
+from orchestrator.database.workspace_start_retry import (
+    WORKSPACE_START_RETRY_KEY,
+    retry_names_start,
+    start_retries_used,
+    with_start_retries,
+    workspace_start_retry_limit,
+)
 from orchestrator.database import checkpoint_prune_steps
 from orchestrator.database.checkpoint_prune_steps import (
     CheckpointPrunePacer,
@@ -20393,7 +20400,8 @@ class PostgresDB:
             "r.cancel_requested_at,r.startup_protocol_version,r.startup_stage,"
             "r.startup_state,r.startup_reason_code,r.scheduled_at,"
             "r.ready_budget_seconds,r.pull_budget_seconds,r.ssh_budget_seconds,"
-            "r.startup_exit_code,"
+            "r.startup_exit_code,r.id AS reservation_id,"
+            f"j.{owner_json}->'{WORKSPACE_START_RETRY_KEY}' AS start_retry,"
             f"j.{owner_json} #>> '{{workspace_container,status}}' AS workspace_status "
             f"FROM {owner_table} j JOIN "
             "managed_repository_workspace_creation_reservations r "
@@ -20419,10 +20427,19 @@ class PostgresDB:
         async with self.acquire() as conn:
             rows = await conn.fetch(query, ids, owner_kind)
         views: dict[UUID, WorkspaceCreationView] = {}
+        retry_limit = workspace_start_retry_limit()
         for row in rows:
             view = public_workspace_creation_view(row)
-            if view is not None:
-                views[row["owner_id"]] = view
+            if view is None:
+                continue
+            if owner_kind == "job":
+                view = with_start_retries(
+                    view,
+                    _json_object_or_empty(row["start_retry"]),
+                    reservation_id=row["reservation_id"],
+                    limit=retry_limit,
+                )
+            views[row["owner_id"]] = view
         return views
 
     async def container_workspace_network_checks(
@@ -27438,6 +27455,8 @@ class PostgresDB:
                     workspace["host"] = host
                 workspace.pop("error", None)
                 context["workspace_container"] = workspace
+                # This start worked: the next one has its automatic retries.
+                context.pop(WORKSPACE_START_RETRY_KEY, None)
                 context["_workspace_binding"] = {
                     "generation": str(uuid4()),
                     "kind": "remote",
@@ -39915,6 +39934,7 @@ class PostgresDB:
         lift_operator_pause_hold: str | None = None,
         retirable_attention_reasons: frozenset[str] = frozenset(),
         completion_commands_enabled: bool = False,
+        automatic_retry_limit: int | None = None,
     ) -> dict[str, Any] | None:
         """Join a Resume to the paused or created Job's workspace creation
         still in flight.
@@ -39937,7 +39957,16 @@ class PostgresDB:
         - ``start_failed``: attention for any other reason; nothing written;
         - ``not_started``: a created Job was given feedback; nothing written;
         - ``conflict``: a newer hold, a worker hold or a completion control
-          claim owns the Job; nothing written.
+          claim owns the Job; nothing written;
+        - ``retries_used``: only with ``automatic_retry_limit``; nothing
+          written.
+
+        ``automatic_retry_limit`` marks the call as SRW's own, not a
+        person's: a ``retire`` is counted in ``_workspace_start_retry`` in
+        this transaction, at most that often per start of the job. A start
+        already counted (another replica, or a pass that died before it
+        retired the Pod) answers ``retire`` again without a second count. A
+        person's ``retire`` removes the count.
         """
 
         try:
@@ -40030,6 +40059,21 @@ class PostgresDB:
                 if feedback and owner["status"] == "created":
                     return {**result, "outcome": "not_started"}
                 merge: dict[str, Any] = {}
+                drop_start_retry = False
+                if outcome == "retire":
+                    record = context.get(WORKSPACE_START_RETRY_KEY)
+                    if automatic_retry_limit is None:
+                        drop_start_retry = record is not None
+                    elif not retry_names_start(record, receipt["id"]):
+                        used = start_retries_used(record)
+                        if used >= automatic_retry_limit:
+                            return {**result, "outcome": "retries_used"}
+                        merge[WORKSPACE_START_RETRY_KEY] = {
+                            "count": used + 1,
+                            "reservation_id": str(receipt["id"]),
+                            "reason_code": receipt["startup_reason_code"],
+                            "at": datetime.now(timezone.utc).isoformat(),
+                        }
                 queued = context.get("queued_feedback")
                 if feedback:
                     if isinstance(queued, str) and queued:
@@ -40040,12 +40084,14 @@ class PostgresDB:
                         merge["queued_feedback"] = feedback
                         merge["queued_feedback_reason"] = feedback_reason
                         merge["queued_feedback_delivery_id"] = str(uuid4())
-                if merge or hold is not None:
+                if merge or hold is not None or drop_start_retry:
                     base = (
                         operator_pause_hold_lift_sql("context")
                         if hold is not None
                         else "COALESCE(context, '{}'::jsonb)"
                     )
+                    if drop_start_retry:
+                        base = f"(({base}) - '{WORKSPACE_START_RETRY_KEY}')"
                     updated = await conn.fetchval(
                         "UPDATE jobs SET context = "
                         f"{base}{phase_approval_drop_sql(merge)} || $2::jsonb, "
@@ -43817,6 +43863,48 @@ class PostgresDB:
             else after,
             "exhausted": len(rows) < bounded_limit,
         }
+
+    async def list_timed_out_job_creations(
+        self, *, reasons: Sequence[str], retry_limit: int, limit: int = 5
+    ) -> list[dict[str, Any]]:
+        """Jobs whose workspace start ran out of time and may start again by
+        itself, oldest first.
+
+        Each row is a hint: :meth:`join_resume_to_job_workspace_creation`
+        checks the job again under its lock and counts the retry.
+        """
+
+        rows = await self.fetch(
+            "SELECT r.owner_id AS job_id, r.id AS reservation_id, "
+            "r.startup_reason_code AS reason_code "
+            "FROM managed_repository_workspace_creation_reservations r "
+            "JOIN jobs j ON j.id=r.owner_id "
+            "WHERE r.owner_kind='job' AND r.scope='workspace_container' "
+            "AND r.operation_kind='create' AND r.phase='runtime_bound' "
+            "AND r.startup_protocol_version=1 AND r.settled_at IS NULL "
+            "AND r.cancel_requested_at IS NULL "
+            "AND r.runtime_incarnation IS NOT NULL "
+            "AND r.startup_state='attention' "
+            "AND r.startup_reason_code=ANY($1::text[]) "
+            "AND j.status IN ('created','paused') "
+            "AND NOT (j.context ? '_worker_execution_hold') "
+            f"AND NOT (j.context ? '{OPERATOR_PAUSE_HOLD_CONTEXT_KEY}') "
+            "AND j.context->'workspace_container'->>'_creation_reservation_id'"
+            "=r.id::text "
+            "AND NOT EXISTS (SELECT 1 FROM managed_repository_workspace_cleanup_intents c "
+            "WHERE c.owner_kind='job' AND c.owner_id=j.id "
+            "AND c.scope='workspace_container' AND c.settled_at IS NULL) "
+            f"AND (j.context->'{WORKSPACE_START_RETRY_KEY}'->>'reservation_id'"
+            "=r.id::text OR CASE WHEN "
+            f"jsonb_typeof(j.context->'{WORKSPACE_START_RETRY_KEY}'->'count')"
+            f"='number' THEN (j.context->'{WORKSPACE_START_RETRY_KEY}'->>'count')"
+            "::numeric ELSE 0 END<$2::int) "
+            "ORDER BY r.created_at, r.id LIMIT $3",
+            list(reasons),
+            int(retry_limit),
+            max(1, min(int(limit), 64)),
+        )
+        return [dict(row) for row in rows]
 
     async def list_unobserved_job_creation_receipts(self, *, limit=16):
         """Open v1 Job receipts whose lease ran out: nothing has observed them.

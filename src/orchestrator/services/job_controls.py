@@ -28,6 +28,9 @@ from orchestrator.schemas.job_controls import (
     SudoRuleCreateRequest,
     WorkspaceRecoveryRetryRequest,
 )
+from orchestrator.database.workspace_start_retry import (
+    RETIRABLE_STARTUP_ATTENTION_REASONS,
+)
 from orchestrator.services import connector_credential_leases
 from orchestrator.services.grant_enforcement import GrantDenied
 from orchestrator.services.job_end_teardown import start_job_end_teardown
@@ -72,6 +75,9 @@ from shared.phase_boundary_approval import (
 )
 from shared.pinned_job_delivery import stamp_pinned_resume_input_ids
 from shared.container_recovery import CONTAINER_CREATING_STATUSES
+from orchestrator.services.workspace_start_retry import (
+    retire_unstarted_job_workspace,
+)
 from orchestrator.services.vm_workspace_recovery_store import (
     acquire_vm_cleanup_permit,
     vm_cleanup_kwargs,
@@ -150,14 +156,6 @@ class _WorkspaceWakeQueue:
     queued: bool
     message: str
 
-
-#: Startup attention reasons a Resume may retire and recreate (owner decision
-#: D-B, 2026-11-08): the frozen window ran out, which a new Pod can fix. The
-#: deterministic reasons (invalid image or configuration, an exited process)
-#: would fail the same way again.
-RETIRABLE_STARTUP_ATTENTION_REASONS = frozenset(
-    {"ssh_deadline", "readiness_deadline", "pull_deadline"}
-)
 
 #: Check violations the workspace authority trigger raises when a write races
 #: a runtime change. A request that loses that race gets a 409, never the
@@ -1203,8 +1201,6 @@ class JobControlOperations:
     async def _retire_unstarted_workspace(self, job_id: str, runtime: str) -> None:
         """Retire exactly the runtime whose startup ran out; keep its PVC."""
 
-        from orchestrator.services.workspace_lifecycle import WorkspaceOwner
-
         provisioner = self.dependencies.container_provisioner
         if provisioner is None:
             raise HTTPException(
@@ -1214,15 +1210,9 @@ class JobControlOperations:
                     "message": "This deployment cannot replace the workspace.",
                 },
             )
-        owner = WorkspaceOwner.job(job_id)
-        intent = await provisioner.prepare_workspace_cleanup_intent(
-            owner,
-            expected_runtime_incarnation=runtime,
-            target_disposition="deleted",
-            reclaim_shared_resources=False,
-            admission_source="explicit",
-        )
-        if not isinstance(intent, dict):
+        if not await retire_unstarted_job_workspace(
+            provisioner, job_id, runtime, log=self.dependencies.logger
+        ):
             raise HTTPException(
                 status_code=409,
                 detail={
@@ -1232,26 +1222,6 @@ class JobControlOperations:
                         "yet. Try Resume again in a minute."
                     ),
                 },
-            )
-        try:
-            async with asyncio.timeout(20):
-                await provisioner.reconcile_workspace_cleanup_intent(
-                    owner,
-                    expected_runtime_incarnation=runtime,
-                    intent_generation=int(intent["intent_generation"]),
-                )
-        except TimeoutError:
-            # The committed intent is finished by the cleanup sweep.
-            self.dependencies.logger.info(
-                "Retirement of job %s runtime %s continues in the background",
-                job_id,
-                runtime,
-            )
-        except Exception:
-            self.dependencies.logger.exception(
-                "Retirement of job %s runtime %s will be retried by the sweep",
-                job_id,
-                runtime,
             )
 
     async def _resume_job_internal(

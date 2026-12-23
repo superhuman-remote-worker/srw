@@ -204,6 +204,31 @@ on, a container workspace reports `{"state": …, "since": …, "reason_code": �
 The job keeps its own status in each of these states: a job in
 `pending_review` whose workspace is asleep is still in `pending_review`.
 
+`GET /api/jobs/{id}` and the job list also carry `workspace_creation`, the
+start of the job's container workspace. It is `null` when no start is under
+way. A job whose workspace does not start keeps its status (`created`, or
+`paused` after a resume), so a client that waits for a job should read this
+field too:
+
+| Field | Means |
+|---|---|
+| `stage` | `scheduling` (the cluster looks for a node) or `readiness` (the pod has a node). |
+| `state` | `observing`, `waiting_capacity`, `starting`, or `attention` (the start stopped). |
+| `reason_code` | Why. With `attention`: `pull_deadline`, `readiness_deadline` or `ssh_deadline` (the workspace ran out of time), `invalid_image`, `invalid_configuration`, `container_exited`, `network_policy_unenforced` or `network_gate_unreachable`. |
+| `readiness_deadline_at` | Until when the pod must be ready, or `null` before it has a node. |
+| `exit_code` | The container's exit code with `container_exited`, else `null`. |
+| `automatic_retries` | How often SRW has already started this workspace again by itself. |
+| `automatic_retries_left` | How often it still will. |
+
+SRW replaces a workspace that ran out of time by itself, on the same storage,
+within about a minute and at most twice per start of the job
+([`workspace.startRetries`](../helm/README.md#container-startup-stage-rollout)).
+`attention` with `automatic_retries_left: 0` waits for you: after one of the
+three deadlines `POST /api/jobs/{id}/resume` starts the workspace again (and
+allows the automatic retries again); after any other reason a new start would
+fail the same way, so fix the cause or cancel the job. The `srw` CLI shows the
+same in `srw describe job`.
+
 `GET /api/jobs/{id}` and the job list also say where the job's workspace last
 came from. `workspace_restored_from` is `"snapshot"` when the workspace was
 brought back from its saved files, and `"git"` when it was rebuilt from the
