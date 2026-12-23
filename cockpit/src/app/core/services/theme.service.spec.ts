@@ -215,6 +215,34 @@ describe('ThemeService', () => {
       expect(service.resolved()).toBe('travertine');
     });
   });
+
+  describe('native controls', () => {
+    const rootScheme = () => document.documentElement.style.colorScheme;
+
+    afterEach(() => {
+      document.documentElement.style.colorScheme = '';
+    });
+
+    it('gives the page the colour scheme of the picked theme', () => {
+      const service = makeService();
+      service.setPreference('travertine');
+      TestBed.tick();
+      expect(rootScheme()).toBe('light');
+
+      service.setPreference('senate');
+      TestBed.tick();
+      expect(rootScheme()).toBe('dark');
+    });
+
+    it('follows the OS while the preference is system', () => {
+      makeService();
+      expect(rootScheme()).toBe('dark');
+      mql.fire(false);
+      TestBed.tick();
+      expect(rootScheme()).toBe('light');
+    });
+  });
+
   describe('accent axis', () => {
     it('defaults to tyrian and stamps accent-tyrian on body', () => {
       const service = makeService();

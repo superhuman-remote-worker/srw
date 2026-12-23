@@ -82,6 +82,7 @@
         }
         document.body.classList.remove('theme-travertine', 'theme-senate', 'theme-praetorian');
         document.body.classList.add('theme-' + resolved);
+        document.documentElement.style.colorScheme = resolved === 'senate' ? 'dark' : 'light';
         // Accent axis: tyrian is the default the bare theme class already
         // paints; only a stored alternative needs the extra class pre-paint.
         var accent = window.localStorage.getItem('cockpit:accent');
