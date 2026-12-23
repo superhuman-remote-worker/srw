@@ -437,7 +437,7 @@ get what **Only my data** shows. Sessions are always your own.
 | Query parameter | Meaning |
 |---|---|
 | `dots` | 1 to 200, default 13: the most units listed per project. The rest are counted in the project's `more`. |
-| `frames` | The most projects in the answer. With more than that, it holds the first `frames` − 1, so that a client can draw a last frame for the rest. Leave it out for every project. |
+| `frames` | The most projects in the answer. With more than that, it holds the first `frames` − 1 (at least one), so that a client can draw a last frame for the rest. Leave it out for every project. |
 | `project` | A project's ID, or `none` for work without a project: only that project. A project you cannot see, or one with nothing in it, gives an empty `centuries`. |
 
 The answer:

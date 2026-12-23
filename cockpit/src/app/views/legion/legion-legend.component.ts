@@ -28,7 +28,7 @@ let nextLegendId = 0;
   template: `
     <button type="button" class="legend-button"
             [attr.aria-label]="'legion.legend.button' | transloco"
-            [attr.aria-expanded]="open()" [attr.aria-controls]="cardId"
+            [attr.aria-expanded]="open()" [attr.aria-controls]="open() ? cardId : null"
             (click)="toggle()">
       <svg viewBox="0 0 16 16" aria-hidden="true">
         <circle cx="8" cy="8" r="6.5" class="legend-glyph-ring" />
