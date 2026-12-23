@@ -575,9 +575,10 @@ async def send_message_to_job(
     delivers into the worker's next LLM turn WITHOUT destroying its
     context (guidance lane, ~≤60s + one turn; strategy
     ``guidance_next_turn``) — only a job with no live run gets resumed
-    to deliver an urgent message. Non-urgent replies are injected at the
-    next tactical→strategic phase boundary. To force a full re-plan
-    instead, use resume_job_with_feedback (destructive).
+    to deliver an urgent message. Non-urgent replies are queued until the
+    worker's next break, a finished to-do or a few minutes at the latest.
+    To force a full re-plan instead, use resume_job_with_feedback
+    (destructive).
 
     Args:
         job_id: Job UUID

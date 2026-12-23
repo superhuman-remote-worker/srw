@@ -2000,7 +2000,7 @@
       "title": "Kommunikation",
       "desc": "Konfigurieren Sie, wie Agent-Nachrichten zugestellt werden und wann Benachrichtigungen unterdrückt werden.",
       "replyDelivery": "Antwort-Zustellung",
-      "deliveryNextStrategic": "Nächste strategische Phase (Standard)",
+      "deliveryNextStrategic": "Nach der aktuellen Aufgabe (Standard)",
       "deliveryImmediate": "Sofortige Unterbrechung",
       "deliveryLlmTriage": "LLM-Triage (automatisch entscheiden)",
       "channels": "Benachrichtigungskanäle",

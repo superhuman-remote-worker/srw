@@ -385,7 +385,7 @@ class TestUrgentReplyRoutesToGuidance:
                 om, JOB_ID, "officer", "for the next boundary", urgent=False
             )
 
-        assert strategy == "next_strategic_phase"
+        assert strategy == "queued_until_next_break"
         resume.assert_not_awaited()
         db.append_pending_guidance.assert_not_awaited()
         db.append_queued_reply.assert_awaited_once()

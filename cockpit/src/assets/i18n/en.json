@@ -2000,7 +2000,7 @@
       "title": "Communication",
       "desc": "Configure how agent messages are delivered and when to suppress notifications.",
       "replyDelivery": "Reply Delivery",
-      "deliveryNextStrategic": "Next strategic phase (default)",
+      "deliveryNextStrategic": "After the current to-do (default)",
       "deliveryImmediate": "Immediate interrupt",
       "deliveryLlmTriage": "LLM triage (auto-decide)",
       "channels": "Notification Channels",

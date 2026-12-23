@@ -1290,8 +1290,34 @@ class TestInboundReplyRouteIntegration:
             patch.object(main.app.state.resources, "postgres_db", db),
         ):
             strategy, _seq = await _reply(job["id"], "abc123", "noted")
-        assert strategy == "next_strategic_phase"
+        assert strategy == "queued_until_next_break"
         db.append_queued_reply.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("status", "expected", "queued"),
+        [
+            # Nothing can resume a completed job, so nothing would read it.
+            ("completed", "recorded_after_disposition", False),
+            ("failed", "queued_until_resume", True),
+            ("cancelled", "queued_until_resume", True),
+        ],
+    )
+    async def test_reply_to_a_finished_job_without_a_route_says_what_happens(
+        self, status, expected, queued
+    ):
+        job = _job(status=status)
+        db = _reply_db(job, route=None)
+        with (
+            patch.object(
+                main.app.state.resources.settings, "completion_commands_enabled", False
+            ),
+            patch.object(main.app.state.resources, "postgres_db", db),
+        ):
+            strategy, _seq = await _reply(job["id"], "abc123", "thanks")
+        assert strategy == expected
+        assert db.append_queued_reply.await_count == int(queued)
+        db.log_message.assert_awaited_once()
 
 
 # =============================================================================
