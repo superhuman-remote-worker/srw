@@ -372,8 +372,9 @@ async def _require_available_line(
 
 
 async def _require_stored_line(db: Any, row: dict[str, Any]) -> None:
-    """Enabling a live automation: its line was checked when it was saved, and
-    the connector or its projects may have changed since."""
+    """Enabling a live automation as it is stored: a save while it was
+    disabled did not check its line, and the connector or its projects may
+    have changed since."""
     owner = await db.get_user(str(row["owner_id"]))
     project_id = str(row["project_id"]) if row.get("project_id") else None
     await _require_available_line(
@@ -391,10 +392,12 @@ async def _live_trigger_connector(
     project_id: str | None,
     primary_connector: str | None,
     shape: dict[str, Any],
+    enabled: bool,
 ) -> str:
     """The connector id a live automation listens on: its primary alias,
-    resolved in the owner's scope, a live connector (a phone line) the
-    automation's jobs may attach."""
+    resolved in the owner's scope, a live connector (a phone line). For an
+    ``enabled`` automation it must be one its jobs may attach; a disabled one
+    answers no session, and enabling it checks (:func:`_require_stored_line`)."""
     from orchestrator.schemas.execution_selection import ExecutionSelection
     from orchestrator.services.connector_refs import resolve_execution_connectors
     from shared.connectors.builtin import spec_for_type
@@ -418,7 +421,7 @@ async def _live_trigger_connector(
     ids = await resolve_execution_connectors(
         db, selection, owner_id=owner_id, project_id=project_id
     )
-    if ids:
+    if ids and enabled:
         await _require_available_line(db, ids[0], owner=owner, project_id=project_id)
     connector = await db.get_datasource(ids[0]) if ids else None
     spec = spec_for_type((connector or {}).get("type"))
@@ -538,6 +541,7 @@ async def create_automation(
             project_id=body.project_id,
             primary_connector=body.primary_connector,
             shape=shape,
+            enabled=body.enabled,
         )
         if body.enabled:
             await _refuse_second_live(dependencies.store, trigger_connector_id)
@@ -731,6 +735,7 @@ async def update_automation(
                 project_id=str(row["project_id"]) if row.get("project_id") else None,
                 primary_connector=primary,
                 shape=shape,
+                enabled=bool(fields.get("enabled", row["enabled"])),
             )
             fields["trigger_connector_id"] = trigger_connector_id
     if (

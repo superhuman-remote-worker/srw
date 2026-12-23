@@ -739,7 +739,8 @@ THIS_PROJECT_TOO = {
 
 class TestTheLineIsAvailableInTheProject:
     """Every call is admitted as a job of the automation's project, so a line
-    that project cannot use would refuse every call. Saving and enabling say so."""
+    that project cannot use would refuse every call. Saving it enabled and
+    enabling it say so; a disabled automation answers no call and is not asked."""
 
     @staticmethod
     def _assert_names_the_line(caught) -> None:
@@ -748,17 +749,24 @@ class TestTheLineIsAvailableInTheProject:
         assert "'Hotel'" in caught.value.detail
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("enabled", [True, False])
-    async def test_create_refuses_a_line_of_another_project(self, env, enabled):
+    async def test_create_refuses_a_line_of_another_project(self, env):
         db = _store(line=ONLY_ANOTHER_PROJECT)
         with pytest.raises(HTTPException) as caught:
             await mod.create_automation(
-                MagicMock(),
-                _live_body(project_id=PROJECT_ID, enabled=enabled),
-                dependencies=_deps(db),
+                MagicMock(), _live_body(project_id=PROJECT_ID), dependencies=_deps(db)
             )
         self._assert_names_the_line(caught)
         db.create_automation.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_disabled_automation_is_created_on_any_line(self, env):
+        db = _store(line=ONLY_ANOTHER_PROJECT)
+        await mod.create_automation(
+            MagicMock(),
+            _live_body(project_id=PROJECT_ID, enabled=False),
+            dependencies=_deps(db),
+        )
+        db.create_automation.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_create_takes_a_line_the_project_can_use(self, env):
@@ -784,20 +792,53 @@ class TestTheLineIsAvailableInTheProject:
         self._assert_names_the_line(caught)
 
     @pytest.mark.asyncio
-    async def test_a_patched_line_is_checked(self, env, monkeypatch):
-        _row(monkeypatch, _live_row(project_id=PROJECT_ID))
+    @pytest.mark.parametrize(
+        "stored, change",
+        [(True, {}), (True, {"enabled": True}), (False, {"enabled": True})],
+    )
+    async def test_a_patched_line_is_checked(self, env, monkeypatch, stored, change):
+        _row(monkeypatch, _live_row(project_id=PROJECT_ID, enabled=stored))
         db = _store(line=ONLY_ANOTHER_PROJECT)
         with pytest.raises(HTTPException) as caught:
             await mod.update_automation(
                 MagicMock(),
                 AUTOMATION_ID,
                 mod.AutomationUpdate(
-                    job_shape={"execution": {"connectors": {"telefon": LINE_REF}}}
+                    job_shape={"execution": {"connectors": {"telefon": LINE_REF}}},
+                    **change,
                 ),
                 dependencies=_deps(db),
             )
         self._assert_names_the_line(caught)
         db.update_automation.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "stored, change",
+        [
+            (True, {"enabled": False}),
+            (False, {"enabled": False, "name": "Desk"}),
+            (False, {"name": "Desk"}),
+        ],
+    )
+    async def test_the_editor_saves_it_disabled(self, env, monkeypatch, stored, change):
+        """The Cockpit's editor sends a live automation's whole shape with
+        every save, also to switch it off or to rename it."""
+        _row(monkeypatch, _live_row(project_id=PROJECT_ID, enabled=stored))
+        db = _store(line=ONLY_ANOTHER_PROJECT)
+        await mod.update_automation(
+            MagicMock(),
+            AUTOMATION_ID,
+            mod.AutomationUpdate(
+                job_shape={"execution": {"connectors": {"telefon": LINE_REF}}},
+                primary_connector="telefon",
+                **change,
+            ),
+            dependencies=_deps(db),
+        )
+        kwargs = db.update_automation.await_args.kwargs
+        assert kwargs["trigger_connector_id"] == LINE_ID
+        assert {key: kwargs[key] for key in change} == change
 
     @pytest.mark.asyncio
     async def test_enabling_checks_the_stored_line(self, env, monkeypatch):

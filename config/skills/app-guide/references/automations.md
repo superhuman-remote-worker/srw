@@ -12,9 +12,9 @@ journey_ids:
 An **automation** saves a job template. A schedule creates a job at each due
 time. **On demand** saves the template without a schedule. Use **Run now**
 or the run-now API to start it. A live automation answers incoming live
-sessions on its selected connector. That connector must be available in the
-automation's project, or saving and enabling are refused. For a mailbox,
-use a scheduled check or let an external service request a run.
+sessions on its selected connector. To enable it, or to save it enabled, that
+connector must be available in the automation's project. For a mailbox, use a
+scheduled check or let an external service request a run.
 
 ## Connectors and access
 
