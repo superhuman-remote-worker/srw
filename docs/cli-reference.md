@@ -966,8 +966,9 @@ srw resume JOB [flags]
 
 ```text
 Continue a paused or failed job. On a job that stopped for review, resume
-sends it back to work; say what to change with --feedback. On a job that is
-running, resume interrupts it and queues it again.
+sends it back to work and needs --feedback to say what to change; to accept
+the work as it is, use srw approve. On a job that is running, resume
+interrupts it and queues it again.
 
 A job shows that it stopped for review a moment before the server has
 finished stopping it. A resume in that moment is refused as a conflict; srw

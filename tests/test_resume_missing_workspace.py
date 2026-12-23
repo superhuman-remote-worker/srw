@@ -23,9 +23,10 @@ import json
 import logging
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
+from fastapi import HTTPException
 
 from orchestrator.application import controls as controls_composition
 from orchestrator.schemas.job_controls import JobResumeRequest
@@ -384,6 +385,23 @@ def _resume_operations(tmp_path, *, commands: bool = False):
     return _operations(tmp_path, store=store, completion_commands_enabled=commands)
 
 
+FEEDBACK = JobResumeRequest(feedback="Use a shorter text.")
+
+
+def _feedback_merge(lane: str) -> dict:
+    """What a Resume with ``FEEDBACK`` queues for its job."""
+    merge = {
+        "queued_feedback": FEEDBACK.feedback,
+        "queued_feedback_reason": (
+            "This job was frozen for review; a reviewer resumed it with the "
+            "feedback below."
+        ),
+    }
+    if lane == "pinned":
+        merge["queued_feedback_delivery_id"] = ANY
+    return merge
+
+
 def _assert_queued_for_the_wake(operations, job: dict, *, lane: str) -> None:
     """Queued with the workspace kept; no agent, no shed, no claim."""
     store = operations.dependencies.store
@@ -399,7 +417,7 @@ def _assert_queued_for_the_wake(operations, job: dict, *, lane: str) -> None:
         store.prepare_stateless_job_for_workspace_resume.assert_awaited_once_with(
             JOB_ID,
             "workspace_container",
-            None,
+            _feedback_merge(lane),
             expected_status=job["status"],
             append_queued_feedback_reason=APPENDED,
             lift_operator_pause_hold="",
@@ -409,7 +427,7 @@ def _assert_queued_for_the_wake(operations, job: dict, *, lane: str) -> None:
     else:
         store.queue_job_for_resume.assert_awaited_once_with(
             JOB_ID,
-            None,
+            _feedback_merge(lane),
             expected_status=job["status"],
             append_queued_feedback_reason=APPENDED,
             lift_operator_pause_hold="",
@@ -438,7 +456,7 @@ class TestResumeThroughTheWake:
 
         with patch("orchestrator.services.job_controls.reset_restore_hold", reset):
             result = await operations.resume_job_internal(
-                JOB_ID, user={"id": "user-a"}, job=job
+                JOB_ID, user={"id": "user-a"}, job=job, request=FEEDBACK
             )
 
         reset.assert_awaited_once_with(operations.dependencies.store, job_id=JOB_ID)
@@ -458,7 +476,7 @@ class TestResumeThroughTheWake:
 
         with patch("orchestrator.services.job_controls.reset_restore_hold", reset):
             result = await operations.resume_job_internal(
-                JOB_ID, user={"id": "user-a"}, job=job
+                JOB_ID, user={"id": "user-a"}, job=job, request=FEEDBACK
             )
 
         assert result == {"status": "queued", "message": KEPT, "job_id": JOB_ID}
@@ -475,7 +493,7 @@ class TestResumeThroughTheWake:
         )
 
         result = await operations.resume_job_internal(
-            JOB_ID, user={"id": "user-a"}, job=job
+            JOB_ID, user={"id": "user-a"}, job=job, request=FEEDBACK
         )
 
         assert result == {"status": "resumed", "job_id": JOB_ID, "agent_id": AGENT_ID}
@@ -503,7 +521,7 @@ class TestResumeThroughTheWake:
         )
 
         result = await operations.resume_job_internal(
-            JOB_ID, user={"id": "user-a"}, job=job
+            JOB_ID, user={"id": "user-a"}, job=job, request=FEEDBACK
         )
 
         store = operations.dependencies.store
@@ -538,7 +556,7 @@ class TestResumeThroughTheWake:
 
         with patch("orchestrator.services.job_controls.reset_restore_hold", reset):
             result = await operations.resume_job_internal(
-                JOB_ID, user={"id": "user-a"}, job=job
+                JOB_ID, user={"id": "user-a"}, job=job, request=FEEDBACK
             )
 
         assert result == {"status": "queued", "message": ASLEEP, "job_id": JOB_ID}
@@ -609,7 +627,7 @@ class TestResumeThroughTheWake:
         job = _waiting_job(**context)
 
         result = await operations.resume_job_internal(
-            JOB_ID, user={"id": "user-a"}, job=job
+            JOB_ID, user={"id": "user-a"}, job=job, request=FEEDBACK
         )
 
         assert result == {"status": "queued", "message": message, "job_id": JOB_ID}
@@ -969,43 +987,26 @@ class TestPhaseApproval:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("asleep", [False, True])
     @pytest.mark.parametrize(("lane", "commands"), LANES)
-    async def test_a_resume_without_feedback_approves_the_boundary(
+    async def test_a_resume_without_feedback_is_refused_and_writes_nothing(
         self, tmp_path, lane, commands, asleep
     ):
-        """As on the stateless lane, where every resume without feedback does."""
+        """Going on with the next phase takes an approval."""
         container = UNRESTORED_CONTAINER if asleep else LIVE_CONTAINER
         job = _job_for("approval", lane, workspace_container=container)
         operations = _control_operations(tmp_path, job, commands=commands)
 
-        await operations.resume_job_internal(JOB_ID, user={"id": "user-a"}, job=job)
+        with pytest.raises(HTTPException) as refused:
+            await operations.resume_job_internal(JOB_ID, user={"id": "user-a"}, job=job)
 
+        assert refused.value.status_code == 422
+        assert refused.value.detail["code"] == "feedback_required"
         store = operations.dependencies.store
-        if lane == "stateless":
-            write = (
-                store.prepare_stateless_job_for_workspace_resume
-                if asleep
-                else store.queue_stateless_job_for_resume
-            )
-            assert _write_args(write, preflight=asleep)[0] is None
-        else:
-            assert _write_args(store.queue_job_for_resume)[0] == APPROVED
-
-    @pytest.mark.asyncio
-    async def test_a_direct_resume_stores_the_approval_before_it_delivers_it(
-        self, tmp_path
-    ):
-        job = {
-            **_job_for("approval", "pinned", workspace_container=LIVE_CONTAINER),
-            "assigned_agent_id": AGENT_ID,
-        }
-        operations = _control_operations(tmp_path, job, commands=False)
-
-        await operations.resume_job_internal(JOB_ID, user={"id": "user-a"}, job=job)
-
-        store = operations.dependencies.store
-        store.merge_job_context.assert_awaited_once_with(JOB_ID, APPROVED)
-        delivered = operations.dependencies.resume_job_on_agent.await_args.args[0]
-        assert delivered["context"][PHASE_APPROVAL_KEY] == APPROVED[PHASE_APPROVAL_KEY]
+        store.queue_job_for_resume.assert_not_awaited()
+        store.queue_stateless_job_for_resume.assert_not_awaited()
+        store.prepare_stateless_job_for_workspace_resume.assert_not_awaited()
+        store.merge_job_context.assert_not_awaited()
+        operations.dependencies.resume_job_on_agent.assert_not_awaited()
+        operations.dependencies.completion_control.claim.assert_not_awaited()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("commands", [False, True])

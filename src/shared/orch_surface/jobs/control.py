@@ -67,7 +67,8 @@ async def approve_job(
 
     MUTATION: This marks the job as completed, writes job_completion.json,
     and deletes job_frozen.json. The job must be in 'pending_review' status.
-    This action cannot be undone.
+    This action cannot be undone. A job that stopped after a phase is not
+    completed: it goes on with the next phase.
 
     Args:
         job_id: Job UUID to approve
@@ -174,8 +175,9 @@ async def resume_job_with_feedback(
     or when the job had stopped on a model error).
     Use it when the plan itself is wrong; for a mid-run course correction use
     send_message_to_job (non-destructive, lands in the worker's next LLM turn
-    with urgent=true). Completed jobs and jobs terminalized as
-    blocked/undelivered cannot be resumed. A job that has just failed or was
+    with urgent=true). A job that stopped for a review needs the feedback; to
+    accept its work, or a finished phase, use approve_job. Completed jobs and
+    jobs terminalized as blocked/undelivered cannot be resumed. A job that has just failed or was
     cancelled is refused with workspace_cleanup_in_progress until its workspace
     is cleaned up: nothing has changed, try again in a minute. If the
     originally assigned agent is unavailable, the orchestrator auto-selects a

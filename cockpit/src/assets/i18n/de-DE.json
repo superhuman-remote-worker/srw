@@ -4768,11 +4768,10 @@
       "resumeWithoutVm": "Ohne VM fortsetzen"
     },
     "actions": {
-      "continuing": "Wird fortgesetzt …",
-      "continue": "Fortsetzen",
       "confirmApprove": "Genehmigen bestätigen?",
       "approving": "Wird genehmigt …",
       "approve": "Genehmigen",
+      "approvePhase": "Genehmigen und fortsetzen",
       "orContinueFeedback": "oder mit Feedback fortsetzen",
       "feedbackPlaceholder": "Feedback oder zusätzliche Anweisungen für den Agenten eingeben …",
       "resuming": "Wird fortgesetzt …",
@@ -5601,7 +5600,8 @@
       "job_workspace_releasing": "Der Arbeitsbereich des Jobs wird noch freigegeben. Versuchen Sie das Löschen in einer Minute noch einmal.",
       "staging_missing": "Der bereitgestellte Inhalt ist im Speicher nicht mehr vorhanden und kann daher nicht übernommen werden. Stellen Sie die Änderungen erneut bereit und prüfen Sie sie noch einmal.",
       "invalid_epoch": "Diese Prüfung ist veraltet. Laden Sie sie neu und entscheiden Sie erneut.",
-      "completion_parked": "Der letzte Bericht dieses Jobs konnte nicht verarbeitet werden und wartet auf einen Administrator. Der Job lässt sich fortsetzen, sobald ein Administrator den Bericht wieder freigibt oder auflöst."
+      "completion_parked": "Der letzte Bericht dieses Jobs konnte nicht verarbeitet werden und wartet auf einen Administrator. Der Job lässt sich fortsetzen, sobald ein Administrator den Bericht wieder freigibt oder auflöst.",
+      "feedback_required": "Dieser Job wartet auf eine Prüfung. Schreiben Sie als Feedback, was er ändern soll, oder genehmigen Sie ihn."
     },
     "projects": {
       "loadFailed": "Projekte konnten nicht geladen werden.",

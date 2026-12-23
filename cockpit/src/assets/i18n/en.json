@@ -4768,11 +4768,10 @@
       "resumeWithoutVm": "Resume without VM"
     },
     "actions": {
-      "continuing": "Continuing...",
-      "continue": "Continue",
       "confirmApprove": "Confirm Approve?",
       "approving": "Approving...",
       "approve": "Approve",
+      "approvePhase": "Approve and continue",
       "orContinueFeedback": "or continue with feedback",
       "feedbackPlaceholder": "Write feedback or additional instructions for the agent...",
       "resuming": "Resuming...",
@@ -5601,7 +5600,8 @@
       "job_workspace_releasing": "The job's workspace is still being released. Try deleting the job again in a minute.",
       "staging_missing": "The staged content is no longer available in storage, so it cannot be applied. Re-stage the changes and review them again.",
       "invalid_epoch": "This review is out of date. Reload it and decide again.",
-      "completion_parked": "This job's last report could not be processed and is waiting for an administrator. It can be resumed once an administrator unparks or resolves the report."
+      "completion_parked": "This job's last report could not be processed and is waiting for an administrator. It can be resumed once an administrator unparks or resolves the report.",
+      "feedback_required": "This job stopped for a review. Write feedback to say what it should change, or approve it."
     },
     "projects": {
       "loadFailed": "Couldn't load your projects.",

@@ -7,6 +7,7 @@ import json
 import logging
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID
 
@@ -22,6 +23,7 @@ from orchestrator.services.job_controls import (
 )
 from orchestrator.services.job_workspace_runtime import get_vm_context
 from orchestrator.schemas import job_controls as job_controls_module
+from orchestrator.schemas.job_controls import JobResumeRequest
 
 
 JOB_ID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
@@ -280,6 +282,54 @@ async def test_internal_resume_refuses_terminal_job_before_control_claim(
     assert not await operations.internal_resume_job(JOB_ID, "try again")
     control.guard.assert_not_awaited()
     store.queue_job_for_resume.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("changes", "refused"),
+    [
+        ({"status": "pending_review"}, True),
+        ({"status": "pending_review", "freeze_data": None}, True),
+        (
+            {
+                "status": "pending_review",
+                "freeze_data": json.dumps({"freeze_type": "budget_exceeded"}),
+            },
+            True,
+        ),
+        # "Resume without VM" and an ordinary paused job have nothing to say.
+        ({"status": "paused"}, False),
+        ({"status": "paused", "freeze_data": None}, False),
+        ({"status": "failed", "freeze_data": None}, False),
+    ],
+)
+async def test_only_a_job_that_waits_for_a_review_needs_feedback_to_resume(
+    tmp_path: Path, changes: dict[str, Any], refused: bool
+) -> None:
+    store = MagicMock()
+    store.queue_stateless_job_for_resume = AsyncMock(return_value=True)
+    operations = _operations(tmp_path, store=store, completion_commands_enabled=True)
+    job = {**_frozen_job(execution_lane="stateless"), **changes}
+
+    async def resume(feedback: str | None) -> dict[str, str]:
+        return await operations.resume_job_internal(
+            JOB_ID,
+            user={"id": "user-a"},
+            job=job,
+            request=JobResumeRequest(feedback=feedback),
+        )
+
+    if refused:
+        with pytest.raises(HTTPException) as exc:
+            await resume(None)
+        assert (exc.value.status_code, exc.value.detail["code"]) == (
+            422,
+            "feedback_required",
+        )
+        store.queue_stateless_job_for_resume.assert_not_awaited()
+        assert (await resume("Shorten it."))["status"] == "queued"
+    else:
+        assert (await resume(None))["status"] == "queued"
 
 
 @pytest.mark.asyncio

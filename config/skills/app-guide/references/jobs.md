@@ -170,9 +170,11 @@ gain git merely because they are jobs.
 Reviews, agent messages, and permission requests appear in the **Inbox** and
 the relevant job view. Depending on the reason, you can:
 
-- **Approve** a finished result or **Continue** a phase-boundary check-in.
-- **Continue with feedback** to resume with corrections; failed and paused
-  jobs can also be resumed when their underlying blocker is resolved.
+- **Approve** a finished result, or **Approve and continue** when the job
+  stopped after a phase.
+- **Continue with feedback** to send a job in review back with corrections; it
+  needs the text. Failed and paused jobs can also be resumed without feedback
+  when their underlying blocker is resolved.
 - Reply to blocking agent messages.
 - Approve or deny the exact privileged command requested.
 - Approve a requested workspace/VM upgrade, or continue without it when that

@@ -193,7 +193,7 @@ The manifest format is described in the
 | `srw describe job JOB` | Status, why it stopped, the agent's task list, to-dos and the completion report. |
 | `srw files JOB` and `srw cp JOB:PATH DEST` | Lists and copies the files the job pushed. |
 | `srw record job/JOB` | Saves the job's run record: how it ran, as the API serves it. |
-| `srw cancel`, `pause`, `resume`, `approve` | Control a job. `resume --feedback "…"` sends a job in review back to work. |
+| `srw cancel`, `pause`, `resume`, `approve` | Control a job. `resume --feedback "…"` sends a job in review back to work; a job in review needs the feedback. |
 
 `files` and `cp` read what the job pushed last, not its live workspace. A
 running job's newest files appear after its next push.

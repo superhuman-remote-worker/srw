@@ -800,8 +800,9 @@ func (a *App) lifecycleCommands() []*cobra.Command {
 			"Pause a job that is running. It stays paused until someone resumes it.", routes.JobPause, "", "", ""),
 		a.lifecycleCommand("resume", "Continue a job, optionally with feedback",
 			"Continue a paused or failed job. On a job that stopped for review, resume\n"+
-				"sends it back to work; say what to change with --feedback. On a job that is\n"+
-				"running, resume interrupts it and queues it again.\n\n"+
+				"sends it back to work and needs --feedback to say what to change; to accept\n"+
+				"the work as it is, use srw approve. On a job that is running, resume\n"+
+				"interrupts it and queues it again.\n\n"+
 				"A job shows that it stopped for review a moment before the server has\n"+
 				"finished stopping it. A resume in that moment is refused as a conflict; srw\n"+
 				"sends it again for up to 20 seconds while the job still waits for review.\n\n"+

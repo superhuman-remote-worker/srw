@@ -2159,9 +2159,10 @@ class UniversalAgent:
                 and resume_intent_pending
                 and not resume_route_pending
             ):
-                # A resume without feedback approves the boundary the job
-                # stopped at. A strategic one needs no mark: its staged todos
-                # are applied by restore_todo_state.
+                # The orchestrator queues a job at a boundary without feedback
+                # only for an approval; a Resume needs feedback there. A
+                # strategic one needs no mark: its staged todos are applied by
+                # restore_todo_state.
                 updates["approved_tactical_phase"] = frozen.get("phase_number")
 
         if graph_input is not None:

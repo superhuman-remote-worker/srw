@@ -558,16 +558,18 @@ export function deliverableFilePath(deliverable: string): string | null {
             } @else {
               <!-- Approve / Continue (depends on freeze type) -->
               <div class="action-group">
-                @if (frozenData()?.freeze_type === 'phase_boundary') {
+                @if (stoppedAtPhase()) {
+                  <!-- An approval, not a Resume: that one needs feedback. No
+                       second click, because the job is not finished by it. -->
                   <app-button
-                    variant="warning"
-                    [loading]="isResuming()"
-                    (clicked)="continueJob()"
+                    variant="success"
+                    [loading]="isApproving()"
+                    (clicked)="approveJob()"
                   >
-                    @if (isResuming()) {
-                      {{ 'jobReview.actions.continuing' | transloco }}
+                    @if (isApproving()) {
+                      {{ 'jobReview.actions.approving' | transloco }}
                     } @else {
-                      {{ 'jobReview.actions.continue' | transloco }}
+                      {{ 'jobReview.actions.approvePhase' | transloco }}
                     }
                   </app-button>
                 } @else {
@@ -1406,6 +1408,11 @@ export class JobReviewComponent {
       });
     }, 3000);
     this.idePollingInterval = interval;
+  }
+
+  /** Only a phase is up for review: the job goes on after the approval. */
+  protected stoppedAtPhase(): boolean {
+    return this.frozenData()?.freeze_type === 'phase_boundary';
   }
 
   confirmApprove(): void {

@@ -43,7 +43,12 @@ class JobResumeRequest(BaseModel):
     """Request body for resuming a failed or paused job."""
 
     feedback: str | None = Field(
-        None, description="Optional feedback to inject before resuming"
+        None,
+        description=(
+            "Feedback to inject before resuming. Required for a job that "
+            "stopped for a review (422 feedback_required without it): approve "
+            "the job if nothing should change."
+        ),
     )
     agent_id: str | None = Field(
         None, description="Override agent ID if original is offline"

@@ -81,6 +81,7 @@ from shared.phase_boundary_approval import (
     PHASE_APPROVAL_KEY,
     phase_approval_context,
     phase_approval_drop_sql,
+    phase_boundary_approval,
 )
 from shared.pinned_job_delivery import stamp_pinned_resume_input_ids
 from shared.container_recovery import CONTAINER_CREATING_STATUSES
@@ -122,6 +123,33 @@ def resume_reject_should_requeue(status_code: int) -> bool:
 
 async def _no_mint_gate(_job: Any) -> tuple[str, str | None]:
     return "dispatch", None
+
+
+FEEDBACK_REQUIRED_DETAIL = {
+    "code": "feedback_required",
+    "message": (
+        "This job stopped for a review. Send feedback with the resume to say "
+        "what it should change, or approve the job if nothing should."
+    ),
+}
+
+
+def _refuse_resume_without_feedback(
+    job: Mapping[str, Any], request: JobResumeRequest
+) -> None:
+    """A Resume is no approval: at a review it has to say what to change.
+
+    The stop of a phase stays on a job that was cancelled there, so it counts
+    whatever the status is. 422 and not 409: the request lacks something, and
+    repeating it does not help.
+    """
+    if (request.feedback or "").strip():
+        return
+    if (
+        job.get("status") == "pending_review"
+        or phase_boundary_approval(job.get("freeze_data")) is not None
+    ):
+        raise HTTPException(status_code=422, detail=dict(FEEDBACK_REQUIRED_DETAIL))
 
 
 def _job_context(job: Mapping[str, Any]) -> dict[str, Any]:
@@ -1362,6 +1390,7 @@ class JobControlOperations:
                     ),
                 },
             )
+        _refuse_resume_without_feedback(job, request)
         recovery_trip = self.dependencies.redispatch_livelock_trip(job)
         trip_ack_actor: dict[str, Any] | None = None
         if recovery_trip is not None:
@@ -1641,9 +1670,7 @@ class JobControlOperations:
 
             def _resume_context_merge() -> dict[str, Any] | None:
                 """The feedback this Resume queues, stashed in context so it
-                survives until a real agent picks it up. Without feedback it
-                approves the phase boundary the job stopped at, if any, as on
-                the stateless lane."""
+                survives until a real agent picks it up."""
                 feedback = request.feedback if request else None
                 context_merge = (
                     {
@@ -1654,8 +1681,6 @@ class JobControlOperations:
                     else None
                 )
                 if job.get("execution_lane") == "pinned":
-                    if not feedback:
-                        context_merge = phase_approval_context(job.get("freeze_data"))
                     context_merge = stamp_pinned_resume_input_ids(context_merge)
                 return context_merge
 
@@ -2133,9 +2158,6 @@ class JobControlOperations:
                 job_context["queued_feedback_delivery_id"] = feedback_delivery_id
                 job_context.pop(PHASE_APPROVAL_KEY, None)
                 job = {**job, "context": job_context}
-            elif phase_approval := phase_approval_context(job.get("freeze_data")):
-                await self.dependencies.store.merge_job_context(job_id, phase_approval)
-                job = {**job, "context": {**job_context, **phase_approval}}
 
             # Restore S3 environment snapshot into the VM before resuming.
             # This gives true "pick up where you left off" (environment + state).

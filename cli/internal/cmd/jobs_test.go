@@ -927,6 +927,25 @@ func TestResumeWithFeedbackAsksAgainWhileTheServerFinishesTheStop(t *testing.T) 
 	}
 }
 
+// A job in review is not resumed by accident: the refusal is shown at once.
+func TestResumeWithoutFeedbackAtAReviewSaysWhatIsMissing(t *testing.T) {
+	h := newHarness(t)
+	h.login()
+	progressOf(h, "pending_review")
+	asked := 0
+	h.handle("POST "+jobRoute("/resume"), func(w http.ResponseWriter, _ *http.Request) {
+		asked++
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(422)
+		w.Write([]byte(`{"detail":{"code":"feedback_required","message":"This job stopped for a review. Send feedback with the resume."}}`))
+	})
+	_, errOut, code := h.run("", "resume", jobID)
+	if code == exit.OK || asked != 1 {
+		t.Fatalf("%d after %d requests", code, asked)
+	}
+	want(t, errOut, "This job stopped for a review. Send feedback with the resume.")
+}
+
 func jobRow(id, status, title string, root bool) map[string]any {
 	return map[string]any{
 		"id": id, "status": status, "title": title, "description": "The task\nwith more", "expert_display_name": "Scholar",

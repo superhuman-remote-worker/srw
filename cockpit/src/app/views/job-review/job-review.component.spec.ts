@@ -527,6 +527,25 @@ describe('JobReviewComponent delivery section', () => {
     expect(fixture.componentInstance.pullRequest()?.url).toBe(PR_URL);
   });
 
+  it('approves a finished phase, and resumes only with feedback', async () => {
+    frozen = {summary: 'Plan', freeze_type: 'phase_boundary', phase_type: 'strategic', phase_number: 0};
+    const root = await render();
+    api['approveJob'] = vi.fn().mockReturnValue(of({status: 'queued'}));
+    api['resumeJob'] = vi.fn().mockReturnValue(of({status: 'queued'}));
+    const button = (label: string) =>
+      [...root.querySelectorAll('app-button')].find((b) => b.textContent?.trim() === label);
+
+    const withFeedback = button('Continue with Feedback') as unknown as {disabled: boolean};
+    expect(withFeedback.disabled).toBe(true);
+    fixture.componentInstance.continueWithFeedback();
+    expect(api['resumeJob']).not.toHaveBeenCalled();
+    expect(button('Continue')).toBeUndefined();
+
+    button('Approve and continue')!.dispatchEvent(new CustomEvent('clicked'));
+    expect(api['approveJob']).toHaveBeenCalledWith(JOB_ID);
+    expect(api['resumeJob']).not.toHaveBeenCalled();
+  });
+
   it('offers a project viewer no approve, continue or feedback', async () => {
     memberships = [{id: 'project-1', user_role: 'viewer'}];
     const root = await render(undefined, OPEN_STATUS, undefined, {

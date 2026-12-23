@@ -24,6 +24,7 @@ import pytest
 from kubernetes import client
 from kubernetes.client.exceptions import ApiException
 
+from orchestrator.schemas.job_controls import JobResumeRequest
 from orchestrator.services import container_idle_release as release_module
 from orchestrator.services import container_lifecycle_view as lifecycle_view_module
 from orchestrator.services.container_idle_release import (
@@ -1077,7 +1078,10 @@ async def test_resume_while_the_release_settles_is_queued_then_restored(
         # A person's Resume, through the Resume control.
         result = await asyncio.wait_for(
             _operations(tmp_path, store=db).resume_job_internal(
-                str(w.job_id), user={"id": str(uuid4())}, job=settling
+                str(w.job_id),
+                user={"id": str(uuid4())},
+                job=settling,
+                request=JobResumeRequest(feedback="Use a shorter text."),
             ),
             20,
         )

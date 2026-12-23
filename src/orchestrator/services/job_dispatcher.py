@@ -823,7 +823,7 @@ async def _preflight_job(
                 if moved is not None:
                     moved_to_pinned = True
                     # A paused job whose last stop is a phase boundary was
-                    # resumed by a person. The stateless mark for that says
+                    # approved by a person. The stateless mark for that says
                     # nothing to a pinned agent; it needs the stop by name.
                     approval = phase_approval_context(moved["last_stop"])
                     if approval and not moved["has_feedback"]:

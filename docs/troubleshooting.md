@@ -744,8 +744,9 @@ failure:
 | `workspace_start_failed` | The new workspace pod did not start. |
 | `restore_failed` | The saved files could not be brought into the new pod, for example because the archive in the store is damaged or was changed. |
 
-**Fix.** Remove the cause, then press **Resume**: it tries again. For
-`snapshot_store_unavailable`, check that the store answers from the
+**Fix.** Remove the cause, then press **Resume**: it tries again. A Job that
+still waits for a review has no plain Resume; approving it or continuing it
+with feedback tries again too. For `snapshot_store_unavailable`, check that the store answers from the
 orchestrator. For `workspace_start_failed`, after the attempt limit the Job's
 pod is gone, so look at the namespace's events, not at the pod:
 `kubectl -n srw get events --sort-by=.lastTimestamp` shows a full node, a

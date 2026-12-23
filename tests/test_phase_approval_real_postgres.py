@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi import HTTPException
@@ -76,6 +76,19 @@ async def _context(db, job_id) -> dict:
     return json.loads(await db.fetchval("SELECT context FROM jobs WHERE id=$1", job_id))
 
 
+async def _refused_resume(db, tmp_path, job_id, feedback=None):
+    before = await db.fetchrow(
+        "SELECT status,freeze_data,context FROM jobs WHERE id=$1", UUID(str(job_id))
+    )
+    with pytest.raises(HTTPException) as refused:
+        await _resume(db, tmp_path, job_id, feedback)
+    assert refused.value.status_code == 422
+    assert refused.value.detail["code"] == "feedback_required"
+    assert before == await db.fetchrow(
+        "SELECT status,freeze_data,context FROM jobs WHERE id=$1", UUID(str(job_id))
+    )
+
+
 async def _resume(db, tmp_path, job_id, feedback=None):
     """The public Resume, as the route calls it."""
     job = await db.get_job(str(job_id))
@@ -87,6 +100,23 @@ async def _resume(db, tmp_path, job_id, feedback=None):
         job=job,
         request=JobResumeRequest(feedback=feedback),
     )
+
+
+# --- A Resume is no approval --------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lane", ["pinned", "stateless"])
+@pytest.mark.parametrize("status", ["pending_review", "cancelled", "failed"])
+async def test_a_resume_without_feedback_is_refused_at_the_review_of_a_phase(
+    db, tmp_path, lane, status
+):
+    """Cancelled there, the job keeps the stop, and nobody approved it."""
+    job_id = await _stopped_job(db, lane)
+    await db.execute("UPDATE jobs SET status=$2 WHERE id=$1", UUID(job_id), status)
+
+    await _refused_resume(db, tmp_path, job_id)
+    await _refused_resume(db, tmp_path, job_id, " \n")
 
 
 # --- Every write that queues feedback ----------------------------------------
@@ -325,16 +355,19 @@ async def _awake(job) -> dict:
 
 
 @pytest.mark.asyncio
-async def test_a_resume_without_feedback_approves_the_stop_of_a_sleeping_job(
+async def test_a_resume_without_feedback_leaves_a_sleeping_job_asleep(
     db, monkeypatch, tmp_path
 ):
     job = await _sleeping_vm_job(db, monkeypatch)
 
-    assert (await _resume(db, tmp_path, job.id))["status"] == "waking"
+    await _refused_resume(db, tmp_path, job.id)
 
-    context = await _awake(job)
-    assert context[PHASE_APPROVAL_KEY] == APPROVED[PHASE_APPROVAL_KEY]
-    assert "queued_feedback" not in context
+    assert (
+        await db.fetchval(
+            "SELECT wake_id FROM vm_idle_operations WHERE id=$1", job.operation_id
+        )
+        is None
+    )
 
 
 @pytest.mark.asyncio
@@ -354,15 +387,11 @@ async def test_opening_the_workspace_of_a_sleeping_job_approves_nothing(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("first", ["approve", "resume"])
 async def test_feedback_during_the_wake_takes_the_approval_back(
-    db, monkeypatch, tmp_path, first
+    db, monkeypatch, tmp_path
 ):
     job = await _sleeping_vm_job(db, monkeypatch)
-    if first == "approve":
-        await _approve_asleep(job, monkeypatch)
-    else:
-        await _resume(db, tmp_path, job.id)
+    await _approve_asleep(job, monkeypatch)
 
     assert (await _resume(db, tmp_path, job.id, CHANGE))["status"] == "waking"
 
@@ -378,7 +407,7 @@ async def test_feedback_during_the_wake_is_worked_on_before_an_approval(
     job = await _sleeping_vm_job(db, monkeypatch)
     await _resume(db, tmp_path, job.id, CHANGE)
 
-    await _resume(db, tmp_path, job.id)
+    await _refused_resume(db, tmp_path, job.id)
     await _approve_asleep(job, monkeypatch)
 
     context = await _awake(job)
@@ -415,7 +444,7 @@ async def test_feedback_that_repeats_words_of_the_first_is_kept(
 
 
 @pytest.mark.asyncio
-async def test_a_resume_after_feedback_approves_nothing_when_the_vm_is_already_up(
+async def test_feedback_is_worked_on_when_the_vm_is_already_up(
     db, monkeypatch, tmp_path
 ):
     """Opening the workspace woke the VM, and the wake is not finished yet."""
@@ -429,7 +458,7 @@ async def test_a_resume_after_feedback_approves_nothing_when_the_vm_is_already_u
     await _vm_up(job)
 
     await _resume(db, tmp_path, job.id, CHANGE)
-    await _resume(db, tmp_path, job.id)
+    await _refused_resume(db, tmp_path, job.id)
 
     context = await _queued_after_the_wake(job)
     assert context["queued_feedback"] == CHANGE
