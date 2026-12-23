@@ -74,7 +74,7 @@ The ZIP contains:
 - **CPU architecture:** x86-64 (`linux/amd64`) nodes. SRW's images are built
   for amd64 only, so ARM hosts (arm64, such as a Raspberry Pi or AWS Graviton)
   cannot run them.
-- **On the machine you install from:** Bash, `kubectl`, Helm 3.12 or newer,
+- **On the machine you install from:** Bash, `kubectl`, Helm 3.12 or newer (Helm 4 too),
   `ssh-keygen` and `base64`.
 - **DNS and network:** with a domain, point a wildcard record `*.<domain>` and
   `<domain>` itself at the ingress. SRW serves Cockpit on `<domain>` and uses

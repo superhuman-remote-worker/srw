@@ -26,7 +26,7 @@ Install these tools on the host:
 
 - Docker Engine
 - kubectl
-- Helm 3.12 or newer
+- Helm 3.12 or newer, or Helm 4
 - k3d
 - mkcert (multi-host mode only)
 - OpenSSL

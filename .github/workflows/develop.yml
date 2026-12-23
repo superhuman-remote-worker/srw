@@ -196,7 +196,7 @@ jobs:
       - name: Install Helm
         uses: azure/setup-helm@v4
         with:
-          version: v3.17.0
+          version: v4.3.3
 
       - name: Build Helm dependencies
         run: |
@@ -256,7 +256,7 @@ jobs:
       - name: Install Helm
         uses: azure/setup-helm@v4
         with:
-          version: v3.17.0
+          version: v4.3.3
 
       - name: Build Helm dependencies
         run: |
@@ -269,6 +269,33 @@ jobs:
             exit 1
           fi
           echo "OK: invalid-values.yaml was correctly rejected by values.schema.json"
+
+  # ---------------------------------------------------------------------------
+  # The chart with Helm 3. Every other job uses Helm 4; operators may still
+  # install with Helm 3.12 or newer. Hard gate.
+  # ---------------------------------------------------------------------------
+  chart-helm-3:
+    needs: changes
+    if: needs.changes.outputs.chart == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Install Helm 3
+        uses: azure/setup-helm@v4
+        with:
+          version: v3.22.2
+
+      - name: Build Helm dependencies
+        run: bash scripts/helm-dependency-build.sh helm/
+
+      - name: Render every scenario
+        run: bash scripts/check-chart-renders.sh helm/
 
   # ---------------------------------------------------------------------------
   # CodeQL — static analysis for security vulnerabilities
@@ -1371,7 +1398,7 @@ jobs:
       - name: Install Helm
         uses: azure/setup-helm@v4
         with:
-          version: v3.17.0
+          version: v4.3.3
       - name: Build Helm dependencies
         run: |
           bash scripts/helm-dependency-build.sh helm/
@@ -3380,6 +3407,7 @@ jobs:
       - build-fuse-opener
       - chart-test
       - chart-schema-negative
+      - chart-helm-3
     if: >-
       always() && !cancelled() &&
       github.event_name == 'push' &&
@@ -3390,7 +3418,8 @@ jobs:
       needs.test-python.result != 'failure' && needs.test-python.result != 'cancelled' &&
       needs.test-cockpit.result != 'failure' && needs.test-cockpit.result != 'cancelled' &&
       needs.chart-test.result != 'failure' && needs.chart-test.result != 'cancelled' &&
-      needs.chart-schema-negative.result != 'failure' && needs.chart-schema-negative.result != 'cancelled'
+      needs.chart-schema-negative.result != 'failure' && needs.chart-schema-negative.result != 'cancelled' &&
+      needs.chart-helm-3.result != 'failure' && needs.chart-helm-3.result != 'cancelled'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -3413,7 +3442,7 @@ jobs:
       - name: Install Helm
         uses: azure/setup-helm@v4
         with:
-          version: v3.17.0
+          version: v4.3.3
 
       - name: Log in to GHCR
         uses: docker/login-action@v3
