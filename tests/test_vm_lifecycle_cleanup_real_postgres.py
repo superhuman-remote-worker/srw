@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -17,6 +18,7 @@ from uuid import uuid4
 import pytest
 
 from orchestrator.services import vm_provisioner as vm_provisioner_module
+from orchestrator.services.completion_control import COMPLETION_CONTROL_CLAIM_KEY
 from orchestrator.services.lifecycle import (
     InstanceLifecycleReconciler,
     VMInstanceManager,
@@ -24,6 +26,7 @@ from orchestrator.services.lifecycle import (
 from orchestrator.services.vm_provisioner import (
     VMProvisioner,
     VMTeardownIdentity,
+    VMTeardownResult,
     _VMTeardownProbe,
 )
 from orchestrator.services.vm_workspace_recovery_store import (
@@ -196,6 +199,50 @@ async def _reply(db, owner, route):
     )
 
 
+async def _run_again(db, owner):
+    """The real claim: the Job works on, on the VM it still has."""
+    agent = await db.fetchval("SELECT id FROM agents WHERE hostname='pinned-agent'")
+    assert await db.claim_job_for_agent(str(owner), str(agent))
+
+
+async def _resume_ended(db, owner, status):
+    assert await db.queue_job_for_resume(
+        str(owner), {"queued_feedback": "go on"}, expected_status=status
+    )
+
+
+async def _dispatch(db, controller, owner, now):
+    """What the dispatcher does before it starts the owner's next VM."""
+    from orchestrator.services.vm_provisioning_cleanup import recycle_provisioning_vm
+
+    return await recycle_provisioning_vm(
+        str(owner),
+        await _vm(db, owner),
+        db=db,
+        provisioner=controller,
+        recovery_store=VMWorkspaceRecoveryStore(db),
+        now=now,
+    )
+
+
+async def _set_vm(db, owner, **values):
+    await db.execute(
+        "UPDATE jobs SET context=jsonb_set(context,'{vm}',"
+        "context->'vm' || $2::jsonb) WHERE id=$1",
+        owner,
+        json.dumps(values),
+    )
+
+
+async def _claim_runs_out(db, owner):
+    """The reaper's own claim on the Job outlives a crash and a refused delete."""
+    await db.execute(
+        "UPDATE jobs SET context=context-$2::text WHERE id=$1",
+        owner,
+        COMPLETION_CONTROL_CLAIM_KEY,
+    )
+
+
 async def _set_status(db, owner, status):
     await db.execute(
         "UPDATE jobs SET status=$2::text,freeze_data=NULL,"
@@ -212,6 +259,16 @@ def _build(db, controller, *, commands=False, during_save=None):
 
     async def capture(**kwargs):
         saves.append(await kwargs["capture_authority"]())
+        if kwargs.get("entity_type") != "threads":
+            await db.merge_snapshot_context(
+                kwargs["job_id"],
+                {
+                    "status": "available",
+                    "source_type": "vm",
+                    "phase_number": None,
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                },
+            )
         if during_save is not None:
             await during_save()
         return True
@@ -307,7 +364,14 @@ async def test_frozen_paused_job_may_still_be_cleaned_up(db):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("status", "allowed"),
-    [("created", False), ("active", False), ("ended", True)],
+    [
+        ("created", False),
+        ("active", False),
+        ("awaiting_user", False),
+        ("idle", False),
+        ("suspended", False),
+        ("ended", True),
+    ],
 )
 async def test_legacy_cleanup_rechecks_the_session(db, status, allowed):
     thread, identity = await _session(db, status)
@@ -359,12 +423,16 @@ async def test_reply_during_the_save_keeps_the_vm(db):
 
 @pytest.mark.asyncio
 @COMMANDS
-async def test_session_resumed_during_the_save_keeps_its_vm(db, commands):
+@pytest.mark.parametrize("status", [None, "awaiting_user", "idle", "suspended"])
+async def test_session_resumed_during_the_save_keeps_its_vm(db, commands, status):
+    """After its first turn a resumed Session waits for the person."""
     thread, identity = await _session(db)
     controller = ControllerFake(identity)
 
     async def resume():
         assert await db.resume_thread(str(thread))
+        if status is not None:
+            await db.execute("UPDATE threads SET status=$2 WHERE id=$1", thread, status)
 
     _manager, reconciler, saves = _build(
         db, controller, commands=commands, during_save=resume
@@ -504,29 +572,18 @@ async def test_reply_while_the_machine_goes_starts_on_the_kept_disk(db):
         vm_provisioning_decision,
     )
     from orchestrator.services.vm_creation_preflight import VMCreationPreflightStore
-    from orchestrator.services.vm_provisioning_cleanup import recycle_provisioning_vm
     from tests.test_vm_creation_preflight_real_postgres import candidate
 
     owner, route, identity = await _waiting_job(db)
     controller = ControllerFake(identity, terminating=2)
     _manager, reconciler, _saves = _build(db, controller)
 
-    async def dispatch(now):
-        return await recycle_provisioning_vm(
-            str(owner),
-            await _vm(db, owner),
-            db=db,
-            provisioner=controller,
-            recovery_store=VMWorkspaceRecoveryStore(db),
-            now=now,
-        )
-
     await reconciler.tick()
     await _reply(db, owner, route)
-    assert await dispatch(1000.0) == "recovery_held"
+    assert await _dispatch(db, controller, owner, 1000.0) == "recovery_held"
     for _ in range(2):
         await reconciler.tick()
-    assert await dispatch(2000.0) == "completed"
+    assert await _dispatch(db, controller, owner, 2000.0) == "completed"
 
     vm = await _vm(db, owner)
     assert controller.deletes == [{"purge_disk": False}]
@@ -571,7 +628,11 @@ async def test_a_record_whose_owner_was_deleted_is_left_alone_quietly(db, caplog
 @pytest.mark.asyncio
 @COMMANDS
 async def test_a_session_keep_is_finished_once_the_machine_is_gone(db, commands):
-    """An ended Session whose VM cannot be reached for a save keeps its disk."""
+    """An ended Session whose VM could not be saved keeps its disk.
+
+    The process stop still has to reach the VM (faked here). A VM that nothing
+    reaches any more is not deleted at all; that is an open issue.
+    """
     thread, identity = await _session(db)
     await db.execute(
         "UPDATE threads SET metadata=jsonb_set(metadata,'{vm,snapshot_attempts}','5') "
@@ -625,23 +686,166 @@ async def test_an_open_keep_stays_a_keep_when_the_job_ends(db, commands):
 @pytest.mark.asyncio
 @COMMANDS
 @pytest.mark.parametrize("status", ["processing", "waiting_for_reply"])
-async def test_an_admitted_purge_is_not_sent_again_once_the_job_runs(
-    db, caplog, commands, status
-):
+async def test_a_purge_that_was_never_sent_is_withdrawn(db, commands, status):
+    """The Job was resumed. Its VM and disk hold newer work than the purge."""
     owner, route, identity = await _waiting_job(db)
-    await _set_status(db, owner, "completed")
-    admitted = await _admit(db, owner, identity, purge_disk=True)
-    assert admitted.allowed
-    if status == "processing":
-        await _set_status(db, owner, "processing")
-    else:
+    await _set_status(db, owner, "failed")
+    assert (await _admit(db, owner, identity, purge_disk=True)).allowed
+    await _resume_ended(db, owner, "failed")
+    await _run_again(db, owner)
+    if status == "waiting_for_reply":
         await db.execute(
-            "UPDATE jobs SET status='waiting_for_reply',"
+            "UPDATE jobs SET status='waiting_for_reply',assigned_agent_id=NULL,"
             "freeze_data=jsonb_build_object('route_id',$2::text) WHERE id=$1",
             owner,
             str(route),
         )
     controller = ControllerFake(identity)
+    _manager, reconciler, saves = _build(db, controller, commands=commands)
+
+    await reconciler.tick()
+
+    assert controller.deletes == []
+    assert await _admissions(db, owner) == []
+
+    await reconciler.tick()
+
+    assert controller.disk_present
+    if status == "processing":
+        assert (saves, controller.deletes) == ([], [])
+    else:
+        assert (saves, controller.deletes) == ([True], [{"purge_disk": False}])
+
+
+@pytest.mark.asyncio
+@COMMANDS
+async def test_a_purge_that_was_never_sent_saves_the_newer_work_first(db, commands):
+    """Failed, resumed on the same VM, ended again, all between two ticks."""
+    owner, _route, identity = await _waiting_job(db)
+    await _set_status(db, owner, "failed")
+    controller = ControllerFake(identity)
+    _manager, reconciler, saves = _build(db, controller, commands=commands)
+    release = controller.release_vm_captured
+    controller.release_vm_captured = AsyncMock(
+        return_value=VMTeardownResult("remote_operation_busy", False)
+    )
+    await reconciler.tick()
+    assert (saves, controller.deletes) == ([True], [])
+    controller.release_vm_captured = release
+
+    await _resume_ended(db, owner, "failed")
+    await _run_again(db, owner)
+    await _set_status(db, owner, "completed")
+    for _ in range(3):
+        await reconciler.tick()
+
+    assert saves == [True, True]
+    assert controller.deletes[0] == {"purge_disk": True}
+    assert await _admissions(db, owner) == [("lifecycle_vm_delete", "completed")]
+
+
+@pytest.mark.asyncio
+@COMMANDS
+async def test_a_keep_that_was_never_sent_does_not_block_the_running_job(db, commands):
+    """While its record is open, nobody can open the VM and nothing else can end it."""
+    owner, route, identity = await _waiting_job(db)
+    controller = ControllerFake(identity)
+    _manager, reconciler, _saves = _build(db, controller, commands=commands)
+    release = controller.release_vm_captured
+    controller.release_vm_captured = AsyncMock(
+        return_value=VMTeardownResult("remote_operation_busy", False)
+    )
+    await reconciler.tick()
+    controller.release_vm_captured = release
+    assert await _admissions(db, owner) == [("lifecycle_vm_delete", None)]
+
+    await _reply(db, owner, route)
+    await _run_again(db, owner)
+    await reconciler.tick()
+
+    assert await _admissions(db, owner) == []
+    assert controller.deletes == []
+    assert (await _vm(db, owner))["status"] == "ready"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("evidence", ["process_stop", "controller_child"])
+async def test_a_clean_up_that_was_sent_is_never_withdrawn(db, evidence):
+    owner, route, identity = await _waiting_job(db)
+    admitted = await _admit(db, owner, identity, purge_disk=False)
+    await _reply(db, owner, route)
+    if evidence == "process_stop":
+        await _set_vm(db, owner, status="retiring_process_zero")
+    else:
+        await db.execute(
+            "INSERT INTO vm_workspace_cleanup_admissions "
+            "(id,owner_kind,owner_id,pvc_uid,source,request_id,intent_digest,"
+            "parent_admission_id) VALUES($1,'job',$2,$3::uuid,"
+            "'controller_rootdisk_delete',$4,'sha256:child',$5)",
+            uuid4(),
+            owner,
+            identity["pvc_uid"],
+            uuid4(),
+            admitted.admission_id,
+        )
+    store = VMWorkspaceRecoveryStore(db)
+
+    assert not await store.withdraw_unsent_lifecycle_vm_delete(
+        admitted.admission_id, purge_disk=False
+    )
+
+    assert ("lifecycle_vm_delete", None) in await _admissions(db, owner)
+
+
+@pytest.mark.asyncio
+@COMMANDS
+@pytest.mark.parametrize("owner_now", ["resumed", "still_waiting"])
+async def test_a_purge_that_is_done_is_closed_whatever_the_job_does(
+    db, commands, owner_now
+):
+    """The VM and the disk are gone. Only the record was never closed.
+
+    The previous version also purged Jobs that only waited, so such records
+    exist for Jobs that have not ended.
+    """
+    owner, route, identity = await _waiting_job(db)
+    assert (await _admit(db, owner, identity, purge_disk=True)).allowed
+    await db.execute(
+        "INSERT INTO managed_repository_process_zero_receipts "
+        "(owner_kind,owner_id,scope,provisioner,runtime_incarnation) "
+        "VALUES('job',$1,'vm','vm',$2)",
+        owner,
+        identity["generation"],
+    )
+    await _set_vm(db, owner, status="retiring_process_zero")
+    controller = ControllerFake(identity)
+    controller.vm_present = controller.disk_present = False
+    _manager, reconciler, _saves = _build(db, controller, commands=commands)
+    if owner_now == "resumed":
+        await _reply(db, owner, route)
+
+    await reconciler.tick()
+
+    assert controller.deletes == []
+    assert await _admissions(db, owner) == [("lifecycle_vm_delete", "completed")]
+    vm = await _vm(db, owner)
+    assert (vm["status"], vm.get("rootdisk")) == ("deleted", None)
+    if owner_now == "resumed":
+        assert await _dispatch(db, controller, owner, 1000.0) == "completed"
+
+
+@pytest.mark.asyncio
+@COMMANDS
+async def test_a_half_done_purge_never_takes_the_disk_of_a_resumed_job(
+    db, caplog, commands
+):
+    """The VM is gone and the disk is not. Nothing here may delete it."""
+    owner, route, identity = await _waiting_job(db)
+    admitted = await _admit(db, owner, identity, purge_disk=True)
+    await _set_vm(db, owner, status="retiring_process_zero")
+    await _reply(db, owner, route)
+    controller = ControllerFake(identity)
+    controller.vm_present = False
     _manager, reconciler, _saves = _build(db, controller, commands=commands)
 
     with caplog.at_level(logging.WARNING):
@@ -651,13 +855,97 @@ async def test_an_admitted_purge_is_not_sent_again_once_the_job_runs(
     assert controller.deletes == []
     assert controller.disk_present
     named = [
-        record
+        record.getMessage()
         for record in caplog.records
-        if record.levelno == logging.WARNING
-        and str(admitted.admission_id) in record.getMessage()
+        if str(admitted.admission_id) in record.getMessage()
     ]
     assert len(named) == 1
-    assert str(owner) in named[0].getMessage()
+    assert str(owner) in named[0]
+
+
+@pytest.mark.asyncio
+@COMMANDS
+@pytest.mark.parametrize("step", ["_record_kept_disk", "_complete_destructive_cleanup"])
+async def test_a_crash_after_the_vm_is_gone_leaks_no_disk(db, caplog, commands, step):
+    """Killed before the owner's record, or between it and the close."""
+    owner, _route, identity = await _waiting_job(db)
+    controller = ControllerFake(identity)
+    crashed, reconciler, _saves = _build(db, controller, commands=commands)
+    setattr(crashed, step, AsyncMock(side_effect=RuntimeError("killed here")))
+    crashed.settle_open_deletes = AsyncMock(return_value=0)
+    await reconciler.tick()
+    await _claim_runs_out(db, owner)
+
+    await _set_status(db, owner, "completed")
+    _manager, reconciler, _saves = _build(db, controller, commands=commands)
+    caplog.clear()
+    with caplog.at_level(logging.ERROR):
+        for _ in range(3):
+            await reconciler.tick()
+
+    assert [r.getMessage() for r in caplog.records] == []
+    assert await _admissions(db, owner) == [
+        ("lifecycle_vm_delete", "completed"),
+        ("lifecycle_vm_kept_disk", "completed"),
+    ]
+    assert not controller.disk_present
+
+
+# --- the kept-disk sweep and the save of the last run ----------------------
+
+
+@pytest.mark.asyncio
+@COMMANDS
+async def test_the_kept_disk_sweep_leaves_a_live_vm_to_the_reaper(db, commands):
+    """The mark of the earlier VM is still there when the Job runs on the next one."""
+    owner, _route, identity = await _waiting_job(db)
+    await _set_vm(db, owner, rootdisk="kept")
+    await _set_status(db, owner, "completed")
+    controller = ControllerFake(identity)
+    manager, reconciler, saves = _build(db, controller, commands=commands)
+    manager._tcp_probe = AsyncMock(return_value=False)
+
+    await reconciler.tick()
+
+    assert controller.deletes == []
+    assert controller.disk_present
+
+    # Reachable again: saved first, then taken.
+    manager._tcp_probe = AsyncMock(return_value=True)
+    manager._reach_cache.clear()
+    await reconciler.tick()
+
+    assert saves == [True]
+    assert controller.deletes == [{"purge_disk": True}]
+    assert (await _vm(db, owner))["rootdisk"] is None
+
+
+@pytest.mark.asyncio
+@COMMANDS
+async def test_a_save_from_before_the_last_run_is_not_the_final_one(db, commands):
+    """A reply landed during the save, so the Job worked on afterwards."""
+    owner, route, identity = await _waiting_job(db)
+    controller = ControllerFake(identity)
+
+    async def reply_once():
+        if (await db.get_job(str(owner)))["status"] == "waiting_for_reply":
+            await _reply(db, owner, route)
+
+    _manager, reconciler, saves = _build(
+        db, controller, commands=commands, during_save=reply_once
+    )
+    await reconciler.tick()
+    assert (saves, controller.deletes) == ([True], [])
+
+    await _run_again(db, owner)
+    await _set_status(db, owner, "completed")
+
+    # The release at the end of a Job, and the reaper's own path.
+    assert not await controller._terminal_snapshot_already_captured(str(owner))
+    await _claim_runs_out(db, owner)
+    await reconciler.tick()
+    assert saves == [True, True]
+    assert controller.deletes == [{"purge_disk": True}]
 
 
 def test_the_fake_controller_keeps_the_real_signature():

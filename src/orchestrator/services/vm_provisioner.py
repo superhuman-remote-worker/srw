@@ -29,6 +29,7 @@ from orchestrator.services.workspace_lifecycle import (
     WorkspaceNetworkUnavailable,
     workspace_network_tier,
 )
+from shared.workspace_contract import WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY
 from shared.workspace_recovery import WorkspaceRecoveryCode
 from orchestrator.services.nats_bridge import nats_bridge
 from orchestrator.services.vm_lifecycle_auth import (
@@ -130,6 +131,39 @@ def _extract_vm_context(job: dict) -> dict:
         except (json.JSONDecodeError, TypeError):
             ctx = {}
     return ctx.get("vm", {})
+
+
+def job_vm_save_is_final(context: Mapping[str, Any]) -> bool:
+    """True when the Job's save holds everything its VM has done.
+
+    The save must be newer than the VM, and newer than the Job's last claim: a
+    Job that waited may have been saved and then have worked on, on the same VM.
+    That claim is known by its lease, which ends a few minutes after it, so a
+    very short run counts as not saved. Saving it once more is harmless.
+    """
+    snapshot = context.get("snapshot") or {}
+    if (
+        snapshot.get("status") != "available"
+        or snapshot.get("source_type") != "vm"
+        or snapshot.get("phase_number") is not None
+    ):
+        return False
+
+    def epoch(value: Any) -> float:
+        moment = datetime.fromisoformat(str(value))
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        return moment.timestamp()
+
+    try:
+        saved_at = epoch(snapshot.get("created_at"))
+        work_began = float((context.get("vm") or {}).get("provisioned_at") or 0)
+        claim = context.get(WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY) or {}
+        if claim.get("lease_expires_at"):
+            work_began = max(work_began, epoch(claim["lease_expires_at"]))
+    except (AttributeError, TypeError, ValueError):
+        return False
+    return saved_at >= work_began
 
 
 def _extract_thread_vm_context(thread: dict) -> dict:
@@ -2313,6 +2347,19 @@ class VMProvisioner:
             return "superseded"
         return "matched" if purge_disk else "completed"
 
+    async def captured_vm_and_disk_are_gone(
+        self, owner_id: str, identity: VMTeardownIdentity
+    ) -> bool:
+        """The controller proves this exact VM and its disk absent. Sends nothing."""
+        generation = _provision_generation(identity.provision_generation)
+        if generation is None:
+            return False
+        probe = await self._probe_vm_teardown_identity(owner_id, generation)
+        return (
+            self._classify_captured_probe(probe, identity, purge_disk=True)
+            == "completed"
+        )
+
     async def delete_vm_captured(
         self,
         job_id: str,
@@ -2412,7 +2459,8 @@ class VMProvisioner:
         confirmed the exact incarnation gone; re-capturing on every retry
         SSHes into a VM that is already shutting down. The snapshot from the
         first attempt is keyed to this incarnation when it was created after
-        the VM was provisioned, so reuse it instead.
+        the VM was provisioned, so reuse it instead. For a Job it must also be
+        newer than its last run, see :func:`job_vm_save_is_final`.
         """
         if not self._db:
             return False
@@ -2432,22 +2480,8 @@ class VMProvisioner:
             if isinstance(ctx, str):
                 ctx = json.loads(ctx)
             snapshot = ctx.get("snapshot") or {}
-            vm_ctx = (
-                ctx.get("vm") or {}
-                if entity_type == "thread" and isinstance(ctx, Mapping)
-                else _extract_vm_context(row)
-            )
-            if (
-                snapshot.get("status") != "available"
-                or snapshot.get("source_type") != "vm"
-                or snapshot.get("phase_number") is not None
-            ):
-                return False
-            created_at = datetime.fromisoformat(str(snapshot.get("created_at")))
-            if created_at.tzinfo is None:
-                created_at = created_at.replace(tzinfo=timezone.utc)
-            provisioned_at = float(vm_ctx.get("provisioned_at") or 0)
-            reusable = created_at.timestamp() >= provisioned_at
+            # A Session's metadata carries no claim, so only its VM counts.
+            reusable = job_vm_save_is_final(ctx)
             if reusable:
                 logger.info(
                     "Reusing the terminal snapshot already captured for job %s "

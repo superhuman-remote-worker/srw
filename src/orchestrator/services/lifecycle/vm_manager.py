@@ -41,8 +41,13 @@ from orchestrator.services.completion_lifecycle import (
 )
 from orchestrator.services.blocking_effect import joined_blocking_call
 from orchestrator.services.ssh_helpers import orchestrator_can_reach
-from orchestrator.services.vm_provisioner import VMTeardownIdentity, VMTeardownResult
+from orchestrator.services.vm_provisioner import (
+    VMTeardownIdentity,
+    VMTeardownResult,
+    job_vm_save_is_final,
+)
 from orchestrator.services.vm_workspace_recovery_store import (
+    RETIRING_VM_STATUSES,
     VMWorkspaceRecoveryStore,
     bind_vm_cleanup_permit,
     vm_cleanup_kwargs,
@@ -103,10 +108,6 @@ _TORN_DOWN_VM_STATUSES = frozenset({"deleting", "deleted", "suspended"})
 # it (is_healthy=False → force-delete → status 'deleted') would flip it back to
 # the dispatcher's re-provision branch and churn. Skip like torn-down.
 _PARKED_VM_STATUSES = frozenset({"failed"})
-
-# The process stop of a clean-up has begun, so nothing runs on such a VM and
-# nothing is dispatched to it any more.
-_RETIRING_VM_STATUSES = frozenset({"retiring_process_zero", "deleting", "deleted"})
 
 
 def expected_vm_shas() -> set[str]:
@@ -385,6 +386,8 @@ class VMInstanceManager:
         """
         if inst.metadata.get("vm_status") == "suspended":
             return False
+        if inst.metadata.get("open_vm_delete"):
+            return True
         thread_status = inst.metadata.get("thread_status")
         if thread_status is not None:
             turns = inst.metadata.get("total_turns") or 0
@@ -608,9 +611,11 @@ class VMInstanceManager:
 
         The reverse holds as well: an open keep stays a keep, even when its
         owner ends meanwhile (the kept-disk sweep takes the disk then). While
-        its VM retires, ``settle_open_deletes`` finishes it; before that the
-        ordinary path runs again, so the VM is saved once more and
-        ``delete`` repeats the keep.
+        its VM retires, ``settle_open_deletes`` finishes it.
+
+        Neither is replayed while its VM does not retire: nothing was sent, and
+        the owner may have run on that VM since. The ordinary path runs again,
+        so the VM is saved once more and ``delete`` repeats the same request.
         """
         owner_kind = "thread" if inst.metadata.get("scope") == "thread" else "job"
         if (
@@ -650,14 +655,30 @@ class VMInstanceManager:
                     identity = await self._provisioner.capture_vm_teardown_identity(
                         str(owner_id), entity_type=owner_kind
                     )
-            if await self._workspace_recovery_store.open_lifecycle_vm_keep(
-                owner_kind=owner_kind, owner_id=owner_id, identity=identity
+            retiring = inst.metadata.get("vm_status") in RETIRING_VM_STATUSES
+            if await self._workspace_recovery_store.open_lifecycle_vm_delete(
+                owner_kind=owner_kind,
+                owner_id=owner_id,
+                identity=identity,
+                purge_disk=False,
             ):
-                if inst.metadata.get("vm_status") in _RETIRING_VM_STATUSES:
+                if retiring:
                     return known_hold("vm_cleanup_delete_pending")
-                inst.metadata["open_vm_keep"] = True
+                inst.metadata["open_vm_delete"] = "keep"
                 return "none"
             if owner_kind == "thread":
+                return "none"
+            if (
+                not retiring
+                and self._is_terminal(inst)
+                and await self._workspace_recovery_store.open_lifecycle_vm_delete(
+                    owner_kind=owner_kind,
+                    owner_id=owner_id,
+                    identity=identity,
+                    purge_disk=True,
+                )
+            ):
+                inst.metadata["open_vm_delete"] = "purge"
                 return "none"
             canonical_owner, pvc_uid, request_id, intent = (
                 lifecycle_vm_cleanup_identity(
@@ -933,7 +954,7 @@ class VMInstanceManager:
             purge_disk=(
                 purge_disk
                 and self._is_terminal(inst)
-                and not inst.metadata.get("open_vm_keep")
+                and inst.metadata.get("open_vm_delete") != "keep"
             ),
         )
 
@@ -1024,9 +1045,9 @@ class VMInstanceManager:
                     )
                 return False
             if outcome.disposition == "completed":
-                await self._complete_destructive_cleanup(cleanup, outcome="completed")
                 if not purge_disk:
                     await self._record_kept_disk(owner_kind, bound, identity)
+                await self._complete_destructive_cleanup(cleanup, outcome="completed")
             return bool(outcome.deleted)
         except Exception:
             logger.exception("Failed to delete VM %s", inst.id)
@@ -1039,16 +1060,13 @@ class VMInstanceManager:
 
         Marks the disk for the kept-disk sweep, and lets the owner's next VM
         start. Only for the VM that was deleted: a newer one keeps its record.
+
+        Written before the clean-up is closed. After a crash in between, the
+        open record is finished by ``settle_open_deletes``; the other way
+        round nothing would name the disk any more.
         """
-        merge = (
-            self._db.merge_thread_vm_context_if_provision_generation
-            if owner_kind == "thread"
-            else self._db.merge_vm_context_if_provision_generation
-        )
-        if not await merge(
-            owner_id,
-            identity.provision_generation,
-            {"status": "deleted", "rootdisk": "kept"},
+        if not await self._merge_vm_record(
+            owner_kind, owner_id, identity, {"status": "deleted", "rootdisk": "kept"}
         ):
             logger.warning(
                 "Kept rootdisk of %s %s was not recorded: its VM record changed",
@@ -1056,18 +1074,34 @@ class VMInstanceManager:
                 owner_id,
             )
 
+    async def _merge_vm_record(
+        self,
+        owner_kind: str,
+        owner_id: str,
+        identity: VMTeardownIdentity,
+        updates: dict[str, Any],
+    ) -> bool:
+        merge = (
+            self._db.merge_thread_vm_context_if_provision_generation
+            if owner_kind == "thread"
+            else self._db.merge_vm_context_if_provision_generation
+        )
+        return bool(await merge(owner_id, identity.provision_generation, updates))
+
     async def settle_open_deletes(self) -> int:
-        """Finish the keeps whose delete was accepted but not proven.
+        """Finish or take back the lifecycle deletes that are still open.
 
-        The controller answers when Kubernetes accepted a delete, not when the
-        machine is gone. Until then the record stays open, and an open record
-        blocks every other clean-up of its owner and the owner's next VM. So
-        this does not ask what the owner does by now: its VM is retiring, and
-        repeating the exact keep is what both the reaper and the dispatcher
-        wait for.
+        An open record blocks access to the VM, every other clean-up of its
+        owner and the owner's next VM. The reaper only sees owners that wait or
+        have ended, so this looks at every open record:
 
-        An open purge whose owner runs again is never repeated, because its
-        disk holds newer work. Nothing here can close it, so it is named once.
+        - A keep whose VM retires is repeated. The controller answers when
+          Kubernetes accepted a delete, not when the machine is gone.
+        - A purge that is done, VM and disk proven gone, is closed.
+        - A delete that was never sent is taken back once its owner went on.
+
+        A purge that took the VM but not the disk of an owner that went on is
+        never repeated: the disk holds its work. It is named once in the log.
         """
         if not self._provisioner_available() or self._db is None:
             return 0
@@ -1087,54 +1121,90 @@ class VMInstanceManager:
 
     async def _settle_open_delete(self, row: Any) -> bool:
         owner_kind, owner_id = row["owner_kind"], row["owner_id"]
+        store = self._workspace_recovery_store
         async with asyncio.timeout(LIFECYCLE_EXTERNAL_TIMEOUT_SECONDS):
             identity = await self._provisioner.capture_vm_teardown_identity(
                 owner_id, entity_type=owner_kind
             )
-        keep = await self._workspace_recovery_store.open_lifecycle_vm_keep(
-            owner_kind=owner_kind, owner_id=UUID(owner_id), identity=identity
-        )
-        if keep is None:
-            ended = _TERMINAL_JOB_STATUSES | _TERMINAL_THREAD_STATUSES
-            if (
-                row["owner_status"] not in ended
-                and row["id"] not in self._reported_admissions
-            ):
-                self._reported_admissions.add(row["id"])
-                logger.warning(
-                    "VM clean-up %s of %s %s is open but its owner is %s again: "
-                    "its disk is not deleted, and no other clean-up of this "
-                    "owner can start until it has ended",
-                    row["id"],
-                    owner_kind,
-                    owner_id,
-                    row["owner_status"],
+        for purge_disk in (False, True):
+            cleanup = await store.open_lifecycle_vm_delete(
+                owner_kind=owner_kind,
+                owner_id=UUID(owner_id),
+                identity=identity,
+                purge_disk=purge_disk,
+            )
+            if cleanup is not None:
+                break
+        else:
+            self._report_open_delete(row)
+            return False
+        retiring = row["vm_status"] in RETIRING_VM_STATUSES
+        if not retiring and await store.withdraw_unsent_lifecycle_vm_delete(
+            row["id"], purge_disk=purge_disk
+        ):
+            logger.info(
+                "VM clean-up %s of %s %s was never sent and is taken back: its "
+                "owner is %s",
+                row["id"],
+                owner_kind,
+                owner_id,
+                row["owner_status"],
+            )
+            return True
+        if not purge_disk:
+            if not retiring:
+                # The owner still waits or has ended: the reaper repeats it.
+                return False
+        else:
+            async with asyncio.timeout(LIFECYCLE_EXTERNAL_TIMEOUT_SECONDS):
+                gone = await self._provisioner.captured_vm_and_disk_are_gone(
+                    owner_id, identity
                 )
-            return False
-        if row["vm_status"] not in _RETIRING_VM_STATUSES:
-            # Nothing was sent yet. The VM is still listed and may be in use.
-            return False
+            if not gone:
+                # The reaper repeats the purge of an ended owner.
+                self._report_open_delete(row)
+                return False
         if owner_kind == "job":
             from orchestrator.services.vm_workspace_recovery_store import (
                 prepare_vm_cleanup_resource,
             )
 
-            await prepare_vm_cleanup_resource(self._workspace_recovery_store, keep)
+            await prepare_vm_cleanup_resource(store, cleanup)
         async with asyncio.timeout(LIFECYCLE_EXTERNAL_TIMEOUT_SECONDS):
             outcome = await self._provisioner.release_vm_captured(
                 owner_id,
                 identity,
-                purge_disk=False,
+                purge_disk=purge_disk,
                 entity_type=owner_kind,
                 capture_snapshot=False,
                 record_deleted_status=False,
-                **vm_cleanup_kwargs(keep),
+                **vm_cleanup_kwargs(cleanup),
             )
         if outcome.disposition != "completed":
             return False
-        await self._complete_destructive_cleanup(keep, outcome="completed")
-        await self._record_kept_disk(owner_kind, owner_id, identity)
+        if purge_disk:
+            await self._merge_vm_record(
+                owner_kind, owner_id, identity, {"status": "deleted", "rootdisk": None}
+            )
+        else:
+            await self._record_kept_disk(owner_kind, owner_id, identity)
+        await self._complete_destructive_cleanup(cleanup, outcome="completed")
         return True
+
+    def _report_open_delete(self, row: Any) -> None:
+        ended = _TERMINAL_JOB_STATUSES | _TERMINAL_THREAD_STATUSES
+        if row["owner_status"] in ended or row["id"] in self._reported_admissions:
+            return
+        self._reported_admissions.add(row["id"])
+        logger.warning(
+            "VM clean-up %s of %s %s is open but its owner is %s: no disk is "
+            "deleted, and no other clean-up or VM of this owner can start until "
+            "it has ended",
+            row["id"],
+            row["owner_kind"],
+            row["owner_id"],
+            row["owner_status"],
+        )
 
     async def reap_orphans(self) -> int:
         """Backstop GC: delete VMs whose owning row is gone from BOTH tables.
@@ -1279,9 +1349,13 @@ class VMInstanceManager:
         The marker is cleared only after a delete the provisioner accepted, so
         a failed purge stays on the worklist instead of being silently
         forgotten. A DB error reclaims nothing: unknown is not terminal.
+
+        The marker outlives the next VM's start, so a VM the reaper still lists
+        is left to the reaper: it saves first, and it waits for an open IDE.
         """
         if not self._provisioner_available() or self._db is None:
             return 0
+        sweepable = ["", *_TORN_DOWN_VM_STATUSES, *_PARKED_VM_STATUSES]
         try:
             async with self._db.acquire() as conn:
                 if self._completion_lifecycle is None:
@@ -1291,6 +1365,7 @@ class VMInstanceManager:
                         FROM jobs
                         WHERE status = ANY($1::text[])
                           AND context->'vm'->>'rootdisk' = 'kept'
+                          AND COALESCE(context->'vm'->>'status','') = ANY($2::text[])
                           AND execution_lane IS DISTINCT FROM 'stateless'
                           AND COALESCE(context->'_job_terminal_vm_cleanup'->>'retention_policy','') <> '4'
                           AND NOT EXISTS (SELECT 1 FROM vm_job_cancel_retention_authorities a
@@ -1304,6 +1379,7 @@ class VMInstanceManager:
                         LIMIT 100
                         """,
                         list(_TERMINAL_JOB_STATUSES),
+                        sweepable,
                     )
                 else:
                     rows = await conn.fetch(
@@ -1314,6 +1390,7 @@ class VMInstanceManager:
                         FROM jobs
                         WHERE status = ANY($1::text[])
                           AND context->'vm'->>'rootdisk' = 'kept'
+                          AND COALESCE(context->'vm'->>'status','') = ANY($2::text[])
                           AND execution_lane IS DISTINCT FROM 'stateless'
                           AND COALESCE(context->'_job_terminal_vm_cleanup'->>'retention_policy','') <> '4'
                           AND NOT EXISTS (SELECT 1 FROM vm_job_cancel_retention_authorities a
@@ -1327,6 +1404,7 @@ class VMInstanceManager:
                         LIMIT 100
                         """,
                         list(_TERMINAL_JOB_STATUSES),
+                        sweepable,
                     )
         except Exception:
             logger.exception("Kept-disk sweep: query failed")
@@ -1659,7 +1737,7 @@ class VMInstanceManager:
                     "ide_session_status": _coerce_jsonb(ctx.get("ide_session")).get(
                         "status"
                     ),
-                    "snapshot_status": _coerce_jsonb(ctx.get("snapshot")).get("status"),
+                    "snapshot_status": self._job_save_status(ctx),
                 }
             )
         for r in thread_rows:
@@ -1682,6 +1760,17 @@ class VMInstanceManager:
                 }
             )
         return rows
+
+    @staticmethod
+    def _job_save_status(context: dict[str, Any]) -> str | None:
+        """``available`` only for a save of the last run on the present VM."""
+        saved = _coerce_jsonb(context.get("snapshot"))
+        status = saved.get("status")
+        if status == "available" and not job_vm_save_is_final(
+            {**context, "snapshot": saved, "vm": _coerce_jsonb(context.get("vm"))}
+        ):
+            return "outdated"
+        return status
 
     def _row_to_instance(self, row: dict[str, Any]) -> Instance | None:
         scope = row["scope"]

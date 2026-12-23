@@ -1854,7 +1854,7 @@ class TestOpenPurgeReplay:
         owner, generation, vm_uid, pvc_uid = (uuid4() for _ in range(4))
         store = MagicMock()
         store.has_open_lifecycle_vm_delete = AsyncMock(return_value=True)
-        store.open_lifecycle_vm_keep = AsyncMock(return_value=None)
+        store.open_lifecycle_vm_delete = AsyncMock(return_value=None)
         store.resume_open_lifecycle_vm_delete = AsyncMock(
             return_value=CleanupPermit(allowed=True, admission_id=uuid4())
         )
@@ -1904,7 +1904,7 @@ class TestOpenPurgeReplay:
         owner, generation, vm_uid, pvc_uid = (uuid4() for _ in range(4))
         store = MagicMock()
         store.has_open_lifecycle_vm_delete = AsyncMock(return_value=True)
-        store.open_lifecycle_vm_keep = AsyncMock(return_value=None)
+        store.open_lifecycle_vm_delete = AsyncMock(return_value=None)
         store.resume_open_lifecycle_vm_delete = AsyncMock(
             return_value=CleanupPermit(allowed=True, admission_id=uuid4())
         )
@@ -1957,7 +1957,7 @@ class TestOpenPurgeReplay:
         owner, generation, vm_uid, pvc_uid = (uuid4() for _ in range(4))
         store = MagicMock()
         store.has_open_lifecycle_vm_delete = AsyncMock(return_value=True)
-        store.open_lifecycle_vm_keep = AsyncMock(return_value=None)
+        store.open_lifecycle_vm_delete = AsyncMock(return_value=None)
         store.resume_open_lifecycle_vm_delete = AsyncMock(
             return_value=CleanupPermit(allowed=True, admission_id=uuid4())
         )
@@ -2007,7 +2007,7 @@ class TestOpenPurgeReplay:
         owner, generation, vm_uid, pvc_uid = (uuid4() for _ in range(4))
         store = MagicMock()
         store.has_open_lifecycle_vm_delete = AsyncMock(return_value=True)
-        store.open_lifecycle_vm_keep = AsyncMock(return_value=None)
+        store.open_lifecycle_vm_delete = AsyncMock(return_value=None)
         parent = CleanupPermit(allowed=True, admission_id=uuid4())
         store.resume_open_lifecycle_vm_delete = AsyncMock(return_value=parent)
         mgr, provisioner, _, _, _ = _make_manager(workspace_recovery_store=store)
@@ -2076,7 +2076,7 @@ class TestOpenPurgeReplay:
         owner, generation, vm_uid, pvc_uid = (uuid4() for _ in range(4))
         store = MagicMock()
         store.has_open_lifecycle_vm_delete = AsyncMock(return_value=True)
-        store.open_lifecycle_vm_keep = AsyncMock(return_value=None)
+        store.open_lifecycle_vm_delete = AsyncMock(return_value=None)
         store.resume_open_lifecycle_vm_delete = AsyncMock(
             return_value=CleanupPermit(allowed=True, admission_id=uuid4())
         )
@@ -2125,7 +2125,7 @@ class TestOpenPurgeReplay:
         owner, generation, vm_uid, pvc_uid = (uuid4() for _ in range(4))
         store = MagicMock()
         store.has_open_lifecycle_vm_delete = AsyncMock(return_value=True)
-        store.open_lifecycle_vm_keep = AsyncMock(return_value=None)
+        store.open_lifecycle_vm_delete = AsyncMock(return_value=None)
         store.resume_open_lifecycle_vm_delete = AsyncMock(
             return_value=CleanupPermit(allowed=True, admission_id=uuid4())
         )
@@ -2165,7 +2165,7 @@ class TestOpenPurgeReplay:
         owner, generation, vm_uid, pvc_uid = (uuid4() for _ in range(4))
         store = MagicMock()
         store.has_open_lifecycle_vm_delete = AsyncMock(return_value=True)
-        store.open_lifecycle_vm_keep = AsyncMock(return_value=None)
+        store.open_lifecycle_vm_delete = AsyncMock(return_value=None)
         original = CleanupPermit(allowed=True, admission_id=uuid4())
         store.resume_open_lifecycle_vm_delete = AsyncMock(return_value=original)
         mgr, provisioner, _, _, _ = _make_manager(workspace_recovery_store=store)
@@ -2212,7 +2212,7 @@ class TestOpenPurgeReplay:
         owner, generation, vm_uid, pvc_uid = (uuid4() for _ in range(4))
         store = MagicMock()
         store.has_open_lifecycle_vm_delete = AsyncMock(return_value=True)
-        store.open_lifecycle_vm_keep = AsyncMock(return_value=None)
+        store.open_lifecycle_vm_delete = AsyncMock(return_value=None)
         store.resume_open_lifecycle_vm_delete = AsyncMock(
             return_value=CleanupPermit(allowed=True, admission_id=uuid4())
         )
