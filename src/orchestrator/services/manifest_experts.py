@@ -147,6 +147,61 @@ def refuse_contradicting_extends(
             raise HTTPException(422, message)
 
 
+def refuse_empty_todo_templates(
+    config: Any,
+    *,
+    config_name: str | None,
+    asset_name: str | None = None,
+    layers: Any = (),
+) -> None:
+    """422 when an authored Expert plans in phases on a base whose to-do
+    template lists no to-do (``todos: []``): the job would get the built-in
+    to-dos back. The templates come from ``asset_name``'s folder, else from
+    the base's. Save paths only: a stored Expert keeps running, and the job's
+    log says it.
+    """
+    from shared.runtime.core.loader import (
+        resolve_bundled_config_path,
+        unsupported_todo_template,
+    )
+
+    if not config_name and not asset_name:
+        return  # a role's root brings no templates of its own
+    try:
+        config_path, asset_dir = resolve_bundled_config_path(
+            config_name or "worker_base"
+        )
+        if asset_name:
+            _, asset_dir = resolve_bundled_config_path(asset_name)
+    except ValueError:
+        return  # the base itself is refused by its own check
+    message = unsupported_todo_template(
+        config_path,
+        asset_dir,
+        [config, *(layers if isinstance(layers, list) else ())],
+    )
+    if message:
+        raise HTTPException(422, message)
+
+
+def refuse_unsupported_spec(spec: Any, *, expert_type: str | None = None) -> None:
+    """The write-time rules on an authored Expert manifest spec (an applied
+    document, a Project's inline Expert or a Job's inline Expert). A no-op for
+    another adapter; the private config is read, never merged."""
+    runtime = spec.get("runtime") if isinstance(spec, dict) else None
+    refuse_contradicting_spec_extends(spec, expert_type=expert_type)
+    if not isinstance(runtime, dict) or runtime.get("adapter") != SRW_HARNESS_ADAPTER:
+        return
+    private = runtime.get("config")
+    if isinstance(private, dict):
+        refuse_empty_todo_templates(
+            private.get("config"),
+            config_name=private.get("config_name"),
+            asset_name=private.get("asset_name"),
+            layers=private.get("layers", ()),
+        )
+
+
 def refuse_contradicting_spec_extends(
     spec: Any, *, expert_type: str | None = None
 ) -> None:

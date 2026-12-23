@@ -150,6 +150,20 @@ def _refuse_contradicting_extends(
     )
 
 
+def _refuse_empty_todo_templates(config: Any, source: dict[str, Any]) -> None:
+    """422 when the saved Expert would plan in phases with a to-do template
+    that lists no to-do. ``source`` names its base and assets: the edited row,
+    or what is copied. A new Expert starts on its role's root, which is fine."""
+    from orchestrator.services.manifest_experts import refuse_empty_todo_templates
+
+    refuse_empty_todo_templates(
+        config,
+        config_name=source.get("harness_config_name"),
+        asset_name=source.get("harness_asset_name"),
+        layers=source.get("harness_config_layers") or [],
+    )
+
+
 def default_expert_summary(row: dict[str, Any] | None) -> dict[str, Any] | None:
     if not row:
         return None
@@ -341,6 +355,7 @@ class ExpertAuthoringService:
                 {"harness_config_name": existing.get("harness_config_name")},
                 expert_type=existing.get("expert_type"),
             )
+            _refuse_empty_todo_templates(body.config, existing)
             await self.catalog.require_visible_roster_refs(body.config, user=user)
             await self.catalog.require_visible_skill_refs(body.config, user=user)
         await write_policy.enforce_save(body.config or {}, user=user)
@@ -432,6 +447,7 @@ class ExpertAuthoringService:
         _refuse_contradicting_extends(
             src["config"], src, expert_type=src.get("expert_type")
         )
+        _refuse_empty_todo_templates(src["config"], src)
         # The copier must see the skills the copy names (expert_skills.md D3).
         await self.catalog.require_visible_skill_refs(src["config"], user=user)
         # Fifth of five expert-write routes. The other four call
@@ -661,6 +677,7 @@ class ExpertAuthoringService:
         _refuse_contradicting_extends(
             source["config"], source, expert_type=source.get("expert_type")
         )
+        _refuse_empty_todo_templates(source["config"], source)
         source["prompts"] = (
             validate_expert_prompt_source_or_422(source.get("prompts") or {}) or {}
         )

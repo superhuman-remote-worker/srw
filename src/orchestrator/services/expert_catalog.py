@@ -31,6 +31,7 @@ from shared.runtime.core.loader import (
     prune_ignored_keys,
     reroot_extends,
     resolve_config_path,
+    unsupported_todo_template,
 )
 from shared.runtime.core.loader import INHERIT_MODEL
 from shared.runtime.core.tool_policy import enumerate_only_members
@@ -95,6 +96,11 @@ def expert_info_from_dir(entry: Path, *, library: bool = False) -> ExpertInfo | 
         expert_type: Literal["worker", "session"] = (
             "session" if root == "session_base" else "worker"
         )
+        # An installed expert is a file, so nobody refuses it on a save: say
+        # it where the operator reads which experts are there.
+        problem = unsupported_todo_template(str(config_path), entry)
+        if problem:
+            logger.warning("Expert %r: %s", entry.name, problem)
 
         description = str(data.get("description") or "").strip()
         # Summarize tools if no description

@@ -189,7 +189,7 @@ config/
     ├── instructions.md                  # Default agent instructions
     ├── instructions_minimax.md          # MiniMax M2.7-optimized instructions
     ├── instructions_minimax_m3.md       # MiniMax M3 instructions (+ multimodal / long-context guidance)
-    ├── strategic_todos_initial.yaml     # Initial todos for job start
+    ├── strategic_todos_initial.yaml     # Initial todos for job start (at least one, see "Phases")
     ├── strategic_todos_transition.yaml  # Todos for phase transitions
     ├── strategic_todos_resume.yaml      # Todos for job resume with feedback
     ├── live_tactical_todos.yaml         # First (tactical) phase of a live-session job
@@ -571,6 +571,12 @@ It keeps the expert's persona, its own `instructions.md`, its tools,
 connectors and model, and the job's autonomy level. A job without phases
 stops once, at its end, so `partial`, `guided` and `dependent` act like
 `review`.
+
+A to-do template of an expert that plans in phases lists at least one to-do.
+An empty list (`todos: []`) is not supported: an expert that is copied, edited
+or applied with one is refused, and a job of an installed expert gets the
+built-in to-dos and a warning in its log. For a job without predefined to-dos,
+set `phases: false`. A missing template is fine: the framework's is used.
 
 An expert can bring its own method for jobs without phases. Put these files in
 its folder:

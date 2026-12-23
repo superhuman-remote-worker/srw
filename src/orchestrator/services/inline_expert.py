@@ -65,7 +65,10 @@ def admit_inline_expert(
     from orchestrator.services.manifest_execution_snapshot import (
         validate_srw_authored_fragment,
     )
-    from orchestrator.services.manifest_experts import refuse_contradicting_extends
+    from orchestrator.services.manifest_experts import (
+        refuse_contradicting_extends,
+        refuse_empty_todo_templates,
+    )
     from orchestrator.services.manifest_approved_images import approved_image_entry
     from orchestrator.services.manifest_runtime_ownership import (
         require_srw_launch_configuration,
@@ -105,6 +108,12 @@ def admit_inline_expert(
             raise HTTPException(
                 422, "SRW harness asset_name does not select installed assets."
             )
+    refuse_empty_todo_templates(
+        private.get("config"),
+        config_name=config_name,
+        asset_name=asset_name,
+        layers=private.get("layers", []),
+    )
     prompts = validate_expert_prompt_source_or_422(private.get("prompts") or {})
     row = srw_expert_row(
         {

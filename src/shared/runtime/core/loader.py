@@ -8233,6 +8233,113 @@ def load_strategic_todos_template(
         )
 
 
+def empty_todo_template_message(filename: str) -> str:
+    """What an expert's author reads about a to-do template without a to-do."""
+    return (
+        f"{filename} has an empty to-do list (todos: []), which is not "
+        "supported. List at least one to-do, remove the file to use the "
+        "framework's list, or set phases: false in the expert's config for a "
+        "job without predefined to-dos."
+    )
+
+
+def _empty_todo_templates(asset_dir: Union[str, Path]) -> List[str]:
+    """The to-do templates in an expert's folder that list no to-do.
+
+    A template whose list depends on the job's tools (Jinja) is not judged
+    here; the job that gets nothing out of it says so in its log. The to-do
+    files of a job without phases follow a rule of their own (exactly one
+    to-do, else the framework's).
+    """
+    empty: List[str] = []
+    for path in sorted(Path(asset_dir).glob("*todos*.yaml")):
+        if path.name.startswith("direct_task_"):
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+            data = None if "{%" in text else yaml.safe_load(text)
+        except (OSError, UnicodeDecodeError, yaml.YAMLError):
+            continue  # an unreadable template fails where it is loaded
+        if isinstance(data, dict) and data.get("todos") == []:
+            empty.append(path.name)
+    return empty
+
+
+def unsupported_todo_template(
+    config_path: str,
+    asset_dir: Optional[Union[str, Path]],
+    fragments: Any = (),
+) -> Optional[str]:
+    """Why an expert's to-do templates cannot be used, or None when they can.
+
+    ``config_path`` is the expert's config file, or its base's; ``asset_dir``
+    is the folder its templates come from; ``fragments`` are config layers on
+    top (a stored expert's). An expert that does not plan in phases never uses
+    its to-do templates, so an empty one does no harm there.
+    """
+    empty = _empty_todo_templates(asset_dir) if asset_dir else []
+    if not empty:
+        return None
+    from shared.job_phases import PHASES_KEY, plans_in_phases
+
+    stated = [f for f in fragments if isinstance(f, dict) and PHASES_KEY in f]
+    config = stated[-1] if stated else load_and_merge_config(config_path)
+    return empty_todo_template_message(empty[0]) if plans_in_phases(config) else None
+
+
+def _instruction_todos_from_config(
+    instruction_type: str,
+    config: Optional["AgentConfig"],
+    tool_names: Optional[List[str]],
+) -> List[Dict[str, Any]]:
+    """One todo-list instruction (``<type>.yaml``) in TodoManager format.
+
+    Frozen content (``_resolved_instructions``) wins, then the expert's file,
+    then the framework template. ``[]`` when there is none, or when the one
+    there is lists no to-do: the caller then uses its built-in to-dos, and the
+    log says which of the two it was. An empty list is refused where an expert
+    is saved; here it only warns, so a stored expert keeps running.
+    """
+    deployment_dir = config._deployment_dir if config else None
+    model = config.llm.model if config else ""
+    resolved_content = None
+    if config:
+        resolved = config.extra.get("_resolved_instructions", {}) or {}
+        resolved_content = resolved.get(instruction_type)
+    filename = f"{instruction_type}.yaml"
+    try:
+        raw_todos = load_strategic_todos_template(
+            filename,
+            deployment_dir=deployment_dir,
+            model=model,
+            resolved_content=resolved_content,
+            tool_names=tool_names,
+        )
+    except FileNotFoundError:
+        logger.warning(
+            "%s not found; the built-in to-dos are used instead. Create "
+            "config/templates/%s or an expert override.",
+            filename,
+            filename,
+        )
+        return []
+    if not raw_todos:
+        logger.warning(
+            "Expert %r: %s The built-in to-dos are used instead.",
+            getattr(config, "agent_id", "?"),
+            empty_todo_template_message(filename),
+        )
+    return [
+        {
+            "id": f"todo_{t['id']}",
+            "content": t["content"],
+            "status": "pending",
+            "priority": "medium",
+        }
+        for t in raw_todos
+    ]
+
+
 def get_initial_strategic_todos_from_config(
     config: Optional["AgentConfig"] = None,
     tool_names: Optional[List[str]] = None,
@@ -8250,40 +8357,7 @@ def get_initial_strategic_todos_from_config(
         List of todo dicts ready for TodoManager.set_todos_from_list():
         [{"id": "todo_1", "content": "...", "status": "pending", "priority": "medium"}, ...]
     """
-    deployment_dir = config._deployment_dir if config else None
-    model = config.llm.model if config else ""
-
-    # Check for pre-resolved content
-    resolved_content = None
-    if config:
-        resolved = config.extra.get("_resolved_instructions", {})
-        resolved_content = resolved.get("strategic_todos_initial")
-
-    try:
-        raw_todos = load_strategic_todos_template(
-            "strategic_todos_initial.yaml",
-            deployment_dir=deployment_dir,
-            model=model,
-            resolved_content=resolved_content,
-            tool_names=tool_names,
-        )
-    except FileNotFoundError:
-        logger.warning(
-            "strategic_todos_initial.yaml not found, using empty list. "
-            "Create config/templates/strategic_todos_initial.yaml or deployment override."
-        )
-        return []
-
-    # Convert to TodoManager format
-    return [
-        {
-            "id": f"todo_{t['id']}",
-            "content": t["content"],
-            "status": "pending",
-            "priority": "medium",
-        }
-        for t in raw_todos
-    ]
+    return _instruction_todos_from_config("strategic_todos_initial", config, tool_names)
 
 
 def get_transition_strategic_todos_from_config(
@@ -8303,40 +8377,9 @@ def get_transition_strategic_todos_from_config(
         List of todo dicts ready for TodoManager.set_todos_from_list():
         [{"id": "todo_1", "content": "...", "status": "pending", "priority": "medium"}, ...]
     """
-    deployment_dir = config._deployment_dir if config else None
-    model = config.llm.model if config else ""
-
-    # Check for pre-resolved content
-    resolved_content = None
-    if config:
-        resolved = config.extra.get("_resolved_instructions", {})
-        resolved_content = resolved.get("strategic_todos_transition")
-
-    try:
-        raw_todos = load_strategic_todos_template(
-            "strategic_todos_transition.yaml",
-            deployment_dir=deployment_dir,
-            model=model,
-            resolved_content=resolved_content,
-            tool_names=tool_names,
-        )
-    except FileNotFoundError:
-        logger.warning(
-            "strategic_todos_transition.yaml not found, using empty list. "
-            "Create config/templates/strategic_todos_transition.yaml or deployment override."
-        )
-        return []
-
-    # Convert to TodoManager format
-    return [
-        {
-            "id": f"todo_{t['id']}",
-            "content": t["content"],
-            "status": "pending",
-            "priority": "medium",
-        }
-        for t in raw_todos
-    ]
+    return _instruction_todos_from_config(
+        "strategic_todos_transition", config, tool_names
+    )
 
 
 def get_resume_strategic_todos_from_config(
@@ -8356,81 +8399,7 @@ def get_resume_strategic_todos_from_config(
         List of todo dicts ready for TodoManager.set_todos_from_list():
         [{"id": "todo_1", "content": "...", "status": "pending", "priority": "medium"}, ...]
     """
-    deployment_dir = config._deployment_dir if config else None
-    model = config.llm.model if config else ""
-
-    # Check for pre-resolved content
-    resolved_content = None
-    if config:
-        resolved = config.extra.get("_resolved_instructions", {})
-        resolved_content = resolved.get("strategic_todos_resume")
-
-    try:
-        raw_todos = load_strategic_todos_template(
-            "strategic_todos_resume.yaml",
-            deployment_dir=deployment_dir,
-            model=model,
-            resolved_content=resolved_content,
-            tool_names=tool_names,
-        )
-    except FileNotFoundError:
-        logger.warning(
-            "strategic_todos_resume.yaml not found, using empty list. "
-            "Create config/templates/strategic_todos_resume.yaml or deployment override."
-        )
-        return []
-
-    # Convert to TodoManager format
-    return [
-        {
-            "id": f"todo_{t['id']}",
-            "content": t["content"],
-            "status": "pending",
-            "priority": "medium",
-        }
-        for t in raw_todos
-    ]
-
-
-def _instruction_todos_from_config(
-    instruction_type: str,
-    config: Optional["AgentConfig"],
-    tool_names: Optional[List[str]],
-) -> List[Dict[str, Any]]:
-    """One todo-list instruction (``<type>.yaml``) in TodoManager format.
-
-    Frozen content (``_resolved_instructions``) wins, then the expert's file,
-    then the framework template; ``[]`` when none exists.
-    """
-    deployment_dir = config._deployment_dir if config else None
-    model = config.llm.model if config else ""
-    resolved_content = None
-    if config:
-        resolved = config.extra.get("_resolved_instructions", {}) or {}
-        resolved_content = resolved.get(instruction_type)
-    try:
-        raw_todos = load_strategic_todos_template(
-            f"{instruction_type}.yaml",
-            deployment_dir=deployment_dir,
-            model=model,
-            resolved_content=resolved_content,
-            tool_names=tool_names,
-        )
-    except FileNotFoundError:
-        logger.warning(
-            f"{instruction_type}.yaml not found, using empty list. Create "
-            f"config/templates/{instruction_type}.yaml or an expert override."
-        )
-        return []
-    return [
-        {
-            "id": f"todo_{t['id']}",
-            "content": t["content"],
-            "status": "pending",
-            "priority": "medium",
-        }
-        for t in raw_todos
-    ]
+    return _instruction_todos_from_config("strategic_todos_resume", config, tool_names)
 
 
 def get_live_tactical_todos_from_config(

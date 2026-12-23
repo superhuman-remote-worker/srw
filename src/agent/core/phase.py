@@ -76,7 +76,8 @@ def get_initial_strategic_todos(
     plan creation, and first phase todo generation.
 
     Loads from strategic_todos_initial.yaml template with deployment override support.
-    Falls back to hardcoded defaults if template not found.
+    Falls back to built-in todos when there is no template or it lists none;
+    the loader's log line says which.
 
     Args:
         config: Agent configuration for deployment directory. If None, uses
@@ -101,8 +102,8 @@ def get_initial_strategic_todos(
             for t in todo_list
         ]
 
-    # Fallback to hardcoded defaults (for backward compatibility)
-    logger.warning("Using hardcoded initial strategic todos (template not found)")
+    # No template, or one without a to-do: the built-in ones
+    logger.warning("Using the built-in initial strategic todos")
     return [
         PredefinedTodo(
             id=1,
@@ -146,7 +147,8 @@ def get_transition_strategic_todos(
     phase, updating memory, and planning the next phase.
 
     Loads from strategic_todos_transition.yaml template with deployment override support.
-    Falls back to hardcoded defaults if template not found.
+    Falls back to built-in todos when there is no template or it lists none;
+    the loader's log line says which.
 
     Args:
         config: Agent configuration for deployment directory. If None, uses
@@ -173,8 +175,8 @@ def get_transition_strategic_todos(
             for t in todo_list
         ]
 
-    # Fallback to hardcoded defaults (for backward compatibility)
-    logger.warning("Using hardcoded transition strategic todos (template not found)")
+    # No template, or one without a to-do: the built-in ones
+    logger.warning("Using the built-in transition strategic todos")
     return [
         PredefinedTodo(
             id=1,
@@ -217,7 +219,8 @@ def get_resume_strategic_todos(
     evaluating outputs, adapting the plan, and creating corrective todos.
 
     Loads from strategic_todos_resume.yaml template with deployment override support.
-    Falls back to hardcoded defaults if template not found.
+    Falls back to built-in todos when there is no template or it lists none;
+    the loader's log line says which.
 
     Args:
         config: Agent configuration for deployment directory. If None, uses
@@ -242,8 +245,8 @@ def get_resume_strategic_todos(
             for t in todo_list
         ]
 
-    # Fallback to hardcoded defaults (for backward compatibility)
-    logger.warning("Using hardcoded resume strategic todos (template not found)")
+    # No template, or one without a to-do: the built-in ones
+    logger.warning("Using the built-in resume strategic todos")
     return [
         PredefinedTodo(
             id=1,
@@ -314,7 +317,7 @@ def get_live_tactical_todos(
     todo_list = get_live_tactical_todos_from_config(config, tool_names=tool_names)
     if todo_list:
         return _predefined(todo_list)
-    logger.warning("Using the hardcoded live tactical todo (template not found)")
+    logger.warning("Using the built-in live tactical todo")
     return [PredefinedTodo(id=1, content=LIVE_TACTICAL_TODO)]
 
 
@@ -333,7 +336,7 @@ def get_live_post_session_todos(
     todo_list = get_live_post_session_todos_from_config(config, tool_names=tool_names)
     if todo_list:
         return _predefined(todo_list)
-    logger.warning("Using the hardcoded live post-session todo (template not found)")
+    logger.warning("Using the built-in live post-session todo")
     return [PredefinedTodo(id=1, content=LIVE_POST_SESSION_TODO)]
 
 
