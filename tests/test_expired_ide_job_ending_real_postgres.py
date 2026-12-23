@@ -17,6 +17,7 @@ from uuid import UUID, uuid4
 
 import asyncpg
 import pytest
+from fastapi import HTTPException
 from kubernetes import client
 from kubernetes.client.exceptions import ApiException
 
@@ -288,11 +289,9 @@ async def test_a_job_in_review_with_an_expired_ide_can_end(db, ending):
     assert await unsettled_intents(db, job_id) == 0
 
 
-@pytest.mark.asyncio
-async def test_approve_of_a_job_with_an_expired_ide_succeeds(db, monkeypatch, tmp_path):
-    job_id, runtime = await job_with_live_ide(db)
-    await expire_ide(db, job_id, runtime)
-    before = await ide_record(db, job_id)
+async def approval_of(db, monkeypatch, tmp_path, job_id: UUID):
+    """The Job is ready for its approval; the returned call approves it."""
+
     await db.execute(
         "UPDATE jobs SET freeze_data=$2::jsonb WHERE id=$1",
         job_id,
@@ -305,12 +304,25 @@ async def test_approve_of_a_job_with_an_expired_ide_succeeds(db, monkeypatch, tm
         AsyncMock(return_value={}),
     )
 
-    result = await controls.approve_job(
-        str(job_id),
-        user={"id": "reviewer"},
-        job=await db.get_job(str(job_id)),
-        request=None,
-    )
+    async def approve():
+        return await controls.approve_job(
+            str(job_id),
+            user={"id": "reviewer"},
+            job=await db.get_job(str(job_id)),
+            request=None,
+        )
+
+    return approve
+
+
+@pytest.mark.asyncio
+async def test_approve_of_a_job_with_an_expired_ide_succeeds(db, monkeypatch, tmp_path):
+    job_id, runtime = await job_with_live_ide(db)
+    await expire_ide(db, job_id, runtime)
+    before = await ide_record(db, job_id)
+    approve = await approval_of(db, monkeypatch, tmp_path, job_id)
+
+    result = await approve()
 
     assert result["status"] == "approved"
     approved = await recovery.current_job(db, job_id)
@@ -400,6 +412,55 @@ async def test_a_resumed_job_with_an_expired_ide_can_be_cancelled(db):
     assert after["context"]["ide_session"] == before
 
 
+async def half_reopen_ide(db, job_id: UUID, *, bound: bool) -> tuple[dict, str]:
+    """The orchestrator dies after it started the next IDE Pod; with ``bound``
+    the Pod exists. Its open reservation and its UID."""
+
+    runtime = str(uuid4())
+    reservation = await reserve_ide(db, job_id)
+    await start_ide_creation(db, job_id, reservation)
+    if bound:
+        await bind_ide_pod(db, job_id, reservation, runtime)
+    return reservation, runtime
+
+
+async def finish_reopening_ide(db, job_id: UUID, opened: dict, runtime: str) -> None:
+    """The dead orchestrator's lease runs out; the next opening takes it over."""
+
+    await db.execute(
+        "UPDATE managed_repository_workspace_creation_reservations "
+        "SET created_at = now() - interval '1 hour', "
+        "expires_at = now() - interval '1 second' WHERE id=$1",
+        opened["id"],
+    )
+    again = await reserve_ide(db, job_id, claimant="next-opener")
+    assert again["id"] == opened["id"]
+    await start_ide_creation(db, job_id, again)
+    await bind_ide_pod(db, job_id, again, runtime)
+    await publish_ide(db, job_id, again, runtime)
+
+
+async def written(db, job_id: UUID) -> tuple:
+    """The Job's row, its creation reservations and its cleanup intents."""
+
+    return (
+        dict(await db.fetchrow("SELECT * FROM jobs WHERE id=$1", job_id)),
+        await creation_reservations(db, job_id),
+        await cleanup_intents(db, job_id),
+    )
+
+
+def assert_retired_ide_refusal(refused: BaseException | None) -> None:
+    """What the row guard answers when a retired IDE runtime would come back."""
+
+    assert isinstance(refused, asyncpg.CheckViolationError)
+    assert refused.sqlstate == "23514"
+    assert (
+        refused.constraint_name == "managed_repository_retired_ide_runtime_reactivation"
+    )
+    assert str(refused) == "A settled retired runtime may not be reactivated"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("bound", [False, True], ids=["no_pod", "bound_pod"])
 async def test_a_half_reopened_ide_still_refuses_the_end_of_its_job(db, bound):
@@ -412,44 +473,17 @@ async def test_a_half_reopened_ide_still_refuses_the_end_of_its_job(db, bound):
 
     job_id, expired = await job_with_live_ide(db)
     await expire_ide(db, job_id, expired)
-    runtime = str(uuid4())
-    reservation = await reserve_ide(db, job_id)
-    await start_ide_creation(db, job_id, reservation)
-    if bound:
-        await bind_ide_pod(db, job_id, reservation, runtime)
-
-    async def written():
-        job = dict(await db.fetchrow("SELECT * FROM jobs WHERE id=$1", job_id))
-        return (
-            job,
-            await creation_reservations(db, job_id),
-            await cleanup_intents(db, job_id),
-        )
-
-    before = await written()
+    reservation, runtime = await half_reopen_ide(db, job_id, bound=bound)
+    before = await written(db, job_id)
     assert (await ide_record(db, job_id))["_runtime_incarnation"] == expired
 
     with pytest.raises(asyncpg.CheckViolationError) as refused:
         await db.cancel_job(str(job_id))
 
-    assert (
-        refused.value.constraint_name
-        == "managed_repository_retired_ide_runtime_reactivation"
-    )
-    assert await written() == before
+    assert_retired_ide_refusal(refused.value)
+    assert await written(db, job_id) == before
 
-    # The dead orchestrator's lease runs out; the next opening takes it over.
-    await db.execute(
-        "UPDATE managed_repository_workspace_creation_reservations "
-        "SET created_at = now() - interval '1 hour', "
-        "expires_at = now() - interval '1 second' WHERE id=$1",
-        reservation["id"],
-    )
-    again = await reserve_ide(db, job_id, claimant="next-opener")
-    assert again["id"] == reservation["id"]
-    await start_ide_creation(db, job_id, again)
-    await bind_ide_pod(db, job_id, again, runtime)
-    await publish_ide(db, job_id, again, runtime)
+    await finish_reopening_ide(db, job_id, reservation, runtime)
     assert await db.cancel_job(str(job_id)) is True
     await assert_live_ide_is_reclaimed(db, job_id, runtime)
 
@@ -768,3 +802,51 @@ async def test_an_unfinished_job_keeps_its_ide_history(db):
 
     assert len(await historical_rows(db, job_owner(job_id))) == 0
     assert await db.job_workspace_delete_blocker(str(job_id)) == "kept"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bound", [False, True], ids=["no_pod", "bound_pod"])
+@pytest.mark.parametrize("ending", ["cancel", "approve"])
+async def test_a_half_reopened_ide_refuses_the_end_also_after_the_history_step(
+    db, monkeypatch, tmp_path, ending, bound
+):
+    """A Delete stopped after the history step and the Job was resumed. The
+    expired Pod then has its settled terminal reclaim already, so the end can
+    admit none for it: the refusal must not depend on that."""
+
+    job_id, expired, _ = await ended_with_an_expired_ide(db, "failed", "after_the_end")
+    assert await reclaim_job_workspace_history(db, gone_cluster(), str(job_id)) is True
+    await db.execute("UPDATE jobs SET status='pending_review' WHERE id=$1", job_id)
+    approve = await approval_of(db, monkeypatch, tmp_path, job_id)
+    reservation, runtime = await half_reopen_ide(db, job_id, bound=bound)
+    before = await written(db, job_id)
+    [row] = await historical_rows(db, job_owner(job_id))
+    assert str(row["runtime_incarnation"]) == expired
+
+    if ending == "cancel":
+        with pytest.raises(asyncpg.CheckViolationError) as refused:
+            await db.cancel_job(str(job_id))
+        assert_retired_ide_refusal(refused.value)
+    else:
+        with pytest.raises(HTTPException) as answer:
+            await approve()
+        assert answer.value.status_code == 500
+        assert_retired_ide_refusal(answer.value.__cause__)
+
+    after = await written(db, job_id)
+    if ending == "approve":
+        # The approval takes and gives back its own claim on the row, whoever
+        # refuses the end.
+        assert after[0].pop("updated_at") > before[0].pop("updated_at")
+    assert after == before
+
+    await finish_reopening_ide(db, job_id, reservation, runtime)
+    if ending == "cancel":
+        assert await db.cancel_job(str(job_id)) is True
+    else:
+        assert (await approve())["status"] == "approved"
+    await assert_live_ide_is_reclaimed(db, job_id, runtime)
+    await settle_ide_reclaim(db, job_id, runtime)
+    assert await reclaim_job_workspace_history(db, gone_cluster(), str(job_id)) is True
+    assert await db.job_workspace_delete_blocker(str(job_id)) is None
+    assert await db.delete_job(str(job_id)) is True

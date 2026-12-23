@@ -126,6 +126,7 @@ async def _reclaim_ide_history(
         # The canonical id: the Pod's name is made of it, and Delete passes on
         # the id as its URL spells it (upper case, no hyphens). A wrong name
         # answers 404, which would read as proof that the Pod is gone.
+        # Not covered: IDE intents hold no namespace, so a changed one reads 404 too.
         authority = await provisioner._ide_pod_authority(
             str(owner_id), expected_runtime_incarnation=runtime
         )

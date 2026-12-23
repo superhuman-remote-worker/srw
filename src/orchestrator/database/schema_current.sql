@@ -865,9 +865,6 @@ BEGIN
         -- settled. Nothing is left to tear down, and a new intent could never
         -- capture a Pod that is gone. Keep the record as it is: an ended Job
         -- may open its IDE again from it. Delete completes its history.
-        -- Not while a started reopening is unsettled: cancelled above, it
-        -- could never settle over this record and would leave its Pod
-        -- running. Fall through, so that the guard refuses the whole end.
         IF source_kind = 'job'
            AND scope_name = 'ide'
            AND runtime_state ->> 'status' = 'expired'
@@ -877,16 +874,27 @@ BEGIN
            AND public.managed_repository_workspace_cleanup_projection_is_settled(
                source_kind, NEW.id, scope_name, runtime_uid,
                runtime_uid, 'expired'
-           )
-           AND NOT EXISTS (
-               SELECT 1
-                 FROM public.managed_repository_workspace_creation_reservations
-                      AS creation
-                WHERE creation.owner_kind = source_kind
-                  AND creation.owner_id = NEW.id
-                  AND creation.scope = scope_name
-                  AND creation.settled_at IS NULL
            ) THEN
+            -- Not while a started reopening is unsettled: cancelled above, it
+            -- could never settle over this record and would leave its Pod
+            -- running. Refuse the whole end with the error of the guard
+            -- (prevent_retired_workspace_runtime_rebinding). The insert below
+            -- cannot bring the guard to it: it does nothing when Delete's
+            -- history already holds this Pod's settled terminal reclaim.
+            IF EXISTS (
+                SELECT 1
+                  FROM public.managed_repository_workspace_creation_reservations
+                       AS creation
+                 WHERE creation.owner_kind = source_kind
+                   AND creation.owner_id = NEW.id
+                   AND creation.scope = scope_name
+                   AND creation.settled_at IS NULL
+            ) THEN
+                RAISE EXCEPTION USING
+                    ERRCODE = '23514',
+                    CONSTRAINT = 'managed_repository_retired_ide_runtime_reactivation',
+                    MESSAGE = 'A settled retired runtime may not be reactivated';
+            END IF;
             CONTINUE;
         END IF;
 
