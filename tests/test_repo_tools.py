@@ -303,6 +303,46 @@ async def test_repo_open_pr_calls_the_forge_adapter():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("asked", "opened_as", "says"),
+    [
+        (True, True, "Opened #9 as a draft ("),
+        (True, False, "github does not report it as a draft"),
+        (False, False, "Opened #9 ("),
+    ],
+)
+async def test_repo_open_pr_reports_the_draft_state_the_forge_reports(
+    asked, opened_as, says
+):
+    context, _ = make_context()
+    tool = get_tool(create_repo_tools(context), "repo_open_pr")
+    live = {
+        "number": 9,
+        "url": "https://gh/pr/9",
+        "state": "open",
+        "head": "job/abc12345",
+        "base": "develop",
+        "head_sha": "a" * 40,
+        "draft": opened_as,
+    }
+
+    with (
+        patch(
+            "agent.tools.repo.repo_tools.open_pull_request",
+            return_value={"number": 9, "url": "https://gh/pr/9"},
+        ) as mock_pr,
+        patch("agent.tools.repo.repo_tools.get_pull_request_status", return_value=live),
+    ):
+        out = await tool.ainvoke(
+            {"repo": "widget", "title": "T", "base": "develop", "draft": asked}
+        )
+
+    assert mock_pr.call_args[1]["draft"] is asked
+    assert says in out
+    assert ("draft" in out) is asked
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("datasource_id", [None, "not-a-uuid"])
 async def test_repo_open_pr_refuses_invalid_datasource_authority_before_forge(
     datasource_id,

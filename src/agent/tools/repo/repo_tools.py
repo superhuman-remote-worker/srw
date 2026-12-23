@@ -186,6 +186,7 @@ def create_repo_tools(context: ToolContext) -> List[Any]:
         base: str,
         body: str = "",
         head: Optional[str] = None,
+        draft: bool = False,
     ) -> str:
         """Open a pull request (merge request on GitLab) for an attached repository.
 
@@ -197,6 +198,7 @@ def create_repo_tools(context: ToolContext) -> List[Any]:
             base: Branch to merge INTO (e.g. "develop").
             body: PR description.
             head: Branch to merge FROM; defaults to the current one.
+            draft: Open it as a draft, not ready for review.
         """
         resolved = _resolve(repo)
         if isinstance(resolved, str):
@@ -253,7 +255,12 @@ def create_repo_tools(context: ToolContext) -> List[Any]:
         )
         try:
             result = await open_pull_request(
-                target, title=title, head=source, base=normalized_base, body=body
+                target,
+                title=title,
+                head=source,
+                base=normalized_base,
+                body=body,
+                draft=draft,
             )
         except ForgeError as exc:
             return f"Could not open the pull request: {exc}"
@@ -302,10 +309,16 @@ def create_repo_tools(context: ToolContext) -> List[Any]:
                 context.job_id,
             )
 
+        as_draft = " as a draft" if draft and live.get("draft") else ""
         opened = (
-            f"Opened #{result['number']} ({source} → {normalized_base}): "
+            f"Opened #{result['number']}{as_draft} ({source} → {normalized_base}): "
             f"{result['url']}"
         )
+        if draft and not as_draft:
+            opened += (
+                f"\nWarning: {target.forge} does not report it as a draft, so it "
+                "may already be open for review."
+            )
         if recorded:
             return opened
         return (

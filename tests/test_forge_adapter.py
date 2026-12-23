@@ -322,6 +322,35 @@ async def test_gitlab_uses_encoded_project_path_and_its_own_field_names(monkeypa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("forge", "title", "expected"),
+    [
+        ("github", "T", {"title": "T", "draft": True}),
+        # GitLab and Gitea have no draft field: the title is the state.
+        ("gitlab", "T", {"title": "Draft: T"}),
+        ("gitlab", "draft: T", {"title": "draft: T"}),
+        ("gitea", "T", {"title": "WIP: T"}),
+        ("gitea", "WIP: T", {"title": "WIP: T"}),
+    ],
+)
+async def test_a_draft_is_asked_for_in_each_forges_own_way(
+    monkeypatch, forge, title, expected
+):
+    transport, seen = _capture(payload={"number": 7, "html_url": "https://f/pr/7"})
+    monkeypatch.setattr(
+        "shared.runtime.services.forge._transport", transport, raising=False
+    )
+    target = ForgeRepo(forge, "https://forge.example.com/api", "acme", "widget", "tok")
+
+    await open_pull_request(
+        target, title=title, head="job/abc", base="develop", draft=True
+    )
+
+    assert {key: seen["json"].get(key) for key in expected} == expected
+    assert ("draft" in seen["json"]) is (forge == "github")
+
+
+@pytest.mark.asyncio
 async def test_error_response_raises_without_leaking_token(monkeypatch):
     transport, _ = _capture(status=422, payload={"message": "already exists"})
     monkeypatch.setattr(
