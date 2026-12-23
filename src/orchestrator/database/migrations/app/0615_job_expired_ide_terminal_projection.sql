@@ -14,7 +14,9 @@
 --                  No `terminal_reclaim` is admitted, because it could never
 --                  settle: capturing it reads the Pod, and the Pod is gone.
 --                  A live IDE Pod and one whose expiry is not settled yet
---                  are reclaimed as before.
+--                  are reclaimed as before. While a started reopening of the
+--                  IDE is unsettled, the end is refused as before: cancelled,
+--                  that creation could never settle over the kept record.
 --                * prevent_retired_workspace_runtime_rebinding is unchanged.
 -- depends-on:    0614_validate_cortecs_provider.sql
 -- expected:      < 5s. Function replacement only; no row backfill.
@@ -241,6 +243,9 @@ BEGIN
         -- settled. Nothing is left to tear down, and a new intent could never
         -- capture a Pod that is gone. Keep the record as it is: an ended Job
         -- may open its IDE again from it. Delete completes its history.
+        -- Not while a started reopening is unsettled: cancelled above, it
+        -- could never settle over this record and would leave its Pod
+        -- running. Fall through, so that the guard refuses the whole end.
         IF source_kind = 'job'
            AND scope_name = 'ide'
            AND runtime_state ->> 'status' = 'expired'
@@ -250,6 +255,15 @@ BEGIN
            AND public.managed_repository_workspace_cleanup_projection_is_settled(
                source_kind, NEW.id, scope_name, runtime_uid,
                runtime_uid, 'expired'
+           )
+           AND NOT EXISTS (
+               SELECT 1
+                 FROM public.managed_repository_workspace_creation_reservations
+                      AS creation
+                WHERE creation.owner_kind = source_kind
+                  AND creation.owner_id = NEW.id
+                  AND creation.scope = scope_name
+                  AND creation.settled_at IS NULL
            ) THEN
             CONTINUE;
         END IF;
