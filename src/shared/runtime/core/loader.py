@@ -2940,10 +2940,14 @@ class AuxiliaryConfig:
     # pass is one bounded call (src/core/summarizer.py); a hung aux endpoint
     # costs at most this much per attempt, not a single shared 600s blob.
     summarization_call_timeout: float = 240.0
-    # Reasoning level of the dedicated aux model's summarization calls only;
-    # the other tasks keep the client's level. "off" = the family's off switch,
-    # else its lowest effort (resolve_reasoning_plan). None = the client's
-    # level. Reasoning does not make summaries more faithful and can add
+    # Reasoning level of the helper tasks (memory extraction, curation, titles,
+    # citation checks) on a dedicated aux model, delivered per family like the
+    # main model's llm.reasoning_level. None = send none, the provider's
+    # default applies. Without a dedicated model the main model's level counts.
+    reasoning_level: Optional[str] = "high"
+    # The same for the dedicated aux model's summarization calls, which have
+    # their own level. "off" = the family's off switch, else its lowest effort
+    # (resolve_reasoning_plan). None = `reasoning_level` above. Reasoning does not make summaries more faithful and can add
     # hallucinations (compaction refactor Q5,
     # knowledge-base/knowledge/issues/auxiliary_reasoning_level_not_configurable.md).
     # The summarization calls also use the family's sampling, not
@@ -3586,6 +3590,9 @@ def _parse_auxiliary_config(data: Dict[str, Any]) -> AuxiliaryConfig:
         max_iterations=data.get("max_iterations", 15),
         timeout=data.get("timeout", 120.0),
         summarization_call_timeout=data.get("summarization_call_timeout", 240.0),
+        reasoning_level=_parse_reasoning_level_value(
+            data.get("reasoning_level", "high")
+        ),
         summarization_reasoning_level=_parse_reasoning_level_value(
             data.get("summarization_reasoning_level", "off")
         ),
@@ -4734,6 +4741,7 @@ def build_auxiliary_llm_config(
         served_model=aux.served_model,
         tls_pinned_cert=aux.tls_pinned_cert,
         temperature=aux.temperature,
+        reasoning_level=aux.reasoning_level,
         top_p=model_settings.get("top_p"),
         top_k=model_settings.get("top_k"),
         model_max_context_tokens=model_settings.get("model_max_context_tokens"),
@@ -7554,10 +7562,28 @@ def load_auxiliary_prompt(
         model or config.llm.model, config.llm.reasoning_method
     )
     if method == "prompt":
-        level = config.llm.reasoning_level or "high"
-        template = f"Reasoning: {level}\n\n{template}"
+        level = _auxiliary_prompt_level(config, model)
+        if level:
+            template = f"Reasoning: {level}\n\n{template}"
 
     return template
+
+
+def _auxiliary_prompt_level(config: AgentConfig, model: str) -> Optional[str]:
+    """The level a helper task's prompt names, for a family that reads it there.
+
+    ``auxiliary.reasoning_level`` on a dedicated auxiliary model, clamped to
+    the family's levels as the client factories do for the others; ``None``
+    names none. Without a dedicated model the main model does the task, at its
+    own level.
+    """
+    if not config.auxiliary.model:
+        return config.llm.reasoning_level or "high"
+    level = config.auxiliary.reasoning_level
+    if level is None or level == "none":
+        return None
+    efforts = _supported_efforts(reasoning_capability(model))
+    return _clamp_reasoning_level("none" if level == "off" else level, efforts)
 
 
 @functools.lru_cache(maxsize=1)

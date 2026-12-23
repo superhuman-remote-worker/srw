@@ -91,7 +91,8 @@ _POST_SPLIT_OVERLAY_ADDITIONS: dict[str, tuple[str, ...]] = {
     # identity below holds without an exclusion).
     # Summarizer thinking off: the shared root states
     # auxiliary.summarization_reasoning_level (both roles; same value as the
-    # dataclass default, so the effective compare needs no exclusion).
+    # dataclass default, so the effective compare needs no exclusion). The same
+    # for auxiliary.reasoning_level, the level of the other helper tasks.
     # Append-only context injection WP2: the shared root states
     # memory.max_memories_per_entry (both roles; same value as the dataclass
     # default, so the effective compare needs no exclusion). Its rollback
@@ -108,6 +109,7 @@ _POST_SPLIT_OVERLAY_ADDITIONS: dict[str, tuple[str, ...]] = {
     "worker": (
         "delegation.max_concurrent",
         "delegation.run_in_background_default",
+        "auxiliary.reasoning_level",
         "auxiliary.summarization_reasoning_level",
         "memory.max_memories_per_entry",
         "tools.memory",
@@ -135,6 +137,7 @@ _POST_SPLIT_OVERLAY_ADDITIONS: dict[str, tuple[str, ...]] = {
     # ``_without_effective_additions``).
     "session": (
         "limits.llm_inproc_retries",
+        "auxiliary.reasoning_level",
         "auxiliary.summarization_reasoning_level",
         "memory.max_memories_per_entry",
         "tools.memory",

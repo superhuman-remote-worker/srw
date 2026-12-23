@@ -647,6 +647,22 @@ family's `reasoning` block; measured 2026-12-06 on `google/gemma-4-26b-a4b-it`
 and `google/gemma-4-31b-it`). `minimax-m3` has no such field on OpenRouter and
 runs at the provider's default there.
 
+The helper tasks (memory extraction, knowledge curation, session titles,
+citation checks) have one level of their own, for all of them:
+
+```yaml
+auxiliary:
+  reasoning_level: high                 # low | medium | high | "off" | null
+  summarization_reasoning_level: "off"  # Conversation summaries only
+```
+
+`auxiliary.reasoning_level` applies when `auxiliary.model` names a model, and
+it is clamped and sent the way `llm.reasoning_level` is. `"off"` is the
+family's off switch, or its lowest level when it has none; `null` sends no
+level. Summaries keep a separate level, off by default; `null` there means the
+level of the other helper tasks. Without an auxiliary model the main model
+(or `llm.summarization`) does this work at its own level.
+
 ### Workspace Configuration
 
 ```yaml

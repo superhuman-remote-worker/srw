@@ -797,6 +797,7 @@ class UniversalAgent:
                 f" (settings matrix: top_p={aux_llm_config.top_p},"
                 f" top_k={aux_llm_config.top_k},"
                 f" max_ctx={aux_llm_config.model_max_context_tokens};"
+                f" reasoning={aux_config.reasoning_level},"
                 f" summarization reasoning={aux_config.summarization_reasoning_level})"
             )
             aux_structured_output_method = model_settings.get(
@@ -901,6 +902,7 @@ class UniversalAgent:
                         transport.tls_pin.wire if transport.tls_pin else None
                     ),
                     temperature=0.0,
+                    reasoning_level=aux_cfg.reasoning_level,
                     top_p=model_settings.get("top_p"),
                     top_k=model_settings.get("top_k"),
                     model_max_context_tokens=model_settings.get(
