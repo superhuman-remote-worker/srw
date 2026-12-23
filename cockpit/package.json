@@ -8,6 +8,7 @@
     "prestart": "node scripts/copy-monaco.mjs",
     "prewatch": "node scripts/copy-monaco.mjs",
     "build": "ng build",
+    "typecheck": "ngc -p tsconfig.app.json --noEmit",
     "watch": "ng build --watch --configuration development",
     "test": "vitest run",
     "test:watch": "vitest",
