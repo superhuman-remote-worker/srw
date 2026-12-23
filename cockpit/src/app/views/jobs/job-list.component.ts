@@ -281,7 +281,7 @@ export type {JobCloudAction};
               @for (row of displayRows(); track row.kind + ':' + row.job.id) {
                 @if (row.kind === 'detail') {
                   <tr class="detail-row">
-                    <td colspan="5">
+                    <td [attr.colspan]="shownColumns()">
                       <app-job-detail-panel
                         [job]="row.job"
                         [data]="jobDetails()[row.job.id] ?? null"
@@ -581,7 +581,7 @@ export type {JobCloudAction};
                 </tr>
                 @if (promoteJobId() === row.job.id) {
                   <tr class="promote-row" (click)="$event.stopPropagation()">
-                    <td colspan="5">
+                    <td [attr.colspan]="shownColumns()">
                       <div class="promote-form">
                         <app-input
                           size="sm"
@@ -1257,6 +1257,9 @@ export class JobListComponent implements OnInit, OnDestroy {
   private readonly projectNameOf = injectProjectName();
   private readonly router = inject(Router);
   protected readonly viewport = inject(ViewportService);
+  /** Project and Created are hidden on a phone. A row that spans hidden columns
+   *  takes width from the ones that show, and the job's name went with it. */
+  protected readonly shownColumns = computed(() => (this.viewport.isMobile() ? 3 : 5));
   /** The Jobs list's Resume rule, for the button and the row menu. */
   protected readonly canResumeFromJobsList = canResumeFromJobsList;
   private readonly route = inject(ActivatedRoute);

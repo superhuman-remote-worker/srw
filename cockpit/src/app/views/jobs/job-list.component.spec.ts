@@ -135,6 +135,19 @@ describe('typed workspace creation on job rows', () => {
     expect(component.confirmCancelOpen()).toBe(true);
   });
 
+  it.each([[true, '3'], [false, '5']])('an open row spans only the columns that show (phone: %s)', async (phone, columns) => {
+    const {fixture, component} = mountLogic({rendered: true,
+      providers: [{provide: ViewportService, useValue: {isMobile: signal(phone)}}],
+      api: {getJobsPage: vi.fn().mockReturnValue(of(page([job('open-row', {status: 'failed'})])))},
+    });
+    fixture.detectChanges();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    component.toggleExpand('open-row');
+    fixture.detectChanges();
+    const cell = (fixture.nativeElement as HTMLElement).querySelector('tr.detail-row > td');
+    expect(cell?.getAttribute('colspan')).toBe(columns);
+  });
+
   it('shows typed attention without echoing a failed job raw scheduler diagnostic', async () => {
     const {fixture} = mountLogic({rendered: true, api: {
       getJobsPage: vi.fn().mockReturnValue(of(page([job('failed-startup', {
