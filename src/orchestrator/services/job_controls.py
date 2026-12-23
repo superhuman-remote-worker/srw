@@ -932,6 +932,17 @@ class JobControlOperations:
                         detail="Approval window has expired — re-run the job to raise "
                         "a new request",
                     )
+                if approve and upgrade:
+                    # The one refusal of the upgrade below that no retry can
+                    # change. Asked before the row is decided, so the request
+                    # stays open and can still be denied.
+                    from orchestrator.services.workspace_defaults_resolution import (
+                        check_vm_upgrade_network,
+                    )
+
+                    await check_vm_upgrade_network(
+                        self.dependencies.store, role="worker", work_id=job_id
+                    )
                 if self.dependencies.completion_commands_enabled():
                     job = await self.dependencies.store.get_job(job_id)
                     if not job:

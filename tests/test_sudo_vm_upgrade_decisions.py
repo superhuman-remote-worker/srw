@@ -108,6 +108,15 @@ class TestJobFrozenPredicate:
 
 
 class TestApplyVmUpgradeDecision:
+    @pytest.fixture
+    def online_job(self, monkeypatch):
+        """The job runs on a network a VM can have."""
+        monkeypatch.setattr(
+            orch_main.app.state.resources.postgres_db,
+            "get_workspace_network_tier",
+            AsyncMock(return_value="internet-only"),
+        )
+
     @pytest.mark.asyncio
     async def test_completion_barrier_precedes_pending_decision_row_flip(self):
         gate = MagicMock()
@@ -137,7 +146,7 @@ class TestApplyVmUpgradeDecision:
         gate.approve_request.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_pending_approve_upgrades_job(self):
+    async def test_pending_approve_upgrades_job(self, online_job):
         row = _vm_upgrade_row()
         gate = MagicMock()
         gate.approve_request = AsyncMock(
@@ -161,6 +170,55 @@ class TestApplyVmUpgradeDecision:
         upgrade.assert_awaited_once_with(JOB_ID)
         assert result["status"] == "approved"
         assert result["job_action"] == {"status": "approved_vm_upgrade"}
+
+    @pytest.mark.asyncio
+    async def test_a_network_without_internet_refuses_before_the_row_is_approved(self):
+        """A VM can't be held to ``no-internet``, and that never changes for the
+        job. Approving first left an approved request nobody could run or deny."""
+        gate = MagicMock()
+        gate.approve_request = AsyncMock()
+        gate.deny_request = AsyncMock(
+            return_value={"id": REQ_ID, "status": "denied", "job_id": JOB_ID}
+        )
+        upgrade = AsyncMock()
+        no_vm = AsyncMock(return_value={"status": "denied_vm_upgrade"})
+        read_tier = AsyncMock(return_value="no-internet")
+        operations = job_controls_module.JobControlOperations
+        with (
+            patch.object(sudo_gate_module, "sudo_gate", gate),
+            patch.object(operations, "_upgrade_job_to_vm_internal", upgrade),
+            patch.object(operations, "_resume_job_without_vm_internal", no_vm),
+            patch.object(
+                orch_main.app.state.resources.postgres_db,
+                "get_workspace_network_tier",
+                read_tier,
+            ),
+        ):
+            with pytest.raises(HTTPException) as exc:
+                await control_seams.apply_vm_upgrade_decision(
+                    REQ_ID,
+                    _vm_upgrade_row(),
+                    approve=True,
+                    upgrade=True,
+                    reason="ok",
+                    decided_by="op",
+                )
+            # The request is still open, so it can be denied.
+            denied = await control_seams.apply_vm_upgrade_decision(
+                REQ_ID,
+                _vm_upgrade_row(),
+                approve=False,
+                upgrade=False,
+                reason="no",
+                decided_by="op",
+            )
+
+        assert exc.value.status_code == 422
+        assert "no-internet" in str(exc.value.detail)
+        gate.approve_request.assert_not_awaited()
+        upgrade.assert_not_awaited()
+        read_tier.assert_awaited_once_with(JOB_ID, "job")
+        assert denied["status"] == "denied"
 
     @pytest.mark.asyncio
     async def test_pending_deny_resumes_without_vm(self):
@@ -278,7 +336,7 @@ class TestApplyVmUpgradeDecision:
         no_vm.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_lost_claim_race_is_409(self):
+    async def test_lost_claim_race_is_409(self, online_job):
         row = _vm_upgrade_row()
         gate = MagicMock()
         gate.approve_request = AsyncMock(

@@ -166,6 +166,9 @@ async def test_pending_sudo_approval_drives_vm_upgrade(tmp_path: Path) -> None:
     gate = MagicMock()
     gate.approve_request = AsyncMock(return_value={"status": "approved"})
     operations = _operations(tmp_path, sudo_gate=gate)
+    operations.dependencies.store.get_workspace_network_tier = AsyncMock(
+        return_value="internet-only"
+    )
     upgrade = AsyncMock(return_value={"status": "approved_vm_upgrade"})
 
     with patch.object(
