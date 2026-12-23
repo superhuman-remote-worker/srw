@@ -25,6 +25,7 @@ from orchestrator.database.postgres import (
     JobVMAuditNotReady,
 )
 from orchestrator.security.access import user_may_delete_job
+from orchestrator.services.container_provisioner import WorkspaceRuntimeAuthorityError
 from orchestrator.services.manifest_runtime_ownership import (
     require_srw_runtime,
     uses_srw_runtime,
@@ -52,6 +53,14 @@ def _harness_lacks_pause(capabilities: Mapping[str, Any]) -> bool:
     if "pause" in capabilities:
         return capabilities["pause"] is not True
     return "jobs" in capabilities
+
+
+def _incomplete_retirement_detail(exc: Exception) -> str:
+    """Delete's 503 text, with the reason when the workspace itself refused."""
+    detail = "Workspace authority retirement is incomplete"
+    if isinstance(exc, WorkspaceRuntimeAuthorityError):
+        return f"{detail}: {exc}"
+    return detail
 
 
 _TEARDOWN_TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled"})
@@ -489,8 +498,7 @@ class JobControlOperations:
                         "Workspace cleanup is incomplete for job %s: %s", job_id, exc
                     )
                     raise HTTPException(
-                        status_code=503,
-                        detail="Workspace authority retirement is incomplete",
+                        status_code=503, detail=_incomplete_retirement_detail(exc)
                     ) from exc
                 d.logger.info(
                     "Job %s completion teardown settled its workspace while "
@@ -510,7 +518,7 @@ class JobControlOperations:
                     )
                     raise HTTPException(
                         status_code=503,
-                        detail="Workspace authority retirement is incomplete",
+                        detail=_incomplete_retirement_detail(retry_exc),
                     ) from retry_exc
 
             # Everything from here on cannot be undone, and the row delete at

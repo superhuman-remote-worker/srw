@@ -1174,6 +1174,8 @@ class ContainerProvisioner:
         self._snapshot_service: Optional[Any] = None
         self._core_api: Optional[Any] = None
         self._k8s_available: bool = False
+        # The last logged reason a cleanup's capture was refused, per owner.
+        self._refused_cleanup_captures: dict[WorkspaceOwner, str] = {}
         self._in_cluster: bool = False
         self._namespace: str = os.environ.get(
             "WORKSPACE_NAMESPACE", "superhuman-remote-worker"
@@ -8779,8 +8781,19 @@ class ContainerProvisioner:
                     owner,
                     expected_runtime_incarnation=runtime,
                 )
-            except (WorkspaceRuntimeAuthorityError, ValueError):
+            except (WorkspaceRuntimeAuthorityError, ValueError) as exc:
+                # The next pass tries again. Say why once per reason: a
+                # refusal that does not heal would otherwise leave no trace.
+                if self._refused_cleanup_captures.get(owner) != str(exc):
+                    self._refused_cleanup_captures[owner] = str(exc)
+                    logger.warning(
+                        "Workspace cleanup of %s %s cannot start: %s",
+                        owner.kind,
+                        owner.id,
+                        exc,
+                    )
                 return claimed
+            self._refused_cleanup_captures.pop(owner, None)
         if owner.kind == "session":
             read_initial = getattr(
                 type(self._db), "get_stateless_initial_creation_retirement", None
@@ -12457,6 +12470,11 @@ class ContainerProvisioner:
                         "workspace PVC identity capture failed"
                     ) from exc
             else:
+                metadata = getattr(claim, "metadata", None)
+                if getattr(metadata, "deletion_timestamp", None) is not None:
+                    raise WorkspaceRuntimeAuthorityError(
+                        f"workspace volume claim {pvc_name} is being deleted"
+                    )
                 pvc_uid = self._require_stateless_pvc_identity(
                     claim,
                     owner=owner,

@@ -17,6 +17,7 @@ from orchestrator.services import (
     managed_repository_process_retirement,
     refused_workspace_credentials,
 )
+from orchestrator.services.container_provisioner import WorkspaceRuntimeAuthorityError
 from orchestrator.services.grant_enforcement import GrantDenied
 from orchestrator.services.job_control_delivery import (
     JobDeliveryDependencies,
@@ -350,6 +351,22 @@ async def test_delete_still_answers_503_when_the_teardown_never_settles():
     assert raised.value.status_code == 503
     assert cleanup.await_count == 1
     store.delete_job.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_delete_says_why_the_workspace_cannot_be_retired():
+    store = _delete_store(_job_row("pending_review", "ready"))
+    reason = f"workspace volume claim pvc-ws-{_JOB_ID[:12]} is being deleted"
+    cleanup = AsyncMock(side_effect=WorkspaceRuntimeAuthorityError(reason))
+    operations = _controls(store, archive_and_cleanup_workspace=cleanup)
+
+    with pytest.raises(HTTPException) as raised:
+        await operations.delete(_JOB_ID, caller=_OWNER, job=_DELETE_JOB)
+
+    assert raised.value.status_code == 503
+    assert (
+        raised.value.detail == f"Workspace authority retirement is incomplete: {reason}"
+    )
 
 
 def _repository_job(status):
