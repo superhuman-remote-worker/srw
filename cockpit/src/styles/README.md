@@ -8,6 +8,7 @@ This is the engineering side of the design system. For brand intent, palette rat
 src/styles/
 ├── _variables.scss            Sass scalars (spacing, breakpoints, z-index, type scale). Radii live in _root-tokens.scss as CSS variables — there are no Sass `$radius-*` scalars anymore.
 ├── _mixins.scss               Utility mixins (focus-ring, breakpoints, truncate, visually-hidden).
+├── _fonts.scss                The text and icon fonts (@fontsource packages), served by the Cockpit itself.
 ├── _root-tokens.scss          Primitive CSS variables at :root (--radius-sm/md/lg/xl/full, --font-family-base/display/mono).
 ├── _semantic-tokens.scss      Role tokens at :root (--radius-control/surface/pill/tag, --font-primary/control/mono).
 ├── _shape-recipes.scss        Shape archetype mixins (control, surface, pill, tag, circle).
