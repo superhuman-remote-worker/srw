@@ -2834,33 +2834,7 @@ class JobControlOperations:
                             )
                 stateless_approval_committed = True
 
-            # 4. Write job_completion.json and remove job_frozen.json
-            wrote_to_gitea = False
-            if self.dependencies.forge.is_initialized:
-                wrote_completion = await self.dependencies.forge.create_or_update_file(
-                    repo_name,
-                    "output/job_completion.json",
-                    completion_json,
-                    "Approve job: write job_completion.json",
-                )
-                if wrote_completion:
-                    await self.dependencies.forge.delete_file(
-                        repo_name,
-                        "output/job_frozen.json",
-                        "Approve job: remove job_frozen.json",
-                    )
-                    wrote_to_gitea = True
-
-            # Also write to local workspace if it exists
-            local_output = self.dependencies.workspace.base_path / "output"
-            if local_output.exists():
-                completion_path = local_output / "job_completion.json"
-                completion_path.write_text(completion_json)
-                frozen_path = local_output / "job_frozen.json"
-                if frozen_path.exists():
-                    frozen_path.unlink()
-
-            # 5. Update DB: status → completed, clear freeze_data, set completed_at
+            # 4. Update DB: status → completed, clear freeze_data, set completed_at
             if control_claim is not None:
                 from orchestrator.services.completion_control import (
                     CompletionControlClaimConflict,
@@ -2901,6 +2875,43 @@ class JobControlOperations:
                         "updated_at = CURRENT_TIMESTAMP WHERE id = $1::uuid",
                         job_id,
                     )
+
+            # 5. Write job_completion.json and remove job_frozen.json. Only now:
+            # a refused update must leave the frozen evidence of a job that is
+            # still in review, and a failed write cannot undo the approval.
+            wrote_to_gitea = False
+            try:
+                if self.dependencies.forge.is_initialized:
+                    wrote_completion = (
+                        await self.dependencies.forge.create_or_update_file(
+                            repo_name,
+                            "output/job_completion.json",
+                            completion_json,
+                            "Approve job: write job_completion.json",
+                        )
+                    )
+                    if wrote_completion:
+                        await self.dependencies.forge.delete_file(
+                            repo_name,
+                            "output/job_frozen.json",
+                            "Approve job: remove job_frozen.json",
+                        )
+                        wrote_to_gitea = True
+
+                # Also write to local workspace if it exists
+                local_output = self.dependencies.workspace.base_path / "output"
+                if local_output.exists():
+                    completion_path = local_output / "job_completion.json"
+                    completion_path.write_text(completion_json)
+                    frozen_path = local_output / "job_frozen.json"
+                    if frozen_path.exists():
+                        frozen_path.unlink()
+            except Exception:
+                self.dependencies.logger.warning(
+                    "Job %s: approved, but its completion file was not written",
+                    job_id,
+                    exc_info=True,
+                )
 
             self.dependencies.logger.info(
                 f"Job {job_id} approved (gitea={wrote_to_gitea})"
@@ -2999,6 +3010,15 @@ class JobControlOperations:
         except HTTPException:
             raise
         except Exception as e:
+            if getattr(e, "sqlstate", None) == "40001" and str(e) in {
+                "Workspace mutation is still in progress",
+                "IDE mutation is still in progress",
+            }:
+                # The update rolled back while a write to the workspace still
+                # owns its guard: nothing was approved, as for cancel.
+                raise HTTPException(
+                    status_code=409, detail=str(e), headers={"Retry-After": "1"}
+                ) from e
             self.dependencies.logger.exception(f"Failed to approve job {job_id}: {e}")
             raise HTTPException(status_code=500, detail=str(e)) from e
         finally:

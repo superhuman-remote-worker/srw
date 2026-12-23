@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID
 
+import asyncpg
 from fastapi import FastAPI, HTTPException
 import pytest
 
@@ -870,6 +871,7 @@ async def _approve_plain(
     freeze_data: dict | None = None,
     store: object | None = None,
     control: object | None = None,
+    write_file: AsyncMock | None = None,
 ) -> dict:
     """Approve a pinned job through the real operation, its writes faked."""
     job = {
@@ -898,7 +900,10 @@ async def _approve_plain(
     operations.dependencies.subjob_output.resolve_job_repo = AsyncMock(
         return_value=("repo", "job/branch")
     )
-    operations.dependencies.forge.is_initialized = False
+    forge = operations.dependencies.forge
+    forge.is_initialized = write_file is not None
+    forge.create_or_update_file = write_file
+    forge.delete_file = AsyncMock(return_value=True)
     monkeypatch.setattr(
         type(operations), "_unmerged_pr_gate_reason", AsyncMock(return_value=None)
     )
@@ -963,6 +968,110 @@ async def test_approve_of_a_released_job_starts_no_teardown(
     assert result["status"] == "approved"
     await asyncio.sleep(0)
     assert teardown.calls == []
+
+
+def _approval_authority(execute: AsyncMock, *, commands: bool) -> dict:
+    """The store and control whose status update runs through ``execute``."""
+    connection = MagicMock(execute=execute, fetchrow=execute)
+
+    @asynccontextmanager
+    async def acquire():
+        yield connection
+
+    @asynccontextmanager
+    async def finish_claim(_claim):
+        yield connection, {}
+
+    store = MagicMock()
+    store.acquire = acquire
+    store.get_job_deliverable_contract = AsyncMock(return_value=None)
+    control = _completion_control()
+    if commands:
+        control.claim = AsyncMock(return_value=MagicMock(claim_id="claim-a"))
+        control.finish_claim = finish_claim
+    return {"store": store, "control": control}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("commands", [False, True])
+@pytest.mark.parametrize(
+    ("refusal", "status", "headers"),
+    [
+        (
+            asyncpg.exceptions.SerializationError(
+                "Workspace mutation is still in progress"
+            ),
+            409,
+            {"Retry-After": "1"},
+        ),
+        (
+            asyncpg.exceptions.SerializationError("IDE mutation is still in progress"),
+            409,
+            {"Retry-After": "1"},
+        ),
+        (asyncpg.exceptions.RaiseError("refused by a trigger"), 500, None),
+    ],
+)
+async def test_an_approval_the_database_refuses_writes_no_completion_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    commands: bool,
+    refusal: Exception,
+    status: int,
+    headers: dict | None,
+) -> None:
+    output = tmp_path / "output"
+    output.mkdir()
+    (output / "job_frozen.json").write_text("{}")
+    write_file = AsyncMock(return_value=True)
+
+    with pytest.raises(HTTPException) as raised:
+        await _approve_plain(
+            tmp_path,
+            monkeypatch,
+            teardown=_Teardown(),
+            workspace=_live_workspace("deleted"),
+            write_file=write_file,
+            **_approval_authority(AsyncMock(side_effect=refusal), commands=commands),
+        )
+
+    assert (raised.value.status_code, raised.value.headers) == (status, headers)
+    write_file.assert_not_awaited()
+    assert [path.name for path in output.iterdir()] == ["job_frozen.json"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("commands", [False, True])
+@pytest.mark.parametrize("write_fails", [False, True])
+async def test_a_committed_approval_writes_the_completion_file_and_survives_its_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    commands: bool,
+    write_fails: bool,
+) -> None:
+    order: list[str] = []
+
+    async def update(*_args):
+        order.append("status")
+        return {"id": JOB_ID}
+
+    async def write(_repo, path, *_args):
+        order.append(path)
+        if write_fails:
+            raise RuntimeError("Gitea is away")
+        return True
+
+    result = await _approve_plain(
+        tmp_path,
+        monkeypatch,
+        teardown=_Teardown(),
+        workspace=_live_workspace("deleted"),
+        write_file=AsyncMock(side_effect=write),
+        **_approval_authority(AsyncMock(side_effect=update), commands=commands),
+    )
+
+    assert result["status"] == "approved"
+    assert order == ["status", "output/job_completion.json"]
 
 
 @pytest.mark.asyncio
