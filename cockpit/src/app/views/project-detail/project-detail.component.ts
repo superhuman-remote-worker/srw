@@ -302,7 +302,7 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
                   </app-button>
                   @if (proj.cloud_storage_url) {
                     <a class="ghost-link" [href]="proj.cloud_storage_url" target="_blank" rel="noopener">
-                      {{ (proj.is_default ? 'projectDetail.overview.openMyCloud' : 'projectDetail.overview.openFolder') | transloco }}
+                      {{ (isMyCloud() ? 'projectDetail.overview.openMyCloud' : 'projectDetail.overview.openFolder') | transloco }}
                     </a>
                   }
                 }
@@ -1409,7 +1409,7 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
               <!-- Cloud Storage -->
               <div class="settings-group">
                 <h3 class="settings-heading">{{ 'projectDetail.settings.cloudStorage' | transloco }}</h3>
-                @if (proj.cloud_storage_url && proj.is_default) {
+                @if (proj.cloud_storage_url && isMyCloud()) {
                   <!-- A personal project has no folder: the link opens its
                        owner's whole cloud. -->
                   <div class="cloud-folder-row">
@@ -3763,6 +3763,12 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
       },
     });
   }
+
+  /** The cloud link opens the viewer's own cloud: a personal project's link is
+   *  its owner's, and an administrator may be looking at another user's. */
+  readonly isMyCloud = computed(
+    () => !!this.project()?.is_default && this.myProjectRole() === 'owner',
+  );
 
   /** The installation keeps personal memory (fails closed while loading). */
   readonly personalMemoryAvailable = computed(() => this.capabilities.personalMemoryAvailable());

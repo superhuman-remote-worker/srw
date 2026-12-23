@@ -1371,7 +1371,8 @@ describe('ProjectDetailPageComponent cloud storage settings', () => {
 
 describe('ProjectDetailPageComponent cloud link', () => {
   // The real template with inert child elements: what the page says the link is.
-  const cloudLinks = (isDefault: boolean) => {
+  // `owner` is the project's owner; the viewer is user-1.
+  const cloudLinks = (isDefault: boolean, {owner = 'user-1', isAdmin = false} = {}) => {
     const project = {
       id: 'project-a',
       name: 'Agentur',
@@ -1398,7 +1399,7 @@ describe('ProjectDetailPageComponent cloud link', () => {
         },
         {provide: ActivatedRoute, useValue: {paramMap: of({get: () => null}), queryParamMap: of({get: () => null})}},
         {provide: Router, useValue: {navigate: vi.fn()}},
-        {provide: UserService, useValue: {currentUser: signal({id: 'user-1', is_admin: false})}},
+        {provide: UserService, useValue: {currentUser: signal({id: 'user-1', is_admin: isAdmin})}},
         {
           provide: CapabilitiesService,
           useValue: {
@@ -1417,6 +1418,7 @@ describe('ProjectDetailPageComponent cloud link', () => {
     });
     const fixture = TestBed.createComponent(ProjectDetailPageComponent);
     fixture.componentInstance.project.set(project as never);
+    fixture.componentInstance.members.set([{project_id: 'project-a', user_id: owner, role: 'owner', joined_at: ''}]);
     const links = (tab: 'overview' | 'settings') => {
       fixture.componentInstance.activeTab.set(tab);
       fixture.detectChanges();
@@ -1438,6 +1440,13 @@ describe('ProjectDetailPageComponent cloud link', () => {
     expect(settings.section).not.toContain('Agents get this folder');
     // The connector is called the same.
     expect(settings.link).toContain(en.datasources.platform.kind.userCloudRoot);
+  });
+
+  it("does not call another user's cloud the administrator's own", () => {
+    const {overview, settings} = cloudLinks(true, {owner: 'user-2', isAdmin: true});
+    expect(overview.link).toBe('Open Project Folder');
+    expect(settings.link).toBe('Agentur open_in_new');
+    expect(settings.section).not.toContain('only you');
   });
 
   it("keeps a team project's link a folder under the project's name", () => {
