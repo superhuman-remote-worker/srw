@@ -173,6 +173,8 @@ def _applied_filter_phrases(
     if statuses:
         rendered = ", ".join(f"'{value}'" for value in statuses)
         status_phrase = f"status={rendered}"
+    if filters.get("origin"):
+        phrases.append(f"origin={', '.join(repr(v) for v in filters['origin'])}")
     if filters.get("search"):
         phrases.append(f"search='{filters['search']}'")
     if filters.get("project_id"):
@@ -193,6 +195,7 @@ def format_jobs(
     total: int | None = None,
     total_is_capped: bool = False,
     filters: dict[str, Any] | None = None,
+    offset: int = 0,
 ) -> str:
     """Format job list for display.
 
@@ -212,8 +215,12 @@ def format_jobs(
         suffix += f" ({'; '.join(phrases)})"
 
     if not jobs:
+        if offset and total:
+            return f"No jobs at offset {offset}; {total} job(s) match{suffix}."
         return f"No jobs found{suffix}."
 
+    if offset:
+        suffix = f" from offset {offset}{suffix}"
     if total is not None and total > len(jobs):
         counted = f"{total}+" if total_is_capped else str(total)
         header = f"Found {len(jobs)} of {counted} job(s){suffix}"
@@ -2243,11 +2250,18 @@ def format_table_data(table_name: str, data: dict[str, Any]) -> str:
     total = data.get("total", len(rows))
     page = data.get("page", 1)
     has_more = data.get("hasMore", False)
+    offset = data.get("offset")
 
     if not rows:
+        if offset and total:
+            return f"No rows at offset {offset} in table '{table_name}' ({total} rows)."
         return f"No data in table '{table_name}'."
 
-    lines = [f"Table: {table_name} (page {page}, {len(rows)} of {total} rows)\n"]
+    if offset is None:
+        where = f"page {page}, {len(rows)} of {total} rows"
+    else:
+        where = f"rows {offset + 1}-{offset + len(rows)} of {total}"
+    lines = [f"Table: {table_name} ({where})\n"]
 
     for row in rows[:20]:  # Cap display at 20 rows
         row_parts = []

@@ -1000,7 +1000,7 @@ async def query_table(
     Args:
         table_name: Table name (e.g., jobs, requirements, citations)
         limit: Rows per page (default: 50, max: 500)
-        offset: Pagination offset (default: 0)
+        offset: Rows to skip (default: 0)
 
     Returns:
         Row data with column names
@@ -1010,12 +1010,9 @@ async def query_table(
     elif limit > 500:
         limit = 500
 
-    # Convert offset to page number (1-indexed)
-    page = (offset // limit) + 1
-
     client = _get_client()
     try:
-        data = await client.get_table_data(table_name, page=page, page_size=limit)
+        data = await client.get_table_data(table_name, page_size=limit, offset=offset)
         return fmt.format_table_data(table_name, data)
     except Exception as e:
         return fmt.format_monitoring_error(f"query table '{table_name}'", e)

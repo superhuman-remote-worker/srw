@@ -67,10 +67,12 @@ async def get_table_data(
     table_name: str,
     page: int = Query(default=1, ge=-1),
     page_size: int = Query(default=50, ge=1, le=500, alias="pageSize"),
+    offset: int | None = Query(default=None, ge=0),
     *,
     dependencies: TablesDependencies = Depends(get_tables_dependencies),
 ) -> dict[str, Any]:
     """Get paginated table data. Use page=-1 to request the last page.
+    offset starts at that row instead of at a page.
     **Admin only** (P4d) — raw postgres rows."""
     user = await dependencies.require_admin(request, dependencies.db)
     await _refuse_project_scoped_token(request, dependencies.db, user)
@@ -78,7 +80,7 @@ async def get_table_data(
         raise HTTPException(status_code=404, detail=f"Table '{table_name}' not found")
 
     try:
-        return await dependencies.db.get_table_data(table_name, page, page_size)
+        return await dependencies.db.get_table_data(table_name, page, page_size, offset)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
 

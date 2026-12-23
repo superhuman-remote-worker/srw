@@ -4318,6 +4318,7 @@ class PostgresDB:
         table_name: str,
         page: int = 1,
         page_size: int = 50,
+        offset: int | None = None,
     ) -> Dict[str, Any]:
         """Get paginated data from a table.
 
@@ -4325,6 +4326,7 @@ class PostgresDB:
             table_name: Name of table to query
             page: Page number (1-indexed). Use -1 to request the last page.
             page_size: Number of rows per page
+            offset: Rows to skip; wins over ``page`` when given
         """
         if table_name not in ALLOWED_TABLES:
             raise ValueError(f"Table '{table_name}' not allowed")
@@ -4340,7 +4342,8 @@ class PostgresDB:
             if page == -1:
                 page = max(1, math.ceil(total / page_size))
 
-            offset = (page - 1) * page_size
+            if offset is None:
+                offset = (page - 1) * page_size
 
             # Get schema for type info
             columns = await self.get_table_schema(table_name)
@@ -4375,6 +4378,7 @@ class PostgresDB:
             "total": total,
             "page": page,
             "pageSize": page_size,
+            "offset": offset,
         }
 
     # =========================================================================

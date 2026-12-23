@@ -922,13 +922,22 @@ class AsyncCockpitClient:
         self,
         status: str | None = None,
         limit: int = 100,
+        *,
+        offset: int = 0,
+        search: str | None = None,
+        project_id: str | None = None,
+        origin: str | None = None,
     ) -> dict[str, Any]:
-        """List jobs with optional status filter.
+        """List jobs, newest first, with optional filters.
 
         Args:
-            status: Filter by status/outcome (created, processing, completed,
-                failed, cancelled, blocked_undelivered, pending_review)
+            status: Filter by lifecycle status, or by the outcome
+                blocked_undelivered
             limit: Maximum number of jobs to return (1-500)
+            offset: Jobs to skip
+            search: Text in the title or description, or the start of a job ID
+            project_id: Project UUID, or ``none`` for jobs without a project
+            origin: Where the job came from (user, session, subjob, ...)
 
         Returns:
             The ``/api/jobs`` envelope: ``jobs``, ``total``,
@@ -938,6 +947,14 @@ class AsyncCockpitClient:
         params: dict[str, Any] = {"limit": limit}
         if status:
             params["status"] = status
+        if offset:
+            params["offset"] = offset
+        if search:
+            params["search"] = search
+        if project_id:
+            params["project_id"] = project_id
+        if origin:
+            params["origin"] = origin
         resp = await self._client.get("/api/jobs", params=params)
         resp.raise_for_status()
         return _as_jobs_envelope(resp.json())
@@ -1954,6 +1971,7 @@ class AsyncCockpitClient:
         table_name: str,
         page: int = 1,
         page_size: int = 50,
+        offset: int | None = None,
     ) -> dict[str, Any]:
         """Get paginated table data.
 
@@ -1961,6 +1979,7 @@ class AsyncCockpitClient:
             table_name: Table name (jobs, requirements, citations, etc.)
             page: Page number (1-indexed, -1 for last page)
             page_size: Rows per page (1-500)
+            offset: Rows to skip; wins over ``page`` when given
 
         Returns:
             Dict with data, total, page, pageSize, hasMore
@@ -1969,6 +1988,8 @@ class AsyncCockpitClient:
             "page": page,
             "pageSize": page_size,
         }
+        if offset is not None:
+            params["offset"] = offset
         resp = await self._client.get(f"/api/tables/{table_name}", params=params)
         resp.raise_for_status()
         return resp.json()

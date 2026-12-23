@@ -8,11 +8,17 @@ pre-E1 S1/S2 output — that gate deliberately does not apply here.
 
 from __future__ import annotations
 
+import inspect
 from datetime import datetime, timedelta, timezone
+from typing import get_args
 
 import httpx
 import pytest
 
+from orchestrator.database.postgres import (
+    JOB_STATUS_FILTER_VALUES,
+    KNOWN_JOB_ORIGINS,
+)
 from shared.orch_surface.client import AsyncCockpitClient
 from shared.orch_surface.jobs import CallerCtx, get_descriptor, make_bound_handler
 from shared.orch_surface.jobs.envelope import (
@@ -312,6 +318,66 @@ class TestListJobs:
         assert output == (
             "No jobs found with status='failed' (archived-project jobs excluded)."
         )
+
+    @pytest.mark.asyncio
+    async def test_filters_and_offset_reach_the_server_and_the_rendering(self):
+        observed: list[dict[str, str]] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            observed.append(dict(request.url.params))
+            offset = int(request.url.params.get("offset", 0))
+            return httpx.Response(
+                200,
+                json={
+                    "jobs": [FULL_JOB] if offset < 41 else [],
+                    "total": 41,
+                    "total_is_capped": False,
+                    "has_more": False,
+                    "limit": 20,
+                    "offset": offset,
+                    "filters": {
+                        "status": ["waiting"],
+                        "origin": ["subjob"],
+                        "project_id": [FULL_JOB["project_id"]],
+                        "search": "report",
+                    },
+                },
+            )
+
+        client = _client(handler)
+        filters = {
+            "status": "waiting",
+            "origin": "subjob",
+            "project_id": FULL_JOB["project_id"],
+            "search": "report",
+        }
+        try:
+            await _invoke("list_jobs", client)()
+            page = await _invoke("list_jobs", client)(offset=40, **filters)
+            beyond = await _invoke("list_jobs", client)(offset=60, **filters)
+        finally:
+            await client.close()
+
+        # Nothing the caller did not ask for is sent.
+        assert observed[0] == {"limit": "20"}
+        assert observed[1] == {"limit": "20", "offset": "40", **filters}
+        assert "Found 1 of 41 job(s) from offset 40 with status='waiting'" in page
+        assert "origin='subjob'" in page
+        # A page past the end is not "no such jobs".
+        assert beyond.startswith("No jobs at offset 60; 41 job(s) match")
+
+    def test_every_status_and_origin_the_server_filters_by_is_offered(self):
+        parameters = inspect.get_annotations(
+            get_descriptor("list_jobs").handler, eval_str=True
+        )
+
+        def choices(name):
+            literal, none = get_args(parameters[name])
+            assert none is type(None)
+            return set(get_args(literal))
+
+        assert choices("status") == set(JOB_STATUS_FILTER_VALUES)
+        assert choices("origin") == set(KNOWN_JOB_ORIGINS)
 
     @pytest.mark.asyncio
     async def test_a_bare_array_from_an_older_orchestrator_still_renders(self):

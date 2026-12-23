@@ -68,7 +68,10 @@ async def list_jobs(
     caller: CallerCtx,
     status: Literal[
         "created",
+        "pending",
         "processing",
+        "waiting",
+        "reviewing",
         "completed",
         "failed",
         "cancelled",
@@ -78,8 +81,25 @@ async def list_jobs(
     ]
     | None = None,
     limit: int = 20,
+    offset: int = 0,
+    search: str | None = None,
+    project_id: str | None = None,
+    origin: Literal[
+        "user",
+        "session",
+        "automation",
+        "wake_check",
+        "job",
+        "telephony",
+        "loop",
+        "officer",
+        "subjob",
+        "lifecycle",
+        "bench",
+    ]
+    | None = None,
 ) -> str:
-    """List agent jobs with optional status filter.
+    """List agent jobs, newest first, with optional filters.
 
     Returns per-job status, description, config, project/parent lineage,
     assigned agent, freeze summaries, and errors. Use this to find jobs to
@@ -88,6 +108,10 @@ async def list_jobs(
     Args:
         status: Filter by lifecycle status or blocked_undelivered outcome
         limit: Maximum jobs to return (1-500, default 20)
+        offset: Jobs to skip, to read the next page (default 0)
+        search: Text in the title or description, or the start of a job ID
+        project_id: Only this project's jobs (UUID), or none for jobs without a project
+        origin: Only jobs that came from here (wake_check is an officer's scheduled check)
 
     Returns:
         Formatted list of jobs with ID, status, description, and lineage
@@ -97,7 +121,15 @@ async def list_jobs(
     requested = limit
     limit = min(max(limit, 1), 500)
     page, source = await observe(
-        "control_db", client.list_jobs(status=status, limit=limit)
+        "control_db",
+        client.list_jobs(
+            status=status,
+            limit=limit,
+            offset=offset,
+            search=search,
+            project_id=project_id,
+            origin=origin,
+        ),
     )
     page = page or {}
     envelope = build_envelope(
@@ -111,6 +143,7 @@ async def list_jobs(
         total=page.get("total"),
         total_is_capped=bool(page.get("total_is_capped")),
         filters=page.get("filters"),
+        offset=page.get("offset") or 0,
     )
     if requested > 500:
         rendered += f"\n(limit {requested} exceeds the server cap; showing at most 500)"
