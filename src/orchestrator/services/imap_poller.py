@@ -24,12 +24,17 @@ Environment variables:
 
 import asyncio
 import email as email_lib
+import hashlib
 import imaplib
 import logging
+import math
 import os
 import ssl
+import time
 from email.header import decode_header
 from typing import Any, Callable, Coroutine
+
+from fastapi import HTTPException
 
 from orchestrator.services.reply_parser import parse_reply
 
@@ -41,6 +46,11 @@ ReplyHandler = Callable[
     [str, str, str, str | None, str | None],
     Coroutine[Any, Any, str],
 ]
+
+# The pauses before a refused mail is offered again. A job refuses an answer
+# while it finishes or changes its state, which passes. After the last pause the
+# mail stays unread, for a person, until the process starts again.
+REFUSED_RETRY_SECONDS = (60, 120, 240, 480, 960)
 
 
 class ImapPoller:
@@ -74,6 +84,8 @@ class ImapPoller:
         self._db: Any = None
         self._reply_handler: ReplyHandler | None = None
         self._available = False
+        # Refused mails by key: how often, and when to offer them again.
+        self._refused: dict[str, tuple[int, float]] = {}
 
     @property
     def is_available(self) -> bool:
@@ -281,6 +293,10 @@ class ImapPoller:
 
         # Check email_message_id for dedup
         email_msg_id = msg.get("Message-ID", "")
+        mail_key = email_msg_id or hashlib.sha256(raw_email).hexdigest()
+        refusals, retry_at = self._refused.get(mail_key, (0, 0.0))
+        if time.monotonic() < retry_at:
+            return "skipped"
         if email_msg_id and await self._db.message_exists_by_email_id(email_msg_id):
             return "duplicate"
 
@@ -351,18 +367,58 @@ class ImapPoller:
             return "duplicate"
 
         # Route via the reply handler
-        strategy = await self._reply_handler(
-            job_id,
-            thread_id,
-            cleaned_body,
-            sender,
-            email_msg_id,
-        )
+        try:
+            strategy = await self._reply_handler(
+                job_id,
+                thread_id,
+                cleaned_body,
+                sender,
+                email_msg_id,
+            )
+        except HTTPException as refusal:
+            # The reply funnel refuses before it writes anything, so the claim
+            # is given back. Any other error may follow a delivery: it keeps
+            # the claim, and the answer cannot reach the job twice.
+            if email_msg_id:
+                await self._db.release_inbound_email(email_msg_id)
+            self._keep_refused(mail_key, refusals, job_id, thread_id, refusal)
+            return "skipped"
+        self._refused.pop(mail_key, None)
         logger.info(
             f"IMAP reply routed: job={job_id[:8]}, thread={thread_id}, "
             f"sender={sender}, strategy={strategy}"
         )
         return "routed"
+
+    def _keep_refused(
+        self,
+        mail_key: str,
+        refusals: int,
+        job_id: str,
+        thread_id: str,
+        refusal: HTTPException,
+    ) -> None:
+        """Note one more refusal: a pause, or after the last one a warning."""
+        if refusals < len(REFUSED_RETRY_SECONDS):
+            pause = REFUSED_RETRY_SECONDS[refusals]
+            self._refused[mail_key] = (refusals + 1, time.monotonic() + pause)
+            logger.info(
+                "IMAP reply refused (job %s, thread %s, status %s); next try in %ds",
+                job_id[:8],
+                thread_id,
+                refusal.status_code,
+                pause,
+            )
+            return
+        self._refused[mail_key] = (refusals + 1, math.inf)
+        logger.warning(
+            "IMAP reply refused %d times (job %s, thread %s, status %s): it was "
+            "not delivered and stays unread in the mailbox",
+            refusals + 1,
+            job_id[:8],
+            thread_id,
+            refusal.status_code,
+        )
 
     async def _resolve_via_in_reply_to(
         self, msg: email_lib.message.Message

@@ -19,8 +19,9 @@ Ordering and fail-closed properties preserved literally:
 * **Urgent is not resume** (P1-A): a live run gets the message as next-turn
   guidance through :func:`queue_supervisor_guidance`; only a job with no live
   run is resumed to deliver it.
-* Every answer settles the thread's feed rows first (D6), so a deferred "nobody
-  answered" mail cannot go out after someone answered.
+* **A question is settled only after the write won**: its feed rows (D6: no
+  deferred "nobody answered" mail after an answer) and an open route. A refused
+  answer leaves both open, so the person can still find and answer it.
 
 Collaborators arrive on :class:`InboundReplyDependencies` per invocation.
 ``guard_completion_control``, ``completion_dispatch_guard_kwargs`` (B08) and
@@ -199,17 +200,6 @@ async def route_inbound_reply(
     if not job:
         raise ValueError(f"Job '{job_id}' not found")
     await dependencies.guard_completion_control(job_id, source="inbound_reply")
-    # Any answer — cockpit, mail, officer — settles the thread's feed rows
-    # (D6): the deferred "nobody answered" mail must never go out after this.
-    await dependencies.notifier.resolve_source(
-        "message_thread",
-        thread_id,
-        resolved_by=(
-            f"{resolver_kind}:{resolver_id}"
-            if resolver_id
-            else f"{resolver_kind}:reply"
-        ),
-    )
 
     async def _resume_reply_or_conflict(
         *, reason: str, route_id: str | None = None
@@ -264,9 +254,31 @@ async def route_inbound_reply(
     # Get sequence number
     sequence = await dependencies.store.get_message_sequence(job_id, thread_id)
 
+    answers_open_route = False
+
     async def _delivered(strategy: str) -> tuple[str, int]:
         # Record "delivered" only after the selected context/resume mutation
         # won its command-aware CAS. A losing control remains a clean 409.
+        # Any answer — cockpit, mail, officer — settles the thread's feed rows
+        # (D6): the deferred "nobody answered" mail must not go out after this.
+        await dependencies.notifier.resolve_source(
+            "message_thread",
+            thread_id,
+            resolved_by=(
+                f"{resolver_kind}:{resolver_id}"
+                if resolver_id
+                else f"{resolver_kind}:reply"
+            ),
+        )
+        if answers_open_route:
+            await record_route_reply_resolution(
+                job_id,
+                thread_id,
+                actor_kind="user",
+                actor_id=resolver_id or user_id,
+                note="user replied on open route",
+                dependencies=dependencies,
+            )
         await dependencies.store.log_message(
             job_id=job_id,
             user_id=user_id,
@@ -379,14 +391,7 @@ async def route_inbound_reply(
             "delivery_failed",
         ):
             # A user answer on a still-open (async) route closes it.
-            await record_route_reply_resolution(
-                job_id,
-                thread_id,
-                actor_kind="user",
-                actor_id=resolver_id or user_id,
-                note="user replied on open route",
-                dependencies=dependencies,
-            )
+            answers_open_route = True
 
     # Look up user delivery preferences
     user_prefs = {}

@@ -68534,6 +68534,18 @@ class PostgresDB:
             )
         return row is not None
 
+    async def release_inbound_email(self, email_message_id: str) -> None:
+        """Give the claim of :meth:`claim_inbound_email` back.
+
+        Only for a mail whose reply was refused before anything was written; a
+        later poll can then claim and route it.
+        """
+        async with self.acquire() as conn:
+            await conn.execute(
+                "DELETE FROM processed_inbound_emails WHERE email_message_id = $1",
+                email_message_id,
+            )
+
     async def get_thread_email_message_id(
         self, job_id: str, thread_id: str
     ) -> str | None:

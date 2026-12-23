@@ -161,6 +161,7 @@ export function sudoSecondsLeft(req: SudoRequestRow, now = Date.now()): number {
       <div class="action-bar">
         <app-notification-actions
           [actions]="n().actions"
+          [rowId]="n().id"
           [resolved]="!!n().resolved_at"
           [busy]="acting()"
           (act)="onAct($event)"
@@ -745,6 +746,7 @@ export class NotificationDetailComponent {
     this.actionCenter.act(this.n().id, event.type, event.params).subscribe({
       next: (res) => {
         this.acting.set(false);
+        event.accepted();
         const nav = res.result?.['navigate'];
         if (typeof nav === 'string' && nav) this.router.navigateByUrl(nav);
         else if (this.messageThread()) this.loadSource(this.n().id); // a reply extends the thread
