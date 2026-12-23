@@ -2305,11 +2305,9 @@ class VMIdleLifecycleStore:
             if context_merge and (
                 feedback or not operation["wake_execution_requested"]
             ):
-                merge = (
-                    stamp_pinned_resume_input_ids(context_merge)
-                    if job["execution_lane"] == "pinned"
-                    else dict(context_merge)
-                )
+                # On the stateless lane too: without an id the same text at a
+                # later stop counts as delivered already.
+                merge = stamp_pinned_resume_input_ids(context_merge)
                 queued = context.get("queued_feedback")
                 if feedback and isinstance(queued, str) and queued:
                     # Not delivered before the VM is up: joined, never replaced,

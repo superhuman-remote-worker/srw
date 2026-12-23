@@ -18,6 +18,7 @@ from fastapi import HTTPException
 
 from orchestrator.schemas.job_controls import JobResumeRequest
 from orchestrator.services.vm_idle_lifecycle import VMIdleLifecycleStore
+from shared.job_steering import context_delivery_key
 from shared.phase_boundary_approval import PHASE_APPROVAL_KEY, phase_approval_context
 from tests.test_b11_job_dispatcher import FakeStore, _deps, dispatch_pending_jobs
 from tests.test_job_control_operations import _operations
@@ -26,8 +27,16 @@ from tests.test_vm_idle_lifecycle_real_postgres import (
     db as _db_fixture,
     postgres_db_fixture,  # noqa: F401
     pg_dsn,  # noqa: F401
+    _schema,
     _schema_applied,  # noqa: F401
     profiled_idle_image_policy,  # noqa: F401
+)
+from tests.test_vm_idle_phase_approval_real_postgres import (
+    seed_phase_wait,
+    suspend_phase_wait,
+)
+from tests.test_vm_workspace_recovery_real_postgres import (
+    ensure_langgraph_checkpoint_schema,
 )
 
 db = _db_fixture
@@ -225,6 +234,27 @@ async def _sleeping_vm_job(db, monkeypatch):
     )
 
 
+async def _sleeping_stateless_job(db, monkeypatch):
+    for key, value in {
+        "WORKSPACE_IDLE_RELEASE_ENABLED": "true",
+        "VM_CREATION_RETRY_ENABLED": "true",
+        "VM_REMOTE_OPERATION_PROTOCOL_ENABLED": "true",
+        "VM_MODE": "same-cluster",
+        "VM_PERSISTENT_ROOTDISK": "true",
+    }.items():
+        monkeypatch.setenv(key, value)
+    await _schema(db)
+    owner, episode, identity, _ = await seed_phase_wait(db)
+    store, operation = await suspend_phase_wait(db, owner, episode, identity)
+    return SimpleNamespace(
+        db=db,
+        id=owner,
+        store=store,
+        operation_id=str(operation["id"]),
+        identity=identity,
+    )
+
+
 async def _approve_asleep(job, monkeypatch):
     """What the Approve of a sleeping job commits: the intent and the wake."""
     command_id = str(uuid4())
@@ -253,8 +283,7 @@ async def _approve_asleep(job, monkeypatch):
     assert await job.store.request_wake(str(job.id), execution_requested=True)
 
 
-async def _awake(job) -> dict:
-    """The VM came up: the job is queued for its next agent."""
+async def _vm_up(job) -> None:
     wake = await job.store.get_operation(job.operation_id)
     successor = {
         "generation": str(wake["wake_generation"]),
@@ -278,12 +307,21 @@ async def _awake(job) -> dict:
         "UPDATE jobs SET context=$2::jsonb WHERE id=$1", job.id, json.dumps(context)
     )
     assert await job.store.mark_wake_ready(job.operation_id, **successor)
+
+
+async def _queued_after_the_wake(job) -> dict:
+    """The job is queued for its next agent."""
     assert await job.store.finish_wake(job.operation_id)
     row = await job.db.fetchrow(
         "SELECT status,freeze_data FROM jobs WHERE id=$1", job.id
     )
     assert (row["status"], row["freeze_data"]) == ("paused", None)
     return await _context(job.db, job.id)
+
+
+async def _awake(job) -> dict:
+    await _vm_up(job)
+    return await _queued_after_the_wake(job)
 
 
 @pytest.mark.asyncio
@@ -360,6 +398,45 @@ async def test_a_second_feedback_during_the_wake_joins_the_first(
 
     context = await _awake(job)
     assert context["queued_feedback"] == f"{CHANGE}\n\n---\n\nAnd shorten Y."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("left_over", [None, "Shorten Y."])
+async def test_an_older_delivery_does_not_count_for_feedback_during_the_wake(
+    db, monkeypatch, tmp_path, left_over
+):
+    """A stateless claim removes the feedback its checkpoint already holds.
+
+    The same words at an earlier stop, or a delivered text still on the row,
+    are not the feedback the person gave now.
+    """
+    job = await _sleeping_stateless_job(db, monkeypatch)
+    if left_over:
+        await db.merge_job_context(
+            str(job.id),
+            {"queued_feedback": left_over, "queued_feedback_delivery_id": "delivered"},
+        )
+
+    assert (await _resume(db, tmp_path, job.id, CHANGE))["status"] == "waking"
+
+    context = await _awake(job)
+    delivered = (
+        context_delivery_key("feedback", left_over, delivery_id="delivered")
+        if left_over
+        else context_delivery_key(
+            "feedback", CHANGE, companion=context["queued_feedback_reason"]
+        )
+    )
+    await ensure_langgraph_checkpoint_schema(db)
+    await db.execute(
+        "INSERT INTO checkpoints(thread_id,checkpoint_ns,checkpoint_id,checkpoint) "
+        "VALUES($1,'','cp','{}'::jsonb)",
+        str(job.id),
+    )
+    await db.consume_job_guidance(
+        str(job.id), feedback_keys=[delivered], checkpoint_id="cp"
+    )
+    assert CHANGE in (await _context(db, job.id)).get("queued_feedback", "")
 
 
 # --- A job that changes its lane ---------------------------------------------
