@@ -259,6 +259,7 @@ from shared.operator_pause_hold import (
     OPERATOR_PAUSE_HOLD_CONTEXT_KEY,
     OPERATOR_PAUSE_HOLD_VERSION,
     appended_queued_feedback_sql,
+    joined_queued_feedback,
     operator_pause_held_ancestor_sql,
     operator_pause_hold_jsonb_sql,
     operator_pause_hold_lift_sql,
@@ -39938,8 +39939,9 @@ class PostgresDB:
                 queued = context.get("queued_feedback")
                 if feedback:
                     if isinstance(queued, str) and queued:
-                        if feedback not in queued:
-                            merge["queued_feedback"] = f"{queued}\n\n---\n\n{feedback}"
+                        joined = joined_queued_feedback(queued, feedback)
+                        if joined != queued:
+                            merge["queued_feedback"] = joined
                     else:
                         merge["queued_feedback"] = feedback
                         merge["queued_feedback_reason"] = feedback_reason

@@ -182,6 +182,26 @@ async def test_second_resume_keeps_the_creation_and_appends_feedback(
 
 
 @pytest.mark.asyncio
+async def test_feedback_that_repeats_words_of_the_queued_text_is_added(
+    db, monkeypatch, tmp_path
+):
+    (
+        job_id,
+        _owner,
+        _cluster,
+        provider,
+        _receipt,
+    ) = await _paused_with_creation_in_flight(db, monkeypatch)
+    ops = _ops(tmp_path, db, provider)
+
+    answer = await _resume(ops, db, job_id, "Remove the two")
+
+    assert "added" in answer["message"]
+    after = _context(await _job_row(db, job_id))
+    assert after["queued_feedback"] == f"{FIRST}\n\n---\n\nRemove the two"
+
+
+@pytest.mark.asyncio
 async def test_the_shed_refuses_an_in_flight_creation_instead_of_tripping_23514(
     db, monkeypatch
 ):

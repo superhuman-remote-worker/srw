@@ -401,6 +401,20 @@ async def test_a_second_feedback_during_the_wake_joins_the_first(
 
 
 @pytest.mark.asyncio
+async def test_feedback_that_repeats_words_of_the_first_is_kept(
+    db, monkeypatch, tmp_path
+):
+    job = await _sleeping_vm_job(db, monkeypatch)
+    joined = "Do not continue\n\n---\n\ncontinue"
+
+    # The last two repeat what is queued: one text, and all of it.
+    for feedback in ("Do not continue", "continue", "continue", joined):
+        await _resume(db, tmp_path, job.id, feedback)
+
+    assert (await _awake(job))["queued_feedback"] == joined
+
+
+@pytest.mark.asyncio
 async def test_a_resume_after_feedback_approves_nothing_when_the_vm_is_already_up(
     db, monkeypatch, tmp_path
 ):

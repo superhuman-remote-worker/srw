@@ -16,6 +16,7 @@ from typing import Any, Mapping
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException
+from shared.operator_pause_hold import joined_queued_feedback
 from shared.phase_boundary_approval import (
     phase_approval_context,
     phase_approval_drop_sql,
@@ -2314,11 +2315,7 @@ class VMIdleLifecycleStore:
                 if feedback and isinstance(queued, str) and queued:
                     # Not delivered before the VM is up: joined, never replaced,
                     # and once only when the same text comes again.
-                    merge["queued_feedback"] = (
-                        queued
-                        if feedback in queued
-                        else f"{queued}\n\n---\n\n{feedback}"
-                    )
+                    merge["queued_feedback"] = joined_queued_feedback(queued, feedback)
                     merge.pop("queued_feedback_reason", None)
                 await conn.execute(
                     "UPDATE jobs SET context=COALESCE(context,'{}'::jsonb)"
