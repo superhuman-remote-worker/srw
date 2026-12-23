@@ -193,20 +193,10 @@ class NoteCase:
     pinned_defect: str | None = None
 
 
-_UNTYPED_NOTE = (
-    "falls through to the bare connector note and the database retrieval phrases"
+_READ_WRITE_NOTE_DEFECTS = dict.fromkeys(
+    ("generic_file", "kubeconfig", "ssh_key", "email", "mcp_remote", "mcp_stdio"),
+    "falls through to the bare connector note",
 )
-
-_READ_WRITE_NOTE_DEFECTS = {
-    **dict.fromkeys(
-        ("generic_file", "kubeconfig", "ssh_key", "email", "mcp_remote", "mcp_stdio"),
-        _UNTYPED_NOTE,
-    ),
-    "kb_native": (
-        "a project's own KB is described as read-only, though the agent binds "
-        "it as the writable native KB (the README omits it for that reason)"
-    ),
-}
 
 NOTE_CASES: dict[str, NoteCase] = {}
 for _kind in KINDS:
@@ -246,15 +236,11 @@ NOTE_CASES.update(
                 description=None,
             )
         ),
-        # The note's clone path slugs the connector name; the real clone uses
-        # the upstream repository name (resolve_repo_clone_names).
-        "repository_token/clone_path_from_name": NoteCase(
+        # The clone's directory comes from the upstream repository's name
+        # (resolve_repo_clone_names), not from the connector's.
+        "repository_token/name_differs_from_repository": NoteCase(
             resolved_row(
                 "repository_token", name="Widgets Service", default_branch=None
-            ),
-            pinned_defect=(
-                "the note's clone path slugs the connector name, while the "
-                "clone lands under the upstream repository name"
             ),
         ),
         "kb/no_root_path": NoteCase(resolved_row("kb", config={})),

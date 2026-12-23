@@ -351,12 +351,12 @@
       "GCP service account"
     ],
     "retrieval_messages": [
-      "Service account database connection",
+      "Service account connection",
       "generic_file access",
       "How do I connect to Service account?",
-      "What databases are available?"
+      "available connectors"
     ],
-    "pinned_defect": "falls through to the bare connector note and the database retrieval phrases"
+    "pinned_defect": "falls through to the bare connector note"
   },
   "kb_note/kubeconfig/read_write": {
     "note_id": "ds-d5000004",
@@ -371,12 +371,12 @@
       "Staging Kubernetes"
     ],
     "retrieval_messages": [
-      "Staging Cluster database connection",
+      "Staging Cluster connection",
       "kubeconfig access",
       "How do I connect to Staging Cluster?",
-      "What databases are available?"
+      "available connectors"
     ],
-    "pinned_defect": "falls through to the bare connector note and the database retrieval phrases"
+    "pinned_defect": "falls through to the bare connector note"
   },
   "kb_note/ssh_key/read_write": {
     "note_id": "ds-d5000005",
@@ -391,12 +391,12 @@
       "Bastion access"
     ],
     "retrieval_messages": [
-      "Deploy Key database connection",
+      "Deploy Key connection",
       "ssh_key access",
       "How do I connect to Deploy Key?",
-      "What databases are available?"
+      "available connectors"
     ],
-    "pinned_defect": "falls through to the bare connector note and the database retrieval phrases"
+    "pinned_defect": "falls through to the bare connector note"
   },
   "kb_note/repository_token/read_write": {
     "note_id": "ds-d5000006",
@@ -559,10 +559,10 @@
       "- `webdav_delete` — delete files"
     ],
     "retrieval_messages": [
-      "Team files database connection",
+      "Team files connection",
       "webdav access",
       "How do I connect to Team files?",
-      "What databases are available?"
+      "available connectors"
     ]
   },
   "kb_note/email/read_write": {
@@ -578,12 +578,12 @@
       "Customer support mailbox"
     ],
     "retrieval_messages": [
-      "Support inbox database connection",
+      "Support inbox connection",
       "email access",
       "How do I connect to Support inbox?",
-      "What databases are available?"
+      "available connectors"
     ],
-    "pinned_defect": "falls through to the bare connector note and the database retrieval phrases"
+    "pinned_defect": "falls through to the bare connector note"
   },
   "kb_note/kb/read_write": {
     "note_id": "ds-d500000d",
@@ -623,7 +623,7 @@
       "",
       "This project's own knowledge base",
       "",
-      "Centrally indexed and read-only to agents in this release.",
+      "Centrally indexed. The project's own agents can write to it; to agents of any other project it is read-only.",
       "",
       "Attach this connector explicitly, then use the `kb_*` tools."
     ],
@@ -631,8 +631,7 @@
       "Project knowledge knowledge base",
       "Search Project knowledge with the KB tools",
       "available OKF knowledge bases"
-    ],
-    "pinned_defect": "a project's own KB is described as read-only, though the agent binds it as the writable native KB (the README omits it for that reason)"
+    ]
   },
   "kb_note/mcp_remote/read_write": {
     "note_id": "ds-d500000f",
@@ -647,12 +646,12 @@
       "Documentation search"
     ],
     "retrieval_messages": [
-      "Docs MCP database connection",
+      "Docs MCP connection",
       "mcp access",
       "How do I connect to Docs MCP?",
-      "What databases are available?"
+      "available connectors"
     ],
-    "pinned_defect": "falls through to the bare connector note and the database retrieval phrases"
+    "pinned_defect": "falls through to the bare connector note"
   },
   "kb_note/mcp_stdio/read_write": {
     "note_id": "ds-d5000010",
@@ -667,12 +666,12 @@
       "Local tool server"
     ],
     "retrieval_messages": [
-      "Local MCP database connection",
+      "Local MCP connection",
       "mcp access",
       "How do I connect to Local MCP?",
-      "What databases are available?"
+      "available connectors"
     ],
-    "pinned_defect": "falls through to the bare connector note and the database retrieval phrases"
+    "pinned_defect": "falls through to the bare connector note"
   },
   "kb_note/postgresql/read_only": {
     "note_id": "ds-d5000008",
@@ -860,10 +859,10 @@
       "- `webdav_info` — get file metadata"
     ],
     "retrieval_messages": [
-      "Team files database connection",
+      "Team files connection",
       "webdav access",
       "How do I connect to Team files?",
-      "What databases are available?"
+      "available connectors"
     ]
   },
   "kb_note/webdav/creator_read_only": {
@@ -886,10 +885,10 @@
       "- `webdav_info` — get file metadata"
     ],
     "retrieval_messages": [
-      "Team files database connection",
+      "Team files connection",
       "webdav access",
       "How do I connect to Team files?",
-      "What databases are available?"
+      "available connectors"
     ]
   },
   "kb_note/postgresql/public_no_mode_set": {
@@ -958,10 +957,10 @@
       "Documentation search"
     ],
     "retrieval_messages": [
-      "graph database connection",
+      "graph connection",
       "mcp access",
       "How do I connect to graph?",
-      "What databases are available?"
+      "available connectors"
     ]
   },
   "kb_note/generic/no_url_no_hint_no_env": {
@@ -981,7 +980,7 @@
       "available connectors"
     ]
   },
-  "kb_note/repository_token/clone_path_from_name": {
+  "kb_note/repository_token/name_differs_from_repository": {
     "note_id": "ds-d5000006",
     "project_id": "00000000-0000-0000-0000-0000000000b1",
     "title": "Connector: Widgets Service (repository)",
@@ -994,11 +993,11 @@
       "Widgets service",
       "",
       "### Location",
-      "Cloned to `./repos/widgets-service/` — git is pre-authenticated.",
+      "Cloned to `./repos/widgets/` — git is pre-authenticated.",
       "",
       "### Usage",
       "Use standard git commands:",
-      "- `cd repos/widgets-service && git status`",
+      "- `cd repos/widgets && git status`",
       "- `git pull`, `git commit`, `git push`",
       "- No login or credential setup required."
     ],
@@ -1007,8 +1006,7 @@
       "git repo Widgets Service",
       "How to access Widgets Service code",
       "available repositories"
-    ],
-    "pinned_defect": "the note's clone path slugs the connector name, while the clone lands under the upstream repository name"
+    ]
   },
   "kb_note/kb/no_root_path": {
     "note_id": "ds-d500000d",
