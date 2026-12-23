@@ -625,10 +625,10 @@ Any other image is refused with `422`: "Generic hosting runs only images on the
 installation's approved list (manifestHosting.approvedImages)."
 
 Running an approved image also needs the `custom_harness_images` capability grant
-(Admin → Grants). It is denied by default, resolves user, then project, then global,
+(Settings → Grants). It is denied by default, resolves user, then project, then global,
 and administrators bypass it. Without it admission returns `403`: "Running approved
 harness images requires the 'custom_harness_images' capability grant. Ask an
-administrator to grant it (Admin → Grants)."
+administrator to grant it (Settings → Grants)."
 
 ### Approved images on unverified clusters
 

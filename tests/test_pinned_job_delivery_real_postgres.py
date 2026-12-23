@@ -1168,7 +1168,11 @@ async def test_two_connection_resume_and_nomination_have_one_owner(
             {blocker_pid},
         )
         if resume_kind == "in_process":
-            resume = asyncio.create_task(db.resume_pinned_job_in_process(str(owner)))
+            resume = asyncio.create_task(
+                db.resume_pinned_job_in_process(
+                    str(owner), expected_status="waiting_for_reply"
+                )
+            )
         else:
             resume = asyncio.create_task(
                 db.queue_job_for_resume(
@@ -1499,7 +1503,9 @@ async def test_open_pinned_operation_refuses_legacy_resume_writers(db, monkeypat
         )
         is not None
     )
-    assert not await db.resume_pinned_job_in_process(str(owner))
+    assert not await db.resume_pinned_job_in_process(
+        str(owner), expected_status="waiting_for_reply"
+    )
     assert not await db.queue_job_for_resume(
         str(owner),
         expected_status="waiting_for_reply",
@@ -1548,9 +1554,11 @@ async def test_pinned_access_and_execution_join_one_wake_without_queueing(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("approved", [False, True])
 async def test_pinned_execution_dispatches_fresh_only_after_successor_ready(
-    db, monkeypatch
+    db, monkeypatch, approved
 ):
+    """``approved``: the wake was asked for by the approval of a phase boundary."""
     from orchestrator.services.vm_idle_lifecycle import VMIdleLifecycleStore
 
     owner, agent_id, _, revision, episode, identity = await _due_pinned_route(
@@ -1625,14 +1633,51 @@ async def test_pinned_execution_dispatches_fresh_only_after_successor_ready(
         "UPDATE jobs SET context=$2::jsonb WHERE id=$1", owner, json.dumps(context)
     )
     assert await store.mark_wake_ready(str(operation["id"]), **successor)
+    named = {
+        "phase_type": "tactical",
+        "phase_number": 1,
+        "timestamp": "2026-12-23T13:05:00.123456",
+    }
+    if approved:
+        command_id = str(uuid4())
+        monkeypatch.setattr(
+            "orchestrator.services.vm_idle_phase_approval.finalized_phase_source",
+            AsyncMock(
+                return_value={"command_id": command_id, "semantics": {"freeze": named}}
+            ),
+        )
+        await db.execute(
+            "UPDATE jobs SET status='pending_review',freeze_data=$2::jsonb,"
+            "context=jsonb_set(context,'{_vm_idle_phase_approval}',$3::jsonb) "
+            "WHERE id=$1",
+            owner,
+            json.dumps({"freeze_type": "phase_boundary", **named}),
+            json.dumps(
+                {
+                    "version": 1,
+                    "operation_id": str(operation["id"]),
+                    "command_id": command_id,
+                    "episode_id": episode["episode_id"],
+                    "episode_revision": revision,
+                    "phase_type": "tactical",
+                    "phase_number": 1,
+                    "generation": identity["generation"],
+                }
+            ),
+        )
     assert await store.finish_wake(str(operation["id"]))
     row = await db.fetchrow(
-        "SELECT status,assigned_agent_id,workspace_idle_episode FROM jobs WHERE id=$1",
+        "SELECT status,assigned_agent_id,workspace_idle_episode,context "
+        "FROM jobs WHERE id=$1",
         owner,
     )
     assert row["status"] == "paused"
     assert row["assigned_agent_id"] is None
     assert row["workspace_idle_episode"] is None
+    # The next agent is told which stop was approved.
+    assert json.loads(row["context"]).get("approved_phase_boundary") == (
+        named if approved else None
+    )
     assert agent_id is not None
     assert (
         await db.fetchval("SELECT state FROM run_queue WHERE unit_id=$1", owner) is None

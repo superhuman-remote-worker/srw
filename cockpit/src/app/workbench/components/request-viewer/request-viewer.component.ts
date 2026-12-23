@@ -164,7 +164,7 @@ import { AppIdComponent } from '../../../ui/id';
             @for (msg of requestService.request()?.request?.messages; track $index) {
               <div class="message-wrapper" [class]="'role-' + msg.role">
                 <div class="message-bubble" [class]="'bubble-' + msg.role">
-                  <div class="message-role">{{ getRoleLabel(msg.role) }}</div>
+                  <div class="message-role">{{ $index + 1 }} · {{ getRoleLabel(msg.role) }}</div>
                   <div class="message-content">{{ msg.content }}</div>
                   @if (msg.tool_calls && msg.tool_calls.length > 0) {
                     <div class="tool-calls-section">

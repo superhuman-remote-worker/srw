@@ -27,7 +27,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from orchestrator.application import controls as controls_composition
+from orchestrator.schemas.job_controls import JobResumeRequest
 from orchestrator.services import job_control_delivery as job_control_delivery_module
+from shared.phase_boundary_approval import (
+    PHASE_APPROVAL_CAPABILITY,
+    PHASE_APPROVAL_KEY,
+)
 from shared.workspace_restore_notice import GIT_NOTICE, KEPT_NOTICE, RESTORED_NOTICE
 from tests import _b09_control_seams as control_seams
 
@@ -622,6 +628,23 @@ REPLY_REASON = (
     "below answers it."
 )
 
+PHASE_FREEZE = {
+    "status": "pending_review",
+    "freeze_type": "phase_boundary",
+    "timestamp": "2026-12-23T13:05:00.123456",
+    "phase_type": "tactical",
+    "phase_number": 1,
+    "job_id": JOB_ID,
+}
+#: What a pinned job's agent is told: the stop that was approved, exactly.
+APPROVED = {
+    PHASE_APPROVAL_KEY: {
+        "phase_type": "tactical",
+        "phase_number": 1,
+        "timestamp": "2026-12-23T13:05:00.123456",
+    }
+}
+
 
 def _job_for(control: str, lane: str, **context) -> dict:
     """A released job's row as each control finds it: no agent assigned."""
@@ -630,7 +653,7 @@ def _job_for(control: str, lane: str, **context) -> dict:
         job["status"] = "waiting_for_reply"
         job["freeze_data"] = {"thread_id": "thread-1", "route_id": ROUTE_ID}
     elif control == "approval":
-        job["freeze_data"] = {"freeze_type": "phase_boundary", "phase_number": 2}
+        job["freeze_data"] = dict(PHASE_FREEZE)
     else:
         job["freeze_data"] = {
             "freeze_type": "vm_upgrade_required",
@@ -767,12 +790,12 @@ def _assert_queued_through_the_wake(
     return merge
 
 
-def _assert_text_kept(control: str, merge: dict | None) -> None:
+def _assert_text_kept(control: str, lane: str, merge: dict | None) -> None:
     if control == "reply":
         assert merge["queued_feedback"] == REPLY
         assert merge["queued_feedback_reason"] == REPLY_REASON
     elif control == "approval":
-        assert merge is None
+        assert merge == (APPROVED if lane == "pinned" else None)
     else:
         assert "WITHOUT a VM" in merge["queued_feedback"]
         assert merge["sudo_denial"]["denied"] is False
@@ -793,7 +816,7 @@ class TestOtherControlsThroughTheWake:
         merge = _assert_queued_through_the_wake(
             operations, job, control=control, lane=lane, commands=commands
         )
-        _assert_text_kept(control, merge)
+        _assert_text_kept(control, lane, merge)
         return job, merge
 
     @pytest.mark.asyncio
@@ -923,16 +946,154 @@ class TestOtherControlsThroughTheWake:
             }
         elif control == "approval" and not commands:
             # The pinned agent is still parked in-process and resumes directly.
-            store.resume_pinned_job_in_process.assert_awaited_once_with(JOB_ID)
+            store.resume_pinned_job_in_process.assert_awaited_once_with(
+                JOB_ID, APPROVED, expected_status="pending_review"
+            )
             store.queue_job_for_resume.assert_not_awaited()
         elif control == "approval":
             store.queue_job_for_resume.assert_awaited_once_with(
-                JOB_ID, expected_status="pending_review", **guard, **claimed
+                JOB_ID, APPROVED, expected_status="pending_review", **guard, **claimed
             )
         else:
             # One raw statement parks the pinned job for the dispatcher.
             store.connection.execute.assert_awaited_once()
             store.queue_job_for_resume.assert_not_awaited()
+
+
+# =============================================================================
+# The approval of a phase boundary reaches the pinned agent
+# =============================================================================
+
+
+class TestPhaseApproval:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("asleep", [False, True])
+    @pytest.mark.parametrize(("lane", "commands"), LANES)
+    async def test_a_resume_without_feedback_approves_the_boundary(
+        self, tmp_path, lane, commands, asleep
+    ):
+        """As on the stateless lane, where every resume without feedback does."""
+        container = UNRESTORED_CONTAINER if asleep else LIVE_CONTAINER
+        job = _job_for("approval", lane, workspace_container=container)
+        operations = _control_operations(tmp_path, job, commands=commands)
+
+        await operations.resume_job_internal(JOB_ID, user={"id": "user-a"}, job=job)
+
+        store = operations.dependencies.store
+        if lane == "stateless":
+            write = (
+                store.prepare_stateless_job_for_workspace_resume
+                if asleep
+                else store.queue_stateless_job_for_resume
+            )
+            assert _write_args(write, preflight=asleep)[0] is None
+        else:
+            assert _write_args(store.queue_job_for_resume)[0] == APPROVED
+
+    @pytest.mark.asyncio
+    async def test_a_direct_resume_stores_the_approval_before_it_delivers_it(
+        self, tmp_path
+    ):
+        job = {
+            **_job_for("approval", "pinned", workspace_container=LIVE_CONTAINER),
+            "assigned_agent_id": AGENT_ID,
+        }
+        operations = _control_operations(tmp_path, job, commands=False)
+
+        await operations.resume_job_internal(JOB_ID, user={"id": "user-a"}, job=job)
+
+        store = operations.dependencies.store
+        store.merge_job_context.assert_awaited_once_with(JOB_ID, APPROVED)
+        delivered = operations.dependencies.resume_job_on_agent.await_args.args[0]
+        assert delivered["context"][PHASE_APPROVAL_KEY] == APPROVED[PHASE_APPROVAL_KEY]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("commands", [False, True])
+    async def test_a_resume_with_feedback_is_no_approval(self, tmp_path, commands):
+        job = _job_for("approval", "pinned", workspace_container=LIVE_CONTAINER)
+        operations = _control_operations(tmp_path, job, commands=commands)
+
+        await operations.resume_job_internal(
+            JOB_ID,
+            user={"id": "user-a"},
+            job=job,
+            request=JobResumeRequest(feedback="Use a shorter text."),
+        )
+
+        merge = _write_args(operations.dependencies.store.queue_job_for_resume)[0]
+        assert merge["queued_feedback"] == "Use a shorter text."
+        assert PHASE_APPROVAL_KEY not in merge
+
+    @pytest.mark.asyncio
+    async def test_a_direct_resume_with_feedback_delivers_no_older_approval(
+        self, tmp_path
+    ):
+        job = {
+            **_job_for(
+                "approval", "pinned", workspace_container=LIVE_CONTAINER, **APPROVED
+            ),
+            "assigned_agent_id": AGENT_ID,
+        }
+        operations = _control_operations(tmp_path, job, commands=False)
+
+        await operations.resume_job_internal(
+            JOB_ID,
+            user={"id": "user-a"},
+            job=job,
+            request=JobResumeRequest(feedback="Use a shorter text."),
+        )
+
+        delivered = operations.dependencies.resume_job_on_agent.await_args.args[0]
+        assert delivered["context"]["queued_feedback"] == "Use a shorter text."
+        assert PHASE_APPROVAL_KEY not in delivered["context"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("resume_collaborators")
+    @pytest.mark.parametrize("supported", [True, False])
+    async def test_only_an_agent_that_knows_the_key_gets_it(
+        self, monkeypatch, supported
+    ):
+        """An older agent of a VM job hashes the resume without a key it does
+        not know, and would refuse it."""
+        import orchestrator.main as om
+
+        target = await controls_composition.prepare_pinned_job_mutation_target()
+        monkeypatch.setattr(
+            controls_composition,
+            "prepare_pinned_job_mutation_target",
+            AsyncMock(
+                return_value=target._replace(
+                    capabilities=(
+                        {PHASE_APPROVAL_CAPABILITY: True} if supported else {}
+                    )
+                )
+            ),
+        )
+
+        assert (
+            await control_seams.resume_job_on_agent(
+                _delivery_job(context=dict(APPROVED)), _delivery_agent()
+            )
+            is True
+        )
+
+        payload = _posted_payload()
+        if supported:
+            assert payload[PHASE_APPROVAL_KEY] == APPROVED[PHASE_APPROVAL_KEY]
+        else:
+            assert PHASE_APPROVAL_KEY not in payload
+        # It stays on the job: an agent that dies before it used the approval
+        # must not lose it, and it is good for that one stop only.
+        dropped = om.app.state.resources.postgres_db.delete_job_context_keys
+        assert all(PHASE_APPROVAL_KEY not in str(c) for c in dropped.await_args_list)
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("resume_collaborators")
+    async def test_a_resume_without_an_approval_carries_none(self):
+        assert await control_seams.resume_job_on_agent(
+            _delivery_job(), _delivery_agent()
+        )
+        assert PHASE_APPROVAL_KEY not in _posted_payload()
 
 
 # =============================================================================

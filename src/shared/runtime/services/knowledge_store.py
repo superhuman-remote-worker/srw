@@ -50,6 +50,7 @@ from shared.runtime.core.context_entries import (
     UPDATED_ITEM_MARKER,
     knowledge_item_key,
 )
+from shared.runtime.services.knowledge_graph import slugify
 from shared.runtime.services.knowledge_related import RelatedNotes, walk_related
 
 logger = logging.getLogger(__name__)
@@ -80,6 +81,13 @@ GENERATED_PATHLESS_NOTE_TYPES: Tuple[str, ...] = ("datasource",)
 # Moving-target governance notes get a short TTL and are re-verified by the
 # knowledge-assembler aux pass when the counter runs out. Unknown types default to
 # ``None`` (conservative: never auto-expire something we don't recognise).
+#
+# Only a loop has cycles, so only a loop gives a note its TTL, and it does so
+# when a cycle completes (:func:`age_moving_notes`), never at write time:
+#   - a project without a loop: no note has a TTL;
+#   - a loop starts: its first completed cycle gives one to every moving-target
+#     note, also to those written before the loop;
+#   - a loop stops: the counters stand still, and go on if it runs again.
 KB_TTL_BY_NOTE_TYPE: Dict[str, Optional[int]] = {
     # moving-target — expire + re-verify
     "state": 2,
@@ -106,6 +114,51 @@ KB_TTL_BY_NOTE_TYPE: Dict[str, Optional[int]] = {
 KB_TTL_DEFAULT: Optional[int] = None
 
 
+#: What a person or a search is shown as a note's type, in SQL.
+#: ``note_type`` is what the note's file says, or ``learning`` when it says
+#: nothing; the backlog, loops, officers, lifetimes and gardening rules read it
+#: alone. ``derived_type`` is what the tag or folder of such a file names. Never
+#: use this expression to decide what is work or what expires.
+SHOWN_NOTE_TYPE_SQL = "COALESCE(derived_type, note_type)"
+
+
+def shown_note_type(note_type: Optional[str], derived_type: Optional[str]) -> str:
+    """The type an agent is shown for a note, e.g. ``issue`` or ``issue, derived``.
+
+    ``derived`` tells it that no one gave the note this type: such an issue is
+    no backlog ticket, and such a plan never expires.
+    """
+    return f"{derived_type}, derived" if derived_type else str(note_type or "")
+
+
+async def age_moving_notes(conn: Any, project_id: Union[uuid.UUID, str]) -> int:
+    """One completed loop cycle: count the project's moving-target notes down.
+
+    A note without a counter gets its type's TTL first, so a note written
+    during the cycle ages by that cycle like any other. Durable types have no
+    counter and are left alone. A note at ``<= 0`` is in the stale queue
+    (:meth:`KnowledgeStore.get_stale_notes`). Runs on ``conn``, so the caller
+    can put it in the transaction that records the cycle. Returns the number of
+    notes counted down.
+    """
+    moving = {t: ttl for t, ttl in KB_TTL_BY_NOTE_TYPE.items() if ttl is not None}
+    rows = await conn.fetch(
+        """
+        UPDATE knowledge_index AS ki
+        SET remaining_cycles = COALESCE(ki.remaining_cycles, moving.ttl) - 1
+        FROM unnest($2::text[], $3::int[]) AS moving(note_type, ttl)
+        WHERE ki.project_id = $1::uuid
+          AND ki.note_type = moving.note_type
+          AND ki.status = 'active'
+        RETURNING ki.id
+        """,
+        project_id,
+        list(moving),
+        list(moving.values()),
+    )
+    return len(rows)
+
+
 @dataclass
 class KnowledgeRecord:
     """A single knowledge note from the search index."""
@@ -116,6 +169,8 @@ class KnowledgeRecord:
     kb_id: Optional[uuid.UUID] = None
     title: str = ""
     note_type: str = ""
+    # What the tag or folder of a file without a type names; for display only.
+    derived_type: Optional[str] = None
     status: str = "active"
     priority: int = 1
     confidence: Optional[str] = None
@@ -146,8 +201,11 @@ class KnowledgeRecord:
             kb_id=row.get("kb_id") or row.get("project_id"),
             title=row.get("title", ""),
             note_type=row.get("note_type", ""),
+            derived_type=row.get("derived_type"),
             status=row.get("status", "active"),
-            priority=row.get("priority", 1),
+            # Indexed, not .get(): a query that forgets the column must fail
+            # instead of calling every ticket "normal".
+            priority=row["priority"],
             confidence=row.get("confidence"),
             tags=row.get("tags") or [],
             keywords=row.get("keywords") or [],
@@ -160,6 +218,11 @@ class KnowledgeRecord:
             indexed_at=row.get("indexed_at"),
             content_hash=row.get("content_hash"),
         )
+
+    @property
+    def shown_type(self) -> str:
+        """:func:`shown_note_type` of this note."""
+        return shown_note_type(self.note_type, self.derived_type)
 
 
 class KnowledgeSearchResults(list[KnowledgeRecord]):
@@ -222,6 +285,9 @@ class KbWatermark:
     error_streak: int = 0
     wedged_since: Optional[datetime] = None
     advisory: Optional[str] = None
+    # When the rows indexed before `derived_type` existed got theirs; None
+    # until then (migration 0031).
+    types_derived_at: Optional[datetime] = None
 
     @classmethod
     def from_row(cls, row: Dict[str, Any]) -> "KbWatermark":
@@ -244,6 +310,7 @@ class KbWatermark:
             error_streak=row.get("error_streak") or 0,
             wedged_since=row.get("wedged_since"),
             advisory=row.get("advisory"),
+            types_derived_at=row.get("types_derived_at"),
         )
 
 
@@ -564,7 +631,8 @@ class KnowledgeStore:
             row_id = await self.db.fetchval(
                 """
                 UPDATE knowledge_index
-                SET title = $3, note_type = $4, status = $5, confidence = $6,
+                SET title = $3, note_type = $4, derived_type = NULL,
+                    status = $5, confidence = $6,
                     tags = $7, keywords = $8, job_id = $9, phase = $10,
                     retrieval_messages = $11, modified_at = $12,
                     indexed_at = NOW(), priority = COALESCE($13, priority),
@@ -622,24 +690,21 @@ class KnowledgeStore:
             ]
         )
 
-        # Initial TTL (loop cycles) by note_type — set only on INSERT. The
-        # ON CONFLICT branch below deliberately omits remaining_cycles so an
-        # existing note's countdown is preserved across content edits, and a
-        # status-only change (kb_update → superseded) takes the metadata-only
-        # path above which never touches it. See kb_convergence design doc.
-        ttl_value = self._ttl_for_note_type(note_type)
-
-        # priority is bound as $19 and referenced twice below, each with a
+        # remaining_cycles is not written here: only a completed loop cycle
+        # gives a note its TTL (age_moving_notes), and a note's countdown
+        # survives its edits.
+        #
+        # priority is bound as $18 and referenced twice below, each with a
         # different COALESCE fallback: the VALUES list needs *some* concrete,
         # NOT-NULL value for a genuinely new row (nothing to preserve, so 1 —
         # DEFAULT_PRIORITY_RANK — is an honest default, not a guess), while
         # the ON CONFLICT branch is a real existing row and must fall back to
-        # ITS current value, not 1, when $19 is NULL ("unknown, leave
+        # ITS current value, not 1, when $18 is NULL ("unknown, leave
         # unchanged"). Referencing EXCLUDED.priority there instead would be
         # wrong: it would already be the coalesced-to-1 VALUES-list result,
         # never NULL, so the "leave unchanged" case could never trigger.
         #
-        # ready ($20) splits the same way for a different reason: a brand-new
+        # ready ($19) splits the same way for a different reason: a brand-new
         # row has no authorization to preserve, so NULL and False both mean
         # "not ready" there, while the ON CONFLICT branch must distinguish
         # them — NULL preserves an existing ready_at (this write said nothing
@@ -650,17 +715,18 @@ class KnowledgeStore:
                 note_id, project_id, title, note_type, status, confidence,
                 tags, keywords, job_id, phase, content, retrieval_messages,
                 embedding, search_doc, created_at, modified_at, indexed_at,
-                content_hash, remaining_cycles, priority, ready_at
+                content_hash, priority, ready_at
             ) VALUES (
                 $1, $2, $3, $4, $5, $6,
                 $7, $8, $9, $10, $11, $12,
                 $13, to_tsvector('english', $14), $15, $16, NOW(),
-                $17, $18, COALESCE($19, 1),
-                CASE WHEN $20::boolean THEN COALESCE($21, NOW()) ELSE NULL END
+                $17, COALESCE($18, 1),
+                CASE WHEN $19::boolean THEN COALESCE($20, NOW()) ELSE NULL END
             )
             ON CONFLICT (project_id, note_id) DO UPDATE SET
                 title = EXCLUDED.title,
                 note_type = EXCLUDED.note_type,
+                derived_type = NULL,
                 status = EXCLUDED.status,
                 confidence = EXCLUDED.confidence,
                 tags = EXCLUDED.tags,
@@ -674,10 +740,10 @@ class KnowledgeStore:
                 modified_at = EXCLUDED.modified_at,
                 indexed_at = NOW(),
                 content_hash = EXCLUDED.content_hash,
-                priority = COALESCE($19, knowledge_index.priority),
+                priority = COALESCE($18, knowledge_index.priority),
                 ready_at = CASE
-                    WHEN $20::boolean IS NULL THEN knowledge_index.ready_at
-                    WHEN $20::boolean THEN COALESCE($21, NOW())
+                    WHEN $19::boolean IS NULL THEN knowledge_index.ready_at
+                    WHEN $19::boolean THEN COALESCE($20, NOW())
                     ELSE NULL
                 END
             RETURNING id
@@ -699,7 +765,6 @@ class KnowledgeStore:
             created_at,
             modified_at,
             new_hash,
-            ttl_value,
             priority,
             ready,
             ready_at,
@@ -1369,6 +1434,7 @@ class KnowledgeStore:
         priority: Optional[int] = 1,
         ready_at: Optional[datetime] = None,
         description: Optional[str] = None,
+        derived_type: Optional[str] = None,
     ) -> uuid.UUID:
         """Upsert a note-level row keyed by ``(kb_id, path)``.
 
@@ -1443,12 +1509,9 @@ class KnowledgeStore:
         absent from this branch entirely, which is what stops a second write
         from moving a note's creation time.
 
-        ``remaining_cycles`` is seeded on INSERT only. After Slice A the
-        file-canonical path is the only writer for a new note, so if it did
-        not seed the TTL, convergence re-verification would never see the
-        note. It is deliberately absent from the ON CONFLICT branch: a
-        reindex is a replay, not a new authorization, and re-seeding would
-        reset every note's TTL on every sweep.
+        ``remaining_cycles`` is not written: only a completed loop cycle gives
+        a note its TTL (:func:`age_moving_notes`), and a reindex is a replay
+        that must not reset a countdown.
 
         ``description`` is written on both branches with NO sentinel, unlike
         the fields above: the file's frontmatter is its only source, so a
@@ -1457,13 +1520,12 @@ class KnowledgeStore:
         description across the rewrite instead of re-deriving it from the
         body (:meth:`get_note_by_slug` reads it back).
 
+        ``derived_type`` has no sentinel either: a file that names its type has
+        none, so the first write with a ``type:`` line takes the mark away.
+
         Returns the row id (for the chunk FK).
         """
         content_hash = self._content_hash(content)
-        # Initial TTL (loop cycles) by note_type — set only on INSERT, the same
-        # rule (and the same helper) as upsert_note. After Slice A this is the
-        # only writer for a new note, so without it convergence never sees one.
-        ttl_value = self._ttl_for_note_type(note_type)
         # priority ($21) is referenced twice below with two different
         # COALESCE fallbacks, mirroring upsert_note's INSERT branch (see the
         # comment there): the VALUES list needs a concrete NOT-NULL value for
@@ -1482,9 +1544,6 @@ class KnowledgeStore:
         # Postgres's fallback type for an all-unknown COALESCE is scalar
         # ``text``, not ``text[]`` (this mock-based suite cannot catch that
         # mistake — it never executes real SQL).
-        #
-        # remaining_cycles ($23) is new (task 5) and does NOT follow this
-        # pattern — it has no ON CONFLICT branch at all (see the docstring).
         return await self.db.fetchval(
             """
             INSERT INTO knowledge_index
@@ -1493,7 +1552,7 @@ class KnowledgeStore:
                  status, confidence, tags, keywords, retrieval_messages,
                  blob_sha, embedding_version, superseded_by, invalidated_at,
                  job_id, phase, content_hash, created_at, modified_at, indexed_at,
-                 priority, ready_at, remaining_cycles, description)
+                 priority, ready_at, description, derived_type)
             VALUES
                 ($1, $1, $2, $3, $4, $5, $6,
                  to_tsvector('english', $6),
@@ -1516,7 +1575,8 @@ class KnowledgeStore:
                 search_doc = EXCLUDED.search_doc,
                 priority = COALESCE($21, knowledge_index.priority),
                 ready_at = COALESCE($22, knowledge_index.ready_at),
-                description = $24
+                description = $23,
+                derived_type = $24
             RETURNING id
             """,
             kb_id,
@@ -1541,8 +1601,58 @@ class KnowledgeStore:
             modified_at,
             priority,
             ready_at,
-            ttl_value,
             description,
+            derived_type,
+        )
+
+    async def list_learnings_without_derived_type(
+        self, kb_id: uuid.UUID
+    ) -> Dict[str, Optional[str]]:
+        """``{path: blob_sha}`` of the learnings that carry no derived type.
+
+        A file that says ``type: learning`` and a file without a type both read
+        like this until the reindexer has looked at the file.
+        """
+        rows = await self.db.fetch(
+            """
+            SELECT path, blob_sha FROM knowledge_index
+            WHERE kb_id = $1 AND path IS NOT NULL
+              AND note_type = 'learning' AND derived_type IS NULL
+            """,
+            kb_id,
+        )
+        return {r["path"]: r["blob_sha"] for r in rows}
+
+    async def set_derived_types(
+        self, kb_id: uuid.UUID, types: List[Tuple[str, str, str]]
+    ) -> None:
+        """Store ``(path, blob_sha, derived_type)`` for notes already indexed.
+
+        A row that no longer holds the blob the type was read from is left
+        alone: whoever wrote it since has stored the type of the new file.
+        """
+        await self.db.execute(
+            """
+            UPDATE knowledge_index AS ki
+               SET derived_type = v.derived_type
+              FROM unnest($2::text[], $3::text[], $4::text[])
+                   AS v(path, blob_sha, derived_type)
+             WHERE ki.kb_id = $1
+               AND ki.path = v.path
+               AND ki.blob_sha = v.blob_sha
+               AND ki.note_type = 'learning'
+            """,
+            kb_id,
+            [t[0] for t in types],
+            [t[1] for t in types],
+            [t[2] for t in types],
+        )
+
+    async def mark_types_derived(self, kb_id: uuid.UUID) -> None:
+        """Record that every row of this KB has been looked at for its type."""
+        await self.db.execute(
+            "UPDATE kb_index_watermark SET types_derived_at = NOW() WHERE kb_id = $1",
+            kb_id,
         )
 
     async def stamp_note_indexed(
@@ -1602,23 +1712,14 @@ class KnowledgeStore:
         """Replace a note's chunk rows wholesale — delete all, insert the new set.
 
         Called by the reindexer right after :meth:`upsert_kb_note`; the delete keeps
-        chunk_ix contiguous when a note shrinks. Each chunk is a dict with
+        chunk_ix contiguous when a note shrinks. One transaction: a failing insert
+        leaves the note's old chunks in place. Each chunk is a dict with
         ``chunk_ix``, ``content``, ``embedding`` (and optional ``heading_path``);
         ``search_doc`` is computed at write time so the sparse arm needs no trigger.
         Returns the number of chunks written.
         """
-        await self.db.execute(
-            "DELETE FROM knowledge_chunks WHERE note_row = $1",
-            note_row,
-        )
-        for ch in chunks:
-            await self.db.execute(
-                """
-                INSERT INTO knowledge_chunks
-                    (note_row, kb_id, chunk_ix, heading_path, content,
-                     embedding, search_doc, embedding_version)
-                VALUES ($1, $2, $3, $4, $5, $6, to_tsvector('english', $5), $7)
-                """,
+        rows = [
+            (
                 note_row,
                 kb_id,
                 ch["chunk_ix"],
@@ -1627,7 +1728,24 @@ class KnowledgeStore:
                 self._prepare_embedding(ch["embedding"]),
                 embedding_version,
             )
-        return len(chunks)
+            for ch in chunks
+        ]
+        async with self.db.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute(
+                    "DELETE FROM knowledge_chunks WHERE note_row = $1",
+                    note_row,
+                )
+                await conn.executemany(
+                    """
+                    INSERT INTO knowledge_chunks
+                        (note_row, kb_id, chunk_ix, heading_path, content,
+                         embedding, search_doc, embedding_version)
+                    VALUES ($1, $2, $3, $4, $5, $6, to_tsvector('english', $5), $7)
+                    """,
+                    rows,
+                )
+        return len(rows)
 
     async def delete_kb_note(self, kb_id: uuid.UUID, path: str) -> bool:
         """Remove a note by ``(kb_id, path)``; its chunks cascade away.
@@ -1653,7 +1771,7 @@ class KnowledgeStore:
         tree_slugs: List[str],
         grace: timedelta = timedelta(hours=1),
     ) -> int:
-        """Archive pathless active rows the git tree can never adopt (R-1).
+        """Archive pathless active rows that have no file in the tree (R-1).
 
         A row written by the agent write-through (:meth:`upsert_note`) carries
         ``(project_id, note_id)`` but no ``kb_id``/``path``; the reindexer adopts
@@ -1664,6 +1782,12 @@ class KnowledgeStore:
         create-then-delete). Soft-archive it — reversible, and it drops out of
         every functional surface (search/near-dup via status, list/read via the
         path guard); ``invalidated_at`` leaves an audit trail.
+
+        This changes the row and nothing else, which is right only because
+        there is no file: the reindexer takes ``status`` from the file, so a
+        row whose file exists would come back ``active`` with the next sweep.
+        ``tree_slugs`` must therefore hold the note id of every file in the
+        tree, not only the file names.
 
         Keyed on ``project_id``, **not** ``kb_id``: un-adopted ghosts have
         ``kb_id IS NULL``, so a ``kb_id`` filter would match none of them. The
@@ -1707,20 +1831,17 @@ class KnowledgeStore:
 
         The files-canonical successor to the Neo4j relationship edges: the
         reindexer extracts body markdown link targets and rewrites this note's
-        edge set (delete all + re-insert, mirroring :meth:`replace_note_chunks`),
+        edge set (delete all + re-insert in one transaction, mirroring
+        :meth:`replace_note_chunks`),
         so :meth:`walk_related_notes` has a link table to walk. Targets are
         stored as slugs and resolved to note rows at read time — a link to a
         not-yet-indexed note is kept, and dead links simply fall out of the
         read-time join. Repeated targets collapse to one edge.
         Returns the number of edges written.
         """
-        await self.db.execute(
-            "DELETE FROM knowledge_links WHERE source_note_row = $1",
-            source_note_row,
-        )
         source_id = str(source_id)[:NOTE_ID_MAX]
         seen: set = set()
-        written = 0
+        rows: List[Tuple[Any, ...]] = []
         for target in targets:
             # Clamp BEFORE the dedupe so two targets differing only past the
             # bound collapse into the single edge they would both resolve to.
@@ -1741,20 +1862,22 @@ class KnowledgeStore:
             if target in seen:
                 continue
             seen.add(target)
-            await self.db.execute(
-                """
-                INSERT INTO knowledge_links
-                    (source_note_row, kb_id, source_id, target_id, rel_type)
-                VALUES ($1, $2, $3, $4, $5)
-                """,
-                source_note_row,
-                kb_id,
-                source_id,
-                target,
-                rel_type,
-            )
-            written += 1
-        return written
+            rows.append((source_note_row, kb_id, source_id, target, rel_type))
+        async with self.db.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute(
+                    "DELETE FROM knowledge_links WHERE source_note_row = $1",
+                    source_note_row,
+                )
+                await conn.executemany(
+                    """
+                    INSERT INTO knowledge_links
+                        (source_note_row, kb_id, source_id, target_id, rel_type)
+                    VALUES ($1, $2, $3, $4, $5)
+                    """,
+                    rows,
+                )
+        return len(rows)
 
     async def walk_related_notes(
         self,
@@ -2069,7 +2192,8 @@ class KnowledgeStore:
             """
             SELECT note_id, title, note_type, status, content, confidence,
                    tags, keywords, job_id, phase, created_at, modified_at,
-                   priority, ready_at, blob_sha, description
+                   priority, ready_at, blob_sha, description, superseded_by,
+                   derived_type
             FROM knowledge_index
             WHERE kb_id = $1 AND note_id = $2 AND path IS NOT NULL
             LIMIT 1
@@ -2084,6 +2208,10 @@ class KnowledgeStore:
             "id": r.get("note_id"),
             "title": r.get("title", ""),
             "type": r.get("note_type", ""),
+            # Set when the file names no type. A rewrite must then leave the
+            # `type:` line out again instead of turning a guess into the
+            # file's word.
+            "derived_type": r.get("derived_type"),
             "status": r.get("status", ""),
             "content": r.get("content", ""),
             "confidence": r.get("confidence"),
@@ -2100,7 +2228,7 @@ class KnowledgeStore:
             # Backlog rank (project-backlog-pipeline task 3) — read back so
             # kb_update can preserve an existing ticket's priority when the
             # caller doesn't specify a new one.
-            "priority": r.get("priority", 1),
+            "priority": r["priority"],
             # Dispatch authorization (B2) — read back for the same reason:
             # every kb_update rewrites the canonical OKF file, and a file that
             # silently dropped ready_at would lose the ticket's authorization
@@ -2110,7 +2238,38 @@ class KnowledgeStore:
             # kb_update re-renders the file from this dict, and without it an
             # explicit description became the body's first sentence.
             "description": r.get("description"),
+            # The note that replaced this one, carried the same way.
+            "superseded_by": r.get("superseded_by"),
         }
+
+    async def find_note_in_force_by_title(
+        self, kb_id: uuid.UUID, title_slug: str
+    ) -> Optional[Dict[str, Any]]:
+        """The note under a suffixed id that carries this title today, if any.
+
+        A title whose plain id belongs to an archived or superseded note is
+        written as ``<slug>-<six hex digits>``. Without this lookup a third
+        write of the title would see only the retired note and add another
+        active twin. The title is compared too: ``foo-facade`` can be a note of
+        its own. Same shape as :meth:`get_note_by_slug`.
+        """
+        rows = await self.db.fetch(
+            """
+            SELECT note_id, title
+            FROM knowledge_index
+            WHERE kb_id = $1
+              AND path IS NOT NULL
+              AND status NOT IN ('archived', 'superseded')
+              AND note_id ~ ('^' || $2::text || '-[0-9a-f]{6}$')
+            ORDER BY modified_at DESC NULLS LAST, note_id
+            """,
+            kb_id,
+            title_slug,
+        )
+        for row in rows:
+            if slugify(row["title"] or "") == title_slug:
+                return await self.get_note_by_slug(kb_id, row["note_id"])
+        return None
 
     async def note_is_indexed(self, kb_id: uuid.UUID, note_id: str) -> bool:
         """Whether this note's chunks are durable — i.e. it is searchable.
@@ -2194,6 +2353,13 @@ class KnowledgeStore:
         the ``tags`` array column. No status filter is applied unless requested,
         so an unfiltered list spans every status like the Neo4j version.
 
+        ``note_type`` matches the type a note is shown with, so it finds notes
+        whose type comes from their tag or folder too. Those come after the
+        notes whose file names the type: they are no backlog tickets, and a
+        vault kept by hand can hold hundreds, which would push the tickets out
+        of a limited list. Each summary keeps ``type`` (the file's) and
+        ``derived_type`` apart.
+
         Files-canonical: only rows a file backs are listed (``path IS NOT NULL``).
         Pathless ghost rows from the DELETE dual-write gap are excluded — a
         durable guard independent of any one-off ghost cleanup.
@@ -2202,7 +2368,7 @@ class KnowledgeStore:
         params: List[Any] = [kb_id]
         if note_type:
             params.append(note_type)
-            conditions.append(f"note_type = ${len(params)}")
+            conditions.append(f"{SHOWN_NOTE_TYPE_SQL} = ${len(params)}")
         if status:
             params.append(status)
             conditions.append(f"status = ${len(params)}")
@@ -2214,12 +2380,14 @@ class KnowledgeStore:
             conditions.append(f"${len(params)} = ANY(tags)")
         params.append(limit)
         where = " AND ".join(conditions)
+        named_first = "derived_type IS NOT NULL, " if note_type else ""
         rows = await self.db.fetch(
             f"""
-            SELECT note_id, title, note_type, status, confidence, priority
+            SELECT note_id, title, note_type, derived_type, status, confidence,
+                   priority
             FROM knowledge_index
             WHERE {where}
-            ORDER BY modified_at DESC NULLS LAST
+            ORDER BY {named_first}modified_at DESC NULLS LAST
             LIMIT ${len(params)}
             """,
             *params,
@@ -2229,12 +2397,10 @@ class KnowledgeStore:
                 "id": r["note_id"],
                 "title": r["title"],
                 "type": r["note_type"],
+                "derived_type": r["derived_type"],
                 "status": r["status"],
                 "confidence": r["confidence"],
-                # dict(r) rather than r["priority"]: tolerates fake rows in
-                # existing tests that predate this column (mock dicts without
-                # a "priority" key), same as a real row's column default.
-                "priority": dict(r).get("priority", 1),
+                "priority": r["priority"],
             }
             for r in rows
         ]
@@ -2294,9 +2460,7 @@ class KnowledgeStore:
                 "status": r["status"],
                 "content": r["content"],
                 "confidence": r["confidence"],
-                # dict(r).get: tolerates fake rows in tests that predate a
-                # column, same convention as list_notes' priority read.
-                "priority": dict(r).get("priority", 1),
+                "priority": r["priority"],
                 "tags": r["tags"] or [],
                 "keywords": r["keywords"] or [],
                 "job_id": r["job_id"],
@@ -2440,29 +2604,8 @@ class KnowledgeStore:
     # =========================================================================
 
     async def decrement_ttl(self, project_id: uuid.UUID) -> int:
-        """Decrement the cycle TTL of every active, TTL-bearing note in a project.
-
-        Called once per loop cycle (at the developer→scholar wrap). Durable notes
-        (``remaining_cycles IS NULL``) are untouched; only moving-target notes
-        count down. A note reaching ``<= 0`` enters the stale queue
-        (:meth:`get_stale_notes`) for re-verification. Returns rows decremented.
-
-        NOTE: the orchestrator runs the equivalent UPDATE inline against the
-        vector DB at the cycle boundary (it can't safely import this module). This
-        method is the canonical agent-side / test form — keep the two in sync.
-        """
-        rows = await self.db.fetch(
-            """
-            UPDATE knowledge_index
-            SET remaining_cycles = remaining_cycles - 1
-            WHERE project_id = $1
-              AND remaining_cycles IS NOT NULL
-              AND status = 'active'
-            RETURNING id
-            """,
-            project_id,
-        )
-        return len(rows)
+        """:func:`age_moving_notes` on this store's connection."""
+        return await age_moving_notes(self.db, project_id)
 
     async def get_stale_notes(
         self, project_id: uuid.UUID, limit: int = 50
@@ -2497,7 +2640,9 @@ class KnowledgeStore:
         Called by the assembler runner AFTER the agent pass. Only notes still
         ``active`` are refreshed (the WHERE clause skips any the agent superseded
         or archived), each back to its note_type's initial TTL. Durable notes are
-        ignored. Returns the number of notes refreshed.
+        ignored. ``current_cycle`` is the loop's job count at the pass; without
+        one (a job outside a loop) the last known cycle stays. Returns the
+        number of notes refreshed.
         """
         refreshed = 0
         for note in notes:
@@ -2508,7 +2653,7 @@ class KnowledgeStore:
                 """
                 UPDATE knowledge_index
                 SET remaining_cycles = $1,
-                    last_verified_cycle = $2
+                    last_verified_cycle = COALESCE($2::int, last_verified_cycle)
                 WHERE project_id = $3 AND note_id = $4 AND status = 'active'
                 RETURNING id
                 """,
@@ -2936,6 +3081,9 @@ class KnowledgeStore:
         """Rebuild the search index from Neo4j note data.
 
         Used for cold start or recovery when pgvector drifts from Neo4j.
+        Nothing calls it today. Neo4j does not hold ``priority`` or
+        ``ready_at``, so every rebuilt ticket comes back as normal and not
+        ready; rebuild from the files (the KB reindex) to keep both.
 
         Args:
             project_id: Project UUID
@@ -3007,7 +3155,7 @@ class KnowledgeStore:
         Returns:
             Formatted note string
         """
-        meta_parts = [note.note_type]
+        meta_parts = [note.shown_type]
         if note.confidence:
             meta_parts.append(f"{note.confidence} confidence")
         if note.phase is not None:

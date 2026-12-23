@@ -147,6 +147,9 @@ async def test_second_resume_keeps_the_creation_and_appends_feedback(
     job_id, _owner, cluster, provider, receipt = await _paused_with_creation_in_flight(
         db, monkeypatch
     )
+    assert await db.merge_job_context(
+        str(job_id), {"approved_phase_boundary": {"phase_number": 1}}
+    )
     ops = _ops(tmp_path, db, provider)
     before = _context(await _job_row(db, job_id))
     reservation_before = await stage._reservation(db, receipt)
@@ -158,6 +161,8 @@ async def test_second_resume_keeps_the_creation_and_appends_feedback(
     assert "added" in answer["message"]
     after = _context(await _job_row(db, job_id))
     assert after["queued_feedback"] == f"{FIRST}\n\n---\n\n{SECOND}"
+    # Feedback takes an older approval of a phase back.
+    assert "approved_phase_boundary" not in after
     assert after["queued_feedback_reason"] == before["queued_feedback_reason"]
     assert after["queued_feedback_delivery_id"] == before["queued_feedback_delivery_id"]
     assert after["workspace_container"] == before["workspace_container"]
@@ -174,6 +179,26 @@ async def test_second_resume_keeps_the_creation_and_appends_feedback(
     bare = await _resume(ops, db, job_id, None)
     assert bare["status"] == "queued"
     assert _context(await _job_row(db, job_id)) == after
+
+
+@pytest.mark.asyncio
+async def test_feedback_that_repeats_words_of_the_queued_text_is_added(
+    db, monkeypatch, tmp_path
+):
+    (
+        job_id,
+        _owner,
+        _cluster,
+        provider,
+        _receipt,
+    ) = await _paused_with_creation_in_flight(db, monkeypatch)
+    ops = _ops(tmp_path, db, provider)
+
+    answer = await _resume(ops, db, job_id, "Remove the two")
+
+    assert "added" in answer["message"]
+    after = _context(await _job_row(db, job_id))
+    assert after["queued_feedback"] == f"{FIRST}\n\n---\n\nRemove the two"
 
 
 @pytest.mark.asyncio

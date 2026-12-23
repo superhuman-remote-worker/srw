@@ -260,6 +260,20 @@ class JobCreate(BaseModel):
         ),
     )
 
+    idempotency_key: str | None = Field(
+        None,
+        min_length=1,
+        max_length=128,
+        description=(
+            "Makes the request safe to repeat. The first request with a key "
+            "creates the job; the same caller sending the same body with the "
+            "same key again gets that job instead of a second one, also while "
+            "the first request still runs or after its answer was lost. The "
+            "same key with another body is refused with 409 "
+            "(idempotency_key_reused)."
+        ),
+    )
+
     @model_validator(mode="after")
     def reject_null_datasource_selection(self) -> "JobCreate":
         # Earliest ingress fence for both public and internally authenticated
@@ -320,6 +334,7 @@ PUBLIC_JOB_CREATE_FIELDS = (
     "live_session",
     "phases",
     "network_tier",
+    "idempotency_key",
 )
 
 

@@ -451,3 +451,158 @@ class TestMcpHeadersStashScope:
 
         resolved = await _get_user_from_mcp_headers(request, db)
         assert resolved["scopes"] == []
+
+
+# =============================================================================
+# POST /api/persistent/threads/{id}/input — the token's own project
+# =============================================================================
+
+
+class TestSessionInputScoped:
+    """The real route behind the real token resolver: only the store and the
+    admission it guards are fakes."""
+
+    THREAD = "33333333-3333-3333-3333-333333333333"
+
+    async def _post(
+        self, monkeypatch, user, *, scope, lane, thread_owner=None, project_id=None
+    ):
+        from types import SimpleNamespace
+
+        import httpx
+
+        from orchestrator.routers import thread_transport
+        from orchestrator.security import auth
+        from orchestrator.services import pinned_forwarding
+        from orchestrator.services.thread_turn_locks import ThreadTurnLocks
+        from tests._mounted_router import mount_router
+
+        events: list[dict] = []
+        admitted: list[str] = []
+
+        async def _token_row(_digest):
+            return {"id": "t1", "kind": "mcp", "user_id": user["id"], "scope": scope}
+
+        async def _audit(**event):
+            events.append(event)
+
+        store = SimpleNamespace(
+            get_auth_token_by_hash=_token_row,
+            get_user=AsyncMock(return_value=dict(user)),
+            touch_auth_token=AsyncMock(),
+            get_thread=AsyncMock(
+                return_value={
+                    "id": self.THREAD,
+                    "user_id": thread_owner or user["id"],
+                    "project_id": project_id,
+                    "status": "active",
+                    "execution_lane": lane,
+                    "total_turns": 0,
+                    "metadata": {},
+                }
+            ),
+            list_thread_mounts=AsyncMock(return_value=[]),
+            record_security_event=_audit,
+        )
+
+        async def _admit(_thread, content, *_args, **_kwargs):
+            admitted.append(content)
+            return {"accepted": True}
+
+        async def _idle(_self, thread_id):
+            # The first thing the pinned path reads after the gate.
+            admitted.append(thread_id)
+            raise HTTPException(status_code=409, detail="reached the pinned path")
+
+        monkeypatch.setattr(thread_transport, "admit_stateless_input", _admit)
+        monkeypatch.setattr(
+            "orchestrator.services.vm_idle_lifecycle.VMIdleLifecycleStore"
+            ".get_open_for_thread",
+            _idle,
+        )
+        app = mount_router(
+            thread_transport.router,
+            factories={
+                "thread_transport_dependencies_factory": lambda: (
+                    thread_transport.ThreadTransportDependencies(
+                        store=store,
+                        require_thread_owner=access.require_thread_owner,
+                        require_approved_user=auth.require_approved_user,
+                        forwarding=pinned_forwarding.PinnedForwardingDependencies(
+                            store=store,
+                            workspace_suspension=None,
+                            protected_cloud_delivery_state=AsyncMock(),
+                        ),
+                        stateless_input=None,
+                        turn_locks=ThreadTurnLocks(),
+                    )
+                )
+            },
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            response = await client.post(
+                f"/api/persistent/threads/{self.THREAD}/input",
+                json={"content": "hello"},
+                headers={"Authorization": "Bearer srw_token"},
+            )
+        return response, admitted, events
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("lane", ["stateless", "pinned"])
+    @pytest.mark.parametrize("elsewhere", [None, "another"])
+    async def test_a_project_token_cannot_write_into_a_session_outside_its_project(
+        self, monkeypatch, user_a, project_a, lane, elsewhere
+    ):
+        response, admitted, events = await self._post(
+            monkeypatch,
+            user_a,
+            scope=f"project:{project_a['id']}",
+            lane=lane,
+            project_id=elsewhere and "99999999-9999-4999-8999-999999999999",
+        )
+        assert response.status_code == 403, response.text
+        assert response.json()["detail"] == "Access denied by MCP token scope"
+        assert admitted == []
+        assert [(e["resource_type"], e["resource_id"]) for e in events] == [
+            ("thread", self.THREAD)
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("lane", "status"), [("stateless", 200), ("pinned", 409)])
+    async def test_a_project_token_still_writes_into_its_own_projects_session(
+        self, monkeypatch, user_a, project_a, lane, status
+    ):
+        response, admitted, _events = await self._post(
+            monkeypatch,
+            user_a,
+            scope=f"project:{project_a['id']}",
+            lane=lane,
+            project_id=project_a["id"],
+        )
+        # 409 is the fake pinned path answering, so the gate let it through.
+        assert response.status_code == status, response.text
+        assert admitted == ["hello" if lane == "stateless" else self.THREAD]
+
+    @pytest.mark.asyncio
+    async def test_a_user_token_still_writes(self, monkeypatch, user_a):
+        response, admitted, _events = await self._post(
+            monkeypatch, user_a, scope="user", lane="stateless"
+        )
+        assert response.status_code == 200, response.text
+        assert admitted == ["hello"]
+
+    @pytest.mark.asyncio
+    async def test_another_users_session_stays_refused(
+        self, monkeypatch, user_a, user_b
+    ):
+        response, admitted, _events = await self._post(
+            monkeypatch,
+            user_a,
+            scope="user",
+            lane="stateless",
+            thread_owner=user_b["id"],
+        )
+        assert response.status_code == 403
+        assert admitted == []

@@ -314,6 +314,15 @@ class TestClassifyRoute:
             ("GET", "/api/persistent/threads/{thread_id}/stream", "chat:read"),
             ("POST", "/api/api-keys", REFUSED),
             ("GET", "/api/auth/me", ANY),
+            # The caller's own reads; every other user record stays admin's.
+            ("GET", "/api/users/me/capabilities", ANY),
+            ("POST", "/api/users/me/capabilities", "admin"),
+            ("GET", "/api/users/me/product-capabilities", "admin"),
+            ("GET", "/api/users/{user_id}", "admin"),
+            ("GET", "/api/users", "admin"),
+            ("GET", "/api/settings/preferences", "jobs:read"),
+            ("PATCH", "/api/settings/preferences", "admin"),
+            ("GET", "/api/settings/tts/voices", "admin"),
             ("get", "/api/jobs", "jobs:read"),
             # Manifests: three POST-shaped reads, and the two writes a token
             # without `admin` may make.

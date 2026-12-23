@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from typing import Any
 from uuid import UUID
 
 from orchestrator.database.postgres import PostgresDB
@@ -44,7 +45,122 @@ def _refused(job_id: str, reason: str) -> bool:
     return False
 
 
+async def _has_unsettled_work(conn: Any, owner_id: UUID) -> bool:
+    """Whether a cleanup or a Pod creation of the job is still open."""
+
+    return await conn.fetchval(
+        "SELECT EXISTS(SELECT 1 FROM "
+        "managed_repository_workspace_cleanup_intents "
+        "WHERE owner_kind='job' AND owner_id=$1 AND settled_at IS NULL) "
+        "OR EXISTS(SELECT 1 FROM "
+        "managed_repository_workspace_creation_reservations "
+        "WHERE owner_kind='job' AND owner_id=$1 AND settled_at IS NULL)",
+        owner_id,
+    )
+
+
 async def reclaim_job_workspace_history(
+    db: PostgresDB, provisioner: ContainerProvisioner, job_id: str
+) -> bool:
+    """Append terminal cleanup proof for every Pod the job let go.
+
+    The row-delete guard demands a settled terminal reclaim for every
+    process-zero receipt: of the Pods the job worked in, and of the Pods its
+    IDE ran in. ``False`` means the history cannot be completed yet (Delete
+    answers 503 and nothing is deleted); each refusal logs one WARNING with
+    its reason. ``True`` means nothing here blocks: the history is complete,
+    there is none, or the job has not ended, which the delete pre-check
+    answers itself.
+    """
+
+    return await _reclaim_workspace_history(
+        db, provisioner, job_id
+    ) and await _reclaim_ide_history(db, job_id)
+
+
+async def _reclaim_ide_history(db: PostgresDB, job_id: str) -> bool:
+    """Append terminal cleanup proof for the ended IDE Pods of an ended job.
+
+    Stop, the idle timeout and the maximum lifetime settle a ``preserve``
+    intent, so that Open IDE can bring the IDE back. An IDE Pod has no
+    volume and no Service, and both kinds of cleanup delete the same things,
+    so that settled intent and the Pod's process-zero receipt already prove
+    that nothing of it is left. The IDE's projection stays as it is: a job
+    whose Delete fails later can still open its IDE again.
+    """
+
+    owner_id = UUID(job_id)
+    async with db.acquire() as conn:
+        async with conn.transaction():
+            status = await conn.fetchval(
+                "SELECT status::text FROM jobs WHERE id=$1 FOR UPDATE", owner_id
+            )
+            if status not in _ENDED_JOB_STATUSES:
+                return True
+            runtimes = await conn.fetch(
+                "SELECT r.runtime_incarnation, ("
+                "SELECT i.id FROM managed_repository_workspace_cleanup_intents i "
+                "WHERE i.owner_kind='job' AND i.owner_id=$1 AND i.scope='ide' "
+                "AND i.runtime_incarnation::text=r.runtime_incarnation "
+                "AND i.resource_policy='preserve' "
+                "AND i.result_kind='settled' AND i.settled_at IS NOT NULL "
+                "AND i.cleanup_completed_at IS NOT NULL "
+                "ORDER BY i.intent_generation DESC LIMIT 1) AS preserve_intent_id "
+                "FROM managed_repository_process_zero_receipts r "
+                "WHERE r.owner_kind='job' AND r.owner_id=$1 "
+                "AND r.provisioner='k8s' AND r.scope='ide' "
+                "AND NOT EXISTS(SELECT 1 FROM "
+                "managed_repository_workspace_cleanup_intents i "
+                "WHERE i.owner_kind='job' AND i.owner_id=$1 AND i.scope='ide' "
+                "AND i.runtime_incarnation::text=r.runtime_incarnation "
+                "AND i.resource_policy='terminal_reclaim' "
+                "AND i.target_disposition='deleted' "
+                "AND i.result_kind='settled' AND i.settled_at IS NOT NULL "
+                "AND i.cleanup_completed_at IS NOT NULL) "
+                "ORDER BY r.observed_at",
+                owner_id,
+            )
+            if runtimes and await _has_unsettled_work(conn, owner_id):
+                return _refused(job_id, UNSETTLED_CLEANUP_OR_CREATION)
+            for runtime in runtimes:
+                if runtime["preserve_intent_id"] is None:
+                    return _refused(
+                        job_id,
+                        NO_PRESERVE_RECORD.format(
+                            runtime=runtime["runtime_incarnation"]
+                        ),
+                    )
+            for runtime in runtimes:
+                intent_id = await conn.fetchval(
+                    "INSERT INTO managed_repository_workspace_cleanup_intents ("
+                    "owner_kind,owner_id,scope,runtime_incarnation,intent_source,"
+                    "admission_source,target_disposition,resource_policy,"
+                    "reclaim_shared_resources,lifecycle_fingerprint,"
+                    "terminal_queue_token,pod_uid,seed_configmap_uid,"
+                    "capture_complete,resources_captured_at,phase) "
+                    "SELECT 'job',owner_id,'ide',runtime_incarnation,'historical',"
+                    "'explicit','deleted','terminal_reclaim',FALSE,$2::jsonb,0,"
+                    "runtime_incarnation,seed_configmap_uid,TRUE,now(),'captured' "
+                    "FROM managed_repository_workspace_cleanup_intents WHERE id=$1 "
+                    "RETURNING id",
+                    runtime["preserve_intent_id"],
+                    json.dumps(
+                        {
+                            "admitted_by": "terminal_history_absence",
+                            "preserve_intent_id": str(runtime["preserve_intent_id"]),
+                        }
+                    ),
+                )
+                await conn.execute(
+                    "UPDATE managed_repository_workspace_cleanup_intents "
+                    "SET cleanup_completed_at=now(),settled_at=now(),"
+                    "result_kind='settled',phase='settled' WHERE id=$1",
+                    intent_id,
+                )
+            return True
+
+
+async def _reclaim_workspace_history(
     db: PostgresDB, provisioner: ContainerProvisioner, job_id: str
 ) -> bool:
     """Append terminal cleanup proof for Pods the job let go before it ended.
@@ -57,13 +173,8 @@ async def reclaim_job_workspace_history(
     receipt. After the current terminal reclaim has completed, verify the
     job's Pod, seed, PVC and Service names are all absent and append a
     separate settled terminal intent for each let-go runtime. Keep every
-    original receipt, captured UID and the job's projection unchanged.
-
-    ``False`` means the history cannot be completed yet (Delete answers 503
-    and nothing is deleted); each refusal logs one WARNING with its reason. ``True`` means nothing here blocks: the history
-    is complete, there is none, or the job has not ended, which the delete
-    pre-check answers itself. No Kubernetes deletion and no process-zero
-    claim is made here.
+    original receipt, captured UID and the job's projection unchanged. No
+    Kubernetes deletion and no process-zero claim is made here.
     """
 
     owner_id = UUID(job_id)
@@ -104,15 +215,7 @@ async def reclaim_job_workspace_history(
                     # An unfinished job keeps its workspace; the delete
                     # pre-check answers "kept" for it.
                     return True
-                if await conn.fetchval(
-                    "SELECT EXISTS(SELECT 1 FROM "
-                    "managed_repository_workspace_cleanup_intents "
-                    "WHERE owner_kind='job' AND owner_id=$1 AND settled_at IS NULL) "
-                    "OR EXISTS(SELECT 1 FROM "
-                    "managed_repository_workspace_creation_reservations "
-                    "WHERE owner_kind='job' AND owner_id=$1 AND settled_at IS NULL)",
-                    owner_id,
-                ):
+                if await _has_unsettled_work(conn, owner_id):
                     return _refused(job_id, UNSETTLED_CLEANUP_OR_CREATION)
                 context = job["context"]
                 if isinstance(context, str):

@@ -133,6 +133,7 @@ class InstanceLifecycleReconciler:
                 "idle_exited": 0,
                 "idle_release_queued": 0,
                 "restores_continued": 0,
+                "starts_retried": 0,
             }
             try:
                 expected = await manager.expected_versions()
@@ -269,6 +270,25 @@ class InstanceLifecycleReconciler:
                     stats["idle_release_queued"] = await queue_releases(instances)
                 except Exception:
                     logger.exception("Idle release queueing failed for kind=%s", kind)
+
+            # Job workspaces that ran out of time starting get a new Pod by
+            # themselves, a bounded number of times. Before the sweep below,
+            # which finishes the retirement of the old Pod.
+            retry_starts = getattr(manager, "retry_timed_out_starts", None)
+            if retry_starts is not None:
+                try:
+                    stats["starts_retried"] = await retry_starts()
+                except Exception:
+                    logger.exception("Start retry failed for kind=%s", kind)
+
+            # Finished jobs whose files could not be saved keep their
+            # workspace; try the ones that are due again, in the background.
+            retry_unsaved = getattr(manager, "retry_unsaved_workspaces", None)
+            if retry_unsaved is not None:
+                try:
+                    await retry_unsaved()
+                except Exception:
+                    logger.exception("Unsaved workspace retry failed for kind=%s", kind)
 
             # Once-per-tick orphan sweep — optional manager capability for
             # detached resources that never surface as a live Instance (e.g. a

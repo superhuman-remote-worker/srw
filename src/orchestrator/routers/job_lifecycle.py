@@ -13,6 +13,7 @@ from orchestrator.schemas.job_create import PublicJobCreateBody
 from orchestrator.services.config_overrides import (
     refuse_caller_network_key,
     refuse_caller_transport_keys,
+    refuse_hidden_values,
     refuse_execution_owned_workspace_keys,
 )
 from orchestrator.services.job_admission import JobAdmissionActor
@@ -123,6 +124,7 @@ async def admit_job_request(
     # vocabulary as the MCP create tool. Runs after auth so an anonymous
     # request still gets 401 first.
     refuse_caller_transport_keys(job.config_override)
+    refuse_hidden_values(job.config_override)
     refuse_execution_owned_workspace_keys(job.config_override)
     refuse_caller_network_key(job.config_override)
     creator_grant_id = None

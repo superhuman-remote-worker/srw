@@ -135,6 +135,19 @@ describe('typed workspace creation on job rows', () => {
     expect(component.confirmCancelOpen()).toBe(true);
   });
 
+  it.each([[true, '3'], [false, '5']])('an open row spans only the columns that show (phone: %s)', async (phone, columns) => {
+    const {fixture, component} = mountLogic({rendered: true,
+      providers: [{provide: ViewportService, useValue: {isMobile: signal(phone)}}],
+      api: {getJobsPage: vi.fn().mockReturnValue(of(page([job('open-row', {status: 'failed'})])))},
+    });
+    fixture.detectChanges();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    component.toggleExpand('open-row');
+    fixture.detectChanges();
+    const cell = (fixture.nativeElement as HTMLElement).querySelector('tr.detail-row > td');
+    expect(cell?.getAttribute('colspan')).toBe(columns);
+  });
+
   it('shows typed attention without echoing a failed job raw scheduler diagnostic', async () => {
     const {fixture} = mountLogic({rendered: true, api: {
       getJobsPage: vi.fn().mockReturnValue(of(page([job('failed-startup', {
@@ -150,6 +163,34 @@ describe('typed workspace creation on job rows', () => {
     expect(text).toContain('Workspace needs attention');
     expect(text).not.toContain('0/3 nodes');
   });
+
+  it('says what a job that has not started waits for its VM on, and nothing on other new jobs', async () => {
+    const reason = 'The VM controller cannot be reached. The job keeps waiting and tries again.';
+    const contract = (assigned_backend: string) =>
+      ({assigned_backend, state: 'waiting'}) as JobSummary['workspace_contract'];
+    const {fixture} = mountLogic({rendered: true, api: {
+      getJobsPage: vi.fn().mockReturnValue(of(page([
+        job('unreachable', {status: 'created', error_message: reason, workspace_contract: contract('vm')}),
+        job('durable', {
+          status: 'created', error_message: 'Waiting for VM capacity.', workspace_contract: contract('vm'),
+          vm_creation: {
+            request_id: 'creation-id', state: 'reconciling', stage: 'creation',
+            reason_code: 'capacity_wait', message: 'Waiting for VM capacity.', resumable: false,
+          },
+        }),
+        job('vm-queued', {status: 'created', error_message: null, workspace_contract: contract('vm')}),
+        job('container-queued', {status: 'created', error_message: null, workspace_contract: contract('sandbox')}),
+      ]))),
+    }});
+    fixture.detectChanges();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    fixture.detectChanges();
+    const cells = [...(fixture.nativeElement as HTMLElement).querySelectorAll('tr:not(.detail-row) .prompt-cell')];
+    const label = 'jobs.detail.waitingReason';
+    expect(cells.map((cell) => cell.textContent?.includes(label))).toEqual([true, false, false, false]);
+    expect(cells[0].textContent).toContain(reason);
+  });
+
   it('offers Resume on a created job only when its workspace ran out of time starting', async () => {
     // Owner 2026-12-06: created rows whose workspace was coming up showed a
     // green Resume, which answered 409 or parked the job as paused.
@@ -247,41 +288,26 @@ describe('typed workspace creation on job rows', () => {
   });
 });
 
-describe('phases badge on job rows', () => {
+describe('phases on job rows', () => {
   beforeAll(async () => {
     await ɵresolveComponentResources(() => Promise.resolve(''));
   });
   afterEach(() => TestBed.resetTestingModule());
 
-  it('marks jobs that plan in phases only; direct and unknown jobs carry no badge', async () => {
+  it('says nothing about phases in the row; the expanded row has it', async () => {
     const {fixture} = mountLogic({rendered: true, api: {
       getJobsPage: vi.fn().mockReturnValue(of(page([
         job('phased-job', {phases: true}),
         job('direct-job', {phases: false}),
-        job('unknown-job', {phases: null}),
-        job('older-job'),
       ]))),
     }});
     fixture.detectChanges();
     await new Promise((resolve) => setTimeout(resolve, 0));
     fixture.detectChanges();
 
-    const rows = [...(fixture.nativeElement as HTMLElement).querySelectorAll('tr:not(.detail-row)')]
-      .filter((row) => row.querySelector('.job-id'));
-    const badgeFor = (id: string) => rows
-      .find((row) => row.querySelector('.job-id')?.textContent?.includes(id))
-      ?.querySelector('[data-testid="job-phases-badge"]');
-    expect(rows).toHaveLength(4);
-    const badge = badgeFor('phased-job');
-    // The stub pipe renders the key; the real one renders en.jobs.phasesBadge.
-    expect(badge?.textContent?.trim()).toBe('jobs.phasesBadge');
-    expect(badge?.getAttribute('title')).toBe('jobs.tooltip.phasesBadge');
-    expect(en.jobs.phasesBadge).toBe('Phases');
-    expect(de.jobs.phasesBadge).toBe('Phasen');
-    expect(badge?.classList.contains('config-badge')).toBe(true);
-    expect(badgeFor('direct-job')).toBeNull();
-    expect(badgeFor('unknown-job')).toBeNull();
-    expect(badgeFor('older-job')).toBeNull();
+    const ids = [...(fixture.nativeElement as HTMLElement).querySelectorAll('.job-id')]
+      .map((cell) => cell.textContent?.trim());
+    expect(ids).toEqual(['phased-job', 'direct-job']);
   });
 });
 
@@ -755,6 +781,76 @@ describe('JobListComponent — server-resolved tree', () => {
       },
     );
 
+    describe('while the IDE is being prepared', () => {
+      beforeEach(() => vi.useFakeTimers());
+      afterEach(() => vi.useRealTimers());
+
+      function opening(...answers: {status: string; snapshot_type?: string; code_server_url?: string}[]) {
+        const mounted = mountIde();
+        const toast = vi.spyOn(TestBed.inject(AppToastService), 'warning');
+        for (const answer of answers) mounted.getIdeSession.mockReturnValueOnce(of(answer));
+        mounted.getIdeSession.mockReturnValue(of(answers.at(-1)));
+        mounted.component.openIde('c');
+        return {...mounted, toast};
+      }
+
+      /** The job's own workspace is saved and its Pod gone. */
+      const ASLEEP = {status: 'available', snapshot_type: 'workspace'};
+
+      it.each(['vm', 'pod', 'gitea'])(
+        'keeps waiting while a new IDE Pod is not there yet (%s), then opens it',
+        snapshot_type => {
+          // After an expired IDE session the server answers `available`, with
+          // the source it restores from, until the new Pod exists.
+          const starting = {status: 'available', snapshot_type};
+          const {component, startIdeSession, toast} = opening(
+            starting, starting, starting, starting, {status: 'active', code_server_url: 'u'},
+          );
+          const opened = vi.spyOn(window, 'open').mockReturnValue(null);
+          try {
+            vi.advanceTimersByTime(9000);
+            expect(component.ideLoadingJobIds().has('c')).toBe(true);
+            vi.advanceTimersByTime(3000);
+            expect(opened).toHaveBeenCalledExactlyOnceWith('u', '_blank');
+            expect(startIdeSession).toHaveBeenCalledExactlyOnceWith('c');
+            expect(toast).not.toHaveBeenCalled();
+          } finally {
+            opened.mockRestore();
+          }
+        },
+      );
+
+      it('stops asking after 100 polls and says so', () => {
+        const {component, getIdeSession, toast} = opening({status: 'restoring'});
+        vi.advanceTimersByTime(100 * 3000);
+        expect(getIdeSession).toHaveBeenCalledTimes(101);
+        expect(component.ideLoadingJobIds().has('c')).toBe(true);
+
+        vi.advanceTimersByTime(3000);
+        expect(component.ideLoadingJobIds().has('c')).toBe(false);
+        expect(toast).toHaveBeenCalledExactlyOnceWith(en.jobs.lifecycle.wakeTimedOut);
+        vi.advanceTimersByTime(60_000);
+        expect(getIdeSession).toHaveBeenCalledTimes(101);
+      });
+
+      it('starts the IDE once more when the workspace fell asleep meanwhile, then gives up', () => {
+        const {component, startIdeSession, getIdeSession, toast} = opening(
+          {status: 'restoring'}, ASLEEP, {status: 'restoring'}, ASLEEP,
+        );
+        vi.advanceTimersByTime(3000);
+        expect(startIdeSession).toHaveBeenCalledExactlyOnceWith('c');
+        expect(component.ideLoadingJobIds().has('c')).toBe(true);
+        expect(toast).not.toHaveBeenCalled();
+
+        vi.advanceTimersByTime(6000);
+        expect(startIdeSession).toHaveBeenCalledTimes(1);
+        expect(component.ideLoadingJobIds().has('c')).toBe(false);
+        expect(toast).toHaveBeenCalledExactlyOnceWith(en.jobs.lifecycle.wakeTimedOut);
+        vi.advanceTimersByTime(60_000);
+        expect(getIdeSession).toHaveBeenCalledTimes(4);
+      });
+    });
+
     it('offers the IDE exactly when the same job without the state would', () => {
       const {component} = mountIde();
       const variants: Partial<JobSummary>[] = [
@@ -819,7 +915,28 @@ describe('JobListComponent — server-resolved tree', () => {
     expect(api.resumeJob).not.toHaveBeenCalled();
     component.jobs.update(rows => rows.map(row => ({...row, vm_creation: {...row.vm_creation!, resumable: true}})));
     component.resumeJob('creation-job');
-    expect(api.resumeJob).toHaveBeenCalledWith('creation-job');
+    expect(api.resumeJob).toHaveBeenCalledWith('creation-job', undefined, undefined, expect.anything());
+  });
+
+  it('asks before a Resume that gives up files that are not saved, and sends it once', () => {
+    const {fixture, component, api} = mountLogic();
+    fixture.detectChanges();
+    component.jobs.set([job('kept', {status: 'failed'}) as JobSummary]);
+    const resume = vi.mocked(api.resumeJob);
+    resume.mockImplementation((_id, _feedback, _agent, unsaved) => {
+      unsaved?.refused?.();
+      return of(unsaved?.discard ? {status: 'queued', job_id: 'kept', agent_id: ''} : null);
+    });
+
+    component.resumeJob('kept');
+    expect(component.unsavedResumeJobId()).toBe('kept');
+    expect(resume.mock.calls[0][3]?.discard).toBeUndefined();
+
+    component.resumeWithoutUnsavedFiles();
+    component.resumeWithoutUnsavedFiles();
+    expect(resume).toHaveBeenCalledTimes(2);
+    expect(resume).toHaveBeenLastCalledWith('kept', undefined, undefined, {discard: true});
+    expect(component.unsavedResumeJobId()).toBeNull();
   });
 
   it('routes paused workspace recovery through Retry and keeps Cancel available', () => {
@@ -1402,17 +1519,36 @@ describe('JobListComponent — server-resolved tree', () => {
     expect(component.isExpanded('kid-a')).toBe(true);
   });
 
+  it.each(['app-button', 'app-menu-item'])('"Open in Workbench" (%s) opens the workbench at that job', async (tag) => {
+    const {fixture, navigate} = mountLogic({
+      rendered: true,
+      api: {getJobsPage: vi.fn().mockReturnValue(of(page([job('root-1')])))} as Partial<ApiService>,
+    });
+    fixture.detectChanges();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    fixture.detectChanges();
+    navigate.mockClear();
+
+    const open = [...(fixture.nativeElement as HTMLElement).querySelectorAll(tag)]
+      .find((item) => item.textContent?.includes('jobs.action.view'))!;
+    open.dispatchEvent(new CustomEvent(tag === 'app-button' ? 'clicked' : 'activated'));
+
+    expect(navigate).toHaveBeenCalledWith(['/workbench'], {queryParams: {job: 'root-1'}});
+  });
+
   it('selects a roster subjob that is not on screen without inventing a row', () => {
     // The common case: the roster lists a child the filter is hiding, so there
     // is nothing in the list to expand. Selecting it must still work rather
     // than throwing or leaving a phantom expanded id behind.
-    const {fixture, component} = mountLogic({
+    const {fixture, component, navigate} = mountLogic({
       api: {getJobsPage: vi.fn().mockReturnValue(of(page([job('root-1')])))} as Partial<ApiService>,
     });
     fixture.detectChanges();
+    navigate.mockClear();
 
     component.openSubjob('hidden-kid');
 
+    expect(navigate).not.toHaveBeenCalled();
     expect(component.selectedJobId()).toBe('hidden-kid');
     expect(component.isExpanded('hidden-kid')).toBe(false);
   });
@@ -1897,6 +2033,61 @@ describe('JobListComponent — live refresh', () => {
     component.jobs.set([row as JobSummary]);
     await vi.advanceTimersByTimeAsync(30_000);
     expect(getJobSubagents).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the task list of a running job live while its panel is open', async () => {
+    const step = (id: string, status: string) => ({id, status, description: id});
+    let tasks = [step('task_1', 'pending')];
+    const getJobProgress = vi.fn().mockImplementation(() => of({job_id: 'a', tasks}));
+    const {fixture, component} = mountLogic({
+      api: {
+        getJobsPage: vi.fn().mockReturnValue(of(page([job('a', {status: 'processing'})]))),
+        getJob: vi.fn().mockReturnValue(of({id: 'a', phases: false})),
+        getJobProgress,
+      } as unknown as Partial<ApiService>,
+    });
+    fixture.detectChanges();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(getJobProgress).not.toHaveBeenCalled();
+
+    component.toggleExpand('a');
+    tasks = [step('task_1', 'completed'), step('task_2', 'pending')];
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(getJobProgress).toHaveBeenCalledTimes(2);
+    expect(component.jobDetails()['a'].progress?.tasks).toEqual(tasks);
+
+    // Paused, and then finished: nothing more to ask for.
+    component.toggleLive();
+    await vi.advanceTimersByTimeAsync(5_000);
+    component.toggleLive();
+    component.jobs.set([job('a', {status: 'completed'}) as JobSummary]);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(getJobProgress).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not ask again for a job with phases that keeps no list, or while an answer is due', async () => {
+    const pending = new Subject<never>();
+    const getJobProgress = vi.fn().mockImplementation((id: string) =>
+      id === 'slow' && getJobProgress.mock.calls.filter(([asked]) => asked === id).length > 1
+        ? pending
+        : of({job_id: id, tasks: []}),
+    );
+    const {fixture, component} = mountLogic({
+      api: {
+        getJobsPage: vi.fn().mockReturnValue(
+          of(page([job('phased', {status: 'processing'}), job('slow', {status: 'processing'})])),
+        ),
+        getJob: vi.fn().mockImplementation((id: string) => of({id, phases: id === 'phased'})),
+        getJobProgress,
+      } as unknown as Partial<ApiService>,
+    });
+    fixture.detectChanges();
+    component.toggleExpand('phased');
+    component.toggleExpand('slow');
+    await vi.advanceTimersByTimeAsync(20_000);
+    const asked = getJobProgress.mock.calls.map(([id]) => id);
+    expect(asked.filter((id) => id === 'phased')).toHaveLength(1);
+    expect(asked.filter((id) => id === 'slow')).toHaveLength(2);
   });
 
   it('announces new jobs instead of splicing them above the cursor', async () => {

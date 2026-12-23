@@ -1,4 +1,12 @@
-import {Injector, runInInjectionContext, signal} from '@angular/core';
+import {
+  CUSTOM_ELEMENTS_SCHEMA,
+  Injector,
+  Pipe,
+  runInInjectionContext,
+  signal,
+  ɵresolveComponentResources,
+} from '@angular/core';
+import {TestBed} from '@angular/core/testing';
 import {TranslocoService} from '@jsverse/transloco';
 import {beforeEach, describe, expect, it, vi} from 'vitest';
 import {of, Subject, throwError} from 'rxjs';
@@ -6,7 +14,7 @@ import {AdminModelsService} from '../../../core/services/admin-models.service';
 import {AdminProvidersService} from '../../../core/services/admin-providers.service';
 import {AdminModelsCoordinatorService} from '../models/admin-models-coordinator.service';
 import {AdminProvidersComponent} from './admin-providers.component';
-import {DiscoveryCandidate} from '../../../core/models/api.model';
+import {DiscoveryCandidate, LlmEndpoint} from '../../../core/models/api.model';
 
 /**
  * Post-save discovery dialog → "Add selected": a refused row reports the
@@ -116,5 +124,66 @@ describe('AdminProvidersComponent — discovery add failures', () => {
 
     expect(component.discoveryFailures()).toEqual([]);
     expect(component.discoveryError()).toBe('');
+  });
+});
+
+@Pipe({name: 'transloco', standalone: true})
+class TestTranslocoPipe {
+  transform(key: string): string {
+    return key;
+  }
+}
+
+function endpoint(label: string, service_adapter: string | null): LlmEndpoint {
+  return {
+    id: label,
+    label,
+    base_url: `http://${label}:8080`,
+    key_prefix: null,
+    transport_kind: null,
+    service_adapter,
+    created_at: null,
+    updated_at: null,
+    models: [],
+  };
+}
+
+describe('AdminProvidersComponent — Discover on an endpoint card', () => {
+  it('is offered for a model server and not for a search, fetch or speech service', async () => {
+    await ɵresolveComponentResources(() => Promise.resolve(''));
+    TestBed.resetTestingModule();
+    TestBed.configureTestingModule({
+      imports: [AdminProvidersComponent],
+      providers: [
+        {provide: TranslocoService, useValue: {translate: (key: string) => key}},
+        {provide: AdminModelsService, useValue: {models: signal([]), loadModels: vi.fn()}},
+        {
+          provide: AdminProvidersService,
+          useValue: {
+            systemApiKeys: signal([]),
+            systemEndpoints: signal([endpoint('searxng', 'searxng'), endpoint('vllm', null)]),
+            loadSystemApiKeys: vi.fn(),
+            loadSystemEndpoints: vi.fn(),
+          },
+        },
+        {
+          provide: AdminModelsCoordinatorService,
+          useValue: {discoverEndpoint$: new Subject<string>()},
+        },
+      ],
+    });
+    TestBed.overrideComponent(AdminProvidersComponent, {
+      set: {imports: [TestTranslocoPipe], schemas: [CUSTOM_ELEMENTS_SCHEMA]},
+    });
+    const fixture = TestBed.createComponent(AdminProvidersComponent);
+    fixture.detectChanges();
+
+    const cards = Array.from(
+      (fixture.nativeElement as HTMLElement).querySelectorAll('.endpoint-card'),
+    ).map((card) => card.textContent ?? '');
+
+    expect(cards).toHaveLength(2);
+    expect(cards.every((text) => text.includes('admin.providers.endpoints.testButton'))).toBe(true);
+    expect(cards.map((text) => text.includes('Discover'))).toEqual([false, true]);
   });
 });

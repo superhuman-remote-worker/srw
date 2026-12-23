@@ -26,14 +26,12 @@ RESOURCE_MAPS = {
 
 
 def _refuse_authored_expert_contradiction(spec, *, expert_type=None):
-    """The SRW adapter's one write-time rule on an authored Expert spec: its
-    private ``$extends`` may not contradict its ``config_name``. A no-op for
-    any other adapter; the private config is read, never merged."""
-    from orchestrator.services.manifest_experts import (
-        refuse_contradicting_spec_extends,
-    )
+    """The SRW adapter's write-time rules on an authored Expert spec: its
+    private ``$extends`` may not contradict its ``config_name``, and an Expert
+    that plans in phases needs a to-do template with to-dos."""
+    from orchestrator.services.manifest_experts import refuse_unsupported_spec
 
-    refuse_contradicting_spec_extends(spec, expert_type=expert_type)
+    refuse_unsupported_spec(spec, expert_type=expert_type)
 
 
 class LiveManifestResolver:

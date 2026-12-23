@@ -32,9 +32,11 @@ from orchestrator.security.access import (
     require_job_access,
     require_job_control,
     require_project_member,
+    user_may_delete_job,
 )
 from orchestrator.security.auth import require_approved_user
 from orchestrator.services import workspace_access
+from orchestrator.services.job_liveness import TERMINAL_STATUSES
 
 router = APIRouter()
 
@@ -148,8 +150,30 @@ async def delete_job_snapshot(
         get_workspace_access_dependencies
     ),
 ) -> dict[str, Any]:
-    """Delete all snapshots for a job from S3."""
-    await dependencies.require_job_control(request, dependencies.store, job_id)
+    """Delete all snapshots of a finished job from S3.
+
+    A snapshot can be the only copy of a waiting job's files, so an unfinished
+    job answers 409. The caller needs the rights that deleting the job needs.
+    """
+    user, job = await dependencies.require_job_control(
+        request, dependencies.store, job_id
+    )
+    if not await user_may_delete_job(user, dependencies.store, job):
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Only the job owner, the project owner, or an admin may delete "
+                "this job's snapshots"
+            ),
+        )
+    if job.get("status") not in TERMINAL_STATUSES:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "This job is not finished, and its files may exist only in its "
+                "snapshots. Cancel the job first."
+            ),
+        )
     try:
         success = await dependencies.snapshots.delete_snapshot(job_id)
         if not success:

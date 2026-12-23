@@ -697,6 +697,7 @@ class TestList:
             project_id="p-1",
             status="ended",
             include_other_users=False,
+            token_project_id=None,
         )
         deps.store.container_workspace_creation_views.assert_awaited_once_with(
             "thread", []

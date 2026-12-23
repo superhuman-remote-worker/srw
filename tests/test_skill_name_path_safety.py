@@ -236,6 +236,19 @@ class TestReadBundledSkill:
         assert skill_identity(fm)[0] == "present-with-canvas"
         assert "SKILL.md" in files
 
+    def test_a_file_that_is_not_text_does_not_drop_the_skill(self, tmp_path):
+        folder = tmp_path / "chart-kit"
+        folder.mkdir()
+        (folder / "SKILL.md").write_text(
+            "---\nname: chart-kit\ndescription: charts\n---\nBody\n", encoding="utf-8"
+        )
+        (folder / "logo.png").write_bytes(b"\x89PNG\r\n\x1a\n\xff")
+        fm, files = skill_resolution._read_bundled_skill(
+            "chart-kit", skills_root=tmp_path
+        )
+        assert skill_identity(fm)[0] == "chart-kit"
+        assert list(files) == ["SKILL.md"]
+
 
 class TestBundledSkillBundle:
     def _catalog(self, config_dir: Path) -> ExpertCatalogService:

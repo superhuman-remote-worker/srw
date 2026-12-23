@@ -13,6 +13,7 @@ callable is the attach entry point.
 from __future__ import annotations
 
 import asyncio
+import os
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -1559,3 +1560,28 @@ async def test_a_lite_session_without_left_out_folders_keeps_no_override(monkeyp
 
     (session,) = FakeSession.instances
     assert session.setup_kwargs["workspace_override"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prefix", ["WHISPER", "VISION"])
+async def test_attach_replaces_the_read_file_helper_models(monkeypatch, prefix):
+    """The block the orchestrator delivers reaches the helper's environment,
+    and nothing of the session the pod served before stays behind."""
+    monkeypatch.setenv(f"{prefix}_MODEL", "previous-session")
+    monkeypatch.setenv(f"{prefix}_BASE_URL", "https://previous.example/v1")
+    client = _client()
+    client.get_thread_workspace = AsyncMock(
+        return_value=_lite_workspace(
+            config_override={
+                "workspace": {"backend": "virtual"},
+                "env_keys": {f"{prefix}_MODEL": "this-session"},
+            }
+        )
+    )
+    monkeypatch.setattr(pa, "_orchestrator_client", client)
+    _poll(monkeypatch, _workspace())
+
+    await attach(thread_id=TA)
+
+    assert os.environ[f"{prefix}_MODEL"] == "this-session"
+    assert f"{prefix}_BASE_URL" not in os.environ

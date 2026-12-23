@@ -843,6 +843,11 @@ orchestrator:
   kbExternalReindexConcurrency: 2
   # -- Seconds between leader-gated native/external OKF freshness sweeps.
   kbReindexSweepSeconds: 900
+  # -- Days the files uploaded for a job are kept when no job uses them, for
+  # example because the job was never created or was deleted. A daily sweep
+  # deletes older ones. The files of a job that still exists are never deleted.
+  # 0 keeps every upload.
+  uploadRetentionDays: 7
   # -- Per-store asyncpg connection pool sizing for the orchestrator's own
   # pools (control-plane app DB, pgvector, audit trail). The orchestrator does
   # NOT envFrom the shared ConfigMap, so these are wired as explicit env in
@@ -1302,12 +1307,22 @@ agent:
     # this gate is turned off again.
     rewind:
       idleConversationEnabled: false
+    # -- Tell every administrator that chat is unavailable once a chat message
+    # has waited this many seconds while no executor works on anything. At
+    # least 60; a lower value counts as 60.
+    chatStallAlarmSeconds: 300
+    # -- Log a warning in the orchestrator once a chat message has waited this
+    # many seconds for an executor, also while the pool is only busy. Must be
+    # above 0.
+    sessionQueuedAgeAlarmSeconds: 60
     # -- Rolling-update shape for the executor Deployment. maxUnavailable 0:
     # a replacement pod boots and starts claiming before any old pod is asked
     # to drain; ReplicaSet scale-down then removes idle pods first via the
     # pod-deletion-cost the orchestrator stamps. The Deployment is also opted
     # OUT of Stakater Reloader (config is re-resolved per claim), so only an
-    # image change rolls the pool.
+    # image change, a changed pod setting, or a changed setting the executor
+    # reads at start rolls the pool (helm/README.md, "Settings that restart
+    # the stateless executors").
     rollingUpdate:
       maxUnavailable: 0
       maxSurge: "25%"
@@ -1404,7 +1419,7 @@ cockpit:
   # `GET /api/models`, which is the authoritative source (system endpoints
   # seeded via `llm.seed.systemEndpoints` + user endpoints). Empty catalogs
   # render a role-aware empty-state banner pointing operators to
-  # Admin → Providers. See https://docs.superhuman-remote-worker.com/models/.
+  # Settings → Models → Providers. See https://docs.superhuman-remote-worker.com/models/.
 
 # =============================================================================
 # Dynamic Canvas
@@ -1981,12 +1996,12 @@ secrets:
 # =============================================================================
 # Certificates the platform trusts on top of the public roots, for a service
 # whose certificate comes from a private or self-signed CA: typically an
-# on-premises model API added under Admin → Models. Mounted into the
+# on-premises model API added under Settings → Models. Mounted into the
 # orchestrator, every agent pod and every container workspace (whose
 # entrypoint adds it to the system store). Certificate verification is never
 # switched off; without this, such an endpoint fails its TLS handshake.
 # For one self-signed certificate that cannot be verified for its address, trust
-# it per endpoint in Admin → Models instead (see docs/models.md).
+# it per endpoint in Settings → Models instead (see docs/models.md).
 trust:
   # -- PEM, one or more certificates (-----BEGIN CERTIFICATE----- …). The chart
   # puts it into the ConfigMap <fullname>-trust-ca.
@@ -3675,6 +3690,11 @@ workspace:
   # WorkspaceTemplate in Catalog/shared; empty means the built-in
   # (container-full, vm-full), or the plain backend when builtinTemplates is
   # off. A Project's own defaults win over these.
+  # `sessions: virtual` is where a Session starts when nothing needs more: a
+  # Session whose Expert has shell tools (the Assistant has), or whose cloud
+  # folders only a Container can serve, starts on a Container, when its user
+  # may use one. A Project that sets its Sessions to Virtual keeps the ones
+  # with a shell on Virtual.
   defaults:
     jobs: container
     sessions: virtual
@@ -3695,6 +3715,21 @@ workspace:
   # to this budget. orchestrator.containerStartupStageAuthority.enabled frees
   # the slot after one observation.
   imagePullTimeoutSeconds: 600
+  # -- How often a Job's workspace that ran out of time while starting (its
+  # image pull, its readiness or the SSH check) is started again without a
+  # person, on the same storage. Counted per start of the Job; after that the
+  # Job waits until someone resumes or cancels it. 0 waits for a person at
+  # once. Needs orchestrator.containerStartupStageAuthority.enabled, which
+  # records these deadlines.
+  startRetries: 2
+  # -- How many days a finished Job's workspace is kept when its files could
+  # not be saved to the snapshot store. SRW tries again after 5 and 30
+  # minutes, 2 and 8 hours, then once a day, and deletes the workspace once it
+  # is saved. After this many days it is deleted unsaved. 0 keeps it until the
+  # Job is deleted. A kept workspace goes on using its CPU, memory and disk,
+  # so a store that stays broken fills the cluster. Without a snapshot store
+  # nothing is kept.
+  unsavedKeepDays: 7
   # -- Access mode for the shared workspace PVC. Production uses
   # ReadWriteMany (Longhorn). Single-node clusters with RWO-only storage
   # (k3s local-path) can override to "ReadWriteOnce".
@@ -4423,14 +4458,14 @@ reloader:
 llm:
   # NOTE: builder/browser/citation/vision/embedding model IDs and base URLs
   # are admin-curated catalog rows now (system_api_keys + llm_endpoints
-  # tables, plus default-model pins via Admin → Providers → Defaults).
+  # tables, plus default-model pins via Settings → Models → Defaults).
   # The orchestrator resolves them at runtime through the model registry.
   # See https://docs.superhuman-remote-worker.com/models/.
   #
   # Removed in chunk 7 of models_yaml_removal:
   #   visionModel, embeddingModel, embeddingBaseUrl, codexBaseUrl,
   #   builderProvider
-  # Pin replacement defaults via Admin → Models → Defaults.
+  # Pin replacement defaults via Settings → Models → Defaults.
   keyCooldownSeconds: "3600"
 
   # Codex raw-response diagnostic. When "1"/"true", the codex lane dumps each
@@ -4510,11 +4545,13 @@ llm:
     #
     # Each model may carry a free-form `params:` mapping that lands in the
     # catalog row's params_json — inference parameters, a `pricing_id` for
-    # self-hosted models, anything Admin → Models would let you type.
+    # self-hosted models, `max_request_images` / `max_request_image_bytes` for
+    # a server that takes fewer images per request (config/README.md), anything
+    # Settings → Models would let you type.
     #
     # `capability` on each model is optional and defaults to `chat`. Set it
     # to `embedding`, `rerank`, `vision`, `auxiliary`, or `whisper` to route
-    # the row to the matching slot in Admin → Models → Defaults. A single
+    # the row to the matching slot in Settings → Models → Defaults. A single
     # endpoint can back multiple capabilities (e.g., a vLLM host serving chat,
     # a 4096-dim embedding model and a reranker) by listing the same
     # `apiKeyRef` once and adding one model row per physical model — a single
@@ -4583,7 +4620,7 @@ llm:
     #
     # OpenRouter model ids carry the `openrouter/` routing prefix
     # (`openrouter/<vendor>/<model>`); SRW strips it before calling
-    # OpenRouter. Admin → Models adds the prefix for you, the seed does not.
+    # OpenRouter. Settings → Models adds the prefix for you, the seed does not.
     #
     # A model id names ONE catalog row across every provider (and every
     # endpoint above): the seed skips an entry whose id another provider
@@ -4641,7 +4678,7 @@ llm:
 
     # -- Optional: default-model pins, one per workload kind. Each entry
     # writes the system_settings row `llm.default_<kind>_model` — the same
-    # rows Admin → Models → Defaults edits — so a rebuilt cluster comes up
+    # rows Settings → Models → Defaults edits — so a rebuilt cluster comes up
     # with its defaults chosen instead of waiting for an admin to click
     # through them. Same insert-only contract as everything above: a kind
     # that already has a pin (set by an admin, or claimed by the boot-time
@@ -4664,7 +4701,7 @@ llm:
     # The readiness gate needs chat, auxiliary, embedding and rerank pinned
     # before jobs and sessions can start. You rarely need to declare them:
     # when one of those four has enabled catalog rows but no pin, the Job
-    # (and the orchestrator at startup, and Admin → Models on every catalog
+    # (and the orchestrator at startup, and Settings → Models on every catalog
     # write) pins the row dispatch would fall back to anyway — the first by
     # display label, i.e. the only one when you seed one model per
     # capability. Declare a kind here to choose among several.
@@ -4685,7 +4722,7 @@ llm:
     # EVERY helm upgrade: a row that differs from the declared value is
     # rewritten, and an admin's edit is reverted (logged as such in the Job).
     # The Job records the reconciled entries in the system_settings row
-    # `helm.reconcile`; Admin → Models shows a "Helm" badge on those rows and
+    # `helm.reconcile`; Settings → Models shows a "Helm" badge on those rows and
     # warns before an edit. Remove the flag and upgrade to release a row back
     # to the UI. An endpoint whose declared credential does not resolve keeps
     # its stored key and only has its URL re-applied.
@@ -4705,7 +4742,7 @@ llm:
     # -- Who may use a catalog model: any model entry (systemModels[] or
     # systemEndpoints[].models[]) may say `access: restricted`, or
     # `access: everyone` (the default). A restricted model is open only to the
-    # users and projects an admin lists for it in Admin → Models → Access;
+    # users and projects an admin lists for it in Settings → Models → Catalog → Access;
     # Helm never names them, so the list survives every upgrade. A new row
     # takes the value when it is inserted; an existing row only when its entry
     # has `reconcile: true` (then switching it back in the UI is reverted on
@@ -4739,7 +4776,7 @@ llm:
 # vector store (VECTOR_POSTGRES_*) for storage and SRW's EMBEDDING_* service
 # for embeddings — no separate citation DB, role, or embedding config.
 # `llmUrl` / `llmModel` / `reasoningLevel` for the verifier are passed via job
-# `config_override` at dispatch (default set in Admin → Models).
+# `config_override` at dispatch (default set in Settings → Models).
 
 # =============================================================================
 # Personal memory
@@ -4765,6 +4802,10 @@ email:
     useTls: "true"
     trustSelfSigned: "true"
     from: ""
+    # Longest time, in whole seconds, that sending one e-mail may take. The
+    # end of a Job waits for its e-mail. An e-mail that is not taken in time
+    # is logged and not sent again. 0: no limit.
+    timeoutSeconds: 20
   imap:
     host: ""
     port: "1143"
@@ -4790,6 +4831,9 @@ s3:
   # orchestrator uses at most 100. The orchestrator's snapshot temp volume is
   # sized from it unless orchestrator.snapshotTmp.sizeLimit is set.
   snapshotMaxSizeGb: "10"
+  # Days the snapshot of a finished Job is kept, counted from the Job's end.
+  # The snapshot of a Job that is not finished, and of a Session, is kept as
+  # long as the Job or Session exists, whatever its age.
   snapshotRetentionDays: "90"
   # Fail-closed policy (opt-in). Default false = the orchestrator logs one loud
   # startup warning if either object-store seam is unconfigured, then runs

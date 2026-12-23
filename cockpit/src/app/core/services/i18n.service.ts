@@ -1,5 +1,5 @@
 import {effect, inject, Injectable, signal} from '@angular/core';
-import {Observable} from 'rxjs';
+import {catchError, EMPTY, firstValueFrom, map, Observable, Subject, switchMap, take} from 'rxjs';
 import {TranslocoService} from '@jsverse/transloco';
 import {SettingsService} from './settings.service';
 
@@ -11,8 +11,13 @@ export const DEFAULT_LANG: SupportedLang = 'en';
  * Owns language resolution and propagation.
  *
  * Resolution order at bootstrap: user preference → browser locale → default.
- * Runtime changes go through `setLanguage`, which updates transloco
- * synchronously (UI flips) and persists the choice via SettingsService.
+ * Runtime changes go through `setLanguage`, which persists the choice via
+ * SettingsService.
+ *
+ * A language becomes active only once its file is there. Transloco announces
+ * a language when it is chosen and says nothing when the file arrives, so a
+ * text read in between (a `computed`, a one-off `translate()`) would keep the
+ * raw key.
  */
 @Injectable({ providedIn: 'root' })
 export class I18nService {
@@ -22,7 +27,20 @@ export class I18nService {
   /** Mirrors TranslocoService.getActiveLang() — safe to read in templates. */
   readonly activeLang = signal<SupportedLang>(DEFAULT_LANG);
 
+  /** The language to switch to; a later choice drops one still loading. */
+  private readonly chosen = new Subject<SupportedLang>();
+
   constructor() {
+    this.chosen.pipe(
+      switchMap((lang) => this.transloco.load(lang).pipe(
+        take(1),
+        map(() => lang),
+        catchError(() => EMPTY),
+      )),
+    ).subscribe((lang) => {
+      if (lang !== this.transloco.getActiveLang()) this.transloco.setActiveLang(lang);
+    });
+
     this.transloco.langChanges$.subscribe((lang) => {
       this.activeLang.set(this.toSupported(lang) ?? DEFAULT_LANG);
     });
@@ -33,27 +51,26 @@ export class I18nService {
     effect(() => {
       const pref = this.settings.preferences()?.language;
       const target = this.toSupported(pref ?? null);
-      if (target && target !== this.transloco.getActiveLang()) {
-        this.transloco.setActiveLang(target);
-      }
+      if (target) this.chosen.next(target);
     });
   }
 
   /**
    * Synchronous initial resolution from the browser's preferred languages.
-   * Called from APP_INITIALIZER so first paint is in the right locale.
-   * Preferences may arrive later via the effect above.
+   * Called from APP_INITIALIZER, which waits for the answer: it comes once the
+   * language file is there (or cannot be loaded), so first paint has its texts
+   * in the right locale. Preferences may arrive later via the effect above.
    */
-  applyInitialLanguage(): void {
+  async applyInitialLanguage(): Promise<void> {
     const resolved = this.fromBrowser() ?? DEFAULT_LANG;
     this.transloco.setActiveLang(resolved);
     this.activeLang.set(resolved);
+    await firstValueFrom(this.transloco.load(resolved), {defaultValue: null}).catch(() => null);
   }
 
-  /** User-triggered change: apply immediately, persist to backend. */
+  /** User-triggered change: apply once loaded, persist to backend. */
   setLanguage(lang: SupportedLang): Observable<{ status: string }> {
-    this.transloco.setActiveLang(lang);
-    this.activeLang.set(lang);
+    this.chosen.next(lang);
     return this.settings.updatePreferences({ language: lang });
   }
 

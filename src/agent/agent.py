@@ -13,6 +13,7 @@ Key Features:
 """
 
 import asyncio
+import functools
 from copy import deepcopy
 import hashlib
 import json
@@ -49,6 +50,7 @@ from shared.runtime.core.loader import (
 )
 from shared.runtime.core.loader import get_project_root
 from agent.core.phase_snapshot import PhaseSnapshotManager
+from agent.core.source_embeddings import SourceEmbeddings
 from agent.core.state import UniversalAgentState, create_initial_state
 from agent.core.workspace import (
     WorkspaceManager,
@@ -67,6 +69,11 @@ from agent.graph import (
 )
 from agent.managers import TodoManager
 from shared.job_freeze_types import AUTO_CONTINUE_FREEZE_TYPES
+from shared.phase_boundary_approval import (
+    PHASE_APPROVAL_KEY,
+    phase_boundary_approval,
+)
+from shared.tool_catalog.definitions import TASK_LIST_TOOL_NAMES
 from shared.workspace_restore_notice import (
     NOTICE_DELIVERY_KIND,
     NOTICE_ID_KEY,
@@ -790,6 +797,7 @@ class UniversalAgent:
                 f" (settings matrix: top_p={aux_llm_config.top_p},"
                 f" top_k={aux_llm_config.top_k},"
                 f" max_ctx={aux_llm_config.model_max_context_tokens};"
+                f" reasoning={aux_config.reasoning_level},"
                 f" summarization reasoning={aux_config.summarization_reasoning_level})"
             )
             aux_structured_output_method = model_settings.get(
@@ -894,6 +902,7 @@ class UniversalAgent:
                         transport.tls_pin.wire if transport.tls_pin else None
                     ),
                     temperature=0.0,
+                    reasoning_level=aux_cfg.reasoning_level,
                     top_p=model_settings.get("top_p"),
                     top_k=model_settings.get("top_k"),
                     model_max_context_tokens=model_settings.get(
@@ -1195,7 +1204,7 @@ class UniversalAgent:
                             "Embedding service unavailable at startup — memory "
                             "(RecallStore)/KB failed to initialize and this job "
                             "requires memory (memory.required=true). Check the "
-                            "embedding model/endpoint (Admin → Models)."
+                            "embedding model/endpoint (Settings → Models)."
                         ),
                     },
                 }
@@ -1459,7 +1468,8 @@ class UniversalAgent:
             # no progress. Pinned clears the terminal envelope here. Stateless
             # stages its clear + optional shape nudge so _arm_worker_batch can
             # commit clear + nudge + arm in ONE START update. Scoped to
-            # auto-continue freeze types so human-review stops are untouched. See
+            # auto-continue freeze types so human-review stops are untouched,
+            # except a phase boundary whose approval came with this resume. See
             # knowledge-base/knowledge/issues/version_upgrade_drain_livelock.md.
             if resume and graph_input is None and not feedback:
                 selected_node = await self._prepare_auto_continue_resume(
@@ -1614,7 +1624,13 @@ class UniversalAgent:
         stateless_worker: bool,
         deferred_updates: Optional[Dict[str, Any]] = None,
     ) -> Optional[str]:
-        """Prepare an ended machine stop for resume.
+        """Prepare an ended machine stop, or a review the person approved, for
+        resume.
+
+        A phase boundary continues here only on the pinned lane, and only with
+        an approval that names the very stop in the checkpoint: a dispatch
+        after a crash carries no feedback either, and is no approval.
+        ``_arm_worker_batch`` does this for the stateless lane.
 
         Pinned retains its historical updates. A checkpoint-backed stateless
         caller stages its terminal clear and optional shape nudge so batch
@@ -1628,8 +1644,15 @@ class UniversalAgent:
             freeze_type = (
                 frozen.get("freeze_type") if isinstance(frozen, dict) else None
             )
+            approval = (updated_metadata or {}).get(PHASE_APPROVAL_KEY)
+            approved_boundary = bool(
+                not stateless_worker
+                and approval
+                and approval == phase_boundary_approval(frozen)
+            )
             if not (
-                values.get("should_stop") and freeze_type in AUTO_CONTINUE_FREEZE_TYPES
+                values.get("should_stop")
+                and (freeze_type in AUTO_CONTINUE_FREEZE_TYPES or approved_boundary)
             ):
                 return None
 
@@ -1646,6 +1669,10 @@ class UniversalAgent:
                 "client_report_id": None,
                 "completion_report_payload": None,
             }
+            if approved_boundary and approval["phase_type"] == "tactical":
+                # A strategic boundary needs no mark: its staged todos are
+                # applied by restore_todo_state.
+                clear_updates["approved_tactical_phase"] = approval["phase_number"]
             if stateless_worker and pending_shape_nudge:
                 from langchain_core.messages import HumanMessage
 
@@ -1752,7 +1779,10 @@ class UniversalAgent:
           (anything no router reads) gets the notice behind it too. A pause
           never leaves a batch with only some results: the one ``tools``
           node writes all of them in one step. At an END the thread stays ended until a START update
-          (the feedback's or an auto-continue's) or the next resume.
+          (the feedback's or an auto-continue's) or the next resume. When such
+          a START update was the last write (the agent stopped before the
+          node it selected ran), the notice goes through START too: applied
+          as an earlier node it would drop that node, and with it the resume.
         """
         from langchain_core.messages import HumanMessage, RemoveMessage, ToolMessage
         from langgraph.graph.message import REMOVE_ALL_MESSAGES
@@ -1806,9 +1836,14 @@ class UniversalAgent:
                         message,
                         messages[-1],
                     ]
-                # No as_node: LangGraph applies it as the node that wrote the
-                # checkpoint, whose routers see the same last message.
-                await self._graph.aupdate_state(thread_config, notice_update)
+                if {"restore_todo_state", "restore_from_feedback"} & set(snapshot.next):
+                    await self._graph.aupdate_state(
+                        thread_config, notice_update, as_node="__start__"
+                    )
+                else:
+                    # No as_node: LangGraph applies it as the node that wrote
+                    # the checkpoint, whose routers see the same last message.
+                    await self._graph.aupdate_state(thread_config, notice_update)
             except Exception:
                 logger.warning(
                     "[%s] Could not add the workspace notice; the job "
@@ -2118,6 +2153,16 @@ class UniversalAgent:
                     "completion_report_payload": None,
                 }
             )
+            if (
+                freeze_type == "phase_boundary"
+                and frozen.get("phase_type") == "tactical"
+                and resume_intent_pending
+                and not resume_route_pending
+            ):
+                # A resume without feedback approves the boundary the job
+                # stopped at. A strategic one needs no mark: its staged todos
+                # are applied by restore_todo_state.
+                updates["approved_tactical_phase"] = frozen.get("phase_number")
 
         if graph_input is not None:
             graph_input.update(updates)
@@ -2404,7 +2449,7 @@ class UniversalAgent:
             )
             self._checkpoint_conn = conn
             self._checkpointer = AsyncPostgresSaver(conn)
-            await self._ensure_pg_checkpoint_schema()
+            await self._ensure_pg_checkpoint_schema(url)
             logger.info("Checkpointer initialized (postgres, thread_id=%s)", job_id)
         else:
             checkpoint_path = self._get_checkpoint_path(job_id)
@@ -2414,12 +2459,14 @@ class UniversalAgent:
             self._checkpointer = AsyncSqliteSaver(wrapped_conn)
             logger.info(f"Checkpointer initialized at {checkpoint_path}")
 
-    async def _ensure_pg_checkpoint_schema(self) -> None:
+    async def _ensure_pg_checkpoint_schema(self, url: str) -> None:
         """Run AsyncPostgresSaver.setup() once per process (idempotent DDL)."""
         global _PG_CHECKPOINT_SCHEMA_READY
         if _PG_CHECKPOINT_SCHEMA_READY:
             return
-        await self._checkpointer.setup()
+        from agent.core.checkpoint_schema import ensure_checkpoint_schema
+
+        await ensure_checkpoint_schema(self._checkpointer, url)
         _PG_CHECKPOINT_SCHEMA_READY = True
         logger.info("Postgres checkpoint schema ensured")
 
@@ -2732,6 +2779,8 @@ class UniversalAgent:
                 logger.debug(
                     "Worker document registration cleanup failed", exc_info=True
                 )
+        # What that registration started after the stream had ended.
+        await self._settle_source_embeddings(timeout=0)
 
         # Legacy/unit-test ``__new__`` instances may predate optional
         # datasource attributes.  Full initialized workers always take the
@@ -3107,6 +3156,10 @@ class UniversalAgent:
                 except Exception as e:
                     logger.debug(f"Memory drain at job-end failed (non-fatal): {e}")
 
+            # The same for the sources this job and its subagents registered
+            # last: their embedding runs behind the tool call.
+            await self._settle_source_embeddings(timeout=30.0)
+
             # After everything above that still archives (child reports, the
             # memory drain): flush the audit spool and leave the receipt.
             await self._close_audit_record()
@@ -3119,6 +3172,14 @@ class UniversalAgent:
                 self._cleanup_shell_manager()
                 self._close_datasource_connections()
                 await self._cleanup_checkpointer()
+
+    async def _settle_source_embeddings(self, *, timeout: float) -> None:
+        """Let the running source embeddings finish, for a bounded time."""
+        embeddings = getattr(
+            getattr(self, "_tool_context", None), "source_embeddings", None
+        )
+        if isinstance(embeddings, SourceEmbeddings):
+            await embeddings.settle(timeout)
 
     async def _close_audit_record(self) -> None:
         """Flush the audit spool for this job and leave its receipt.
@@ -3545,6 +3606,25 @@ class UniversalAgent:
             logger.warning(f"VM workspace seeding failed: {e}")
             return False
 
+    def _add_snapshot_files_the_clone_lacks(self, job_id: str, backend) -> List[str]:
+        """Complete a freshly cloned workspace from the agent's phase snapshot.
+
+        What the job pushed wins: only files the clone does not have are added.
+        The checkpoint is left alone, so the to-do list stays the one the graph
+        last saved (it lives in the checkpoint; no code reads it back from
+        ``todos.yaml``) and the job does not go back to the phase boundary.
+        Never raises.
+        """
+        try:
+            snapshots = PhaseSnapshotManager(job_id, workspace_backend=backend)
+            latest = snapshots.get_latest_snapshot()
+            if latest is None:
+                return []
+            return snapshots.fill_missing_files(latest.phase_number)
+        except Exception as e:
+            logger.warning(f"Completing the clone from the snapshot failed: {e}")
+            return []
+
     async def _hydrate_dispatched_config(
         self,
         job_id: str,
@@ -3638,6 +3718,9 @@ class UniversalAgent:
         # Fresh capture per job: files we write on top of the pod's git clone,
         # re-asserted if a pod re-provision drops them (see the reconnect hook).
         self._agent_seed_files = {}
+        # True when this resume rebuilt the workspace from the job's
+        # repository: its files then win over the agent's phase snapshot.
+        self._workspace_cloned_on_resume = False
 
         # Resolve upload-sourced instructions.md eagerly, once, before any of
         # the branches below (fresh init, resume-with-existing-workspace,
@@ -4179,13 +4262,6 @@ class UniversalAgent:
                 )
             )
 
-        # VM recovery: seed fresh VM workspace from last snapshot if needed
-        _seeded_from_snapshot = False
-        if resume and workspace_backend and workspace_backend.supports_shell:
-            _seeded_from_snapshot = self._reseed_from_snapshot_if_fresh(
-                job_id, workspace_backend
-            )
-
         # G2: reattached remote workspace (PVC reattach on crash-recovery). The
         # working tree already lives on the REMOTE backend root, so the
         # local-path gates below would miss it. Detect a real working tree on the backend
@@ -4195,12 +4271,11 @@ class UniversalAgent:
         # `resume`, so any content present belongs to THIS job's continuation
         # (PVCs are owner-keyed by UUID).
         # See knowledge-base/knowledge/features/workspace_pvc_branch_a_implementation.md (G2 / Phase 2).
+        _shell_workspace = bool(
+            workspace_backend and getattr(workspace_backend, "supports_shell", False)
+        )
         _reattached = False
-        if (
-            resume
-            and workspace_backend
-            and getattr(workspace_backend, "supports_shell", False)
-        ):
+        if resume and _shell_workspace:
             try:
                 _reattached = workspace_backend.exists(".git")
             except Exception as e:
@@ -4277,14 +4352,25 @@ class UniversalAgent:
         # Pod handoff: clone workspace from Gitea if resuming on a new pod
         # (no git working tree yet — G2 above already preserved and returned
         # for any tree that has one).
+        #
+        # The clone comes before the phase snapshot this agent may hold: git
+        # refuses a root that already has files, and what the job pushed wins
+        # over the agent's own copy.
         if resume and metadata.get("git_remote_url") and not _backend_has(".git"):
-            from agent.managers.git_manager import GitManager
+            from agent.core.workspace import _CLONE_ATTEMPTS, _clone_repo_with_retry
 
             logger.info(f"Pod handoff: cloning workspace for job {job_id}")
-            git_mgr = GitManager.clone(
+            # On an empty root a second attempt can succeed, and the phase
+            # snapshot is no substitute for what the job pushed. A root that
+            # holds the job's files refuses every clone, so one try is enough.
+            _root_is_empty = _shell_workspace and not workspace_is_seeded(
+                self._workspace_manager.backend
+            )
+            git_mgr = _clone_repo_with_retry(
                 metadata["git_remote_url"],
                 self._workspace_manager.path,
                 backend=self._workspace_manager.backend,
+                attempts=_CLONE_ATTEMPTS if _root_is_empty else 1,
             )
             if git_mgr:
                 # Land on the branch this job owns. `create=True` because the
@@ -4305,6 +4391,10 @@ class UniversalAgent:
                 if metadata.get("repositories"):
                     self._workspace_manager._clone_auxiliary_repos()
 
+                if _shell_workspace:
+                    self._workspace_cloned_on_resume = True
+                    self._add_snapshot_files_the_clone_lacks(job_id, workspace_backend)
+
                 self._todo_manager = TodoManager(
                     workspace=self._workspace_manager,
                     min_todos=self.config.phase_settings.min_todos,
@@ -4319,6 +4409,22 @@ class UniversalAgent:
                 f"Pod handoff clone failed for job {job_id}, falling through to normal init"
             )
 
+        # A workspace that lost its content and has no repository to come back
+        # from (a VM with an empty disk) starts from the agent's last phase
+        # snapshot. So does one whose clone failed, except where the init below
+        # refuses to work without the repository: it must find the root empty
+        # to try the clone again and to name the real reason.
+        _seeded_from_snapshot = False
+        if (
+            resume
+            and _shell_workspace
+            and not _backend_has(".git")
+            and not (metadata.get("git_remote_url") and metadata.get("repositories"))
+        ):
+            _seeded_from_snapshot = self._reseed_from_snapshot_if_fresh(
+                job_id, workspace_backend
+            )
+
         # Check if resuming an existing workspace. Content probe via the real
         # backend (the seeded-content marker — the same probe the VM snapshot
         # seeding uses): preserves a seeded-but-git-less workspace instead of
@@ -4326,10 +4432,7 @@ class UniversalAgent:
         # `rm -rf`. Probing a virtual file instead would answer "unseeded"
         # forever and wipe every git-less resume.
         if resume and workspace_is_seeded(self._workspace_manager.backend):
-            logger.info(
-                f"[{job_id}] workspace_init_path="
-                f"{'snapshot' if _seeded_from_snapshot else 'existing'}"
-            )
+            logger.info(f"[{job_id}] workspace_init_path=existing")
             logger.info(f"Resuming job {job_id} with existing workspace")
             # instructions.md is virtual (knowledge-base/knowledge/features/virtual_directories.md)
             # and cannot go missing; the upload source (if any) was already
@@ -4366,7 +4469,9 @@ class UniversalAgent:
             return metadata or {}
 
         # Initialize workspace (creates directories)
-        if resume:
+        if resume and _seeded_from_snapshot:
+            logger.info(f"[{job_id}] workspace_init_path=snapshot")
+        elif resume:
             # Every resume source struck out: no reattached tree, no job-repo
             # clone (git_remote_url absent or clone failed), no snapshot.
             # Loudly distinguishable from a legitimate first dispatch —
@@ -5020,6 +5125,9 @@ class UniversalAgent:
                 name for name in PERSONAL_MEMORY_TOOL_NAMES if name not in tool_names
             )
 
+        if any(name in TASK_LIST_TOOL_NAMES for name in tool_names):
+            await self._setup_job_task_list(context)
+
         try:
             self._tools = load_tools(tool_names, context)
         except ValueError as e:
@@ -5299,6 +5407,42 @@ class UniversalAgent:
             f"{len(strategic_names & tactical_names)} both)"
         )
 
+    async def _setup_job_task_list(self, context: ToolContext) -> None:
+        """Give the task list tools the job's stored list.
+
+        Both lanes hold the app database here; a stateless claim's lease is
+        checked inside every read and write. A list that cannot be reached
+        costs the job its three tools, never the job.
+        """
+        from agent.api.lease_context import LeaseLostError
+        from agent.managers.session_tasks import JobTaskManager
+
+        try:
+            if self.postgres_conn is None:
+                raise RuntimeError("App database connection is unavailable")
+            manager = JobTaskManager(
+                job_id=self._current_job_id, postgres=self.postgres_conn
+            )
+            await manager.hydrate()
+            context.session_task_manager = manager
+        except LeaseLostError:
+            raise
+        except Exception as e:
+            from agent.core.archiver import audit_unavailable
+
+            audit_unavailable(
+                job_id=self._current_job_id,
+                agent_type=self.config.agent_id,
+                step_type="task_list_unavailable",
+                component="JobTaskManager",
+                error=e,
+                node_name="setup_job_tools",
+            )
+            logger.warning(
+                f"[{self._current_job_id}] The job's task list is unavailable, "
+                f"its tools are left out: {e}"
+            )
+
     def _setup_job_knowledge(
         self, context: ToolContext, project_id: Optional[str]
     ) -> None:
@@ -5507,6 +5651,7 @@ class UniversalAgent:
         """
         from shared.runtime.core.loader import (
             FileResolver,
+            authored_instructions,
             render_instruction_content,
             load_instructions,
         )
@@ -5519,6 +5664,7 @@ class UniversalAgent:
         from agent.core.virtual_dirs import build_instruction_providers
         from agent.core.bound_tools import binds_phase_tool
         from agent.core.deliverables import (
+            cloud_copy_directory,
             format_cloud_connectors_block,
             format_deliverable_contract_block,
         )
@@ -5536,7 +5682,12 @@ class UniversalAgent:
                 return inline
             return self._resolved_instructions_md
 
+        # Rendered once: a virtual file is read, and listed, many times a job.
+        @functools.cache
         def _rendered_template():
+            authored = authored_instructions(self.config, loaded_tool_names)
+            if authored is not None:
+                return authored
             content = load_instructions(self.config, model=self.config.llm.model)
             return render_instruction_content(
                 content,
@@ -5586,6 +5737,18 @@ class UniversalAgent:
         # The fallback existed to stop an agent booting with no task; graph.py
         # now refuses to start when both briefs resolve empty, which covers
         # every cause rather than the single one this branch handled.
+
+        # Git carries no empty directory, so the clone lacks the copy of an
+        # empty cloud folder. The brief names its path: make it exist.
+        copy_directory = cloud_copy_directory(
+            (self._job_metadata or {}).get("cloud_connectors"),
+            (self._job_metadata or {}).get("cloud_baseline"),
+        )
+        if copy_directory:
+            try:
+                self._workspace_manager.backend.mkdir(copy_directory)
+            except Exception as e:
+                logger.warning(f"Could not create {copy_directory} (non-fatal): {e}")
 
         # todo_guide is now the bundled "todo-guide" skill, bound via instruction_files
         # (before_tool:next_phase_todos) and materialized in the loop below — no matrix
@@ -5911,7 +6074,12 @@ class UniversalAgent:
             f"(iteration={latest_snapshot.iteration})"
         )
 
-        if not snapshot_manager.recover_to_phase(latest_snapshot.phase_number):
+        # The checkpoint goes back to the phase boundary; the files of a
+        # workspace that was just cloned stay as the job pushed them.
+        if not snapshot_manager.recover_to_phase(
+            latest_snapshot.phase_number,
+            keep_existing_files=getattr(self, "_workspace_cloned_on_resume", False),
+        ):
             logger.warning(
                 f"Failed to recover from phase {latest_snapshot.phase_number} snapshot, starting fresh"
             )

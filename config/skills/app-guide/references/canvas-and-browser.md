@@ -79,7 +79,8 @@ When a new source is presented, Canvas opens automatically on desktop, on the
 larger side: 60 % of the width, with the chat on the rest. Drag the divider to
 change the split; the Cockpit keeps it on that device. On mobile, use the
 **Canvas** toggle or the **Open Canvas** action on the trusted tool card. Closing the pane is local to your view: it does not clear the shared
-source. Clearing Canvas removes the presentation pointer but does not delete
+source. On that device it stays closed when you come back to the session, until
+you open it or the agent presents another source. Clearing Canvas removes the presentation pointer but does not delete
 the file, stop an application, or close a browser.
 
 The shipped file renderers support:

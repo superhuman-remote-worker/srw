@@ -136,6 +136,49 @@ def test_a_finished_job_has_no_view(status, context):
     assert view(job(status=status, **context)) is None
 
 
+def unsaved(*, pod=POD, **fields):
+    """The record of a finished job's kept workspace."""
+    return {
+        "runtime_incarnation": pod,
+        "since": RECORDED_AT,
+        "reason_code": "snapshot_failed",
+        "attempts": 1,
+        "next_try_at": UPDATED_AT,
+        "kept_until": "2026-12-09T11:59:00+00:00",
+        **fields,
+    }
+
+
+@pytest.mark.parametrize("status", ["completed", "failed", "cancelled"])
+def test_a_finished_job_shows_the_workspace_whose_files_are_not_saved(status):
+    row = job(
+        status=status,
+        ws=workspace("retiring_process_zero"),
+        _unsaved_workspace=unsaved(),
+    )
+
+    assert view(row) == {
+        **shown("unsaved", since=RECORDED_AT, reason_code="snapshot_failed"),
+        "next_retry_at": UPDATED_AT,
+        "kept_until": "2026-12-09T11:59:00+00:00",
+    }
+
+
+@pytest.mark.parametrize(
+    ("status", "ws", "record"),
+    [
+        pytest.param("completed", workspace("deleted"), unsaved(), id="deleted"),
+        pytest.param(
+            "completed", workspace("ready"), unsaved(pod=OTHER_POD), id="another-pod"
+        ),
+        pytest.param("completed", None, unsaved(), id="no-workspace"),
+        pytest.param("processing", workspace("ready"), unsaved(), id="not-finished"),
+    ],
+)
+def test_a_leftover_record_shows_nothing(status, ws, record):
+    assert view(job(status=status, ws=ws, _unsaved_workspace=record)) is None
+
+
 #: The contract ``_upgrade_job_to_vm_internal`` writes.
 VM_UPGRADE_CONTRACT = {
     "version": 1,

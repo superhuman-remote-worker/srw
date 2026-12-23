@@ -91,7 +91,8 @@ _POST_SPLIT_OVERLAY_ADDITIONS: dict[str, tuple[str, ...]] = {
     # identity below holds without an exclusion).
     # Summarizer thinking off: the shared root states
     # auxiliary.summarization_reasoning_level (both roles; same value as the
-    # dataclass default, so the effective compare needs no exclusion).
+    # dataclass default, so the effective compare needs no exclusion). The same
+    # for auxiliary.reasoning_level, the level of the other helper tasks.
     # Append-only context injection WP2: the shared root states
     # memory.max_memories_per_entry (both roles; same value as the dataclass
     # default, so the effective compare needs no exclusion). Its rollback
@@ -108,6 +109,7 @@ _POST_SPLIT_OVERLAY_ADDITIONS: dict[str, tuple[str, ...]] = {
     "worker": (
         "delegation.max_concurrent",
         "delegation.run_in_background_default",
+        "auxiliary.reasoning_level",
         "auxiliary.summarization_reasoning_level",
         "memory.max_memories_per_entry",
         "tools.memory",
@@ -135,6 +137,7 @@ _POST_SPLIT_OVERLAY_ADDITIONS: dict[str, tuple[str, ...]] = {
     # ``_without_effective_additions``).
     "session": (
         "limits.llm_inproc_retries",
+        "auxiliary.reasoning_level",
         "auxiliary.summarization_reasoning_level",
         "memory.max_memories_per_entry",
         "tools.memory",
@@ -143,6 +146,9 @@ _POST_SPLIT_OVERLAY_ADDITIONS: dict[str, tuple[str, ...]] = {
         "tools.image_generation",
         "interactive.proactive_visuals",
         "knowledge_injection",
+        # 2026-12-23: the session overlay grants the task list, which the
+        # runtime used to add on its own (differs from the dataclass default).
+        "tools.tasks",
     ),
 }
 #: Keys later work packages DELETED from an overlay after the baseline was
@@ -165,8 +171,10 @@ _POST_SPLIT_OVERLAY_REMOVALS: dict[str, tuple[str, ...]] = {
     # removed, so its interval and its auxiliary task left the shared root
     # (and the worker overlay's enable). WP6 (D36): the TTL-pinned tier was
     # retired, so default_ttl and the reranker's keep_pinned_first left too.
+    # Jobs bind no canvas tool, so its batch ceiling left the worker overlay.
     "worker": (
         "limits.tool_category_timeouts.delegation",
+        "limits.tool_category_timeouts.canvas",
         "workspace.backend",
         "memory.reranker.model",
         "context_management.keep_recent_tool_results",

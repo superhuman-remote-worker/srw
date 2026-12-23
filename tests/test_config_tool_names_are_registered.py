@@ -96,9 +96,8 @@ def test_base_configs_declare_some_tools(config_name):
 def test_session_base_control_groups_ship_empty(category):
     """The default-off policy the Settings→Tools checkboxes must reflect.
 
-    If a base ever turns one of these on, the cockpit's fallback mirror
-    (SESSION_TOOL_GROUP_BASE_ENABLED) has to move with it — that pairing is
-    enforced by tests/test_session_tool_group_mirror.py.
+    The cockpit reads the resolved answer and keeps no copy of it;
+    tests/test_session_tool_group_mirror.py keeps the old copy from coming back.
     """
     path, _ = resolve_config_path("session_base")
     tools = (load_and_merge_config(path) or {}).get("tools") or {}

@@ -1,9 +1,12 @@
 import {Component, DestroyRef, computed, effect, inject, signal} from '@angular/core';
 import {Router} from '@angular/router';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
+import {MarkdownComponent} from 'ngx-markdown';
 import {ApiService, IdeSessionStatus} from '../../core/services/api.service';
 import {DataService} from '../../core/services/data.service';
 import {UserService} from '../../core/services/user.service';
+import {WorkspaceFileDownloadService} from '../../core/services/workspace-file-download.service';
+import {WorkspaceFileLinkDirective} from '../../core/markdown/workspace-file-link.directive';
 import {Datasource, Job, ProjectMemberRole, PullRequestStatus, RepositoryForge} from '../../core/models/api.model';
 import {mayChangeJob, projectRoles} from '../../core/util/job-control';
 import {environment} from '../../core/environment';
@@ -40,6 +43,7 @@ interface FrozenJobData {
   summary?: string;
   deliverables?: string[];
   confidence?: number;
+  task_status?: string;    // "could_not_do" when the agent says it could not do the task; absent otherwise
   notes?: string;
   phase_number?: number;
   frozen_at?: string;
@@ -172,6 +176,18 @@ export function selectDeliveryRepository(
 }
 
 /**
+ * The file a declared deliverable names in the job's repository, spelled as
+ * the server spells it (`normalize_deliverable`). Null for what is no file
+ * there: a knowledge note (`kb:`), a pull request (`pr:`), a web address, a
+ * folder, or a file of an attached clone (`repos/`).
+ */
+export function deliverableFilePath(deliverable: string): string | null {
+  const path = deliverable.trim().replace(/^(\.\/)+/, '').replace(/^\//, '').replace(/^repo\//, '');
+  if (/^[a-z]+:/i.test(path) || path.startsWith('repos/')) return null;
+  return path.split('/').some((part) => ['', '.', '..'].includes(part)) ? null : path;
+}
+
+/**
  * Job Review component for approving or continuing frozen jobs.
  *
  * Displayed as a panel in the cockpit layout. When a job in `pending_review`
@@ -190,6 +206,8 @@ export function selectDeliveryRepository(
     AppSpinnerComponent,
     AppCopyFieldComponent,
     JobDiffReviewComponent,
+    MarkdownComponent,
+    WorkspaceFileLinkDirective,
   ],
   template: `
     <div class="review-container">
@@ -217,6 +235,12 @@ export function selectDeliveryRepository(
               }
             </app-badge>
           </div>
+          @if (job()!.review_skipped) {
+            <app-badge tone="warning" size="sm" data-testid="review-skipped">
+              {{ 'jobs.detail.reviewSkippedLabel' | transloco }}
+            </app-badge>
+            <span class="status-message">{{ 'jobs.detail.reviewSkippedHint' | transloco }}</span>
+          }
           <span class="status-message">
             {{ 'jobReview.empty.notPending' | transloco }}
           </span>
@@ -263,7 +287,19 @@ export function selectDeliveryRepository(
           @if (frozenData()) {
             <div class="section">
               <div class="section-header">{{ 'jobReview.sections.summary' | transloco }}</div>
-              <div class="summary-text">{{ frozenData()!.summary || ('jobReview.summaryEmpty' | transloco) }}</div>
+              @if (frozenData()!.task_status === 'could_not_do') {
+                <div class="task-not-done" role="status">{{ 'jobReview.taskNotDone' | transloco }}</div>
+              }
+              @if (frozenData()!.summary; as summary) {
+                <markdown
+                  class="summary-text"
+                  appWorkspaceFileLink
+                  (workspaceFileOpen)="downloadFile($event)"
+                  [data]="summary"
+                ></markdown>
+              } @else {
+                <div class="summary-text">{{ 'jobReview.summaryEmpty' | transloco }}</div>
+              }
             </div>
 
             <!-- Confidence -->
@@ -289,17 +325,33 @@ export function selectDeliveryRepository(
                 <div class="section-header">{{ 'jobReview.sections.deliverables' | transloco }}</div>
                 <ul class="deliverables-list">
                   @for (d of frozenData()!.deliverables!; track d) {
-                    <li class="deliverable-item">{{ d }}</li>
+                    <li class="deliverable-item">
+                      @if (filePath(d); as path) {
+                        <button
+                          type="button"
+                          class="workspace-file-link"
+                          [title]="'canvas.download' | transloco"
+                          (click)="downloadFile(path)"
+                        >{{ d }}</button>
+                      } @else {
+                        {{ d }}
+                      }
+                    </li>
                   }
                 </ul>
               </div>
             }
 
             <!-- Agent Notes -->
-            @if (frozenData()!.notes) {
+            @if (frozenData()!.notes; as notes) {
               <div class="section">
                 <div class="section-header">{{ 'jobReview.sections.agentNotes' | transloco }}</div>
-                <div class="notes-text">{{ frozenData()!.notes }}</div>
+                <markdown
+                  class="notes-text"
+                  appWorkspaceFileLink
+                  (workspaceFileOpen)="downloadFile($event)"
+                  [data]="notes"
+                ></markdown>
               </div>
             }
           } @else {
@@ -627,6 +679,7 @@ export function selectDeliveryRepository(
         display: flex;
         flex-direction: column;
         gap: 16px;
+        overflow-wrap: anywhere;
       }
 
       .section {
@@ -665,12 +718,18 @@ export function selectDeliveryRepository(
         font-size: 12px;
         color: var(--text-primary, var(--text-primary));
         line-height: 1.5;
-        white-space: pre-wrap;
       }
 
       .summary-text.muted {
         color: var(--text-muted);
         font-style: italic;
+      }
+
+      .task-not-done {
+        margin-bottom: 6px;
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--warning);
       }
 
       /* Confidence */
@@ -711,13 +770,65 @@ export function selectDeliveryRepository(
         font-size: 11px;
       }
 
+      /* Keeps the bullet beside the first line of a path that wraps. */
+      .deliverable-item .workspace-file-link { vertical-align: top; }
+
       /* Notes */
       .notes-text {
         font-size: 12px;
         color: var(--text-secondary, var(--text-secondary));
         line-height: 1.4;
-        white-space: pre-wrap;
         font-style: italic;
+      }
+
+      /* The agent's Markdown (summary and notes); its elements are created
+         outside this template. A wide table or code block scrolls in itself. */
+      markdown ::ng-deep > :first-child { margin-top: 0; }
+      markdown ::ng-deep > :last-child { margin-bottom: 0; }
+      markdown ::ng-deep p { margin: 8px 0; }
+      markdown ::ng-deep :is(h1, h2, h3, h4, h5, h6) {
+        margin: 14px 0 6px;
+        font-size: 13px;
+        font-weight: 700;
+        line-height: 1.3;
+      }
+      markdown ::ng-deep h1 { font-size: 16px; }
+      markdown ::ng-deep h2 { font-size: 14px; }
+      markdown ::ng-deep :is(ul, ol) { margin: 6px 0; padding-left: 20px; }
+      markdown ::ng-deep a { color: var(--info); }
+      markdown ::ng-deep blockquote {
+        margin: 8px 0;
+        padding: 4px 12px;
+        border-left: 3px solid var(--accent-color);
+      }
+      markdown ::ng-deep code {
+        padding: 1px 4px;
+        border-radius: var(--radius-tag);
+        background: var(--surface-0);
+        font-family: 'JetBrains Mono', monospace;
+        font-size: 0.9em;
+      }
+      markdown ::ng-deep pre {
+        margin: 8px 0;
+        padding: 10px 12px;
+        overflow-x: auto;
+        border-radius: var(--radius-control);
+        background: var(--surface-0);
+      }
+      markdown ::ng-deep pre code { padding: 0; }
+      markdown ::ng-deep table {
+        display: block;
+        width: max-content;
+        max-width: 100%;
+        margin: 8px 0;
+        overflow-x: auto;
+        border-collapse: collapse;
+      }
+      markdown ::ng-deep :is(th, td) {
+        padding: 5px 10px;
+        border-bottom: 1px solid var(--border-color);
+        text-align: left;
+        overflow-wrap: break-word;
       }
 
       .delivery-section {
@@ -863,7 +974,9 @@ export class JobReviewComponent {
   private readonly transloco = inject(TranslocoService);
   private readonly router = inject(Router);
   private readonly destroyRef = inject(DestroyRef);
+  private readonly fileDownload = inject(WorkspaceFileDownloadService);
 
+  readonly filePath = deliverableFilePath;
   readonly currentJobId = this.data.currentJobId;
   readonly job = signal<Job | null>(null);
   /** The caller's role in each of their projects, for `canChange`. */
@@ -1045,6 +1158,12 @@ export class JobReviewComponent {
     });
   }
 
+  /** Save one of the job's files: a deliverable, or a file its text links to. */
+  downloadFile(path: string): void {
+    const jobId = this.job()?.id;
+    if (jobId) void this.fileDownload.downloadFromJob(jobId, deliverableFilePath(path) ?? path);
+  }
+
   openExternal(url: string): void {
     const safeUrl = safeHttpUrl(url);
     if (safeUrl) window.open(safeUrl, '_blank', 'noopener');
@@ -1127,23 +1246,7 @@ export class JobReviewComponent {
       }
 
       if (result.status === 'available' || result.status === 'expired' || result.status === 'failed') {
-        this.api.startIdeSession(jobId).subscribe((startResult) => {
-          if (!startResult) {
-            this.resultMessage.set('Failed to start IDE session');
-            this.resultIsError.set(true);
-            this.ideLoading.set(false);
-            return;
-          }
-          if (startResult.status === 'unavailable' || startResult.status === 'failed') {
-            this.resultMessage.set(
-              startResult.error || 'Failed to start IDE session',
-            );
-            this.resultIsError.set(true);
-            this.ideLoading.set(false);
-            return;
-          }
-          this.pollIdeSession(jobId);
-        });
+        this.startIde(jobId);
         return;
       }
 
@@ -1159,6 +1262,26 @@ export class JobReviewComponent {
         this.resultIsError.set(true);
       }
       this.ideLoading.set(false);
+    });
+  }
+
+  private startIde(jobId: string, again = false): void {
+    this.api.startIdeSession(jobId).subscribe((startResult) => {
+      if (!startResult) {
+        this.resultMessage.set('Failed to start IDE session');
+        this.resultIsError.set(true);
+        this.ideLoading.set(false);
+        return;
+      }
+      if (startResult.status === 'unavailable' || startResult.status === 'failed') {
+        this.resultMessage.set(
+          startResult.error || 'Failed to start IDE session',
+        );
+        this.resultIsError.set(true);
+        this.ideLoading.set(false);
+        return;
+      }
+      this.pollIdeSession(jobId, again);
     });
   }
 
@@ -1231,11 +1354,11 @@ export class JobReviewComponent {
     });
   }
 
-  private pollIdeSession(jobId: string): void {
+  private pollIdeSession(jobId: string, startedAgain = false): void {
     if (this.idePollingInterval) clearInterval(this.idePollingInterval);
     this.idePollAttempts = 0;
 
-    this.idePollingInterval = setInterval(() => {
+    const interval = setInterval(() => {
       this.idePollAttempts += 1;
       if (this.idePollAttempts > this.maxIdePollAttempts) {
         if (this.idePollingInterval) clearInterval(this.idePollingInterval);
@@ -1247,7 +1370,8 @@ export class JobReviewComponent {
       }
 
       this.api.getIdeSession(jobId).subscribe((result) => {
-        if (!result) return;
+        // An answer that outlived its poll must not start or open anything.
+        if (!result || this.idePollingInterval !== interval) return;
 
         if (result.status === 'active' || result.status === 'idle') {
           if (this.idePollingInterval) clearInterval(this.idePollingInterval);
@@ -1265,9 +1389,23 @@ export class JobReviewComponent {
             result.error || 'Failed to prepare IDE session',
           );
           this.resultIsError.set(true);
+        } else if (result.status === 'available' && result.snapshot_type === 'workspace') {
+          // The job's own workspace fell asleep after the click: nothing is
+          // being prepared any more. Start it once more, never in a loop. Any
+          // other `available` is an IDE Pod that does not exist yet.
+          clearInterval(interval);
+          this.idePollingInterval = null;
+          if (!startedAgain) {
+            this.startIde(jobId, true);
+            return;
+          }
+          this.ideLoading.set(false);
+          this.resultMessage.set(this.transloco.translate('jobs.lifecycle.wakeTimedOut'));
+          this.resultIsError.set(true);
         }
       });
     }, 3000);
+    this.idePollingInterval = interval;
   }
 
   confirmApprove(): void {

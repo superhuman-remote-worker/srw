@@ -218,6 +218,21 @@ describe("AgentSettingsComponent — merging the groups' overrides", () => {
     expect(advanced).toEqual({llm: {temperature: 0.2}, interactive: {idle_timeout_minutes: 30}});
   });
 
+  it("clears the template's own values a model change replaced, in the Expert part only", () => {
+    const host = stubbed({modelGroup: {llm: {model: 'm2'}}});
+    Object.assign(host.modelGroup!, {inferenceReset: {cleared: () => ({llm: {temperature: null}})}});
+    expect(host.getExpertOverrides()).toEqual({llm: {model: 'm2', temperature: null}});
+    expect(host.getOverrides()).toEqual({llm: {model: 'm2'}});
+  });
+
+  it("a new template's config pins no inference value: the form inherits it", () => {
+    const {host} = mount({});
+    const prefill = vi.fn();
+    (host as unknown as Record<string, unknown>)['advancedAccordion'] = {prefillFromConfig: prefill};
+    host.prefillFromConfig({llm: {temperature: 0, reasoning_level: 'high'}});
+    expect(prefill).toHaveBeenCalledExactlyOnceWith({});
+  });
+
   it('puts the idle timeout beside the task groups in the task overrides', () => {
     const host = stubbed({
       executionGroup: {autonomy: 'full', interactive: {narration: 'on'}},

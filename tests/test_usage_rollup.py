@@ -189,6 +189,17 @@ _SEED = [
         "0.003",
         "s4",
     ),
+    (
+        datetime(2026, 2, 10, 12, tzinfo=UTC),
+        UA,
+        PP,
+        "llm",
+        "model-z",
+        20,
+        "cache-write-prompt-token",
+        "0.003",
+        "s4-write",
+    ),
     # Existing pre-v2 point-event categories must survive the compatibility
     # filter when typed infrastructure classes begin sharing the ledger.
     (
@@ -582,6 +593,8 @@ class TestServingEquivalence:
             (x["day"], x["key"], round(x["tokens"], 6), x["events"]) for x in raw
         )
         assert norm_r == norm_raw
+        # prompt + cache write
+        assert ("2026-02-10", "model-z", 50.0, 2) in norm_r
 
     async def test_usage_self_scope_matches_raw(self, db):
         await _seed(db)

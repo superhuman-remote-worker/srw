@@ -36,6 +36,12 @@ tools:
     - get_canvas
     - set_canvas
     - clear_canvas
+  # The agent's own list of steps, shown above the message box. `false` or an
+  # empty list in an expert, project or session switches it off.
+  tasks:
+    - task_add
+    - task_complete
+    - task_list
   # Catalogue-authoring WRITES (expert/skill/automation bundle get+set). Declared
   # here so `session_tool_group_enablement` sees an explicit [] rather than an
   # absent key, which it reads as enabled. Turning it on also needs the

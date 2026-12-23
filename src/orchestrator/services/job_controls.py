@@ -28,9 +28,19 @@ from orchestrator.schemas.job_controls import (
     SudoRuleCreateRequest,
     WorkspaceRecoveryRetryRequest,
 )
-from orchestrator.schemas.workspaces import VMCreateRequest
+from orchestrator.database.unsaved_workspace import (
+    unsaved_workspace_record,
+)
+from orchestrator.database.workspace_start_retry import (
+    RETIRABLE_STARTUP_ATTENTION_REASONS,
+)
 from orchestrator.services import connector_credential_leases
 from orchestrator.services.grant_enforcement import GrantDenied
+from orchestrator.services.completion_control import COMPLETION_FINALIZING_DETAIL
+from orchestrator.services.job_end_cleanup import (
+    refuse_during_workspace_cleanup,
+    workspace_cleanup_in_progress,
+)
 from orchestrator.services.job_end_teardown import start_job_end_teardown
 from orchestrator.services.job_projection import (
     public_live_vm_status,
@@ -41,6 +51,7 @@ from orchestrator.services.job_workspace_restore_record import (
     arm_git_rebuild_notice,
     reset_restore_hold,
 )
+from orchestrator.services.job_workspace_runtime import job_needs_vm
 from orchestrator.services.job_workspace_wake import (
     QUEUED_BEHIND_THE_WAKE_FEEDBACK_REASON,
     WORKSPACE_ASLEEP_MESSAGE,
@@ -50,6 +61,10 @@ from orchestrator.services.job_workspace_wake import (
 from orchestrator.services.manifest_runtime_ownership import (
     require_srw_runtime,
     uses_srw_runtime,
+)
+from orchestrator.services.stored_config_check import (
+    StoredConfigUnusable,
+    stored_config_check,
 )
 from shared.operator_pause_hold import (
     OPERATOR_PAUSE_HOLD_CONTEXT_KEY,
@@ -62,15 +77,23 @@ from shared.worker_execution_hold import (
     worker_execution_held,
     worker_execution_held_sql,
 )
+from shared.phase_boundary_approval import (
+    PHASE_APPROVAL_KEY,
+    phase_approval_context,
+    phase_approval_drop_sql,
+)
 from shared.pinned_job_delivery import stamp_pinned_resume_input_ids
 from shared.container_recovery import CONTAINER_CREATING_STATUSES
+from orchestrator.services.unsaved_workspace import discard_unsaved_workspace
+from orchestrator.services.workspace_start_retry import (
+    retire_unstarted_job_workspace,
+)
 from orchestrator.services.vm_workspace_recovery_store import (
     acquire_vm_cleanup_permit,
     vm_cleanup_kwargs,
     completed_cleanup_outcome,
     complete_vm_cleanup_permit,
 )
-from shared.runtime.core.tool_policy import ToolPolicyError
 from shared.workspace_contract import resolve_workspace_contract
 
 
@@ -143,14 +166,6 @@ class _WorkspaceWakeQueue:
     queued: bool
     message: str
 
-
-#: Startup attention reasons a Resume may retire and recreate (owner decision
-#: D-B, 2026-11-08): the frozen window ran out, which a new Pod can fix. The
-#: deterministic reasons (invalid image or configuration, an exited process)
-#: would fail the same way again.
-RETIRABLE_STARTUP_ATTENTION_REASONS = frozenset(
-    {"ssh_deadline", "readiness_deadline", "pull_deadline"}
-)
 
 #: Check violations the workspace authority trigger raises when a write races
 #: a runtime change. A request that loses that race gets a 409, never the
@@ -255,44 +270,6 @@ class JobControlOperations:
 
     dependencies: JobControlDependencies
 
-    async def create_vm(
-        self, job: Mapping[str, Any], body: VMCreateRequest
-    ) -> dict[str, Any]:
-        """Provision a VM after the router has authorized job access."""
-
-        if worker_execution_held(job.get("context")):
-            raise HTTPException(status_code=409, detail=WORKER_EXECUTION_HOLD_MESSAGE)
-        assigned_backend = resolve_workspace_contract(job).assigned_backend
-        if assigned_backend != "vm":
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "code": "workspace_backend_conflict",
-                    "message": "Job is not assigned to the VM workspace tier",
-                    "assigned_backend": assigned_backend,
-                },
-            )
-        if not self.dependencies.vm_provisioner.is_available:
-            raise HTTPException(
-                status_code=503,
-                detail="VM provisioning not available (no NATS or K8s)",
-            )
-        success = await self.dependencies.vm_provisioner.create_vm(
-            job_id=body.job_id,
-            agent_config=body.agent_config,
-            vm_image=body.vm_image,
-            cpu_cores=body.cpu_cores,
-            memory=body.memory,
-            description=body.description,
-        )
-        if not success:
-            raise HTTPException(status_code=500, detail="Failed to create VM")
-        return {
-            "status": "provisioning",
-            "job_id": body.job_id,
-            "mode": self.dependencies.vm_provisioner.mode,
-        }
-
     async def list_vms(self) -> list[dict[str, Any]]:
         """Read VM projections after the router has enforced fleet admin."""
 
@@ -329,8 +306,7 @@ class JobControlOperations:
         host-key pin, pod and VM identities — from exactly that audience.
         """
 
-        context = job.get("context") or {}
-        vm_context = context.get("vm") if isinstance(context, dict) else None
+        vm_context = self.dependencies.get_vm_context(job)
         if not vm_context:
             raise HTTPException(
                 status_code=404,
@@ -932,6 +908,17 @@ class JobControlOperations:
                         detail="Approval window has expired — re-run the job to raise "
                         "a new request",
                     )
+                if approve and upgrade:
+                    # The one refusal of the upgrade below that no retry can
+                    # change. Asked before the row is decided, so the request
+                    # stays open and can still be denied.
+                    from orchestrator.services.workspace_defaults_resolution import (
+                        check_vm_upgrade_network,
+                    )
+
+                    await check_vm_upgrade_network(
+                        self.dependencies.store, role="worker", work_id=job_id
+                    )
                 if self.dependencies.completion_commands_enabled():
                     job = await self.dependencies.store.get_job(job_id)
                     if not job:
@@ -1224,8 +1211,6 @@ class JobControlOperations:
     async def _retire_unstarted_workspace(self, job_id: str, runtime: str) -> None:
         """Retire exactly the runtime whose startup ran out; keep its PVC."""
 
-        from orchestrator.services.workspace_lifecycle import WorkspaceOwner
-
         provisioner = self.dependencies.container_provisioner
         if provisioner is None:
             raise HTTPException(
@@ -1235,15 +1220,9 @@ class JobControlOperations:
                     "message": "This deployment cannot replace the workspace.",
                 },
             )
-        owner = WorkspaceOwner.job(job_id)
-        intent = await provisioner.prepare_workspace_cleanup_intent(
-            owner,
-            expected_runtime_incarnation=runtime,
-            target_disposition="deleted",
-            reclaim_shared_resources=False,
-            admission_source="explicit",
-        )
-        if not isinstance(intent, dict):
+        if not await retire_unstarted_job_workspace(
+            provisioner, job_id, runtime, log=self.dependencies.logger
+        ):
             raise HTTPException(
                 status_code=409,
                 detail={
@@ -1254,26 +1233,33 @@ class JobControlOperations:
                     ),
                 },
             )
-        try:
-            async with asyncio.timeout(20):
-                await provisioner.reconcile_workspace_cleanup_intent(
-                    owner,
-                    expected_runtime_incarnation=runtime,
-                    intent_generation=int(intent["intent_generation"]),
-                )
-        except TimeoutError:
-            # The committed intent is finished by the cleanup sweep.
-            self.dependencies.logger.info(
-                "Retirement of job %s runtime %s continues in the background",
-                job_id,
-                runtime,
+
+    @staticmethod
+    def _refuse_during_stateless_cleanup(
+        job: Mapping[str, Any], context: Mapping[str, Any]
+    ) -> None:
+        """409 while a stateless job's Cancel or Delete is not finished."""
+
+        cancelling = context.get("_stateless_cancel_cleanup_pending") is True
+        if context.get("_stateless_delete_pending") is True or (
+            cancelling and job_needs_vm(dict(job))
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="Job lifecycle cleanup is already in progress",
             )
-        except Exception:
-            self.dependencies.logger.exception(
-                "Retirement of job %s runtime %s will be retried by the sweep",
-                job_id,
-                runtime,
-            )
+        if cancelling:
+            raise workspace_cleanup_in_progress()
+
+    async def _refuse_during_workspace_cleanup(
+        self, job_id: str, job: Mapping[str, Any]
+    ) -> None:
+        await refuse_during_workspace_cleanup(
+            self.dependencies.store,
+            job_id,
+            job,
+            teardown=self.dependencies.archive_and_cleanup_workspace,
+        )
 
     async def _resume_job_internal(
         self,
@@ -1403,62 +1389,76 @@ class JobControlOperations:
                     project_id=project_id,
                 )
                 trip_ack_actor = actor.audit_payload()
-        await self.dependencies.completion_control.guard(job_id, source="public_resume")
+        try:
+            await self.dependencies.completion_control.guard(
+                job_id, source="public_resume"
+            )
+        except HTTPException as finalizing:
+            # The report of the last run also cleans up its workspace. Say so
+            # while that is what the person waits for; a parked report (an
+            # administrator has to act) keeps its own answer.
+            if (
+                finalizing.detail == COMPLETION_FINALIZING_DETAIL
+                and job["status"] in ("failed", "cancelled")
+                and unsaved_workspace_record(job.get("context")) is None
+            ):
+                await self._refuse_during_workspace_cleanup(job_id, job)
+            raise
 
         # Resume PEP (decision 9, B3): re-check the runner's CURRENT grants against the
         # job's stored config before replaying it. Placed before the resume try so a 403
-        # is not downgraded by the broad handler below (fail closed on denial). The line
-        # that matters is "the stored configuration is unusable" vs "we could not reach
-        # storage" — NOT "known exception type" vs "unknown": a TRANSIENT failure (a DB
-        # blip reading the expert/grant rows) still proceeds, because the dispatch-time
-        # check already passed minutes ago and tolerating a hiccup is cheaper than
-        # refusing a resume over it; a PERMANENTLY UNUSABLE stored config fails closed
-        # instead, because the same row raises the same way on every future resume of
-        # this job, so nothing is "standing in" for a check that can never run. See the
-        # except clause below for exactly which exceptions land in which bucket.
+        # is not downgraded by the broad handler below (fail closed on denial). What a
+        # failure of the check itself means is stored_config_check's answer, the same as
+        # at dispatch: an outage still proceeds here, because the dispatcher checks again
+        # before anything runs; an unusable stored config is refused.
         if await self.dependencies.user_experts_enabled():
             try:
-                _rcap: dict = {"merged_fragment": canonical_policy}
-                if canonical_policy is None:
-                    _rco = job.get("config_override")
-                    if isinstance(_rco, str):
-                        _rco = json.loads(_rco)
-                    _rbase = self.dependencies.canonical_config_name(
-                        job.get("config_name") or "worker_base"
-                    )
-                    _rexpert_row = (
-                        await self.dependencies.store.get_expert_by_id(
-                            str(job["expert_id"])
+                with stored_config_check():
+                    _rcap: dict = {"merged_fragment": canonical_policy}
+                    if canonical_policy is None:
+                        _rco = job.get("config_override")
+                        if isinstance(_rco, str):
+                            _rco = json.loads(_rco)
+                        _rbase = self.dependencies.canonical_config_name(
+                            job.get("config_name") or "worker_base"
                         )
-                        if job.get("expert_id")
-                        else None
-                    )
-                    self.dependencies.resolve_config(
-                        base_config_name=_rbase,
-                        base_defaults=await self.dependencies.resolve_default_models(
-                            job.get("user_id")
-                        ),
-                        expert_row=_rexpert_row,
-                        request_override=_rco,
-                        expert_type="worker",
-                        capture=_rcap,
-                        db_refs=await self.dependencies.prefetch_roster_refs(
+                        _rexpert_row = (
+                            await self.dependencies.store.get_expert_by_id(
+                                str(job["expert_id"])
+                            )
+                            if job.get("expert_id")
+                            else None
+                        )
+                        self.dependencies.resolve_config(
+                            base_config_name=_rbase,
+                            base_defaults=await self.dependencies.resolve_default_models(
+                                job.get("user_id")
+                            ),
                             expert_row=_rexpert_row,
-                            overrides=(_rco,),
-                            user_id=str(job["user_id"]) if job.get("user_id") else None,
-                            project_ids=[str(job["project_id"])]
-                            if job.get("project_id")
-                            else [],
-                        ),
+                            request_override=_rco,
+                            expert_type="worker",
+                            capture=_rcap,
+                            db_refs=await self.dependencies.prefetch_roster_refs(
+                                expert_row=_rexpert_row,
+                                overrides=(_rco,),
+                                user_id=str(job["user_id"])
+                                if job.get("user_id")
+                                else None,
+                                project_ids=[str(job["project_id"])]
+                                if job.get("project_id")
+                                else [],
+                            ),
+                        )
+                    await self.dependencies.enforce_dispatch_grants(
+                        _rcap["merged_fragment"],
+                        runner_user_id=str(job["user_id"])
+                        if job.get("user_id")
+                        else None,
+                        project_ids=[str(job["project_id"])]
+                        if job.get("project_id")
+                        else [],
+                        runner_kind=str(job.get("runner_kind") or "user"),
                     )
-                await self.dependencies.enforce_dispatch_grants(
-                    _rcap["merged_fragment"],
-                    runner_user_id=str(job["user_id"]) if job.get("user_id") else None,
-                    project_ids=[str(job["project_id"])]
-                    if job.get("project_id")
-                    else [],
-                    runner_kind=str(job.get("runner_kind") or "user"),
-                )
             except GrantDenied as gd:
                 self.dependencies.logger.warning(
                     "Resume denied for job %s: %s", job_id, gd
@@ -1467,55 +1467,17 @@ class JobControlOperations:
                     status_code=403,
                     detail=self.dependencies.grant_violations_detail(gd.violations),
                 )
-            except (ToolPolicyError, ValueError, FileNotFoundError) as exc:
-                # The STORED CONFIGURATION IS UNUSABLE — a different failure class
-                # from "we could not reach storage" below, not a different set of
-                # exception types to keep in sync by hand as resolve_config grows
-                # new callees. Concretely, today, this bucket is: a malformed
-                # `tools` policy (ToolPolicyError); a stored config_override /
-                # expert-row config or prompts blob that is a string but not
-                # valid JSON (json.JSONDecodeError, a ValueError subclass); a
-                # merged config missing a field load_agent_config_from_dict
-                # requires (ValueError); or an unresolvable config file / $extends
-                # target (FileNotFoundError, raised deliberately by
-                # load_and_merge_config, not from a flaky mount). Every one of
-                # these raises identically on every future resume of this job —
-                # tolerating it would be a latch, not a flakiness allowance,
-                # because the check never ran at all. Fail closed. This is not a
-                # grants denial (403) — the caller's grants were never consulted —
-                # so say plainly that the stored config could not be resolved.
-                #
-                # Bare `ValueError` is deliberately broad and has ONE known
-                # overlap: `_enforce_dispatch_grants` reaches
-                # `list_grants_for_scopes`, which `json.loads` the
-                # `capability_grants.value_json` column — so a corrupted GLOBAL
-                # grant row would 409 every resume in that scope while blaming
-                # this job's own config. Accepted, not overlooked: the column is
-                # `jsonb NOT NULL` written only via `json.dumps(...)::jsonb`, so
-                # Postgres validates syntax on every write and reaching it needs
-                # DB-level corruption rather than any application path.
-                # If you ADD a call to this try block, check it cannot raise
-                # ValueError for a TRANSIENT reason — that would silently convert
-                # a tolerated blip into a refused resume. Scoping this handler to
-                # the config work alone (a second try around the grant check) is
-                # the structural fix if that ever becomes a real risk.
+            except StoredConfigUnusable as unusable:
+                # Not a grants denial (403): the caller's grants were never
+                # consulted, so the answer names the stored configuration.
                 self.dependencies.logger.warning(
-                    "Resume PEP: stored config for job %s cannot be resolved (%s); "
-                    "failing closed — the grant check could not run.",
-                    job_id,
-                    exc,
+                    "Resume refused for job %s: %s", job_id, unusable
                 )
-                raise HTTPException(
-                    status_code=409,
-                    detail=(
-                        "This job's stored configuration cannot be resolved, so "
-                        "its capability grants could not be re-checked: " + str(exc)
-                    ),
-                )
+                raise HTTPException(status_code=409, detail=str(unusable)) from unusable
             except Exception:
                 self.dependencies.logger.exception(
-                    "Resume PEP: grant re-check failed for job %s; proceeding "
-                    "(dispatch-time check stands)",
+                    "Resume PEP: grant re-check of job %s did not finish; "
+                    "proceeding (the dispatcher checks again)",
                     job_id,
                 )
 
@@ -1526,18 +1488,10 @@ class JobControlOperations:
                     resume_context = json.loads(resume_context)
                 except (TypeError, ValueError):
                     resume_context = {}
-            if (
-                job.get("execution_lane") == "stateless"
-                and isinstance(resume_context, dict)
-                and (
-                    resume_context.get("_stateless_delete_pending") is True
-                    or resume_context.get("_stateless_cancel_cleanup_pending") is True
-                )
+            if job.get("execution_lane") == "stateless" and isinstance(
+                resume_context, dict
             ):
-                raise HTTPException(
-                    status_code=409,
-                    detail="Job lifecycle cleanup is already in progress",
-                )
+                self._refuse_during_stateless_cleanup(job, resume_context)
 
             # Allow resuming jobs in any status except completed
             # This handles cancelled jobs (user wants to retry) and cases where
@@ -1547,6 +1501,29 @@ class JobControlOperations:
                     status_code=400,
                     detail=f"Job cannot be resumed (status: {job['status']}).",
                 )
+            unsaved = unsaved_workspace_record(resume_context)
+            if unsaved is not None and (
+                unsaved.get("let_go") is True
+                or (request is not None and request.discard_unsaved_files)
+            ):
+                # The person gave the files up, or they are saved. The kept
+                # workspace has to be gone first: the job must never have two,
+                # and the clean-up deletes one of a finished job only.
+                if not await discard_unsaved_workspace(
+                    self.dependencies.container_provisioner,
+                    self.dependencies.store,
+                    job_id,
+                    str(unsaved["runtime_incarnation"]),
+                ):
+                    raise HTTPException(409, "Workspace cleanup is still pending")
+                refreshed = await self.dependencies.store.get_job(job_id)
+                if refreshed is None or refreshed["status"] != job["status"]:
+                    raise HTTPException(
+                        409, "Job changed while it was being queued for resume"
+                    )
+                job = {**job, **refreshed}
+                resume_context = _job_context(job)
+            await self._refuse_during_workspace_cleanup(job_id, job)
 
             # Honest [FEEDBACK_RESUME] banner cause for this explicit resume
             # path, derived from the status the job is actually leaving. A
@@ -1664,7 +1641,9 @@ class JobControlOperations:
 
             def _resume_context_merge() -> dict[str, Any] | None:
                 """The feedback this Resume queues, stashed in context so it
-                survives until a real agent picks it up."""
+                survives until a real agent picks it up. Without feedback it
+                approves the phase boundary the job stopped at, if any, as on
+                the stateless lane."""
                 feedback = request.feedback if request else None
                 context_merge = (
                     {
@@ -1675,6 +1654,8 @@ class JobControlOperations:
                     else None
                 )
                 if job.get("execution_lane") == "pinned":
+                    if not feedback:
+                        context_merge = phase_approval_context(job.get("freeze_data"))
                     context_merge = stamp_pinned_resume_input_ids(context_merge)
                 return context_merge
 
@@ -1706,17 +1687,9 @@ class JobControlOperations:
                         refreshed
                         and refreshed.get("execution_lane") == "stateless"
                         and isinstance(refreshed_context, dict)
-                        and (
-                            refreshed_context.get("_stateless_delete_pending") is True
-                            or refreshed_context.get(
-                                "_stateless_cancel_cleanup_pending"
-                            )
-                            is True
-                        )
                     ):
-                        raise HTTPException(
-                            status_code=409,
-                            detail="Job lifecycle cleanup is already in progress",
+                        self._refuse_during_stateless_cleanup(
+                            refreshed, refreshed_context
                         )
                     if operator_pause_lift_already_consumed(
                         refreshed, operator_pause_lift, feedback=feedback
@@ -1916,19 +1889,11 @@ class JobControlOperations:
                     await idle_store.schema_available()
                     and await idle_store.get_open_for_owner(job_id) is not None
                 ):
+                    context_merge = _resume_context_merge()
                     wake = await idle_store.request_wake(
                         job_id,
                         execution_requested=True,
-                        **(
-                            {
-                                "context_merge": {
-                                    "queued_feedback": request.feedback,
-                                    "queued_feedback_reason": feedback_reason,
-                                }
-                            }
-                            if request and request.feedback
-                            else {}
-                        ),
+                        **({"context_merge": context_merge} if context_merge else {}),
                     )
                     if wake is None:
                         raise HTTPException(
@@ -2166,7 +2131,11 @@ class JobControlOperations:
                 job_context["queued_feedback"] = request.feedback
                 job_context["queued_feedback_reason"] = feedback_reason
                 job_context["queued_feedback_delivery_id"] = feedback_delivery_id
+                job_context.pop(PHASE_APPROVAL_KEY, None)
                 job = {**job, "context": job_context}
+            elif phase_approval := phase_approval_context(job.get("freeze_data")):
+                await self.dependencies.store.merge_job_context(job_id, phase_approval)
+                job = {**job, "context": {**job_context, **phase_approval}}
 
             # Restore S3 environment snapshot into the VM before resuming.
             # This gives true "pick up where you left off" (environment + state).
@@ -2461,6 +2430,12 @@ class JobControlOperations:
                 local_frozen = (
                     self.dependencies.workspace.base_path / "output" / "job_frozen.json"
                 )
+                # The stateless lane has its own mark (``worker_resume_id``).
+                phase_approval = (
+                    phase_approval_context(frozen_data)
+                    if job.get("execution_lane") != "stateless"
+                    else None
+                )
                 if (
                     freeze_type == "phase_boundary"
                     and job.get("execution_lane") == "pinned"
@@ -2524,7 +2499,7 @@ class JobControlOperations:
                     job_id,
                     job,
                     resume_control=False,
-                    context_merge=None,
+                    context_merge=phase_approval,
                     expected_status=str(job["status"]),
                     control_claim=control_claim,
                 )
@@ -2617,6 +2592,7 @@ class JobControlOperations:
                     # that now-stale in-process agent.
                     queued = await self.dependencies.store.queue_job_for_resume(
                         job_id,
+                        phase_approval,
                         expected_status=str(job["status"]),
                         **self.dependencies.completion_control.resume_guard_kwargs(
                             control_claim=control_claim
@@ -2630,10 +2606,19 @@ class JobControlOperations:
                     control_claim_finished = True
                     self.dependencies.trigger_dispatch()
                 else:
+                    # Pinned agent is still parked in-process and resumes directly.
+                    resumed = (
+                        await self.dependencies.store.resume_pinned_job_in_process(
+                            job_id, phase_approval, expected_status=str(job["status"])
+                        )
+                    )
+                    if not resumed:
+                        raise HTTPException(
+                            status_code=409,
+                            detail="Job changed while approval was resuming it",
+                        )
                     if local_frozen.exists():
                         local_frozen.unlink()
-                    # Pinned agent is still parked in-process and resumes directly.
-                    await self.dependencies.store.resume_pinned_job_in_process(job_id)
                 if (
                     wake_queue is not None
                     or job.get("execution_lane") == "stateless"
@@ -2823,33 +2808,7 @@ class JobControlOperations:
                             )
                 stateless_approval_committed = True
 
-            # 4. Write job_completion.json and remove job_frozen.json
-            wrote_to_gitea = False
-            if self.dependencies.forge.is_initialized:
-                wrote_completion = await self.dependencies.forge.create_or_update_file(
-                    repo_name,
-                    "output/job_completion.json",
-                    completion_json,
-                    "Approve job: write job_completion.json",
-                )
-                if wrote_completion:
-                    await self.dependencies.forge.delete_file(
-                        repo_name,
-                        "output/job_frozen.json",
-                        "Approve job: remove job_frozen.json",
-                    )
-                    wrote_to_gitea = True
-
-            # Also write to local workspace if it exists
-            local_output = self.dependencies.workspace.base_path / "output"
-            if local_output.exists():
-                completion_path = local_output / "job_completion.json"
-                completion_path.write_text(completion_json)
-                frozen_path = local_output / "job_frozen.json"
-                if frozen_path.exists():
-                    frozen_path.unlink()
-
-            # 5. Update DB: status → completed, clear freeze_data, set completed_at
+            # 4. Update DB: status → completed, clear freeze_data, set completed_at
             if control_claim is not None:
                 from orchestrator.services.completion_control import (
                     CompletionControlClaimConflict,
@@ -2890,6 +2849,43 @@ class JobControlOperations:
                         "updated_at = CURRENT_TIMESTAMP WHERE id = $1::uuid",
                         job_id,
                     )
+
+            # 5. Write job_completion.json and remove job_frozen.json. Only now:
+            # a refused update must leave the frozen evidence of a job that is
+            # still in review, and a failed write cannot undo the approval.
+            wrote_to_gitea = False
+            try:
+                if self.dependencies.forge.is_initialized:
+                    wrote_completion = (
+                        await self.dependencies.forge.create_or_update_file(
+                            repo_name,
+                            "output/job_completion.json",
+                            completion_json,
+                            "Approve job: write job_completion.json",
+                        )
+                    )
+                    if wrote_completion:
+                        await self.dependencies.forge.delete_file(
+                            repo_name,
+                            "output/job_frozen.json",
+                            "Approve job: remove job_frozen.json",
+                        )
+                        wrote_to_gitea = True
+
+                # Also write to local workspace if it exists
+                local_output = self.dependencies.workspace.base_path / "output"
+                if local_output.exists():
+                    completion_path = local_output / "job_completion.json"
+                    completion_path.write_text(completion_json)
+                    frozen_path = local_output / "job_frozen.json"
+                    if frozen_path.exists():
+                        frozen_path.unlink()
+            except Exception:
+                self.dependencies.logger.warning(
+                    "Job %s: approved, but its completion file was not written",
+                    job_id,
+                    exc_info=True,
+                )
 
             self.dependencies.logger.info(
                 f"Job {job_id} approved (gitea={wrote_to_gitea})"
@@ -2988,6 +2984,15 @@ class JobControlOperations:
         except HTTPException:
             raise
         except Exception as e:
+            if getattr(e, "sqlstate", None) == "40001" and str(e) in {
+                "Workspace mutation is still in progress",
+                "IDE mutation is still in progress",
+            }:
+                # The update rolled back while a write to the workspace still
+                # owns its guard: nothing was approved, as for cancel.
+                raise HTTPException(
+                    status_code=409, detail=str(e), headers={"Retry-After": "1"}
+                ) from e
             self.dependencies.logger.exception(f"Failed to approve job {job_id}: {e}")
             raise HTTPException(status_code=500, detail=str(e)) from e
         finally:
@@ -3521,6 +3526,7 @@ class JobControlOperations:
             if local_frozen.exists():
                 local_frozen.unlink()
         else:
+            drop_approval = phase_approval_drop_sql(resume_context)
             try:
                 async with self.dependencies.store.acquire() as conn:
                     if self.dependencies.completion_commands_enabled():
@@ -3560,7 +3566,8 @@ class JobControlOperations:
                                 args += (str(control_claim.claim_id),)
                             updated = await conn.execute(
                                 "UPDATE jobs SET context = "
-                                f"(COALESCE(context, '{{}}'::jsonb){control_drop}) "
+                                "(COALESCE(context, '{}'::jsonb)"
+                                f"{drop_approval}{control_drop}) "
                                 "|| $1::jsonb, status = 'paused', freeze_data = NULL, "
                                 "assigned_agent_id = NULL, updated_at = CURRENT_TIMESTAMP "
                                 "WHERE id = $2::uuid AND status::text = $3::text"
@@ -3577,7 +3584,8 @@ class JobControlOperations:
                                 )
                     else:
                         await conn.execute(
-                            "UPDATE jobs SET context = COALESCE(context, '{}'::jsonb) || $1::jsonb, "
+                            "UPDATE jobs SET context = COALESCE(context, '{}'::jsonb)"
+                            f"{drop_approval} || $1::jsonb, "
                             "status = 'paused', freeze_data = NULL, "
                             "assigned_agent_id = NULL, updated_at = CURRENT_TIMESTAMP "
                             "WHERE id = $2::uuid",

@@ -17,6 +17,7 @@ from orchestrator.services import (
     managed_repository_process_retirement,
     refused_workspace_credentials,
 )
+from orchestrator.services.container_provisioner import WorkspaceRuntimeAuthorityError
 from orchestrator.services.grant_enforcement import GrantDenied
 from orchestrator.services.job_control_delivery import (
     JobDeliveryDependencies,
@@ -37,6 +38,7 @@ from orchestrator.services.job_mutation_controls import (
     JobControlOperations,
 )
 from shared.pinned_session_identity import PinnedJobRecipient
+from shared.runtime.core.tool_policy import ToolPolicyError
 
 
 class _AsyncContext:
@@ -352,6 +354,22 @@ async def test_delete_still_answers_503_when_the_teardown_never_settles():
     store.delete_job.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+async def test_delete_says_why_the_workspace_cannot_be_retired():
+    store = _delete_store(_job_row("pending_review", "ready"))
+    reason = f"workspace volume claim pvc-ws-{_JOB_ID[:12]} is being deleted"
+    cleanup = AsyncMock(side_effect=WorkspaceRuntimeAuthorityError(reason))
+    operations = _controls(store, archive_and_cleanup_workspace=cleanup)
+
+    with pytest.raises(HTTPException) as raised:
+        await operations.delete(_JOB_ID, caller=_OWNER, job=_DELETE_JOB)
+
+    assert raised.value.status_code == 503
+    assert (
+        raised.value.detail == f"Workspace authority retirement is incomplete: {reason}"
+    )
+
+
 def _repository_job(status):
     """A job with its own repository, as every Delete of a real job has."""
     return {
@@ -538,8 +556,9 @@ async def test_dependencies_built_without_the_history_step_delete_as_before():
 
 
 @pytest.mark.asyncio
-async def test_a_history_lock_timeout_is_a_503_not_a_500():
-    # The workspace lock is held elsewhere for longer than the step waits.
+async def test_a_history_timeout_is_a_503_not_a_500(caplog):
+    # The workspace lock is held elsewhere for longer than the step waits, or
+    # the lock's connection or a statement of the step timed out.
     store = _delete_store(_job_row("cancelled", "deleted"))
     store.job_workspace_delete_blocker = AsyncMock(return_value=None)
     repository = AsyncMock(return_value=True)
@@ -559,6 +578,10 @@ async def test_a_history_lock_timeout_is_a_503_not_a_500():
     store.job_workspace_delete_blocker.assert_not_awaited()
     repository.assert_not_awaited()
     store.delete_job.assert_not_awaited()
+    # The step does not know which wait ran out, so the log names them all.
+    (warning,) = [r.getMessage() for r in caplog.records if "history" in r.getMessage()]
+    assert "timed out" in warning
+    assert all(wait in warning for wait in ("lock", "connection", "statement"))
 
 
 @pytest.mark.asyncio
@@ -927,24 +950,31 @@ def _resume_refusal(case: str, *, commands_on: bool, monkeypatch):
             side_effect=LiteWorkspaceConfigError("no object store configured")
         )
         message = "no object store configured"
-    elif case == "grant_denied":
+    elif case in GRANT_CHECK_ERRORS:
+        error = GRANT_CHECK_ERRORS[case]
         values.update(
             user_experts_enabled=AsyncMock(return_value=True),
             gather_in_scope_skills=AsyncMock(return_value=[]),
             seed_registry_model_overrides=AsyncMock(return_value={}),
             resolve_default_models=AsyncMock(return_value={}),
             prefetch_roster_refs=AsyncMock(return_value={}),
-            enforce_dispatch_grants=AsyncMock(
-                side_effect=GrantDenied(["tools.shell not granted"])
-            ),
+            enforce_dispatch_grants=AsyncMock(side_effect=error),
         )
-        monkeypatch.setattr(
-            job_control_delivery_module,
-            "resolve_config",
-            lambda **kwargs: (kwargs["capture"].__setitem__("merged_fragment", {}))
-            or {"llm": {}},
-        )
-        message = "denied: tools.shell not granted"
+
+        def resolve(**kwargs):
+            if case == "stored_config_unusable":
+                raise ToolPolicyError("tools.shell: unsupported value True")
+            kwargs["capture"]["merged_fragment"] = {}
+            return {"llm": {}}
+
+        monkeypatch.setattr(job_control_delivery_module, "resolve_config", resolve)
+        message = {
+            "grant_denied": "denied: tools.shell not granted",
+            "stored_config_unusable": UNUSABLE_CONFIG
+            + "ToolPolicyError: tools.shell: unsupported value True",
+            "stored_config_unusable/grants": UNUSABLE_CONFIG
+            + "RuntimeError: unknown catalog type",
+        }.get(case)
     elif case == "model_unavailable":
         values["inject_dispatch_credentials"] = AsyncMock(
             side_effect=_unavailable_model()
@@ -1030,12 +1060,25 @@ def _resume_refusal(case: str, *, commands_on: bool, monkeypatch):
     return _delivery(**values), message
 
 
+UNUSABLE_CONFIG = (
+    "This job's stored configuration cannot be resolved or checked against its "
+    "capability grants, so the job cannot run: "
+)
+#: What the grant check answers in the cases that reach it.
+GRANT_CHECK_ERRORS = {
+    "grant_denied": GrantDenied(["tools.shell not granted"]),
+    "stored_config_unusable": None,
+    "stored_config_unusable/grants": RuntimeError("unknown catalog type"),
+    "grant_check_outage": ConnectionRefusedError("connection refused"),
+}
 #: Refusals the resume path writes with completion commands off.
 RESUME_REFUSALS = [
     "connector_unavailable",
     "lite_shell_connector",
     "lite_config",
     "grant_denied",
+    "stored_config_unusable",
+    "stored_config_unusable/grants",
     "model_unavailable",
 ]
 #: Definitive refusals the resume path routes only with completion commands
@@ -1124,7 +1167,9 @@ async def test_with_completion_commands_off_these_resume_refusals_stay_unwritten
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["workspace_waiting", "connector_bind_pending"])
+@pytest.mark.parametrize(
+    "case", ["workspace_waiting", "connector_bind_pending", "grant_check_outage"]
+)
 async def test_a_resume_that_must_wait_is_not_refused(case, monkeypatch):
     dependencies, _message = _resume_refusal(
         case, commands_on=True, monkeypatch=monkeypatch
@@ -1914,6 +1959,26 @@ async def test_a_writer_that_raises_never_fails_an_accepted_start(
     store.heartbeat.assert_awaited_once_with(
         agent_id="agent-1", status="working", current_job_id="job-1"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("commands_on", [True, False])
+async def test_a_failed_heartbeat_never_fails_an_accepted_start(
+    monkeypatch, commands_on
+):
+    from orchestrator.services import run_record_capture
+
+    record = AsyncMock(return_value=True)
+    monkeypatch.setattr(run_record_capture, "record_pinned_job_start", record)
+    store = _confirming_store()
+    store.heartbeat.side_effect = RuntimeError("database gone")
+
+    assert await dispatch_job_to_agent(
+        {"id": "job-1", "runtime_kind": "srw", "execution_lane": "pinned"},
+        {"id": "agent-1", "pod_ip": "10.0.0.1"},
+        dependencies=_recording_dispatch(store=store, commands_on=commands_on),
+    )
+    assert record.await_args.kwargs["ownership_confirmed"] is True
 
 
 @pytest.mark.asyncio

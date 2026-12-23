@@ -121,3 +121,4 @@ spec:
           memory: []
           git: []
           delegation: []
+          tasks: []

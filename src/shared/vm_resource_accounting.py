@@ -258,13 +258,15 @@ def account_inventory(snapshot, reservations, *, headroom):
                 if _exact_launcher(reservation, pod, vmis, vms):
                     continue
                 raise ResourceAdmissionError("legacy_occupancy_unclassified")
-            if (
+            if pod["namespace"] == snapshot["namespace"] and (
                 pod["reservation_id"] is not None
                 or pod["provision_generation"] is not None
             ):
                 # These are SRW-specific launcher markers. A missing VMI/VM
                 # owner link cannot turn marked occupancy into external-only
-                # node charge while logical budgets are enforced.
+                # node charge while logical budgets are enforced. In another
+                # namespace they mark another installation's launcher, whose
+                # budgets are its own: here it is external demand.
                 raise ResourceAdmissionError("legacy_occupancy_unclassified")
     pending = ZERO
     for pod in snapshot["pods"]:

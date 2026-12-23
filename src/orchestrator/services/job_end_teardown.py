@@ -41,16 +41,19 @@ def _context(job: Mapping[str, Any]) -> Mapping[str, Any]:
     return context if isinstance(context, Mapping) else {}
 
 
-def job_end_teardown_due(job: Mapping[str, Any]) -> bool:
+def job_end_teardown_due(job: Mapping[str, Any], *, stateless: bool = False) -> bool:
     """Whether a job that has just ended has a live Kubernetes workspace whose
     last snapshot the background teardown should take.
 
-    Not on the stateless lane (ruling W2) and not for a job on the VM tier.
+    On the stateless lane only when the caller asks for it (ruling W2 keeps
+    Approve out), and not for a job on the VM tier.
     An inherited subjob is not excluded here: its teardown changes nothing
     (ruling X7).
     """
 
-    if job.get("execution_lane") == "stateless" or job_needs_vm(dict(job)):
+    if job.get("execution_lane") == "stateless" and not stateless:
+        return False
+    if job_needs_vm(dict(job)):
         return False
     workspace = _context(job).get("workspace_container")
     if not isinstance(workspace, Mapping) or workspace.get("provisioner") != "k8s":
@@ -65,17 +68,19 @@ def start_job_end_teardown(
     teardown: Callable[[str], Awaitable[list[str]]] | None,
     *,
     source: str,
+    stateless: bool = False,
 ) -> asyncio.Task | None:
     """Start ``teardown(job_id)`` in the background when the job is due.
 
     ``source`` names the request that ended the job (``"approve"``,
-    ``"diff_accept"`` or ``"diff_reject"``) in the log. Never awaits the task
+    ``"diff_accept"`` or ``"diff_reject"``), or a control that takes up an end
+    nobody finished (``job_end_cleanup``), in the log. Never awaits the task
     and never raises: the job's end is already committed, so a start that
     fails is a WARNING and None.
     """
 
     try:
-        if teardown is None or not job_end_teardown_due(job):
+        if teardown is None or not job_end_teardown_due(job, stateless=stateless):
             return None
         task = asyncio.create_task(teardown(job_id), name=f"job-end-teardown:{job_id}")
     except Exception:

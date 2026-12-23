@@ -27,6 +27,7 @@ from orchestrator.application import (
     workspace as workspace_composition,
 )
 from orchestrator.application.resources import ApplicationResources, bound
+from orchestrator.database import audit_store as audit_store_module
 from orchestrator.security import auth
 from orchestrator.services import (
     account_retirement,
@@ -73,6 +74,7 @@ from orchestrator.services import (
     stale_agent_detector as stale_agent_detector_service,
     stale_verification_sweeper,
     sudo_gate as sudo_gate_module,
+    upload_retention,
     usage_rollup,
     vm_provisioner as vm_provisioner_module,
     vm_readiness,
@@ -144,6 +146,7 @@ BACKGROUND_TASK_SHUTDOWN_ORDER: tuple[str, ...] = (
     "ws_sweeper",
     "ide_settings_sweeper",
     "gc_sweeper",
+    "upload_retention",
     "pinned_create_intent_reconciler",
     "pinned_create_fence_gc",
     "imap",
@@ -176,6 +179,7 @@ BACKGROUND_TASK_SHUTDOWN_ORDER: tuple[str, ...] = (
     "infrastructure_usage_rollup",
     "infrastructure_metering_runtime",
     "audit_maintenance",
+    "audit_store_connect",
     "session_lifecycle_bridge",
 )
 
@@ -768,6 +772,13 @@ async def start_background_tasks(
             resources.shutdown_event, snapshots=snapshot_service_module.snapshot_service
         ),
     )
+    # Leader-gated: one replica deletes from the volume they share.
+    tasks.start_leader_gated(
+        "upload_retention",
+        functools.partial(
+            upload_retention.upload_retention_loop, store=resources.postgres_db
+        ),
+    )
     tasks.start_leader_gated(
         "pinned_create_intent_reconciler",
         functools.partial(
@@ -1136,6 +1147,18 @@ async def start_background_tasks(
             "audit_maintenance",
             audit_partitions.maintenance_loop(
                 resources.audit_db.pool, resources.shutdown_event
+            ),
+        )
+
+    # An audit database that was down at startup: its reads come back when it
+    # does, on every replica, instead of at the next orchestrator restart.
+    if resources.audit_db is not None and not resources.audit_store.is_available:
+        tasks.start(
+            "audit_store_connect",
+            audit_store_module.connect_when_reachable(
+                resources.shutdown_event,
+                store=resources.audit_store,
+                audit_db=resources.audit_db,
             ),
         )
 

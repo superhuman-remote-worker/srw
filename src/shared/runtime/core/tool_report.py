@@ -317,6 +317,8 @@ def read_agent_toolset_report(payload: Any) -> dict[str, list[str]]:
             point — a mis-parsed report would be served as a *measurement*, and
             a confidently wrong measurement is worse than an honest prediction.
     """
+    from shared.runtime.core.tool_policy import RENAMED_CATEGORIES
+
     if not isinstance(payload, dict):
         raise ToolReportError(f"agent report is {type(payload).__name__}, not a dict")
     version = payload.get("version")
@@ -332,6 +334,8 @@ def read_agent_toolset_report(payload: Any) -> dict[str, list[str]]:
     for category, names in categories.items():
         if not isinstance(category, str) or not isinstance(names, (list, tuple)):
             raise ToolReportError(f"agent report category {category!r} is malformed")
+        # An agent image from before a group was renamed reports the old name.
+        category = RENAMED_CATEGORIES.get(category, category)
         out[category] = [n for n in names if isinstance(n, str)]
     return out
 

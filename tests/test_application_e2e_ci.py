@@ -60,7 +60,7 @@ def test_workflow_pins_the_harness_toolchain_and_keeps_a_teardown_reserve() -> N
     assert document["env"]["K3D_VERSION"] == harness.K3D_VERSION
     assert harness.K3S_IMAGE.endswith("v1.31.5-k3s1")
     assert "version: v1.31.5" in raw
-    assert "version: v3.17.0" in raw
+    assert "version: v4.3.3" in raw
     assert (
         'timeout --foreground --signal=INT --kill-after=4m "${{ matrix.lifecycle_timeout }}"'
         in raw

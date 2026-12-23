@@ -55,6 +55,8 @@ from orchestrator.services.workspace_lifecycle import (
     SessionWorkspaceObservationYielded,
     WorkspaceOwner,
 )
+from orchestrator.services.unsaved_workspace import start_unsaved_workspace_retries
+from orchestrator.services.workspace_start_retry import retry_timed_out_job_starts
 from orchestrator.services.workspace_suspension import (
     WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY,
 )
@@ -397,8 +399,8 @@ class WorkspaceInstanceManager:
             if completion_commands_enabled and completion_router is not None
             else None
         )
-        # Reachability probe cache: pod_ip -> (probed_at, ok). Single
-        # orchestrator process, so a plain dict is sufficient.
+        # Reachability probe cache: pod_ip -> (probed_at, ok). Each replica
+        # keeps its own, which is enough for an answer that lives 30 seconds.
         self._reach_cache: dict[str, tuple[float, bool]] = {}
         self._reach_ttl_s: float = 30.0
         self._clock = time.monotonic
@@ -535,6 +537,32 @@ class WorkspaceInstanceManager:
             if result.state is WakeState.WAKING:
                 continued += 1
         return continued
+
+    async def retry_timed_out_starts(self) -> int:
+        """Start again the job workspaces that ran out of time starting.
+
+        Called once per tick, before :meth:`reap_orphans`, whose sweep
+        finishes a retirement this call only admitted. See
+        :mod:`orchestrator.services.workspace_start_retry`.
+        """
+
+        if self._db is None or not self._provisioner_ready():
+            return 0
+        return await retry_timed_out_job_starts(
+            store=self._db,
+            provisioner=self._provisioner,
+            completion_commands_enabled=self._completion_commands_enabled,
+        )
+
+    async def retry_unsaved_workspaces(self) -> None:
+        """Try again to save the finished jobs' workspaces that were kept.
+
+        Called once per tick; starts a background pass and does not wait for
+        it. See :mod:`orchestrator.services.unsaved_workspace`.
+        """
+
+        if self._db is not None and self._provisioner_ready():
+            start_unsaved_workspace_retries(self._provisioner, self._db)
 
     def _idle_release_owns(self, inst: Instance) -> bool:
         """Whether the container idle release, not the reaper, decides this Pod.

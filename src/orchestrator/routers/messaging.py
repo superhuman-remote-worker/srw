@@ -117,7 +117,10 @@ async def reply_to_agent_message(
     LLM turn via the non-destructive guidance lane
     (``delivery_strategy="guidance_next_turn"``); only a job with no live
     run is resumed to deliver an urgent message. Otherwise the reply is
-    queued and injected at the next tactical→strategic phase boundary.
+    queued and the agent reads it at its next break: a finished to-do, or
+    after a few minutes (``queued_until_next_break``). A failed or cancelled
+    job reads it once it is resumed (``queued_until_resume``); for a
+    completed job it is only recorded (``recorded_after_disposition``).
     """
     dependencies = get_inbound_reply_dependencies(request)
     await require_job_control(request, dependencies.store, job_id)

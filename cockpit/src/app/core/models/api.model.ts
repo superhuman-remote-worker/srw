@@ -900,6 +900,8 @@ export interface LlmEndpoint {
    * an admin may rename, and never on the hostname.
    */
   transport_kind: string | null;
+  /** The adapter of a search, fetch or speech service (no model list to discover); null for a model server. */
+  service_adapter?: string | null;
   created_at: string | null;
   updated_at: string | null;
   models: never[];
@@ -1217,12 +1219,10 @@ export interface ResolvedDefaults {
   default_whisper_model?: string | null;
   default_tts_model?: string | null;
   default_embedding_model?: string | null;
-  embedding_provider?: string;
   persistent_agent?: {
     model?: string;
     permission_mode?: string;
     idle_timeout_minutes?: number;
-    workspace_backend?: string;
   };
 }
 
@@ -1243,7 +1243,6 @@ export interface UserSettings {
   /** User's chosen read-aloud voice (overrides the admin/per-language default). */
   default_tts_voice?: string | null;
   default_embedding_model?: string | null;
-  embedding_provider?: string | null;
   language?: 'en' | 'de-DE' | null;
   /** Admin "View as" scope: 'all' = fleet-wide (default), 'me' = own data only. */
   admin_view_mode?: 'me' | 'all' | null;
@@ -1283,8 +1282,6 @@ export interface ReadAloudSettings {
 export interface PersistentAgentSettings {
     model?: string | null;
     permission_mode?: string | null;
-    /** Default session workspace tier; null tracks the system default (virtual). */
-    workspace_backend?: 'virtual' | 'sandbox' | 'none' | null;
     idle_timeout_minutes?: number | null;
     // Headless controls. The backend reads these as direct children of
     // users.settings.persistent_agent (orchestrator/main.py create_thread
@@ -1488,7 +1485,6 @@ export interface CommunicationSettings {
   };
   channels?: {
     email?: boolean;
-    cockpit?: boolean;
     ntfy?: boolean;
     slack_webhook?: boolean;
     discord_webhook?: boolean;
@@ -2650,7 +2646,7 @@ export interface Agent {
 /**
  * Job status types.
  */
-export type JobStatus = 'created' | 'pending' | 'processing' | 'completed' | 'failed' | 'cancelled' | 'blocked_undelivered' | 'pending_review' | 'paused' | 'reviewing' | 'waiting';
+export type JobStatus = 'created' | 'processing' | 'completed' | 'failed' | 'cancelled' | 'blocked_undelivered' | 'pending_review' | 'paused' | 'reviewing' | 'waiting' | 'waiting_for_reply';
 
 /** Live, normalized state of the pull request persisted against a job. */
 export interface PullRequestStatus {
@@ -2727,6 +2723,10 @@ export interface WorkspaceCreationView {
   readiness_deadline_at: string | null;
   /** The workspace container's exit code; set only for readiness/attention/container_exited. */
   exit_code: number | null;
+  /** Jobs only: how often SRW already started this workspace again by itself because it ran out of time. */
+  automatic_retries?: number;
+  /** Jobs only: how often it still will. 0 in `attention` means the job waits for a person. */
+  automatic_retries_left?: number;
 }
 
 /** A Session's in-place workspace upgrade (stateless lane; C1 and C2). */
@@ -2734,16 +2734,23 @@ export interface WorkspaceUpgradeView {
   target_tier: 'sandbox' | 'vm';
   phase: 'requested' | 'provisioning' | 'copying' | 'failed';
   reason_code?: string | null;
+  /** When the upgrade was requested; absent on one that failed. */
+  started_at?: string | null;
+  /** How many files it copies, when that was known at the start. */
+  file_count?: number | null;
 }
 
 /** Workspace compute state beside the human wait or Job/session status. */
 export interface WorkspaceLifecycleView {
-  state: 'warm' | 'releasing' | 'release_held' | 'suspended' | 'waking' | 'wake_held' | 'ready' | 'unsupported';
+  /** `unsaved`: the job is finished, but its files could not be saved, so its workspace is kept. */
+  state: 'warm' | 'releasing' | 'release_held' | 'suspended' | 'waking' | 'wake_held' | 'ready' | 'unsupported' | 'unsaved';
   /** When the state began; null when it is not known. */
   since?: string | null;
   idle_expires_at?: string | null;
   reason_code?: string | null;
   next_retry_at?: string | null;
+  /** Only with `unsaved`: when the workspace is deleted. Null keeps it until the job is deleted. */
+  kept_until?: string | null;
 }
 
 /**
@@ -2769,6 +2776,12 @@ export interface Job {
   /** Null for a job admitted before the source was recorded, unless its own
    *  settings name the model. Absent from older responses. */
   model_source?: JobModelSource | null;
+  /** Default models the job's creation skipped, frozen with its configuration.
+   *  What a dispatch skipped later is in `context.model_notices`. */
+  admission_model_notices?: unknown[];
+  /** True for a completed job whose configured review (critic) never ran.
+   *  Absent from older responses. */
+  review_skipped?: boolean;
   /** JSONB can arrive as JSON text; normalize before reading its fields. */
   config_override?: Record<string, unknown> | string | null;
   assigned_agent_id?: string | null;
@@ -2946,6 +2959,9 @@ export interface JobCreateRequest {
   phases?: boolean;
   /** The job's network; omitted means the project's default, then the installation's. */
   network_tier?: NetworkTier;
+  /** Repeating the request with the same key gets the same job. API callers
+   *  only: the Cockpit's form never sends it. */
+  idempotency_key?: string;
 }
 
 /**
@@ -3378,6 +3394,22 @@ export interface JobProgress {
   updated_at?: string;
   completed_at?: string;
   failed_at?: string | null;
+  /**
+   * The list of steps the job's agent keeps for itself, in the order it wrote
+   * them. Empty for a job that keeps none; absent from an older server.
+   */
+  tasks?: JobTask[];
+}
+
+/** One step on a job's own task list. */
+export interface JobTask {
+  id: string;
+  description: string;
+  status: 'pending' | 'in_progress' | 'completed';
+  priority: string;
+  notes: string;
+  created_at: string | null;
+  completed_at: string | null;
 }
 
 // =============================================================================
@@ -3396,7 +3428,6 @@ export interface JobStatistics {
    */
   total_jobs: number;
   created: number;
-  pending: number;
   processing: number;
   completed: number;
   failed: number;
@@ -3406,6 +3437,7 @@ export interface JobStatistics {
   paused: number;
   reviewing: number;
   waiting: number;
+  waiting_for_reply: number;
   /** Raw server counts, including any status outside the known vocabulary. */
   by_status: Record<string, number>;
 }

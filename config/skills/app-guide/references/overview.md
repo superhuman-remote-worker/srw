@@ -52,7 +52,8 @@ The sidebar:
 - **Skills** — reusable how-to procedures agents can load; same story.
 - **Automations** — jobs on a schedule (cron).
 - **Settings** — your keys, models, voice, notifications, and integrations,
-  plus how the app and session chats look (theme, chat display).
+  plus how the app and session chats look (theme, chat display), and
+  **Usage**: what your own sessions and jobs used and cost.
 
 The **Inbox** is where everything that needs *you* collects: job reviews,
 questions from agents, and permission requests — with approve/deny/reply

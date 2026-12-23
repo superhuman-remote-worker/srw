@@ -328,7 +328,7 @@ POST   /api/jobs/{job_id}/ide                                                   
 GET    /api/jobs/{job_id}/live-sessions                                                 pat=jobs:read       gated:require_job_access
 GET    /api/jobs/{job_id}/live-sessions/{session_id}/events                             pat=jobs:read       gated:require_job_access
 GET    /api/jobs/{job_id}/live-sessions/{session_id}/stream                             pat=jobs:read       gated:require_job_access
-GET    /api/jobs/{job_id}/llm-requests                                                  pat=jobs:read       gated:require_job_access
+GET    /api/jobs/{job_id}/llm-requests                                                  pat=jobs:read       gated:require_job_access_or_thread_owner
 GET    /api/jobs/{job_id}/logs                                                          pat=jobs:read       gated:require_job_access
 POST   /api/jobs/{job_id}/loop-plan                                                     pat=refused         internal:require_internal
 GET    /api/jobs/{job_id}/memories                                                      pat=knowledge:read  gated:require_job_access
@@ -475,7 +475,7 @@ POST   /api/persistent/threads/{thread_id}/tts/plan                             
 POST   /api/persistent/threads/{thread_id}/tts/plan/stream                              pat=chat:write      gated:require_thread_owner
 POST   /api/persistent/threads/{thread_id}/uploads                                      pat=chat:write      gated:require_thread_owner
 DELETE /api/persistent/threads/{thread_id}/uploads/{path:path}                          pat=chat:write      gated:require_thread_owner
-POST   /api/persistent/tool-groups/preview                                              pat=chat:write      gated:require_approved_user
+POST   /api/persistent/tool-groups/preview                                              pat=chat:write      gated:require_project_member
 GET    /api/projects                                                                    pat=jobs:read       gated:require_approved_user
 POST   /api/projects                                                                    pat=admin           gated:require_approved_user
 GET    /api/projects/linkable-datasource-targets                                        pat=jobs:read       gated:require_datasource_owner
@@ -549,7 +549,7 @@ PATCH  /api/projects/{project_id}/repositories/{repo_id}                        
 GET    /api/projects/{project_id}/run-records                                           pat=jobs:read       gated:require_project_member
 GET    /api/projects/{project_id}/workspace-defaults                                    pat=jobs:read       gated:require_project_member
 PUT    /api/projects/{project_id}/workspace-defaults                                    pat=admin           gated:require_project_owner
-GET    /api/requests/{doc_id}                                                           pat=jobs:read       gated:require_job_access
+GET    /api/requests/{doc_id}                                                           pat=jobs:read       gated:require_job_access_or_thread_owner
 PUT    /api/resource-secrets/{name}                                                     pat=admin           gated:require_approved_user
 GET    /api/resources                                                                   pat=jobs:read       gated:require_approved_user
 DELETE /api/resources/{resource_id}                                                     pat=resources:write gated:require_approved_user
@@ -566,7 +566,7 @@ GET    /api/session-runtime/personal-memory                                     
 POST   /api/session-runtime/personal-memory/edits                                       pat=refused         internal:require_internal_service
 GET    /api/sessions/{thread_id}/connection                                             pat=chat:write      gated:require_approved_user
 POST   /api/sessions/{thread_id}/prepare                                                pat=chat:write      gated:require_approved_user
-GET    /api/settings/preferences                                                        pat=admin           gated:require_approved_user
+GET    /api/settings/preferences                                                        pat=jobs:read       gated:require_approved_user
 PATCH  /api/settings/preferences                                                        pat=admin           gated:require_approved_user
 GET    /api/settings/tts/library                                                        pat=admin           gated:require_approved_user
 POST   /api/settings/tts/library/add                                                    pat=admin           gated:require_approved_user
@@ -628,14 +628,13 @@ GET    /api/usage/timeseries                                                    
 GET    /api/usage/v2                                                                    pat=jobs:read       gated:user_can_access_job_or_thread
 GET    /api/users                                                                       pat=admin           gated:require_approved_user
 POST   /api/users                                                                       pat=admin           admin:_require_admin
-GET    /api/users/me/capabilities                                                       pat=admin           gated:require_approved_user
+GET    /api/users/me/capabilities                                                       pat=any             gated:require_approved_user
 GET    /api/users/me/product-capabilities                                               pat=admin           gated:require_thread_owner
 DELETE /api/users/{user_id}                                                             pat=admin           admin:_require_admin
 GET    /api/users/{user_id}                                                             pat=admin           gated:require_approved_user
 PUT    /api/users/{user_id}                                                             pat=admin           admin:_require_admin
 GET    /api/version                                                                     pat=any             gated:get_current_user
 GET    /api/vms                                                                         pat=admin           admin:_require_admin
-POST   /api/vms                                                                         pat=jobs:write      gated:require_job_control
 DELETE /api/vms/{job_id}                                                                pat=jobs:write      gated:require_job_access
 GET    /api/vms/{job_id}                                                                pat=jobs:write      gated:require_job_access
 GET    /api/voice/capabilities                                                          pat=chat:read       gated:require_approved_user

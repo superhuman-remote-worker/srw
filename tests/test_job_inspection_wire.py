@@ -17,11 +17,13 @@ import httpx
 import pytest
 from fastapi import HTTPException
 
+from orchestrator.database.audit_store import AuditReadError
 from orchestrator.routers import diagnostics as diagnostics_routes
 from orchestrator.routers import job_artifacts as artifacts_routes
 from orchestrator.routers import job_audit as audit_routes
 from orchestrator.routers import job_inspection as inspection_routes
 from orchestrator.services import diagnostics, job_artifacts, job_inspection
+from orchestrator.services.job_audit import AUDIT_READ_FAILED
 from tests._mounted_router import mount_router
 
 
@@ -116,6 +118,7 @@ def _inspection_wire(tmp_path):
                 "eta_seconds": None,
             },
         ),
+        list_job_tasks=reader("tasks", []),
         get_agent=reader("agent", None),
         get_job_subjob_roster=reader("subjobs", []),
         list_subagent_threads=reader("job_roster", []),
@@ -313,6 +316,41 @@ async def test_query_validation_still_precedes_auth(inspection_wire, suffix):
     )
     assert response.status_code == 422
     assert inspection_wire.events == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("suffix", ["audit", "chat"])
+async def test_there_is_no_page_zero(inspection_wire, suffix):
+    inspection_wire.audit.is_available = True
+    path = f"{JOB_PATH}/{suffix}"
+    refused = await get(inspection_wire, path, params={"page": 0})
+    assert refused.status_code == 422
+    assert refused.json()["detail"][0]["loc"] == ["query", "page"]
+    assert inspection_wire.events == []
+    for page in (-1, 1):
+        response = await get(inspection_wire, path, params={"page": page})
+        assert response.status_code == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path,reader",
+    [
+        (f"{JOB_PATH}/audit", "get_job_audit"),
+        (f"{JOB_PATH}/audit/step/1", "get_audit_step"),
+        (f"{JOB_PATH}/chat", "get_chat_history"),
+        (f"{JOB_PATH}/chat/entry/1", "get_chat_entry"),
+        ("/api/requests/1", "get_request"),
+    ],
+)
+async def test_a_failed_audit_read_is_a_503_without_the_database_error(
+    inspection_wire, path, reader
+):
+    inspection_wire.audit.is_available = True
+    getattr(inspection_wire.audit, reader).side_effect = AuditReadError("dsn secret")
+    response = await get(inspection_wire, path)
+    assert response.status_code == 503
+    assert response.json() == {"detail": AUDIT_READ_FAILED}
 
 
 @pytest.mark.asyncio

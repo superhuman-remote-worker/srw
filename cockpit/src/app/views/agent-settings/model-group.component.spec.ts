@@ -461,12 +461,44 @@ describe('ModelGroupComponent', () => {
       expect(component.resolvedSessionReasoning()).toBeNull();
     });
 
-    it('is dropped on a model change (no cross-family leak)', () => {
+    it('goes with a change to a model that does not offer it, and says so', () => {
       const {component} = createComponent();
+      inMode(component, 'session');
       component.onModelChange('gpt-5.4');
       component.onSessionReasoningChange('high');
       component.onModelChange('gemma-4-moe');
       expect(component.sessionReasoning()).toBeNull();
+      expect(component.inferenceReset.notice()).toEqual({count: 1, model: 'gemma-4-moe'});
+      // The older notice is about an Expert change.
+      expect(component.reasoningResetNotice()).toBe(false);
+
+      component.inferenceReset.undo();
+      expect(component.sessionReasoning()).toBe('high');
+    });
+
+    it('a live session gives its temperature back with another family, not within one', () => {
+      const {component} = createComponent();
+      inMode(component, 'live');
+      withConfig(component, {llm: {model: 'gpt-5.4', temperature: 0.4}});
+      component.onTemperatureChange(1.4);
+      component.onModelChange('gpt-5');
+      expect(component.getOverrides()).toEqual({llm: {model: 'gpt-5', temperature: 1.4}});
+      component.onModelChange('gemma-4-moe');
+      expect(component.getOverrides()).toEqual({llm: {model: 'gemma-4-moe'}});
+      expect(component.inferenceReset.notice()).toEqual({count: 1, model: 'gemma-4-moe'});
+    });
+
+    it('a form that starts over has nothing to undo', () => {
+      const {component} = createComponent();
+      inMode(component, 'session');
+      component.onSessionReasoningChange('high');
+      component.onModelChange('gemma-4-moe');
+      component.prefillFromConfig({});
+      expect(component.inferenceReset.notice()).toBeNull();
+      component.onSessionReasoningChange('low');
+      component.onModelChange('gemma-4-moe');
+      component.resetAll();
+      expect(component.inferenceReset.notice()).toBeNull();
     });
 
     it('is cleared by resetAll and by an expert prefill', () => {
@@ -505,14 +537,6 @@ describe('ModelGroupComponent', () => {
       expect(component.reasoningResetNotice()).toBe(false);
     });
 
-    it('fires when a model change clears an existing pick', () => {
-      const {component} = createComponent();
-      component.onSessionReasoningChange('high');
-      component.onModelChange('gemma-4-moe');
-      expect(component.sessionReasoning()).toBeNull();
-      expect(component.reasoningResetNotice()).toBe(true);
-    });
-
     it('fires when a config prefill clears an existing pick — not only on a deliberate expert switch', () => {
       const {component} = createComponent();
       component.onSessionReasoningChange('low');
@@ -529,7 +553,7 @@ describe('ModelGroupComponent', () => {
     it('is dismissed by the next deliberate reasoning pick', () => {
       const {component} = createComponent();
       component.onSessionReasoningChange('high');
-      component.onModelChange('gemma-4-moe'); // clears + raises the notice
+      component.prefillFromConfig({}); // clears + raises the notice
       expect(component.reasoningResetNotice()).toBe(true);
 
       component.onSessionReasoningChange('on');
@@ -540,7 +564,8 @@ describe('ModelGroupComponent', () => {
       const {component} = createComponent();
       component.model.set('gemma-4-moe');
       component.onSessionReasoningChange('off');
-      component.onModelChange('gemma-4-moe'); // clears 'off' back to null, raises the notice
+      component.prefillFromConfig({}); // clears 'off' back to null, raises the notice
+      component.model.set('gemma-4-moe');
       expect(component.reasoningResetNotice()).toBe(true);
 
       component.pinReasoning();
@@ -553,7 +578,7 @@ describe('ModelGroupComponent', () => {
     it('is cleared by resetAll', () => {
       const {component} = createComponent();
       component.onSessionReasoningChange('high');
-      component.onModelChange('gemma-4-moe');
+      component.prefillFromConfig({});
       expect(component.reasoningResetNotice()).toBe(true);
 
       component.resetAll();

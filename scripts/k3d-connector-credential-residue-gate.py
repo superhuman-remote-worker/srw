@@ -4,7 +4,7 @@
 Slice C0 of the connector drivers feature. Dry-run by default; ``--run`` with
 ``--confirm LOCAL-K3D-DISPOSABLE`` creates, through the orchestrator REST API
 and as the disposable ``test`` account, four connectors carrying recognisable
-fake secrets and one job (model ``--model``, default the Meta model k3d smokes
+fake secrets and one job (model ``--model``, default the local router model k3d checks
 use) that attaches all of them:
 
 - a token repository connector (``https://c0-gate.invalid/...``; the clone
@@ -88,7 +88,7 @@ assert _OAUTH_SPEC is not None and _OAUTH_SPEC.loader is not None
 gate_oauth = importlib.util.module_from_spec(_OAUTH_SPEC)
 _OAUTH_SPEC.loader.exec_module(gate_oauth)
 KEYCLOAK_TOKEN_URL = "http://srw-keycloak:8080/realms/srw/protocol/openid-connect/token"
-DEFAULT_MODEL = "muse-spark-1.3-contributor"
+DEFAULT_MODEL = "DeepSeek-V4.1-Flash"
 # Files whose deployed copy must match this checkout before the gate means
 # anything: the strip, the shell history fix and the snapshot excludes.
 AGENT_FILES = (

@@ -570,6 +570,10 @@ class SpeechTTS(TTSService):
             push_start_frame=True,
             push_stop_frames=True,
             reuse_context_id_within_turn=False,
+            # Never give the TTS up: after three sentences without sound
+            # Pipecat would stop asking it, and an overloaded server that
+            # recovers a moment later would not be heard again in this call.
+            max_consecutive_zero_audio_contexts=0,
             settings=TTSSettings(model=settings.model, voice=voice, language=None),
             **kwargs,
         )

@@ -9,8 +9,12 @@ import logging
 from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
+from orchestrator.database.unsaved_workspace import unsaved_workspace_record
 from orchestrator.services.completion_effect_policy import COMPLETION_EFFECT_INDEX
-from orchestrator.services.container_provisioner import WorkspaceTeardownIdentity
+from orchestrator.services.container_provisioner import (
+    WORKSPACE_RUNTIME_INCARNATION_KEY,
+    WorkspaceTeardownIdentity,
+)
 from orchestrator.services.vm_workspace_recovery_store import (
     CleanupPermit,
     bind_vm_cleanup_permit,
@@ -19,6 +23,11 @@ from orchestrator.services.vm_workspace_recovery_store import (
     completed_cleanup_outcome,
     complete_vm_cleanup_permit,
     prepare_vm_cleanup_resource,
+)
+from orchestrator.services.unsaved_workspace import (
+    KEPT,
+    KEPT_ACTION,
+    KeepUnsavedWorkspace,
 )
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 from orchestrator.services.workspace_suspension import (
@@ -42,6 +51,11 @@ class CompletionEffectDependencies:
     s36_exact_absence_timeout_seconds: Callable[[], float]
     logger: logging.Logger
     recovery_store: Any
+
+
+def _disposition(actions: list[str]) -> str:
+    """Whether a finished teardown released the workspace or kept it."""
+    return KEPT if KEPT_ACTION in actions else "completed"
 
 
 def completion_effect_dedup_key(
@@ -391,10 +405,22 @@ async def run_completion_workspace_teardown(
                     await _complete_destructive_cleanup(cleanup, outcome.disposition)
             return outcome
 
-        async def _capture_kubernetes_teardown_detail() -> dict[str, Any]:
-            captured = await container_provisioner.capture_terminal_workspace_identity(
-                WorkspaceOwner.job(job_id)
-            )
+        async def _capture_kubernetes_teardown_detail(
+            runtime: Any,
+        ) -> dict[str, Any] | None:
+            """The exact workspace to release; None when it is kept."""
+            if runtime is None:
+                captured = (
+                    await container_provisioner.capture_terminal_workspace_identity(
+                        WorkspaceOwner.job(job_id)
+                    )
+                )
+            else:
+                captured = await KeepUnsavedWorkspace(
+                    postgres_db, job_id, str(runtime)
+                ).capture_identity(container_provisioner)
+            if captured is None:
+                return None
             return {
                 "pod_uid": captured.pod_uid,
                 "pvc_uid": captured.pvc_uid,
@@ -460,6 +486,13 @@ async def run_completion_workspace_teardown(
             if replayed is not None:
                 return replayed
             current_job = await postgres_db.get_job(job_id)
+            unsaved = unsaved_workspace_record((current_job or {}).get("context"))
+            if unsaved is not None and unsaved["runtime_incarnation"] == pod_uid:
+                # An earlier run of this command kept it and was cut off. The
+                # retry pass, or the clean-up after it, has it now.
+                await _complete_destructive_cleanup(cleanup, KEPT)
+                return KEPT
+            files = KeepUnsavedWorkspace(postgres_db, job_id, pod_uid)
             restore_pending = (
                 current_job is not None
                 and _get_container_context(current_job).get(
@@ -479,6 +512,8 @@ async def run_completion_workspace_teardown(
                     "strict_terminal_snapshot": True,
                     "terminal_snapshot_generation": snapshot_generation,
                     "terminal_snapshot_created_at": snapshot_created_at,
+                    "on_snapshot_captured": files.saved,
+                    "keep_unsaved": files.keep,
                 }
             released = await container_provisioner.release_workspace(
                 WorkspaceOwner.job(job_id),
@@ -492,6 +527,19 @@ async def run_completion_workspace_teardown(
                 **snapshot_kwargs,
             )
             if released:
+                await _complete_destructive_cleanup(cleanup, "completed")
+                return "completed"
+            if files.kept:
+                # The command is done with it: the retry pass saves the files
+                # later and deletes the workspace. Closed as what happened, so
+                # that nothing reads it as a deletion.
+                await _complete_destructive_cleanup(cleanup, KEPT)
+                return KEPT
+            settled = await container_provisioner.replay_terminal_workspace_cleanup(
+                WorkspaceOwner.job(job_id), expected_runtime_incarnation=pod_uid
+            )
+            if settled is not None and settled.settled:
+                # The retry pass deleted it between two runs of this command.
                 await _complete_destructive_cleanup(cleanup, "completed")
                 return "completed"
             disposition = (
@@ -561,6 +609,7 @@ async def run_completion_workspace_teardown(
 
             use_uid_fenced_kubernetes_teardown = False
             use_identity_fenced_vm_teardown = False
+            unreachable_workspace_kept = False
             teardown_intent: dict[str, Any] | None = None
             if effect_runner is not None:
                 teardown_intent = await effect_runner.capture_intent(
@@ -613,7 +662,12 @@ async def run_completion_workspace_teardown(
                     kubernetes_detail = None
                     vm_detail = None
                     if use_uid_fenced_kubernetes_teardown:
-                        kubernetes_detail = await _capture_kubernetes_teardown_detail()
+                        kubernetes_detail = await _capture_kubernetes_teardown_detail(
+                            workspace_context.get(WORKSPACE_RUNTIME_INCARNATION_KEY)
+                        )
+                        if kubernetes_detail is None:
+                            unreachable_workspace_kept = True
+                            use_uid_fenced_kubernetes_teardown = False
                     if use_identity_fenced_vm_teardown:
                         captured_vm = await vm_provisioner.capture_vm_teardown_identity(
                             job_id
@@ -646,7 +700,9 @@ async def run_completion_workspace_teardown(
                             intent_detail,
                         )
 
-            cleanup_actions: list[str] = []
+            cleanup_actions: list[str] = (
+                [KEPT_ACTION] if unreachable_workspace_kept else []
+            )
             teardown_dispositions: list[str] = []
             retry_reasons: list[str] = []
             if use_identity_fenced_vm_teardown:
@@ -692,6 +748,8 @@ async def run_completion_workspace_teardown(
                     teardown_dispositions.append(kubernetes_disposition)
                     if kubernetes_disposition == "completed":
                         cleanup_actions.append("k8s workspace released")
+                    elif kubernetes_disposition == KEPT:
+                        cleanup_actions.append(KEPT_ACTION)
                     elif kubernetes_disposition != "identity_superseded":
                         retry_reasons.append(
                             "captured Kubernetes teardown remains "
@@ -713,7 +771,9 @@ async def run_completion_workspace_teardown(
                 }
 
             if not (
-                use_identity_fenced_vm_teardown or use_uid_fenced_kubernetes_teardown
+                use_identity_fenced_vm_teardown
+                or use_uid_fenced_kubernetes_teardown
+                or unreachable_workspace_kept
             ):
                 from orchestrator.services.vm_legacy_completion_cleanup import (
                     routes_terminal_vm_to_archive,
@@ -728,7 +788,7 @@ async def run_completion_workspace_teardown(
                     cleanup_actions = await _archive_and_cleanup_workspace(job_id)
                     return {
                         "actions": list(cleanup_actions),
-                        "teardown_disposition": "completed",
+                        "teardown_disposition": _disposition(cleanup_actions),
                     }
                 cleanup = await _admit_destructive_cleanup(
                     None,
@@ -736,29 +796,20 @@ async def run_completion_workspace_teardown(
                     intent={"purge_workspace": True},
                 )
                 replayed = completed_cleanup_outcome(cleanup)
-                if replayed is not None and replayed.startswith(
-                    "superseded_before_issue:"
-                ):
-                    from orchestrator.services.vm_legacy_completion_cleanup import (
-                        superseded_legacy_completion_matches,
+                # A command's admission, and the one a cancelled job's replay
+                # selected, belong to one end of the job. Without a command
+                # there is one admission per job: closed by an earlier end, it
+                # says nothing about the workspace the job has now. The archive
+                # releases what it finds there, and nothing the second time.
+                one_end = (
+                    effect_runner is not None or cancelled_container_replay is not None
+                )
+                if replayed in (None, KEPT) or not one_end:
+                    cleanup_actions = await _archive_and_cleanup_workspace(job_id)
+                if replayed is None:
+                    await _complete_destructive_cleanup(
+                        cleanup, _disposition(cleanup_actions)
                     )
-
-                    current_job = await postgres_db.get_job(job_id)
-                    if (
-                        effect_runner is not None
-                        or not superseded_legacy_completion_matches(
-                            cleanup,
-                            job_id=job_id,
-                            vm=_get_vm_context(current_job),
-                        )
-                    ):
-                        raise RuntimeError("legacy VM cleanup supersession changed")
-                    # Logical supersession never proves physical completion.
-                    # The ordinary exact parent still owns archive/stop/release.
-                    cleanup_actions = await _archive_and_cleanup_workspace(job_id)
-                elif replayed is None:
-                    cleanup_actions = await _archive_and_cleanup_workspace(job_id)
-                    await _complete_destructive_cleanup(cleanup, "completed")
         except Exception as exc:
             logger.warning(
                 "Workspace cleanup failed for job %s (non-blocking): %s",
@@ -772,7 +823,7 @@ async def run_completion_workspace_teardown(
             }
         return {
             "actions": list(cleanup_actions),
-            "teardown_disposition": "completed",
+            "teardown_disposition": _disposition(cleanup_actions),
         }
 
     output = await run_completion_effect(

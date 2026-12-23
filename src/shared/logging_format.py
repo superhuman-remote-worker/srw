@@ -28,6 +28,12 @@ _KV_SECRET = re.compile(
     r"(\"?\s{0,16}[:=]\s{0,16}\"?)"
     r"([^\s\"',}{)]{1,4096})"
 )
+# A key in a URL's query under a name the pattern above does not know:
+# ``?key=``, ``&sig=``. A model endpoint's URL may carry one, and the agent
+# logs the URL it calls.
+_URL_QUERY_KEY = re.compile(
+    r"(?i)([?&](?:key|sig|signature|auth)=)[^\s&#\"',}{)]{1,4096}"
+)
 # Standalone secret-shaped tokens. Every quantifier is bounded and the JWT is
 # anchored by a lookbehind outside its own alphabet: `\b` treats `-` as a
 # boundary, so `eyJ-eyJ-…` started a match at every repetition and each one
@@ -57,6 +63,7 @@ def redact(text: str) -> str:
         return text
     text = _LIFECYCLE_AUTH.sub(lambda m: f"lifecycle_auth{m.group(1)}{REDACTED}", text)
     text = _KV_SECRET.sub(lambda m: f"{m.group(1)}{m.group(2)}{REDACTED}", text)
+    text = _URL_QUERY_KEY.sub(lambda m: f"{m.group(1)}{REDACTED}", text)
     for pattern in _STANDALONE:
         text = pattern.sub(REDACTED, text)
     return text

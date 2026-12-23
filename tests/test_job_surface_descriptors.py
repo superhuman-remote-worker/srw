@@ -167,6 +167,8 @@ def test_shared_surface_imports_only_stdlib_httpx_and_shared_contracts() -> None
         "shared.workspace_disk",
         # The three network names and their order; stdlib only.
         "shared.network_tiers",
+        # Whether the agent did its task or could not; stdlib only.
+        "shared.task_status",
     )
     for path in SHARED_ROOT.rglob("*.py"):
         tree = ast.parse(path.read_text(encoding="utf-8"))

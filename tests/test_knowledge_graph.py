@@ -9,7 +9,6 @@ Covers section 10 of persistent_agent_tests.md:
   10.6  read_note()
   10.7  list_notes()
   10.8  update_note()
-  10.9  get_related()
   10.10 get_contradictions()
   10.11 get_provenance()
   10.12 get_unanswered()
@@ -728,50 +727,6 @@ class TestUpdateNote:
         kg, mock_db = _make_kg()
         mock_db.execute_query.return_value = [{"n.id": "n1"}]
         assert kg.update_note("proj-1", "n1", content="x") is True
-
-
-# =============================================================================
-# 10.9: get_related()
-# =============================================================================
-
-
-class TestGetRelated:
-    """Tests for get_related() method."""
-
-    def test_caps_max_hops_at_3(self):
-        kg, mock_db = _make_kg()
-        mock_db.execute_query.return_value = []
-        kg.get_related("proj-1", "n1", max_hops=10)
-        query = mock_db.execute_query.call_args[0][0]
-        assert "*1..3" in query
-
-    def test_excludes_starting_note(self):
-        kg, mock_db = _make_kg()
-        mock_db.execute_query.return_value = []
-        kg.get_related("proj-1", "n1")
-        query = mock_db.execute_query.call_args[0][0]
-        assert "related.id <> $nid" in query
-
-    def test_returns_results(self):
-        kg, mock_db = _make_kg()
-        mock_db.execute_query.return_value = [
-            {
-                "id": "n2",
-                "title": "Note 2",
-                "type": "learning",
-                "status": "active",
-                "distance": 1,
-                "rel_types": ["SUPPORTS"],
-            }
-        ]
-        result = kg.get_related("proj-1", "n1")
-        assert len(result) == 1
-        assert result[0]["id"] == "n2"
-
-    def test_returns_empty_when_no_related(self):
-        kg, mock_db = _make_kg()
-        mock_db.execute_query.return_value = []
-        assert kg.get_related("proj-1", "n1") == []
 
 
 # =============================================================================

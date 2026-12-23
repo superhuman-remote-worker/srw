@@ -67,7 +67,7 @@ def _endpoint_pin(
         logger.error(
             "Capability model %r not resolved: its endpoint (%s) has a pinned "
             "TLS certificate that can't be read (%s); an admin must trust it "
-            "again or remove the pin in Admin \u2192 Models.",
+            "again or remove the pin in Settings \u2192 Models.",
             model_id,
             base_url,
             exc,
@@ -88,7 +88,9 @@ async def resolve_capability_credentials(
 ) -> CapabilityCredentials | None:
     """Resolve a capability selection to its parsed catalog row and transport.
 
-    Selection is user setting, then the system capability resolver. Catalog
+    Selection is user setting, then the system capability resolver; a caller
+    whose capability has no account setting (search, fetch) passes no
+    ``user_settings``. Catalog
     rows are fetched through ``resolve_catalog_model`` so JSONB ``params_json``
     is normalized by ``postgres._row_to_model`` before provider selection.
     ``setting_key`` lets a second slot reuse this exact chain without inventing

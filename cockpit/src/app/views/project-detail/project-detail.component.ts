@@ -24,6 +24,7 @@ import {
   CLOUD_OUTBOX,
   isCloudConnectorType,
   isPlatformOwned,
+  platformConnectorOwnerId,
   platformKindLabelKey,
   platformManagedLabelKey,
   platformOwnedKind,
@@ -52,6 +53,7 @@ import {AppFormFieldComponent} from '../../ui/form-field';
 import {ProjectLoopComponent} from './project-loop.component';
 import {HUMAN_ORIGINS, KNOWN_JOB_ORIGINS} from '../jobs/job-filters';
 import {ProjectOfficersComponent} from './project-officers.component';
+import {CloudRootStateComponent} from '../datasources/cloud-root-state.component';
 import {ProjectBacklogComponent} from './project-backlog.component';
 import {ExternalImageDirective} from '../../ui/external-image';
 import {
@@ -145,6 +147,7 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
     ProjectLoopComponent,
     ProjectOfficersComponent,
     ProjectBacklogComponent,
+    CloudRootStateComponent,
   ],
   template: `
     <div class="page-container">
@@ -194,6 +197,13 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
               </app-badge>
             </div>
           </div>
+          <!-- On every tab: a chat about this project starts in it. An
+               archived project takes no new session. -->
+          @if (!isArchived()) {
+            <app-button variant="secondary" size="sm" data-testid="project-new-chat" (clicked)="startChatInProject()">
+              {{ 'nav.newChat' | transloco }}
+            </app-button>
+          }
         </div>
 
         @if (renameError(); as message) {
@@ -299,7 +309,7 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
                   </app-button>
                   @if (proj.cloud_storage_url) {
                     <a class="ghost-link" [href]="proj.cloud_storage_url" target="_blank" rel="noopener">
-                      {{ 'projectDetail.overview.openFolder' | transloco }}
+                      {{ (isMyCloud() ? 'projectDetail.overview.openMyCloud' : 'projectDetail.overview.openFolder') | transloco }}
                     </a>
                   }
                 }
@@ -760,6 +770,9 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
                               } @else {
                                 <span class="cx-name">{{ ds.name }}</span>
                                 <span class="cx-type">{{ 'datasources.filter.' + ds.type | transloco }}</span>
+                              }
+                              @if (ownCloudRoot(ds)) {
+                                <app-cloud-root-state />
                               }
                             </div>
 
@@ -1403,7 +1416,19 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
               <!-- Cloud Storage -->
               <div class="settings-group">
                 <h3 class="settings-heading">{{ 'projectDetail.settings.cloudStorage' | transloco }}</h3>
-                @if (proj.cloud_storage_url) {
+                @if (proj.cloud_storage_url && isMyCloud()) {
+                  <!-- A personal project has no folder: the link opens its
+                       owner's whole cloud. -->
+                  <div class="cloud-folder-row">
+                    <a [href]="proj.cloud_storage_url" target="_blank" rel="noopener" class="cloud-folder-link">
+                      {{ 'projectDetail.settings.myCloud' | transloco }}
+                      <app-icon size="xs">open_in_new</app-icon>
+                    </a>
+                  </div>
+                  <p class="text-muted setting-desc">
+                    {{ 'projectDetail.settings.myCloudHint' | transloco }}
+                  </p>
+                } @else if (proj.cloud_storage_url) {
                   <div class="cloud-folder-row">
                     <label class="form-label-sm">{{ 'projectDetail.settings.folder' | transloco }}</label>
                     <a [href]="proj.cloud_storage_url" target="_blank" rel="noopener" class="cloud-folder-link">
@@ -3460,6 +3485,13 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
     return platformManagedLabelKey(ds, this.userService.currentUser()?.id ?? null);
   }
 
+  /** The reader's own "My cloud": the row that says whether it is connected.
+   *  Another member's state is not the reader's to see. */
+  ownCloudRoot(ds: Datasource): boolean {
+    return platformOwnedKind(ds) === USER_CLOUD_ROOT
+      && platformConnectorOwnerId(ds) === this.userService.currentUser()?.id;
+  }
+
   /** Whether a link's access is the platform's, not this table's: a
    *  platform-owned row whose driver would otherwise offer the read-only
    *  switch (a cloud folder). It shows the level it binds at instead.
@@ -3739,6 +3771,12 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
     });
   }
 
+  /** The cloud link opens the viewer's own cloud: a personal project's link is
+   *  its owner's, and an administrator may be looking at another user's. */
+  readonly isMyCloud = computed(
+    () => !!this.project()?.is_default && this.myProjectRole() === 'owner',
+  );
+
   /** The installation keeps personal memory (fails closed while loading). */
   readonly personalMemoryAvailable = computed(() => this.capabilities.personalMemoryAvailable());
   /** Mirrors the server: the project's owners set the switch; admins pass. */
@@ -4010,6 +4048,10 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
     this.api.deleteProject(this.projectId).subscribe((res) => {
       if (res) this.router.navigate(['/projects']);
     });
+  }
+
+  startChatInProject(): void {
+    this.router.navigate(['/'], { queryParams: { project: this.projectId } });
   }
 
   createJobInProject(): void {

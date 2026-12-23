@@ -122,6 +122,14 @@ from orchestrator.database.job_end_snapshot_hold import (
     JobEndCleanupHoldWrite,
     job_end_snapshot_hold_sql,
 )
+from orchestrator.database.unsaved_workspace import UNSAVED_WORKSPACE_KEY
+from orchestrator.database.workspace_start_retry import (
+    WORKSPACE_START_RETRY_KEY,
+    retry_names_start,
+    start_retries_used,
+    with_start_retries,
+    workspace_start_retry_limit,
+)
 from orchestrator.database import checkpoint_prune_steps
 from orchestrator.database.checkpoint_prune_steps import (
     CheckpointPrunePacer,
@@ -163,6 +171,7 @@ from orchestrator.database.repositories.contacts import (
     ContactsRepository,
 )
 
+from orchestrator.schemas.provider_catalog import DEFAULT_PIN_CAPABILITY_BY_KIND
 from orchestrator.security.crypto import (
     DecryptionError,
     decrypt,
@@ -173,6 +182,7 @@ from orchestrator.security.crypto import (
 from shared.db_url import build_postgres_url, postgres_database_name
 from shared.job_freeze_types import AUTO_REDISPATCH_FREEZE_TYPES
 from shared.job_steering import context_delivery_key, queued_reply_key
+from shared.phase_boundary_approval import PHASE_APPROVAL_KEY, phase_approval_drop_sql
 from shared.pinned_session_identity import PinnedJobRecipient, PinnedSessionBinding
 from shared.pinned_workspace_evidence import (
     canonical_virtual_binding,
@@ -257,6 +267,7 @@ from shared.operator_pause_hold import (
     OPERATOR_PAUSE_HOLD_CONTEXT_KEY,
     OPERATOR_PAUSE_HOLD_VERSION,
     appended_queued_feedback_sql,
+    joined_queued_feedback,
     operator_pause_held_ancestor_sql,
     operator_pause_hold_jsonb_sql,
     operator_pause_hold_lift_sql,
@@ -292,6 +303,18 @@ class JobVMAuditNotReady(RuntimeError):
 
 class JobCheckpointPruneNotReady(RuntimeError):
     """Final owner deletion still has durable checkpoint rows."""
+
+
+class SessionMemoryEffectsPending(RuntimeError):
+    """Permanent session deletion waits for its final-memory extraction."""
+
+
+class JobCheckpointPruneBlocked(RuntimeError):
+    """A strict prune was refused while the job's workspace is still settling.
+
+    Nothing was deleted, and the same request goes through once the workspace
+    is released.
+    """
 
 
 logger = logging.getLogger(__name__)
@@ -406,6 +429,11 @@ def _parse_checkpoint_retention_source(source: object) -> tuple[str, int] | None
     if matched is None:
         return None
     return str(UUID(matched.group(1))), int(matched.group(2))
+
+
+# Migration 0328's answer to a cleanup admission for a job that is gone and had a
+# VM, a recovery or another cleanup. Nothing brings the job back, so it is final.
+_RETIRED_JOB_VM_OWNER = "retired Job VM owner cannot acquire obligations"
 
 
 @dataclass(frozen=True, slots=True)
@@ -804,13 +832,12 @@ class CompletionDecisionBlocked(RuntimeError):
         }
 
 
-#: Every lifecycle status a job row may carry. Mirrors the cockpit's
-#: ``JobStatus`` union; the jobs list validates ``?status=`` against it and
+#: Every lifecycle status a job row may carry: the values of the jobs table's
+#: ``valid_status`` constraint. Mirrors the cockpit's ``JobStatus`` union; the jobs list validates ``?status=`` against it and
 #: 422s on anything else, because silently returning zero rows for a typo
 #: produces bug reports that read as data loss.
 KNOWN_JOB_STATUSES: tuple[str, ...] = (
     "created",
-    "pending",
     "processing",
     "completed",
     "failed",
@@ -819,6 +846,7 @@ KNOWN_JOB_STATUSES: tuple[str, ...] = (
     "paused",
     "reviewing",
     "waiting",
+    "waiting_for_reply",
 )
 JOB_STATUS_FILTER_VALUES: tuple[str, ...] = (
     *KNOWN_JOB_STATUSES,
@@ -900,6 +928,73 @@ def _completion_sweep_exclusion_clause(
         "SELECT 1 FROM job_completion_sweep_exclusions AS completion_route "
         f"WHERE completion_route.job_id = {job_alias}.id"
         ")"
+    )
+
+
+def _session_in_project_sql(thread: str, project: str) -> str:
+    """SQL predicate: the session belongs to this project and to no other.
+
+    ``services.thread_project_authorization.session_in_project`` over the row
+    aliased ``thread``, for a list; ``project`` is a uuid expression. Change
+    both together.
+    """
+
+    mounts = (
+        f"SELECT 1 FROM thread_mounts m WHERE m.thread_id = {thread}.id "
+        "AND m.mount_kind IN ('project', 'project_default') AND m.source_ref"
+    )
+    legacy = f"{thread}.metadata->'project_ids'"
+    return (
+        f"(NOT EXISTS ({mounts} <> {project}) "
+        f"AND ({thread}.project_id = {project} "
+        f"OR ({thread}.project_id IS NULL "
+        f"AND (EXISTS ({mounts} = {project}) "
+        f"OR CASE WHEN jsonb_typeof({legacy}) = 'array' "
+        f"THEN {legacy} @> to_jsonb({project}::text) "
+        f"AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements_text({legacy}) v "
+        f"WHERE v.value NOT IN ('', {project}::text)) "
+        "ELSE false END))))"
+    )
+
+
+_UUID_SHAPE = "^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$"
+
+
+def _notification_in_project_sql(project: str) -> str:
+    """SQL predicate on ``notifications``: everything the row is about belongs
+    to this project (a uuid expression).
+
+    A row stores no project. Its actions all carry the ids of the work it is
+    about, and those are what the action handlers use, so each named project,
+    job, session and automation has to be inside. A row that names none (an SSH
+    key, a new user) is about the account.
+    """
+
+    about = "notifications.actions->0->'params'"
+
+    def named(key: str) -> str:
+        return f"{about}->>'{key}'"
+
+    def inside(key: str, table: str, condition: str) -> str:
+        # An id that is no uuid finds nothing instead of failing the feed.
+        row_id = (
+            f"CASE WHEN {named(key)} ~ '{_UUID_SHAPE}' THEN ({named(key)})::uuid END"
+        )
+        return f"EXISTS (SELECT 1 FROM {table} w WHERE w.id = {row_id} AND {condition})"
+
+    in_project = f"w.project_id = {project}"
+    session = inside("thread_id", "threads", _session_in_project_sql("w", project))
+    return (
+        f"(COALESCE({named('project_id')}, {named('job_id')}, {named('thread_id')}, "
+        f"{named('automation_id')}) IS NOT NULL "
+        f"AND COALESCE({named('project_id')} = {project}::text, true) "
+        f"AND ({named('job_id')} IS NULL OR {inside('job_id', 'jobs', in_project)}) "
+        # A worker's message names its mail thread, which is no session.
+        f"AND ({named('thread_id')} IS NULL "
+        "OR CASE WHEN notifications.source_kind = 'message_thread' "
+        f"THEN {named('job_id')} IS NOT NULL ELSE {session} END) "
+        f"AND ({named('automation_id')} IS NULL "
+        f"OR {inside('automation_id', 'automations', in_project)}))"
     )
 
 
@@ -2109,6 +2204,10 @@ def _encrypt_optional(value: str | None) -> str | None:
     return encrypt(value)
 
 
+#: Ciphertexts whose failed decryption this process already reported.
+_undecryptable_values: set[str] = set()
+
+
 def _decrypt_stored(value: str | None, *, field: str) -> str | None:
     """Decrypt a credential after fetch. NULL stays NULL.
 
@@ -2128,7 +2227,16 @@ def _decrypt_stored(value: str | None, *, field: str) -> str | None:
     try:
         return decrypt(value)
     except DecryptionError as exc:
-        logger.error("Failed to decrypt %s: %s", field, exc)
+        # The same ciphertext fails on every read (a model endpoint's key on
+        # every dispatch): one ERROR per process, until the key is replaced.
+        reported = value in _undecryptable_values
+        _undecryptable_values.add(value)
+        logger.log(
+            logging.INFO if reported else logging.ERROR,
+            "Failed to decrypt %s: %s",
+            field,
+            exc,
+        )
         return None
 
 
@@ -4318,6 +4426,7 @@ class PostgresDB:
         table_name: str,
         page: int = 1,
         page_size: int = 50,
+        offset: int | None = None,
     ) -> Dict[str, Any]:
         """Get paginated data from a table.
 
@@ -4325,6 +4434,7 @@ class PostgresDB:
             table_name: Name of table to query
             page: Page number (1-indexed). Use -1 to request the last page.
             page_size: Number of rows per page
+            offset: Rows to skip; wins over ``page`` when given
         """
         if table_name not in ALLOWED_TABLES:
             raise ValueError(f"Table '{table_name}' not allowed")
@@ -4340,7 +4450,8 @@ class PostgresDB:
             if page == -1:
                 page = max(1, math.ceil(total / page_size))
 
-            offset = (page - 1) * page_size
+            if offset is None:
+                offset = (page - 1) * page_size
 
             # Get schema for type info
             columns = await self.get_table_schema(table_name)
@@ -4375,6 +4486,7 @@ class PostgresDB:
             "total": total,
             "page": page,
             "pageSize": page_size,
+            "offset": offset,
         }
 
     # =========================================================================
@@ -4694,6 +4806,8 @@ class PostgresDB:
                        j.config_override AS _workspace_config_override,
                        j.context AS _workspace_context,
                        j.context->'snapshot'->>'status' AS snapshot_status,
+                       j.completed_at AS _completed_at,
+                       j.updated_at AS _updated_at,
                        -- Whether the job plans in phases (shared.job_phases),
                        -- as admission wrote it on the job; NULL when unknown.
                        CASE j.config_override->>'phases' WHEN 'true' THEN true
@@ -4810,6 +4924,7 @@ class PostgresDB:
         from orchestrator.services.job_workspace_restore_record import (
             workspace_restored_from,
         )
+        from orchestrator.services.snapshot_retention import snapshot_kept_until
 
         for row in rows:
             # Decoded once; every reader below takes the dicts.
@@ -4837,6 +4952,14 @@ class PostgresDB:
                 row["workspace_restored_from"],
                 row["workspace_restored_at"],
             ) = workspace_restored_from(workspace_context)
+            row["snapshot_kept_until"] = snapshot_kept_until(
+                {
+                    "status": row.get("status"),
+                    "context": workspace_context,
+                    "completed_at": row.pop("_completed_at", None),
+                    "updated_at": row.pop("_updated_at", None),
+                }
+            )
             if not row.get("_vm_creation"):
                 row["_vm_creation"] = preflight_creation_progress(workspace_context)
             if row.get("status") in {"created", "paused"} and not row.get(
@@ -4918,7 +5041,8 @@ class PostgresDB:
                        j.error_message, j.error_details, j.runner_kind,
                        j.execution_lane, j.network_tier,
                        j.created_by_thread_id, j.wake_on_complete,
-                       j.created_at, j.updated_at, j.description, j.title,
+                       j.created_at, j.updated_at, j.completed_at,
+                       j.description, j.title,
                        j.context,
                        (p.main_cloud_folder_handle IS NOT NULL) AS project_has_cloud_folder,
                        wr.workspace_recovery AS _workspace_recovery,
@@ -5022,6 +5146,7 @@ class PostgresDB:
         automation_id: str | None = None,
         officer_role: str | None = None,
         creator_grant_id: str | None = None,
+        create_key: Any = None,
     ) -> Dict[str, Any]:
         """Create a new job.
 
@@ -5114,6 +5239,10 @@ class PostgresDB:
                 default, except for work that other work starts.
 
             creator_grant_id: Current worker delivery requesting independent work.
+            create_key: The request's idempotency key
+                (``services.job_create_keys.JobCreateKey``), claimed with the
+                INSERT. Raises ``JobCreateKeyTaken`` when another request
+                with the key created its job first.
             automation_id: The automation that fired this job. Only
                 ``services.automations.create_job_from_automation`` passes it;
                 no request body or tool argument reaches this parameter.
@@ -5194,6 +5323,8 @@ class PostgresDB:
         # caller-provided job context may never seed/reset its counter or
         # forge a circuit-trip diagnostic.
         context.pop(_LEASE_RECOVERY_CONTEXT_KEY, None)
+        # Only a person's approval of a stop writes it, and a new job has none.
+        context.pop(PHASE_APPROVAL_KEY, None)
         if authoritative_officer_admission:
             if conn is None:
                 raise ValueError(
@@ -5294,6 +5425,12 @@ class PostgresDB:
 
             from shared.worker_queue import lock_workspace_recovery_membership
 
+            # First, before any other lock: a repeat of a request that is
+            # still inserting waits here for its outcome.
+            if create_key is not None:
+                from orchestrator.services import job_create_keys
+
+                await job_create_keys.claim(active_conn, create_key, job_uuid)
             # Publish inherited membership under the same owner lock used by
             # recovery's dependent scan, before taking any jobs-row lock.
             if context.get("inherits_parent_workspace") in (True, "true"):
@@ -9782,7 +9919,8 @@ class PostgresDB:
         "no checkpoint" verdict may flip the lane. sqlite-backed deployments
         keep checkpoints on the agent where this DB cannot see them, and a
         transient probe error must not turn a mid-flight job into a fresh
-        start — the agent-side brief hydration + tripwire cover those.
+        start — the agent-side brief hydration + tripwire cover those. A
+        missing table is no such error: it proves that no job here ever ran.
         """
         if os.getenv("CHECKPOINTER_BACKEND", "sqlite").strip().lower() != "postgres":
             return True
@@ -9796,6 +9934,12 @@ class PostgresDB:
                     )
                 )
         except Exception as e:
+            if getattr(e, "sqlstate", None) == "42P01" and not (
+                os.getenv("CHECKPOINT_DB_URL") or build_postgres_url("CHECKPOINT")
+            ):
+                # Agents create the table with their first job: no job on this
+                # database ran yet. A dedicated store is not visible from here.
+                return False
             logger.warning(
                 "job_has_checkpoint: probe failed for %s (%s: %s) — assuming a "
                 "checkpoint exists (resume lane)",
@@ -9804,6 +9948,11 @@ class PostgresDB:
                 e,
             )
             return True
+
+    @property
+    def _never_prunable_checkpoint_threads(self) -> set[str]:
+        """Threads whose prune the database refused for good, since the start."""
+        return self.__dict__.setdefault("_checkpoint_threads_refused_for_good", set())
 
     async def _acquire_checkpoint_prune_authority(
         self,
@@ -9918,11 +10067,27 @@ class PostgresDB:
                     return _CheckpointPruneAuthority(allowed=False, coordinated=False)
                 if unresolved:
                     if strict:
-                        raise RuntimeError(
+                        raise JobCheckpointPruneBlocked(
                             "strict checkpoint prune blocked by legacy workspace recovery"
                         )
                     return _CheckpointPruneAuthority(allowed=False, coordinated=False)
                 return _CheckpointPruneAuthority(allowed=True, coordinated=False)
+            if (
+                not strict
+                and getattr(exc, "sqlstate", None) == "23514"
+                and _RETIRED_JOB_VM_OWNER in str(exc)
+            ):
+                never_prunable = self._never_prunable_checkpoint_threads
+                if thread_id not in never_prunable:
+                    never_prunable.add(thread_id)
+                    logger.info(
+                        "%s: the checkpoint rows of %s stay, its job is gone and "
+                        "had a VM or another cleanup, so no prune is ever "
+                        "admitted; the retention sweep skips the thread from now on",
+                        source,
+                        thread_id,
+                    )
+                return _CheckpointPruneAuthority(allowed=False, coordinated=True)
             level = logging.WARNING
             logger.log(
                 level,
@@ -9998,7 +10163,7 @@ class PostgresDB:
                 permit.reason or "workspace recovery unresolved",
             )
             if strict:
-                raise RuntimeError(
+                raise JobCheckpointPruneBlocked(
                     "strict checkpoint prune blocked by workspace recovery authority"
                 )
             return _CheckpointPruneAuthority(allowed=False, coordinated=True)
@@ -10621,7 +10786,8 @@ class PostgresDB:
         job is no longer ended. Its outcome is kept under
         ``f"{thread_id}:delete"``. A thread whose job has an open admission of
         another cleanup is left out, since its steps would be refused, and
-        counted in ``held_by_other_cleanup``.
+        counted in ``held_by_other_cleanup``. A thread the database refused for
+        good (a job that is gone and had a VM) is tried once per process.
 
         The pass also counts the checkpoint cleanup admissions open for longer
         than ``stale_admission_after_s``. A refused or gated pass reports a
@@ -10752,6 +10918,7 @@ class PostgresDB:
         rate = await self._resolve_checkpoint_prune_rate(wal_rate_bytes_s)
         pacer = CheckpointPrunePacer(rate)
 
+        candidate_threads -= self._never_prunable_checkpoint_threads
         held = candidate_threads & held_owners
         candidate_threads -= held
 
@@ -13536,7 +13703,8 @@ class PostgresDB:
         updates = stamp_pinned_resume_input_ids(updates)
         query = (
             "UPDATE jobs "
-            "SET context = COALESCE(context, '{}'::jsonb) || $1::jsonb, "
+            "SET context = COALESCE(context, '{}'::jsonb)"
+            f"{phase_approval_drop_sql(updates)} || $1::jsonb, "
             "    updated_at = CURRENT_TIMESTAMP "
             "WHERE id = $2"
         )
@@ -17390,6 +17558,7 @@ class PostgresDB:
             "cloud_outbox",
             "cloud_mount_delivered",
             "cloud_mount_names",
+            "cloud_uploads_lost",
         }
     )
 
@@ -17398,8 +17567,9 @@ class PostgresDB:
     ) -> bool:
         """Set top-level ``threads.metadata`` keys of a session's cloud
         folders (main cloud slices 3 and 6.1): ``cloud_mount_rule``,
-        ``cloud_outbox``, ``cloud_mount_delivered`` and
-        ``cloud_mount_names``, each replaced whole. Any other key is
+        ``cloud_outbox``, ``cloud_mount_delivered``, ``cloud_mount_names``
+        and ``cloud_uploads_lost`` (the files a forced End gave up), each
+        replaced whole. Any other key is
         refused.
 
         Returns True if the thread was updated, False if not found.
@@ -19544,7 +19714,7 @@ class PostgresDB:
         """A terminal Job may create only its owner-requested, supported IDE."""
 
         session = state.get("ide_session")
-        statuses = {"restoring", "expired", "failed"}
+        statuses = {"restoring", "expired", "deleted", "failed"}
         if allow_live:
             statuses.update({"active", "idle"})
         if not isinstance(session, dict) or session.get("status") not in statuses:
@@ -20245,7 +20415,8 @@ class PostgresDB:
             "r.cancel_requested_at,r.startup_protocol_version,r.startup_stage,"
             "r.startup_state,r.startup_reason_code,r.scheduled_at,"
             "r.ready_budget_seconds,r.pull_budget_seconds,r.ssh_budget_seconds,"
-            "r.startup_exit_code,"
+            "r.startup_exit_code,r.id AS reservation_id,"
+            f"j.{owner_json}->'{WORKSPACE_START_RETRY_KEY}' AS start_retry,"
             f"j.{owner_json} #>> '{{workspace_container,status}}' AS workspace_status "
             f"FROM {owner_table} j JOIN "
             "managed_repository_workspace_creation_reservations r "
@@ -20271,10 +20442,19 @@ class PostgresDB:
         async with self.acquire() as conn:
             rows = await conn.fetch(query, ids, owner_kind)
         views: dict[UUID, WorkspaceCreationView] = {}
+        retry_limit = workspace_start_retry_limit()
         for row in rows:
             view = public_workspace_creation_view(row)
-            if view is not None:
-                views[row["owner_id"]] = view
+            if view is None:
+                continue
+            if owner_kind == "job":
+                view = with_start_retries(
+                    view,
+                    _json_object_or_empty(row["start_retry"]),
+                    reservation_id=row["reservation_id"],
+                    limit=retry_limit,
+                )
+            views[row["owner_id"]] = view
         return views
 
     async def container_workspace_network_checks(
@@ -24387,9 +24567,10 @@ class PostgresDB:
 
         Only while the intent still carries this request's last lease
         (``held_until``): a hold another request has renewed since is left
-        alone. Afterwards the hold predicate is FALSE for this admission, so
-        the clean-up's next pass takes over a teardown the request left
-        unfinished.
+        alone, and so is a workspace kept because its files could not be
+        saved (``unsaved_workspace``). Afterwards the hold predicate is FALSE
+        for this admission, so the clean-up's next pass takes over a teardown
+        the request left unfinished.
         """
 
         try:
@@ -24411,10 +24592,16 @@ class PostgresDB:
                 "AND intent.runtime_incarnation = $2::uuid "
                 "AND intent.settled_at IS NULL "
                 "AND intent.eligible_after = $3 "
+                "AND NOT EXISTS (SELECT 1 FROM jobs AS job "
+                "WHERE job.id = intent.owner_id "
+                "AND job.context -> $4::text ->> 'runtime_incarnation' "
+                "= intent.runtime_incarnation::text "
+                "AND job.context -> $4::text -> 'let_go' IS NULL) "
                 "RETURNING intent.id",
                 owner_uuid,
                 runtime,
                 held_until,
+                UNSAVED_WORKSPACE_KEY,
             )
         return released is not None
 
@@ -27290,6 +27477,8 @@ class PostgresDB:
                     workspace["host"] = host
                 workspace.pop("error", None)
                 context["workspace_container"] = workspace
+                # This start worked: the next one has its automatic retries.
+                context.pop(WORKSPACE_START_RETRY_KEY, None)
                 context["_workspace_binding"] = {
                     "generation": str(uuid4()),
                     "kind": "remote",
@@ -30429,6 +30618,20 @@ class PostgresDB:
                     )
                     return selected
 
+    async def list_job_tasks(self, job_id: str) -> List[Dict[str, Any]]:
+        """The list of steps the job's agent keeps for itself, oldest first."""
+        rows = await self.fetch(
+            """
+            SELECT task_number, description, status, priority, notes,
+                   created_at, completed_at
+            FROM job_tasks
+            WHERE job_id = $1::uuid
+            ORDER BY task_number
+            """,
+            job_id,
+        )
+        return [dict(row) for row in rows]
+
     async def get_job_progress(self, job_id: str) -> Dict[str, Any] | None:
         """Get the control-row basis for a job's progress/liveness answer.
 
@@ -32639,6 +32842,46 @@ class PostgresDB:
             )
             return True
 
+    async def mark_verification_skipped(self, job_id: str) -> bool:
+        """Record that a finished job never got its configured review.
+
+        One statement, so the check and the ``context`` merge see the same row:
+        no recorded round, no critic that started (one still ``created`` has
+        not), and no earlier mark. The caller has established that the job's
+        configuration asks for a review. True when the mark was written.
+        """
+        try:
+            uuid_val = UUID(job_id)
+        except (ValueError, TypeError, AttributeError):
+            return False
+
+        async with self.acquire() as conn:
+            result = await conn.execute(
+                """
+                UPDATE jobs AS p
+                   SET context = COALESCE(p.context, '{}'::jsonb)
+                                 || jsonb_build_object(
+                                        'verification_skipped',
+                                        jsonb_build_object('at', CURRENT_TIMESTAMP)
+                                    ),
+                       updated_at = CURRENT_TIMESTAMP
+                 WHERE p.id = $1
+                   AND p.context->'verification_skipped' IS NULL
+                   AND NOT (
+                         jsonb_typeof(p.context->'verification_rounds') = 'array'
+                         AND p.context->'verification_rounds' <> '[]'::jsonb
+                       ) IS TRUE
+                   AND NOT EXISTS (
+                         SELECT 1 FROM jobs c
+                          WHERE c.parent_job_id = p.id
+                            AND c.context->>'verification_target' IS NOT NULL
+                            AND c.status <> 'created'
+                       )
+                """,
+                uuid_val,
+            )
+        return result == "UPDATE 1"
+
     async def get_verification_critic_for_round(
         self, target_job_id: str, verification_round: int
     ) -> Optional[Dict[str, Any]]:
@@ -33234,6 +33477,13 @@ class PostgresDB:
           ``wake_notified_status IS DISTINCT FROM status`` keeps it from
           re-firing what was already delivered.
 
+        A wake for a pinned session that is asleep or being retired is left
+        unclaimed: that session refuses new input until it is back
+        (``persist_input_delivery``), so each claim would only spend one of the
+        few attempts before the wake is buried. An officer's wake is claimed
+        anyway, since it becomes an officer event and needs no runtime. An
+        ``ended`` session is claimed as well: it may never come back.
+
         INDEX CONTRACT: the states are LITERAL SQL here so the partial index
         idx_jobs_wake_pending (migration 0071) applies. Rewriting any of them to
         ``wake_state = ANY($n)`` makes the predicate non-immutable at plan time
@@ -33244,7 +33494,7 @@ class PostgresDB:
         """
         async with self.acquire() as conn:
             rows = await conn.fetch(
-                """
+                f"""
                 UPDATE jobs j
                    SET wake_state = 'sending',
                        wake_claimed_at = NOW(),
@@ -33268,6 +33518,16 @@ class PostgresDB:
                                     AND status IN ('completed', 'failed',
                                                    'cancelled', 'pending_review')
                                     AND wake_notified_status IS DISTINCT FROM status)
+                               )
+                           AND NOT EXISTS (
+                                SELECT 1 FROM threads t
+                                 WHERE t.id = jobs.created_by_thread_id
+                                   AND t.execution_lane = 'pinned'
+                                   AND (t.status IN ('suspended', 'ending')
+                                        OR (t.status <> 'ended'
+                                            AND t.runtime_retirement_token
+                                                IS NOT NULL))
+                                   AND NOT ({self.OFFICER_ENABLED_SQL})
                                )
                          ORDER BY updated_at
                          FOR UPDATE SKIP LOCKED
@@ -37148,6 +37408,7 @@ class PostgresDB:
                                live.completion_outcome_kind,
                                claim.completion_outcome_kind_at_delete
                            ) AS completion_outcome_kind,
+                           live.freeze_data->>'task_status' AS task_status,
                            claim.claimed_at AS created_at,
                            COALESCE(live.updated_at, claim.job_deleted_at,
                                     claim.claimed_at) AS updated_at,
@@ -38787,6 +39048,7 @@ class PostgresDB:
         context_merge.pop(WORKER_EXECUTION_HOLD_KEY, None)
         # Fixed literals chosen by trusted booleans — never caller SQL.
         drop_decision = " - 'completion_decision'" if void_completion_decision else ""
+        drop_approval = phase_approval_drop_sql(context_merge)
         # Accepted new execution closes its human-wait episode in this same
         # guarded statement, including after the feature is switched off.
         # Pure reprovisioning preserves the pending human decision and clock.
@@ -38899,7 +39161,7 @@ class PostgresDB:
         return await conn.fetchrow(
             f"""
             UPDATE jobs
-               SET context = ({context_base}{drop_decision}{control_drop})
+               SET context = ({context_base}{drop_decision}{drop_approval}{control_drop})
                              || $2::jsonb
                              || CASE
                                     WHEN freeze_data IS NULL THEN '{{}}'::jsonb
@@ -39030,7 +39292,13 @@ class PostgresDB:
             )
         )
 
-    async def resume_pinned_job_in_process(self, job_id: str) -> bool:
+    async def resume_pinned_job_in_process(
+        self,
+        job_id: str,
+        context_merge: Dict[str, Any] | None = None,
+        *,
+        expected_status: str,
+    ) -> bool:
         """Resume a parked pinned agent's job without re-entering dispatch.
 
         The agent is still running in-process and holds the job's lease, so
@@ -39038,7 +39306,9 @@ class PostgresDB:
         processing with the agent still assigned is a dispatch boundary to
         migration 0175's fence, so the statement re-affirms authority for the
         agent and lease the row already carries; omitting the marker makes
-        Postgres refuse the resume outright.
+        Postgres refuse the resume outright. ``context_merge`` joins the same
+        statement. False when the job left ``expected_status`` meanwhile (a
+        cancel won), or another owner has it.
         """
 
         authority_sql = pinned_dispatch_authority_jsonb_sql(
@@ -39059,13 +39329,14 @@ class PostgresDB:
                    SET status = 'processing',
                        freeze_data = NULL,
                        context = jsonb_set(
-                           COALESCE(context, '{{}}'::jsonb),
+                           COALESCE(context, '{{}}'::jsonb) || $2::jsonb,
                            '{{{WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY}}}',
                            {authority_sql},
                            true
                        ),
                        updated_at = CURRENT_TIMESTAMP
                  WHERE id = $1::uuid
+                   AND status::text = $3::text
                    AND NOT EXISTS (SELECT 1 FROM vm_idle_operations idle
                        WHERE idle.owner_kind='job' AND idle.owner_id=jobs.id
                          AND idle.closed_at IS NULL)
@@ -39075,6 +39346,8 @@ class PostgresDB:
                 RETURNING id
                 """,
                 UUID(job_id) if isinstance(job_id, str) else job_id,
+                json.dumps(context_merge or {}),
+                expected_status,
             )
         return updated is not None
 
@@ -39223,7 +39496,7 @@ class PostgresDB:
                SET context = (
                        COALESCE(context, '{{}}'::jsonb)
                        - '{_LEASE_RECOVERY_CONTEXT_KEY}'
-                       - 'completion_decision'
+                       - 'completion_decision'{phase_approval_drop_sql(context_merge)}
                    )
                    || $2::jsonb
                    || CASE WHEN freeze_data IS NULL THEN '{{}}'::jsonb
@@ -39683,6 +39956,7 @@ class PostgresDB:
         lift_operator_pause_hold: str | None = None,
         retirable_attention_reasons: frozenset[str] = frozenset(),
         completion_commands_enabled: bool = False,
+        automatic_retry_limit: int | None = None,
     ) -> dict[str, Any] | None:
         """Join a Resume to the paused or created Job's workspace creation
         still in flight.
@@ -39705,7 +39979,16 @@ class PostgresDB:
         - ``start_failed``: attention for any other reason; nothing written;
         - ``not_started``: a created Job was given feedback; nothing written;
         - ``conflict``: a newer hold, a worker hold or a completion control
-          claim owns the Job; nothing written.
+          claim owns the Job; nothing written;
+        - ``retries_used``: only with ``automatic_retry_limit``; nothing
+          written.
+
+        ``automatic_retry_limit`` marks the call as SRW's own, not a
+        person's: a ``retire`` is counted in ``_workspace_start_retry`` in
+        this transaction, at most that often per start of the job. A start
+        already counted (another replica, or a pass that died before it
+        retired the Pod) answers ``retire`` again without a second count. A
+        person's ``retire`` removes the count.
         """
 
         try:
@@ -39798,23 +40081,42 @@ class PostgresDB:
                 if feedback and owner["status"] == "created":
                     return {**result, "outcome": "not_started"}
                 merge: dict[str, Any] = {}
+                drop_start_retry = False
+                if outcome == "retire":
+                    record = context.get(WORKSPACE_START_RETRY_KEY)
+                    if automatic_retry_limit is None:
+                        drop_start_retry = record is not None
+                    elif not retry_names_start(record, receipt["id"]):
+                        used = start_retries_used(record)
+                        if used >= automatic_retry_limit:
+                            return {**result, "outcome": "retries_used"}
+                        merge[WORKSPACE_START_RETRY_KEY] = {
+                            "count": used + 1,
+                            "reservation_id": str(receipt["id"]),
+                            "reason_code": receipt["startup_reason_code"],
+                            "at": datetime.now(timezone.utc).isoformat(),
+                        }
                 queued = context.get("queued_feedback")
                 if feedback:
                     if isinstance(queued, str) and queued:
-                        if feedback not in queued:
-                            merge["queued_feedback"] = f"{queued}\n\n---\n\n{feedback}"
+                        joined = joined_queued_feedback(queued, feedback)
+                        if joined != queued:
+                            merge["queued_feedback"] = joined
                     else:
                         merge["queued_feedback"] = feedback
                         merge["queued_feedback_reason"] = feedback_reason
                         merge["queued_feedback_delivery_id"] = str(uuid4())
-                if merge or hold is not None:
+                if merge or hold is not None or drop_start_retry:
                     base = (
                         operator_pause_hold_lift_sql("context")
                         if hold is not None
                         else "COALESCE(context, '{}'::jsonb)"
                     )
+                    if drop_start_retry:
+                        base = f"(({base}) - '{WORKSPACE_START_RETRY_KEY}')"
                     updated = await conn.fetchval(
-                        f"UPDATE jobs SET context = {base} || $2::jsonb, "
+                        "UPDATE jobs SET context = "
+                        f"{base}{phase_approval_drop_sql(merge)} || $2::jsonb, "
                         "updated_at = CURRENT_TIMESTAMP "
                         "WHERE id=$1 AND status::text=$3 RETURNING id",
                         job_uuid,
@@ -41389,6 +41691,7 @@ class PostgresDB:
         status: str | None = None,
         *,
         include_other_users: bool = False,
+        token_project_id: str | None = None,
     ) -> List[Dict[str, Any]]:
         """List SESSION threads with optional filters.
 
@@ -41404,6 +41707,12 @@ class PostgresDB:
         first overall. Two capped halves rather than one cap over the whole
         table, so a busy installation never pushes the admin's own sessions
         (the rail's Recents) out of the answer.
+
+        A session without an owner (its user was deleted) is one of the
+        others: only an admin may open it (``require_thread_owner``).
+
+        ``token_project_id`` is the project the caller's token is restricted
+        to: only sessions the token may open are listed.
         """
         conditions = ["kind = 'session'"]
         params = []
@@ -41411,8 +41720,8 @@ class PostgresDB:
 
         own_clause = others_clause = None
         if user_id:
-            own_clause = f"(user_id = ${idx} OR user_id IS NULL)"
-            others_clause = f"user_id <> ${idx}"
+            own_clause = f"user_id = ${idx}"
+            others_clause = f"user_id IS DISTINCT FROM ${idx}"
             conditions.append(own_clause)
             params.append(user_id)
             idx += 1
@@ -41423,6 +41732,10 @@ class PostgresDB:
         if status:
             conditions.append(f"status = ${idx}")
             params.append(status)
+            idx += 1
+        if token_project_id:
+            conditions.append(_session_in_project_sql("threads", f"${idx}::uuid"))
+            params.append(token_project_id)
             idx += 1
 
         where = f"WHERE {' AND '.join(conditions)}"
@@ -43572,6 +43885,48 @@ class PostgresDB:
             else after,
             "exhausted": len(rows) < bounded_limit,
         }
+
+    async def list_timed_out_job_creations(
+        self, *, reasons: Sequence[str], retry_limit: int, limit: int = 5
+    ) -> list[dict[str, Any]]:
+        """Jobs whose workspace start ran out of time and may start again by
+        itself, oldest first.
+
+        Each row is a hint: :meth:`join_resume_to_job_workspace_creation`
+        checks the job again under its lock and counts the retry.
+        """
+
+        rows = await self.fetch(
+            "SELECT r.owner_id AS job_id, r.id AS reservation_id, "
+            "r.startup_reason_code AS reason_code "
+            "FROM managed_repository_workspace_creation_reservations r "
+            "JOIN jobs j ON j.id=r.owner_id "
+            "WHERE r.owner_kind='job' AND r.scope='workspace_container' "
+            "AND r.operation_kind='create' AND r.phase='runtime_bound' "
+            "AND r.startup_protocol_version=1 AND r.settled_at IS NULL "
+            "AND r.cancel_requested_at IS NULL "
+            "AND r.runtime_incarnation IS NOT NULL "
+            "AND r.startup_state='attention' "
+            "AND r.startup_reason_code=ANY($1::text[]) "
+            "AND j.status IN ('created','paused') "
+            "AND NOT (j.context ? '_worker_execution_hold') "
+            f"AND NOT (j.context ? '{OPERATOR_PAUSE_HOLD_CONTEXT_KEY}') "
+            "AND j.context->'workspace_container'->>'_creation_reservation_id'"
+            "=r.id::text "
+            "AND NOT EXISTS (SELECT 1 FROM managed_repository_workspace_cleanup_intents c "
+            "WHERE c.owner_kind='job' AND c.owner_id=j.id "
+            "AND c.scope='workspace_container' AND c.settled_at IS NULL) "
+            f"AND (j.context->'{WORKSPACE_START_RETRY_KEY}'->>'reservation_id'"
+            "=r.id::text OR CASE WHEN "
+            f"jsonb_typeof(j.context->'{WORKSPACE_START_RETRY_KEY}'->'count')"
+            f"='number' THEN (j.context->'{WORKSPACE_START_RETRY_KEY}'->>'count')"
+            "::numeric ELSE 0 END<$2::int) "
+            "ORDER BY r.created_at, r.id LIMIT $3",
+            list(reasons),
+            int(retry_limit),
+            max(1, min(int(limit), 64)),
+        )
+        return [dict(row) for row in rows]
 
     async def list_unobserved_job_creation_receipts(self, *, limit=16):
         """Open v1 Job receipts whose lease ran out: nothing has observed them.
@@ -54186,7 +54541,7 @@ class PostgresDB:
                     thread_uuid,
                 )
                 if unfinished_memory:
-                    raise RuntimeError(
+                    raise SessionMemoryEffectsPending(
                         "permanent thread delete waits for final-memory extraction"
                     )
                 # Thread row first, then its jobs. Wake claim/finish/release
@@ -58380,6 +58735,7 @@ class PostgresDB:
 
         return [_datasource_row_to_dict(row) for row in rows]
 
+    @_writes_connector()
     async def update_project_datasource(
         self,
         project_id: str,
@@ -59451,12 +59807,15 @@ class PostgresDB:
         token_hash: str,
         token_prefix: str,
         last_four: str,
+        allow_admin_scope: bool,
     ) -> Dict[str, Any] | None:
         """Issue a successor for a PAT, name+scopes+expiry inherited.
 
         Sets ``old.superseded_by = new.id``. The old row stays valid for
         24h (cleanup loop revokes it). Returns the new row, or None if
         the old token wasn't found / belonged to another user / wrong kind.
+        Raises ``PermissionError`` and stores nothing when the old token
+        holds ``admin`` and ``allow_admin_scope`` is false.
         """
         async with self.acquire() as conn:
             async with conn.transaction():
@@ -59472,6 +59831,8 @@ class PostgresDB:
                 )
                 if not old:
                     return None
+                if not allow_admin_scope and "admin" in (old["scopes"] or []):
+                    raise PermissionError("the source token holds the admin scope")
                 new = await conn.fetchrow(
                     """
                     INSERT INTO auth_tokens (user_id, name, token_hash,
@@ -60593,6 +60954,10 @@ class PostgresDB:
         is_admin: bool = False,
     ) -> Dict[str, Any] | None:
         """Return an expert only when the principal may select it."""
+        try:
+            wanted = UUID(str(expert_id))
+        except ValueError:
+            return None  # the caller's text; a value that is no id names no expert
         proj = [UUID(str(p)) for p in (project_ids or [])]
         row = await self.fetchrow(
             """
@@ -60609,7 +60974,7 @@ class PostgresDB:
                 )
               )
             """,
-            UUID(str(expert_id)),
+            wanted,
             UUID(str(user_id)),
             proj,
             is_admin,
@@ -61878,7 +62243,8 @@ class PostgresDB:
                 return dict(row)
 
     async def delete_system_llm_endpoint(self, endpoint_id: str) -> bool:
-        """Delete a system endpoint (cascades to model rows)."""
+        """Delete a system endpoint. The catalog rows that name it as their
+        ``provider_ref`` stay: no foreign key or trigger links them."""
         async with self.acquire() as conn:
             result = await conn.execute(
                 """
@@ -62537,10 +62903,12 @@ class PostgresDB:
           ``enabled=false`` row is treated as absent, and the first
           enabled catalog row for the capability (sorted alphabetically by
           ``display_label``) is returned instead.
-        - For any capability not in ``_CATALOG_CAPABILITIES`` the pin is
-          returned verbatim. As of catalog v1.1 every capability is
-          catalog-backed, so this branch is currently a no-op kept for
-          forward compat.
+        - A kind that is no capability of its own (``citation``, ``browser``,
+          ``search_fallback``) is validated the same way against the
+          capability it uses, but never falls back: these slots are the
+          admin's explicit choice, so an unusable pin means ``None``.
+        - A pin of a kind the catalog does not know (``builder``) is returned
+          verbatim.
         - Returns ``None`` only when no pin exists AND no enabled catalog
           row is available.
         - A pin-only capability (``image_generation``) never falls back: no
@@ -62550,19 +62918,18 @@ class PostgresDB:
           never a system default (restricted_models.md decision 6).
         """
         pinned = await self.get_default_llm_model(capability)
-        if capability not in self._CATALOG_CAPABILITIES:
+        needed = DEFAULT_PIN_CAPABILITY_BY_KIND.get(capability)
+        if needed is None:
             return pinned
         if pinned:
-            catalog_row = await self.resolve_catalog_model(
-                pinned, capability=capability
-            )
+            catalog_row = await self.resolve_catalog_model(pinned, capability=needed)
             if (
                 catalog_row is not None
                 and catalog_row.get("enabled")
                 and catalog_row.get("access", "everyone") != "restricted"
             ):
                 return pinned
-        if capability in self._PIN_ONLY_CAPABILITIES:
+        if needed != capability or capability in self._PIN_ONLY_CAPABILITIES:
             return None
         candidates = await self.list_models_by_capability_alphabetical(capability)
         if candidates:
@@ -63900,6 +64267,20 @@ class PostgresDB:
         async with self.acquire() as conn:
             return await effective_network_tier(conn, uuid_val, kind, default=default)
 
+    async def list_member_project_ids(self, user_id: str) -> List[UUID]:
+        """Every project a user is a member of, as ids: what an access check
+        needs. No row limit, no counts and no manifest, unlike
+        ``get_projects_for_user``; archived projects are included, because
+        their members keep access."""
+        try:
+            uuid_val = UUID(user_id)
+        except ValueError:
+            return []
+        rows = await self.fetch(
+            "SELECT project_id FROM project_members WHERE user_id = $1", uuid_val
+        )
+        return [r["project_id"] for r in rows]
+
     async def get_projects_for_user(
         self, user_id: str, limit: int = 100, statuses: List[str] | None = None
     ) -> List[Dict[str, Any]]:
@@ -63909,9 +64290,8 @@ class PostgresDB:
             user_id: User UUID as string
             limit: Maximum projects to return
             statuses: Lifecycle statuses to include. ``None`` (the default)
-                applies NO filter — every existing caller, including
-                ``user_visible_project_ids``, resolves *visibility* and must
-                keep seeing archived projects. ``GET /api/projects`` is the
+                applies NO filter. A check of what the user may reach asks
+                ``list_member_project_ids`` instead. ``GET /api/projects`` is the
                 one caller that narrows, and it passes ``['active']`` unless
                 the client asked otherwise. Unknown/NULL statuses always
                 survive the filter (see ``project_status_filter_sql``). A
@@ -63967,9 +64347,9 @@ class PostgresDB:
                 *params,
             )
 
-        from orchestrator.services.manifest_projects import hydrate_project_row
+        from orchestrator.services.manifest_projects import hydrate_listed_project_row
 
-        return [await hydrate_project_row(self, row) for row in rows]
+        return [await hydrate_listed_project_row(self, row) for row in rows]
 
     async def park_project_jobs_for_archive(self, project_id: str) -> int:
         """Park every not-yet-started job in ``project_id``. Returns the count.
@@ -68356,15 +68736,17 @@ class PostgresDB:
     async def get_job_by_short_id(self, short_id: str) -> Dict[str, Any] | None:
         """Look up a job by the first 8 characters of its UUID.
 
-        Used by the IMAP poller to resolve job from + sub-address.
+        Used by the IMAP poller to resolve job from + sub-address. The value
+        comes from an address anyone can write, so anything but those eight
+        hex characters matches no job.
         """
-        if not short_id or len(short_id) < 4:
+        if not re.fullmatch(r"[0-9a-fA-F]{8}", short_id or ""):
             return None
 
         async with self.acquire() as conn:
             row = await conn.fetchrow(
-                "SELECT * FROM jobs WHERE id::text LIKE $1 || '%' LIMIT 1",
-                short_id,
+                "SELECT * FROM jobs WHERE left(id::text, 8) = $1 LIMIT 1",
+                short_id.lower(),
             )
         return dict(row) if row else None
 
@@ -69445,12 +69827,14 @@ class PostgresDB:
         status: str = "all",
         source_kind: Optional[str] = None,
         source_id: Optional[str] = None,
+        project_id: Optional[str] = None,
     ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
         """Keyset page, newest first. ``before`` is ``"{created_at_iso}|{id}"``
         from a previous page; returns ``(rows, next_before)`` with the cursor
         set only when a ``limit + 1`` probe row proved there is more. A
         ``source_kind``/``source_id`` pair narrows to one source (the officer
-        card's "pages about this officer")."""
+        card's "pages about this officer"), ``project_id`` to the rows about
+        that project's work alone."""
         status_clause = self._NOTIFICATION_STATUS_CLAUSES.get(status)
         if status_clause is None:
             raise ValueError(f"unknown notification status filter {status!r}")
@@ -69464,6 +69848,9 @@ class PostgresDB:
             where.append(f"source_kind = ${len(params)}::text")
             params.append(str(source_id))
             where.append(f"source_id = ${len(params)}::text")
+        if project_id is not None:
+            params.append(UUID(str(project_id)))
+            where.append(_notification_in_project_sql(f"${len(params)}::uuid"))
         if before:
             ts_text, _, id_text = before.partition("|")
             params.append(datetime.fromisoformat(ts_text))
@@ -69491,12 +69878,35 @@ class PostgresDB:
             next_before = f"{last['created_at'].isoformat()}|{last['id']}"
         return page, next_before
 
+    async def notification_in_project(
+        self, notification_id: str, project_id: str
+    ) -> bool:
+        """Whether everything the row is about belongs to the project."""
+        async with self.acquire() as conn:
+            return bool(
+                await conn.fetchval(
+                    "SELECT 1 FROM notifications WHERE id = $1::uuid AND "
+                    + _notification_in_project_sql("$2::uuid"),
+                    UUID(str(notification_id)),
+                    UUID(str(project_id)),
+                )
+            )
+
     async def get_notification_counts(
-        self, *, recipient_kind: str, recipient_id: str
+        self,
+        *,
+        recipient_kind: str,
+        recipient_id: str,
+        project_id: Optional[str] = None,
     ) -> Dict[str, Any]:
+        params: List[Any] = [recipient_kind, UUID(str(recipient_id))]
+        in_project = ""
+        if project_id is not None:
+            params.append(UUID(str(project_id)))
+            in_project = " AND " + _notification_in_project_sql("$3::uuid")
         async with self.acquire() as conn:
             rows = await conn.fetch(
-                """
+                f"""
                 -- feature:unified-notifications
                 SELECT category,
                        count(*) FILTER (WHERE seen_at IS NULL)     AS unseen,
@@ -69504,11 +69914,10 @@ class PostgresDB:
                        count(*) FILTER (WHERE resolved_at IS NULL) AS pending
                   FROM notifications
                  WHERE recipient_kind = $1 AND recipient_id = $2
-                   AND archived_at IS NULL
+                   AND archived_at IS NULL{in_project}
                  GROUP BY category
                 """,
-                recipient_kind,
-                UUID(str(recipient_id)),
+                *params,
             )
         counts: Dict[str, Any] = {
             "unseen": 0,
@@ -69527,25 +69936,36 @@ class PostgresDB:
         return counts
 
     async def mark_notifications_seen(
-        self, *, recipient_kind: str, recipient_id: str, ids: List[str]
+        self,
+        *,
+        recipient_kind: str,
+        recipient_id: str,
+        ids: List[str],
+        project_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """Stamp ``seen_at`` once; never regresses an earlier stamp."""
         if not ids:
             return []
-        uuids = [UUID(str(i)) for i in ids]
+        params: List[Any] = [
+            recipient_kind,
+            UUID(str(recipient_id)),
+            [UUID(str(i)) for i in ids],
+        ]
+        in_project = ""
+        if project_id is not None:
+            params.append(UUID(str(project_id)))
+            in_project = " AND " + _notification_in_project_sql("$4::uuid")
         async with self.acquire() as conn:
             rows = await conn.fetch(
-                """
+                f"""
                 -- feature:unified-notifications
                 UPDATE notifications
                    SET seen_at = now()
                  WHERE recipient_kind = $1 AND recipient_id = $2
-                   AND id = ANY($3::uuid[]) AND seen_at IS NULL
+                   AND id = ANY($3::uuid[]) AND seen_at IS NULL{in_project}
                 RETURNING id, seen_at
                 """,
-                recipient_kind,
-                UUID(str(recipient_id)),
-                uuids,
+                *params,
             )
         return [dict(r) for r in rows]
 

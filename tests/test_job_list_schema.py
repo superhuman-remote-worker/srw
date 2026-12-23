@@ -193,5 +193,7 @@ def test_workspace_creation_view_documents_the_exit_code():
         "reason_code",
         "readiness_deadline_at",
         "exit_code",
+        "automatic_retries",
+        "automatic_retries_left",
     }
     assert "exit_code" in schema["required"]

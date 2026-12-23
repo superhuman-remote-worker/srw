@@ -46,6 +46,7 @@ from orchestrator.services.container_idle_settings import (
     container_idle_wait_seconds,
     container_restore_start_deadline_seconds,
 )
+from orchestrator.services.env_int import env_int
 from orchestrator.services.persistent_recycler import read_recycle_record
 from orchestrator.services.session_class_policy import require_stateless_workspace
 from orchestrator.services.session_provisioner import ensure_session_workspace
@@ -475,8 +476,8 @@ async def thread_permission_notify_sweeper(
 
     Best-effort. Survives transient errors by logging and continuing.
     """
-    interval_s = int(os.environ.get("HEADLESS_NOTIFY_INTERVAL_S", "30"))
-    age_threshold_s = int(os.environ.get("HEADLESS_NOTIFY_AGE_S", "30"))
+    interval_s = env_int("HEADLESS_NOTIFY_INTERVAL_S", 30)
+    age_threshold_s = env_int("HEADLESS_NOTIFY_AGE_S", 30)
     logger.info(
         "Headless permission-notify sweeper started (interval=%ds, age_threshold=%ds)",
         interval_s,

@@ -146,9 +146,27 @@ may override it. It is not a resource-based safe-concurrency recommendation.
 The admin endpoint reports its maximum as unknown until it has authoritative
 controller configuration, even when this Helm value is configured.
 
+## Two installations on one cluster
+
+Two SRW installations (staging and production, for example) can run VMs on one
+cluster. Each keeps its own policy, budgets and reservations, and neither reads
+the other's. A VM of the other installation counts as external demand on its
+node, as any other workload does.
+
+- Give each installation its own namespace and its own `stableClusterId`, and
+  keep both stable.
+- Choose the two `installationBudget` values so that together they fit the free
+  capacity of the nodes that both can use, minus `nodeHeadroom`.
+  `vmController.maxConcurrentVms` counts only the VMs of its own installation.
+- A VM that one installation has admitted but Kubernetes has not placed yet is
+  charged to no node. Within one inventory refresh both installations can admit
+  a VM for the same free room; the later launcher then stays `Pending` until
+  the room is free. Budgets that fit together avoid this, and so does giving
+  each installation its own nodes.
+
 ## Reading capacity
 
-In Cockpit, open **Admin → Capacity → VM capacity**. Each installed cluster has
+In Cockpit, open **Settings → Capacity → VM capacity**. Each installed cluster has
 its own policy mode, inventory freshness, configured admission budgets, count
 backstop, waiting and teardown diagnostics, durable holds, and six-dimensional
 resource tables. Expand **Nodes**

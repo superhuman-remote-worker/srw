@@ -1,7 +1,8 @@
-import {Injector, runInInjectionContext, signal} from '@angular/core';
+import {Injector, NO_ERRORS_SCHEMA, runInInjectionContext, signal} from '@angular/core';
+import {TestBed} from '@angular/core/testing';
 import {HttpErrorResponse} from '@angular/common/http';
 import {ActivatedRoute, Router} from '@angular/router';
-import {TranslocoService} from '@jsverse/transloco';
+import {TranslocoPipe, TranslocoService, TranslocoTestingModule} from '@jsverse/transloco';
 import {of, Subject, throwError} from 'rxjs';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 
@@ -18,6 +19,7 @@ import {
 } from '../../core/models/api.model';
 import {ApiService} from '../../core/services/api.service';
 import {CapabilitiesService} from '../../core/services/capabilities.service';
+import {ProjectNamePipe} from '../../core/pipes/project-name.pipe';
 import {PersonalMemoryService} from '../../core/services/personal-memory.service';
 import {ErrorMessageService} from '../../core/services/error-message.service';
 import {UserService} from '../../core/services/user.service';
@@ -573,6 +575,15 @@ describe('ProjectDetailPageComponent repository access', () => {
 
     expect(api.ensureProjectRepoAccess).toHaveBeenCalledTimes(1);
     expect(api.ensureProjectRepoAccess).toHaveBeenCalledWith('project-a');
+  });
+});
+
+describe('ProjectDetailPageComponent new chat', () => {
+  it('opens a new chat in this project', () => {
+    const {component} = createComponent();
+    component.startChatInProject();
+    const router = (component as unknown as {router: {navigate: ReturnType<typeof vi.fn>}}).router;
+    expect(router.navigate).toHaveBeenCalledExactlyOnceWith(['/'], {queryParams: {project: 'project-a'}});
   });
 });
 
@@ -1367,6 +1378,94 @@ describe('ProjectDetailPageComponent cloud storage settings', () => {
   });
 });
 
+describe('ProjectDetailPageComponent cloud link', () => {
+  // The real template with inert child elements: what the page says the link is.
+  // `owner` is the project's owner; the viewer is user-1.
+  const cloudLinks = (isDefault: boolean, {owner = 'user-1', isAdmin = false} = {}) => {
+    const project = {
+      id: 'project-a',
+      name: 'Agentur',
+      status: 'active',
+      is_default: isDefault,
+      cloud_storage_url: 'https://cloud.example/files',
+    };
+    TestBed.configureTestingModule({
+      imports: [
+        TranslocoTestingModule.forRoot({
+          langs: {en},
+          translocoConfig: {availableLangs: ['en'], defaultLang: 'en'},
+          preloadLangs: true,
+        }),
+      ],
+      providers: [
+        {
+          provide: ApiService,
+          useValue: {
+            ...createComponent({userRole: 'owner'}).api,
+            getUsers: () => of([]),
+            getExpertDetail: () => of(null),
+          },
+        },
+        {provide: ActivatedRoute, useValue: {paramMap: of({get: () => null}), queryParamMap: of({get: () => null})}},
+        {provide: Router, useValue: {navigate: vi.fn()}},
+        {provide: UserService, useValue: {currentUser: signal({id: 'user-1', is_admin: isAdmin})}},
+        {
+          provide: CapabilitiesService,
+          useValue: {
+            datasourceScopeAutoAttachAvailable: () => true,
+            datasourceScopeAutoAttachAvailability$: of(true),
+            personalMemoryAvailable: () => true,
+            canRunUnattendedOperations: () => true,
+          },
+        },
+        {provide: PersonalMemoryService, useValue: {}},
+        {provide: ViewportService, useValue: {isMobile: signal(false)}},
+        {provide: ConnectorDriversService, useValue: {drivers: signal(null), load: vi.fn(), forType: () => null}},
+      ],
+    }).overrideComponent(ProjectDetailPageComponent, {
+      set: {imports: [TranslocoPipe, ProjectNamePipe], schemas: [NO_ERRORS_SCHEMA]},
+    });
+    const fixture = TestBed.createComponent(ProjectDetailPageComponent);
+    fixture.componentInstance.project.set(project as never);
+    fixture.componentInstance.members.set([{project_id: 'project-a', user_id: owner, role: 'owner', joined_at: ''}]);
+    const links = (tab: 'overview' | 'settings') => {
+      fixture.componentInstance.activeTab.set(tab);
+      fixture.detectChanges();
+      const link = (fixture.nativeElement as HTMLElement).querySelector(`a[href="${project.cloud_storage_url}"]`);
+      const text = (element: Element | null | undefined) => element?.textContent?.replace(/\s+/g, ' ').trim();
+      return {link: text(link), section: text(link?.closest('.settings-group'))};
+    };
+    return {overview: links('overview'), settings: links('settings')};
+  };
+
+  afterEach(() => TestBed.resetTestingModule());
+
+  it("calls a personal project's link the user's own cloud, never a folder under the project's name", () => {
+    const {overview, settings} = cloudLinks(true);
+    expect(overview.link).toBe('Open My cloud (only you)');
+    expect(settings.link).toBe('My cloud (only you) open_in_new');
+    expect(settings.section).toContain('not a folder of this project');
+    expect(settings.section).not.toContain('Agentur');
+    expect(settings.section).not.toContain('Agents get this folder');
+    // The connector is called the same.
+    expect(settings.link).toContain(en.datasources.platform.kind.userCloudRoot);
+  });
+
+  it("does not call another user's cloud the administrator's own", () => {
+    const {overview, settings} = cloudLinks(true, {owner: 'user-2', isAdmin: true});
+    expect(overview.link).toBe('Open Project Folder');
+    expect(settings.link).toBe('Agentur open_in_new');
+    expect(settings.section).not.toContain('only you');
+  });
+
+  it("keeps a team project's link a folder under the project's name", () => {
+    const {overview, settings} = cloudLinks(false);
+    expect(overview.link).toBe('Open Project Folder');
+    expect(settings.link).toBe('Agentur open_in_new');
+    expect(settings.section).toContain('Agents get this folder');
+  });
+});
+
 describe("ProjectDetailPageComponent the project's own connectors", () => {
   const PROJECT = '11111111-1111-1111-1111-111111111111';
 
@@ -1578,6 +1677,18 @@ describe('ProjectDetailPageComponent connectors tab', () => {
     expect(component.linkTitleKey(KB)).toBe('datasources.platform.kind.projectKb');
     // A member's own connector shows its name.
     expect(component.linkTitleKey(linked('pg'))).toBeNull();
+  });
+
+  it("shows the connection state on the reader's own My cloud only", () => {
+    const {component} = createComponent({drivers: BUILTIN_DRIVERS});
+    const root = (user: string) =>
+      linked('root', {type: 'cloud_folder', config: {}, managed_key: `user-cloud-root:${user}`});
+    expect(component.ownCloudRoot(root('user-1'))).toBe(true);
+    // Another member's: its state is not the reader's to see or to change.
+    expect(component.ownCloudRoot(root('user-2'))).toBe(false);
+    expect(component.ownCloudRoot(FOLDER)).toBe(false);
+    expect(component.ownCloudRoot(linked('box', {type: 'cloud_outbox', managed_key: 'cloud-outbox:user-1'}))).toBe(false);
+    expect(component.ownCloudRoot(linked('pg'))).toBe(false);
   });
 
   it('gives every type an icon, and an unknown one the generic icon', () => {

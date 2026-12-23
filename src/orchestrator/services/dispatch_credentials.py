@@ -28,7 +28,8 @@ Three properties this module exists to keep, stated so they stay testable:
    write is ``setdefault``); an endpoint row is authoritative for its own
    transport and deliberately replaces a stale persisted one; the resolved key
    map is the last resort. Selection order for a *model* is: the section's own
-   pin, then the user setting, then the system capability default.
+   pin, then the user setting (for a capability the account page has a control
+   for), then the system capability default.
 3. **No model is routed by its name.** A model slot the registry cannot
    resolve gets no route and is reported (``inject_model_credentials`` returns
    the reason; the injectors raise ``ModelUnavailable``) — see
@@ -44,6 +45,8 @@ invocation by a main factory — never captured at import (R1.B05 §P1).
 
 from __future__ import annotations
 
+import json
+import logging
 import os
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -62,6 +65,7 @@ from orchestrator.services.model_availability import (
     stale_account_model_reason,
     unresolved_model_reason,
 )
+from shared.runtime.core import model_registry
 from shared.runtime.core.loader import (
     INHERIT_MODEL,
     ROSTER_INHERIT_MARKER,
@@ -120,6 +124,11 @@ _SECTION_ROUTE_KEYS = (
     "extra_headers",
     "tls_pinned_cert",
 )
+
+
+#: ``(slot prefix, endpoint id)`` of the unreadable keys this process already
+#: reported. One broken key is one ERROR, not one per dispatch of every job.
+_reported_unreadable_keys: set[tuple[str, str]] = set()
 
 
 def clear_section_route(section: dict[str, Any]) -> None:
@@ -328,19 +337,70 @@ async def seed_registry_model_overrides(
         meta = await dependencies.resolve_model(model_id)
     except UnknownModelError:
         return request_override
-    if not meta or not (meta.context_window or meta.max_output_tokens):
-        return request_override  # nothing per-model to seed (truthy rejects None/0)
+    limits = _model_limits(meta)
+    if not limits:
+        return request_override  # nothing per-model to seed
     co = dict(request_override or {})
     llm = dict(co.get("llm") or {})
-    if meta.context_window:
-        llm.setdefault("model_max_context_tokens", meta.context_window)
-    if meta.max_output_tokens:
-        # Per-model output cap → enters explicit_llm_keys so the settings matrix
-        # won't re-bake the family value, then _resolve_max_output_tokens clamps
-        # it to the context backstop. Same shadow-avoiding path as context_window.
-        llm.setdefault("max_output_tokens", meta.max_output_tokens)
+    for key, value in limits.items():
+        llm.setdefault(key, value)
     co["llm"] = llm
     return co
+
+
+def _model_limits(meta: Any) -> dict[str, int]:
+    """The ``llm`` keys a catalog row's own limits set (truthy rejects None/0).
+
+    As explicit keys they keep the settings matrix from baking the family's
+    values; ``_resolve_max_output_tokens`` then clamps the output cap to the
+    context backstop.
+    """
+    limits: dict[str, int] = {}
+    if meta and meta.context_window:
+        limits["model_max_context_tokens"] = meta.context_window
+    if meta and meta.max_output_tokens:
+        limits["max_output_tokens"] = meta.max_output_tokens
+    limits.update(catalog_image_limits(meta))
+    return limits
+
+
+def catalog_image_limits(meta: Any) -> dict[str, int]:
+    """What a catalog row lets the images of one request add up to (0 = no limit)."""
+    return {
+        key: value
+        for key in ("max_request_image_bytes", "max_request_images")
+        if isinstance(value := getattr(meta, key, None), int)
+    }
+
+
+async def catalog_model_limits(
+    *layers: dict[str, Any] | None, expert_row: dict[str, Any] | None = None
+) -> dict[str, dict[str, int]]:
+    """``{model_id: limits}`` for every chat model the lower config layers name.
+
+    The counterpart of :func:`seed_registry_model_overrides` for a run whose
+    request names no model: the account default, the project link or the Expert
+    does. Only ``resolve_config`` knows which layer wins and it reads no
+    database, so it gets the limits of every candidate (``model_limits``) and
+    applies those of the model it settles on.
+    """
+    candidates = list(layers)
+    if expert_row:
+        config = expert_row.get("config")
+        candidates.append(json.loads(config) if isinstance(config, str) else config)
+        candidates.extend(expert_row.get("harness_config_layers") or [])
+    out: dict[str, dict[str, int]] = {}
+    for slot in (slot for layer in candidates for slot in model_slots(layer)):
+        model_id = slot.section.get("model")
+        if slot.label not in ("llm", "llm.strategic", "llm.tactical") or not model_id:
+            continue
+        try:
+            limits = _model_limits(await model_registry.resolve_model(model_id))
+        except UnknownModelError:
+            continue
+        if limits:
+            out[model_id] = limits
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -426,6 +486,9 @@ async def inject_model_credentials(
     # where output truncation bites); overrides the family value, ctx-clamped.
     if capability == "chat" and meta is not None and meta.max_output_tokens:
         section.setdefault("max_output_tokens", meta.max_output_tokens)
+    if capability == "chat":
+        for key, value in catalog_image_limits(meta).items():
+            section.setdefault(key, value)
 
     # Inject the agent-side factory name so the section always routes to the
     # correct LLM factory — e.g. an OpenRouter row → _create_openrouter_llm
@@ -485,7 +548,7 @@ async def inject_model_credentials(
             # is not this case and runs keyless below.
             dependencies.logger.error(
                 "Dispatch: %s model %r refused: endpoint %r (%s) has a stored "
-                "API key that did not decrypt; re-add the key in Admin → Models.",
+                "API key that did not decrypt; re-add the key in Settings → Models.",
                 capability,
                 model_id,
                 unreadable.endpoint,
@@ -506,7 +569,7 @@ async def inject_model_credentials(
                 dependencies.logger.error(
                     "Dispatch: %s model %r refused: endpoint %r (%s) has a "
                     "pinned TLS certificate that can't be read (%s); trust its "
-                    "certificate again or remove the pin in Admin → Models.",
+                    "certificate again or remove the pin in Settings → Models.",
                     capability,
                     model_id,
                     endpoint_row.get("label"),
@@ -645,6 +708,7 @@ async def inject_env_key_credentials(
                 pin_error = None
             except ValueError as exc:
                 pin_wire, pin_error = UNREADABLE_PIN, exc
+            slot = (prefix, str(meta.endpoint_id))
             if base_url and not api_key:
                 # The endpoint is configured but its stored key didn't decrypt
                 # (get_user_llm_endpoint -> _decrypt_stored already logged the
@@ -654,15 +718,19 @@ async def inject_env_key_credentials(
                 # mode in knowledge-history/done/embedding_key_missing_silently_disables_memory_and_kb.md.
                 if pin_wire:
                     env_keys[pin_name] = pin_wire
-                dependencies.logger.error(
+                reported = slot in _reported_unreadable_keys
+                _reported_unreadable_keys.add(slot)
+                dependencies.logger.log(
+                    logging.INFO if reported else logging.ERROR,
                     "Dispatch: %s endpoint %s resolved a base_url but no usable "
                     "api_key (decrypt failed or empty) — not injecting "
-                    "%s_BASE_URL/_API_KEY; re-add the key in Admin → Models.",
+                    "%s_BASE_URL/_API_KEY; re-add the key in Settings → Models.",
                     prefix,
                     meta.endpoint_id,
                     prefix,
                 )
                 return
+            _reported_unreadable_keys.discard(slot)
             if pin_error is not None:
                 # A pin that can't be read is never treated as no pin: like a
                 # key that did not decrypt, the slot gets no transport from
@@ -671,7 +739,7 @@ async def inject_env_key_credentials(
                 dependencies.logger.error(
                     "Dispatch: %s endpoint %s has a pinned TLS certificate that "
                     "can't be read (%s) — not injecting %s_BASE_URL/_API_KEY; "
-                    "trust its certificate again or remove the pin in Admin → "
+                    "trust its certificate again or remove the pin in Settings → "
                     "Models.",
                     prefix,
                     meta.endpoint_id,
@@ -731,7 +799,7 @@ async def inject_env_key_credentials(
                 "Dispatch: %s model %r routes on the %s provider key, but that "
                 "provider has no OpenAI-compatible API for this capability; "
                 "withholding the key so it is not sent to api.openai.com. Pick "
-                "another model, or add it under an endpoint in Admin → Models.",
+                "another model, or add it under an endpoint in Settings → Models.",
                 prefix,
                 model_id,
                 provider,
@@ -742,10 +810,35 @@ async def inject_env_key_credentials(
             env_keys.setdefault(f"{prefix}_API_KEY", resolved_keys[provider])
 
 
+def settle_embedding_transport(
+    env_keys: dict[str, Any], resolved_keys: Mapping[str, str] | None
+) -> None:
+    """Let the selected embedding model's endpoint decide where requests go.
+
+    With ``EMBEDDING_PROVIDER=openrouter`` the agent calls OpenRouter and
+    ignores ``EMBEDDING_BASE_URL``. Stored sessions still carry that name from
+    an account setting that is gone, and a reused agent process may hold it,
+    so it is overwritten as soon as an endpoint is known. A model served by
+    OpenRouter brings OpenRouter's URL as its endpoint.
+
+    The name stays where it is the only transport there is: next to an
+    OpenRouter key of the block's own (a project that brings its key), or when
+    the model resolved no endpoint.
+    """
+    provider = str(env_keys.get("EMBEDDING_PROVIDER") or "").lower()
+    if provider not in ("", "openrouter"):
+        return
+    if provider and env_keys.get("OPENROUTER_API_KEY"):
+        return
+    if env_keys.get("EMBEDDING_BASE_URL"):
+        env_keys["EMBEDDING_PROVIDER"] = "local"
+    elif provider and resolved_keys and "openrouter" in resolved_keys:
+        env_keys["OPENROUTER_API_KEY"] = resolved_keys["openrouter"]
+
+
 async def inject_search_credentials(
     config_override: dict[str, Any],
     *,
-    user_settings: dict[str, Any],
     user_id: str | None,
     resolved_keys: dict[str, str],
     dependencies: DispatchCredentialDependencies,
@@ -756,6 +849,9 @@ async def inject_search_credentials(
     Transport credentials stay in the per-dispatch override and are stripped
     before persistence by ``redact_config_override``. Adapter selection comes
     only from parsed ``params_json`` returned by the shared capability resolver.
+
+    The rows are the installation's defaults. An account has no control for
+    them, so a value it may still have stored is not read.
     """
 
     # Function-local on purpose: the shared resolver is the authority
@@ -775,7 +871,7 @@ async def inject_search_credentials(
     for capability in ("search", "fetch"):
         creds = await resolve_capability_credentials(
             capability=capability,
-            user_settings=user_settings,
+            user_settings={},
             user_id=user_id,
             resolved_keys=resolved_keys,
             postgres_db=dependencies.store,
@@ -834,7 +930,7 @@ async def inject_search_credentials(
     fallback = await resolve_capability_credentials(
         capability="search",
         setting_key="default_search_fallback_model",
-        user_settings=user_settings,
+        user_settings={},
         user_id=user_id,
         resolved_keys=resolved_keys,
         postgres_db=dependencies.store,
@@ -1334,16 +1430,13 @@ async def inject_thread_dispatch_credentials(
             "Thread dispatch: injected credentials for %s: %s", _label, _model
         )
 
-    # Embedding capability travels as flat env vars. Source provider/model from
-    # the (possibly stripped) persisted block first so re-injection on resume is
+    # Embedding capability travels as flat env vars. Source the model from the
+    # (possibly stripped) persisted block first so re-injection on resume is
     # stable, then user settings, then the system default. Unconditionally call
     # the env-key injector when a model is known: it is setdefault-based, so it
     # re-adds the stripped EMBEDDING_API_KEY without clobbering surviving
     # EMBEDDING_MODEL / EMBEDDING_BASE_URL.
     env_keys_block = config_override.setdefault("env_keys", {})
-    embedding_provider = env_keys_block.get("EMBEDDING_PROVIDER") or user_settings.get(
-        "embedding_provider"
-    )
     embedding_model = env_keys_block.get("EMBEDDING_MODEL") or user_settings.get(
         "default_embedding_model"
     )
@@ -1351,8 +1444,6 @@ async def inject_thread_dispatch_credentials(
         embedding_model = await dependencies.store.resolve_default_for_capability(
             "embedding"
         )
-    if embedding_provider:
-        env_keys_block.setdefault("EMBEDDING_PROVIDER", embedding_provider)
     if embedding_model:
         await inject_env_key_credentials(
             env_keys=env_keys_block,
@@ -1363,20 +1454,13 @@ async def inject_thread_dispatch_credentials(
             capability="embedding",
             dependencies=dependencies,
         )
-    if (
-        embedding_provider == "openrouter"
-        and resolved_keys
-        and "openrouter" in resolved_keys
-    ):
-        env_keys_block.setdefault("OPENROUTER_API_KEY", resolved_keys["openrouter"])
+    settle_embedding_transport(env_keys_block, resolved_keys)
     # The memory reranker travels the same way (RERANK_MODEL / _BASE_URL /
     # _API_KEY): the persisted block first so re-injection on resume is
-    # stable, then the user's pin, then the admin default for the ``rerank``
-    # capability. The agent rides the embedding transport when no RERANK_*
-    # keys arrive (single-router deployments), so this block is additive.
-    rerank_model = env_keys_block.get("RERANK_MODEL") or user_settings.get(
-        "default_rerank_model"
-    )
+    # stable, then the admin default for the ``rerank`` capability. The agent
+    # rides the embedding transport when no RERANK_* keys arrive
+    # (single-router deployments), so this block is additive.
+    rerank_model = env_keys_block.get("RERANK_MODEL")
     if not rerank_model:
         rerank_model = await dependencies.store.resolve_default_for_capability("rerank")
     if rerank_model:
@@ -1389,38 +1473,40 @@ async def inject_thread_dispatch_credentials(
             capability="rerank",
             dependencies=dependencies,
         )
-    # Speech-to-text for read_file on audio (WHISPER_MODEL / _BASE_URL /
-    # _API_KEY), resolved like the job dispatch: the persisted block, then the
-    # user's pin, then the admin default for the ``whisper`` capability.
-    whisper_model = env_keys_block.get("WHISPER_MODEL") or user_settings.get(
-        "default_whisper_model"
-    )
-    if whisper_model and not model_allowed(str(whisper_model), grants):
-        notices.append(
-            fallback_notice(
-                slot="whisper",
-                skipped=str(whisper_model),
-                used=None,
-                source="dispatch",
-                reason=REASON_NOT_ALLOWED,
+    # What read_file needs beyond the chat model: speech-to-text for audio
+    # (WHISPER_*) and, for a text-only chat model, a describer for images and
+    # pages (VISION_*). Resolved like the job dispatch: the persisted block, then
+    # the user's pin, then the admin default for the capability.
+    for kind, prefix in (("whisper", "WHISPER"), ("vision", "VISION")):
+        helper_model = env_keys_block.get(f"{prefix}_MODEL") or user_settings.get(
+            f"default_{kind}_model"
+        )
+        if helper_model and not model_allowed(str(helper_model), grants):
+            notices.append(
+                fallback_notice(
+                    slot=kind,
+                    skipped=str(helper_model),
+                    used=None,
+                    source="dispatch",
+                    reason=REASON_NOT_ALLOWED,
+                )
             )
-        )
-        clear_env_route(env_keys_block, "WHISPER")
-        whisper_model = None
-    if not whisper_model:
-        whisper_model = await allowed_default(
-            dependencies.store, "whisper", grants, notices=notices
-        )
-    if whisper_model:
-        await inject_env_key_credentials(
-            env_keys=env_keys_block,
-            prefix="WHISPER",
-            model_id=whisper_model,
-            user_id=user_id,
-            resolved_keys=resolved_keys,
-            capability="whisper",
-            dependencies=dependencies,
-        )
+            clear_env_route(env_keys_block, prefix)
+            helper_model = None
+        if not helper_model:
+            helper_model = await allowed_default(
+                dependencies.store, kind, grants, notices=notices
+            )
+        if helper_model:
+            await inject_env_key_credentials(
+                env_keys=env_keys_block,
+                prefix=prefix,
+                model_id=helper_model,
+                user_id=user_id,
+                resolved_keys=resolved_keys,
+                capability=kind,
+                dependencies=dependencies,
+            )
     if include_kb_profile:
         await inject_system_kb_embedding_profile(
             env_keys_block, dependencies=dependencies
@@ -1433,7 +1519,6 @@ async def inject_thread_dispatch_credentials(
 
     await inject_search_credentials(
         config_override,
-        user_settings=user_settings,
         user_id=user_id,
         resolved_keys=resolved_keys,
         dependencies=dependencies,
@@ -1473,4 +1558,5 @@ __all__ = [
     "nested_model_slots",
     "provider_of_model",
     "seed_registry_model_overrides",
+    "settle_embedding_transport",
 ]

@@ -153,6 +153,7 @@ async def _end_work(row: dict[str, Any], deps: RetirementDependencies) -> None:
                 thread,
                 permanent=False,
                 force=True,
+                abandon_uploads=True,
                 ahead_of_permanent_delete=True,
             )
         except Exception as exc:  # noqa: BLE001 - checked again below
@@ -178,7 +179,13 @@ async def _delete_sessions(row: dict[str, Any], deps: RetirementDependencies) ->
         if thread is None:
             continue
         try:
-            await deps.end_thread_flow(thread_id, thread, permanent=True, force=True)
+            await deps.end_thread_flow(
+                thread_id,
+                thread,
+                permanent=True,
+                force=True,
+                abandon_uploads=True,
+            )
         except Exception as exc:  # noqa: BLE001 - checked again below
             deps.log.info("retirement: deleting session %s: %s", thread_id, exc)
     left = await store.retiring_user_thread_ids(user_id, live_only=False)

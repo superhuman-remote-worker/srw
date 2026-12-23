@@ -14,12 +14,13 @@ variable names only.
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import Mapping
 from typing import Any
 
 from shared.connectors.contract import DriverSpec, bound_read_only
 from shared.connectors.platform import connector_name_for_agent
+from shared.datasource_policy import resolve_repo_clone_names
+from shared.native_kb import native_kb_project_id
 
 #: What each managed-connection tool does, by tool name.
 TOOL_HELP: dict[str, str] = {
@@ -72,6 +73,16 @@ def connection_phrases(row: Mapping[str, Any]) -> list[str]:
     """The retrieval phrases a connector's note is found by, by default."""
     name = _name(row)
     return [
+        f"{name} connection",
+        f"{_type(row)} access",
+        f"How do I connect to {name}?",
+        "available connectors",
+    ]
+
+
+def database_phrases(row: Mapping[str, Any]) -> list[str]:
+    name = _name(row)
+    return [
         f"{name} database connection",
         f"{_type(row)} access",
         f"How do I connect to {name}?",
@@ -118,16 +129,17 @@ def environment_phrases(row: Mapping[str, Any]) -> list[str]:
 def repository_note(row: Mapping[str, Any]) -> str:
     """A repository connector: where it is cloned and how to use git."""
     name = _name(row)
-    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+    # The directory the agent's checkout picks: the upstream repository's name.
+    [directory] = resolve_repo_clone_names([{**row, "name": name}])
     lines = [f"## Repository: {name}"]
     desc = _description(row)
     if desc:
         lines.append(desc)
     lines.append("\n### Location")
-    lines.append(f"Cloned to `./repos/{slug}/` — git is pre-authenticated.")
+    lines.append(f"Cloned to `./repos/{directory}/` — git is pre-authenticated.")
     lines.append("\n### Usage")
     lines.append("Use standard git commands:")
-    lines.append(f"- `cd repos/{slug} && git status`")
+    lines.append(f"- `cd repos/{directory} && git status`")
     lines.append("- `git pull`, `git commit`, `git push`")
     lines.append("- No login or credential setup required.")
     branch = row.get("default_branch")
@@ -153,7 +165,13 @@ def knowledge_base_note(row: Mapping[str, Any]) -> str:
     desc = _description(row)
     if desc:
         lines.append(desc)
-    lines.append("Centrally indexed and read-only to agents in this release.")
+    if native_kb_project_id(row):
+        lines.append(
+            "Centrally indexed. The project's own agents can write to it; to "
+            "agents of any other project it is read-only."
+        )
+    else:
+        lines.append("Centrally indexed and read-only to agents in this release.")
     if root:
         lines.append(f"OKF root: `{root}`")
     lines.append("Attach this connector explicitly, then use the `kb_*` tools.")

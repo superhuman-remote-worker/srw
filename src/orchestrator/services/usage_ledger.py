@@ -11,8 +11,8 @@ Design: ``knowledge-base/knowledge/features/observability_and_quotas.md`` ("The 
 ledger" + "The rate table"). Two pieces:
 
 - :class:`UsageRates` — effective-dated $/unit resolver over the app-DB
-  ``usage_rates`` table. LLM rates (prompt/cached-prompt/completion-token) are
-  auto-seeded from OpenRouter's catalog by
+  ``usage_rates`` table. LLM rates (prompt/cached-prompt/cache-write-prompt/
+  completion-token) are auto-seeded from OpenRouter's catalog by
   ``openrouter_pricing.llm_pricing_sync_loop``; compute rates (vcpu/gib-hour) are
   still unseeded. An unpriced (category, resource, unit) resolves to ``None`` →
   the quantity is metered immediately and ``cost_usd`` stays NULL until a rate
@@ -44,10 +44,12 @@ logger = logging.getLogger(__name__)
 
 PROMPT_TOKEN_UNIT = "prompt-token"
 CACHED_PROMPT_TOKEN_UNIT = "cached-prompt-token"
+CACHE_WRITE_PROMPT_TOKEN_UNIT = "cache-write-prompt-token"
 COMPLETION_TOKEN_UNIT = "completion-token"
 LLM_TOKEN_UNITS = (
     PROMPT_TOKEN_UNIT,
     CACHED_PROMPT_TOKEN_UNIT,
+    CACHE_WRITE_PROMPT_TOKEN_UNIT,
     COMPLETION_TOKEN_UNIT,
 )
 
@@ -106,7 +108,7 @@ def cache_hit_ratio_from_rows(rows: Sequence[Dict[str, Any]]) -> float:
         if r.get("category") not in (None, "llm"):
             continue
         qty = float(r.get("quantity") or 0.0)
-        if r.get("unit") == PROMPT_TOKEN_UNIT:
+        if r.get("unit") in (PROMPT_TOKEN_UNIT, CACHE_WRITE_PROMPT_TOKEN_UNIT):
             uncached += qty
         elif r.get("unit") == CACHED_PROMPT_TOKEN_UNIT:
             cached += qty
@@ -357,6 +359,10 @@ class UsageRates:
     ``miss_reload_s``: an event is priced once, when it is written, so a rate
     the pricing sync just inserted (on the leader replica) must not stay
     invisible here for the whole ``ttl_s``. A hit never reloads.
+
+    A cache write without a rate of its own resolves to the prompt rate. Only
+    the pricing sync writes that rate, so an installation that cannot reach
+    OpenRouter has rates without it, and its writes would cost nothing.
     """
 
     def __init__(
@@ -412,6 +418,8 @@ class UsageRates:
             await self._ensure_loaded(self._miss_reload_s)
             if self._loaded_at != loaded_at:
                 rate = self._lookup(category, resource, unit, ts)
+        if rate is None and unit == CACHE_WRITE_PROMPT_TOKEN_UNIT:
+            return self._lookup(category, resource, PROMPT_TOKEN_UNIT, ts)
         return rate
 
     def _lookup(
@@ -1105,6 +1113,13 @@ class UsageLedger:
         an admin passes neither (full fleet) or just ``scope_project_id``. Summing
         quantity is only meaningful within a unit, hence the (category, unit)
         grouping; ``cost_usd`` is summed across all rows for the headline total.
+
+        A read for one ``ref_id`` also answers ``cost``, which keeps "no price
+        known" (``usd`` is None) apart from free, and says how many events
+        carried a price, in total and per row (``priced_events``). Both are
+        absent when the read failed, and on any other read: a window's closed
+        days come from the daily rollup, which does not know which events were
+        priced.
         """
         empty = {"by_category": [], "total_cost_usd": 0.0, "cache_hit_ratio": 0.0}
         if self._pool is None:
@@ -1140,6 +1155,7 @@ class UsageLedger:
         sql = (
             "SELECT category, unit, SUM(quantity) AS quantity, "
             "COALESCE(SUM(cost_usd), 0) AS cost_usd, "
+            "COUNT(*) FILTER (WHERE cost_usd IS NOT NULL) AS priced_events, "
             f"{NET_EVENT_COUNT_SQL} AS events "
             f"FROM usage_events WHERE {' AND '.join(clauses)} "
             "GROUP BY category, unit ORDER BY category, unit"
@@ -1162,11 +1178,23 @@ class UsageLedger:
             for r in rows
         ]
         total = sum(item["cost_usd"] for item in by_category)
-        return {
+        result: Dict[str, Any] = {
             "by_category": by_category,
             "total_cost_usd": total,
             "cache_hit_ratio": cache_hit_ratio_from_rows(by_category),
         }
+        if ref_id is not None:
+            for item, r in zip(by_category, rows):
+                item["priced_events"] = int(r["priced_events"])
+            priced = sum(item["priced_events"] for item in by_category)
+            events = sum(item["events"] for item in by_category)
+            result["cost"] = {
+                "usd": total if priced else None,
+                "complete": priced == events,
+                "priced_events": priced,
+                "events": events,
+            }
+        return result
 
     async def query_grouped(
         self,
@@ -1277,7 +1305,8 @@ class UsageLedger:
             f"{col} AS key, "
             "COALESCE(SUM(quantity) FILTER "
             "(WHERE unit IN "
-            "('prompt-token', 'cached-prompt-token', 'completion-token')), 0) "
+            "('prompt-token', 'cached-prompt-token', 'cache-write-prompt-token', "
+            "'completion-token')), 0) "
             "AS tokens, "
             "COALESCE(SUM(cost_usd), 0) AS cost_usd, "
             f"{NET_EVENT_COUNT_SQL} AS events "
@@ -1421,6 +1450,7 @@ __all__ = [
     "UsageLedger",
     "PROMPT_TOKEN_UNIT",
     "CACHED_PROMPT_TOKEN_UNIT",
+    "CACHE_WRITE_PROMPT_TOKEN_UNIT",
     "COMPLETION_TOKEN_UNIT",
     "LLM_TOKEN_UNITS",
     "V1_USAGE_COMPAT_PREDICATE",

@@ -66,6 +66,7 @@ from orchestrator.services.automations import (
 from orchestrator.services.completion import is_job_completion_freeze, job_outcome
 from orchestrator.services.notification_service import notification_service
 from orchestrator.services.project_status import PROJECT_ARCHIVED_DETAIL
+from shared.task_status import could_not_do
 
 logger = logging.getLogger(__name__)
 
@@ -164,7 +165,8 @@ def read_wake_job(job: Mapping[str, Any]) -> str | None:
     The table of §2.3. Only a job that called ``job_complete`` with the
     outcome ``no_wake`` lets the officer rest. A job that ended any other
     way wakes it: without an outcome, with one its expert does not declare,
-    failed, cancelled, or parked for a reason other than its completion.
+    failed, cancelled, parked for a reason other than its completion, or
+    saying it could not do its check.
     """
     status = job.get("status")
     if status in UNFINISHED_STATUSES:
@@ -172,7 +174,11 @@ def read_wake_job(job: Mapping[str, Any]) -> str | None:
     completed = status == "completed" or (
         status == "pending_review" and is_job_completion_freeze(dict(job))
     )
-    if completed and job_outcome(dict(job)) == OUTCOME_NO_WAKE:
+    if (
+        completed
+        and job_outcome(dict(job)) == OUTCOME_NO_WAKE
+        and not could_not_do(job.get("freeze_data"))
+    ):
         return OUTCOME_NO_WAKE
     return OUTCOME_WAKE
 

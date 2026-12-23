@@ -51,6 +51,8 @@ describe('LegionLegendComponent', () => {
     const root = fixture.nativeElement as HTMLElement;
     expect(button(root).getAttribute('aria-label')).toBe('Legend');
     expect(button(root).getAttribute('aria-expanded')).toBe('false');
+    // The card it controls is not in the page yet.
+    expect(button(root).hasAttribute('aria-controls')).toBe(false);
     expect(root.querySelector('.legend-card')).toBeNull();
   });
 

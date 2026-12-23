@@ -13,6 +13,7 @@ import re
 from typing import Any
 
 from shared.permission_modes import normalize_permission_mode
+from shared.task_status import TASK_STATUS_KEY, could_not_do
 
 
 def _mask_url(url: str) -> str:
@@ -173,6 +174,8 @@ def _applied_filter_phrases(
     if statuses:
         rendered = ", ".join(f"'{value}'" for value in statuses)
         status_phrase = f"status={rendered}"
+    if filters.get("origin"):
+        phrases.append(f"origin={', '.join(repr(v) for v in filters['origin'])}")
     if filters.get("search"):
         phrases.append(f"search='{filters['search']}'")
     if filters.get("project_id"):
@@ -193,6 +196,7 @@ def format_jobs(
     total: int | None = None,
     total_is_capped: bool = False,
     filters: dict[str, Any] | None = None,
+    offset: int = 0,
 ) -> str:
     """Format job list for display.
 
@@ -212,8 +216,12 @@ def format_jobs(
         suffix += f" ({'; '.join(phrases)})"
 
     if not jobs:
+        if offset and total:
+            return f"No jobs at offset {offset}; {total} job(s) match{suffix}."
         return f"No jobs found{suffix}."
 
+    if offset:
+        suffix = f" from offset {offset}{suffix}"
     if total is not None and total > len(jobs):
         counted = f"{total}+" if total_is_capped else str(total)
         header = f"Found {len(jobs)} of {counted} job(s){suffix}"
@@ -281,6 +289,8 @@ def format_job_detail(job: dict[str, Any]) -> str:
     # A job whose expert declares outcomes says which one it ended with.
     if isinstance(job.get("outcome"), str) and job["outcome"]:
         lines.append(f"Outcome: {job['outcome']}")
+    if job.get("review_skipped") is True:
+        lines.append("Review: skipped (configured, but no critic ran)")
     network = network_line(job.get("network_tier"), job.get("network_tier_source"))
     if network:
         lines.append(network)
@@ -932,7 +942,9 @@ def format_thread_log(thread_id: str, data: dict[str, Any]) -> str:
     return _format_agent_log(f"session {thread_id}", data)
 
 
-def format_llm_requests(job_id: str, data: dict[str, Any]) -> str:
+def format_llm_requests(
+    job_id: str, data: dict[str, Any], *, filtered: bool = False
+) -> str:
     """Format LLM request listing as a compact table."""
     entries = data.get("entries", [])
     total = data.get("total", 0)
@@ -940,6 +952,8 @@ def format_llm_requests(job_id: str, data: dict[str, Any]) -> str:
     has_more = data.get("hasMore", False)
 
     if not entries:
+        if filtered:
+            return f"No LLM requests of job {job_id} match the filter."
         return f"No LLM requests found for job {job_id}."
 
     lines = [
@@ -964,11 +978,20 @@ def format_llm_requests(job_id: str, data: dict[str, Any]) -> str:
         )
         doc_id = entry.get("id", entry.get("_id", "?"))
         iteration = entry.get("iteration", "?")
+        kind = f"type={entry.get('call_type') or 'main'}"
+        if entry.get("status"):
+            kind += f" status={entry['status']}"
 
         lines.append(
-            f"[{i}] {model} {timestamp} tokens=[{prompt_t}/{comp_t}/{total_t}] "
+            f"[{i}] {model} {timestamp} {kind} tokens=[{prompt_t}/{comp_t}/{total_t}] "
             f"iter={iteration} -> {tool_names} (doc_id: {doc_id})"
         )
+        error = entry.get("error")
+        if isinstance(error, dict):
+            error = f"{error.get('type', 'Error')}: {error.get('message', '')}"
+        if error:
+            reason = truncate_text(" ".join(str(error).split()), limit=200)
+            lines.append(f"    error: {reason}")
 
     if has_more:
         lines.append(f"\n... more entries (use offset={offset + len(entries)})")
@@ -1092,6 +1115,16 @@ def format_llm_request(request: dict[str, Any]) -> str:
         lines.append("\n=== Model Parameters ===")
         for k, v in model_kwargs.items():
             lines.append(f"  {k}: {v}")
+
+    # What the request body carried, where the transport records it. The last
+    # attempt is the one this row's response answers.
+    wire = req_data.get("wire") or []
+    sent = wire[-1].get("params") if wire else None
+    if sent:
+        attempt = f" (attempt {len(wire)} of {len(wire)})" if len(wire) > 1 else ""
+        lines.append(f"\n=== Sent Parameters{attempt} ===")
+        for k, v in sent.items():
+            lines.append(f"  {k}: {truncate_text(str(v), limit=200)}")
 
     # Messages (last 5)
     messages = req_data.get("messages", [])
@@ -1459,6 +1492,9 @@ def format_frozen_job(job_id: str, data: dict[str, Any]) -> str:
     """Format frozen job review data."""
     lines = [f"Frozen job review: {job_id}\n"]
 
+    if could_not_do(data):
+        lines.append("Task status: the agent could not do the task\n")
+
     if data.get("summary"):
         lines.append(f"Summary:\n{data['summary']}\n")
 
@@ -1480,7 +1516,7 @@ def format_frozen_job(job_id: str, data: dict[str, Any]) -> str:
         lines.append(f"Agent notes:\n{data['notes']}")
 
     # Include any other top-level fields
-    skip = {"summary", "confidence", "deliverables", "notes"}
+    skip = {"summary", "confidence", "deliverables", "notes", TASK_STATUS_KEY}
     for key, value in data.items():
         if key not in skip:
             if isinstance(value, str) and len(value) > 300:
@@ -1597,6 +1633,13 @@ def format_job_progress(job_id: str, data: dict[str, Any]) -> str:
     observed = data.get("observed_at")
     if observed:
         lines.append(f"Observed at: {observed}")
+    tasks = data.get("tasks") or []
+    if tasks:
+        done = sum(1 for task in tasks if task.get("status") == "completed")
+        lines.append(f"\nThe agent's task list ({done}/{len(tasks)} completed):")
+        for task in tasks:
+            notes = f" ({task['notes']})" if task.get("notes") else ""
+            lines.append(f"  [{task.get('status')}] {task.get('description')}{notes}")
     return "\n".join(lines)
 
 
@@ -1730,6 +1773,8 @@ def format_completion_report(job_id: str, data: dict[str, Any]) -> str:
     if data.get("source_revision"):
         lines.append(f"Completion revision: {str(data['source_revision'])[:12]}")
     lines.append("")
+    if could_not_do(report):
+        lines.append("Task status: the agent could not do the task\n")
     if report.get("summary"):
         lines.append(f"Summary:\n{report['summary']}\n")
     if report.get("confidence") is not None:
@@ -1757,23 +1802,19 @@ def format_completion_report(job_id: str, data: dict[str, Any]) -> str:
 
 
 def format_job_stats(data: dict[str, Any]) -> str:
-    """Format job queue statistics."""
-    total = data.get("total", 0)
+    """Format job queue statistics.
+
+    The server sends one count per known status, in its own order, and
+    ``by_status`` with whatever else the jobs table holds.
+    """
+    counts = {**data, **(data.get("by_status") or {})}
+    total = counts.pop("total_jobs", 0)
     lines = [f"Job Statistics (total: {total})\n"]
-
-    for status in (
-        "created",
-        "processing",
-        "pending_review",
-        "completed",
-        "failed",
-        "cancelled",
-        "blocked_undelivered",
-    ):
-        count = data.get(status, 0)
-        if count or status in ("created", "processing", "completed"):
-            lines.append(f"  {status}: {count}")
-
+    lines += [
+        f"  {status}: {count}"
+        for status, count in counts.items()
+        if isinstance(count, int) and count > 0
+    ]
     return "\n".join(lines)
 
 
@@ -1978,16 +2019,6 @@ def format_models(data: dict[str, Any]) -> str:
             lines.append(f"\n  {provider} ({status}):")
             for model_id in models:
                 lines.append(f"    - {model_id}")
-
-    presets = data.get("presets", [])
-    if presets:
-        lines.append("\nPresets (strategic + tactical pairs):")
-        for preset in presets:
-            label = preset.get("label", "unnamed")
-            status = "ready" if preset.get("configured") else "needs API key"
-            lines.append(f"  {label} ({status}):")
-            lines.append(f"    strategic: {preset.get('strategic', '?')}")
-            lines.append(f"    tactical:  {preset.get('tactical', '?')}")
 
     if not lines:
         return "No models found in catalog."
@@ -2243,11 +2274,18 @@ def format_table_data(table_name: str, data: dict[str, Any]) -> str:
     total = data.get("total", len(rows))
     page = data.get("page", 1)
     has_more = data.get("hasMore", False)
+    offset = data.get("offset")
 
     if not rows:
+        if offset and total:
+            return f"No rows at offset {offset} in table '{table_name}' ({total} rows)."
         return f"No data in table '{table_name}'."
 
-    lines = [f"Table: {table_name} (page {page}, {len(rows)} of {total} rows)\n"]
+    if offset is None:
+        where = f"page {page}, {len(rows)} of {total} rows"
+    else:
+        where = f"rows {offset + 1}-{offset + len(rows)} of {total}"
+    lines = [f"Table: {table_name} ({where})\n"]
 
     for row in rows[:20]:  # Cap display at 20 rows
         row_parts = []
@@ -2850,6 +2888,12 @@ def format_todo_archive_detail(
 # =============================================================================
 
 
+def _fmt_note_type(note: dict[str, Any]) -> str:
+    """A note's type, marked when its file names none (``issue, derived``)."""
+    ntype = note.get("note_type", "")
+    return f"{ntype}, derived" if note.get("note_type_derived") else ntype
+
+
 def format_knowledge_summary(project_id: str, data: dict[str, Any]) -> str:
     """Format knowledge base summary statistics."""
     total = data.get("total", 0)
@@ -2874,7 +2918,7 @@ def format_knowledge_summary(project_id: str, data: dict[str, Any]) -> str:
         lines.append("Recent notes:")
         for note in recent:
             title = note.get("title", "Untitled")
-            ntype = note.get("note_type", "")
+            ntype = _fmt_note_type(note)
             status = note.get("status", "")
             modified = str(note.get("modified_at", ""))[:19]
             lines.append(f"  [{ntype}] {title} ({status}) — {modified}")
@@ -2899,7 +2943,7 @@ def format_knowledge_notes(data: dict[str, Any]) -> str:
     for note in notes:
         note_id = note.get("note_id", "?")
         title = note.get("title", "Untitled")
-        ntype = note.get("note_type", "")
+        ntype = _fmt_note_type(note)
         status = note.get("status", "")
         confidence = note.get("confidence")
         preview = note.get("content_preview", "")
@@ -2932,7 +2976,7 @@ def format_knowledge_note_detail(data: dict[str, Any]) -> str:
     """Format a single knowledge note with full content."""
     note_id = data.get("note_id", "?")
     title = data.get("title", "Untitled")
-    ntype = data.get("note_type", "")
+    ntype = _fmt_note_type(data)
     status = data.get("status", "")
 
     lines = [f"Knowledge Note: {title}\n"]
@@ -3003,7 +3047,7 @@ def format_knowledge_search(data: dict[str, Any]) -> str:
     for i, note in enumerate(notes, 1):
         note_id = note.get("note_id", "?")
         title = note.get("title", "Untitled")
-        ntype = note.get("note_type", "")
+        ntype = _fmt_note_type(note)
         status = note.get("status", "")
         score = note.get("score") or note.get("rank")
 

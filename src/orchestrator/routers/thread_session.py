@@ -23,7 +23,7 @@ from orchestrator.schemas.thread_session import (
     ThreadControlRequest,
     ToolGroupPreviewRequest,
 )
-from orchestrator.security.access import log_security_event
+from orchestrator.security.access import log_security_event, require_project_member
 from orchestrator.services import session_tool_view
 from orchestrator.services.deployment_gates import require_pinned_status_identity
 from orchestrator.services.grant_enforcement import GrantDenied
@@ -580,7 +580,7 @@ async def get_thread_tool_groups(
     D6: **the answer comes from the agent.** The orchestrator asks the bound
     pod what it bound and serves that; it does not recompute it. Only the agent
     sees the runtime injection layer (``persistent_session._load_tools_for_backend``
-    appends the session-task trio, the product guide, the fleet/catalog/workflow
+    appends the product guide, the fleet/catalog/workflow
     lists, ``srw_cloud_status``, the officer pair, the datasource categories),
     ``filter_tools_by_backend``, and ``load_tools``'s per-tool fallback. A
     config-only view over-reports by dozens of names, and the divergence
@@ -670,6 +670,10 @@ async def preview_tool_groups(
     both surfaces.
     """
     user = await dependencies.require_approved_user(request, dependencies.store)
+    if body.project_id:
+        # The answer carries the project's network, workspace defaults and
+        # expert link, so it is for its members, as creating work in it is.
+        await require_project_member(request, dependencies.store, body.project_id)
     return await session_tool_view.preview_tool_groups(
         body, user, request=request, dependencies=dependencies.tool_view
     )

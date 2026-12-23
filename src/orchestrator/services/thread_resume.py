@@ -52,6 +52,10 @@ from orchestrator.services.session_runtime_admission import (
 )
 from orchestrator.services.stateless_workspace_gate import thread_metadata_object
 from orchestrator.services.thread_retirement import ThreadRetirementOperations
+from orchestrator.services.vm_thread_initial import (
+    session_vm_failed_message,
+    session_vm_failure,
+)
 from shared.runtime.core.loader import canonical_config_name
 from shared.thread_rewind import UnsafeRewind
 
@@ -663,9 +667,11 @@ async def resume_thread(
     # protected-marked thread permanently mount-less. Re-engage here
     # whenever there's no ACTIVE grant on record — via the same registry
     # ``_schedule_protected_engage`` uses at create, so a concurrent attach
-    # can await this task exactly like it would the create-time one.
+    # can await this task exactly like it would the create-time one. The
+    # folder is the thread owner's, never the caller's: an admin may resume it.
     if (
-        protected_cloud_marker_state(metadata) == "on"
+        thread.get("user_id")
+        and protected_cloud_marker_state(metadata) == "on"
         and _is_protected_cloud_mode_enabled()
     ):
         ro_row = await postgres_db.get_ro_mount_by_thread(thread_id)
@@ -675,7 +681,7 @@ async def resume_thread(
             )
             _schedule_protected_engage(
                 thread_id,
-                user_id=str(user["id"]),
+                user_id=str(thread["user_id"]),
                 mount_rows=resume_mount_rows,
                 runtime_generation=resume_runtime_authority.generation,
             )
@@ -715,7 +721,9 @@ async def resume_thread(
         needs_full_provision = False
         needs_share_only = False
 
-    if needs_full_provision or needs_share_only:
+    # The folder is shared with the thread's owner, never with the caller: an
+    # admin may resume it, and a recorded share is not made again.
+    if owner is not None and (needs_full_provision or needs_share_only):
 
         async def _late_cloud_setup(
             tid: str, usr: dict, existing_handle: str | None
@@ -821,7 +829,7 @@ async def resume_thread(
                 )
 
         _setup_task = create_task(
-            _late_cloud_setup(thread_id, user, existing_session_handle)
+            _late_cloud_setup(thread_id, owner, existing_session_handle)
         )
         if needs_full_provision:
             # Only a FULL provision decides whether the agent can resolve a
@@ -832,6 +840,24 @@ async def resume_thread(
             # whose owner has not signed into the cloud yet) for no change in
             # what the agent can resolve.
             _register_late_cloud_setup(thread_id, _setup_task)
+
+    async def _vm_failure_told(current: dict[str, Any]) -> bool:
+        """A VM that failed for good gets no agent; its error is shown."""
+        vm_error = await session_vm_failure(current, store=postgres_db)
+        if vm_error is None:
+            return False
+        logger.warning(
+            "Thread %s: resume starts no agent, its VM failed: %s",
+            thread_id,
+            vm_error,
+        )
+        await _emit_session_provisioning_failure(
+            thread_id,
+            str(current.get("user_id") or "") or None,
+            resume_runtime_authority,
+            session_vm_failed_message(vm_error),
+        )
+        return True
 
     # Only the exact pinned lane receives a registered agent. Queue-served
     # sessions restore/recreate their workspace below and wait for user input
@@ -890,6 +916,8 @@ async def resume_thread(
                             tid,
                             cur["agent_id"],
                         )
+                        return
+                    if await _vm_failure_told(cur):
                         return
 
                     # Try idle pool agent first (instant attach, no pod boot).
@@ -1036,6 +1064,8 @@ async def resume_thread(
                         tid,
                         cur.get("execution_lane") if cur else None,
                     )
+                    return
+                if await _vm_failure_told(cur):
                     return
                 result = await persistent_provisioner.create_agent_pod(
                     tid,

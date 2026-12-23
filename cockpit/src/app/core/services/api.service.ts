@@ -2117,15 +2117,21 @@ export class ApiService {
    * @param jobId The job ID to resume
    * @param feedback Optional feedback to inject before resuming
    * @param agentId Optional agent ID override if original agent is offline
+   * @param unsavedFiles A finished job whose files could not be saved keeps its
+   *   workspace, and Resume is refused. `refused` is called then, instead of
+   *   the error toast, so the caller can offer `discard`: the workspace is
+   *   deleted with those files and the job starts again from its Git repository.
    */
   resumeJob(
     jobId: string,
     feedback?: string,
     agentId?: string,
+    unsavedFiles: { discard?: boolean; refused?: () => void } = {},
   ): Observable<{ status: string; job_id: string; agent_id: string } | null> {
-    const body: { feedback?: string; agent_id?: string } = {};
+    const body: { feedback?: string; agent_id?: string; discard_unsaved_files?: true } = {};
     if (feedback) body.feedback = feedback;
     if (agentId) body.agent_id = agentId;
+    if (unsavedFiles.discard) body.discard_unsaved_files = true;
 
     return this.http
       .post<{ status: string; job_id: string; agent_id: string }>(
@@ -2136,6 +2142,10 @@ export class ApiService {
         tap(() => this.toast.success(this.t('toasts.jobs.resumed'))),
         catchError((error) => {
           console.error(`Failed to resume job ${jobId}:`, error);
+          if (unsavedFiles.refused && error?.error?.detail?.code === 'workspace_files_not_saved') {
+            unsavedFiles.refused();
+            return of(null);
+          }
           this.toast.danger(this.errors.translate(error, 'errors.jobs.resumeFailed'));
           return of(null);
         }),

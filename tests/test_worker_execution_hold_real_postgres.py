@@ -479,7 +479,7 @@ async def test_reaper_retries_prebundle_and_preserves_unknown_vm_attempt(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("entry", ["ordinary", "without_vm", "create_vm", "upgrade_vm"])
+@pytest.mark.parametrize("entry", ["ordinary", "without_vm", "upgrade_vm"])
 async def test_resume_reports_pending_executor_evidence_before_external_work(db, entry):
     claim = await stream.exact_claim(db)
     assert await hold(db, claim) == "held"
@@ -494,8 +494,6 @@ async def test_resume_reports_pending_executor_evidence_before_external_work(db,
             )
         elif entry == "without_vm":
             await operations._resume_job_without_vm_internal(str(claim.unit_id))
-        elif entry == "create_vm":
-            await operations.create_vm(row, SimpleNamespace())
         else:
             await operations._upgrade_job_to_vm_internal(str(claim.unit_id))
     assert raised.value.status_code == 409

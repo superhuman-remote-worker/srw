@@ -18,11 +18,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from orchestrator.services.env_int import env_int
 from orchestrator.services.pinned_agent_authority import (
     reconcile_legacy_pinned_agent_authority,
 )
@@ -62,7 +62,7 @@ async def pinned_agent_create_intent_reconciler(
 
     interval_s = max(
         5,
-        int(os.getenv("PINNED_AGENT_CREATE_RECONCILE_INTERVAL_SECONDS", "15")),
+        env_int("PINNED_AGENT_CREATE_RECONCILE_INTERVAL_SECONDS", 15),
     )
     logger.info("Pinned agent create-intent reconciler started")
     while not shutdown_event.is_set():
@@ -222,7 +222,7 @@ async def pinned_k8s_create_fence_gc_sweeper(
 
     interval_s = max(
         5,
-        int(os.getenv("PINNED_K8S_CREATE_FENCE_GC_INTERVAL_SECONDS", "30")),
+        env_int("PINNED_K8S_CREATE_FENCE_GC_INTERVAL_SECONDS", 30),
     )
     logger.info("Pinned Kubernetes create-fence GC started (interval=%ds)", interval_s)
     while not shutdown_event.is_set():

@@ -344,6 +344,13 @@ async def get_ide_session(
     if _vm_job(job):
         active = await idle.get_open_for_owner(job_id)
         if active is not None:
+            if lease_id is not None and not active["wake_requested"]:
+                # Nothing is waking the VM for this lease; only a new open can.
+                return {
+                    "status": "unavailable",
+                    "code_server_url": None,
+                    "code": "ide_access_expired",
+                }
             return {
                 "status": "restoring",
                 "code_server_url": None,

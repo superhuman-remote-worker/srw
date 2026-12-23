@@ -163,6 +163,11 @@ A new session or job picks its workspace in the **Workspace** field of
 **Sessions → New Session** or **Jobs → New Job**. Its **Default** entry follows
 the project's default, then the installation default. The shipped installation
 default is Container for jobs and Virtual for sessions; an operator can change it.
+Where a session's default is the installation's Virtual, an expert with shell
+tools (the Assistant has them) starts on a Container instead, when the user may
+use one; the entry then reads **Container (because this Expert uses a shell)**.
+A project whose sessions are set to Virtual keeps them there, and so does
+choosing **Virtual** in the form.
 
 | Workspace | What it provides | Important limits |
 |---|---|---|
@@ -192,7 +197,8 @@ the installation tracks workspace startup: choose **Container**, or send
 `/upgrade-workspace` (or `/upgrade-workspace <container template>`). If a
 response is running, the upgrade starts after it. The session keeps its
 conversation; the next message runs in the container, with the earlier files
-copied in (files under a cloud folder come back from the cloud). If the
+copied in (files under a cloud folder come back from the cloud). The progress
+card in the chat says how many files that is, when it is known. If the
 container never starts, the chat says **Workspace upgrade failed** with the
 reason: End the session and start a new one; your files are kept.
 

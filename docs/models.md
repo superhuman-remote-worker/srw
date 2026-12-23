@@ -42,6 +42,8 @@ Other roles are optional:
   until these exist.
 - `search` and `fetch` are web research providers, not language models. The
   chart registers the bundled SearXNG (and Crawl4AI, when enabled) by itself.
+  **Test** on those two asks the service's own health route. It does not cover
+  hosted services such as Tavily or ElevenLabs.
 
 ## Why embeddings must be 4096-dimensional
 
@@ -327,7 +329,7 @@ the legion.
 
 [Cortecs](https://cortecs.ai) is a European router in the OpenRouter mould,
 based in Vienna: one key reaches many labs' models through GDPR-compliant
-providers, billed in euros. Saving a Cortecs key in Admin → Providers lists the
+providers, billed in euros. Saving a Cortecs key in Settings → Models → Providers lists the
 models that key can reach. SRW imports them with a `cortecs/` routing prefix,
 for example `cortecs/glm-5.4`, and removes the prefix before it calls
 `https://api.cortecs.ai/v1`.
@@ -359,10 +361,16 @@ call's input is read from it: on the routes above, typically 85 to 99 percent.
 Anthropic keeps a cache entry for five minutes after its last use, so a
 conversation that waits longer than that writes it again.
 
-Usage counts input read from the cache separately, at the provider's cached
-price. A cache write is counted as ordinary input. For Claude, a write costs
-1.25 times the input price, so the cost SRW shows for Claude is slightly lower
-than the provider's bill.
+Usage counts input read from the cache and input written to it separately, each
+at the provider's price. Claude and OpenAI's models since GPT-5.6 charge 1.25
+times the input price for a write; many others charge nothing extra. Where no
+cache price is listed, SRW uses the input price.
+
+Where people see what it cost: the line above a session's message box shows
+the cost of that session so far, and **Settings > Usage** shows everything
+their own sessions and jobs used, by model and project. A dash means that no
+price is known for the model, not that it was free. **Administration > Usage**
+shows the whole installation to an administrator.
 
 ## Fully self-hosted models
 
@@ -392,6 +400,21 @@ llm:
 With one model per role, SRW pins the four defaults itself. When each model
 runs in its own server, declare one endpoint per server. The next section
 covers what the embedding and rerank servers must do.
+
+Gemma 4 on vLLM can repeat itself without end when it has to answer in a JSON
+schema, which is how SRW asks for memories and knowledge notes
+([vLLM issue 40080](https://github.com/vllm-project/vllm/issues/40080)). Users
+there report that the server's `disable_any_whitespace` setting with the
+`xgrammar` backend helps:
+
+```bash
+vllm serve RedHatAI/gemma-4-31B-it-FP8-Dynamic \
+  --structured-outputs-config '{"backend": "xgrammar", "disable_any_whitespace": true}'
+```
+
+A fix in vLLM itself was proposed
+([PR 40099](https://github.com/vllm-project/vllm/pull/40099)) and closed
+without being merged. SRW has not tested the setting.
 
 ## Self-hosted embedding and rerank
 
@@ -442,7 +465,7 @@ Plain `http://` endpoints still need **Allow http**; pinning applies only to
 
 ### Trust a certificate
 
-1. In **Admin → Models → Providers**, save the endpoint with its `https://`
+1. In **Settings → Models → Providers**, save the endpoint with its `https://`
    address and select **Test**.
 2. When the certificate does not verify, Test shows why (self-signed,
    untrusted issuer, not valid for this address, expired or not yet valid). It
@@ -488,7 +511,7 @@ uses the new pin from its next turn, and an open Session on a pinned agent
 
 Nothing is accepted automatically. If the server presents a different
 certificate, calls fail with `TLS certificate changed for host:port: pinned
-SHA-256 …, server presents …. An admin must re-trust it in Admin → Models.`
+SHA-256 …, server presents …. An admin must re-trust it in Settings → Models.`
 Test then shows the old and the new fingerprint, and **Trust the new
 certificate** replaces the pin.
 

@@ -75,7 +75,6 @@ knowledge-history/
 project_documentation/
 *.md
 !config/**/*.md
-!src/orchestrator/config/prompts/*.md
 !requirements.txt
 
 # Advanced-LLM-Chat subproject (separate deployment)

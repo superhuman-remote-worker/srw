@@ -53,6 +53,8 @@ from orchestrator.services.verification_ledger import (
 )
 from shared.declared_outcomes import OUTCOME_KEY
 from shared.job_phases import PHASES_KEY
+from shared.task_status import TASK_COULD_NOT_DO, TASK_STATUS_KEY
+from shared.phase_boundary_approval import phase_approval_drop_sql
 from shared.run_queue import unpark_unit
 from shared.pinned_job_delivery import stamp_pinned_resume_input_ids
 from shared.worker_queue import enqueue_worker_batch_wake, reset_worker_batch_attempts
@@ -372,7 +374,8 @@ async def materialize_critic_verdict_transactional(
                     result = await conn.execute(
                         "UPDATE jobs SET "
                         "context=(COALESCE(context, '{}'::jsonb) "
-                        "- 'completion_decision') || $2::jsonb || "
+                        "- 'completion_decision'"
+                        f"{phase_approval_drop_sql(resume_values)}) || $2::jsonb || "
                         "CASE WHEN freeze_data IS NULL THEN '{}'::jsonb "
                         "ELSE jsonb_build_object('last_freeze_data', freeze_data) END, "
                         "status='paused', assigned_agent_id=NULL, freeze_data=NULL, "
@@ -1527,6 +1530,7 @@ async def record_completion_decision(
     notes: str | None,
     dependencies: VerificationDependencies,
     outcome: Any = None,
+    task_status: Any = None,
 ) -> dict[str, Any]:
     """Validate and durably journal one worker completion decision.
 
@@ -1534,6 +1538,8 @@ async def record_completion_decision(
     (``completion.outcomes``, ``shared.declared_outcomes``). A value the
     expert never declared is dropped, not refused: the decision itself is
     still the agent's, and a reader treats a missing outcome as "none given".
+    ``task_status`` is kept only when it says the task could not be done
+    (``shared.task_status``).
     """
 
     if not tool_call_id:
@@ -1568,6 +1574,8 @@ async def record_completion_decision(
         decision["notes"] = str(notes)
     if isinstance(outcome, str) and outcome in get_declared_outcomes(job):
         decision[OUTCOME_KEY] = outcome
+    if task_status == TASK_COULD_NOT_DO:
+        decision[TASK_STATUS_KEY] = TASK_COULD_NOT_DO
 
     try:
         journaled = await store.set_completion_decision(job_id, decision)

@@ -536,6 +536,10 @@ def job_mutation_operations(
                     job_id,
                 )
             ),
+            archive_and_delete_workspace=functools.partial(
+                thread_retirement_operations(resources).archive_and_cleanup_workspace,
+                discard_unsaved_files=True,
+            ),
         )
     )
 
@@ -815,4 +819,7 @@ def job_assignment_dependencies(
             resources,
         ),
         job_mint_gate=connector_minted_credentials.job_mint_gate,
+        archive_and_cleanup_workspace=(
+            thread_retirement_operations(resources).archive_and_cleanup_workspace
+        ),
     )

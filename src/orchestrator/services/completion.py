@@ -35,6 +35,7 @@ from shared.job_freeze_types import (
     ERROR_IMMUNE_FREEZE_TYPES,
     SUBJOB_REDISPATCH_FREEZE_TYPES,
 )
+from shared.task_status import could_not_do, could_not_do_reason
 
 logger = logging.getLogger(__name__)
 
@@ -1192,6 +1193,37 @@ def should_merge_job_contribution(
     return True, "file contract"
 
 
+async def _mark_skipped_review(job: dict[str, Any], *, db: Any) -> None:
+    """Record and log that a completed job never got its configured review.
+
+    A job can reach ``completed`` past its critic: approved after a repair by
+    hand, after an escalation, on a workspace the critic cannot read. Nobody
+    may take such a job for a reviewed one. Subjobs are never reviewed.
+    """
+    if (
+        db is None
+        or job.get("parent_job_id") is not None
+        or not is_verification_enabled(job)
+    ):
+        return
+    job_id = str(job.get("id"))
+    try:
+        marked = await db.mark_verification_skipped(job_id)
+    except Exception:
+        logger.warning(
+            "Job %s: could not check whether its configured review ran (non-fatal)",
+            job_id,
+            exc_info=True,
+        )
+        return
+    if marked:
+        logger.warning(
+            "Job %s is completed without the review its configuration asks for: "
+            "no critic ran",
+            job_id,
+        )
+
+
 async def apply_terminal_job_side_effects(
     job: dict[str, Any],
     new_status: str,
@@ -1215,7 +1247,8 @@ async def apply_terminal_job_side_effects(
     transition (the human gate stays where it was asked for), while ``full``
     autonomy transitions unattended and the merge rides along.
 
-    Two side effects, in order:
+    First a completed job whose configured review never ran is marked
+    (:func:`_mark_skipped_review`). Then two side effects, in order:
 
     1. **Legacy merge compatibility**, only for a pre-migration job already
        attached to a shared project repo. New roots are isolated and always
@@ -1246,6 +1279,9 @@ async def apply_terminal_job_side_effects(
     blocked = new_status == "cancelled" and outcome_kind == "blocked_undelivered"
     if new_status not in ("completed", "failed") and not blocked:
         return outcome
+
+    if new_status == "completed":
+        await _mark_skipped_review(job, db=db)
 
     job_id = str(job.get("id"))
     should_merge, reason = should_merge_job_contribution(job, new_status)
@@ -1487,8 +1523,11 @@ def llm_outage_fingerprint(fd: dict[str, Any]) -> str | None:
     provider's gateway is still down, not that the request is deterministic,
     so the job must keep riding the outage ceilings like a 5xx outage. See
     knowledge-base/knowledge/issues/llm_infra_404_misclassified_permanent_kills_jobs.md.
+
+    ``endpoint_unreachable`` (no connection was ever made) opts out as well: the
+    digits in its text are the host's, never a status the provider answered.
     """
-    if fd.get("deterministic_exempt"):
+    if fd.get("deterministic_exempt") or fd.get("endpoint_unreachable"):
         return None
     src = str(fd.get("error_summary") or fd.get("reason") or "")
     if not src:
@@ -1528,9 +1567,11 @@ def llm_outage_repeat_key(fd: dict[str, Any]) -> str | None:
     multi-hour provider outage still gets to ride the pause+backoff path — which
     is the entire point of the feature. Same exclusions as the strict function:
     ``deterministic_exempt`` (provider gateway still down) and rate-limit texts
-    (they have their own cooldown handling) never count toward the streak.
+    (they have their own cooldown handling) never count toward the streak. Nor
+    does a ``cooldown`` freeze, whose text names no rate limit: the provider said
+    when the quota window reopens, and waiting is what clears it.
     """
-    if fd.get("deterministic_exempt"):
+    if fd.get("deterministic_exempt") or fd.get("classification") == "cooldown":
         return None
     src = str(fd.get("error_summary") or fd.get("reason") or "")
     if not src:
@@ -1673,6 +1714,12 @@ def llm_outage_backoff_seconds(
     return delay
 
 
+def _is_loop_job(job: dict[str, Any]) -> bool:
+    from orchestrator.services.project_loops import job_loop_id
+
+    return bool(job_loop_id(job))
+
+
 def determine_job_status(
     job: dict[str, Any],
     result: dict[str, Any],
@@ -1716,6 +1763,21 @@ def determine_job_status(
         or freeze_type == "job_complete"
         or fd.get("status") == "job_completed"
     )
+
+    # The agent ended the job itself and said the task could not be done
+    # (``job_complete``'s explicit ``task_status``, never its confidence or its
+    # words). Under full autonomy it reports ``status: failed``: no person and
+    # no critic follows, so the job must not end as a success. A loop job
+    # never waits for a person either. Every other job goes on to review
+    # below, where the reviewer sees the task status. An error in the same
+    # report (a workspace that went away at the end) does not replace the
+    # agent's own reason.
+    if (
+        should_stop
+        and could_not_do(fd)
+        and (fd.get("status") == "failed" or _is_loop_job(job))
+    ):
+        return ("failed", could_not_do_reason(fd))
 
     if error:
         error_msg = (
@@ -1847,9 +1909,7 @@ def determine_job_status(
     # its retro), never `pending_review`. Found live: a campaign member that
     # finished without freeze_data wedged the P1 smoke loop.
     # knowledge-base/knowledge/features/loop_campaign_scheduling.md.
-    from orchestrator.services.project_loops import job_loop_id
-
-    is_loop_job = bool(job_loop_id(job))
+    is_loop_job = _is_loop_job(job)
 
     # Job completion (any autonomy level)
     if is_completion:
@@ -1899,7 +1959,7 @@ def determine_job_status(
         return (
             "failed",
             f"{reason} Still unavailable after {retries} re-dispatch attempt(s) "
-            f"— check the embedding model/endpoint (Admin → Models).",
+            f"— check the embedding model/endpoint (Settings → Models).",
         )
     if freeze_type == "llm_unavailable":
         # A transient LLM outage exhausted the worker's Tier-1 in-process
@@ -1931,7 +1991,7 @@ def determine_job_status(
                 f"LLM endpoint unavailable — {detail}. Giving up. Last error: "
                 f"{str(summary)[:200]}"
                 + (f" (model '{model}')" if model else "")
-                + ". Check the model endpoint/provider (Admin → Models).",
+                + ". Check the model endpoint/provider (Settings → Models).",
             )
         # Determinism fail-fast: a request-shaped 4xx whose normalized text is
         # identical to the PREVIOUS pause's is deterministic — a third, fourth,
@@ -1952,7 +2012,7 @@ def determine_job_status(
                     f"{str(summary)[:200]}. The request/history is likely "
                     "poisoned or the model config is wrong — resume with "
                     "feedback (compacts context) or fix the model "
-                    "(Admin → Models).",
+                    "(Settings → Models).",
                 )
         # Repeat give-up: the same error (5xx/transport included) surviving
         # LLM_OUTAGE_REPEAT_CEILING consecutive pauses is not an outage we are
@@ -1980,6 +2040,15 @@ def determine_job_status(
                 # shape_nudge_attempted makes it strictly one-shot per streak.
                 if LLM_OUTAGE_SHAPE_NUDGE and not prior.get("shape_nudge_attempted"):
                     return ("paused", None)
+                if fd.get("endpoint_unreachable"):
+                    return (
+                        "failed",
+                        f"{str(fd.get('error_summary'))[:300]}. The job tried "
+                        f"again on {repeats} consecutive backoff cycles and gave "
+                        "up. Check the installation's network and DNS, and the "
+                        "endpoint's address (Settings → Models → Providers), then resume "
+                        "the job.",
+                    )
                 summary = (
                     fd.get("initial_error_summary")
                     or fd.get("error_summary")
@@ -1995,7 +2064,7 @@ def determine_job_status(
                     f"{LLM_OUTAGE_CEILING_SECONDS / 3600:.0f}h ceiling. First "
                     f"error of the last attempt: {str(summary)[:200]}. Resume "
                     "with feedback (compacts context) or check the model "
-                    "endpoint/provider (Admin → Models)."
+                    "endpoint/provider (Settings → Models)."
                     + (
                         " A request-shape nudge was already tried and did not clear it."
                         if prior.get("shape_nudge_attempted")
@@ -2016,7 +2085,14 @@ def determine_job_status(
             freeze_type,
         )
         return ("completed", None)
-    if freeze_type is not None:
+    # phase_boundary and budget_exceeded stop the job for a person to look at,
+    # blocking_message until somebody answers.
+    if freeze_type not in (
+        None,
+        "phase_boundary",
+        "budget_exceeded",
+        "blocking_message",
+    ):
         # Fail visibly on version skew or a misspelled/new freeze type. Mapping
         # an unknown declared boundary to completed is data corruption for loop
         # jobs: the RSI loop merges partial work as if the unit had finished.
@@ -2102,7 +2178,8 @@ def format_verification_instructions(
             target_config=config_name,
             target_description=description,
             deliverables_list=deliverables_list,
-            agent_summary=freeze_data.get("summary", "*(no summary provided)*"),
+            agent_summary=could_not_do_reason(freeze_data)
+            or freeze_data.get("summary", "*(no summary provided)*"),
             agent_confidence=confidence_str,
             prior_findings=prior_findings
             or "No open findings from previous rounds were supplied.",

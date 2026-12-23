@@ -18,6 +18,7 @@ and a SIGKILL, about 16 minutes after the End.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -187,6 +188,42 @@ async def test_an_unbound_ending_refusal_still_ends_this_attach(boot):
     with pytest.raises(SessionEnded):
         await boot(orchestrator)
     assert orchestrator.reads_after_end == 1
+
+
+@pytest.mark.asyncio
+async def test_a_boot_during_an_orchestrator_restart_still_learns_its_tier(
+    boot, monkeypatch
+):
+    """The attach's first read names the tier. While the orchestrator restarts
+    the attach asks again; it does not go on as a sandbox session."""
+
+    failures = [httpx.ConnectError("All connection attempts failed"), 503]
+
+    def restarting(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/workspace") and failures:
+            failure = failures.pop(0)
+            if isinstance(failure, Exception):
+                raise failure
+            return httpx.Response(failure)
+        return httpx.Response(
+            200,
+            json={
+                "vm_status": "failed",
+                "config_override": {"workspace": {"backend": "vm"}},
+                "pinned_runtime_generation_contract": 1,
+                "session_runtime_generation": G1,
+            },
+        )
+
+    orchestrator = _Orchestrator(ending_generation=G1)
+    orchestrator.handler = restarting
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr(session_workspace.asyncio, "sleep", lambda _s: real_sleep(0))
+
+    with pytest.raises(WorkspaceNotReady, match="VM workspace never became ready"):
+        await boot(orchestrator)
+
+    assert not failures
 
 
 @pytest.mark.asyncio

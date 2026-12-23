@@ -282,6 +282,49 @@ def test_the_driver_shim_is_vetted_tested_built_and_pinned_by_digest(name, publi
     assert "driver-shim" in gate.COMPONENTS
 
 
+GO_MODULES = sorted(
+    str(path.parent.relative_to(SCRIPT.parents[1]))
+    for tree in ("cli", "drivers", "vm")
+    for path in (SCRIPT.parents[1] / tree).rglob("go.mod")
+)
+
+
+@pytest.mark.parametrize("name", ["develop", "main"])
+@pytest.mark.parametrize("module", GO_MODULES)
+def test_every_go_module_is_vetted_raced_and_audited(name, module):
+    """A Go module that no job names ships, or drifts, unchecked."""
+    _, jobs = workflow(name)
+    checked = {
+        job_name: "\n".join(
+            step.get("run", "")
+            for step in job["steps"]
+            if step.get("working-directory") == module
+        )
+        for job_name, job in jobs.items()
+        if "steps" in job
+    }
+    assert any(
+        "go vet ./..." in runs
+        and "go test -count=1 -race" in runs
+        and "golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./..." in runs
+        for runs in checked.values()
+    ), module
+
+
+@pytest.mark.parametrize("name", ["develop", "main"])
+def test_every_go_job_uses_the_one_pinned_release(name):
+    """Go fixes only its two newest major releases, so a job left behind
+    builds with a standard library that gets no security fixes."""
+    _, jobs = workflow(name)
+    versions = {
+        (job_name, step["with"]["go-version"])
+        for job_name, job in jobs.items()
+        for step in job.get("steps", [])
+        if step.get("uses", "").startswith("actions/setup-go@")
+    }
+    assert {version for _, version in versions} == {"1.26.12"}, versions
+
+
 def test_develop_rebuilds_the_shim_when_its_inputs_change():
     text, _ = workflow("develop")
     assert "DRIVER_SHIM_PATHS=(drivers/shim/" in text

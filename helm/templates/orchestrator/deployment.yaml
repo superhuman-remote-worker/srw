@@ -59,6 +59,9 @@ spec:
         # Container idle release settings are read per call but a change should
         # still replace the orchestrator Pod.
         checksum/container-idle-release: {{ toJson (.Values.orchestrator.containerIdleRelease | default dict) | sha256sum | quote }}
+        # What happens to a Job's workspace that did not start, or whose files
+        # could not be saved: the same.
+        checksum/job-workspace-settings: {{ dict "startRetries" .Values.workspace.startRetries "unsavedKeepDays" .Values.workspace.unsavedKeepDays | toJson | sha256sum | quote }}
         # Stateless session/worker admission is also read once at startup.
         # Keep the authority that admits work synchronized with executor
         # topology after any source-controlled pool-mode change.
@@ -111,7 +114,10 @@ spec:
         {{- if and .Values.databases.audit.enabled .Values.databases.audit.internal }}
         - name: wait-for-auditdb
           image: busybox:1.36
-          command: ["sh", "-c", "until nc -z -w 2 {{ include "srw.auditPostgresHost" . }} 5432; do sleep 2; done"]
+          # The audit store is optional: without it the orchestrator starts and
+          # says so in its log. So this gate gives up after five minutes. The
+          # other gates guard what the orchestrator needs, and wait.
+          command: ["sh", "-c", "end=$(($(date +%s) + 300)); until nc -z -w 2 {{ include "srw.auditPostgresHost" . }} 5432; do if [ $(date +%s) -ge $end ]; then echo 'The audit database has not answered for 5 minutes. Starting without the audit store.'; exit 0; fi; sleep 2; done"]
         {{- end }}
         {{- if and .Values.gitea.enabled .Values.gitea.internal }}
         - name: wait-for-gitea
@@ -1440,6 +1446,12 @@ spec:
                 configMapKeyRef:
                   name: {{ include "srw.configMapName" . }}
                   key: SMTP_FROM
+            - name: SMTP_TIMEOUT_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "srw.configMapName" . }}
+                  key: SMTP_TIMEOUT_SECONDS
+                  optional: true
             # Notification — IMAP (inbound email replies)
             - name: IMAP_HOST
               valueFrom:
@@ -1628,6 +1640,18 @@ spec:
                 configMapKeyRef:
                   name: {{ include "srw.configMapName" . }}
                   key: WORKSPACE_IMAGE_PULL_TIMEOUT_SECONDS
+                  optional: true
+            - name: WORKSPACE_START_RETRIES
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "srw.configMapName" . }}
+                  key: WORKSPACE_START_RETRIES
+                  optional: true
+            - name: WORKSPACE_UNSAVED_KEEP_DAYS
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "srw.configMapName" . }}
+                  key: WORKSPACE_UNSAVED_KEEP_DAYS
                   optional: true
             - name: WORKSPACE_MEMORY_GROW_MAX
               valueFrom:
@@ -2306,6 +2330,8 @@ spec:
               value: {{ .Values.orchestrator.kbExternalReindexConcurrency | quote }}
             - name: KB_REINDEX_SWEEP_SECONDS
               value: {{ .Values.orchestrator.kbReindexSweepSeconds | quote }}
+            - name: UPLOAD_RETENTION_DAYS
+              value: {{ .Values.orchestrator.uploadRetentionDays | quote }}
             # Agent pool sizing (AgentProvisioner)
             - name: MAX_AGENTS
               valueFrom:
@@ -2419,6 +2445,21 @@ spec:
                   name: {{ include "srw.configMapName" . }}
                   key: WORKSPACE_STARTUP_GATE
                   optional: true
+            # Appended at the end on purpose; see the note above. uvloop looks
+            # names up on libuv's thread pool, which has four threads by
+            # default. With a dead upstream DNS every lookup of an outside
+            # name holds one for up to 12 s; four of them made the lookup of
+            # the database host wait past its 5 s connect limit, and workspace
+            # creation failed.
+            - name: UV_THREADPOOL_SIZE
+              value: "32"
+            # Appended at the end on purpose; see the note above. When waiting
+            # chat messages raise the two alarms; a values file from before
+            # these keys existed gets the defaults.
+            - name: STATELESS_CHAT_STALL_ALARM_S
+              value: {{ dig "chatStallAlarmSeconds" 300 .Values.agent.stateless | quote }}
+            - name: STATELESS_SESSION_QUEUED_AGE_ALARM_S
+              value: {{ dig "sessionQueuedAgeAlarmSeconds" 60 .Values.agent.stateless | quote }}
           volumeMounts:
             - name: workspace
               mountPath: /workspace

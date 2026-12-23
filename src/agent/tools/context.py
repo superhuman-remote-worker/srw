@@ -36,6 +36,7 @@ from shared.runtime.core.product_capabilities import (
     ProvenanceStatus,
 )
 from agent.core.phase import live_session_replan_reason
+from agent.core.source_embeddings import SourceEmbeddings
 from agent.core.workspace import WorkspaceManager
 
 logger = logging.getLogger(__name__)
@@ -249,6 +250,9 @@ class ToolContext:
     # knows none of the parent's repository tokens (tool_output_redaction.py).
     _job_id: Optional[str] = None  # Direct job_id override
     citation_engine: Optional[Any] = None  # CitationEngine, imported lazily
+    # Embeddings of registered sources, running behind the tool calls. The job's
+    # or session's end settles them; a subagent's context shares its parent's.
+    source_embeddings: SourceEmbeddings = field(default_factory=SourceEmbeddings)
     _source_registry: Dict[str, int] = field(
         default_factory=dict
     )  # path/url -> source_id
@@ -317,7 +321,7 @@ class ToolContext:
         # and push per turn (src/persistent_graph.py:949).
     )
     session_task_manager: Optional[Any] = (
-        None  # SessionTaskManager (persistent session todos)
+        None  # SessionTaskManager or JobTaskManager (the agent's own task list)
     )
     knowledge_graph: Optional[Any] = (
         None  # KnowledgeGraphDB (system Neo4j for knowledge base)
@@ -736,6 +740,7 @@ class ToolContext:
                 verify_aux=self.verify_aux,
                 verify_prompt=self.verify_citation_prompt,
                 on_event=self.citation_event_callback,
+                embeddings=self.source_embeddings,
             )
 
         return self.citation_engine

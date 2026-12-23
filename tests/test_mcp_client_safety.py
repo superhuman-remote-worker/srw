@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from types import SimpleNamespace
 
 import httpx
@@ -198,28 +199,104 @@ async def test_session_end_waits_past_the_servers_end_budget(permanent) -> None:
 
 
 @pytest.mark.asyncio
-async def test_ambiguous_mutation_timeout_is_not_retried_or_reported_failed() -> None:
-    attempts = 0
+async def test_a_job_cancel_waits_for_the_workspace_teardown() -> None:
+    """The server releases the job's workspace before it answers a cancel,
+    which has taken over 30 s: the client default reported an unknown outcome
+    for a cancel that went through."""
+    seen: list[dict] = []
 
     async def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal attempts
-        attempts += 1
-        raise httpx.ReadTimeout("response arrived too late", request=request)
+        seen.append(dict(request.extensions["timeout"]))
+        return httpx.Response(200, json={"status": "cancelled"})
 
     client = AsyncCockpitClient(
         base_url="http://orchestrator.test",
         transport=httpx.MockTransport(handler),
     )
     try:
-        with pytest.raises(MutationOutcomeUnknown) as exc_info:
-            await client.create_job("ambiguous job")
+        result = await client.cancel_job("job-1")
+        await client.pause_job("job-1")
     finally:
         await client.close()
 
-    assert attempts == 1
+    assert result == {"status": "cancelled"}
+    cancel_timeout, ordinary_timeout = seen
+    # What `srw cancel` waits (cli/internal/api TeardownTimeout).
+    assert cancel_timeout["read"] == 180.0
+    assert cancel_timeout["connect"] == 30.0
+    assert ordinary_timeout["read"] == 30.0
+
+
+class LostCreations:
+    """An orchestrator that creates the job but whose first answers are lost."""
+
+    def __init__(self, *, lost: int, version: dict | None = None):
+        self.lost, self.version, self.bodies = lost, version, []
+
+    async def __call__(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/version":
+            return httpx.Response(200 if self.version else 404, json=self.version or {})
+        self.bodies.append(json.loads(request.content))
+        if len(self.bodies) <= self.lost:
+            raise httpx.ReadTimeout("response arrived too late", request=request)
+        return httpx.Response(200, json={"id": "job-1"})
+
+    def client(self) -> AsyncCockpitClient:
+        return AsyncCockpitClient(
+            base_url="http://orchestrator.test", transport=httpx.MockTransport(self)
+        )
+
+
+KNOWS_KEYS = {"release_version": "9.9.9", "job_idempotency_key": True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "create",
+    [
+        lambda client: client.create_job("slow job"),
+        lambda client: client.create_project_job("project-1", "slow job"),
+    ],
+    ids=["create_job", "create_project_job"],
+)
+async def test_a_lost_creation_is_asked_for_again_with_its_key(
+    create, retry_delays
+) -> None:
+    server = LostCreations(lost=1, version=KNOWS_KEYS)
+    async with server.client() as client:
+        assert await create(client) == {"id": "job-1"}
+        await create(client)
+    first, again, another = server.bodies
+    assert first == again
+    assert first["idempotency_key"] and (
+        first["idempotency_key"] != another["idempotency_key"]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", [None, {"release_version": "0.6.1"}])
+async def test_a_lost_creation_is_not_repeated_at_an_older_orchestrator(
+    version, retry_delays
+) -> None:
+    """It ignores the key: the repeat would create a second job."""
+    server = LostCreations(lost=1, version=version)
+    async with server.client() as client:
+        with pytest.raises(MutationOutcomeUnknown) as exc_info:
+            await client.create_job("ambiguous job")
+    assert len(server.bodies) == 1
     assert "Outcome unknown" in str(exc_info.value)
     assert "did not retry" in str(exc_info.value)
     assert "Verify current state" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_a_creation_that_stays_lost_is_outcome_unknown(retry_delays) -> None:
+    server = LostCreations(lost=99, version=KNOWS_KEYS)
+    async with server.client() as client:
+        with pytest.raises(MutationOutcomeUnknown) as exc_info:
+            await client.create_job("ambiguous job")
+    assert len(server.bodies) == 3
+    assert "asked again without an answer" in str(exc_info.value)
 
 
 @pytest.mark.asyncio
@@ -285,13 +362,6 @@ def retry_delays(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     "operation,arguments,method,path",
     [
         pytest.param(
-            "create_job",
-            {"description": "test job"},
-            "POST",
-            "/api/jobs",
-            id="create-job",
-        ),
-        pytest.param(
             "delete_job",
             {"job_id": "job-1"},
             "DELETE",
@@ -345,7 +415,8 @@ def retry_delays(monkeypatch: pytest.MonkeyPatch) -> list[float]:
 async def test_public_mutations_send_once_on_transport_failure(
     operation, arguments, method, path, failure, retry_delays
 ) -> None:
-    """Public operations must not inherit the safe-read retry policy."""
+    """Public operations must not inherit the safe-read retry policy. A job
+    creation has its own rule (test_a_lost_creation_is_asked_for_again...)."""
     attempts: list[tuple[str, str]] = []
 
     async def handler(request: httpx.Request) -> httpx.Response:

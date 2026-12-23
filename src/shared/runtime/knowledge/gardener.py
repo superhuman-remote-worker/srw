@@ -42,6 +42,11 @@ _MD_LINK_RE = re.compile(
 # openers otherwise made every one of them rescan the rest of the text for a
 # closing "]]", which is quadratic. No wikilink target contains a bracket.
 _WIKILINK_RE = re.compile(r"(?<!\!)\[\[([^\]\[]+)\]\]")
+# A code fence's marker and what follows it on the line, matched per line.
+_FENCE_RE = re.compile(r"[ \t]*(`{3,}|~{3,})(.*)")
+_BACKTICKS_RE = re.compile(r"`+")
+# Where a paragraph ends besides a blank line: inline code never reaches past it.
+_BLOCK_START_RE = re.compile(r"[ \t]*(?:[-*+][ \t]|\d{1,9}[.)][ \t]|#{1,6}[ \t]|\|)")
 # ATX heading anywhere in the body.
 _HEADING_RE = re.compile(r"^#{1,6}\s", re.MULTILINE)
 
@@ -151,13 +156,71 @@ def _wikilink_target(raw: str) -> Optional[str]:
     return _basename(target)
 
 
+def _without_inline_code(paragraph: str) -> str:
+    """The paragraph with each code span blanked out.
+
+    A span ends at the next run of as many backticks as opened it; a run
+    without one is plain text.
+    """
+    runs = list(_BACKTICKS_RE.finditer(paragraph))
+    closer: List[Optional[int]] = [None] * len(runs)
+    next_of_width: Dict[int, int] = {}
+    for i in range(len(runs) - 1, -1, -1):
+        width = len(runs[i].group())
+        closer[i] = next_of_width.get(width)
+        next_of_width[width] = i
+    kept: List[str] = []
+    position = i = 0
+    while i < len(runs):
+        end = closer[i]
+        if end is None:
+            i += 1
+            continue
+        kept.append(paragraph[position : runs[i].start()])
+        position = runs[end].end()
+        i = end + 1
+    kept.append(paragraph[position:])
+    return " ".join(kept)
+
+
+def _without_code(body: str) -> str:
+    """The body without its fenced blocks and inline code."""
+    kept: List[str] = []
+    paragraph: List[str] = []
+    fence = ""
+
+    def end_paragraph() -> None:
+        if paragraph:
+            kept.append(_without_inline_code("\n".join(paragraph)))
+            paragraph.clear()
+
+    for line in body.split("\n"):
+        match = _FENCE_RE.match(line)
+        marker, rest = match.groups() if match else ("", "")
+        if fence:
+            if marker.startswith(fence) and not rest.strip():
+                fence = ""
+            continue
+        if marker and not (marker[0] == "`" and "`" in rest):
+            end_paragraph()
+            fence = marker
+            continue
+        if not line.strip() or _BLOCK_START_RE.match(line):
+            end_paragraph()
+        paragraph.append(line)
+    end_paragraph()
+    return "\n".join(kept)
+
+
 def _internal_link_targets(body: str) -> List[str]:
     """Resolvable-or-not internal note slugs referenced by body links.
 
     Two syntaxes count: ``[...](something.md)`` markdown links and ``[[target]]``
     Obsidian wikilinks (including ``[[target|alias]]`` and ``[[target#anchor]]``).
     External URLs, mailto, bare anchors and ``![[embeds]]`` are ignored. Returns
-    target slugs (basename minus ``.md``), markdown links first.
+    target slugs (basename minus ``.md``), markdown links first. A link written
+    as code counts: authors name real notes that way too, and one that names no
+    note falls out when the link is resolved.
     """
     targets: List[str] = []
     for raw in _MD_LINK_RE.findall(body):
@@ -212,7 +275,8 @@ def lint_kb(notes: List[Dict[str, str]]) -> LintReport:
     A note's links are its body links and the targets in its ``related:``
     front matter, the same links the indexer stores; they count for dead
     links and orphans alike. ``index.md`` / ``log.md`` contribute body links
-    only.
+    only. A link in a code block or inline code is an example when nothing
+    matches it, so it is never reported as dead.
     """
     report = LintReport()
 
@@ -238,6 +302,7 @@ def lint_kb(notes: List[Dict[str, str]]) -> LintReport:
             id_to_paths.setdefault(str(note_id), []).append(path)
             known_slugs.add(str(note_id))
         out_links = _internal_link_targets(body)
+        prose_links = _internal_link_targets(_without_code(body))
         # `related:` targets the body does not already name, so one target is
         # reported once per note. Empty when the front matter is missing or
         # does not parse; reserved files keep body links only.
@@ -247,7 +312,7 @@ def lint_kb(notes: List[Dict[str, str]]) -> LintReport:
             else [
                 t
                 for t in dict.fromkeys(frontmatter_link_targets(fm))
-                if t not in out_links
+                if t not in prose_links
             ]
         )
         parsed.append(
@@ -260,6 +325,7 @@ def lint_kb(notes: List[Dict[str, str]]) -> LintReport:
                 "parse_error": parse_error,
                 "id": note_id,
                 "out_links": out_links,
+                "prose_links": prose_links,
                 "related_links": related_links,
             }
         )
@@ -276,7 +342,7 @@ def lint_kb(notes: List[Dict[str, str]]) -> LintReport:
         path, fm, reserved = p["path"], p["fm"], p["reserved"]
 
         # Dead links apply to every file (a stale index is a real signal).
-        for target in p["out_links"]:
+        for target in p["prose_links"]:
             if target not in known_slugs:
                 report.findings.append(
                     Finding(

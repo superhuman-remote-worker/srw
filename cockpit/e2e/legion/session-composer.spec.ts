@@ -107,6 +107,35 @@ async function expectRing(stop: Locator, spinning: boolean) {
   await expect(stop.locator('.stop-square')).toHaveCSS('transform', 'none');
 }
 
+test('the token strip says what the session has cost, on every width', async ({page}) => {
+  const phone = page.viewportSize()!.width < 768;
+  if (phone) await page.setViewportSize({width: 320, height: 640});
+  await open(page, {path: sessionPath, scenario: {turnStartedAt: new Date(Date.now() - 70_000).toISOString()}});
+  const chip = page.getByTestId('session-cost');
+  await expect(page.getByRole('timer')).toHaveCount(1);
+  await expect(chip).toHaveText(/\$1\.10$/);
+  const strip = await box(page.locator('.turn-strip'));
+  const cost = await box(chip);
+  expect(cost.right).toBeLessThanOrEqual(strip.right + 1);
+  expect((await box(page.getByRole('timer'))).right).toBeLessThanOrEqual(cost.left);
+  await chip.click();
+  const detail = page.locator('#session-cost-detail');
+  await expect(detail.getByRole('link')).toHaveAttribute('href', '/settings/usage');
+  const card = await box(detail);
+  expect(card.left).toBeGreaterThanOrEqual(0);
+  expect(card.right).toBeLessThanOrEqual(page.viewportSize()!.width);
+  expect(card.bottom).toBeLessThanOrEqual(cost.top);
+});
+
+test('the own usage page stays inside the screen', async ({page}) => {
+  await open(page, {path: '/settings/usage'});
+  await expect(page.locator('.kpi-card').first()).toBeVisible();
+  await expect(page.locator('.breakdown-row').first()).toBeVisible();
+  const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+  expect(overflow).toBeLessThanOrEqual(1);
+  await expect(page.locator('.breakdown-row', {hasText: 'deepseek'}).locator('.col-num').last()).toHaveText('—');
+});
+
 test('a running session keeps one clock, Stop, Steer and Queue across reload', async ({page}) => {
   const phone = page.viewportSize()!.width < 768;
   if (phone) await page.setViewportSize({width: 320, height: 640});

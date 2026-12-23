@@ -41,6 +41,10 @@ from orchestrator.services.blocking_effect import (
 from orchestrator.services.managed_repository_process_retirement import (
     strip_checkout_tokens_command,
 )
+from orchestrator.services.snapshot_retention import (
+    snapshot_retention_days,
+    snapshot_retention_start,
+)
 from orchestrator.services.subprocess_effect import (
     SubprocessOutputLimit,
     communicate_bounded,
@@ -1454,7 +1458,7 @@ class SnapshotService:
             logger.error(f"S3 delete_blob failed for {key}: {e}")
             return False
 
-    async def store_accepts_writes(self) -> bool:
+    async def store_accepts_writes(self, *, must_delete: bool = True) -> bool:
         """Whether the store accepts a write: one small object is put at
         :data:`STORE_WRITE_PROBE_KEY` and deleted again, both on the
         store-check client (:meth:`_check_client`), which gives up after
@@ -1463,6 +1467,8 @@ class SnapshotService:
         False when the store is not available, and on any error of either
         call (a store that answers reads but refuses writes, one that cannot
         be reached or does not answer in time); a cancellation is raised.
+        With ``must_delete=False`` a refused delete does not count: a job's
+        last snapshot can be stored by a key that may not delete.
         Logs nothing: the caller says what it means.
         """
         if not self._available:
@@ -1475,13 +1481,18 @@ class SnapshotService:
                 Key=STORE_WRITE_PROBE_KEY,
                 Body=b"srw",
             )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return False
+        try:
             await _joined_blocking_call(
                 client.delete_object, Bucket=self._bucket, Key=STORE_WRITE_PROBE_KEY
             )
         except asyncio.CancelledError:
             raise
         except Exception:
-            return False
+            return not must_delete
         return True
 
     async def capture_vm_snapshot(
@@ -1867,7 +1878,8 @@ class SnapshotService:
             stderr_tail = await asyncio.wait_for(stderr_task, timeout=remaining)
 
             # Honest accept gate: tar rc==1 ("file changed as we read it") is
-            # a routine warning on a live workspace, not a failure — only
+            # a routine warning on a live workspace, not a failure, though the
+            # archive may not match the files that changed — only
             # rc>=2 (fatal tar error or any zstd failure, per the PIPESTATUS
             # discrimination above) or a totally empty stream mean the
             # archive is not trustworthy.
@@ -1939,7 +1951,8 @@ class SnapshotService:
             elif process.returncode == 1:
                 logger.warning(
                     "Snapshot capture for %s %s: tar reported files changed "
-                    "during read (rc=1) — archive is complete, accepting",
+                    "during read (rc=1), accepting the archive; a changed "
+                    "file may be stored half old, half new",
                     entity_type.rstrip("s"),
                     job_id,
                 )
@@ -2778,7 +2791,12 @@ class SnapshotService:
             return True
 
         except ClientError as e:
-            logger.error("Failed to delete snapshot for job %s: %s", job_id, e)
+            logger.error(
+                "Failed to delete snapshot for %s %s: %s",
+                entity_type.rstrip("s"),
+                job_id,
+                e,
+            )
             return False
 
     async def get_snapshot_status(self, job_id: str) -> dict[str, Any]:
@@ -2867,7 +2885,8 @@ class SnapshotService:
 
         1. List all job snapshots in S3
         2. Cross-reference with job records in PostgreSQL
-        3. Apply retention rules (age, pin status)
+        3. Apply the retention (``snapshot_retention``: counted from the
+           job's end; an unfinished job's and a pinned snapshot stay)
         4. Move expired snapshots to gc/pending_delete/
         5. Purge items in pending_delete/ older than 7 days
 
@@ -2877,7 +2896,7 @@ class SnapshotService:
         if not self._available or not self._db:
             return {"soft_deleted": 0, "purged": 0, "errors": 0}
 
-        retention_days = int(os.environ.get("SNAPSHOT_RETENTION_DAYS", "90"))
+        retention_days = snapshot_retention_days()
         grace_days = 7
         now = datetime.now(timezone.utc)
         stats = {"soft_deleted": 0, "purged": 0, "errors": 0}
@@ -2928,34 +2947,20 @@ class SnapshotService:
                     job_id = parts[1]
 
                     try:
-                        # Check if pinned
                         job = await self._db.get_job(job_id)
                         if job:
-                            ctx = job.get("context") or {}
-                            if isinstance(ctx, str):
-                                ctx = json.loads(ctx)
-                            if ctx.get("snapshot", {}).get("pinned", False):
-                                continue
-                            # D5 (2026-12-01): an unfinished job's snapshot may be its
-                            # only copy. A real retention policy is a follow-up.
-                            if str(job.get("status") or "") not in (
-                                "completed",
-                                "failed",
-                                "cancelled",
-                            ):
-                                continue
-
-                        # Check age from manifest
-                        manifest = await self.get_manifest(job_id)
-                        if not manifest:
-                            continue
-
-                        created_at = manifest.get("created_at", "")
-                        if not created_at:
-                            continue
-
-                        created = datetime.fromisoformat(created_at)
-                        if created > cutoff:
+                            start = snapshot_retention_start(job)
+                        else:
+                            # The job is gone and left its snapshot behind:
+                            # its age is all there is to count from.
+                            manifest = await self.get_manifest(job_id)
+                            created_at = (manifest or {}).get("created_at")
+                            start = (
+                                datetime.fromisoformat(created_at)
+                                if created_at
+                                else None
+                            )
+                        if start is None or start > cutoff:
                             continue
 
                         # Soft-delete: move to gc/pending_delete/
@@ -3020,12 +3025,12 @@ class SnapshotService:
                     src_key = obj["Key"]
                     dst_key = src_key.replace(src_prefix, dst_prefix, 1)
 
-                    # Copy to gc/
+                    # Copy to gc/ (managed: `copy_object` stops at 5 GiB)
                     await _joined_blocking_call(
-                        self._s3.copy_object,
-                        Bucket=self._bucket,
-                        CopySource={"Bucket": self._bucket, "Key": src_key},
-                        Key=dst_key,
+                        self._s3.copy,
+                        {"Bucket": self._bucket, "Key": src_key},
+                        self._bucket,
+                        dst_key,
                     )
 
                     # Delete original

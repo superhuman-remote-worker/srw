@@ -1000,7 +1000,7 @@ async def query_table(
     Args:
         table_name: Table name (e.g., jobs, requirements, citations)
         limit: Rows per page (default: 50, max: 500)
-        offset: Pagination offset (default: 0)
+        offset: Rows to skip (default: 0)
 
     Returns:
         Row data with column names
@@ -1010,12 +1010,9 @@ async def query_table(
     elif limit > 500:
         limit = 500
 
-    # Convert offset to page number (1-indexed)
-    page = (offset // limit) + 1
-
     client = _get_client()
     try:
-        data = await client.get_table_data(table_name, page=page, page_size=limit)
+        data = await client.get_table_data(table_name, page_size=limit, offset=offset)
         return fmt.format_table_data(table_name, data)
     except Exception as e:
         return fmt.format_monitoring_error(f"query table '{table_name}'", e)
@@ -1461,7 +1458,9 @@ async def list_knowledge_notes(
 
     Args:
         project_id: Project UUID
-        note_type: Filter by type (insight, decision, pattern, issue, etc.)
+        note_type: Filter by type (insight, decision, pattern, issue, etc.).
+            A note whose file names no type is found by the one its tag or
+            folder suggests, and marked "derived": it is no backlog ticket.
         status: Filter by status (active, resolved, superseded, archived)
         tag: Filter by tag
         job_id: Filter by originating job UUID
@@ -2106,7 +2105,9 @@ async def update_datasource(
         datasource_id: Connector UUID
         name: New label (optional)
         description: New description (optional)
-        connection_url: New connection string (optional)
+        connection_url: New connection string (optional). An address on
+            another host (scheme, host or port) needs ``credentials`` again:
+            a stored secret is not sent to a new address.
         credentials: New auth details (optional; omit to preserve stored secrets)
         cli_hint: New CLI hint (optional)
         default_branch: New default branch (optional)
@@ -2130,23 +2131,29 @@ async def update_datasource(
         Update confirmation
     """
     client = _get_client()
-    result = await client.update_datasource(
-        datasource_id=datasource_id,
-        name=name,
-        description=description,
-        connection_url=connection_url,
-        credentials=credentials,
-        cli_hint=cli_hint,
-        default_branch=default_branch,
-        config=config,
-        is_global=is_global,
-        read_only=read_only,
-        scope_mode=scope_mode,
-        project_ids=project_ids,
-        auto_attach=auto_attach,
-        policy_revision=policy_revision,
-        tool_name=tool_name,
-    )
+    try:
+        result = await client.update_datasource(
+            datasource_id=datasource_id,
+            name=name,
+            description=description,
+            connection_url=connection_url,
+            credentials=credentials,
+            cli_hint=cli_hint,
+            default_branch=default_branch,
+            config=config,
+            is_global=is_global,
+            read_only=read_only,
+            scope_mode=scope_mode,
+            project_ids=project_ids,
+            auto_attach=auto_attach,
+            policy_revision=policy_revision,
+            tool_name=tool_name,
+        )
+    except httpx.HTTPStatusError as e:
+        # The refusal says what to send instead (a secret entered again).
+        return fmt.format_action_error(
+            "update", datasource_id, e, target_kind="connector"
+        )
     status = result.get("status") or "updated"
     lines = [f"Connector {datasource_id} updated ({status})."]
     if result.get("policy_revision") is not None:
@@ -2383,7 +2390,10 @@ async def reindex_knowledge(project_id: str, full: bool = False) -> str:
 @mcp_tool
 async def list_sudo_requests(
     job_id: str | None = None,
-    status: str | None = None,
+    status: Literal[
+        "pending", "approved", "denied", "expired", "auto_approved", "auto_denied"
+    ]
+    | None = None,
     limit: int = 20,
 ) -> str:
     """List sudo approval requests from agent VMs.
@@ -2877,7 +2887,8 @@ async def list_persistent_threads(
     """List the authenticated user's sessions; an admin sees every user's.
 
     Returns every session with its status, config, and activity info: the
-    caller's 50 newest and, for an admin, other users' 50 newest too.
+    caller's 50 newest and, for an admin, other users' 50 newest too. A token
+    restricted to one project lists the caller's sessions of that project.
     Use filters to narrow results.
 
     Args:

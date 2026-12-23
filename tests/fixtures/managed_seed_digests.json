@@ -1,0 +1,12 @@
+{
+  "application-default-worker-seed": {
+    "seed_version": 4,
+    "description": "9760826ed541f2ade70673f35684a85395107e012b8a85b1d5c46cc723aac92c",
+    "persona": "8f17fdb424f4416eb2c8e0b8b83a5f02f17594f3723f3221c670ddc7c3e18574"
+  },
+  "application-default-session-seed": {
+    "seed_version": 5,
+    "description": "625abc3e0f59d1cf48a9f25838919c6581a104c8f628c957da82a3f07a3c6310",
+    "persona": "dd2d56b435eb25d01964a4ee03c59274f8f41ad4a473216d2d3be44a8c016504"
+  }
+}

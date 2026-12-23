@@ -19,7 +19,6 @@ import en from '../../../assets/i18n/en.json';
 import {SessionListService} from '../../core/services/session-list.service';
 import {TranslocoService} from '@jsverse/transloco';
 import {PersistentChatService} from '../../core/services/persistent-chat.service';
-import {ModelService} from '../../core/services/model.service';
 import {SettingsService} from '../../core/services/settings.service';
 import {AppToastService} from '../../ui/toast';
 import {ErrorMessageService} from '../../core/services/error-message.service';
@@ -70,19 +69,6 @@ function createMocks() {
         updatePreferences: vi.fn().mockReturnValue(of({status: 'ok'})),
     };
 
-    const mockModelService: any = {
-        models: signal([]),
-        presets: signal([]),
-        auxiliaryModels: signal([]),
-        visionModels: signal([]),
-        whisperModels: signal([]),
-        embeddingModels: signal([]),
-        providers: signal([]),
-        loaded: signal(false),
-        loading: signal(false),
-        load: vi.fn(),
-    };
-
     const providers = [
         {provide: HttpClient, useValue: mockHttp},
         {provide: Router, useValue: mockRouter},
@@ -91,7 +77,6 @@ function createMocks() {
         {provide: ErrorMessageService, useValue: {translate: (_e: unknown, fallback: string) => fallback}},
         {provide: UserService, useValue: mockUserService},
         {provide: SettingsService, useValue: mockSettings},
-        {provide: ModelService, useValue: mockModelService},
         {provide: TranslocoService, useValue: {translate: (key: string) => key, getActiveLang: () => 'en'}},
         // Real service, not a hand-rolled mock: it has no logic of its own
         // worth stubbing, and wiring it for real here means it resolves
@@ -211,19 +196,8 @@ describe('SessionsPageComponent', () => {
             expect(component.loading()).toBe(true);
         });
 
-        it('should start with creating false', () => {
-            expect(component.creating()).toBe(false);
-        });
-
         it('should start with null status filter', () => {
             expect(component.statusFilter()).toBeNull();
-        });
-
-        it('should have default form values', () => {
-            expect(component.newConfig).toBe('session_base');
-            expect(component.newPermission).toBe('read_only');
-            expect(component.newModel).toBe('');
-            expect(component.newTitle).toBe('');
         });
     });
 
@@ -445,117 +419,6 @@ describe('SessionsPageComponent', () => {
     });
 
     // =========================================================================
-    // 9.2.4: createSession()
-    // =========================================================================
-
-    describe('createSession()', () => {
-        // The dialog creates the thread itself and only then navigates. It used
-        // to hand the body to a `_creating` route and dismiss, so a rejected
-        // config cleared the fields and bounced back with nothing to correct.
-        const postedBody = () => mockHttp.post.mock.calls[0][1];
-
-        it('should POST the create body before navigating', async () => {
-            await component.createSession();
-
-            expect(mockHttp.post).toHaveBeenCalledWith(
-                expect.stringContaining('/persistent/threads'),
-                expect.any(Object),
-            );
-            expect(mockRouter.navigate).toHaveBeenCalledWith(
-                ['/sessions', 'new-thread-123'],
-            );
-        });
-
-        it('should include title, config, and permission in body', async () => {
-            component.newTitle = 'My Session';
-            component.newConfig = 'developer';
-            component.newPermission = 'autonomous';
-
-            await component.createSession();
-
-            expect(postedBody().title).toBe('My Session');
-            expect(postedBody().config_name).toBe('developer');
-            expect(postedBody().permission_mode).toBe('autonomous');
-        });
-
-        it('should use "Untitled Session" when title is empty', async () => {
-            component.newTitle = '';
-
-            await component.createSession();
-
-            expect(postedBody().title).toBe('Untitled Session');
-        });
-
-        it('should include model when specified', async () => {
-            component.newModel = 'gpt-5.4';
-
-            await component.createSession();
-
-            expect(postedBody().model).toBe('gpt-5.4');
-        });
-
-        it('should NOT include model when empty', async () => {
-            component.newModel = '';
-
-            await component.createSession();
-
-            expect(postedBody().model).toBeUndefined();
-        });
-
-        it('should include project_ids when selected', async () => {
-            component.selectedProjectIds.set(['proj-1', 'proj-2']);
-
-            await component.createSession();
-
-            expect(postedBody().project_ids).toEqual(['proj-1', 'proj-2']);
-        });
-
-        it('should reset form state after creation', async () => {
-            component.newTitle = 'Title';
-            component.newModel = 'gpt-5.4';
-            component.selectedProjectIds.set(['proj-1']);
-            component.showCreate = true;
-
-            await component.createSession();
-
-            expect(component.newTitle).toBe('');
-            expect(component.newModel).toBe('gpt-5.4');
-            expect(component.selectedProjectIds()).toEqual([]);
-            expect(component.showCreate).toBe(false);
-        });
-
-        it('should set creating signal during creation', async () => {
-            await component.createSession();
-
-            // After completion, creating should be false
-            expect(component.creating()).toBe(false);
-        });
-
-        it('keeps the dialog and its selections when the server rejects the config', async () => {
-            mockHttp.post.mockReturnValueOnce(
-                throwError(() => new HttpErrorResponse({
-                    status: 400,
-                    error: {detail: 'Lite session backends cannot attach repository connectors'},
-                })),
-            );
-            component.newTitle = 'Keep me';
-            component.selectedProjectIds.set(['proj-1']);
-            component.showCreate = true;
-
-            await component.createSession();
-
-            expect(component.showCreate).toBe(true);
-            expect(component.newTitle).toBe('Keep me');
-            expect(component.selectedProjectIds()).toEqual(['proj-1']);
-            expect(component.creating()).toBe(false);
-            expect(mockRouter.navigate).not.toHaveBeenCalled();
-            // Surfaced in-dialog (this harness stubs ErrorMessageService to echo
-            // the fallback key; detail extraction is covered in its own spec).
-            expect(component.createError()).toBeTruthy();
-        });
-    });
-
-    // =========================================================================
     // 9.2.5: resumeSession()
     // =========================================================================
 
@@ -749,6 +612,24 @@ describe('SessionsPageComponent', () => {
             expect(mockHttp.delete.mock.calls[1][0]).toContain(
                 '/persistent/threads/t-busy?permanent=true&force=true',
             );
+        });
+
+        it('names the files a Delete waits for, and deletes anyway only on confirm', async () => {
+            const folders = [{folder: 'docs', count: 1, files: ['a.txt']}];
+            component.deleteSession(makeThread({id: 't-up', execution_lane: 'stateless'}));
+            mockHttp.delete.mockReturnValueOnce(throwError(() => new HttpErrorResponse({
+                status: 409,
+                error: {detail: {code: 'cloud_uploads_pending', folders}},
+            })));
+            await component.confirmDelete();
+            expect(component.confirmForceOpen()).toBe(true);
+            expect(component.pendingUploads()).toBe('docs/a.txt');
+            expect(mockToast.danger).not.toHaveBeenCalled();
+
+            mockHttp.delete.mockReturnValueOnce(of({status: 'deleted', lost_uploads: folders}));
+            await component.confirmForceDelete();
+            expect(mockHttp.delete.mock.calls[1][0]).toContain('/persistent/threads/t-up?permanent=true&force=true');
+            expect(mockToast.warning).toHaveBeenCalledWith('sessions.uploads.lost', {duration: 0});
         });
 
         // Guard (holds before and after): a Delete refused because the
@@ -1035,31 +916,6 @@ describe('SessionsPageComponent', () => {
                     makeThread({project_id: 'p', metadata: {config_override: {officer: {conference: true}}}}),
                 ),
             ).toBe(false);
-        });
-    });
-
-    // =========================================================================
-    // 9.2.6: toggleProject() / isProjectSelected()
-    // =========================================================================
-
-    describe('project selection', () => {
-        it('should add project to selection', () => {
-            component.toggleProject('proj-1');
-            expect(component.selectedProjectIds()).toContain('proj-1');
-            expect(component.isProjectSelected('proj-1')).toBe(true);
-        });
-
-        it('should remove project from selection on second toggle', () => {
-            component.toggleProject('proj-1');
-            component.toggleProject('proj-1');
-            expect(component.selectedProjectIds()).not.toContain('proj-1');
-            expect(component.isProjectSelected('proj-1')).toBe(false);
-        });
-
-        it('should handle multiple project selections', () => {
-            component.toggleProject('proj-1');
-            component.toggleProject('proj-2');
-            expect(component.selectedProjectIds()).toEqual(['proj-1', 'proj-2']);
         });
     });
 

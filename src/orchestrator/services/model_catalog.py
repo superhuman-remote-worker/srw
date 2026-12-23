@@ -329,7 +329,7 @@ class ModelCatalogService:
                     status_code=400,
                     detail=(
                         f"No system_api_keys row for provider '{provider_ref}'. "
-                        "Configure via Admin → Providers first."
+                        "Configure via Settings → Models → Providers first."
                     ),
                 )
         elif provider_kind == "endpoint":

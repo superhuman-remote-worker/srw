@@ -46,7 +46,8 @@ A workspace is *where* the work happens. Choose one of four tiers:
 | **Container** | A workspace pod of its own with a shell, Git, a browser and an IDE, reached over SSH. Its image and size come from a workspace template. |
 | **VM** | A KubeVirt virtual machine with its own kernel, where `sudo` is gated by your approval. |
 
-Out of the box, jobs get a container and sessions start virtual; a project can
+Out of the box, jobs get a container and sessions start virtual, or on a
+container when their expert uses a shell, as the Assistant does; a project can
 change these defaults. A live session can move up to a higher tier (its files
 come along) but not back down. Workspaces always run apart from the agent
 process: pods and VMs are separate from the control plane, and the agent
@@ -170,9 +171,8 @@ browser and puts it on the Canvas for you to try, beside the chat where you
 ask for changes.
 
 The shared browser needs a session with a machine: a **Container**
-workspace, or a **VM** running on the same cluster as SRW. A session that
-starts on the default Virtual workspace asks to upgrade when the task needs
-one. Jobs have no Canvas. Operators can turn the shared browser
+workspace, or a **VM** running on the same cluster as SRW. A session on a
+Virtual workspace asks to upgrade when the task needs one. Jobs have no Canvas. Operators can turn the shared browser
 off with the chart value `canvas.sharedBrowser.enabled: false`.
 
 ## Job statuses
@@ -184,7 +184,7 @@ off with the chart value `canvas.sharedBrowser.enabled: false`.
 | `pending_review` | The agent stopped for a person: the work is done under an autonomy level that requires review, or it reached a phase boundary where its autonomy level pauses. Approving continues or completes it. |
 | `paused` | Stopped, to be resumed — for example after its agent went offline, during a model or memory outage, or when its workspace must be upgraded. The orchestrator dispatches such jobs again from their last checkpoint. |
 | `completed` | Finished, either on its own under **Full** autonomy or after approval. |
-| `failed` | Ended with an error, or a retry limit was exhausted. |
+| `failed` | Ended with an error, a retry limit was exhausted, or the agent said under **Full** autonomy that it could not do the task. |
 
 You may also see `cancelled` (stopped by a person), `reviewing` (a critic is
 verifying the result), `waiting` (waiting for delegated work) and
@@ -230,6 +230,10 @@ each user may choose.
 A job without phases stops once, at its end: `partial`, `guided` and
 `dependent` then behave like `review`.
 
+An agent that could not do its task says so when it ends the job. Under `full`
+the job is then `failed`, with the agent's reason as its error. At every other
+level it stops for review, and the review says so.
+
 A job at `full` also applies its own changes to the project's cloud folder when
 it completes, where the other levels show them to the owner as a diff first.
 [Cloud folders](cloud-folders.md#jobs) has the rules.
@@ -256,10 +260,12 @@ requests and saves the message IDs it has processed. A quiet check ends
 without starting a worker. Checks wait while a worker has unfinished work.
 
 Open **Officers** in the project to see both automations, hold or release
-them, run the worker with a request or open **Talk**. An editor can give the
-worker a one-off prompt. Everyone in the project can read the jobs and the
-shared memory file. For a private mailbox, use a project with only that
-person as a member. Review the connectors before enabling either automation.
+them, run the worker as it is set up (**Run now**) or open **Talk**. A one-off
+prompt for a single run goes through the API: a project editor sends it with
+[`POST /api/automations/{id}/run-now`](api.md#automations). Everyone in the
+project can read the jobs and the shared memory file. For a private mailbox,
+use a project with only that person as a member. Review the connectors before
+enabling either automation.
 
 An expert with knowledge access can consult the project's active charter.
 The [charter template](../config/experts/centurion/charter_template.md)

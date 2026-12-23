@@ -16,6 +16,11 @@ from typing import Any, Mapping
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException
+from shared.operator_pause_hold import joined_queued_feedback
+from shared.phase_boundary_approval import (
+    phase_approval_context,
+    phase_approval_drop_sql,
+)
 from shared.pinned_job_delivery import stamp_pinned_resume_input_ids
 from shared.pinned_session_identity import PinnedJobRecipient
 from orchestrator.services.pinned_k8s_effect import pod_containers_are_terminal
@@ -2297,14 +2302,24 @@ class VMIdleLifecycleStore:
                 operation,
                 execution_requested=execution_requested,
             )
-            if context_merge and not operation["wake_execution_requested"]:
-                merge = (
-                    stamp_pinned_resume_input_ids(context_merge)
-                    if job["execution_lane"] == "pinned"
-                    else dict(context_merge)
-                )
+            feedback = (context_merge or {}).get("queued_feedback")
+            queued = context.get("queued_feedback")
+            # Without feedback the merge is an approval, and an earlier Resume
+            # or its feedback decides what the job does.
+            if context_merge and (
+                feedback or not (operation["wake_execution_requested"] or queued)
+            ):
+                # On the stateless lane too: without an id the same text at a
+                # later stop counts as delivered already.
+                merge = stamp_pinned_resume_input_ids(context_merge)
+                if feedback and isinstance(queued, str) and queued:
+                    # Not delivered before the VM is up: joined, never replaced,
+                    # and once only when the same text comes again.
+                    merge["queued_feedback"] = joined_queued_feedback(queued, feedback)
+                    merge.pop("queued_feedback_reason", None)
                 await conn.execute(
-                    "UPDATE jobs SET context=COALESCE(context,'{}'::jsonb) || $2::jsonb "
+                    "UPDATE jobs SET context=COALESCE(context,'{}'::jsonb)"
+                    f"{phase_approval_drop_sql(merge)} || $2::jsonb "
                     "WHERE id=$1",
                     owner_id,
                     json.dumps(merge),
@@ -3413,7 +3428,10 @@ class VMIdleLifecycleStore:
                         updated = await self.db._queue_job_for_resume_on_conn(
                             conn,
                             owner_id,
-                            None,
+                            phase_approval_context(job["freeze_data"])
+                            if approval_intent is not None
+                            and not _object(job["context"]).get("queued_feedback")
+                            else None,
                             void_completion_decision=True,
                             expected_status=job["status"],
                             completion_commands_enabled=True,

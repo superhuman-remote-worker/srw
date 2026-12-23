@@ -317,6 +317,15 @@ async def get_thread_ide_status(
             thread_id
         )
         if active is not None:
+            if lease_id is not None and not active["wake_requested"]:
+                # Nothing is waking the VM for this lease; only a new open can.
+                return {
+                    **lifecycle,
+                    "status": "unavailable",
+                    "code_server_url": None,
+                    "code": "ide_access_expired",
+                    "gitea_url": gitea_url,
+                }
             return {
                 **lifecycle,
                 "status": "restoring",

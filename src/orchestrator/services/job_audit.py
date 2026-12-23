@@ -9,7 +9,11 @@ from typing import Any, Literal, Protocol
 
 from fastapi import HTTPException
 
-from orchestrator.database.audit_store import FilterCategory
+from orchestrator.database.audit_store import AuditReadError, FilterCategory
+
+#: The answer to a read that failed. An empty list or a 404 would say that the
+#: job recorded nothing.
+AUDIT_READ_FAILED = "The audit store could not be read. Try again later."
 
 
 def _keyset_arguments(after_id: int | None, before_id: int | None) -> dict[str, int]:
@@ -127,6 +131,8 @@ async def get_job_audit(
             **_keyset_arguments(after_id, before_id),
             **_filter_arguments(kinds, tool, tool_except),
         )
+    except AuditReadError as e:
+        raise HTTPException(status_code=503, detail=AUDIT_READ_FAILED) from e
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
 
@@ -139,6 +145,8 @@ async def get_audit_step(
         raise HTTPException(status_code=503, detail="Audit store not available")
     try:
         doc = await audit_reader.get_audit_step(job_id, step_id)
+    except AuditReadError as e:
+        raise HTTPException(status_code=503, detail=AUDIT_READ_FAILED) from e
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
     if doc is None:
@@ -200,6 +208,8 @@ async def get_job_chat_history(
             **ordering,
             **_keyset_arguments(after_id, before_id),
         )
+    except AuditReadError as e:
+        raise HTTPException(status_code=503, detail=AUDIT_READ_FAILED) from e
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
 
@@ -212,6 +222,8 @@ async def get_job_chat_entry(
         raise HTTPException(status_code=503, detail="Audit store not available")
     try:
         doc = await audit_reader.get_chat_entry(job_id, entry_id)
+    except AuditReadError as e:
+        raise HTTPException(status_code=503, detail=AUDIT_READ_FAILED) from e
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
     if doc is None:

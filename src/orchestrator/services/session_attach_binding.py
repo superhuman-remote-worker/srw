@@ -402,6 +402,19 @@ async def reserve_session_attach_binding(
     return None
 
 
+def _captured_workspace_tuple(
+    workspace: Mapping[str, Any], binding: Mapping[str, Any]
+) -> tuple[str, str]:
+    """The workspace a thread (or its retirement context) names: the binding's
+    generation and the runtime's own identity, '' for what it lacks."""
+    runtime = (
+        workspace.get("_docker_workspace_lease_id")
+        if workspace.get("provisioner") == "docker"
+        else workspace.get(WORKSPACE_RUNTIME_INCARNATION_KEY)
+    )
+    return str(binding.get("generation") or ""), str(runtime or "")
+
+
 async def release_session_attach_binding(
     agent_id: str,
     thread_id: str,
@@ -423,7 +436,8 @@ async def release_session_attach_binding(
     the thread generation and resets the monotonic exposure bit in one
     proof-bearing transaction. ``pre_delivery`` is server-only and means the
     HTTP payload never crossed; the agent route must instead present strict
-    process-zero proof bound to the captured physical workspace.
+    process-zero proof bound to the captured physical workspace. Only an agent
+    that never entered setup may name no workspace at all.
     """
 
     class _AttachAbortCASLost(RuntimeError):
@@ -601,14 +615,8 @@ async def release_session_attach_binding(
                 binding = metadata.get("_workspace_binding") or {}
                 if not isinstance(ws, dict) or not isinstance(binding, dict):
                     return "unsafe"
-                captured_workspace_generation = str(binding.get("generation") or "")
-                captured_workspace_runtime = str(
-                    (
-                        ws.get("_docker_workspace_lease_id")
-                        if ws.get("provisioner") == "docker"
-                        else ws.get(WORKSPACE_RUNTIME_INCARNATION_KEY)
-                    )
-                    or ""
+                captured_workspace_generation, captured_workspace_runtime = (
+                    _captured_workspace_tuple(ws, binding)
                 )
                 if bool(captured_workspace_generation) != bool(
                     captured_workspace_runtime
@@ -641,11 +649,20 @@ async def release_session_attach_binding(
                         return "unsafe"
                     if local_quiescence_protocol != proof_protocol:
                         return "unsafe"
-                    if str(workspace_generation or "") != captured_workspace_generation:
-                        return "unsafe"
-                    if (
-                        str(workspace_runtime_incarnation or "")
-                        != captured_workspace_runtime
+                    presented = (
+                        str(workspace_generation or ""),
+                        str(workspace_runtime_incarnation or ""),
+                    )
+                    # An agent that never entered setup may have been handed
+                    # its attach before this workspace was published. It then
+                    # names none, and touched none: the receipt records the
+                    # captured one. Any other difference is another workspace.
+                    if presented != (
+                        captured_workspace_generation,
+                        captured_workspace_runtime,
+                    ) and not (
+                        proof_protocol == "agent_attach_not_started_v1"
+                        and presented == ("", "")
                     ):
                         return "unsafe"
 
@@ -845,6 +862,19 @@ async def acknowledge_retiring_failed_attach(
         # The agent owns this monotonic pre-setup latch.  Under T, zero
         # admitted input/control plus the captured physical tuple derives the
         # ordinary retirement protocol without changing its receipt schema.
+        if not workspace_generation and not workspace_runtime_incarnation:
+            # Delivered before the workspace was published (see
+            # release_session_attach_binding): T captured which one it is.
+            captured_workspace = context.get("workspace_container") or {}
+            captured_binding = context.get("workspace_binding") or {}
+            if isinstance(captured_workspace, Mapping) and isinstance(
+                captured_binding, Mapping
+            ):
+                generation, runtime = _captured_workspace_tuple(
+                    captured_workspace, captured_binding
+                )
+                workspace_generation = generation or None
+                workspace_runtime_incarnation = runtime or None
         receipt_protocol = (
             "workspace_process_zero_v1"
             if workspace_generation and workspace_runtime_incarnation

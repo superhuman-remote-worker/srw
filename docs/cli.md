@@ -190,7 +190,7 @@ The manifest format is described in the
 | `srw run "TASK"` | Starts a job. The task can also come from `-f FILE` or standard input. |
 | `srw wait JOB` | Waits and reports the outcome as an exit code. |
 | `srw logs JOB` | Prints what the agent did. `-f` follows a running job. |
-| `srw describe job JOB` | Status, why it stopped, to-dos and the completion report. |
+| `srw describe job JOB` | Status, why it stopped, the agent's task list, to-dos and the completion report. |
 | `srw files JOB` and `srw cp JOB:PATH DEST` | Lists and copies the files the job pushed. |
 | `srw record job/JOB` | Saves the job's run record: how it ran, as the API serves it. |
 | `srw cancel`, `pause`, `resume`, `approve` | Control a job. `resume --feedback "…"` sends a job in review back to work. |
@@ -338,6 +338,9 @@ format never depends on whether the output goes to a terminal.
 | 10 | `wait`: the job stopped and needs a person |
 | 130 | Interrupted |
 
+`srw validate`, `srw preview` and `srw export` change nothing, so they never
+end with code 6: a lost connection is tried again, and then it is code 7.
+
 Errors go to standard error: one line for a person, or
 `{"error": {...}}` when the command's output is JSON.
 
@@ -372,7 +375,8 @@ srw apply -f experts/
 srw run -f task.md --expert reviewer --autonomy full --wait --timeout 2h
 ```
 
-- `--autonomy full` lets the job complete without a person. Without it the
+- `--autonomy full` lets the job complete without a person. A job whose agent
+  could not do the task then ends as failed, so `--wait` reports it. Without it the
   job stops for review and `--wait` exits with 10. If a review is what you
   want, `srw wait JOB --for status=pending_review` exits with 0 at that
   point.
@@ -383,10 +387,13 @@ srw run -f task.md --expert reviewer --autonomy full --wait --timeout 2h
   written, and so does `srw resume JOB --feedback "…"`: for a moment after a
   job stops for review the server still refuses both, and `approve` and
   `resume` send the request again for up to 20 seconds.
-- Starting a job with `run` cannot be repeated safely. If the answer is lost
-  (code 6), look at `srw get jobs` before starting it again. A start that can
-  be repeated is a Job manifest applied with
-  `srw apply -f job.yaml --idempotency-key "$CI_PIPELINE_ID"`.
+- When the answer to `run` is lost, srw asks again and gets the job that was
+  started, not a second one. A pipeline step that may itself run again passes
+  its own key, `srw run -f task.md --idempotency-key "$CI_PIPELINE_ID"`: the
+  same command with the same key gets the same job, and another task with that
+  key is refused (code 5). `srw apply` takes the flag too. A server older than
+  this does not know keys for `run`; srw then exits with code 6, and you look
+  at `srw get jobs` before starting the job again.
 - Give the pipeline its own token with only the scopes it needs.
 
 ## Several servers
@@ -453,9 +460,11 @@ the authority's PEM file at `srw login`; it is saved with the context. Plain
 | `… got 502 … from something in front of it; the request may have reached the API before that` | A change got a proxy's answer instead of the API's (exit 6). Look at the object (`srw get`, `srw describe job`) before you send it again. `srw cancel` looks by itself and exits 0 when the job is cancelled; `srw delete job` looks and sends the delete again while the job is still there. |
 | `… redirects to …` | The server address is not the API's. Check `https`, the host and the path. |
 | `completion finalizing`, `job changed while control was being committed` or `pinned approval agent changed` on `srw approve` or `srw resume` | The job has only just stopped for review and the server has not finished stopping it. Both commands send the request again by themselves for up to 20 seconds. If it stays, look at the job with `srw describe job` and run the command again. |
+| `The workspace of this job's last run is still being cleaned up` on `srw resume` | The job failed or was cancelled a moment ago, and the server is still saving the files of its workspace and deleting it. Nothing has changed: run the command again a minute later. If it stays for more than half an hour, an administrator has to check the workspace. |
+| `The files of this job's workspace could not be saved yet` on `srw resume` | The job has ended and SRW keeps its workspace because it could not save the files in it. The refused resume makes it try again at once, so run the command again a few minutes later. The job's IDE can open the saved files then; the resumed job itself starts again from its Git repository. `srw resume JOB --discard-unsaved-files` gives the files up: they are lost for good. |
 | `This job has not started yet, so it cannot take feedback` on `srw resume --feedback` | The job is still starting its workspace. Leave out `--feedback`: the job starts on its own once its workspace is ready. |
 | `This job's last completion report could not be processed and is parked …` | The server could not process the job's last report and stopped trying. Resume, approve and the other job controls answer this until an administrator unparks the report (`POST /api/admin/completion-commands/{id}/unpark`, the id is in the message) or force-resolves it. `srw approve` does not ask again for this one. |
-| `Workspace authority retirement is incomplete`, `The job's workspace is still being released`, or `strict checkpoint prune blocked by workspace recovery authority` | The server is still releasing the job's workspace. `srw delete job` asks again by itself for up to three minutes, and `srw cancel` exits 0 when the job is cancelled. If it stays, look at the job with `srw get` and run the command again. |
+| `Workspace authority retirement is incomplete`, `The job's workspace is still being released`, or `strict checkpoint prune blocked by workspace recovery authority` | The server is still releasing the job's workspace. `srw delete job` asks again by itself for up to three minutes, and `srw cancel` exits 0 when the job is cancelled. If it stays, look at the job with `srw get` and run the command again. A reason can follow the first text. When it names a volume claim that is being deleted, someone deleted that claim in Kubernetes, and an administrator has to look at the workspace. |
 
 Shell completion: `srw completion bash`, `zsh`, `fish` or `powershell` print
 the script and say how to load it. On macOS, bash completion needs

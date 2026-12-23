@@ -163,7 +163,7 @@ class ManifestExecutionService:
         ) and not await self.db.user_can_run_custom_harness_images(user, project_id):
             raise HTTPException(
                 403,
-                "Running approved harness images requires the 'custom_harness_images' capability grant. Ask an administrator to grant it (Admin → Grants).",
+                "Running approved harness images requires the 'custom_harness_images' capability grant. Ask an administrator to grant it (Settings → Grants).",
             )
         datasource_ids, policy_revisions = [], {}
         live_alias = (execution.get("session") or {}).get("connector")

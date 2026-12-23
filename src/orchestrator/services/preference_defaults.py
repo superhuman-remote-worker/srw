@@ -82,8 +82,6 @@ async def resolve_preference_defaults(
         "default_embedding_model": (
             registry_embedding or environ.get("EMBEDDING_MODEL")
         ),
-        # Not a model: mirrors embedding_service's provider default.
-        "embedding_provider": environ.get("EMBEDDING_PROVIDER", "local"),
         # Admin "View as" default — fleet-wide visibility unless the admin
         # has explicitly narrowed to their own data.
         "admin_view_mode": "all",

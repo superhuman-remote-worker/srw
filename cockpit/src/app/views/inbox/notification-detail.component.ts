@@ -18,6 +18,7 @@ import {
   SudoRequestRow,
 } from '../../core/models/notification.model';
 import {ActionCenterService} from '../../core/services/action-center.service';
+import {ErrorMessageService} from '../../core/services/error-message.service';
 import {NotificationService} from '../../core/services/notification.service';
 import {SudoService} from '../../core/services/sudo.service';
 import {AppBadgeComponent, type BadgeTone} from '../../ui/badge';
@@ -655,6 +656,7 @@ export class NotificationDetailComponent {
   readonly sudoRules = inject(SudoService);
   private readonly router = inject(Router);
   private readonly transloco = inject(TranslocoService);
+  private readonly errors = inject(ErrorMessageService);
 
   readonly n = computed<Notification>(() => this.item().notification);
   readonly icon = computed(() => categoryIcon(this.n().category));
@@ -752,10 +754,14 @@ export class NotificationDetailComponent {
       error: (err: {error?: {detail?: unknown}}) => {
         this.acting.set(false);
         const detail = err?.error?.detail;
+        // A refusal with a code ({code, message}) has a sentence of its own.
+        const coded = !!detail && typeof detail === 'object' && 'code' in detail;
         this.error.set(
           typeof detail === 'string'
             ? detail
-            : this.transloco.translate('notifications.detail.actionFailed'),
+            : coded
+              ? this.errors.translate(err, 'notifications.detail.actionFailed')
+              : this.transloco.translate('notifications.detail.actionFailed'),
         );
       },
     });

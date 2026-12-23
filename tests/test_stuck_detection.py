@@ -969,14 +969,17 @@ class TestBudgetCaps:
             MockToolNode.return_value = mock_tn
             audited = create_audited_tool_node([fake_tool], cfg, tool_context=mock_ctx)
 
+            used = 0
             for i in range(5):
                 state = make_state(
                     [make_tool_call("read_file", {"path": f"f_{i}"}, f"call_{i}")]
                 )
-                assert not (await audited(state)).get("should_stop", False)
+                result = await audited({**state, "job_tool_call_count": used})
+                assert not result.get("should_stop", False)
+                used = result["job_tool_call_count"]
 
             state = make_state([make_tool_call("read_file", {"path": "f_6"}, "call_6")])
-            result = await audited(state)
+            result = await audited({**state, "job_tool_call_count": used})
 
         assert result.get("should_stop") is True
         assert result["freeze_data"]["freeze_type"] == "budget_exceeded"
@@ -999,27 +1002,123 @@ class TestBudgetCaps:
             MockToolNode.return_value = mock_tn
             audited = create_audited_tool_node([fake_tool], cfg)
 
-            for i in range(4):
-                await audited(
-                    make_state(
-                        [make_tool_call("read_file", {"path": f"f_{i}"}, f"c{i}")],
-                        phase_number=1,
-                    )
+            # New phase after four calls: the phase counter resets, the job
+            # counter must not.
+            result = {"job_tool_call_count": 0}
+            for i, phase_number in enumerate([1, 1, 1, 1, 2, 2, 2]):
+                assert not result.get("should_stop")
+                state = make_state(
+                    [make_tool_call("read_file", {"path": f"f_{i}"}, f"c{i}")],
+                    phase_number=phase_number,
                 )
-            # New phase: the phase counter resets, the job counter must not.
-            results = []
-            for i in range(3):
-                results.append(
-                    await audited(
-                        make_state(
-                            [make_tool_call("read_file", {"path": f"g_{i}"}, f"g{i}")],
-                            phase_number=2,
-                        )
-                    )
+                state["job_tool_call_count"] = result["job_tool_call_count"]
+                result = await audited(state)
+
+        assert result.get("should_stop") is True
+        assert result["freeze_data"]["budget_scope"] == "job"
+
+    @pytest.mark.asyncio
+    async def test_job_cap_holds_when_the_graph_is_rebuilt(self):
+        """A stateless worker builds a new graph for every batch it claims."""
+        from langgraph.checkpoint.memory import MemorySaver
+        from langgraph.graph import END, START, StateGraph
+
+        from agent.core.state import UniversalAgentState
+
+        cfg = FakeConfig(limits=LimitsConfig(max_tool_calls_per_job=5))
+        fake_tool = MagicMock()
+        fake_tool.name = "read_file"
+        saver = MemorySaver()
+        thread = {"configurable": {"thread_id": "job"}}
+
+        async def batch(name, count, phase_number):
+            """One claim: a new node, resuming the checkpoint of the last one."""
+            with patch("agent.graph.ToolNode") as MockToolNode:
+                MockToolNode.return_value.ainvoke = AsyncMock(
+                    side_effect=lambda state: {
+                        "messages": [
+                            make_tool_result("read_file", "ok", call["id"])
+                            for call in state["messages"][-1].tool_calls
+                        ]
+                    }
+                )
+                builder = StateGraph(UniversalAgentState)
+                builder.add_node("tools", create_audited_tool_node([fake_tool], cfg))
+                builder.add_edge(START, "tools")
+                builder.add_edge("tools", END)
+                graph = builder.compile(checkpointer=saver)
+                return await graph.ainvoke(
+                    make_state(
+                        [
+                            make_tool_call(
+                                "read_file", {"path": f"{name}{i}"}, f"{name}{i}"
+                            )
+                            for i in range(count)
+                        ],
+                        phase_number=phase_number,
+                    ),
+                    thread,
                 )
 
-        assert results[-1].get("should_stop") is True
-        assert results[-1]["freeze_data"]["budget_scope"] == "job"
+        assert not (await batch("a", 3, 1)).get("should_stop")
+        assert not (await batch("b", 2, 2)).get("should_stop")
+        stopped = await batch("c", 1, 2)
+        assert stopped["should_stop"] is True
+        assert stopped["freeze_data"]["budget_scope"] == "job"
+        assert stopped["freeze_data"]["tool_calls_this_job"] == 6
+        # The person who resumes the stopped job gives it a full budget again.
+        assert stopped["job_tool_call_count"] == 0
+
+    @pytest.mark.asyncio
+    async def test_a_checkpoint_without_the_count_starts_at_zero(self):
+        cfg = FakeConfig(limits=LimitsConfig(max_tool_calls_per_job=2))
+        fake_tool = MagicMock()
+        fake_tool.name = "read_file"
+        with patch("agent.graph.ToolNode") as MockToolNode:
+            MockToolNode.return_value.ainvoke = AsyncMock(
+                return_value={"messages": [make_tool_result("read_file", "ok")]}
+            )
+            audited = create_audited_tool_node([fake_tool], cfg)
+            state = make_state([make_tool_call("read_file", {"path": "f"}, "c")])
+            assert "job_tool_call_count" not in state
+            assert (await audited(state))["job_tool_call_count"] == 1
+            state["job_tool_call_count"] = None
+            assert (await audited(state))["job_tool_call_count"] == 1
+
+    @pytest.mark.asyncio
+    async def test_a_timed_out_batch_counts(self):
+        cfg = FakeConfig(limits=LimitsConfig(max_tool_calls_per_job=9))
+        fake_tool = MagicMock()
+        fake_tool.name = "read_file"
+        mock_ctx = MagicMock()
+        mock_ctx.consume_freeze_request.return_value = None
+        mock_ctx.drain_pending_memories.return_value = []
+        with patch("agent.graph.ToolNode") as MockToolNode:
+            MockToolNode.return_value.ainvoke = AsyncMock(
+                side_effect=asyncio.TimeoutError
+            )
+            audited = create_audited_tool_node([fake_tool], cfg, tool_context=mock_ctx)
+            state = make_state([make_tool_call("read_file", {"path": "f"}, "c")])
+            result = await audited({**state, "job_tool_call_count": 4})
+        assert "timed out" in result["messages"][0].content
+        assert result["job_tool_call_count"] == 5
+
+    @pytest.mark.asyncio
+    async def test_a_phase_cap_stop_keeps_the_job_count(self):
+        cfg = FakeConfig(
+            limits=LimitsConfig(max_tool_calls_per_phase=1, max_tool_calls_per_job=9)
+        )
+        fake_tool = MagicMock()
+        fake_tool.name = "read_file"
+        with patch("agent.graph.ToolNode"):
+            audited = create_audited_tool_node([fake_tool], cfg)
+        state = make_state(
+            [make_tool_call("read_file", {"path": f"f{i}"}, f"c{i}") for i in range(2)]
+        )
+        result = await audited({**state, "job_tool_call_count": 4})
+        assert result["freeze_data"]["budget_scope"] == "phase"
+        assert result["freeze_data"]["tool_calls_this_job"] == 6
+        assert result["job_tool_call_count"] == 6
 
     @pytest.mark.asyncio
     async def test_job_cap_zero_disables_the_stop(self):

@@ -572,6 +572,80 @@ async def test_repeated_legacy_s36_does_not_complete_a_logical_supersession(db, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("earlier", ["completed", "superseded_before_issue:another"])
+async def test_the_admission_of_an_earlier_end_does_not_stop_the_release_of_a_later_vm(
+    db, earlier
+):
+    """The job ended once, was resumed on this VM and ends again. Its IDE was
+    opened, so the job-wide admission answers for it, not the exact VM's."""
+    from uuid import uuid4
+
+    state = await failed_ready(db, legacy=False)
+    owner = UUID(state["job_id"])
+    await db.execute(
+        "UPDATE jobs SET context=jsonb_set(context,'{ide_session}',"
+        '\'{"status":"stopped"}\'::jsonb) WHERE id=$1',
+        owner,
+    )
+    request, digest = legacy_completion_cleanup_identity(owner)
+    await db.execute(
+        "INSERT INTO vm_workspace_cleanup_admissions(id,owner_kind,owner_id,source,"
+        "request_id,intent_digest,completed_at,outcome) VALUES($1,'job',$2,"
+        "'completion_workspace_teardown',$3,$4,clock_timestamp(),$5)",
+        uuid4(),
+        owner,
+        request,
+        digest,
+        earlier,
+    )
+    provisioner = SimpleNamespace(
+        lifecycle_available=True,
+        capture_vm_teardown_identity=AsyncMock(return_value=state["identity"]),
+        release_vm_captured=AsyncMock(
+            return_value=VMTeardownResult("retry_pending", False)
+        ),
+    )
+    archive_deps = SimpleNamespace(
+        store=db,
+        recovery_store=state["recovery"],
+        vm_provisioner=provisioner,
+        container_provisioner=None,
+        docker_provisioner=None,
+        get_container_context=lambda _: {},
+        get_vm_context=lambda job: json.loads(job["context"])["vm"],
+        vm_needs_release=vm_needs_release,
+    )
+    await run_completion_workspace_teardown(
+        state["job_id"],
+        None,
+        dependencies=CompletionEffectDependencies(
+            store=db,
+            container_provisioner=None,
+            vm_provisioner=provisioner,
+            get_container_context=archive_deps.get_container_context,
+            get_vm_context=archive_deps.get_vm_context,
+            archive_and_cleanup_workspace=partial(
+                archive_and_cleanup_workspace, dependencies=archive_deps
+            ),
+            s36_exact_absence_timeout_seconds=lambda: 0,
+            logger=logging.getLogger(__name__),
+            recovery_store=state["recovery"],
+        ),
+    )
+
+    provisioner.release_vm_captured.assert_awaited_once()
+    assert (
+        await db.fetchval(
+            "SELECT outcome FROM vm_workspace_cleanup_admissions "
+            "WHERE owner_id=$1 AND request_id=$2",
+            owner,
+            request,
+        )
+        == earlier
+    )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "fault", ["request", "digest", "source", "access", "recovery", "charge_teardown"]
 )

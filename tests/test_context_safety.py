@@ -24,6 +24,9 @@ from agent.core.context import (
     place_pinned_after_summary,
 )
 from shared.runtime.core.message_markers import (
+    PERSIST_ROLE_CORRECTION,
+    PERSIST_ROLE_EVENT,
+    PERSIST_ROLE_KEY,
     PROTECTED_KEY,
     is_protected_message,
     protected_phase_key,
@@ -684,6 +687,30 @@ class TestFormatMessagesForSummary:
         parts = context_manager._format_messages_for_summary(messages)
 
         assert parts == ["[User]: Continue"]
+
+    def test_an_injected_event_is_not_the_users_word(self, context_manager):
+        """A job notice or a wake text travels as a HumanMessage. Tagged as
+        the user's, the summary said the user reported or asked for it."""
+        notice = "[JOB_FINISHED] Job 4711 failed: disk full."
+        parts = context_manager._format_messages_for_summary(
+            [
+                HumanMessage(content="Start the import"),
+                HumanMessage(
+                    content=notice,
+                    additional_kwargs={PERSIST_ROLE_KEY: PERSIST_ROLE_EVENT},
+                ),
+                HumanMessage(
+                    content="Only the first file",
+                    additional_kwargs={PERSIST_ROLE_KEY: PERSIST_ROLE_CORRECTION},
+                ),
+            ]
+        )
+
+        assert parts == [
+            "[User]: Start the import",
+            f"[Event]: {notice}",
+            "[User]: Only the first file",
+        ]
 
     def test_tool_call_without_text_shows_only_the_call(self, context_manager):
         messages = [

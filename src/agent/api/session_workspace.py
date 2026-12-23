@@ -16,11 +16,15 @@ import asyncio
 import json
 import logging
 import os
+import time
 from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
 from uuid import UUID
 
-from agent.api.orchestrator_client import WorkspaceSnapshotChanged
+from agent.api.orchestrator_client import (
+    WorkspaceReadUnavailable,
+    WorkspaceSnapshotChanged,
+)
 from agent.api.session_contract import ProtectedCloudUnavailable, WorkspaceNotReady
 from agent.api.session_identity import (
     canonical_runtime_generation,
@@ -531,6 +535,45 @@ def assert_attach_workspace_payload(
         raise WorkspaceNotReady("Workspace identity changed during attach")
 
 
+async def read_workspace_when_reachable(
+    client: Any,
+    thread_id: str,
+    *,
+    deadline: float,
+    poll_interval: float = 2.0,
+    **fetch_options: Any,
+) -> Optional[Dict[str, Any]]:
+    """One workspace read that waits out an orchestrator restart.
+
+    An attach decides from the answer whether the session has a workspace and
+    of which tier, so a read that got no answer is repeated until ``deadline``
+    (``time.monotonic()``). Then :class:`WorkspaceNotReady` names the
+    orchestrator as the cause.
+    """
+    unreachable_since = None
+    while True:
+        try:
+            return await client.get_thread_workspace(
+                thread_id, raise_on_unreachable=True, **fetch_options
+            )
+        except WorkspaceReadUnavailable as unavailable:
+            now = time.monotonic()
+            if unreachable_since is None:
+                unreachable_since = now
+                logger.warning(
+                    "Thread %s: the orchestrator is unreachable (%s); asking for "
+                    "the workspace again until it answers",
+                    thread_id,
+                    unavailable,
+                )
+            if now >= deadline:
+                raise WorkspaceNotReady(
+                    "The orchestrator was unreachable for "
+                    f"{now - unreachable_since:.0f}s (last error: {unavailable})"
+                ) from unavailable
+        await asyncio.sleep(poll_interval)
+
+
 async def poll_workspace_ready(
     client: Any,
     thread_id: str,
@@ -541,6 +584,7 @@ async def poll_workspace_ready(
     vm_timeout: int = VM_WORKSPACE_POLL_TIMEOUT_S,
     require_vm: bool = False,
     raise_on_ending: bool = False,
+    raise_on_unreachable: bool = False,
     session_runtime_generation: Optional[str],
 ) -> Optional[Dict[str, Any]]:
     """Poll orchestrator for workspace container readiness.
@@ -561,6 +605,11 @@ async def poll_workspace_ready(
     transient "unavailable": an attaching life whose retirement began can
     never become ready.
 
+    A read the orchestrator does not answer is repeated within the budget. If
+    the budget ends that way, ``raise_on_unreachable`` raises
+    :class:`WorkspaceNotReady` naming the orchestrator instead of returning
+    None.
+
     ``require_vm`` makes the VM the ONLY acceptable answer: a ready sandbox
     container is refused (and logged as a provisioning leak) instead of being
     returned. Checking ``vm_status`` first is not sufficient on its own — within
@@ -574,7 +623,6 @@ async def poll_workspace_ready(
         Workspace config dict {"backend": "remote", "remote": {host, port, ...}}
         or None if timeout, unavailable, or no workspace provisioned.
     """
-    import time
     import math
 
     def startup_view(payload: Dict[str, Any]):
@@ -638,7 +686,18 @@ async def poll_workspace_ready(
             # An attach must stop once its life's retirement has begun.
             fetch_options["raise_on_ending"] = True
         try:
-            ws = await client.get_thread_workspace(thread_id, **fetch_options)
+            ws = await read_workspace_when_reachable(
+                client,
+                thread_id,
+                deadline=deadline,
+                poll_interval=poll_interval,
+                **fetch_options,
+            )
+        except WorkspaceNotReady as unreachable:
+            if raise_on_unreachable:
+                raise
+            logger.warning("Thread %s: %s", thread_id, unreachable)
+            return None
         except WorkspaceSnapshotChanged as changed:
             logger.info(
                 "Thread %s: workspace changed during the read (%s); reading again",
@@ -648,12 +707,10 @@ async def poll_workspace_ready(
             await asyncio.sleep(poll_interval)
             continue
         if not ws:
-            # The client collapses every non-200 to None. For a vm-tier
-            # session that includes a transient 5xx from the orchestrator
-            # (a restart, or a repository authority that is briefly
-            # unavailable) and bailing here mis-reports a booting VM as
-            # "never became ready" while releasing the pinned agent — the
-            # VM budget bounds the retry instead.
+            # The client collapses every other refusal to None. For a vm-tier
+            # session bailing here mis-reports a booting VM as "never became
+            # ready" while releasing the pinned agent — the VM budget bounds
+            # the retry instead.
             if require_vm:
                 logger.warning(
                     "Thread %s: workspace status unavailable — retrying within "

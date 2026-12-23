@@ -1381,6 +1381,15 @@ async def _attempt_metadata_intent(
                             expected_blob_sha=location.blob_sha,
                             path_hint=location.path,
                         )
+                        if outcome.get("status") == _STATUS_COMMITTED and not (
+                            add_tags or remove_tags
+                        ):
+                            # A row indexed from the old blob is as good for
+                            # the new one: only the status line differs. Tags
+                            # are part of the embedded text, so after a tag
+                            # change the row stays due for a reindex.
+                            outcome["replaced_blob_sha"] = location.blob_sha
+                            outcome["blob_sha"] = _git_blob_sha(rendered.encode())
     except ValueError:
         outcome = _result(_STATUS_FAILED, reason="malformed-frontmatter")
         permanent = True

@@ -8,9 +8,12 @@ Covers section 8 of persistent_agent_tests.md:
 
 from unittest.mock import patch
 
+import yaml
+
 from shared.runtime.core.loader import (
     InteractiveConfig,
     AgentConfig,
+    load_agent_config,
     load_agent_config_from_dict,
     get_phase_system_prompt,
 )
@@ -85,6 +88,16 @@ class TestInteractiveConfigParsing:
         data = _minimal_config_data(interactive={"idle_timeout_minutes": 120})
         config = load_agent_config_from_dict(data)
         assert config.interactive.idle_timeout_minutes == 120
+
+    def test_narration_mode_reaches_the_config(self, tmp_path):
+        """Both parsers carry it: from a dict and from an expert file."""
+        data = _minimal_config_data(interactive={"narration_mode": "silent"})
+        assert load_agent_config_from_dict(data).interactive.narration_mode == "silent"
+
+        path = tmp_path / "expert.yaml"
+        path.write_text(yaml.safe_dump(data), encoding="utf-8")
+        config = load_agent_config(str(path))
+        assert config.interactive.narration_mode == "silent"
 
     def test_partial_interactive_section(self):
         """Only specified fields override; others keep defaults."""

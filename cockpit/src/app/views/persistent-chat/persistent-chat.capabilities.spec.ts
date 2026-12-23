@@ -51,7 +51,7 @@ function sessionState() {
   for (const key of ['turns', 'visibleTurns', 'pendingAttachments', 'pendingPermissions',
     'pendingQuestions', 'tasks',
     'outbox', 'draftDatasourceIds', 'runningTools', 'cloudFolderProblems',
-    'cloudFolders']) state[key] = signal([]);
+    'cloudFolders', 'cloudUploadsLost']) state[key] = signal([]);
   for (const key of ['turnClock', 'currentStreamingTurn', 'compaction', 'rewindPrefill', 'rewindPreview', 'pendingWorkspaceOffer',
     'currentUsage', 'queueState', 'verifiedProjectFolder', 'cloudSessionUrl', 'ncSessionFolder',
     'cloudDiffProbe', 'cloudStagedAt', 'attachmentError', 'error', 'endedAt', 'draftDefaultsError',
@@ -377,6 +377,7 @@ function draftState() {
   chat.startupPhase.set(null);
   chat.draftDatasourceIds.set([]);
   chat.draftConnectorsEnabled = signal(true);
+  chat.draftProjectId = signal('p-hotel');
   return chat;
 }
 
@@ -1627,7 +1628,8 @@ describe('the header and the input', () => {
       expect(sessionStorage.getItem('cockpit:draft:landing')).toBe('Plan the migration');
 
       settingsButton(el)!.click();
-      expect(go).toHaveBeenCalledExactlyOnceWith(['/sessions/new']);
+      // The form opens in the project the new chat shows.
+      expect(go).toHaveBeenCalledExactlyOnceWith(['/sessions/new'], {queryParams: {project: 'p-hotel'}});
       expect(loadDraft(LANDING_DRAFT_ID)).toBe('Plan the migration');
     } finally {
       fixture.destroy();

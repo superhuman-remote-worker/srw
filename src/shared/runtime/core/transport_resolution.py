@@ -202,7 +202,7 @@ class ModelRouteMissing(RuntimeError):
         self.model = model
         super().__init__(
             f"Model `{model}` has no configured endpoint. Choose another "
-            "model, or ask your administrator to check Admin → Models."
+            "model, or ask your administrator to check Settings → Models."
         )
 
 

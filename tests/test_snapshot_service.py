@@ -141,8 +141,13 @@ class FakeS3:
         self.store[Key] = self.store[src_key]
 
     def copy_object(self, Bucket: str, CopySource: dict, Key: str, **kwargs) -> None:
-        """Plain (non-managed) copy, as ``_soft_delete_snapshot`` uses it."""
-        self.copy(CopySource, Bucket, Key)
+        """The plain, single-part copy, as AWS S3 and Ceph answer it for an
+        archive above 5 GiB. Snapshots can be larger, so nothing may use it.
+        """
+        raise ClientError(
+            {"Error": {"Code": "EntityTooLarge", "Message": "over 5 GiB"}},
+            "CopyObject",
+        )
 
     def delete_object(self, Bucket: str, Key: str) -> None:
         self.store.pop(Key, None)
@@ -1262,9 +1267,21 @@ class TestStoreReprobe:
         assert await svc.reprobe() is False
 
 
-class TestGcSoftDeleteUnfinishedJobs:
+def _finished_job(*, days_ago, status="completed", snapshot=None):
+    ended = datetime.now(timezone.utc) - timedelta(days=days_ago)
+    return {
+        "status": status,
+        "completed_at": ended if status == "completed" else None,
+        "updated_at": ended if status != "completed" else datetime.now(timezone.utc),
+        "context": {"snapshot": {"status": "available", **(snapshot or {})}},
+    }
+
+
+class TestGcSoftDelete:
     """The retention clean-up must not expire the snapshot of a job that is
-    not finished: that snapshot may be the only copy of its workspace."""
+    not finished: that snapshot may be the only copy of its workspace. A
+    finished job's snapshot expires 90 days after the job's end, however old
+    the snapshot is."""
 
     _JOB_ID = "11111111-1111-1111-1111-111111111111"
 
@@ -1311,13 +1328,70 @@ class TestGcSoftDeleteUnfinishedJobs:
         self, fake_svc, fake_s3, monkeypatch
     ):
         self._seed_old_snapshot(
-            fake_svc, fake_s3, monkeypatch, {"status": "completed", "context": {}}
+            fake_svc, fake_s3, monkeypatch, _finished_job(days_ago=91)
         )
 
         stats = await self._run_gc(fake_svc)
 
         assert stats["soft_deleted"] == 1
-        assert not [k for k in fake_s3.store if k.startswith(f"jobs/{self._JOB_ID}/")]
+        pending = f"gc/pending_delete/{self._JOB_ID}/"
+        assert set(fake_s3.store) == {
+            pending + "manifest.json",
+            pending + "workspace.tar.zst",
+        }
+        assert fake_s3.store[pending + "workspace.tar.zst"] == b"archive"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", ["completed", "failed", "cancelled"])
+    async def test_an_old_snapshot_is_kept_until_90_days_after_the_jobs_end(
+        self, fake_svc, fake_s3, monkeypatch, status
+    ):
+        """The job waited for 110 days on its snapshot and ended 89 days ago."""
+        self._seed_old_snapshot(
+            fake_svc, fake_s3, monkeypatch, _finished_job(days_ago=89, status=status)
+        )
+        before = set(fake_s3.store)
+
+        assert (await self._run_gc(fake_svc))["soft_deleted"] == 0
+        assert set(fake_s3.store) == before
+
+        fake_svc._db.get_job.return_value = _finished_job(days_ago=91, status=status)
+        assert (await self._run_gc(fake_svc))["soft_deleted"] == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "job",
+        [
+            pytest.param(
+                _finished_job(days_ago=300, snapshot={"pinned": True}), id="pinned"
+            ),
+            pytest.param({"status": "completed", "context": {}}, id="end-not-known"),
+        ],
+    )
+    async def test_gc_keeps_what_it_may_not_or_cannot_date(
+        self, fake_svc, fake_s3, monkeypatch, job
+    ):
+        self._seed_old_snapshot(fake_svc, fake_s3, monkeypatch, job)
+
+        assert (await self._run_gc(fake_svc))["soft_deleted"] == 0
+
+    @pytest.mark.asyncio
+    async def test_gc_keeps_an_archive_it_could_not_copy(
+        self, fake_svc, fake_s3, monkeypatch
+    ):
+        self._seed_old_snapshot(
+            fake_svc, fake_s3, monkeypatch, _finished_job(days_ago=91)
+        )
+        before = dict(fake_s3.store)
+        fake_s3.copy = MagicMock(
+            side_effect=ClientError({"Error": {"Code": "503"}}, "UploadPartCopy")
+        )
+
+        stats = await self._run_gc(fake_svc)
+
+        assert stats["soft_deleted"] == 0
+        assert stats["errors"] == 1
+        assert fake_s3.store == before
 
     @pytest.mark.asyncio
     async def test_gc_expires_a_snapshot_whose_job_row_is_gone(
@@ -1729,3 +1803,23 @@ async def test_a_non_strict_or_vm_capture_runs_no_strip(capture_kwargs):
     assert strip_checkout_tokens_command() not in command
     # The remote command is the archive alone.
     assert command.startswith(("bash -c 'tar ", "bash -o pipefail -c 'tar "))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("entity_type", "name"), [("jobs", "job"), ("threads", "thread")]
+)
+async def test_a_failed_delete_names_what_the_snapshot_belongs_to(
+    entity_type, name, caplog
+):
+    service = SnapshotService()
+    service._available = True
+    service._s3 = MagicMock()
+    service._s3.get_paginator.side_effect = ClientError(
+        {"Error": {"Code": "AccessDenied"}}, "ListObjectsV2"
+    )
+
+    assert await service.delete_snapshot("an-id", entity_type=entity_type) is False
+
+    (record,) = [r for r in caplog.records if "delete snapshot" in r.getMessage()]
+    assert f"for {name} an-id" in record.getMessage()

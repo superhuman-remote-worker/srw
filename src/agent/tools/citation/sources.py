@@ -9,11 +9,12 @@ import logging
 import re
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional, Union, get_args
+from typing import Annotated, Any, Dict, List, Literal, Optional, Union, get_args
 
 from langchain_core.tools import tool
 
 from agent.tools.context import ToolContext
+from agent.tools.vocabulary import KEEP_ORDER
 
 from shared.citation_handles import (
     format_handle,
@@ -518,7 +519,7 @@ def create_source_tools(context: ToolContext) -> List[Any]:
     @tool
     async def list_citations(
         source_id: Optional[SourceRef] = None,
-        status: Optional[VerificationStatusValue] = None,
+        status: Optional[Annotated[VerificationStatusValue, KEEP_ORDER]] = None,
     ) -> str:
         """List citations created by this job.
 
@@ -578,8 +579,10 @@ def create_source_tools(context: ToolContext) -> List[Any]:
         verbatim_quote: Optional[str] = None,
         quote_context: Optional[str] = None,
         relevance_reasoning: Optional[str] = None,
-        confidence: Optional[ConfidenceValue] = None,
-        extraction_method: Optional[ExtractionMethodValue] = None,
+        confidence: Optional[Annotated[ConfidenceValue, KEEP_ORDER]] = None,
+        extraction_method: Optional[
+            Annotated[ExtractionMethodValue, KEEP_ORDER]
+        ] = None,
         locator: Optional[str] = None,
     ) -> str:
         """Edit fields of an existing citation belonging to this job.
@@ -734,7 +737,7 @@ def create_source_tools(context: ToolContext) -> List[Any]:
     @tool
     async def get_annotations(
         source_id: SourceRef,
-        type: Optional[AnnotationTypeValue] = None,
+        type: Optional[Annotated[AnnotationTypeValue, KEEP_ORDER]] = None,
     ) -> str:
         """Get annotations for a source in the current job.
 
@@ -837,7 +840,7 @@ def create_source_tools(context: ToolContext) -> List[Any]:
         query: str,
         mode: SearchModeValue = "hybrid",
         tags: Optional[str] = None,
-        source_type: Optional[SourceTypeValue] = None,
+        source_type: Optional[Annotated[SourceTypeValue, KEEP_ORDER]] = None,
         scope: SearchScopeValue = "content",
         top_k: Optional[int] = 10,
     ) -> str:

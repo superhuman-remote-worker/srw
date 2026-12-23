@@ -1,6 +1,6 @@
 """Authoritative capability and risk contract for the SRW MCP server.
 
-The function signatures in :mod:`orchestrator.mcp.server` remain the source of
+The function signatures in :mod:`mcp_server.server` remain the source of
 the protocol input/output schemas. This manifest is the authority for tool
 identity, REST mapping, authorization intent, side effects, retry semantics,
 and MCP risk annotations. Server registration fails if a tool has no entry.
@@ -98,6 +98,12 @@ def _read(
     )
 
 
+_JOB_CREATION_RETRY = (
+    "asks again with the same idempotency key after an ambiguous post-send "
+    "timeout, so a lost answer never creates a second job"
+)
+
+
 def _mutation(
     name: str,
     operation: str,
@@ -107,6 +113,9 @@ def _mutation(
     destructive: bool = False,
     idempotent: bool = False,
     open_world: bool = False,
+    retry_policy: str = (
+        "single attempt; ambiguous post-send timeout is reported as outcome unknown"
+    ),
 ) -> ToolCapability:
     return ToolCapability(
         name=name,
@@ -116,9 +125,7 @@ def _mutation(
         read_only=False,
         destructive=destructive,
         idempotent=idempotent,
-        retry_policy=(
-            "single attempt; ambiguous post-send timeout is reported as outcome unknown"
-        ),
+        retry_policy=retry_policy,
         open_world=open_world,
     )
 
@@ -312,6 +319,7 @@ _MUTATION_CAPABILITIES = (
         "create_job",
         "POST /api/jobs",
         "creates a job/repository and triggers automatic dispatch",
+        retry_policy=_JOB_CREATION_RETRY,
     ),
     _mutation(
         "delete_job",
@@ -357,6 +365,7 @@ _MUTATION_CAPABILITIES = (
         "POST /api/projects/{project_id}/jobs",
         "creates a project job/repository branch and triggers automatic dispatch",
         authorization=_EDITOR_AUTH,
+        retry_policy=_JOB_CREATION_RETRY,
     ),
     _mutation(
         "update_project",
@@ -578,10 +587,10 @@ WORKFLOW_DECISIONS: tuple[WorkflowDecision, ...] = (
     ),
     WorkflowDecision(
         "job accept/reject review actions",
-        "POST /api/jobs/{id}/accept|reject",
-        "required",
+        "POST /api/jobs/{job_id}/accept|reject",
+        "superseded",
         _EDITOR_AUTH,
-        "review semantics are not equivalent to approve/resume and need a designed tool",
+        "accept_job_diff and reject_job_diff decide the job's project-folder diff",
     ),
     WorkflowDecision(
         "job export",

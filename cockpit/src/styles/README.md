@@ -8,6 +8,7 @@ This is the engineering side of the design system. For brand intent, palette rat
 src/styles/
 ├── _variables.scss            Sass scalars (spacing, breakpoints, z-index, type scale). Radii live in _root-tokens.scss as CSS variables — there are no Sass `$radius-*` scalars anymore.
 ├── _mixins.scss               Utility mixins (focus-ring, breakpoints, truncate, visually-hidden).
+├── _fonts.scss                The text and icon fonts (@fontsource packages), served by the Cockpit itself.
 ├── _root-tokens.scss          Primitive CSS variables at :root (--radius-sm/md/lg/xl/full, --font-family-base/display/mono).
 ├── _semantic-tokens.scss      Role tokens at :root (--radius-control/surface/pill/tag, --font-primary/control/mono).
 ├── _shape-recipes.scss        Shape archetype mixins (control, surface, pill, tag, circle).
@@ -246,7 +247,7 @@ A primitive that exposes `--btn-radius` (as in the button example above) can be 
 
 Radii are deliberately **not** overridden there any more. The original sharp-corner pass (`--radius-sm/md/xl: 0`, `--radius-lg: 2px`) was retired on 2026-09-10; both themes use the rounded primitive scale via the role tokens — controls `md` (0.5rem, 8px), surfaces `lg` (0.75rem, 12px), small tags `sm` (0.25rem, 4px), pills and functional circles unchanged. `roman-accents.spec.ts` guards against the flatten creeping back.
 
-Buttons are flat since 2026-09-10: the Inset Stamp recipe and its `--stamp-*` tokens were removed (`visual-language.spec.ts` guards against their return). Tinted button variants render subtle by default; `appearance="solid"` is the opt-in for the one destructive confirm button in a dialog.
+Buttons are flat since 2026-09-10: the Inset Stamp recipe and its `--stamp-*` tokens were removed (`visual-language.spec.ts` guards against their return). Tinted button variants render subtle by default; `appearance="solid"` is the opt-in for the one destructive confirm button in a dialog. The label of a subtle button or badge is its tone mixed 60% toward `--text-primary`, because the plain tone on its own tint is below 4.5:1; `themes/tone-contrast.spec.ts` computes every tone in both themes.
 
 Legacy component-class selectors (`.btn`, `.session-message .message-bubble`, `.approval-card`) in `_roman-accents.scss` predate the recipe model and target classes that have largely been renamed during the BEM migration. They're being removed as primitives migrate to recipes (`knowledge-base/knowledge/features/design_system_completion.md` Phase 3). New shape rules belong in a recipe mixin, not as a body-class-scoped selector.
 

@@ -31,6 +31,15 @@ describe('typed workspace creation copy', () => {
     expect((de.workspaceCreation as Record<string, string>)[name]).toBeTruthy();
   });
 
+  it('asks nobody to act while SRW still starts a late workspace again by itself', () => {
+    const late = {...view('readiness', 'attention', 'ssh_deadline'), automatic_retries: 1, automatic_retries_left: 1};
+    expect(workspaceCreationMessageKey(late)).toBe('workspaceCreation.retrying');
+    expect(en.workspaceCreation.retrying).toContain('by itself');
+    expect(de.workspaceCreation.retrying).toContain('von selbst');
+    const usedUp = {...late, automatic_retries: 2, automatic_retries_left: 0};
+    expect(workspaceCreationMessageKey(usedUp)).toBe('workspaceCreation.sshDeadline');
+  });
+
   it('uses a neutral fallback for an unknown combination and never reflects diagnostics', () => {
     const creation = {...view('readiness', 'observing', 'scheduler_unschedulable'),
       raw_diagnostic: '0/3 nodes had private taint'} as WorkspaceCreationView;

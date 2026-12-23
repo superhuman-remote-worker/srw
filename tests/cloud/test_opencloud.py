@@ -936,3 +936,29 @@ class TestErrorMapping:
     def test_unknown_status_maps_unknown(self):
         err = self._err(418)()
         assert err.kind == CloudBackendErrorKind.UNKNOWN
+
+
+class TestProjectFolderReads:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("status", "retryable"), [(429, True), (503, True), (403, False)]
+    )
+    async def test_a_busy_cloud_is_worth_another_try(
+        self, monkeypatch, status, retryable
+    ):
+        be = OpenCloudBackend(_settings())
+        fake = FakeOpenCloud()
+        monkeypatch.setattr(
+            fake, "_handle_webdav", lambda _request: httpx.Response(status)
+        )
+        _install_fake(be, fake)
+        handle = ProjectFolderHandle(
+            backend="opencloud", native_id="drive-1", vendor_meta={}
+        )
+        for read in (
+            be.list_project_folder(handle),
+            be.get_project_folder_file_bytes(handle, path="a.md"),
+        ):
+            with pytest.raises(CloudBackendError) as ei:
+                await read
+            assert ei.value.retryable is retryable

@@ -106,11 +106,13 @@ async def vm_upgrade_seed_marker(
     metadata: Mapping[str, Any],
     *,
     control_request_id: str | None,
+    files: int | None = None,
 ) -> dict[str, Any] | None:
     """The marker this VM request records; None when no C2 request asked.
 
     The request must be a pending ``upgrade-to-workspace`` of this Session:
-    the agent asks before it journals the request's receipt.
+    the agent asks before it journals the request's receipt. ``files``, when
+    known, is how many files the copy will carry; the source records it.
     """
     if control_request_id is None:
         return None
@@ -137,6 +139,7 @@ async def vm_upgrade_seed_marker(
             "binding": (
                 dict(binding) if isinstance(binding, Mapping) and binding else None
             ),
+            **({"files": files} if files is not None else {}),
         }
     else:
         raise HTTPException(status_code=409, detail=SOURCE_UNSUPPORTED)

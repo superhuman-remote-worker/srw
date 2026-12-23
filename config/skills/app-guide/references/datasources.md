@@ -66,9 +66,18 @@ uses the connector, such as which tables matter or what must not change.
 An MCP server's credential goes in **Bearer Token** (the token alone; SRW
 sends it as `Authorization: Bearer …`) or as **Custom Headers**. **Test
 Connection** tries the URL and credential as they are typed, before
-**Update**; a blank token tests the saved one. When Test fails with **HTTP
+**Update**; a blank token tests the saved one, unless the URL now points to
+another host: then enter the token again, for Test and for **Update** (the
+next section says why). When Test fails with **HTTP
 401: the server asks for a credential**, none was sent; **…refused the
 credential** means the server rejected the one sent.
+
+## Changing a connector's address
+
+A saved token, password or key is never sent to an address it was not saved
+for. When an edit changes the scheme, host or port of the address, SRW asks
+for the credential again; another path on the same host keeps the saved one.
+An SSH key stays, since no server ever receives it.
 
 ## MCP servers: questions and files
 
@@ -76,7 +85,7 @@ An MCP server can ask a question while one of its tools runs, such as "Spend
 6 Buzz to run imageGen?". The MCP connector's setting **When the server asks a
 question mid-call** decides what such a question gets: **Decline**, or
 **Accept yes/no confirmations**. **Follow the installation default** uses the
-**MCP server questions default** an administrator sets under **Admin →
+**MCP server questions default** an administrator sets under **Settings →
 Users**; without one, the question is declined.
 
 - A job and an **Autonomous** session apply the setting; nobody is asked.

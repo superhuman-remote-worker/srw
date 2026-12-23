@@ -40,6 +40,14 @@ starts. Attaching, detaching or a new level on a live Session take effect at
 its next start; switching a live Session to or from protected is refused
 (409 `protected_cloud_fixed`).
 
+When a Session ends, its workspace first uploads what the agent wrote to its
+folders, one detached during the Session included. If files are still not
+uploaded after that wait, End and Delete answer 409 `cloud_uploads_pending`
+with their names, and the workspace keeps uploading: end the Session again a
+moment later. To end it without them, confirm, or send `force=true` over the
+API. The answer's `lost_uploads` and the ended Session's **Cloud folders**
+list then name each file that was not uploaded.
+
 ## Access levels
 
 | Level | Of | What it lets through | What enforces it |
@@ -107,7 +115,9 @@ refused when it conflicts.
 
 - The create forms preselect the work's own connectors, each removable: the
   project's knowledge base, its folder (Sessions) or folder copy (Jobs), your
-  outbox, and for a Session of your personal project My cloud. They also
+  outbox, and for a Session of your personal project My cloud once you have
+  [connected it](#connect-your-cloud) (until then it is offered, not
+  preselected). They also
   preselect the project's connector defaults (set by a project owner through
   the API or a manifest) and your own connectors marked "Attach by default to
   my new work" whose scope covers the project. The home composer attaches the
@@ -179,7 +189,9 @@ for where each credential sits.
 ## Connect your cloud
 
 My cloud needs your consent once (Nextcloud only). **Customize → Connectors**
-shows **My cloud** above the connector list:
+shows **My cloud** above the connector list (your personal project's
+**Connectors** tab shows the same state and links there while it is not
+connected):
 
 1. Click **Connect**. A tab opens on your cloud's sign-in page (Nextcloud's
    Login Flow v2). Sign in as yourself, single sign-on included, and grant
@@ -216,6 +228,9 @@ to read-only nor to one folder. Attach a project folder when you want less.
   sets none), the Job's changes there become a diff when it completes; the
   Job waits in review, and its owner's accept writes the diff back. At
   `read_only` nothing is written back. Remove the chip for no copy.
+  - **Files the copy lacks are named.** SRW tries a read again when the cloud
+    is slow or busy. A file it still cannot copy does not stop the Job: the
+    brief gives the number of missing files and names the first 20.
   - **A Job at `full` autonomy applies its own changes.** When it completes,
     SRW writes its diff back without a review and the Job ends `completed`.
     Its brief tells the agent so. If a file the diff touches changed in the

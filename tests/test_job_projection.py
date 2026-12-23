@@ -118,6 +118,54 @@ def test_query_failure_is_visible_even_with_an_expired_previous_boot_clock():
     assert "attention" in result["error_message"].lower()
 
 
+@pytest.mark.parametrize("job_status", ["created", "paused"])
+@pytest.mark.parametrize(
+    "vm_status", ["waiting_capacity", "waiting_golden", "waiting_headscale"]
+)
+def test_a_waiting_job_says_that_the_vm_controller_cannot_be_reached(
+    job_status, vm_status
+):
+    vm = {
+        "status": vm_status,
+        "creation_observation": {
+            "outcome": "transport_unknown",
+            "request_id": "synthetic-private",
+        },
+    }
+    source = {"status": job_status, "context": {"vm": vm}}
+    result = redact(source)
+    assert result["error_message"] == (
+        "The VM controller cannot be reached. The job keeps waiting and tries again."
+    )
+    assert result["status"] == job_status
+    assert "synthetic-private" not in json.dumps(result)
+
+    # The next answered poll takes it back.
+    vm["creation_observation"] = {"outcome": "observed"}
+    assert redact(source).get("error_message") is None
+
+
+@pytest.mark.parametrize(
+    "vm",
+    [
+        {"status": "waiting_capacity", "creation_observation": None},
+        {"status": "waiting_capacity", "creation_observation": "transport_unknown"},
+        {"status": "waiting_capacity"},
+        # An ambiguous create that failed, or one that waits for its preparation.
+        {
+            "status": "failed",
+            "creation_observation": {"outcome": "transport_unknown"},
+        },
+        {
+            "status": "waiting_preparation",
+            "creation_observation": {"outcome": "transport_unknown"},
+        },
+    ],
+)
+def test_other_vm_waits_do_not_name_the_controller(vm):
+    assert projection.vm_provisioning_message(vm) is None
+
+
 def test_ready_identity_conflict_is_visible_after_initialization_completed():
     result = redact(
         {
@@ -273,6 +321,79 @@ def test_job_projection_preserves_shape_extensions_and_input(as_text):
         "workspace": {"backend": "remote", "mounts": [{"name": "safe"}]},
         "extension": {"nested": True},
     }
+
+
+@pytest.mark.parametrize("config", [None, {"llm": {"model": "m"}}])
+@pytest.mark.parametrize("as_text", [False, True])
+def test_a_legacy_git_remote_comes_back_without_its_password(as_text, config):
+    context = {
+        "git_remote_url": "http://srw:synthetic-pw@srw-gitea:3000/srw/job.git",
+        "ordinary": {"urls": ["https://u:synthetic-pw@h/p?q=1", "ssh://alias/r.git"]},
+    }
+    source = {
+        "context": json.dumps(context) if as_text else context,
+        "config_override": config,
+    }
+    before = deepcopy(source)
+
+    result = redact(source)
+
+    assert source == before
+    assert isinstance(result["context"], str if as_text else dict)
+    assert (json.loads(result["context"]) if as_text else result["context"]) == {
+        "git_remote_url": "http://srw-gitea:3000/srw/job.git",
+        "ordinary": {"urls": ["https://h/p?q=1", "ssh://alias/r.git"]},
+    }
+
+
+def test_a_model_address_in_the_override_comes_back_without_its_password():
+    result = redact({"config_override": {"llm": {"base_url": "https://u:pw@llm/v1"}}})
+    assert result["config_override"] == {"llm": {"base_url": "https://llm/v1"}}
+
+
+@pytest.mark.parametrize("override", [None, {"llm": {"model": "m"}}])
+@pytest.mark.parametrize("as_text", [False, True])
+def test_the_frozen_configuration_comes_back_without_credentials(as_text, override):
+    """An agent that froze its own configuration left the delivered keys in it."""
+    public_agent = {
+        "phases": True,
+        "llm": {"model": "test-model", "base_url": "https://llm/v1"},
+        "auxiliary": {"model": "aux-model"},
+        "memory": {"reranker": {"model": "rerank-model"}},
+        "env_keys": {"EMBEDDING_MODEL": "embed-model"},
+        "workspace": {"backend": "remote"},
+        "_model_notices": [{"slot": "llm", "skipped": "other"}],
+    }
+    frozen = {"agent": deepcopy(public_agent), "prompts": {"persona": "You are kind."}}
+    agent = frozen["agent"]
+    agent["llm"]["base_url"] = "https://u:synthetic-private@llm/v1"
+    agent["llm"]["tls_pinned_cert"] = "synthetic-private"
+    agent["auxiliary"]["api_key"] = "synthetic-private"
+    agent["memory"]["reranker"]["api_key"] = "synthetic-private"
+    agent["env_keys"]["EMBEDDING_API_KEY"] = "synthetic-private"
+    agent["workspace"]["remote"] = {"host": "synthetic-private"}
+    source = {
+        "config_override": override,
+        "resolved_config": json.dumps(frozen) if as_text else frozen,
+    }
+    before = deepcopy(source)
+
+    result = redact(source)
+
+    assert source == before
+    assert isinstance(result["resolved_config"], str if as_text else dict)
+    public = result["resolved_config"]
+    assert (json.loads(public) if as_text else public) == {
+        "agent": public_agent,
+        "prompts": {"persona": "You are kind."},
+    }
+    assert "synthetic-private" not in repr(result)
+
+
+def test_a_job_without_a_readable_frozen_configuration():
+    assert redact({"resolved_config": "{invalid"})["resolved_config"] is None
+    assert redact({"resolved_config": None})["resolved_config"] is None
+    assert "resolved_config" not in redact({})
 
 
 RELEASED_POD_UID = "3f0c9a52-7d4e-4b1a-9c55-0a6f2e8d1b77"

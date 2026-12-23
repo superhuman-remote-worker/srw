@@ -134,6 +134,17 @@ describe('SidebarComponent rail view', () => {
     expect(railViewFor('/settings/general', true)).toBe('settings');
   });
 
+  it('opens New chat in the project whose page is on screen, and nowhere else', () => {
+    const {component, router} = create({url: '/projects/p-1?tab=jobs'});
+    expect(component.newChatParams()).toEqual({project: 'p-1'});
+    navigate(router, '/projects/p-2/officer/conference');
+    expect(component.newChatParams()).toEqual({project: 'p-2'});
+    for (const url of ['/projects', '/', '/?project=p-1', '/jobs']) {
+      navigate(router, url);
+      expect(component.newChatParams()).toBeNull();
+    }
+  });
+
   it('matches whole path segments, not bare prefixes', () => {
     expect(railViewFor('/settingsfoo')).toBe('main');
     expect(railViewFor('/administrator')).toBe('main');
@@ -199,8 +210,11 @@ describe('SidebarComponent settings rail', () => {
     ]);
   });
 
-  it('lists the legion for every user, under Overview, just before an admin\'s Administration', () => {
-    const overview = {labelKey: 'settings.nav.groupOverview', items: [{path: '/settings/legion', labelKey: 'settings.nav.legion'}]};
+  it('lists the own usage and the legion for every user, under Overview, just before an admin\'s Administration', () => {
+    const overview = {labelKey: 'settings.nav.groupOverview', items: [
+      {path: '/settings/usage', labelKey: 'settings.nav.usage'},
+      {path: '/settings/legion', labelKey: 'settings.nav.legion'},
+    ]};
     expect(create({url: '/settings/general', isAdmin: false}).component.settingsGroups().at(-1)).toEqual(overview);
     expect(create({url: '/settings/general', isAdmin: true}).component.settingsGroups().at(-2)).toEqual(overview);
   });

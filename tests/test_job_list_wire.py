@@ -7,6 +7,7 @@ Real SQL pagination is exercised in test_job_subjob_roster_real_postgres.py.
 
 import copy
 import json
+import re
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,6 +23,7 @@ from orchestrator import main
 from orchestrator.routers.job_reads import router as job_reads_router
 from orchestrator.application import http as http_composition
 from orchestrator.application import jobs as jobs_composition
+from orchestrator.database import postgres as postgres_module
 from orchestrator.security import access as access_module
 from orchestrator.security import auth as auth_module
 from orchestrator.services import job_queries as job_queries_module
@@ -452,6 +454,22 @@ async def test_mcp_project_scope_remains_an_additional_narrowing_filter(wire):
     assert refused.status_code == 403
     assert refused.json() == {"detail": "Access denied by MCP token scope"}
     wire.db.query_jobs.assert_not_awaited()
+
+
+def test_known_statuses_are_the_ones_the_database_allows():
+    schema = Path(postgres_module.__file__).with_name("schema_current.sql").read_text()
+    table = schema.split("CREATE TABLE public.jobs (", 1)[1].split("\n);", 1)[0]
+    check = re.search(r"CONSTRAINT valid_status CHECK (.+)", table).group(1)
+    assert set(postgres_module.KNOWN_JOB_STATUSES) == set(
+        re.findall(r"'(\w+)'::character varying", check)
+    )
+
+
+@pytest.mark.asyncio
+async def test_jobs_that_wait_for_a_reply_can_be_listed(wire):
+    response = await get(wire, {"status": "waiting_for_reply"})
+    assert response.status_code == 200, response.text
+    assert wire.db.query_jobs.call_args.kwargs["statuses"] == ["waiting_for_reply"]
 
 
 @pytest.mark.asyncio

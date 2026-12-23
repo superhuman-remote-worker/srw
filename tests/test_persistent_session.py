@@ -2583,7 +2583,8 @@ class TestSetupTools:
             0
         ]  # first call: the real toolset (a later call may be the never-bind-zero floor)
         assert "web_search" in loaded_names
-        assert "task_add" in loaded_names
+        # The task list comes from the config alone.
+        assert "task_add" not in loaded_names
         assert "create_job" not in loaded_names
         assert "list_project_repositories" not in loaded_names
         assert "list_skills" in loaded_names
@@ -2987,14 +2988,16 @@ class TestBindTools:
         session._bind_tools()
         assert session.llm_with_tools is None
 
-    def test_noop_when_tools_empty(self):
-        """No-op when tools list is empty."""
+    def test_no_tools_means_the_plain_model(self):
+        """An empty toolset binds nothing and leaves no earlier binding."""
         session = _make_session()
         session._llm = MagicMock()
         session.tools = []
+        session.llm_with_tools = MagicMock()
 
         session._bind_tools()
-        assert session.llm_with_tools is None
+        assert session.llm_with_tools is session._llm
+        session._llm.bind_tools.assert_not_called()
 
     def test_noop_when_tools_none(self):
         """No-op when tools is None."""
@@ -4253,6 +4256,26 @@ class TestCleanup:
 
         assert order == ["subagents", "citation", "citation-cache", "memory"]
         runtime.quiesce.assert_awaited_once_with("session background work quiescing")
+
+    @pytest.mark.asyncio
+    async def test_quiesce_lets_source_embeddings_finish(self):
+        from agent.core.source_embeddings import SourceEmbeddings
+
+        embedded = AsyncMock(side_effect=lambda: asyncio.sleep(0.02))
+        stopped = AsyncMock()
+        embeddings = SourceEmbeddings()
+        embeddings.start("source", embedded, stopped)
+        session = _make_session()
+        # A subagent registered it; the session itself never used citations.
+        session.tool_context = SimpleNamespace(
+            citation_engine=None, source_embeddings=embeddings
+        )
+
+        await session.quiesce_background_tasks()
+
+        assert await embeddings.wait(0) == 0
+        embedded.assert_awaited_once_with()
+        stopped.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_quiesces_memory_and_citation_before_cleanup(self):

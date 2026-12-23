@@ -80,6 +80,7 @@ class TestBoundKnowledgeRetrieval:
                     "note_id": "deploy",
                     "title": "Deployment",
                     "note_type": "learning",
+                    "priority": 1,
                     "content": "deploy safely",
                 }
             ],

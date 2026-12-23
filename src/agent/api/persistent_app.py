@@ -125,6 +125,7 @@ from agent.api.lease_context import LeaseLostError
 from agent.api.lease_context import current_lease as _current_lease_var
 from agent.api.pinned_write_fence import PROCESS_PINNED_WRITE_FENCE
 from shared import event_journal as _event_journal
+from shared.hidden_credentials import hide_transport_credentials
 from shared.pinned_session_identity import PINNED_SESSION_READY_IDENTITY_CONTRACT
 from shared.permission_modes import (
     AUTONOMOUS,
@@ -142,6 +143,7 @@ from shared.thread_presence import (
 from shared.session_retirement import update_stateless_claim_status
 from shared.session_activation import activation_owner
 from shared.row_identity import _coerce_row_id
+from shared.tool_catalog.definitions import TASK_LIST_TOOL_NAMES
 from shared.workspace_upgrade import (
     UPGRADE_ALREADY_RUNNING,
     UPGRADE_FAILED,
@@ -5869,6 +5871,8 @@ def _loop_current_tools() -> tuple[Any, Any]:
         logger.warning(
             "Heartbeat fan-out advertisement could not be applied", exc_info=True
         )
+    if not _session.tools:
+        _session.ensure_tool_floor()
     return _session.llm_with_tools, _session.tools
 
 
@@ -6175,7 +6179,7 @@ async def _loop_on_tool_result(
 
     # Broadcast task state after task tool calls
     if (
-        tool_name in ("task_add", "task_complete", "task_list")
+        tool_name in TASK_LIST_TOOL_NAMES
         and _session is not None
         and _session.session_task_manager
     ):
@@ -6957,8 +6961,8 @@ async def _resolve_pending_permission(
     approval_id: Optional[str] = None,
     decided_by: str = "ws_client",
 ) -> Optional[Dict[str, Any]]:
-    """UPDATE a pending permission row by id, or the most-recent-pending if
-    no id given. Returns the resolved row dict or None if not found / no
+    """UPDATE a pending permission row by id, or the only pending one if no
+    id given. Returns the resolved row dict or None if not found / no
     pending request matched."""
     if (
         _session is None
@@ -6970,36 +6974,39 @@ async def _resolve_pending_permission(
         return None
     try:
         async with _session.postgres_conn.acquire() as conn:
-            if approval_id is not None:
-                # Scoped to this session's thread like the fallback below and
-                # the orchestrator's decide_permission_request: a caller-
-                # supplied id from another thread must not resolve its gate.
-                row = await conn.fetchrow(
-                    "UPDATE thread_permission_requests "
-                    "SET status = $2, decided_at = now(), decided_by = $3 "
-                    "WHERE id = $1 AND thread_id = $4 AND status = 'pending' "
-                    "  AND kind = 'tool' "
-                    "RETURNING id, status, tool_call_id, thread_id",
-                    approval_id,
-                    decision,
-                    decided_by,
+            if approval_id is None:
+                # A batch of tool calls opens several gates at once, so a
+                # decision that names none must not pick one.
+                waiting = await conn.fetch(
+                    "SELECT id FROM thread_permission_requests "
+                    "WHERE thread_id = $1 AND status = 'pending' "
+                    "  AND kind = 'tool'",
                     _session_identity.thread_id,
                 )
-            else:
-                row = await conn.fetchrow(
-                    "UPDATE thread_permission_requests "
-                    "SET status = $2, decided_at = now(), decided_by = $3 "
-                    "WHERE id = ("
-                    "  SELECT id FROM thread_permission_requests "
-                    "  WHERE thread_id = $1 AND status = 'pending' "
-                    "    AND kind = 'tool' "
-                    "  ORDER BY requested_at DESC LIMIT 1"
-                    ") "
-                    "RETURNING id, status, tool_call_id, thread_id",
-                    _session_identity.thread_id,
-                    decision,
-                    decided_by,
-                )
+                if len(waiting) > 1:
+                    logger.warning(
+                        "Ignored a decision (%s) without an approval_id: "
+                        "%d tool calls are waiting for one",
+                        decision,
+                        len(waiting),
+                    )
+                if len(waiting) != 1:
+                    return None
+                approval_id = waiting[0]["id"]
+            # Scoped to this session's thread like the orchestrator's
+            # decide_permission_request: a caller-supplied id from another
+            # thread must not resolve its gate.
+            row = await conn.fetchrow(
+                "UPDATE thread_permission_requests "
+                "SET status = $2, decided_at = now(), decided_by = $3 "
+                "WHERE id = $1 AND thread_id = $4 AND status = 'pending' "
+                "  AND kind = 'tool' "
+                "RETURNING id, status, tool_call_id, thread_id",
+                approval_id,
+                decision,
+                decided_by,
+                _session_identity.thread_id,
+            )
         return dict(row) if row else None
     except Exception as e:
         logger.warning("Resolve pending permission failed: %s", e)
@@ -11193,12 +11200,13 @@ def _scrub_secret_values(fragment: Any) -> Any:
     The ``config.changed`` ack echoes the applied fragment to every
     subscriber and into the persistent event journal — an api-key-bearing
     key (``llm.api_key``, ``env_keys.EMBEDDING_API_KEY``) must never ride
-    along, mirroring the orchestrator's redact-at-rest rule.
+    along, mirroring the orchestrator's redact-at-rest rule. A credential in a
+    header or a URL is shown as ``***``, as on every REST read.
     """
     if isinstance(fragment, dict):
         return {
             k: _scrub_secret_values(v)
-            for k, v in fragment.items()
+            for k, v in hide_transport_credentials(fragment).items()
             if "api_key" not in k.lower()
         }
     if isinstance(fragment, list):
@@ -11776,6 +11784,9 @@ async def _handle_config_update(
             _session.memory_service.runtime.extraction_prompt = (
                 _session.memory_extraction_prompt
             )
+
+        # Subagents inherit both models from what setup handed their host.
+        _session.refresh_subagent_models()
 
         # The swap replaced the aux LLM with a fresh (unwired) instance — re-point
         # it at the archiver so its failures keep landing in llm_requests.

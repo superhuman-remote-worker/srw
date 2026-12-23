@@ -194,8 +194,10 @@ class TestPopulation:
         # 243 with the officer's wake check (2026-12-14): two groups it reads
         # with and ten it empties.
         # Centurion adds ten explicit groups, including the empty shell.
-        assert len(_DECLARATIONS) == 253, (
-            f"expected 253 raw declarations, got {len(_DECLARATIONS)}"
+        # 254 with the session overlay's task list, 255 with the wake check's
+        # empty one (both 2026-12-23).
+        assert len(_DECLARATIONS) == 255, (
+            f"expected 255 raw declarations, got {len(_DECLARATIONS)}"
         )
 
     def test_every_shipped_declaration_is_already_a_list(self):
@@ -494,7 +496,6 @@ class TestMachineOwnedCategories:
         "repo",
         "email",
         "product_help",
-        "session_task",
         "personal_memory",
         "past_sessions",
     )
@@ -737,21 +738,20 @@ class TestCategoryVocabularyAgreement:
         kinds = {b.get("type") for b in block["oneOf"]}
         assert kinds == {"boolean", "array", "object"}, category
 
-    def test_product_help_and_session_task_are_newly_addressable(self):
-        """Deliberate: both were registry categories with no ``ToolsConfig``
-        field, so ``tools.product_help: [...]`` was silently discarded.  Both
-        are wholly ``grant: "code"``, so ``true`` grants nothing new, and
-        ``load_tools`` already binds their tools when named under *any* key
+    def test_product_help_is_newly_addressable(self):
+        """Deliberate: it was a registry category with no ``ToolsConfig``
+        field, so ``tools.product_help: [...]`` was silently discarded.  It
+        is wholly ``grant: "code"``, so ``true`` grants nothing new, and
+        ``load_tools`` already binds its tools when named under *any* key
         (it groups by registry metadata, not by the key) — so this adds no
         reachable capability, it only makes the natural key work."""
         fields = {f.name for f in dataclasses.fields(ToolsConfig)}
-        assert {"product_help", "session_task"} <= fields
+        assert "product_help" in fields
         assert expand_category_true("product_help") == []
-        assert expand_category_true("session_task") == []
 
-    def test_no_shipped_config_declares_the_two_new_keys(self):
+    def test_no_shipped_config_declares_the_new_key(self):
         declared = {cat for _, cat, _ in _DECLARATIONS}
-        assert not declared & {"product_help", "session_task"}
+        assert "product_help" not in declared
 
 
 # ===========================================================================

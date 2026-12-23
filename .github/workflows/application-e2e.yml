@@ -67,7 +67,7 @@ jobs:
 
       - uses: azure/setup-helm@v4
         with:
-          version: v3.17.0
+          version: v4.3.3
 
       - name: Install pinned k3d
         shell: bash

@@ -12,7 +12,7 @@ proven against a real server in ``test_legion_store_real_postgres.py``,
 from __future__ import annotations
 
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -660,6 +660,20 @@ async def test_nine_projects_are_nine_frames_and_ten_are_eight():
 
     everything = await read(_one_job_per_project(_projects(10)))
     assert len(everything["centuries"]) == 10
+
+
+@pytest.mark.asyncio
+async def test_one_frame_asked_is_the_first_frame():
+    result = await read(_one_job_per_project(_projects(3)), frames=1)
+    assert [c["project_name"] for c in result["centuries"]] == ["Project 00"]
+    assert result["projects_total"] == 3
+
+
+@pytest.mark.asyncio
+async def test_the_session_window_starts_24_hours_before_the_injected_clock():
+    store = FakeLegionStore()
+    await read(store)
+    assert store.session_since == NOW - timedelta(hours=24)
 
 
 @pytest.mark.asyncio

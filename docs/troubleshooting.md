@@ -613,6 +613,20 @@ engine, open the cluster's primary Pod instead
 not say what went wrong, open an issue with the log before you delete the
 record.
 
+## The log says "continuing without the audit store"
+
+**Symptom.** SRW works, but the activity of Jobs and Sessions cannot be read,
+and new work shows no cost.
+
+**Cause.** The audit database did not answer when the orchestrator started. The
+orchestrator waits five minutes for the bundled one and then starts without it,
+because SRW does not need it to work.
+
+**Fix.** Look at the database Pod: `kubectl -n srw describe pod srw-auditdb-0`.
+When it answers again, SRW reads from it within a minute. Usage and cost are
+recorded again only after a restart of the orchestrator:
+`kubectl -n srw rollout restart deploy/srw-orchestrator`.
+
 ## The log says an index "could not be built now"
 
 **Symptom.** The orchestrator starts, and its log has the warning
@@ -697,6 +711,21 @@ the warnings just before the line. If the orchestrator's log says
 that clone in the workspace, and the next try goes through. A Session whose
 page is open is released after the page is closed.
 
+## An approved Job does not start its next phase
+
+**Symptom.** A Job at the autonomy level `partial`, `guided` or `dependent` was
+approved after a phase while an older release ran. The next phase doesn't
+start: the Job pauses with `redispatch_livelock: three unchanged lease
+recoveries`, or it stops at the same review again.
+
+**Cause.** Older releases did not hand the approval of a phase to an agent that
+runs one job at a time, the default for jobs. An upgrade fixes this for every
+approval given after it, but an earlier approval was not recorded.
+
+**Fix.** Choose **Continue with feedback** once and write, for example, "The
+plan is approved, go on with the next phase." The Job works on that and stops
+for its review again; approving it then starts the next phase.
+
 ## A Job shows "Workspace start needs attention"
 
 **Symptom.** A Job whose workspace was asleep was resumed, or its IDE was
@@ -723,6 +752,57 @@ pod is gone, so look at the namespace's events, not at the pod:
 quota, or an image that cannot be pulled. The Job can be cancelled while it is
 held.
 
+## A finished Job shows "Files not saved"
+
+**Symptom.** A Job has ended, its panel shows **Files not saved**, and its
+workspace pod is still running. Resume answers that the files could not be
+saved yet.
+
+**Cause.** SRW could not store the last snapshot of the Job's home folder, so
+it keeps the workspace instead of deleting the only copy.
+[The chart guide](../helm/README.md#a-finished-job-whose-files-could-not-be-saved)
+says how often it tries again and for how long. `reason_code` in
+`workspace_lifecycle` names the kind of failure:
+
+| `reason_code` | Means |
+|---|---|
+| `snapshot_store_unavailable` | The snapshot store did not answer, or refused a small test object. |
+| `snapshot_failed` | Reading the files or storing them failed, for example because the home folder is larger than `s3.snapshotMaxSizeGb` or the store is full. `context.snapshot` in `GET /api/jobs/{id}` has the error. |
+| `workspace_unreachable` | The workspace pod does not answer. |
+
+**Fix.** Repair the cause. SRW saves the files at its next try, which can be a
+day away; pressing **Resume** on a failed or cancelled Job makes it try at
+once. Open the Job's IDE then and copy what you need before you resume the Job:
+a resumed Job starts again from its Git repository, without the saved files. To
+give the files up and go on at once, press **Resume** and choose **Resume
+without these files** (`srw resume JOB --discard-unsaved-files`). Deleting the
+Job deletes them too.
+If either says that the clean-up of the workspace is not finished
+(`Workspace cleanup is still pending`), the workspace runs but does not answer:
+SRW deletes it once it answers again or its containers have ended, because its
+processes may still use the Job's repository credentials.
+
+## Resume says the workspace is still being cleaned up
+
+**Symptom.** A Job failed or was cancelled, and **Resume** answers that the
+workspace of its last run is still being cleaned up
+(`workspace_cleanup_in_progress`).
+
+**Cause.** SRW saves the Job's files and deletes its workspace pod before the
+Job can start again with a new one. That takes a minute or a few, longer for a
+large home folder. When the orchestrator restarted in between, its background
+clean-up takes over about ten minutes later.
+
+**Fix.** Press **Resume** again. If the answer stays the same for more than
+half an hour, look at the pod: `kubectl -n srw get pod -l srw/job-id=JOB_ID -o wide`.
+A pod that runs but does not answer is deleted only once it answers again or
+its containers have ended, because its processes may still use the Job's
+repository credentials; the usual cause is a node that is down.
+
+A Job that was resumed during its clean-up by an older version of SRW stays
+**Paused** and never starts. Press **Resume** once: it takes the status its
+last run ended with, its clean-up starts again, and the next **Resume** works.
+
 ## The IDE says it opened from the Git repository
 
 **Symptom.** The IDE of a Job that has ended shows **Opened from the Git
@@ -736,11 +816,12 @@ what the Job's Git repository holds:
   workspace from its Git repository.
 - The Job was approved on the default lane while its workspace ran. Approve
   does not take a final snapshot there yet.
-- The snapshot at the Job's end failed, for example because the snapshot
-  store did not answer or the home folder was larger than
-  `s3.snapshotMaxSizeGb`.
-- The snapshot is older than `s3.snapshotRetentionDays` (90 by default) and
-  was removed.
+- The snapshot at the Job's end failed until the kept workspace was deleted
+  (see [above](#a-finished-job-shows-files-not-saved)), for example because
+  the home folder was larger than `s3.snapshotMaxSizeGb`.
+- The Job ended more than `s3.snapshotRetentionDays` (90 by default) ago and
+  its snapshot was removed. The Job's panel shows the date beforehand, as
+  **Files kept until**.
 - The Job's volume was deleted or lost while the Job waited, and its workspace
   got a new, empty one.
 

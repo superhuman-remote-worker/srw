@@ -318,6 +318,181 @@ class TestUniversityRepro:
 
 
 # ---------------------------------------------------------------------------
+# Account settings that have no control any more
+# ---------------------------------------------------------------------------
+
+
+OTHER = "house-embedder"
+OTHER_URL = "https://embed.example/v1"
+OTHER_KEY = "sk-house-SECRET"
+
+#: What an account may still have stored from controls (or API fields) that
+#: are gone. The installation's defaults apply, whatever they say.
+RETIRED_SETTINGS = {
+    "embedding_provider": "openrouter",
+    "default_search_model": "old-search",
+    "default_fetch_model": "old-fetch",
+    "default_search_fallback_model": "old-fallback",
+    "default_citation_model": "old-citation",
+    "default_rerank_model": "old-rerank",
+}
+
+
+class _RetiredSettingsStore(_Store):
+    """The university install, with an embedder and searches of its own."""
+
+    def __init__(self, embedding=OTHER):
+        super().__init__(
+            defaults={
+                **DEFAULTS,
+                "embedding": embedding,
+                "citation": CHAT,
+                "search": "house-search",
+                "fetch": "house-fetch",
+                "search_fallback": "house-fallback",
+            }
+        )
+
+    async def get_user_settings(self, user_id):
+        return dict(RETIRED_SETTINGS)
+
+    async def get_user_llm_endpoint(self, endpoint_id):
+        return {"base_url": OTHER_URL, "api_key": OTHER_KEY}
+
+    async def resolve_catalog_model(self, model_id, capability):
+        return {
+            "catalog_id": f"row-{model_id}",
+            "provider_kind": "endpoint",
+            "provider_ref": "e",
+            "model_id": model_id,
+            "endpoint_base_url": f"https://{model_id}.example",
+            "api_key": None,
+            "params_json": {"provider": model_id, "ops": ["search", "extract"]},
+        }
+
+
+@pytest.fixture
+def house_embedder(monkeypatch):
+    monkeypatch.setitem(
+        METAS,
+        OTHER,
+        ModelMeta(
+            model_id=OTHER,
+            provider="openai",
+            family="default",
+            display_name=OTHER,
+            origin="catalog",
+            endpoint_id="e",
+            capability="embedding",
+        ),
+    )
+
+
+def _job_deps_with_search(store):
+    from dataclasses import replace
+
+    async def search_creds(config_override, **kwargs):
+        return await dc.inject_search_credentials(
+            config_override, **kwargs, dependencies=_service_deps(store)
+        )
+
+    return replace(_job_deps(store), inject_search_credentials=search_creds)
+
+
+async def _deliver(path, store, override=None):
+    if path == "job":
+        return await jdc.inject_dispatch_credentials(
+            _job(), override or {}, dependencies=_job_deps_with_search(store)
+        )
+    return await dc.inject_thread_dispatch_credentials(
+        override or {},
+        user_id="u",
+        user_settings=dict(RETIRED_SETTINGS),
+        dependencies=_service_deps(store),
+    )
+
+
+@pytest.mark.parametrize("path", ["job", "session"])
+class TestRetiredAccountSettings:
+    @pytest.mark.asyncio
+    async def test_the_admin_default_wins_over_an_old_pick(self, path, house_embedder):
+        out = await _deliver(path, _RetiredSettingsStore())
+        providers = {slot: row["provider"] for slot, row in out["research"].items()}
+        assert providers == {
+            "search": "house-search",
+            "fetch": "house-fetch",
+            "search_fallback": "house-fallback",
+        }
+        assert out["env_keys"]["RERANK_MODEL"] == RERANK
+        if path == "job":  # the citation slot travels with jobs only
+            assert out["env_keys"]["CITATION_LLM_MODEL"] == CHAT
+
+    @pytest.mark.asyncio
+    async def test_the_embedding_models_endpoint_decides(
+        self, path, house_embedder, monkeypatch
+    ):
+        out = await _deliver(path, _RetiredSettingsStore())
+        self._assert_house_embedder(out["env_keys"], monkeypatch)
+
+    @pytest.mark.asyncio
+    async def test_a_stored_block_that_still_names_openrouter_gives_way(
+        self, path, house_embedder, monkeypatch
+    ):
+        # Sessions keep their block: this one was created while the account
+        # setting was still copied into it.
+        stored = {
+            "env_keys": {
+                "EMBEDDING_PROVIDER": "openrouter",
+                "EMBEDDING_MODEL": OTHER,
+                "EMBEDDING_BASE_URL": OTHER_URL,
+            }
+        }
+        out = await _deliver(path, _RetiredSettingsStore(), stored)
+        self._assert_house_embedder(out["env_keys"], monkeypatch)
+
+    @pytest.mark.asyncio
+    async def test_a_model_served_by_openrouter_still_goes_there(
+        self, path, monkeypatch
+    ):
+        out = await _deliver(path, _RetiredSettingsStore(embedding=EMBED))
+        service = self._client(out["env_keys"], monkeypatch)
+        assert same_endpoint(str(service._client.base_url), OPENROUTER_URL)
+        assert service.api_key == OR_KEY
+        assert service.model == "qwen/qwen3-embedding-8b"
+
+    @pytest.mark.asyncio
+    async def test_a_project_with_its_own_openrouter_key_keeps_it(
+        self, path, house_embedder
+    ):
+        own = {
+            "env_keys": {
+                "EMBEDDING_PROVIDER": "openrouter",
+                "OPENROUTER_API_KEY": "sk-or-own",
+            }
+        }
+        out = await _deliver(path, _RetiredSettingsStore(), own)
+        assert out["env_keys"]["EMBEDDING_PROVIDER"] == "openrouter"
+        assert out["env_keys"]["OPENROUTER_API_KEY"] == "sk-or-own"
+
+    def _client(self, env_keys, monkeypatch):
+        """The agent's client, in a process an earlier run left on OpenRouter."""
+        from shared.runtime.services.embedding_service import EmbeddingService
+
+        monkeypatch.setenv("EMBEDDING_PROVIDER", "openrouter")
+        monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-left-behind")
+        for name, value in env_keys.items():
+            monkeypatch.setenv(name, value)
+        return EmbeddingService()
+
+    def _assert_house_embedder(self, env_keys, monkeypatch):
+        assert "OPENROUTER_API_KEY" not in env_keys
+        service = self._client(env_keys, monkeypatch)
+        assert same_endpoint(str(service._client.base_url), OTHER_URL)
+        assert service.api_key == OTHER_KEY
+        assert service.model == OTHER
+
+
+# ---------------------------------------------------------------------------
 # Agent: the clients built from that delivery
 # ---------------------------------------------------------------------------
 

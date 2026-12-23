@@ -72,6 +72,7 @@ import {
 import {GenericConnectorFormComponent} from './connector-forms/generic-connector-form.component';
 import {CloudRootCardComponent} from './cloud-root-card.component';
 import {bespokeFormFor} from './connector-forms/connector-form-registry';
+import {asksForSecretAgain, pointsToAnotherHost} from './connector-forms/saved-secret';
 import {
   ConnectorFormError,
   ExistingConnector,
@@ -489,6 +490,12 @@ const TOOL_NAME_PATTERN = /^[a-z][a-z0-9]*([_-][a-z0-9]+)*$/;
                 />
               </app-form-field>
             }
+            @if (needsSecretAgain()) {
+              <div class="trust-notice" data-testid="secret-again-notice">
+                <app-icon size="sm">key</app-icon>
+                <div>{{ 'datasources.form.secretAgainNotice' | transloco }}</div>
+              </div>
+            }
             }
 
             <app-form-field
@@ -582,7 +589,7 @@ const TOOL_NAME_PATTERN = /^[a-z][a-z0-9]*([_-][a-z0-9]+)*$/;
                   </app-button>
                 </div>
               </app-form-field>
-              @if (editingId()) {
+              @if (editingId() && !needsSecretAgain()) {
                 <div class="credential-retain-hint">
                   {{ 'datasources.form.mcpCredentialsRetainHint' | transloco }}
                 </div>
@@ -4033,6 +4040,20 @@ export class DatasourceListComponent implements OnInit {
     );
   }
 
+  /** Whether the edited address is on another host while the credential is
+   *  still blank: a saved one is not sent to a new address. A database whose
+   *  login is part of its URL has none to enter, and a GitHub App's key is
+   *  not this form's. */
+  needsSecretAgain(): boolean {
+    if (!this.editingId() || !this.editingOriginal || !this.connectionUrlDirty) return false;
+    if (['postgresql', 'mongodb'].includes(this.formData.type) || this.isGithubAppForm()) return false;
+    if (this.isGitBackedType() && this.gitAuthMethod === 'ssh') return false;
+    return (
+      pointsToAnotherHost(this.editingOriginal.connection_url, this.formData.connection_url) &&
+      this.buildCredentials() === undefined
+    );
+  }
+
   /** What Test must reach while editing: the form as typed, unsaved. An
    *  SSH connector's endpoint; an MCP server's URL and credentials, so a
    *  token typed and not yet saved is the one sent. Blank fields keep the
@@ -5180,9 +5201,8 @@ export class DatasourceListComponent implements OnInit {
           if (this.showGenericFormError(err)) return;
           // Surface the server detail (e.g. the publish-capability 403)
           // instead of the generic message — mirrors the create path.
-          const detail = err?.error?.detail;
           this.errorMessage.set(
-            detail || this.transloco.translate('datasources.messages.updateError'),
+            this.refusalText(err) || this.transloco.translate('datasources.messages.updateError'),
           );
         },
       });
@@ -5225,8 +5245,14 @@ export class DatasourceListComponent implements OnInit {
     if (!this.useGenericForm()) return false;
     const error = connectorFormError(err);
     if (!error) return false;
-    this.genericFormError.set(error);
+    this.genericFormError.set({...error, message: this.refusalText(err)!});
     return true;
+  }
+
+  /** The API's refusal in words, or null when it sent none. */
+  private refusalText(err: unknown): string | null {
+    if (asksForSecretAgain(err)) return this.transloco.translate('datasources.form.secretAgain');
+    return connectorFormError(err)?.message ?? null;
   }
 
   testFromForm(): void {
@@ -5240,7 +5266,9 @@ export class DatasourceListComponent implements OnInit {
         next: (result) => {
           this.isTesting.set(false);
           this.formTestResult.set(
-            result ?? {status: 'error', message: this.transloco.translate('datasources.messages.testFailed')},
+            asksForSecretAgain(result)
+              ? {...result!, message: this.transloco.translate('datasources.form.secretAgain')}
+              : result ?? {status: 'error', message: this.transloco.translate('datasources.messages.testFailed')},
           );
         },
         error: () => {

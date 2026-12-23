@@ -75,6 +75,22 @@ def test_every_phase_of_the_plan_is_a_method_and_the_run_calls_it():
         assert callable(getattr(gate.Gate, phase.replace("-", "_")))
 
 
+def test_an_unknown_model_is_refused_before_anything_is_written(monkeypatch, capsys):
+    ran: list[str] = []
+
+    def psql(self, sql):
+        ran.append(sql)
+        return "cheap-model\nother-model\n"
+
+    monkeypatch.setattr(gate, "build", lambda work: work / "srw")
+    monkeypatch.setattr(gate.Gate, "psql", psql)
+    assert gate.main([*CONFIRMED, "--model", "nope"]) == 2
+    (read,) = ran
+    assert read.startswith("SELECT model_id FROM models WHERE enabled")
+    refused = capsys.readouterr().err
+    assert "nope" in refused and "cheap-model, other-model" in refused
+
+
 def test_only_hashes_reach_the_database():
     emails = {"user": "u@example.invalid", "admin": "a@example.invalid"}
     digests = {name: f"{index:064x}" for index, name in enumerate(gate.TOKENS)}

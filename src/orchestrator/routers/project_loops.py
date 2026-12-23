@@ -91,7 +91,7 @@ async def _require_unattended_operations(
         status_code=403,
         detail=(
             "Project loops require the unattended_operations capability grant. "
-            "Ask an administrator to grant it (Admin → Grants) for your user "
+            "Ask an administrator to grant it (Settings → Grants) for your user "
             "or for this project."
         ),
     )

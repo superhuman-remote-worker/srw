@@ -63,7 +63,7 @@ CONTROL_PLANE_CATEGORIES = frozenset(
         "communication",
         "loop",
         "evaluation",
-        "session_task",
+        "tasks",
         "canvas",
         "orchestrator",
         "job_control",
@@ -532,6 +532,8 @@ def overlay_live_llm(child_llm: Any, live: Any) -> Any:
         "base_url",
         "api_key",
         "model_max_context_tokens",
+        "max_request_image_bytes",
+        "max_request_images",
         "served_model",
         "tls_pinned_cert",
     ):
@@ -811,6 +813,7 @@ def drop_missing_before_tool_bindings(
 def build_context_manager(cfg: Any) -> Any:
     """``PersistentSession._build_context_config`` / ``_setup_context_manager``."""
     from agent.core.context import ContextConfig, ContextManager
+    from agent.core.image_budget import request_image_limits
     from agent.core.summarizer import load_summarizer_prompt
 
     ctx, lim = cfg.context_management, cfg.limits
@@ -824,6 +827,7 @@ def build_context_manager(cfg: Any) -> Any:
             keep_window_max_tool_result_chars=ctx.keep_window_max_tool_result_chars,
             model_max_context_tokens=lim.model_max_context_tokens,
             image_tokens=lim.image_tokens,
+            **request_image_limits(cfg.llm),
         ),
         model=cfg.llm.model or "gpt-4",
         summarization_call_timeout=cfg.auxiliary.summarization_call_timeout,

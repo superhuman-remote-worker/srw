@@ -416,6 +416,7 @@ _REQUESTED_BY_OVERRIDE = [
     "set_canvas",
     "repo_push",
     "webdav_read",
+    "task_add",
 ]
 
 

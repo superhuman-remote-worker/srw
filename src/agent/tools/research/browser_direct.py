@@ -24,7 +24,7 @@ multimodal capability (config/model_config_matrix.yaml ``settings``).
 """
 
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from langchain_core.tools import tool
 
@@ -226,7 +226,7 @@ def create_browser_direct_tools(context: ToolContext) -> List[Any]:
 
     @tool
     async def browser_scroll(
-        direction: str = "down",
+        direction: Literal["up", "down", "left", "right"] = "down",
         amount: int = 500,
         ref: Optional[int] = None,
     ) -> str:

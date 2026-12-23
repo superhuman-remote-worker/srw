@@ -53,6 +53,9 @@ class FakeSession:
     #: Journal status override (``ringing`` while the handoff is on its way).
     journal_status: Optional[str] = None
     stream_opens: int = 0
+    #: Appends the pod has read but not answered yet: they wait for the gate.
+    append_gate: Optional[asyncio.Event] = None
+    appends_waiting: int = 0
 
 
 class FakeLivePod:
@@ -238,6 +241,9 @@ class FakeLivePod:
         session = self._known(request)
         if session is None:
             return self._unknown()
+        if session.append_gate is not None:
+            session.appends_waiting += 1
+            await session.append_gate.wait()
         if session.status != "active":
             return web.json_response(
                 {"ok": False, "error": {"code": "not_active"}}, status=409

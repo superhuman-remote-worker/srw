@@ -11,6 +11,7 @@ import pytest
 import orchestrator.main as main
 from orchestrator.application import access as access_composition
 from orchestrator.application import controls as controls_composition
+from orchestrator.services import job_assignment as job_assignment_module
 from orchestrator.services import job_dispatcher as job_dispatcher_module
 from orchestrator.services import (
     job_workspace_authority as job_workspace_authority_module,
@@ -87,6 +88,11 @@ def collaborators(monkeypatch):
         AsyncMock(return_value=True),
     )
     monkeypatch.setattr(job_dispatcher_module, "trigger_dispatch", MagicMock())
+    # No workspace of an earlier run is being cleaned up; that refusal is
+    # tests/test_job_resume_during_teardown_real_postgres.py's.
+    monkeypatch.setattr(
+        job_assignment_module, "refuse_during_workspace_cleanup", AsyncMock()
+    )
     delivery = SimpleNamespace(
         dispatch=AsyncMock(return_value=True),
         resume=AsyncMock(return_value=True),
@@ -346,6 +352,22 @@ class TestAssignLaneChoice:
         assert result["status"] == "assigned"
         collaborators.dispatch.assert_awaited_once()
         collaborators.resume.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_job_that_was_never_paused_is_not_probed(
+        self, collaborators, monkeypatch
+    ):
+        probe = AsyncMock(return_value=True)
+        db = main.app.state.resources.postgres_db
+        monkeypatch.setattr(db, "job_has_checkpoint", probe)
+        db.get_job.return_value = _job("created", workspace_status="ready")
+        db.get_agent.return_value = _agent()
+
+        result = await control_seams.assign_job_to_agent(MagicMock(), JOB_ID, AGENT_ID)
+
+        assert result["status"] == "assigned"
+        collaborators.dispatch.assert_awaited_once()
+        probe.assert_not_awaited()
 
 
 class TestPinnedDispatchDefenseInDepth:

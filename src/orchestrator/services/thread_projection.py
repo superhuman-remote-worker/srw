@@ -16,6 +16,7 @@ from typing import Any
 from uuid import UUID
 
 from orchestrator.security.access import redact_config_override
+from orchestrator.security.config_redaction import strip_url_userinfo
 from orchestrator.services.cloud_mount_sidecar import (
     PLAN_CONTEXT_KEY,
     PLANLESS_CONTEXT_KEY,
@@ -39,6 +40,7 @@ from orchestrator.services.session_workspace_view import (
     projected_idle_release,
     session_container_lifecycle,
 )
+from shared.hidden_credentials import hide_transport_credentials
 from shared.session_retirement import (
     ACTIVE_CLAIM_KEY,
     CLAIM_LOSS_HOLD_KEY,
@@ -144,7 +146,9 @@ def redact_thread_metadata(thread: dict[str, Any]) -> dict[str, Any]:
         thread["session_runtime_generation"] = None
     md = dict(md)
     if "config_override" in md:
-        md["config_override"] = redact_config_override(md["config_override"])
+        md["config_override"] = hide_transport_credentials(
+            redact_config_override(md["config_override"])
+        )
     md.pop("_workspace_binding", None)
     md.pop("_stateless_workspace_process_zero_observation", None)
     # The agent's pending memory set (append-only context injection WP4):
@@ -253,7 +257,9 @@ def redact_thread_metadata(thread: dict[str, Any]) -> dict[str, Any]:
     # for people reading the database.
     if "snapshot" in md:
         md["snapshot"] = public_snapshot_record(md["snapshot"])
-    thread["metadata"] = md
+    # A row from before managed repositories had credential-free URLs holds
+    # the Git server's password in ``workspace_container.git_remote_url``.
+    thread["metadata"] = strip_url_userinfo(md)
     # These are internal capabilities or immutable physical cleanup evidence,
     # not owner API fields.  Never let a broad SELECT * list/detail response
     # leak them.  Cockpit gets only the durable, non-secret lifecycle shape.

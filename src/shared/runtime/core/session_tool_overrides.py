@@ -106,10 +106,11 @@ LEGACY_APPENDED_GROUPS: frozenset[str] = frozenset(
 def session_tool_group_enablement(merged_config: Any) -> dict[str, bool]:
     """Return resolved-path enablement per closed session group.
 
-    A group is DISABLED iff its merged list is exactly ``[]`` — the positive
-    reading of ``orchestrator.main._session_tool_group_disabled_markers`` and
-    the exact predicate the runtime gates apply
-    (``persistent_session._fleet_management_enabled`` and its siblings).
+    A group is DISABLED iff its merged list is exactly ``[]`` — the exact
+    predicate the runtime gates apply
+    (``persistent_session._fleet_management_enabled`` and its siblings). The
+    attach markers (``session_tool_policy.session_tool_group_disabled_markers``)
+    are derived from this answer.
 
     An ABSENT key reads as enabled.  That is only reachable on the legacy
     (experts-off) path: the resolved path always merges ``session_base``, which

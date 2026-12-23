@@ -1,5 +1,6 @@
 # Squawk linter config for src/orchestrator/database/migrations/**.sql.
-# Wired into CI by .github/workflows/db-migrations.yml; design rationale
+# Wired into CI by .github/workflows/db-migrations.yml, and by develop.yml, whose
+# deploy waits for the lint (scripts/lint-changed-migrations.sh); design rationale
 # and the rule list this complements live in knowledge-base/knowledge/db_migration.md
 # §Testing & CI.
 

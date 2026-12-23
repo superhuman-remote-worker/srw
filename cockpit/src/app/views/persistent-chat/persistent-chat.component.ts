@@ -91,6 +91,8 @@ import {CitationsPanelComponent} from './citations-panel/citations-panel.compone
 import {CloudReviewDialogComponent} from '../job-diff-review/cloud-review-dialog.component';
 import {CloudReviewBannerComponent} from './cloud-review-banner/cloud-review-banner.component';
 import {CloudFoldersNoticeComponent} from './cloud-folders-notice/cloud-folders-notice.component';
+import {SessionCostComponent} from './session-cost/session-cost.component';
+import {DraftTargetComponent} from './draft-target/draft-target.component';
 import {McpQuestionCardComponent} from './mcp-question-card/mcp-question-card.component';
 import {SshConnectPanelComponent} from './ssh-connect-panel/ssh-connect-panel.component';
 import {ChatEmptyStateComponent, type DisplayedSuggestion} from './chat-empty-state/chat-empty-state.component';
@@ -259,6 +261,8 @@ const CATEGORY_NOUNS_ONE: Record<string, string> = {
     research: 'search',
     browser_direct: 'browser step',
     core: 'task',
+    tasks: 'task',
+    // The group's name in rows written before it became `tasks`.
     session_task: 'task',
     knowledge: 'KB op',
     citation: 'citation',
@@ -295,6 +299,7 @@ const CATEGORY_NOUNS: Record<string, string> = {
     research: 'searches',
     browser_direct: 'browser steps',
     core: 'tasks',
+    tasks: 'tasks',
     session_task: 'tasks',
     knowledge: 'KB ops',
     citation: 'citations',
@@ -336,6 +341,7 @@ const CATEGORY_LABELS: Record<string, string> = {
     research: 'Research & browsing',
     browser_direct: 'Browsing',
     core: 'Task management',
+    tasks: 'Task management',
     session_task: 'Task management',
     knowledge: 'Knowledge base',
     citation: 'Citations & sources',
@@ -1189,6 +1195,8 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
         CloudReviewDialogComponent,
         CloudReviewBannerComponent,
     CloudFoldersNoticeComponent,
+        DraftTargetComponent,
+        SessionCostComponent,
         McpQuestionCardComponent,
         SshConnectPanelComponent,
         ChatEmptyStateComponent,
@@ -1493,6 +1501,7 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
         [folders]="chat.cloudFolders()"
         [protectedCloud]="chat.cloudFoldersProtected()"
         [agentOutdated]="chat.cloudFoldersAgentOutdated()"
+        [lostUploads]="chat.cloudUploadsLost()"
         (showReview)="showCloudReview()"
       />
 
@@ -2342,7 +2351,7 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
                       } @else {
                         <app-icon size="lg" class="step-icon">{{ stepIcon(step.state) }}</app-icon>
                       }
-                      <span class="step-label">{{ step.labelKey | transloco }}</span>
+                      <span class="step-label">{{ step.labelKey | transloco: (step.labelParams ?? {}) }}</span>
                       <time class="step-time">{{ formatElapsed(step.elapsedMs) }}</time>
                     </div>
                   }
@@ -2512,6 +2521,9 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
            This block used to be removed entirely on 'ended', which stranded a
            half-typed message as unreadable, uneditable state. -->
       <div class="composer-wrap">
+        @if (chat.isDraftSession()) {
+          <app-draft-target />
+        }
         <app-session-followups (reviewDraft)="restoreFollowUp($event)" (edit)="editFollowUp($event)"
                                [editingId]="editing()?.id" [editDisabled]="!!recall() || voiceStripShown() || !canCompose()" />
         <div class="turn-strip" [class.has-turn]="showStop()">
@@ -2555,6 +2567,7 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
             }
           </div>
         }
+        <app-session-cost />
         </div>
         <div
           class="composer"
@@ -4753,7 +4766,9 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
             this.settingsRequested.emit(undefined);
         } else if (action === 'advanced') {
             saveDraft(this.composerDraftSlot(), this.inputText);
-            void this.router.navigate(['/sessions/new']);
+            // The form opens in the project this chat shows.
+            const project = this.chat.draftProjectId();
+            void this.router.navigate(['/sessions/new'], project ? {queryParams: {project}} : undefined);
         }
     }
 
@@ -5311,6 +5326,11 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
             }
             this.isDisconnecting.set(false);
             return;
+        }
+        const lost = this.chat.cloudUploadsLost();
+        if (lost.length) {
+            const files = this.chat.describeUploads(lost);
+            this.toast.warning(this.transloco.translate('sessions.uploads.lost', {files}), {duration: 0});
         }
         // Leaving destroys this component, so clearing the flag is normally
         // moot — but a guard can refuse the navigation, and then the header

@@ -197,7 +197,7 @@ UPGRADE_SOURCES = {
 }
 
 
-async def transition(database, thread_id, **row_overrides):
+async def transition(database, thread_id, files=None, **row_overrides):
     async with database.acquire() as conn:
         async with conn.transaction():
             row = dict(
@@ -213,6 +213,7 @@ async def transition(database, thread_id, **row_overrides):
                 row,
                 upgrade_config=UPGRADE_CONFIG,
                 upgrade_sources=UPGRADE_SOURCES,
+                files=files,
             )
 
 
@@ -250,6 +251,26 @@ async def test_transition_turns_a_lite_session_into_a_pending_container_session(
         },
     }
     assert stateless_workspace_check(after) == ("sandbox", None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end_stamp", [False, True])
+async def test_the_number_of_files_is_recorded_with_the_copy_source(
+    database, actor, end_stamp
+):
+    """Inside ``seed_from``, which the guards take as it is, also over the
+    stamp End leaves; the copy clears it with the rest of the source."""
+    thread_id = await lite_session(database, actor)
+    if end_stamp:
+        await set_workspace_record(database, thread_id, {"volume_reclaimed": False})
+    await transition(database, thread_id, files=55)
+    thread = await database.get_thread(thread_id)
+    assert metadata(thread)["workspace_container"]["seed_from"]["files"] == 55
+    assert workspace_upgrade_view(thread, None) == {
+        "target_tier": "sandbox",
+        "phase": "provisioning",
+        "file_count": 55,
+    }
 
 
 @pytest.mark.asyncio

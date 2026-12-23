@@ -20,15 +20,17 @@ import {
   JobSubagent,
   JobSubagentStatus,
   JobSubjob,
+  JobTask,
   JobUsage,
   WorkspaceContractProjection,
 } from '../../core/models/api.model';
 import {JobSummary} from '../../core/models/audit.model';
 import {VMCreationWaitComponent} from '../../core/components/vm-creation-wait.component';
 import {AppBadgeComponent, BadgeTone} from '../../ui/badge';
+import {AppIconComponent} from '../../ui/icon';
 import {AppSpinnerComponent} from '../../ui/spinner';
 import {asRecord, isTerminalJobStatus, jobStatusTone} from '../../core/util/job-status';
-import {workspaceLifecycleReasonKey, workspaceLifecycleSince} from '../../core/util/vm-lifecycle';
+import {jobRunsInVm, workspaceLifecycleReasonKey, workspaceLifecycleSince} from '../../core/util/vm-lifecycle';
 import {subagentStatusTone} from '../../core/util/subagent-status';
 import {jobPhases, phasesValueKey} from '../../core/util/phases';
 import {networkFactOf, networkSourceKey, networkTierKey} from '../../core/util/network-tier';
@@ -163,15 +165,13 @@ function noticeList(raw: unknown): JobModelNotice[] {
 }
 
 /**
- * What the default order skipped for this job: admission's notices (frozen
- * with the configuration, `resolved_config.agent._model_notices`) then
- * dispatch's (`context.model_notices`). The same skip recorded by both shows
- * once.
+ * What the default order skipped for this job: admission's notices
+ * (`admission_model_notices`) then dispatch's (`context.model_notices`). The
+ * same skip recorded by both shows once.
  */
 export function jobModelNotices(detail: Job | null): JobModelNotice[] {
   if (!detail) return [];
-  const resolved = asRecord((detail as {resolved_config?: unknown}).resolved_config);
-  const admission = noticeList(asRecord(resolved?.['agent'])?.['_model_notices']);
+  const admission = noticeList(detail.admission_model_notices);
   const dispatch = noticeList(asRecord(detail.context)?.['model_notices']);
   const seen = new Set<string>();
   return [...admission, ...dispatch].filter((n) => {
@@ -416,6 +416,23 @@ export function pausedReason(
 }
 
 /**
+ * What a job that has not started waits for, when its workspace is a VM and
+ * the server said so (e.g. the VM controller cannot be reached). VM-creation
+ * and workspace recovery messages already render above.
+ */
+export function waitingReason(
+  job: Pick<
+    JobSummary,
+    'status' | 'error_message' | 'vm_creation' | 'workspace_recovery' | 'workspace_contract'
+  > | null,
+): string | null {
+  if (!job || job.status !== 'created' || job.vm_creation || job.workspace_recovery) return null;
+  if (!jobRunsInVm(job)) return null;
+  const reason = (job.error_message ?? '').trim();
+  return reason || null;
+}
+
+/**
  * Why a Job failed, when the server said so (e.g. its workspace image could
  * not be pulled). VM-creation messages already render above.
  */
@@ -431,7 +448,7 @@ export function failureReason(
   selector: 'app-job-detail-panel',
   standalone: true,
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [RouterLink, DatePipe, TranslocoModule, AppBadgeComponent, AppSpinnerComponent, VMCreationWaitComponent, JobLiveSessionPanelComponent],
+  imports: [RouterLink, DatePipe, TranslocoModule, AppBadgeComponent, AppIconComponent, AppSpinnerComponent, VMCreationWaitComponent, JobLiveSessionPanelComponent],
   template: `
     <div class="detail-panel">
       @if (job().description) {
@@ -473,6 +490,16 @@ export function failureReason(
           <div class="fact" data-testid="job-phases-fact">
             <span class="fact-label">{{ 'jobs.detail.phases' | transloco }}</span>
             <span class="fact-value">{{ key | transloco }}</span>
+          </div>
+        }
+        @if (reviewSkipped()) {
+          <div class="fact" data-testid="job-review-fact">
+            <span class="fact-label">{{ 'jobs.detail.review' | transloco }}</span>
+            <span class="fact-value">
+              <app-badge tone="warning" size="xs" [attr.title]="'jobs.detail.reviewSkippedHint' | transloco">
+                {{ 'jobs.detail.reviewSkipped' | transloco }}
+              </app-badge>
+            </span>
           </div>
         }
         <div class="fact" data-testid="job-model-fact">
@@ -518,6 +545,12 @@ export function failureReason(
                 {{ net.tier | transloco }}
               }
             </span>
+          </div>
+        }
+        @if (job().snapshot_kept_until; as until) {
+          <div class="fact" data-testid="job-files-kept-fact">
+            <span class="fact-label">{{ 'jobs.detail.filesKeptUntil' | transloco }}</span>
+            <span class="fact-value">{{ until | date:'mediumDate' }}</span>
           </div>
         }
         <div class="fact">
@@ -584,7 +617,10 @@ export function failureReason(
             <span>{{ lifecycleReasonKey(lifecycle.reason_code) | transloco }}</span>
           }
           @if (lifecycle.next_retry_at) {
-            <span>{{ 'jobs.lifecycle.nextRetry' | transloco }}: {{ lifecycle.next_retry_at | date:'mediumTime' }}</span>
+            <span>{{ 'jobs.lifecycle.nextRetry' | transloco }}: {{ lifecycle.next_retry_at | date:(lifecycle.state === 'unsaved' ? 'short' : 'mediumTime') }}</span>
+          }
+          @if (lifecycle.state === 'unsaved') {
+            <span>{{ (lifecycle.kept_until ? 'jobs.lifecycle.keptUntil' : 'jobs.lifecycle.keptForGood') | transloco: {time: (lifecycle.kept_until | date:'short')} }}</span>
           }
         </section>
       }
@@ -608,6 +644,12 @@ export function failureReason(
         <section class="recovery-detail attention held-detail">
           <strong>{{ 'jobs.detail.pausedReason' | transloco }}</strong>
           <span>{{ paused }}</span>
+        </section>
+      }
+      @if (!workspaceCreation() && waitingReason(job()); as waiting) {
+        <section class="recovery-detail attention held-detail">
+          <strong>{{ 'jobs.detail.waitingReason' | transloco }}</strong>
+          <span>{{ waiting }}</span>
         </section>
       }
       @if (heldForReviewReason(job()); as held) {
@@ -701,6 +743,31 @@ export function failureReason(
             </ul>
           }
         </div>
+      }
+
+      @if (tasks().length > 0) {
+        <section class="detail-tasks" data-testid="job-tasks">
+          <span class="subjobs-label">
+            {{ 'jobs.detail.tasks' | transloco: {done: completedTasks(), total: tasks().length} }}
+          </span>
+          <ul>
+            @for (task of tasks(); track task.id) {
+              <li [class.task-completed]="task.status === 'completed'">
+                <app-icon
+                  size="sm"
+                  class="task-check"
+                  [ariaLabel]="('jobs.detail.taskStatus.' + task.status) | transloco"
+                >{{ taskIcon(task) }}</app-icon>
+                <div class="task-text">
+                  <span class="task-desc">{{ task.description }}</span>
+                  @if (task.notes) {
+                    <span class="task-notes">{{ task.notes }}</span>
+                  }
+                </div>
+              </li>
+            }
+          </ul>
+        </section>
       }
 
       @if (subjobs().length > 0) {
@@ -1056,6 +1123,48 @@ export function failureReason(
         font-variant-numeric: tabular-nums;
         white-space: nowrap;
       }
+      .detail-tasks {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      .detail-tasks ul {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        margin: 0;
+        padding: 0;
+        list-style: none;
+      }
+      .detail-tasks li {
+        display: flex;
+        align-items: flex-start;
+        gap: 6px;
+        font-size: 13px;
+        line-height: 1.4;
+        color: var(--text-primary);
+      }
+      .task-check {
+        flex-shrink: 0;
+        color: var(--text-muted);
+      }
+      .task-text {
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
+        overflow-wrap: anywhere;
+      }
+      .task-notes {
+        font-size: 12px;
+        color: var(--text-muted);
+      }
+      .task-completed .task-check {
+        color: var(--success);
+      }
+      .task-completed .task-desc {
+        color: var(--text-muted);
+        text-decoration: line-through;
+      }
       .detail-subjobs {
         display: flex;
         flex-direction: column;
@@ -1265,6 +1374,7 @@ export class JobDetailPanelComponent {
   protected readonly heldForReviewReason = heldForReviewReason;
   protected readonly failureReason = failureReason;
   protected readonly pausedReason = pausedReason;
+  protected readonly waitingReason = waitingReason;
   protected readonly formatUsd = formatUsd;
   protected readonly shortId = shortJobId;
   protected readonly isTerminal = isTerminalJobStatus;
@@ -1294,6 +1404,11 @@ export class JobDetailPanelComponent {
   }
 
   /** The tree as the server knows it. Empty while loading or after a failure. */
+  /** The agent's own list of steps; the list view asks for it again while the job runs. */
+  readonly tasks = computed<JobTask[]>(() => this.data()?.progress?.tasks ?? []);
+  readonly completedTasks = computed(
+    () => this.tasks().filter((task) => task.status === 'completed').length,
+  );
   readonly subjobs = computed<JobSubjob[]>(() => this.data()?.subjobs ?? []);
   readonly subagents = computed<JobSubagent[]>(() => this.data()?.subagents ?? []);
   readonly sessions = computed<LiveSession[]>(() => this.data()?.sessions ?? []);
@@ -1312,6 +1427,11 @@ export class JobDetailPanelComponent {
    * precisely the state that made a `waiting` parent look stalled.
    */
   readonly hiddenCount = computed(() => Math.max(0, this.subjobs().length - this.childCount()));
+
+  taskIcon(task: JobTask): string {
+    if (task.status === 'completed') return 'check_circle';
+    return task.status === 'in_progress' ? 'pending' : 'radio_button_unchecked';
+  }
 
   setScope(scope: UsageScope): void {
     this.scope.set(scope);
@@ -1365,6 +1485,8 @@ export class JobDetailPanelComponent {
   });
   readonly expertLabel = computed(() => jobExpertLabel(this.job(), this.data()?.detail ?? null));
   readonly phasesKey = computed(() => jobPhasesFactKey(this.job(), this.data()?.detail ?? null));
+  /** The job finished without the critic review it was set to get. */
+  readonly reviewSkipped = computed(() => this.data()?.detail?.review_skipped === true);
   readonly networkKeys = computed(() => jobNetworkFactKeys(this.data()?.detail ?? null));
 
   readonly durationLabel = computed(() =>

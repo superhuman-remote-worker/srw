@@ -916,6 +916,33 @@ async def test_update_datasource_tool_reports_new_policy_revision():
 
 
 @pytest.mark.asyncio
+async def test_update_datasource_tool_says_that_a_new_host_needs_the_secret():
+    import httpx
+
+    request = httpx.Request("PUT", "http://api/api/datasources/connector-1")
+    detail = {
+        "code": "connector_secret_required",
+        "message": "Enter the credential again",
+        "field": "/credentials/token",
+    }
+    refusal = httpx.HTTPStatusError(
+        "Client error '400 Bad Request'",
+        request=request,
+        response=httpx.Response(400, json={"detail": detail}, request=request),
+    )
+    mock_client = AsyncMock()
+    mock_client.update_datasource.side_effect = refusal
+
+    with patch.object(_mcp_server_mod, "_get_client", return_value=mock_client):
+        result = await _mcp_server_mod.update_datasource(
+            "connector-1", connection_url="https://other.example.org"
+        )
+
+    assert "Enter the credential again (connector_secret_required)" in result
+    assert "connector connector-1" in result
+
+
+@pytest.mark.asyncio
 async def test_update_datasource_tool_reports_each_notice():
     """An edit that dropped a stored variable no connector may set says so,
     one line per notice, as the cockpit does."""

@@ -34,7 +34,7 @@ router = APIRouter(prefix="/api/projects", tags=["Officers"])
 UNATTENDED_GRANT_REQUIRED = (
     "Setting up an officer requires the unattended_operations capability "
     "grant: an officer starts work on its own. Ask an administrator to grant "
-    "it under Admin → Users → Capabilities."
+    "it under Settings → Grants."
 )
 NO_SUCH_OFFICER = "This project has no officer of that name"
 

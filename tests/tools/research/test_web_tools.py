@@ -1274,6 +1274,55 @@ class TestCrawlWebsite:
 # ── map_website ────────────────────────────────────────────────────
 
 
+class TestStepTimes:
+    """One log line says what a web tool call waited for."""
+
+    @pytest.mark.parametrize("tool", ["web_search", "extract_webpage", "crawl_website"])
+    def test_provider_registration_and_saving_are_timed_apart(
+        self, monkeypatch, caplog, tool
+    ):
+        from agent.tools.research import web
+        from agent.tools.research.search import Page
+
+        clock = [100.0]
+
+        def takes(seconds, result):
+            def step(*_args, **_kwargs):
+                clock[0] += seconds
+                return result
+
+            return step
+
+        monkeypatch.setattr(web.time, "monotonic", lambda: clock[0])
+        page = "word " * 40
+        urls = ["https://a.example/1", "https://a.example/2"]
+        adapter = MagicMock()
+        adapter.search = takes(
+            2.0, [Result(title="T", url=u, snippet=page) for u in urls]
+        )
+        adapter.extract = adapter.crawl = takes(
+            2.0, [Page(url=u, content=page) for u in urls]
+        )
+        context = MagicMock()
+        context.get_or_register_web_source = AsyncMock(
+            side_effect=takes(3.5, (1, None))
+        )
+        context.save_web_content_to_disk = takes(0.25, "documents/external/a.md")
+
+        with caplog.at_level(logging.INFO, logger=web.__name__):
+            if tool == "web_search":
+                _direct_web_search("q", 2, context=context, adapter=adapter)
+            elif tool == "extract_webpage":
+                _extract_webpage(",".join(urls), context=context, adapter=adapter)
+            else:
+                _crawl_website(urls[0], context=context, adapter=adapter)
+
+        assert caplog.messages == [
+            f"{tool} took 9.50 s: provider 2.00 s, registering 2 source(s) 7.00 s, "
+            "saving files 0.50 s"
+        ]
+
+
 class TestMapWebsite:
     """Tests for the map_website tool."""
 

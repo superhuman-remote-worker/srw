@@ -220,6 +220,12 @@ IDE_RESTORE_HELD_ERROR = (
     "The IDE could not be prepared from the saved workspace. Open it again to retry."
 )
 
+#: The answer of a start while the job's previous IDE Pod is being removed.
+IDE_BEING_REMOVED_ERROR = (
+    "The previous IDE of this job is still being removed. "
+    "Open it again in a few minutes."
+)
+
 #: The exit status of the managed Git command when its ``git fetch`` fails
 #: (``git_fetch_and_repoint_fragment``), told apart from the other steps
 #: through ``_log_ide_git_setup_failure``'s ``exit_code``. The command checks
@@ -863,6 +869,14 @@ class IdeSessionService:
             )
             return current
 
+        if (
+            session_ctx.get("status") == "retiring_process_zero"
+            and session_ctx.get("restore_type") == "k8s_container"
+        ):
+            # No new Pod can be reserved before the old one is gone, so a
+            # ``restoring`` here would promise an IDE that nothing prepares.
+            return {"status": "unavailable", "error": IDE_BEING_REMOVED_ERROR}
+
         # Determine restore method
         if snapshot_ctx.get("status") == "available":
             source = "snapshot"
@@ -901,8 +915,10 @@ class IdeSessionService:
             and (source == "gitea" or snapshot_type != "vm")
         )
         retired_runtime = None
+        # Stop and the timeouts end an IDE as ``expired``; the end of its job
+        # while it was open ends it as ``deleted``.
         if (
-            session_ctx.get("status") == "expired"
+            session_ctx.get("status") in ("expired", "deleted")
             and session_ctx.get("restore_type") == "k8s_container"
         ):
             retired_runtime = _canonical_runtime(

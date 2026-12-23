@@ -17,6 +17,7 @@ import json
 from datetime import datetime, timezone
 from typing import Any
 
+from orchestrator.database.unsaved_workspace import unsaved_workspace_record
 from orchestrator.services.container_idle_release_store import (
     IDLE_RELEASE_STALE_SECONDS,
     open_release_of_current_pod,
@@ -51,10 +52,15 @@ def container_job_lifecycle_view(
     """The state of the job's own Kubernetes workspace, or None.
 
     ``{"state", "since", "reason_code", "idle_expires_at", "next_retry_at"}``;
-    ``since`` is ISO 8601 in UTC or None, and the last two are always None.
-    The first rule that matches answers:
+    ``since`` is ISO 8601 in UTC or None, and the last two are None but for
+    rule 0. The first rule that matches answers:
 
-    1. A finished job, a job that does not own its workspace (a subjob that
+    0. A finished job whose workspace is kept because its files could not be
+       saved (:mod:`orchestrator.database.unsaved_workspace`): ``unsaved``
+       since the job's end tried it first, with the reason of the last try,
+       the next one in ``next_retry_at`` (None: no more by itself) and, only
+       here, ``kept_until`` (None: until the job is deleted).
+    1. Any other finished job, a job that does not own its workspace (a subjob that
        rides its parent's: a workspace record in its own row is not its
        workspace; the predicate's test, ``stateless_worker_workspace_owner``),
        or a job whose contract assigns the VM tier (a container it left
@@ -97,9 +103,20 @@ def container_job_lifecycle_view(
     """
     if not isinstance(job, dict):
         return None
-    if _text(job.get("status")) in _TERMINAL_JOB_STATUSES:
-        return None
     context = _context(job.get("context"))
+    if _text(job.get("status")) in _TERMINAL_JOB_STATUSES:
+        unsaved = unsaved_workspace_record(context)
+        if unsaved is None or unsaved.get("let_go") is True:
+            return None
+        return {
+            **_view(
+                "unsaved",
+                since=unsaved.get("since"),
+                reason_code=_text(unsaved.get("reason_code")),
+            ),
+            "next_retry_at": _utc_iso(unsaved.get("next_try_at")),
+            "kept_until": _utc_iso(unsaved.get("kept_until")),
+        }
     if not _owns_its_workspace(job, context):
         return None
     restore = context.get(RESTORE_KEY)

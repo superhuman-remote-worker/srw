@@ -23,8 +23,10 @@ is TRUE for such an unsettled ``job``/``workspace_container`` intent when
 The request writes a lease right before its read, renews it while it reads,
 and puts it back (to a time past ``next_attempt_at`` and not in the future)
 when its teardown returns. The clean-up's list leaves a held intent out, and
-its guarded reconcile reads the predicate again under the mutation guard. The
-predicate is never TRUE for a Session's intent, an IDE intent or an intent the
+its guarded reconcile reads the predicate again under the mutation guard. A
+workspace whose files could not be saved stays held for days
+(:mod:`orchestrator.database.unsaved_workspace`); no request puts that hold
+back. The predicate is never TRUE for a Session's intent, an IDE intent or an intent the
 trigger did not admit.
 
 The bounds, each with its minimum and why:

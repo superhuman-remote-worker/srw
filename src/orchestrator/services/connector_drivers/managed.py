@@ -59,6 +59,9 @@ class ManagedConnectionDriver(DatasourceDriver):
         # The tools come from the access level the link binds at.
         return knowledge_note.database_note(row, self.spec)
 
+    def retrieval_messages(self, row: Mapping[str, Any]) -> list[str]:
+        return knowledge_note.database_phrases(row)
+
     def bind(
         self, row: Mapping[str, Any], credentials: Any, *, ctx: BindContext
     ) -> dict[str, Any] | None:
@@ -134,6 +137,9 @@ class WebDavDriver(ManagedConnectionDriver):
 
     def knowledge_note(self, row: Mapping[str, Any]) -> str:
         return knowledge_note.file_store_note(row, self.spec)
+
+    def retrieval_messages(self, row: Mapping[str, Any]) -> list[str]:
+        return knowledge_note.connection_phrases(row)
 
     async def probe(
         self, url: str | None, credentials: dict[str, Any]

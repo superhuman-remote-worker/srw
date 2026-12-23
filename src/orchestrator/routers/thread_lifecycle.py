@@ -94,7 +94,10 @@ async def end_thread(
         force: Required to end a session whose agent is mid-turn. Without it
                a live turn returns 409 — a sessions-list cleanup sweep tore
                down an active session mid-turn, destroying its in-memory
-               input queue.
+               input queue. Also required to end a session whose cloud folders
+               hold files that do not upload; without it that is 409
+               ``cloud_uploads_pending`` with their names. The answer's
+               ``lost_uploads`` names what a forced End went on without.
     """
     # Incident: knowledge-history/done/session_silent_failure_audit.md #11.
     _user, thread = await dependencies.require_thread_owner(
@@ -119,6 +122,7 @@ async def end_thread(
             thread,
             permanent=permanent,
             force=force,
+            abandon_uploads=force,
         )
     except HTTPException as exc:
         if marker is not None and _refused_before_start(exc):

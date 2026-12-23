@@ -43,10 +43,22 @@ class SubdirBackend:
     # --- path translation -------------------------------------------------
 
     def _p(self, path: str) -> str:
-        """Workspace-relative (reader) path -> parent-relative path."""
-        if not path or path == ".":
+        """Workspace-relative (reader) path -> parent-relative path.
+
+        The parent checks its own root only, and the subdir lies inside it:
+        without this check ``../plan.md`` is the parent's file.
+        """
+        cleaned = posixpath.normpath((path or "").lstrip("/") or ".")
+        if cleaned == ".":
             return self._subdir
-        return posixpath.join(self._subdir, path.lstrip("/"))
+        if cleaned == ".." or cleaned.startswith("../"):
+            raise ValueError(f"Path '{path}' escapes workspace boundary")
+        return posixpath.join(self._subdir, cleaned)
+
+    def _shell_dir(self, working_dir: str) -> str:
+        """Where a command starts. Not a boundary: a shell can ``cd`` anywhere
+        in the workspace, so ``..`` is not refused here."""
+        return posixpath.join(self._subdir, working_dir.lstrip("/"))
 
     def _strip(self, path: str) -> str:
         """Parent-relative (root) path -> reader-relative path.
@@ -154,7 +166,7 @@ class SubdirBackend:
     ) -> str:
         # working_dir is workspace-relative → re-root it under the subdir so the
         # reader's shell runs inside its worktree by default.
-        wd = self._p(working_dir) if working_dir else self._subdir
+        wd = self._shell_dir(working_dir) if working_dir else self._subdir
         return self._parent.shell_run(
             command, timeout=timeout, tab_name=self._tab(tab_name), working_dir=wd
         )
@@ -173,7 +185,7 @@ class SubdirBackend:
         working_dir=None,
         allow_busy: bool = False,
     ):
-        wd = self._p(working_dir) if working_dir else None
+        wd = self._shell_dir(working_dir) if working_dir else None
         return self._parent.shell_send(
             self._tab(name),
             text,

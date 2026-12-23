@@ -34,6 +34,10 @@ from pydantic import BaseModel, Field, field_validator
 
 from orchestrator.database.repositories import officers as store
 from orchestrator.database.repositories.officers import ROLE_WAKE, ROLE_WORKER
+from orchestrator.security.config_redaction import (
+    redact_public_config_override,
+    restore_hidden_config_values,
+)
 from orchestrator.services import officer_loop
 from orchestrator.services.automation_templates import (
     NETWORK_TIER_KEY,
@@ -359,6 +363,12 @@ async def write_officer(
         if "connectors" in spec.wake.model_fields_set
         else worker_connectors
     )
+    # A client reads the officer, changes one setting and sends the whole
+    # officer back, with the marks its read showed.
+    stored = {row["officer_role"]: row.get("config_override") for row in existing}
+    for role, half in ((ROLE_WAKE, spec.wake), (ROLE_WORKER, spec.worker)):
+        if half.config and stored.get(role):
+            half.config = restore_hidden_config_values(half.config, stored[role])
     halves = {
         ROLE_WAKE: await _half_fields(
             db,
@@ -420,7 +430,7 @@ def _half_view(row: dict[str, Any]) -> dict[str, Any]:
         "expert": row.get("expert"),
         "expert_id": str(row["expert_id"]) if row.get("expert_id") else None,
         "prompt": row.get("prompt"),
-        "config": row.get("config_override") or {},
+        "config": redact_public_config_override(row.get("config_override") or {}),
         "connectors": (shape.get("execution") or {}).get("connectors"),
         "max_fires_per_day": row.get("max_fires_per_day"),
         "network_tier": shape.get(NETWORK_TIER_KEY),

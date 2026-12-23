@@ -413,15 +413,16 @@ async def enforce_job_create_grants(
 async def enforce_workspace_upgrade_grants_for_config(
     *,
     owner_id: Any,
+    project_id: Any,
     config_override: dict | None,
     target_tier: str,
     dependencies: "GrantEnforcementDependencies",
 ) -> None:
     """Sec-1 — shared upgrade-authorization gate core (server-side, fail-closed).
 
-    Parameterized by the raw ``(owner_id, config_override)`` so BOTH the session
-    path (``thread.metadata.config_override``) and the worker path (the
-    ``jobs.config_override`` column) reuse one PEP — see the thin
+    Parameterized by the raw ``(owner_id, project_id, config_override)`` so
+    BOTH the session path (``thread.metadata.config_override``) and the worker
+    path (the ``jobs.config_override`` column) reuse one PEP — see the thin
     ``enforce_workspace_upgrade_grants`` (session) /
     ``enforce_job_workspace_upgrade_grants`` (worker, §4.3 W2) wrappers.
 
@@ -466,12 +467,13 @@ async def enforce_workspace_upgrade_grants_for_config(
             "backend": target_tier,
         },
     }
-    project_ids = (
-        await grant_project_ids(owner, dependencies=dependencies) if owner else []
-    )
+    # The run's own project, as at attach and dispatch: a row on another project
+    # of the owner's says nothing about this run.
     try:
         await dependencies.enforce_dispatch_grants(
-            post_upgrade, runner_user_id=owner_id, project_ids=project_ids
+            post_upgrade,
+            runner_user_id=owner_id,
+            project_ids=[str(project_id)] if project_id else [],
         )
     except GrantDenied as exc:
         raise HTTPException(
@@ -496,6 +498,7 @@ async def enforce_workspace_upgrade_grants(
             metadata = {}
     await enforce_workspace_upgrade_grants_for_config(
         owner_id=thread.get("user_id"),
+        project_id=thread.get("project_id"),
         config_override=metadata.get("config_override") or {},
         target_tier=target_tier,
         dependencies=dependencies,
@@ -519,6 +522,7 @@ async def enforce_job_workspace_upgrade_grants(
             config_override = {}
     await enforce_workspace_upgrade_grants_for_config(
         owner_id=job.get("user_id"),
+        project_id=job.get("project_id"),
         config_override=config_override,
         target_tier=target_tier,
         dependencies=dependencies,

@@ -79,7 +79,10 @@ describe('JobToolCardPanelComponent — resume with feedback', () => {
                 TranslocoTestingModule.forRoot({
                     langs: {
                         en: {
-                            jobs: {status: {pending_review: 'Pending Review', failed: 'Failed'}},
+                            jobs: {
+                                status: {pending_review: 'Pending Review', failed: 'Failed'},
+                                unsavedResume: {title: 'Not saved', message: 'Lost for good', dismiss: 'Wait', confirm: 'Resume without'},
+                            },
                             toolCard: {
                                 job: {
                                     approve: 'Approve',
@@ -149,8 +152,8 @@ describe('JobToolCardPanelComponent — resume with feedback', () => {
     });
 
     it('falls back to the raw status rather than printing a bare i18n key', async () => {
-        // waiting_for_reply is in the jobs.status CHECK constraint; a status with
-        // no translation must degrade to something a human can still act on.
+        // A status with no translation must degrade to something a human can
+        // still act on.
         await render('some_new_status');
         expect(root().querySelector('app-badge')?.textContent?.trim()).toBe('some_new_status');
     });
@@ -193,7 +196,7 @@ describe('JobToolCardPanelComponent — resume with feedback', () => {
         await type('  tighten the summary  ');
         await click(byLabel('Send & continue')!);
 
-        expect(resumeJob).toHaveBeenCalledWith(JOB_ID, 'tighten the summary');
+        expect(resumeJob).toHaveBeenCalledWith(JOB_ID, 'tighten the summary', undefined, expect.objectContaining({discard: false}));
         expect(watcher.refresh).toHaveBeenCalledWith(JOB_ID);
         // Composer closed; reopening starts empty.
         expect(textarea()).toBeNull();
@@ -213,7 +216,7 @@ describe('JobToolCardPanelComponent — resume with feedback', () => {
         );
         await new Promise((resolve) => setTimeout(resolve, 0));
 
-        expect(resumeJob).toHaveBeenCalledWith(JOB_ID, 'ship it but rename the file');
+        expect(resumeJob).toHaveBeenCalledWith(JOB_ID, 'ship it but rename the file', undefined, expect.anything());
     });
 
     it('disables send if a poll takes the job somewhere unresumable mid-typing', async () => {
@@ -237,6 +240,30 @@ describe('JobToolCardPanelComponent — resume with feedback', () => {
         );
         await new Promise((resolve) => setTimeout(resolve, 0));
         expect(resumeJob).not.toHaveBeenCalled();
+    });
+
+    it('asks before it gives up files that are not saved, and keeps the draft', async () => {
+        await render('failed');
+        resumeJob.mockImplementation((_id, _text, _agent, unsaved) => {
+            if (unsaved.discard) return of({status: 'queued'});
+            unsaved.refused();
+            return of(null);
+        });
+        await click(byLabel('Continue with feedback')!);
+        await type('go on');
+        await click(byLabel('Send & continue')!);
+        expect(fixture.nativeElement.textContent).toContain('Lost for good');
+
+        // Waiting sends nothing and brings the draft back.
+        await click(byLabel('Wait')!);
+        expect(textarea()!.value).toBe('go on');
+        expect(resumeJob).toHaveBeenCalledOnce();
+
+        await click(byLabel('Send & continue')!);
+        await click(byLabel('Resume without')!);
+        expect(resumeJob).toHaveBeenLastCalledWith(JOB_ID, 'go on', undefined, expect.objectContaining({discard: true}));
+        expect(byLabel('Resume without')).toBeFalsy();
+        expect(textarea()).toBeNull();
     });
 
     it('keeps the draft when the resume is rejected', async () => {

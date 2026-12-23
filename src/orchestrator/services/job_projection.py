@@ -13,11 +13,17 @@ import time
 from typing import Any, Callable, Mapping, Protocol
 from uuid import UUID
 
+from orchestrator.security.config_redaction import (
+    redact_public_config_override,
+    strip_url_userinfo,
+)
 from orchestrator.services.cloud.handles import SessionFolderHandle
 from orchestrator.services.container_idle_release_store import (
     IDLE_RELEASE_KEY,
     LAST_IDLE_RELEASE_KEY,
 )
+from orchestrator.database.unsaved_workspace import UNSAVED_WORKSPACE_KEY
+from orchestrator.database.workspace_start_retry import WORKSPACE_START_RETRY_KEY
 from orchestrator.services.container_lifecycle_view import (
     container_job_lifecycle_view,
 )
@@ -26,7 +32,9 @@ from orchestrator.services.job_workspace_restore_record import (
     RESTORE_KEY,
     workspace_restored_from,
 )
+from orchestrator.services.snapshot_retention import snapshot_kept_until
 from orchestrator.services.vm_creation_progress import vm_creation_projection
+from shared.hidden_credentials import hide_transport_credentials
 from shared.workspace_contract import (
     WORKSPACE_CONTRACT_CONTEXT_KEY,
     WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY,
@@ -155,6 +163,16 @@ def vm_provisioning_message(vm: Any) -> str | None:
         return reason + "The workspace disk is retained; cleanup retries automatically."
     if not isinstance(vm.get("status"), str):
         return None
+    observation = vm.get("creation_observation")
+    if (
+        vm["status"] in {"waiting_capacity", "waiting_golden", "waiting_headscale"}
+        and isinstance(observation, dict)
+        and observation.get("outcome") == "transport_unknown"
+    ):
+        return (
+            "The VM controller cannot be reached. The job keeps waiting and "
+            "tries again."
+        )
     return _vm_phase_attention_message(vm)
 
 
@@ -248,6 +266,9 @@ def redact_job_config_override(
         if "context" in job
         else (job.get("workspace_restored_from"), job.get("workspace_restored_at"))
     )
+    kept_until = (
+        snapshot_kept_until(job) if "context" in job else job.get("snapshot_kept_until")
+    )
     # get_job loads native idle authority for approval's route-load fence; it
     # is not part of the public Job projection.
     job.pop("workspace_idle_episode", None)
@@ -268,6 +289,7 @@ def redact_job_config_override(
     job["workspace_lifecycle"] = lifecycle
     job["workspace_restored_from"] = restored_from
     job["workspace_restored_at"] = restored_at
+    job["snapshot_kept_until"] = kept_until
     job = redact_nested_workspace_state(
         job, field="context", runtime_incarnation_key=runtime_incarnation_key
     )
@@ -314,12 +336,19 @@ def redact_job_config_override(
             RESTORE_KEY,
             "ide_session",
             IDE_RESTORE_KEY,
+            # Shown as workspace_creation and workspace_lifecycle; both name
+            # internal identities.
+            WORKSPACE_START_RETRY_KEY,
+            UNSAVED_WORKSPACE_KEY,
         ):
             public_context.pop(key, None)
         if "snapshot" in public_context:
             public_context["snapshot"] = public_snapshot_record(
                 public_context["snapshot"]
             )
+        # A row from before managed repositories had credential-free URLs
+        # holds the Git server's password in ``git_remote_url``.
+        public_context = strip_url_userinfo(public_context)
         job["context"] = (
             json.dumps(public_context) if context_was_str else public_context
         )
@@ -330,6 +359,15 @@ def redact_job_config_override(
         and recovery is None
     ):
         job["error_message"] = creation["message"]
+    # A configuration the agent froze itself holds the keys the dispatch
+    # delivered. The agent reads the stored row, never this projection.
+    frozen = job.get("resolved_config")
+    if frozen is not None:
+        cleaned = redact_public_config_override(frozen)
+        cleaned = strip_url_userinfo(redact_config_override(cleaned))
+        if isinstance(frozen, str) and cleaned is not None:
+            cleaned = json.dumps(cleaned)
+        job["resolved_config"] = cleaned
     co = job.get("config_override")
     if co is None:
         return job
@@ -343,7 +381,7 @@ def redact_job_config_override(
             job["config_override"] = None
             return job
     job = dict(job)
-    cleaned = redact_config_override(co)
+    cleaned = hide_transport_credentials(strip_url_userinfo(redact_config_override(co)))
     if isinstance(cleaned, dict) and isinstance(cleaned.get("workspace"), dict):
         workspace = dict(cleaned["workspace"])
         workspace.pop("remote", None)
@@ -542,6 +580,21 @@ def effective_phases(job: Mapping[str, Any]) -> bool | None:
     return None
 
 
+def review_skipped(job: Mapping[str, Any]) -> bool:
+    """Whether a completed job never got the review its configuration asks for.
+
+    The mark is written when the job completes
+    (``PostgresDB.mark_verification_skipped``). A job that went back to work
+    and was reviewed then has a recorded round, which counts for more.
+    """
+    context = _json_mapping(job.get("context")) or {}
+    return bool(
+        job.get("status") == "completed"
+        and context.get("verification_skipped")
+        and not context.get("verification_rounds")
+    )
+
+
 # What a job runs as: its Expert's name and its model. Both are read from
 # what the job already stores (its row, its frozen configuration); neither is
 # resolved again, so a later change to an Expert or a default cannot rewrite
@@ -635,6 +688,22 @@ def job_expert_display_name(
     agent = _frozen_agent(job)
     frozen = _text(agent.get("display_name")) if agent is not None else None
     return frozen if frozen and frozen not in base_names else None
+
+
+def admission_model_notices(job: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Which default models the job's creation skipped, and what it used.
+
+    Admission freezes them with the configuration
+    (``manifest_execution_snapshot.MODEL_NOTICES_KEY``). What a dispatch
+    skipped later is in the job's ``context.model_notices``.
+    """
+    from orchestrator.services.manifest_execution_snapshot import MODEL_NOTICES_KEY
+
+    agent = _frozen_agent(job)
+    notices = agent.get(MODEL_NOTICES_KEY) if agent is not None else None
+    if not isinstance(notices, list):
+        return []
+    return [dict(notice) for notice in notices if isinstance(notice, Mapping)]
 
 
 def job_model(job: Mapping[str, Any]) -> tuple[str | None, str | None]:

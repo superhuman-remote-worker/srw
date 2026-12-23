@@ -1915,16 +1915,8 @@ async def test_resume_of_a_held_job_cancelled_waits_for_the_cleanup_sweep(
         assert job_workspace_needs_wake(cancelled) is True
 
     # Before the sweep: refused as for a job asleep, and nothing is written.
-    assert await resume_refused(db, tmp_path, w) == (
-        409,
-        {
-            "code": "job_state_conflict",
-            "message": (
-                "The Job's workspace changed while this request ran. Reload the "
-                "Job and try again."
-            ),
-        },
-    )
+    status, detail = await resume_refused(db, tmp_path, w)
+    assert (status, detail["code"]) == (409, "workspace_cleanup_in_progress")
     row = await job_row(db, w.job_id)
     assert row["status"] == "cancelled"
     assert row["assigned_agent_id"] is None

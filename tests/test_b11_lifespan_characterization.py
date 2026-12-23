@@ -543,6 +543,7 @@ DEFAULT_CREATION = [
     ("workspace_idle_sweeper", False, None),
     ("code_server_settings_sweeper", True, None),
     ("snapshot_gc_sweeper", False, None),
+    ("upload_retention_loop", True, None),
     ("pinned_agent_create_intent_reconciler", True, None),
     ("pinned_k8s_create_fence_gc_sweeper", True, None),
     ("imap_poll_loop", True, None),
@@ -610,6 +611,7 @@ DEFAULT_SHUTDOWN = [
     "workspace_idle_sweeper",
     "code_server_settings_sweeper",
     "snapshot_gc_sweeper",
+    "upload_retention_loop",
     "pinned_agent_create_intent_reconciler",
     "pinned_k8s_create_fence_gc_sweeper",
     "imap_poll_loop",
@@ -750,6 +752,38 @@ async def test_provider_minting_off_starts_no_minted_credential_sweeper(monkeypa
     created = {e["label"] for e in recorder.created}
     assert "connector_minted_credential_sweeper" not in created
     assert "connector_lease_sweeper" in created
+    assert sorted(recorder.awaited) == sorted(created)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answers", [False, True])
+async def test_an_audit_store_that_did_not_answer_is_connected_later(
+    monkeypatch, answers
+):
+    real_environment = _lifespan_environment
+
+    async def refused():
+        raise OSError("audit database is down")
+
+    @contextlib.contextmanager
+    def environment(*args, **kwargs):
+        with real_environment(*args, **kwargs) as world:
+            resources = world.app.state.resources
+            audit_db = _FakeStore([], "audit_db")
+            audit_db.connect = refused
+            monkeypatch.setattr(resources, "audit_db", audit_db)
+            resources.audit_store.is_available = answers
+            yield world
+
+    monkeypatch.setattr(sys.modules[__name__], "_lifespan_environment", environment)
+    recorder = _Recorder()
+    await _run_lifespan(monkeypatch, recorder)
+
+    created = {e["label"]: e for e in recorder.created}
+    assert ("connect_when_reachable" in created) is not answers
+    if not answers:
+        # Each replica serves its own reads.
+        assert created["connect_when_reachable"]["leader"] is False
     assert sorted(recorder.awaited) == sorted(created)
 
 

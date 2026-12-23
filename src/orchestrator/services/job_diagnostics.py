@@ -29,7 +29,10 @@ import httpx
 from fastapi import HTTPException
 from fastapi.responses import PlainTextResponse
 
+from orchestrator.database.audit_store import AuditReadError
+from orchestrator.services.job_audit import AUDIT_READ_FAILED
 from shared.content_redaction import sanitize, sanitize_text
+from shared.run_queue import LANE_STATELESS
 
 #: Levels the log filter understands.
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
@@ -293,6 +296,8 @@ async def get_job_llm_requests(
             status=status,
         )
         return data
+    except AuditReadError as e:
+        raise HTTPException(status_code=503, detail=AUDIT_READ_FAILED) from e
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
 
@@ -340,6 +345,18 @@ async def get_job_shell_state(
 
         assigned_agent_id = job.get("assigned_agent_id")
         if not assigned_agent_id:
+            if job.get("execution_lane") == LANE_STATELESS:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "shell_state_unavailable_for_shared_executor",
+                        "message": (
+                            "This job runs on the shared executors, so its live "
+                            "shell cannot be read. Its audit trail lists the "
+                            "commands it ran and the start of their output."
+                        ),
+                    },
+                )
             raise HTTPException(status_code=400, detail="Job has no assigned agent")
 
         target = await dependencies.prepare_pinned_job_mutation_target(

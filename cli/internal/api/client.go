@@ -33,7 +33,8 @@ const (
 	// releases the job's workspace before it answers, which has taken more
 	// than a minute on a busy cluster.
 	TeardownTimeout = 3 * time.Minute
-	// getAttempts is the total number of tries for a GET.
+	// getAttempts is the total number of tries for a GET, and for a POST that
+	// only reads.
 	getAttempts = 3
 	maxBody     = 64 << 20
 )
@@ -46,7 +47,7 @@ type Client struct {
 	agent   string
 	pauses  []time.Duration
 	sleep   func(context.Context, time.Duration) error
-	timeout func(method string) time.Duration
+	timeout func(Request) time.Duration
 }
 
 // Response is a complete HTTP response.
@@ -63,7 +64,7 @@ type Options struct {
 	// Proxy replaces the proxy function (tests; the default reads the
 	// proxy variables once per process and never applies them to loopback).
 	Proxy func(*http.Request) (*url.URL, error)
-	// Pauses between the tries of a GET; the default is 1 s, then 2 s.
+	// Pauses between the tries of a read; the default is 1 s, then 2 s.
 	Pauses []time.Duration
 }
 
@@ -113,8 +114,8 @@ func New(to *remote.Target, version string, options Options) (*Client, error) {
 				return nil
 			}
 		},
-		timeout: func(method string) time.Duration {
-			if isRead(method) {
+		timeout: func(request Request) time.Duration {
+			if request.isRead() {
 				return ReadTimeout
 			}
 			return MutationTimeout
@@ -133,10 +134,6 @@ func loadCAFile(path string) (*x509.CertPool, error) {
 		return nil, exit.Usagef("the CA file %s holds no certificate", path)
 	}
 	return pool, nil
-}
-
-func isRead(method string) bool {
-	return method == http.MethodGet || method == http.MethodHead
 }
 
 // Server is the base URL the client talks to.
@@ -168,11 +165,18 @@ type Request struct {
 	// Known marks a route from srw's own table. When the server does not
 	// have it, the server is probably older than this srw.
 	Known bool
+	// Reads marks a POST that changes nothing. It gets a read's deadline,
+	// tries and exit codes.
+	Reads bool
 }
 
-// Do sends a request and returns the response whatever its status. A GET is
-// tried up to three times on a connection error or a timeout, and on nothing
-// else. A mutation is never repeated: when its response is lost the outcome
+func (r Request) isRead() bool {
+	return r.Reads || r.Method == http.MethodGet || r.Method == http.MethodHead
+}
+
+// Do sends a request and returns the response whatever its status. A GET, or
+// a POST that only reads, is tried up to three times on a connection error or
+// a timeout, and on nothing else. A mutation is never repeated: when its response is lost the outcome
 // is unknown, and the error says so.
 func (c *Client) Do(ctx context.Context, request Request) (*Response, error) {
 	if err := checkPath(request.Path); err != nil {
@@ -188,7 +192,7 @@ func (c *Client) Do(ctx context.Context, request Request) (*Response, error) {
 		payload, contentType = encoded, "application/json"
 	}
 	attempts := 1
-	if request.Method == http.MethodGet {
+	if request.Method == http.MethodGet || request.Reads {
 		attempts = getAttempts
 	}
 	var last error
@@ -206,7 +210,7 @@ func (c *Client) Do(ctx context.Context, request Request) (*Response, error) {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		last = c.transportError(request.Method, wrote, err)
+		last = c.transportError(request, wrote, err)
 	}
 	return nil, last
 }
@@ -216,7 +220,7 @@ func (c *Client) once(ctx context.Context, request Request, payload []byte, cont
 		var cancel context.CancelFunc
 		deadline := request.Timeout
 		if deadline == 0 {
-			deadline = c.timeout(request.Method)
+			deadline = c.timeout(request)
 		}
 		ctx, cancel = context.WithTimeout(ctx, deadline)
 		defer cancel()
@@ -286,7 +290,7 @@ func (c *Client) outgoing(ctx context.Context, request Request, payload []byte, 
 // transportError turns a failed round trip into an exit code. Exit 7: the
 // server was not reached, or TLS failed. Exit 6: a mutation was sent and no
 // response arrived, so nobody knows whether it took effect.
-func (c *Client) transportError(method string, wrote bool, err error) error {
+func (c *Client) transportError(request Request, wrote bool, err error) error {
 	message := c.Redact(err.Error())
 	var certificate *tls.CertificateVerificationError
 	var unknownAuthority x509.UnknownAuthorityError
@@ -295,7 +299,7 @@ func (c *Client) transportError(method string, wrote bool, err error) error {
 	case errors.As(err, &certificate), errors.As(err, &unknownAuthority), errors.As(err, &hostname):
 		return exit.New(exit.Unreachable, "the server's TLS certificate was not accepted: %s", message).
 			WithHint("for a private certificate authority pass --ca-file, or set ca-file in the context")
-	case !isRead(method) && wrote:
+	case !request.isRead() && wrote:
 		return exit.New(exit.Unknown, "the request was sent but no response arrived: %s", message).
 			WithHint("the change may or may not have happened; check before sending it again")
 	}

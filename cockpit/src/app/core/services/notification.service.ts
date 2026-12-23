@@ -15,6 +15,12 @@ import { environment } from '../environment';
 import { AppToastService } from '../../ui/toast';
 import { classifySseProbeFailure, sseRetryDelayMs } from './sse-recovery';
 
+// The server sends a `ping` event after 30 s without a frame. A stream silent
+// for longer than two of them is dead: a connection lost without a close (a
+// laptop that slept) reports readyState OPEN for hours and never errors.
+const SSE_SILENCE_CHECK_MS = 15_000;
+const SSE_SILENCE_TIMEOUT_MS = 75_000;
+
 /** A session event from a persistent agent (permission request, VM upgrade, etc.). */
 export interface SessionEvent {
     event_id: string;
@@ -54,8 +60,9 @@ export interface CloudDiffStagedEvent {
     thread_id: string;
     session_runtime_generation: string;
     staged_epoch: number;
-    file_count: number;
-    counts: { added: number; modified: number; deleted: number };
+    /** Absent when the event came through another orchestrator replica. */
+    file_count?: number;
+    counts?: { added: number; modified: number; deleted: number };
     mount_id: string;
 }
 
@@ -129,7 +136,12 @@ export class NotificationService {
   private sseHalted = false;
   private sseRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private sseProbeInFlight: { generation: number } | null = null;
+  private sseLastFrameAt = 0;
+  private sseSilenceTimer: ReturnType<typeof setInterval> | null = null;
+  /** The last stream went silent: what it missed is not sent again. */
+  private sseMissedFrames = false;
   private readonly wakeSse = () => {
+    this.replaceSilentSse();
     if (!this.sseWanted || this.sseHalted || this.eventSource || this.sseProbeInFlight) return;
     if (this.sseRetryTimer) clearTimeout(this.sseRetryTimer);
     this.sseRetryTimer = null;
@@ -279,7 +291,20 @@ export class NotificationService {
     this.sseWanted = true;
     if (typeof window !== 'undefined') window.addEventListener('online', this.wakeSse);
     if (typeof document !== 'undefined') document.addEventListener('visibilitychange', this.wakeSse);
+    this.sseSilenceTimer = setInterval(() => this.replaceSilentSse(), SSE_SILENCE_CHECK_MS);
     this.openSse();
+  }
+
+  /** Close an open stream that stopped sending, and connect again. */
+  private replaceSilentSse(): void {
+    const es = this.eventSource;
+    if (!es || es.readyState !== EventSource.OPEN) return;
+    if (Date.now() - this.sseLastFrameAt <= SSE_SILENCE_TIMEOUT_MS) return;
+    es.close();
+    this.eventSource = null;
+    this.sseMissedFrames = true;
+    this.zone.run(() => this.isConnected.set(false));
+    void this.retryClosedSse(this.sseGeneration);
   }
 
   private openSse(): void {
@@ -291,9 +316,15 @@ export class NotificationService {
       withCredentials: true,
     });
     this.eventSource = es;
+    this.sseLastFrameAt = Date.now();
+
+    es.addEventListener('ping', () => {
+      if (this.eventSource === es) this.sseLastFrameAt = Date.now();
+    });
 
     es.onmessage = (e: MessageEvent) => {
       if (this.eventSource !== es) return;
+      this.sseLastFrameAt = Date.now();
       this.zone.run(() => {
         try {
           this.handleSseEvent(JSON.parse(e.data));
@@ -306,7 +337,12 @@ export class NotificationService {
     es.onopen = () => {
       if (this.eventSource !== es || generation !== this.sseGeneration) return;
       this.sseRetryAttempt = 0;
+      this.sseLastFrameAt = Date.now();
       this.zone.run(() => this.isConnected.set(true));
+      if (this.sseMissedFrames) {
+        this.sseMissedFrames = false;
+        this.zone.run(() => this.loadNotifications());
+      }
     };
 
     es.onerror = () => {
@@ -334,8 +370,8 @@ export class NotificationService {
     this.sseProbeInFlight = probe;
     let failure: 'auth' | 'gone' | 'retry' | null = null;
     try {
-      // Unlike the SSE route, the feed read requires an approved user. A 200
-      // stream opened as anonymous after cookie loss must not claim recovery.
+      // EventSource hides the status of a refused stream. The feed read has
+      // the same gate, so its answer says whether a retry can help.
       await firstValueFrom(this.http.get(`${this.baseUrl}/notifications`, {
         params: { limit: '1' },
       }).pipe(timeout({ first: 15_000 })));
@@ -461,6 +497,9 @@ export class NotificationService {
     this.sseProbeInFlight = null;
     if (this.sseRetryTimer) clearTimeout(this.sseRetryTimer);
     this.sseRetryTimer = null;
+    if (this.sseSilenceTimer) clearInterval(this.sseSilenceTimer);
+    this.sseSilenceTimer = null;
+    this.sseMissedFrames = false;
     if (typeof window !== 'undefined') window.removeEventListener('online', this.wakeSse);
     if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', this.wakeSse);
     if (this.eventSource) {

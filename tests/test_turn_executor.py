@@ -3284,6 +3284,32 @@ class TestScrubOnClaim:
         session_attach.apply_session_whisper_env(None)
         assert "WHISPER_MODEL" not in os.environ
 
+    def test_vision_transport_is_replaced_per_attach(self):
+        from agent.services.vision_helper import get_vision_helper
+
+        session_attach.apply_session_vision_env(
+            {
+                "VISION_MODEL": "a-vision",
+                "VISION_SERVED_MODEL": "upstream/a-vision",
+                "VISION_BASE_URL": "https://a.example/v1",
+                "VISION_API_KEY": "sk-a",
+                "WHISPER_MODEL": "another helper's",
+            }
+        )
+        assert "WHISPER_MODEL" not in os.environ
+        helper = get_vision_helper()
+        assert helper.model == "upstream/a-vision"
+        assert (helper.api_base, helper.api_key) == ("https://a.example/v1", "sk-a")
+
+        # Tenant B delivers only a model: none of A's transport survives.
+        session_attach.apply_session_vision_env({"VISION_MODEL": "b-vision"})
+        assert get_vision_helper().model == "b-vision"
+        for key in ("VISION_SERVED_MODEL", "VISION_BASE_URL", "VISION_API_KEY"):
+            assert key not in os.environ, key
+
+        session_attach.apply_session_vision_env(None)
+        assert get_vision_helper().model == ""
+
     def test_executor_scrub_clears_dual_inboxes(self, harness):
         import agent.api.dual_app as dual_app
 

@@ -166,8 +166,9 @@ def _usage_snapshot(rows: list[Any]) -> dict[str, Any] | None:
     }
 
 
-def _session_task(row: Any) -> dict[str, Any]:
-    """Map one migration-0133 row onto the stable Cockpit task shape."""
+def task_item(row: Any) -> dict[str, Any]:
+    """Map one ``thread_session_tasks`` or ``job_tasks`` row onto the stable
+    Cockpit task shape."""
 
     source = dict(row)
     return {
@@ -548,7 +549,7 @@ async def build_session_state_snapshot(
         "running_tools": running_tools,
         "pending_permissions": pending_permissions,
         "pending_questions": pending_questions,
-        "tasks": [_session_task(row) for row in task_rows],
+        "tasks": [task_item(row) for row in task_rows],
         # Presence-authoritative, including an explicit null: a thread that has
         # never reported usage actively clears whatever the panel was showing,
         # which is the second, independent kill for the cross-session leak in

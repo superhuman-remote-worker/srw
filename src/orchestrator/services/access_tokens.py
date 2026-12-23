@@ -108,6 +108,7 @@ class AccessTokenStore(Protocol):
         token_hash: str,
         token_prefix: str,
         last_four: str,
+        allow_admin_scope: bool,
     ) -> dict[str, Any] | None: ...
 
 
@@ -478,20 +479,27 @@ async def rotate_api_key(
 
     Same name + scopes + expiry as the source token. The old row stays
     valid for 24h (cleanup loop revokes it) so an automation can roll
-    over without an outage.
+    over without an outage. An owner who is no longer an admin cannot renew
+    the ``admin`` scope this way.
     """
     token = "ak_" + secrets.token_urlsafe(32)
     token_hash = hashlib.sha256(token.encode("ascii")).hexdigest()
     token_prefix = token[:12]
     last_four = token[-4:]
 
-    row = await dependencies.store.rotate_api_key(
-        old_id=token_id,
-        user_id=str(user["id"]),
-        token_hash=token_hash,
-        token_prefix=token_prefix,
-        last_four=last_four,
-    )
+    try:
+        row = await dependencies.store.rotate_api_key(
+            old_id=token_id,
+            user_id=str(user["id"]),
+            token_hash=token_hash,
+            token_prefix=token_prefix,
+            last_four=last_four,
+            allow_admin_scope=bool(user.get("real_is_admin", False)),
+        )
+    except PermissionError as exc:
+        raise HTTPException(
+            status_code=403, detail="Only admins can issue admin-scoped tokens"
+        ) from exc
     if not row:
         raise HTTPException(
             status_code=404,

@@ -2767,8 +2767,79 @@ class TestPollWorkspaceReady:
                 session_runtime_generation=None,
             )
         client.get_thread_workspace.assert_called_once_with(
-            "tid", raise_on_denied=True, raise_on_snapshot_change=True
+            "tid",
+            raise_on_denied=True,
+            raise_on_snapshot_change=True,
+            raise_on_unreachable=True,
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("require_vm", [False, True])
+    async def test_reads_again_while_the_orchestrator_is_unreachable(self, require_vm):
+        """An orchestrator restart is not "this thread has no workspace": a pod
+        that boots during a rollout waits for the answer."""
+        from agent.api.orchestrator_client import WorkspaceReadUnavailable
+
+        client = AsyncMock()
+        client.get_thread_workspace.side_effect = [
+            WorkspaceReadUnavailable("ConnectError"),
+            WorkspaceReadUnavailable("HTTP 503"),
+            {
+                "status": "ready",
+                "pod_ip": "1.2.3.4",
+                **({"vm_status": "ready", "vm_ssh_host": "vm"} if require_vm else {}),
+            },
+        ]
+
+        with patch("agent.api.session_workspace.asyncio.sleep", new_callable=AsyncMock):
+            result = await poll_workspace_ready(
+                client,
+                "tid",
+                timeout=30,
+                require_vm=require_vm,
+                session_runtime_generation=None,
+            )
+
+        assert result["remote"]["host"] == ("vm" if require_vm else "1.2.3.4")
+        assert client.get_thread_workspace.await_count == 3
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("require_vm", [False, True])
+    async def test_an_outage_past_the_budget_names_the_orchestrator(self, require_vm):
+        """The attach's exit reason says who did not answer. A live workspace
+        upgrade does not ask for that and keeps getting None."""
+        from agent.api.orchestrator_client import WorkspaceReadUnavailable
+        from agent.api.persistent_app import WorkspaceNotReady
+
+        clock = {"now": 0.0}
+
+        async def sleep(seconds):
+            clock["now"] += seconds
+
+        async def poll(**kwargs):
+            client = AsyncMock()
+            client.get_thread_workspace.side_effect = WorkspaceReadUnavailable(
+                "ConnectError"
+            )
+            return await poll_workspace_ready(
+                client,
+                "tid",
+                timeout=120,
+                require_vm=require_vm,
+                session_runtime_generation=None,
+                **kwargs,
+            )
+
+        with (
+            patch("agent.api.session_workspace.asyncio.sleep", sleep),
+            patch("time.monotonic", lambda: clock["now"]),
+        ):
+            with pytest.raises(
+                WorkspaceNotReady,
+                match="orchestrator was unreachable for 120s .*ConnectError",
+            ):
+                await poll(raise_on_unreachable=True)
+            assert await poll() is None
 
     @pytest.mark.asyncio
     async def test_reads_again_when_the_workspace_changed_during_a_read(self):
@@ -8487,6 +8558,24 @@ class TestHandleConfigUpdateAckProtocol:
         }
         # Original untouched (caller-owned payload stays immutable).
         assert fragment["llm"]["api_key"] == "sk-secret"
+
+    def test_scrub_secret_values_hides_credentials_in_headers_and_urls(self):
+        """The ack goes to every open window and into the event journal."""
+        from agent.api.persistent_app import _scrub_secret_values
+
+        fragment = {
+            "llm": {
+                "base_url": "https://bob:hunter2@llm.example/v1",
+                "extra_headers": {"Authorization": "Bearer mine", "X-Title": "t"},
+            }
+        }
+        assert _scrub_secret_values(fragment) == {
+            "llm": {
+                "base_url": "https://***@llm.example/v1",
+                "extra_headers": {"Authorization": "***", "X-Title": "t"},
+            }
+        }
+        assert fragment["llm"]["extra_headers"]["Authorization"] == "Bearer mine"
 
 
 class TestHandleConfigUpdateDatasources:

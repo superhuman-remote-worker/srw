@@ -46,8 +46,9 @@ metadata:
   # Deliberately NOT reloaded on ConfigMap/Secret changes (explicit "false",
   # which also holds under Reloader's --auto-reload-all): the executor
   # re-resolves config, credentials and model routing per claim from the
-  # orchestrator's claim bundle, so a config change needs no pod restart —
-  # only an image change should roll the pool. A Reloader bounce on a
+  # orchestrator's claim bundle, so most config changes need no pod restart.
+  # The few settings the process reads from its own environment roll the pool
+  # through the checksums on the pod template below. A Reloader bounce on a
   # srw-config edit SIGTERMs busy executors mid-unit
   # (stateless_turn_resilience.md step 1; the ad7eb761 park on dev, 2026-09-08).
   annotations:
@@ -83,6 +84,44 @@ spec:
         checksum/vm-idle-release: {{ toJson .Values.orchestrator.vmIdleRelease | sha256sum | quote }}
         # The extra CA is read once at process start (src/shared/tls_trust.py).
         checksum/trust-ca: {{ toJson (.Values.trust | default dict) | sha256sum | quote }}
+        # The settings the executor takes from its own environment and no claim
+        # bundle delivers. envFrom fixes them at container start, so a changed
+        # one has to replace the pods. Only these keys: any other ConfigMap
+        # edit leaves busy executors alone.
+        checksum/agent-process-settings: {{ pick (include (print $.Template.BasePath "/configmap.yaml") . | fromYaml).data
+            "APP_GUIDE_BREAK_GLASS_DISABLED"
+            "AUDIT_FULL_TOOL_IO"
+            "AUDIT_POSTGRES_DB"
+            "AUDIT_POSTGRES_HOST"
+            "AUDIT_POSTGRES_PORT"
+            "AUDIT_POSTGRES_SSLMODE"
+            "AUDIT_SYNCHRONOUS_COMMIT"
+            "CHECKPOINTER_BACKEND"
+            "CODEX_RAW_DUMP_DIR"
+            "COMPLETION_COMMANDS_ENABLED"
+            "CONFIG_DB_OVERRIDES_ENABLED"
+            "DEBUG_CODEX_RAW_RESPONSE"
+            "GITEA_INTERNAL_URL"
+            "GITEA_URL"
+            "KEY_COOLDOWN_SECONDS"
+            "LLM_OUTAGE_CEILING_SECONDS"
+            "LOG_FORMAT"
+            "LOG_LEVEL"
+            "NEO4J_URL"
+            "POSTGRES_DB"
+            "POSTGRES_HOST"
+            "POSTGRES_MAX_CONNECTIONS"
+            "POSTGRES_MIN_CONNECTIONS"
+            "POSTGRES_PORT"
+            "POSTGRES_SSLMODE"
+            "PRODUCT_CAPABILITIES_TOOL_ENABLED"
+            "STATELESS_WORKER_ERROR_BACKOFF_SECONDS"
+            "VECTOR_POSTGRES_DB"
+            "VECTOR_POSTGRES_HOST"
+            "VECTOR_POSTGRES_PORT"
+            "VECTOR_POSTGRES_SSLMODE"
+            "VM_MODE"
+            | toJson | sha256sum | quote }}
       {{- if .Values.agent.stateless.processZeroFinalizer }}
       # Retention boundary for claimant-loss settlement. A stolen claim's debt
       # settles only on the exact Pod UID observed with every container

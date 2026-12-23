@@ -31,13 +31,16 @@ import pytest_asyncio
 from testcontainers.postgres import PostgresContainer
 
 import orchestrator.services.agent_provisioner as agent_provisioner_module
+import orchestrator.services.env_int as env_int_module
 import orchestrator.services.ide_profile_store as ide_profile_store_module
 import orchestrator.services.ide_session as ide_session_module
 import orchestrator.services.ide_settings as ide_settings_module
 import orchestrator.services.imap_poller as imap_poller_module
 import orchestrator.services.lifecycle.reconciler as lifecycle_reconciler_module
+import orchestrator.services.pinned_k8s_reconciliation as pinned_reconciliation_module
 import orchestrator.services.retention_sweepers as retention_module
 import orchestrator.services.ro_reader_reconciler as ro_reader_module
+import orchestrator.services.session_attention as session_attention_module
 import orchestrator.services.session_provisioner as session_provisioner_module
 import orchestrator.services.snapshot_service as snapshot_service_module
 import orchestrator.services.sudo_gate as sudo_gate_module
@@ -1333,6 +1336,81 @@ _KEPT = {
     "interrupt_pending",
     "interrupt_applied_unconsumed",
 }
+
+
+class TestMalformedIntervals:
+    """A value that is not a number ("5m") must not end the loop: its leader
+    would start it again every second."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("module", "name", "parameter", "defaults"),
+        [
+            (
+                retention_module,
+                "thread_events_prune_sweeper",
+                "store",
+                {"THREAD_EVENTS_PRUNE_INTERVAL_S": 300},
+            ),
+            (
+                retention_module,
+                "security_events_prune_sweeper",
+                "store",
+                {
+                    "SECURITY_EVENTS_PRUNE_INTERVAL_S": 3600,
+                    "SECURITY_EVENTS_RETENTION_DAYS": 90,
+                },
+            ),
+            (
+                retention_module,
+                "ssh_attachments_prune_sweeper",
+                "store",
+                {
+                    "SSH_ATTACHMENTS_PRUNE_INTERVAL_S": 3600,
+                    "SSH_ATTACHMENTS_RETENTION_DAYS": 90,
+                },
+            ),
+            (
+                pinned_reconciliation_module,
+                "pinned_agent_create_intent_reconciler",
+                "dependencies",
+                {"PINNED_AGENT_CREATE_RECONCILE_INTERVAL_SECONDS": 15},
+            ),
+            (
+                pinned_reconciliation_module,
+                "pinned_k8s_create_fence_gc_sweeper",
+                "dependencies",
+                {"PINNED_K8S_CREATE_FENCE_GC_INTERVAL_SECONDS": 30},
+            ),
+            (
+                session_attention_module,
+                "thread_permission_notify_sweeper",
+                "dependencies",
+                {"HEADLESS_NOTIFY_INTERVAL_S": 30, "HEADLESS_NOTIFY_AGE_S": 30},
+            ),
+        ],
+    )
+    async def test_the_loop_runs_on_its_default_and_warns_once(
+        self, monkeypatch, caplog, module, name, parameter, defaults
+    ):
+        caplog.set_level(logging.INFO)
+        for env in defaults:
+            monkeypatch.setenv(env, "5m")
+
+        # Every tick fails on the bare mock, which each of these loops survives.
+        cadence = await _drive(
+            monkeypatch,
+            module,
+            getattr(module, name),
+            ticks=2,
+            **{parameter: MagicMock()},
+        )
+
+        assert cadence.timeouts == [next(iter(defaults.values()))] * 2
+        assert _records(caplog, env_int_module) == [
+            ("WARNING", f"{env}='5m' is not a whole number; using {default}")
+            for env, default in defaults.items()
+        ]
 
 
 class TestRetentionSweepersRealPostgres:

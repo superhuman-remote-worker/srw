@@ -28,7 +28,10 @@ def dependencies_for(index):
         get_user_settings=AsyncMock(return_value={"saved": index}),
         update_user_settings=AsyncMock(return_value=True),
         resolve_default_for_capability=AsyncMock(
-            side_effect=lambda capability: f"registry-{index}-{capability}"
+            # No embedding default: that one comes from the app's environment.
+            side_effect=lambda capability: (
+                None if capability == "embedding" else f"registry-{index}-{capability}"
+            )
         ),
     )
     return PreferencesDependencies(
@@ -42,7 +45,7 @@ def dependencies_for(index):
         },
         environ={
             "VISION_MODEL": f"vision-{index}",
-            "EMBEDDING_PROVIDER": f"embedding-provider-{index}",
+            "EMBEDDING_MODEL": f"embedding-{index}",
         },
     )
 
@@ -103,9 +106,7 @@ async def test_two_concurrent_apps_keep_identity_settings_and_defaults_independe
             )
             assert body["_resolved"]["default_autonomy"] == f"autonomy-{index}"
             assert body["_resolved"]["default_reasoning_level"] == f"reasoning-{index}"
-            assert (
-                body["_resolved"]["embedding_provider"] == f"embedding-provider-{index}"
-            )
+            assert body["_resolved"]["default_embedding_model"] == f"embedding-{index}"
             dependencies[index].db.get_user_settings.assert_awaited_once_with(
                 str(users[index]["id"])
             )

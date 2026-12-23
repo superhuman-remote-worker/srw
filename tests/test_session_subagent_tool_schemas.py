@@ -43,6 +43,7 @@ from agent.core.archiver import (
     bound_tool_schemas,
 )
 from agent.persistent_graph import PersistentLoopCallbacks, run_persistent_loop
+from shared.runtime.core.loader import LLMConfig, create_llm
 from shared.runtime.llm import reasoning_chat
 from shared.runtime.llm.reasoning_chat import ReasoningChatOpenAI
 from tests.test_archiver_pg import FakeWriter
@@ -204,6 +205,38 @@ class TestBoundRequestFields:
         llm = _client(monkeypatch, ScriptedProvider([]))
         assert bound_tool_schemas(llm) is None
         assert bound_request_fields(llm) == {"model_kwargs": PARAMS}
+
+    @pytest.mark.parametrize(
+        "config, recorded",
+        [
+            (
+                {"model": "gpt-5.4", "base_url": URL},
+                {"reasoning_effort": "low"},
+            ),
+            (
+                {"model": "gpt-5.4"},
+                {"reasoning": {"effort": "low", "summary": "auto"}},
+            ),
+            (
+                {"provider": "anthropic", "model": "claude-opus-4-6"},
+                {"reasoning_effort": "low", "thinking": {"type": "adaptive"}},
+            ),
+            (
+                {"provider": "google", "model": "gemini-4-argon"},
+                {"thinking_level": "low"},
+            ),
+        ],
+        ids=["chat-completions", "responses-api", "anthropic", "google"],
+    )
+    def test_the_reasoning_setting_is_recorded_on_every_route(self, config, recorded):
+        llm = create_llm(LLMConfig(api_key="k", reasoning_level="low", **config))
+        kwargs = bound_model_kwargs(llm)
+        reasoning = {
+            key: kwargs[key]
+            for key in ("reasoning_effort", "reasoning", "thinking", "thinking_level")
+            if key in kwargs
+        }
+        assert reasoning == recorded
 
     def test_a_stand_in_adds_nothing(self):
         # Test doubles of the binding (MagicMock / AsyncMock) record no value,

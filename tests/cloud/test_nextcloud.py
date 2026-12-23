@@ -1108,6 +1108,25 @@ class TestGetBytes:
         with pytest.raises(CloudBackendError) as ei:
             await be.get_project_folder_file_bytes(_handle(), path="nope.txt")
         assert ei.value.kind == CloudBackendErrorKind.NOT_FOUND
+        assert ei.value.retryable is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("status", "retryable"), [(429, True), (503, True), (403, False)]
+    )
+    async def test_a_busy_cloud_is_worth_another_try(self, status, retryable):
+        be = NextcloudBackend(_nc_test_settings())
+        _install_fake(be, FakeNextcloud())
+        be._agent_client = be._build_agent_client(
+            httpx.MockTransport(lambda _request: httpx.Response(status))
+        )
+        for read in (
+            be.list_project_folder(_handle()),
+            be.get_project_folder_file_bytes(_handle(), path="a.md"),
+        ):
+            with pytest.raises(CloudBackendError) as ei:
+                await read
+            assert ei.value.retryable is retryable
 
     @pytest.mark.asyncio
     async def test_empty_path_raises_invalid_request(self):

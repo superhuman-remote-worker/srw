@@ -119,7 +119,9 @@ workspace alone never grants a tool.
 | **VM** | Per-workload QEMU/KubeVirt virtual machine | Full workspace and gated privileged operations | More expensive and slower; requires an enabled provisioner and user grant |
 | **None** | No workspace | Conversation and independently configured remote tools | No workspace files, shell, git, or direct browser |
 
-The platform default is Virtual. A live session can move only along supported
+The platform default is Container for jobs and Virtual for sessions; a session
+whose expert has shell tools starts on a Container when its user may use one. A
+live session can move only along supported
 upgrade paths; moving back to a lower tier requires a new session.
 
 Each job and session also has a network (`no-internet`, `internet-only` or

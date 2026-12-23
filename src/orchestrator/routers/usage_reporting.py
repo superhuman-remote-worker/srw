@@ -248,6 +248,11 @@ async def get_usage(
         default=None, description="ISO date/datetime (UTC), exclusive"
     ),
     ref_id: str | None = Query(default=None, description="Filter to one job/thread id"),
+    own_only: bool = Query(
+        default=False,
+        description="Only what the caller's own jobs and sessions used, without "
+        "colleagues in shared projects (and, for an admin, without the fleet)",
+    ),
     *,
     dependencies: UsageReportingDependencies = Depends(
         get_usage_reporting_dependencies
@@ -260,7 +265,9 @@ async def get_usage(
     (optionally narrowed by an MCP ``project:`` scope); non-admins see only rows
     they own or can see via project membership. Returns sums by (category, unit),
     the canonical ``total_cost_usd``, provider-list-price ``cloud_estimates``, and
-    ``cache_hit_ratio`` for LLM prompt cache reads. Cloud estimates reprice the
+    ``cache_hit_ratio`` for LLM prompt cache reads. With ``ref_id``, ``cost`` tells
+    "no price known" (``usd`` is null) from free, and how many events were priced,
+    also per row; ``total_cost_usd`` counts an unpriced event as 0. Cloud estimates reprice the
     measured quantities at read time and never mutate the ledger. ``available=false``
     means the audit tier is off — metering disabled.
     """
@@ -271,6 +278,7 @@ async def get_usage(
         from_date=from_date,
         to_date=to_date,
         ref_id=ref_id,
+        own_only=own_only,
         dependencies=dependencies.reports,
     )
 

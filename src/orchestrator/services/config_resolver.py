@@ -218,6 +218,7 @@ def resolve_config(
     grant_strip: Optional[Callable[[dict], dict]] = None,
     db_refs: Optional[dict] = None,
     skill_refs: Optional[dict] = None,
+    model_limits: Optional[dict] = None,
 ) -> dict:
     """Resolve the full agent config to a ``serialize_resolved_config``-shaped blob.
 
@@ -284,6 +285,10 @@ def resolve_config(
     preview) still gets ``tools.skills`` derived from the declaration (D4).
     Raises :class:`~shared.runtime.core.expert_skills.SkillsResolutionError`
     (a ``ValueError``) for a declared skill the runner cannot get.
+
+    ``model_limits`` holds the catalog's own limits per model id
+    (``dispatch_credentials.catalog_model_limits``). Those of the model the
+    layers settle on apply above its family's; an authored value wins.
     """
     if (
         expert_row
@@ -580,6 +585,13 @@ def resolve_config(
     from shared.runtime.core.expert_skills import imply_skill_tool
 
     data = imply_skill_tool(data)
+
+    # Ahead of the roster, so a child on the parent's model gets its window too.
+    chat_model = (data.get("llm") or {}).get("model")
+    for key, value in ((model_limits or {}).get(chat_model) or {}).items():
+        if key not in explicit_llm_keys:
+            data["llm"][key] = value
+            explicit_llm_keys.add(key)
 
     # Roster materialisation: every `subagents.roster` entry becomes its fully
     # merged subagent-role config (pruning point 3 of 3 runs per entry inside).

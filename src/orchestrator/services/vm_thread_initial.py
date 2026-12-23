@@ -6,16 +6,22 @@ from uuid import UUID
 
 from fastapi import HTTPException
 
+from shared.pinned_vm_creation_retirement import legacy_failed_vm_generation
 from shared.vm_creation_issuance import canonical_configuration_digest
 from shared.vm_creation_retry import canonical_request_digest
 
 from orchestrator.services.manifest_execution_snapshot import read_execution
 from orchestrator.services.stateless_workspace_gate import thread_metadata_object
+from orchestrator.services.vm_creation_progress import vm_creation_projection
 from orchestrator.services.vm_workspace_config import vm_provisioning_options
 from orchestrator.services.vm_workspace_policy import (
     VmPermissionDependencies,
     check_vm_permission,
 )
+from orchestrator.services.workspace_tier_policy import thread_workspace_backend
+
+#: What of the controller's error a person is shown.
+_VM_ERROR_CHARS = 300
 
 
 def initial_thread_vm_blocks_runtime(thread) -> bool:
@@ -44,6 +50,75 @@ def initial_thread_vm_blocks_runtime(thread) -> bool:
     except (KeyError, TypeError, ValueError):
         return True
     return vm.get("status") != "ready" and marker_generation != current_generation
+
+
+async def session_vm_failure(thread, *, store) -> str | None:
+    """Why the VM of this Session will never come up, or None.
+
+    An agent started for such a Session finds the failed VM and exits. Only
+    End lets go of the failure; Resume then creates a new VM. A creation still
+    being worked on, a kept disk and a wake are not failures: their own path
+    settles them, and so is an upgrade the Session has not moved to yet.
+    """
+    if (
+        thread is None
+        or thread.get("execution_lane") != "pinned"
+        or thread_workspace_backend(thread) != "vm"
+    ):
+        return None
+    vm = thread_metadata_object(thread).get("vm")
+    if (
+        not isinstance(vm, Mapping)
+        or vm.get("status") == "ready"
+        or vm.get("rootdisk") == "kept"
+        or vm.get("idle_wake_operation_id") is not None
+    ):
+        return None
+    if vm.get("creation_request_id") is not None:
+        source = await store.fetchrow(
+            "SELECT request_id::text AS request_id,state,reason "
+            "FROM vm_creation_retries WHERE request_id::text=$1 "
+            "AND owner_kind='thread' AND thread_id=$2 AND ready_at IS NULL",
+            str(vm["creation_request_id"]),
+            UUID(str(thread["id"])),
+        )
+        if source is not None and source["state"] == "attention":
+            # Nothing takes a Session's creation out of this state but End.
+            view = vm_creation_projection(
+                {"_vm_creation": {**dict(source), "stage": "creation"}}
+            )
+            return view["message"] if view else "VM creation needs attention."
+        if source is not None and source["state"] in {
+            "queued",
+            "reconciling",
+            "cancel_requested",
+        }:
+            return None
+    # End claims a legacy failure as retiring before it has proven it gone.
+    if vm.get("status") != "failed" and not (
+        vm.get("status") == "retiring_process_zero" and legacy_failed_vm_generation(vm)
+    ):
+        return None
+    error = vm.get("error")
+    if isinstance(error, str) and error.strip():
+        return " ".join(error.split())[:_VM_ERROR_CHARS]
+    return "The VM could not be started."
+
+
+def session_vm_failed_message(error: str) -> str:
+    """The failure and the way out of it, for a person."""
+    return (
+        f"The VM of this session failed: {error.rstrip('.')}. "
+        "To try again with a new VM, end the session and resume it."
+    )
+
+
+def session_vm_failed_detail(error: str) -> dict[str, str]:
+    return {
+        "code": "session_vm_failed",
+        "message": session_vm_failed_message(error),
+        "vm_error": error,
+    }
 
 
 def is_initial_thread_vm_poll(thread, vm):

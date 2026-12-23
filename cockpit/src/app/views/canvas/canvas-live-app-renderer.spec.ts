@@ -45,6 +45,11 @@ describe('Canvas live-app iframe boundary', () => {
 
   afterEach(() => TestBed.resetTestingModule());
 
+  it('keeps the app out of the Cockpit colour scheme, so its text stays readable on white', () => {
+    const iframe = fixture.nativeElement.querySelector('iframe') as HTMLIFrameElement;
+    expect(getComputedStyle(iframe).colorScheme).toBe('normal');
+  });
+
   it('uses a fixed sandbox and deny-by-default feature policy without a top-level escape', () => {
     const iframe = fixture.nativeElement.querySelector('iframe') as HTMLIFrameElement;
     expect(iframe.getAttribute('sandbox')).toBe('allow-scripts allow-same-origin allow-forms');

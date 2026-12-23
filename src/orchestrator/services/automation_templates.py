@@ -18,6 +18,7 @@ from orchestrator.services.automations import validate_automation_expert_selecti
 from orchestrator.services.config_overrides import (
     refuse_caller_network_key,
     refuse_caller_transport_keys,
+    refuse_hidden_values,
     refuse_execution_owned_workspace_keys,
 )
 from orchestrator.services.default_experts import ExpertSelectionError
@@ -112,6 +113,7 @@ async def validated_template(
     chosen network must be one the project allows.
     """
     refuse_caller_transport_keys(config_override)
+    refuse_hidden_values(config_override)
     refuse_execution_owned_workspace_keys(config_override)
     refuse_caller_network_key(config_override)
     check_phases(config_override, live=live)

@@ -3,6 +3,7 @@
 import os
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 
 from agent.api.orchestrator_client import (
@@ -1926,6 +1927,42 @@ class TestGetThreadWorkspace:
             mock_http.get = AsyncMock(side_effect=Exception("timeout"))
             result = await client.get_thread_workspace("tid-1")
             assert result is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "answer, reason",
+        [
+            (httpx.ConnectError("All connection attempts failed"), "ConnectError"),
+            (httpx.ReadTimeout("no answer"), "ReadTimeout"),
+            (MagicMock(status_code=503), "HTTP 503"),
+        ],
+    )
+    async def test_an_unreachable_orchestrator_raises_only_when_asked(
+        self, client, answer, reason
+    ):
+        """ "Could not ask" is not "no workspace"; the attach asks for the
+        difference, every other caller keeps getting None."""
+        from agent.api.orchestrator_client import WorkspaceReadUnavailable
+
+        with patch.object(client, "_client", AsyncMock()) as mock_http:
+            mock_http.get = AsyncMock(side_effect=[answer, answer])
+            assert await client.get_thread_workspace("tid-1") is None
+            with pytest.raises(WorkspaceReadUnavailable, match=reason):
+                await client.get_thread_workspace("tid-1", raise_on_unreachable=True)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status_code", [401, 403, 404, 409])
+    async def test_a_refusal_is_not_an_unreachable_orchestrator(
+        self, client, status_code
+    ):
+        mock_response = MagicMock(status_code=status_code)
+        mock_response.json.return_value = {"detail": "refused"}
+        with patch.object(client, "_client", AsyncMock()) as mock_http:
+            mock_http.get = AsyncMock(return_value=mock_response)
+            assert (
+                await client.get_thread_workspace("tid-1", raise_on_unreachable=True)
+                is None
+            )
 
     @pytest.mark.asyncio
     async def test_auto_connects_if_client_none(self, client):

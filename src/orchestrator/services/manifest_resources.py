@@ -8,6 +8,7 @@ from fastapi import HTTPException
 
 from orchestrator.security.access import require_token_scopes
 from orchestrator.security.config_redaction import redact_public_config_override
+from orchestrator.services.config_overrides import refuse_hidden_values
 from orchestrator.security.crypto import encrypt
 from orchestrator.services.connector_secrets import (
     CONNECTOR_SECRET_DETAIL,
@@ -109,6 +110,11 @@ class ManifestResourceService:
         return _for_reader(view, await self.full_fidelity(row, user))
 
     async def resolve(self, documents, user, *, request=None, default_scope=None):
+        # What a reader below owner exported holds marks for hidden values.
+        for doc in documents:
+            refuse_hidden_values(
+                doc, field=f"{doc['kind']}/{doc['metadata'].get('name')}"
+            )
         authority = ManifestAuthority(self.db, user, request=request)
         resolver = LiveManifestResolver(self.store, authority)
         return await resolver.prepare(documents, default_scope=default_scope)

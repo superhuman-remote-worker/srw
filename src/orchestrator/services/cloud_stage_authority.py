@@ -127,6 +127,21 @@ def _capture_cloud_stage_authority(
     }
 
 
+def _recorded_epoch(value: Any) -> int | None:
+    """Return a recorded stage epoch, or ``None`` when it proves nothing.
+
+    Epoch 0 is a real value: the first stage of a life starts from it.
+    """
+
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        epoch = int(value)
+    except (TypeError, ValueError):
+        return None
+    return epoch if epoch >= 0 else None
+
+
 def _retirement_stage_event_from_receipt(
     retirement: Mapping[str, Any],
     thread: Mapping[str, Any],
@@ -246,7 +261,7 @@ def _retirement_stage_event_from_receipt(
     workspace_generation = str(binding.get("generation") or "")
     workspace_runtime = str(workspace.get(WORKSPACE_RUNTIME_INCARNATION_KEY) or "")
     expected_epoch = int(protected.get("staged_epoch") or 0)
-    staged_epoch = int(receipt.get("staged_epoch") or -1)
+    staged_epoch = _recorded_epoch(receipt.get("staged_epoch"))
     receipt_kind = str(receipt.get("kind") or "")
     captured_plan = ProtectedNextcloudReaderGrantPlan.from_ro_mount_row(protected)
     current_plan = ProtectedNextcloudReaderGrantPlan.from_ro_mount_row(row)
@@ -262,13 +277,13 @@ def _retirement_stage_event_from_receipt(
         and str(receipt.get("source_binding_sha256") or "") == source_sha256
         and str(receipt.get("workspace_generation") or "") == workspace_generation
         and str(receipt.get("workspace_runtime_incarnation") or "") == workspace_runtime
-        and int(receipt.get("expected_staged_epoch") or -1) == expected_epoch
+        and _recorded_epoch(receipt.get("expected_staged_epoch")) == expected_epoch
         and staged_epoch
         == (expected_epoch if receipt_kind == "unchanged" else expected_epoch + 1)
         and str(row.get("id") or "") == mount_id
         and str(row.get("runtime_generation") or "") == generation
         and str(row.get("engage_attempt") or "") == engage_attempt
-        and int(row.get("staged_epoch") or -1) == staged_epoch
+        and _recorded_epoch(row.get("staged_epoch")) == staged_epoch
     ):
         return False, None
     current_summary = row.get("staged_summary")
@@ -377,7 +392,7 @@ def _broadcast_cloud_stage_result(result: Mapping[str, Any] | None) -> None:
     if user_id:
         from orchestrator.services.notification_feed import notification_feed
 
-        notification_feed.broadcast(user_id, "cloud.diff_staged", result["event"])
+        notification_feed.publish_cloud_diff_staged(user_id, result["event"])
 
 
 __all__ = [

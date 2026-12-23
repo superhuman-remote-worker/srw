@@ -7233,6 +7233,10 @@
         "connection_url": "https://gitlab.com/acme/widgets.git",
         "config": {
           "forge": ""
+        },
+        "credentials": {
+          "auth_method": "token",
+          "token": "glpat_new"
         }
       }
     },
@@ -7268,7 +7272,10 @@
           "name": null,
           "description": null,
           "connection_url": "https://gitlab.com/acme/widgets.git",
-          "credentials": null,
+          "credentials": {
+            "auth_method": "token",
+            "token": "glpat_new"
+          },
           "cli_hint": null,
           "default_branch": null,
           "config": {
@@ -7299,7 +7306,11 @@
       "method": "PUT",
       "path": "/api/datasources/d5000006-0000-0000-0000-000000000006",
       "body": {
-        "connection_url": "https://git.example.test/acme/widgets.git"
+        "connection_url": "https://git.example.test/acme/widgets.git",
+        "credentials": {
+          "auth_method": "token",
+          "token": "gitea_new"
+        }
       }
     },
     "status": 200,
@@ -7334,7 +7345,10 @@
           "name": null,
           "description": null,
           "connection_url": "https://git.example.test/acme/widgets.git",
-          "credentials": null,
+          "credentials": {
+            "auth_method": "token",
+            "token": "gitea_new"
+          },
           "cli_hint": null,
           "default_branch": null,
           "config": null,
@@ -7343,6 +7357,24 @@
         }
       }
     ]
+  },
+  "update/repository/new_host_needs_the_token_again": {
+    "request": {
+      "method": "PUT",
+      "path": "/api/datasources/d5000006-0000-0000-0000-000000000006",
+      "body": {
+        "connection_url": "https://git.example.test/acme/widgets.git"
+      }
+    },
+    "status": 400,
+    "body": {
+      "detail": {
+        "code": "connector_secret_required",
+        "message": "The address points to another host now. Enter the credential again: a saved one is not sent to a new address.",
+        "field": "/credentials/token"
+      }
+    },
+    "calls": []
   },
   "update/repository/url_cannot_be_cleared": {
     "request": {
