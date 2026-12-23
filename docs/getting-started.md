@@ -229,9 +229,19 @@ documents, then choose **Create Job**.
 
 The job's status badge moves from **Created** (waiting for a workspace and an
 agent) to **Processing**. With the default **Review** autonomy, the agent
-stops at **Pending Review** when it believes the work is done: open
-**Review** on the jobs page, inspect the result and choose **Approve** to mark
-it **Completed**. To let a job complete on its own, set **Autonomy** to
+stops at **Pending Review** when it believes the work is done. Open
+**Review** on the jobs page: it shows the task, whether the files the agent
+named are really there, the files and screenshots themselves, and the agent's
+summary with what it checked.
+
+- **Approve** marks the job **Completed**. It asks for a second click, because
+  a completed job cannot be resumed. If the job has an open pull request,
+  merge that first.
+- **Request changes** sends the job back to the agent with what you write. The
+  page shows the new result when the agent hands it in.
+
+A completed or failed job keeps its page: choose **View result** on the jobs
+page. To let a job complete on its own, set **Autonomy** to
 **Full** in the job's execution settings (your administrator may need to allow
 that level for you). [Concepts](concepts.md) explains statuses and autonomy
 levels.
