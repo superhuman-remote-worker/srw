@@ -141,8 +141,13 @@ class FakeS3:
         self.store[Key] = self.store[src_key]
 
     def copy_object(self, Bucket: str, CopySource: dict, Key: str, **kwargs) -> None:
-        """Plain (non-managed) copy, as ``_soft_delete_snapshot`` uses it."""
-        self.copy(CopySource, Bucket, Key)
+        """The plain, single-part copy, as AWS S3 and Ceph answer it for an
+        archive above 5 GiB. Snapshots can be larger, so nothing may use it.
+        """
+        raise ClientError(
+            {"Error": {"Code": "EntityTooLarge", "Message": "over 5 GiB"}},
+            "CopyObject",
+        )
 
     def delete_object(self, Bucket: str, Key: str) -> None:
         self.store.pop(Key, None)
@@ -1317,7 +1322,30 @@ class TestGcSoftDeleteUnfinishedJobs:
         stats = await self._run_gc(fake_svc)
 
         assert stats["soft_deleted"] == 1
-        assert not [k for k in fake_s3.store if k.startswith(f"jobs/{self._JOB_ID}/")]
+        pending = f"gc/pending_delete/{self._JOB_ID}/"
+        assert set(fake_s3.store) == {
+            pending + "manifest.json",
+            pending + "workspace.tar.zst",
+        }
+        assert fake_s3.store[pending + "workspace.tar.zst"] == b"archive"
+
+    @pytest.mark.asyncio
+    async def test_gc_keeps_an_archive_it_could_not_copy(
+        self, fake_svc, fake_s3, monkeypatch
+    ):
+        self._seed_old_snapshot(
+            fake_svc, fake_s3, monkeypatch, {"status": "completed", "context": {}}
+        )
+        before = dict(fake_s3.store)
+        fake_s3.copy = MagicMock(
+            side_effect=ClientError({"Error": {"Code": "503"}}, "UploadPartCopy")
+        )
+
+        stats = await self._run_gc(fake_svc)
+
+        assert stats["soft_deleted"] == 0
+        assert stats["errors"] == 1
+        assert fake_s3.store == before
 
     @pytest.mark.asyncio
     async def test_gc_expires_a_snapshot_whose_job_row_is_gone(

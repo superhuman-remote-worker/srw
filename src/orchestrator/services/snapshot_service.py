@@ -3025,12 +3025,12 @@ class SnapshotService:
                     src_key = obj["Key"]
                     dst_key = src_key.replace(src_prefix, dst_prefix, 1)
 
-                    # Copy to gc/
+                    # Copy to gc/ (managed: `copy_object` stops at 5 GiB)
                     await _joined_blocking_call(
-                        self._s3.copy_object,
-                        Bucket=self._bucket,
-                        CopySource={"Bucket": self._bucket, "Key": src_key},
-                        Key=dst_key,
+                        self._s3.copy,
+                        {"Bucket": self._bucket, "Key": src_key},
+                        self._bucket,
+                        dst_key,
                     )
 
                     # Delete original
