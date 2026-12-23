@@ -189,16 +189,18 @@ def test_the_new_variable_is_the_last_orchestrator_variable():
     # WORKSPACE_DEFAULTS (Slice A2b, Task 8) is appended after
     # WORKSPACE_BUILTIN_TEMPLATES, which is itself appended-at-the-end (see
     # helm/templates/orchestrator/deployment.yaml), the two network tier
-    # variables after both, then the start-up gate, and the DNS threads last;
-    # appending, never inserting, avoids the Kubernetes strategic-merge
-    # `env[N].valueFrom` patch bug.
-    assert [entry["name"] for entry in entries[-6:]] == [
+    # variables after both, then the start-up gate, the DNS threads, and the
+    # two chat alarms last; appending, never inserting, avoids the Kubernetes
+    # strategic-merge `env[N].valueFrom` patch bug.
+    assert [entry["name"] for entry in entries[-8:]] == [
         "WORKSPACE_BUILTIN_TEMPLATES",
         "WORKSPACE_DEFAULTS",
         "WORKSPACE_NETWORK_TIERS",
         "WORKSPACE_NETWORK_DEFAULT",
         "WORKSPACE_STARTUP_GATE",
         "UV_THREADPOOL_SIZE",
+        "STATELESS_CHAT_STALL_ALARM_S",
+        "STATELESS_SESSION_QUEUED_AGE_ALARM_S",
     ]
 
 

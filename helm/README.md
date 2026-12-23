@@ -1212,6 +1212,30 @@ workspace:
 
 ---
 
+## Stateless executors: health and alarms
+
+With `agent.stateless.enabled` (the default), a pool of executor Pods answers
+chat messages. Two values say when a waiting message becomes an alarm; both
+are measured from the oldest message that could run now:
+
+| Value | Default | Environment variable (orchestrator) | What happens |
+|---|---|---|---|
+| `agent.stateless.chatStallAlarmSeconds` | `300` (at least `60`) | `STATELESS_CHAT_STALL_ALARM_S` | No executor works on anything and the message has waited this long: every administrator gets one notification, "Chat is unavailable: no agent is taking messages", and Cockpit says so under the message in the tab that sent it. The notification resolves itself once no message has waited that long |
+| `agent.stateless.sessionQueuedAgeAlarmSeconds` | `60` (above `0`) | `STATELESS_SESSION_QUEUED_AGE_ALARM_S` | The message has waited this long, also while the pool is only busy: the orchestrator logs `oldest runnable stateless session turn is … old`, at most about once an hour. If it returns often, the pool is too small (`agent.stateless.replicas` or `agent.stateless.autoscaling`) |
+
+An executor whose claim loop ends while the Pod is not shutting down can take
+no more work. Its `/health` answers `503` with `"status": "unhealthy"` and
+`"executor": "stopped"`, and the process exits so that Kubernetes restarts the
+container. The reason is in the log of the ended container, on or before the
+line `stateless turn executor loop ended outside shutdown`:
+
+```bash
+kubectl -n srw get pods -l app.kubernetes.io/component=agent-stateless
+kubectl -n srw logs <pod> -c agent --previous
+```
+
+---
+
 ## Idle release for container workspaces (preview)
 
 A container workspace keeps its Pod for as long as its Job or Session lives,

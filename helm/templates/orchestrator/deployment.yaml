@@ -2427,6 +2427,13 @@ spec:
             # creation failed.
             - name: UV_THREADPOOL_SIZE
               value: "32"
+            # Appended at the end on purpose; see the note above. When waiting
+            # chat messages raise the two alarms; a values file from before
+            # these keys existed gets the defaults.
+            - name: STATELESS_CHAT_STALL_ALARM_S
+              value: {{ dig "chatStallAlarmSeconds" 300 .Values.agent.stateless | quote }}
+            - name: STATELESS_SESSION_QUEUED_AGE_ALARM_S
+              value: {{ dig "sessionQueuedAgeAlarmSeconds" 60 .Values.agent.stateless | quote }}
           volumeMounts:
             - name: workspace
               mountPath: /workspace

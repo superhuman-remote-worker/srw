@@ -386,6 +386,37 @@ def test_every_setting_the_agent_code_reads_is_rolled_or_listed() -> None:
 
 
 @pytest.mark.skipif(shutil.which("helm") is None, reason="Helm is not installed")
+@pytest.mark.parametrize(
+    ("settings", "chat_stall", "queued_age"),
+    [
+        ((), "300", "60"),
+        (
+            (
+                "agent.stateless.chatStallAlarmSeconds=600",
+                "agent.stateless.sessionQueuedAgeAlarmSeconds=120",
+            ),
+            "600",
+            "120",
+        ),
+    ],
+    ids=["defaults", "set"],
+)
+def test_the_chat_alarm_values_reach_the_orchestrator(
+    settings: tuple[str, ...], chat_stall: str, queued_age: str
+) -> None:
+    deployment = _only_kind(
+        _render(*settings, show_only="templates/orchestrator/deployment.yaml"),
+        "Deployment",
+    )
+    env = {
+        entry["name"]: entry.get("value")
+        for entry in deployment["spec"]["template"]["spec"]["containers"][0]["env"]
+    }
+    assert env["STATELESS_CHAT_STALL_ALARM_S"] == chat_stall
+    assert env["STATELESS_SESSION_QUEUED_AGE_ALARM_S"] == queued_age
+
+
+@pytest.mark.skipif(shutil.which("helm") is None, reason="Helm is not installed")
 def test_generic_pool_opens_sessions_without_opening_worker_admission() -> None:
     documents = _render(
         "agent.stateless.enabled=true",

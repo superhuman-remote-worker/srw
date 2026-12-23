@@ -1302,6 +1302,14 @@ agent:
     # this gate is turned off again.
     rewind:
       idleConversationEnabled: false
+    # -- Tell every administrator that chat is unavailable once a chat message
+    # has waited this many seconds while no executor works on anything. At
+    # least 60; a lower value counts as 60.
+    chatStallAlarmSeconds: 300
+    # -- Log a warning in the orchestrator once a chat message has waited this
+    # many seconds for an executor, also while the pool is only busy. Must be
+    # above 0.
+    sessionQueuedAgeAlarmSeconds: 60
     # -- Rolling-update shape for the executor Deployment. maxUnavailable 0:
     # a replacement pod boots and starts claiming before any old pod is asked
     # to drain; ReplicaSet scale-down then removes idle pods first via the
