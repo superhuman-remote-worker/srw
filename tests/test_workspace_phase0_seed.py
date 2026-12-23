@@ -169,6 +169,75 @@ class TestExpertInstructions:
         assert served.lstrip().startswith("#")
 
 
+class TestProjectFolderCopyDirectory:
+    """Git carries no empty directory, so the copy of an empty cloud folder
+    is missing from the clone while the task brief names its path."""
+
+    ENTRY = {
+        "kind": "cloud_folder_checkout",
+        "path": "projects/hand_book/",
+        "folder": "Hand Book",
+        "edits": "reviewed",
+    }
+    EMPTY = {"state": "ready", "project_slug": "hand_book", "seeded": 0}
+
+    def _deploy(self, tmp_path, metadata):
+        ws = WorkspaceManager(job_id="t", backend=FilesystemTestBackend(tmp_path))
+        agent = _bare_agent(ws)
+        agent.config.extra["_resolved_instructions"] = {"instructions": "I"}
+        agent._job_metadata = {"description": "d", **metadata}
+        agent._deploy_instruction_files([])
+        return ws
+
+    def test_the_directory_of_an_empty_copy_exists(self, tmp_path):
+        ws = self._deploy(
+            tmp_path,
+            {"cloud_connectors": [self.ENTRY], "cloud_baseline": self.EMPTY},
+        )
+
+        assert (tmp_path / "projects/hand_book").is_dir()
+        assert list((tmp_path / "projects/hand_book").iterdir()) == []
+        brief = ws.read_file("task_brief.md")
+        assert "`projects/hand_book/` in this workspace is a copy" in brief
+        assert "The directory is empty: the cloud folder was empty." in brief
+
+    def test_the_seeds_path_wins_and_copied_files_stay(self, tmp_path):
+        (tmp_path / "projects/renamed").mkdir(parents=True)
+        (tmp_path / "projects/renamed/a.md").write_text("a")
+
+        self._deploy(
+            tmp_path,
+            {
+                "cloud_connectors": [self.ENTRY],
+                "cloud_baseline": {
+                    "state": "ready",
+                    "project_slug": "renamed",
+                    "seeded": 1,
+                },
+            },
+        )
+
+        assert (tmp_path / "projects/renamed/a.md").read_text() == "a"
+        assert not (tmp_path / "projects/hand_book").exists()
+
+    @pytest.mark.parametrize(
+        "metadata",
+        [
+            {},
+            {"cloud_connectors": [{"kind": "cloud_outbox"}]},
+            # A copy that failed is no empty folder: the brief says so.
+            {
+                "cloud_connectors": [ENTRY],
+                "cloud_baseline": {"state": "failed", "error": "boom"},
+            },
+        ],
+    )
+    def test_no_directory_without_a_finished_copy(self, tmp_path, metadata):
+        self._deploy(tmp_path, metadata)
+
+        assert not (tmp_path / "projects").exists()
+
+
 class TestBoundSkillCapabilityRendering:
     """Bound skills must see the post-backend, actually loaded tool palette."""
 

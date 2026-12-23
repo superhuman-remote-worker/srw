@@ -5520,6 +5520,7 @@ class UniversalAgent:
         from agent.core.virtual_dirs import build_instruction_providers
         from agent.core.bound_tools import binds_phase_tool
         from agent.core.deliverables import (
+            cloud_copy_directory,
             format_cloud_connectors_block,
             format_deliverable_contract_block,
         )
@@ -5590,6 +5591,18 @@ class UniversalAgent:
         # The fallback existed to stop an agent booting with no task; graph.py
         # now refuses to start when both briefs resolve empty, which covers
         # every cause rather than the single one this branch handled.
+
+        # Git carries no empty directory, so the clone lacks the copy of an
+        # empty cloud folder. The brief names its path: make it exist.
+        copy_directory = cloud_copy_directory(
+            (self._job_metadata or {}).get("cloud_connectors"),
+            (self._job_metadata or {}).get("cloud_baseline"),
+        )
+        if copy_directory:
+            try:
+                self._workspace_manager.backend.mkdir(copy_directory)
+            except Exception as e:
+                logger.warning(f"Could not create {copy_directory} (non-fatal): {e}")
 
         # todo_guide is now the bundled "todo-guide" skill, bound via instruction_files
         # (before_tool:next_phase_todos) and materialized in the loop below — no matrix

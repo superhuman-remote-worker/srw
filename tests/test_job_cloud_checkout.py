@@ -436,6 +436,9 @@ class TestTheBrief:
             baseline={"state": "ready", "seeded": 0, "skipped_binary": 0, "failed": 0},
         )
         assert "the cloud folder was empty" in empty
+        assert "belong in it" not in empty
+        writable = self._block("reviewed", baseline={"state": "ready", "seeded": 0})
+        assert "Files meant for the cloud folder belong in it." in writable
         failed = self._block(
             "discarded", baseline=json.dumps({"state": "failed", "error": "boom"})
         )
