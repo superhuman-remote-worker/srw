@@ -12,6 +12,7 @@ import pytest
 from fastapi import HTTPException
 
 import orchestrator.main as main
+from orchestrator.database.postgres import SessionMemoryEffectsPending
 from orchestrator.services.container_provisioner import WorkspaceCleanupOutcome
 from orchestrator.security import access as access_module
 from orchestrator.services import agent_provisioner as agent_provisioner_module
@@ -1733,6 +1734,64 @@ async def test_unsupported_absence_settled_proof_cannot_upgrade_to_permanent() -
 
     assert exc.value.status_code == 503
     provisioner.release_absent_workspace.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pending_seen_by", ["precheck", "row_locks"])
+async def test_permanent_delete_waiting_for_final_memory_is_retryable(
+    pending_seen_by: str,
+) -> None:
+    thread = _settled_thread()
+    db = _db_for_settled(thread, permanent=True)
+    reconcile = AsyncMock(
+        return_value={
+            "state": "settled",
+            "thread": thread,
+            "closure": {"permanent": True, "snapshot_restore_required": True},
+        }
+    )
+    if pending_seen_by == "precheck":
+        db.has_unfinished_session_memory_effects.return_value = True
+    else:
+        # The obligation appeared between the first check and the delete.
+        db.delete_thread.side_effect = SessionMemoryEffectsPending("waits")
+    snapshots = SimpleNamespace(
+        is_available=True, delete_snapshot=AsyncMock(return_value=True)
+    )
+
+    with (
+        patch.object(
+            access_module,
+            "require_thread_owner",
+            AsyncMock(return_value=({"sub": "user-1"}, thread)),
+        ),
+        patch.object(main.app.state.resources, "postgres_db", db),
+        patch.object(snapshot_service_module, "snapshot_service", snapshots),
+        patch.object(
+            main.app.state.resources,
+            "gitea_client",
+            SimpleNamespace(is_initialized=False),
+        ),
+        patch.object(
+            thread_retirement_module,
+            "reconcile_stateless_thread_retirement",
+            reconcile,
+        ),
+        patch.object(
+            officer_conference_module, "conclude_conference_if_any", AsyncMock()
+        ),
+        pytest.raises(HTTPException) as exc,
+    ):
+        await control_seams.end_thread(
+            THREAD_ID, SimpleNamespace(), permanent=True, force=True
+        )
+
+    assert exc.value.status_code == 503
+    assert int(exc.value.headers["Retry-After"]) > 0
+    assert "Final-memory extraction" in exc.value.detail
+    if pending_seen_by == "precheck":
+        snapshots.delete_snapshot.assert_not_awaited()
+        db.delete_thread.assert_not_awaited()
 
 
 @pytest.mark.asyncio

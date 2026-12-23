@@ -1294,14 +1294,14 @@ class Gate:
 
         def delete_session(thread: str) -> None:
             # A permanent delete waits for the session's final-memory
-            # extraction: the server answers 409 until it has settled.
+            # extraction: the server answers 503 until it has settled.
             path = f"/api/persistent/threads/{thread}?force=true&permanent=true"
             deadline = time.time() + 180
             while True:
                 status, answer = self.call(U["token"], "DELETE", path)
                 if status < 400:
                     return
-                pending = status == 409 and "still pending" in str(answer)
+                pending = status == 503 and "still pending" in str(answer)
                 if not pending or time.time() > deadline:
                     raise RuntimeError(f"{status} {answer}")
                 time.sleep(5)

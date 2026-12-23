@@ -295,6 +295,10 @@ class JobCheckpointPruneNotReady(RuntimeError):
     """Final owner deletion still has durable checkpoint rows."""
 
 
+class SessionMemoryEffectsPending(RuntimeError):
+    """Permanent session deletion waits for its final-memory extraction."""
+
+
 logger = logging.getLogger(__name__)
 
 #: How long the owner's End waits for the thread row to mark itself
@@ -54211,7 +54215,7 @@ class PostgresDB:
                     thread_uuid,
                 )
                 if unfinished_memory:
-                    raise RuntimeError(
+                    raise SessionMemoryEffectsPending(
                         "permanent thread delete waits for final-memory extraction"
                     )
                 # Thread row first, then its jobs. Wake claim/finish/release

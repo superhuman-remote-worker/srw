@@ -18,7 +18,10 @@ from uuid import UUID, uuid5
 from fastapi import HTTPException
 import httpx
 
-from orchestrator.database.postgres import OfficerPostLifecycleConflict
+from orchestrator.database.postgres import (
+    OfficerPostLifecycleConflict,
+    SessionMemoryEffectsPending,
+)
 from orchestrator.services import (
     officer_post_lifecycle as officer_post_lifecycle_service,
 )
@@ -362,6 +365,18 @@ def session_workspace_lifecycle_busy() -> HTTPException:
             "message": "Workspace work is still owned; End was not accepted. Retry End.",
         },
         headers={"Retry-After": "1"},
+    )
+
+
+def final_memory_extraction_pending() -> HTTPException:
+    """Permanent delete's retryable refusal while the last turn's memory is saved."""
+    return HTTPException(
+        503,
+        detail=(
+            "Final-memory extraction is still pending; retry permanent deletion "
+            "after it settles"
+        ),
+        headers={"Retry-After": "5"},
     )
 
 
@@ -3199,13 +3214,7 @@ async def _end_thread_flow_owned(
                 # DB transcript/config until that obligation is terminal.
                 # ``delete_thread`` repeats this under its row locks.
                 if await postgres_db.has_unfinished_session_memory_effects(thread_id):
-                    raise HTTPException(
-                        status_code=409,
-                        detail=(
-                            "Final-memory extraction is still pending; retry "
-                            "permanent deletion after it settles"
-                        ),
-                    )
+                    raise final_memory_extraction_pending()
                 terminal_metadata = thread_metadata_object(terminal_thread)
                 terminal_binding = terminal_metadata.get("_workspace_binding") or {}
                 terminal_workspace = terminal_metadata.get("workspace_container") or {}
@@ -3294,7 +3303,10 @@ async def _end_thread_flow_owned(
                         detail="Historical workspace permanent cleanup is incomplete",
                     )
                 await _delete_auxiliary_state(fresh_thread)
-                await postgres_db.delete_thread(thread_id)
+                try:
+                    await postgres_db.delete_thread(thread_id)
+                except SessionMemoryEffectsPending as exc:
+                    raise final_memory_extraction_pending() from exc
                 return {"status": "deleted"}
             return {"status": "ended"}
     except asyncio.TimeoutError as exc:
