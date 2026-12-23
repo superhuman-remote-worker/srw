@@ -24,6 +24,7 @@ from orchestrator.database.postgres import (
     JobCheckpointPruneNotReady,
     JobVMAuditNotReady,
 )
+from orchestrator.security.access import user_may_delete_job
 from orchestrator.services.manifest_runtime_ownership import (
     require_srw_runtime,
     uses_srw_runtime,
@@ -366,16 +367,7 @@ class JobControlOperations:
         self, caller: dict[str, Any], job: dict[str, Any]
     ) -> None:
         """Enforce the destructive owner/project-owner/admin gate."""
-        if caller.get("is_admin"):
-            return
-        is_job_owner = str(job.get("user_id") or "") == str(caller["id"])
-        is_project_owner = False
-        if not is_job_owner and job.get("project_id"):
-            role = await self.dependencies.store.get_user_role_in_project(
-                str(job["project_id"]), str(caller["id"])
-            )
-            is_project_owner = role == "owner"
-        if not (is_job_owner or is_project_owner):
+        if not await user_may_delete_job(caller, self.dependencies.store, job):
             raise HTTPException(
                 status_code=403,
                 detail=(

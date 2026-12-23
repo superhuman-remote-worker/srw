@@ -819,6 +819,23 @@ async def require_job_control(
     )
 
 
+async def user_may_delete_job(user: dict[str, Any], db, job: dict[str, Any]) -> bool:
+    """The job's owner, its project's owner, or an admin.
+
+    The rule for what cannot be undone: the job itself and its snapshots.
+    Visibility and an MCP ``project:`` scope are the caller's to check first.
+    """
+    if user.get("is_admin"):
+        return True
+    if str(job.get("user_id") or "") == str(user["id"]):
+        return True
+    project_id = job.get("project_id")
+    if not project_id:
+        return False
+    role = await db.get_user_role_in_project(str(project_id), str(user["id"]))
+    return role == "owner"
+
+
 async def user_can_access_any_job(
     user: dict[str, Any], db, job_ids: list[str] | list[UUID]
 ) -> bool:
