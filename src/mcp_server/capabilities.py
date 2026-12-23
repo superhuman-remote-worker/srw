@@ -1,6 +1,6 @@
 """Authoritative capability and risk contract for the SRW MCP server.
 
-The function signatures in :mod:`orchestrator.mcp.server` remain the source of
+The function signatures in :mod:`mcp_server.server` remain the source of
 the protocol input/output schemas. This manifest is the authority for tool
 identity, REST mapping, authorization intent, side effects, retry semantics,
 and MCP risk annotations. Server registration fails if a tool has no entry.
@@ -578,10 +578,10 @@ WORKFLOW_DECISIONS: tuple[WorkflowDecision, ...] = (
     ),
     WorkflowDecision(
         "job accept/reject review actions",
-        "POST /api/jobs/{id}/accept|reject",
-        "required",
+        "POST /api/jobs/{job_id}/accept|reject",
+        "superseded",
         _EDITOR_AUTH,
-        "review semantics are not equivalent to approve/resume and need a designed tool",
+        "accept_job_diff and reject_job_diff decide the job's project-folder diff",
     ),
     WorkflowDecision(
         "job export",
