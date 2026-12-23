@@ -414,6 +414,17 @@ async def test_detail_says_when_the_workspace_passed_its_network_check(
 
 
 @pytest.mark.asyncio
+async def test_the_mcp_job_stats_show_the_total_the_server_sends(reads_wire):
+    from shared.orch_surface.formatters import format_job_stats
+
+    response = await get(reads_wire, STATS)
+    assert response.status_code == 200, response.text
+    text = format_job_stats(response.json())
+    assert text.startswith("Job Statistics (total: 3)\n")
+    assert "completed: 1" in text
+
+
+@pytest.mark.asyncio
 async def test_stats_wire_ignores_status_and_preserves_future_status_counts(reads_wire):
     reads_wire.state.stats["existing_extension"] = {"id": UUID(CHILD), "at": STAMP}
     response = await get(

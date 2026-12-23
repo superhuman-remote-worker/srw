@@ -1788,7 +1788,7 @@ def format_completion_report(job_id: str, data: dict[str, Any]) -> str:
 
 def format_job_stats(data: dict[str, Any]) -> str:
     """Format job queue statistics."""
-    total = data.get("total", 0)
+    total = data.get("total_jobs", 0)
     lines = [f"Job Statistics (total: {total})\n"]
 
     for status in (
