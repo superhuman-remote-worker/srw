@@ -715,7 +715,7 @@ class VMIdleLifecycleStore:
                 source_id=UUID(source["command_id"]),
                 episode=episode,
             )
-            if source_receipt is None:
+            if source_receipt is None or source_receipt["agent_departed"]:
                 return None
             delivery, receipt = (source_receipt["delivery"], source_receipt["receipt"])
             agent = await conn.fetchrow(
@@ -1127,7 +1127,7 @@ class VMIdleLifecycleStore:
                     source_id=source_id,
                     episode=episode,
                 )
-                if pinned_source is None:
+                if pinned_source is None or pinned_source["agent_departed"]:
                     return None
             from orchestrator.services.vm_creation_preflight import (
                 _execution_binding,

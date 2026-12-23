@@ -9825,6 +9825,39 @@ class PostgresDB:
             )
             return True
 
+    async def job_checkpoint_in_app_db(self, job_id: str, *, conn: Any = None) -> bool:
+        """Whether this Job's conversation is proven to be in this database.
+
+        Fails CLOSED, unlike :meth:`job_has_checkpoint`: the caller is about
+        to stop the only other place that may hold the conversation, so what
+        cannot be seen here counts as missing. The table is looked up first
+        because a query on a missing table would abort the caller's
+        transaction. With ``conn`` an error is raised, since it has already
+        broken that transaction.
+        """
+        if os.getenv("CHECKPOINTER_BACKEND", "sqlite").strip().lower() != "postgres":
+            return False
+        if conn is None:
+            try:
+                async with self.acquire() as own_conn:
+                    return await self.job_checkpoint_in_app_db(job_id, conn=own_conn)
+            except Exception as e:
+                logger.warning(
+                    "job_checkpoint_in_app_db: probe failed for %s (%s: %s)",
+                    job_id,
+                    type(e).__name__,
+                    e,
+                )
+                return False
+        if await conn.fetchval("SELECT to_regclass('checkpoints') IS NULL"):
+            return False
+        return bool(
+            await conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM checkpoints WHERE thread_id = $1)",
+                job_id,
+            )
+        )
+
     async def _acquire_checkpoint_prune_authority(
         self,
         thread_id: str,

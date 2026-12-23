@@ -2033,3 +2033,385 @@ async def test_pinned_stop_uses_actual_uid_bound_pod_client_and_terminal_graph(
     else:
         core.delete_namespaced_pod.assert_not_called()
         core.patch_namespaced_pod.assert_not_called()
+
+
+async def _route_receipt(db, owner, episode, *, change=None, read_with_episode=False):
+    """Read the route's wait receipt for the Job row, or for a changed copy of it."""
+    from orchestrator.services.pinned_job_delivery import pinned_wait_receipt_on_conn
+    from shared.workspace_idle_policy import read_episode
+
+    async with db.acquire() as conn, conn.transaction():
+        job = dict(
+            await conn.fetchrow("SELECT * FROM jobs WHERE id=$1 FOR UPDATE", owner)
+        )
+        if change is not None:
+            context = json.loads(job["context"])
+            change(context)
+            job["context"] = json.dumps(context)
+        return await pinned_wait_receipt_on_conn(
+            conn,
+            job=job,
+            source_kind="route",
+            source_id=UUID(episode["wait_key"]),
+            episode=(
+                read_episode(episode, revision=job["workspace_idle_revision"])
+                if read_with_episode
+                else None
+            ),
+        )
+
+
+async def _other_agent(db, *, current_job_id=None):
+    agent_id = uuid4()
+    await db.execute(
+        "INSERT INTO agents(id,config_name,hostname,status,pod_uid,current_job_id) "
+        "VALUES($1,'worker_base','another-agent','working',$2,$3)",
+        agent_id,
+        str(uuid4()),
+        current_job_id,
+    )
+    return agent_id
+
+
+@pytest.mark.asyncio
+async def test_the_wait_receipt_outlives_the_agent(db, monkeypatch):
+    owner, agent_id, intent, _, episode, _ = await _due_pinned_route(db, monkeypatch)
+    present = await _route_receipt(db, owner, episode)
+    assert present is not None and present["agent_departed"] is False
+
+    assert await db.delete_agent(str(agent_id))
+
+    departed = await _route_receipt(db, owner, episode)
+    assert departed is not None and departed["agent_departed"] is True
+    assert departed["delivery"]["id"] == intent["id"]
+    assert departed["delivery"]["agent_id"] == agent_id
+    assert departed["receipt"] == present["receipt"]
+    assert departed["access_rebound"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "holder", ["old_row_still_there", "another_agent_on_the_job", "assigned_elsewhere"]
+)
+async def test_the_receipt_is_refused_while_anyone_holds_the_job(
+    db, monkeypatch, holder
+):
+    owner, agent_id, _, _, episode, _ = await _due_pinned_route(db, monkeypatch)
+    if holder == "old_row_still_there":
+        await db.execute("UPDATE jobs SET assigned_agent_id=NULL WHERE id=$1", owner)
+        await db.execute("UPDATE agents SET current_job_id=NULL WHERE id=$1", agent_id)
+        holding_agent = agent_id
+    else:
+        assert await db.delete_agent(str(agent_id))
+        holding_agent = await _other_agent(
+            db,
+            current_job_id=owner if holder == "another_agent_on_the_job" else None,
+        )
+        if holder == "assigned_elsewhere":
+            await db.execute(
+                "UPDATE jobs SET assigned_agent_id=$2 WHERE id=$1", owner, holding_agent
+            )
+
+    assert await _route_receipt(db, owner, episode) is None
+
+    # Only that agent stood in the way.
+    assert await db.delete_agent(str(holding_agent))
+    receipt = await _route_receipt(db, owner, episode)
+    assert receipt is not None and receipt["agent_departed"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", ["vm_uid", "pvc", "dispatch_marker"])
+async def test_a_departed_receipt_still_binds_the_vm(db, monkeypatch, changed):
+    owner, agent_id, _, _, episode, _ = await _due_pinned_route(db, monkeypatch)
+    assert await db.delete_agent(str(agent_id))
+
+    def change(context):
+        if changed == "vm_uid":
+            context["vm"]["vm_uid"] = str(uuid4())
+        elif changed == "pvc":
+            context["vm"]["rootdisk_pvc_uid"] = str(uuid4())
+        else:
+            context["_workspace_dispatch_authority"]["agent_id"] = str(uuid4())
+
+    for read_with_episode in (False, True):
+        assert (
+            await _route_receipt(
+                db,
+                owner,
+                episode,
+                change=change,
+                read_with_episode=read_with_episode,
+            )
+            is None
+        )
+        # The unchanged row is accepted, so the change alone was refused.
+        receipt = await _route_receipt(
+            db, owner, episode, read_with_episode=read_with_episode
+        )
+        assert receipt is not None and receipt["agent_departed"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_departed_receipt_follows_the_vm_through_an_access_wake(
+    db, monkeypatch
+):
+    from orchestrator.services.pinned_job_delivery import pinned_wait_receipt_on_conn
+    from shared.workspace_idle_policy import read_episode
+    from tests.test_vm_idle_access_wake_lineage_real_postgres import access_only_cycle
+
+    owner, agent_id, _, revision, document, identity = await _due_pinned_route(
+        db, monkeypatch
+    )
+    _, episode, woken = await access_only_cycle(
+        db, owner, read_episode(document, revision=revision), identity, pinned=True
+    )
+    assert woken["vm_uid"] != identity["vm_uid"]
+    assert await db.delete_agent(str(agent_id))
+
+    async with db.acquire() as conn, conn.transaction():
+        job = await conn.fetchrow("SELECT * FROM jobs WHERE id=$1 FOR UPDATE", owner)
+        source = {
+            "job": job,
+            "source_kind": "route",
+            "source_id": UUID(episode.wait_key),
+        }
+        receipt = await pinned_wait_receipt_on_conn(conn, **source, episode=episode)
+        assert receipt is not None
+        assert receipt["agent_departed"] is True and receipt["access_rebound"] is True
+        assert await pinned_wait_receipt_on_conn(conn, **source) is None
+
+
+async def _accepted_pinned_completion(db, monkeypatch, freeze_type):
+    """A pinned agent's report that ends in a wait, accepted and not finalized."""
+    from orchestrator.services.job_completion_commands import accept_completion_command
+    from shared.pinned_job_delivery import pinned_job_delivery_proof
+
+    for key, value in {
+        "WORKSPACE_IDLE_RELEASE_ENABLED": "true",
+        "VM_MODE": "same-cluster",
+        "VM_LIFECYCLE_HMAC_SECRET": "x" * 64,
+    }.items():
+        monkeypatch.setenv(key, value)
+    await _schema(db)
+    owner, agent_id, process_generation, pod_uid, _ = await _pinned_claim(db)
+    await db.execute("DELETE FROM run_queue WHERE unit_id=$1", owner)
+    final = freeze_type == "job_complete"
+    await db.execute(
+        "UPDATE jobs SET resolved_config=$2::jsonb,context=context||$3::jsonb,"
+        "workspace_idle_revision=workspace_idle_revision+1,"
+        "workspace_idle_episode=NULL WHERE id=$1",
+        owner,
+        json.dumps(
+            {
+                "agent": {
+                    "autonomy": "review" if final else "guided",
+                    "verification": {"enabled": False},
+                }
+            }
+        ),
+        json.dumps(
+            {"completion_decision": {"tool_call_id": "final-decision"}} if final else {}
+        ),
+    )
+    digest = "sha256:" + "a" * 64
+    intent = await db.prepare_pinned_job_delivery(
+        str(owner),
+        str(agent_id),
+        recipient=PinnedJobRecipient(
+            expected_agent_id=str(agent_id),
+            expected_pod_uid=str(pod_uid),
+            expected_process_generation=str(process_generation),
+            expected_job_id=str(owner),
+        ),
+        projection_digest=digest,
+    )
+    assert intent is not None
+    report = {
+        "should_stop": True,
+        "goal_achieved": False,
+        "error": None,
+        "freeze_data": {
+            "job_id": str(owner),
+            "status": "pending_review",
+            "freeze_type": freeze_type,
+            **({} if final else {"phase_type": "strategic", "phase_number": 2}),
+        },
+    }
+    accepted = await accept_completion_command(
+        db,
+        job_id=str(owner),
+        payload=report,
+        lease_token=None,
+        agent_id=str(agent_id),
+        client_report_id=str(uuid4()),
+        requested_by="pinned-wait-test",
+        pinned_delivery_id=intent["id"],
+        pinned_projection_digest=digest,
+        pinned_delivery_proof=pinned_job_delivery_proof(
+            b"x" * 64,
+            delivery_id=str(intent["id"]),
+            agent_id=str(agent_id),
+            process_generation=str(process_generation),
+            pod_uid=str(pod_uid),
+            projection_digest=digest,
+        ),
+        pinned_process_generation=str(process_generation),
+        pinned_pod_uid=str(pod_uid),
+    )
+    return owner, agent_id, accepted.command_id, report
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("freeze_type", "wait_kind"),
+    [("job_complete", "human_review"), ("phase_boundary", "human_approval")],
+    ids=["human_review", "phase_approval"],
+)
+async def test_the_wait_is_recorded_when_the_agent_left_before_the_finalizer(
+    db, monkeypatch, freeze_type, wait_kind
+):
+    from orchestrator.services import workspace_idle_completion_events as events
+    from tests.test_completion_finalizer_real_postgres import _claimed_runner
+    from tests.test_workspace_idle_completion_publish_real_postgres import (
+        through_status,
+    )
+
+    owner, agent_id, command_id, report = await _accepted_pinned_completion(
+        db, monkeypatch, freeze_type
+    )
+    assert await db.delete_agent(str(agent_id))
+    recorded = []
+    record = events.record_completion_wait_on_conn
+
+    async def observed(conn, **kwargs):
+        recorded.append(await record(conn, **kwargs))
+        return recorded[-1]
+
+    monkeypatch.setattr(events, "record_completion_wait_on_conn", observed)
+
+    runner = await _claimed_runner(db, command_id)
+    await through_status(monkeypatch, db, runner, report, agent_id=agent_id)
+
+    assert recorded == [True]
+    job = await db.fetchrow(
+        "SELECT status,assigned_agent_id,workspace_idle_episode FROM jobs WHERE id=$1",
+        owner,
+    )
+    assert job["status"] == "pending_review" and job["assigned_agent_id"] is None
+    episode = json.loads(job["workspace_idle_episode"])
+    assert episode["wait_kind"] == wait_kind
+    assert episode["wait_key"] == command_id
+
+
+@pytest.mark.asyncio
+async def test_a_report_of_another_agent_records_no_wait(db, monkeypatch):
+    from tests.test_completion_finalizer_real_postgres import _claimed_runner
+    from tests.test_workspace_idle_completion_publish_real_postgres import (
+        through_status,
+    )
+
+    owner, agent_id, command_id, report = await _accepted_pinned_completion(
+        db, monkeypatch, "job_complete"
+    )
+    assert await db.delete_agent(str(agent_id))
+    await db.execute(
+        "UPDATE job_completion_commands SET accepted_agent_id=$2 WHERE id=$1",
+        UUID(command_id),
+        uuid4(),
+    )
+
+    runner = await _claimed_runner(db, command_id)
+    await through_status(monkeypatch, db, runner, report, agent_id=agent_id)
+
+    job = await db.fetchrow(
+        "SELECT status,workspace_idle_episode FROM jobs WHERE id=$1", owner
+    )
+    assert job["status"] == "pending_review"
+    assert job["workspace_idle_episode"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_question_handed_to_a_person_after_the_agent_left_is_a_wait(
+    db, monkeypatch
+):
+    """An officer may pass a question on long after the agent that asked is gone."""
+    from orchestrator.services.workspace_idle_events import (
+        record_human_route_wait_on_conn,
+    )
+
+    owner, agent_id, _, _, episode, _ = await _due_pinned_route(db, monkeypatch)
+    await db.execute(
+        "UPDATE jobs SET workspace_idle_revision=workspace_idle_revision+1,"
+        "workspace_idle_episode=NULL WHERE id=$1",
+        owner,
+    )
+    assert await db.delete_agent(str(agent_id))
+
+    async with db.acquire() as conn, conn.transaction():
+        assert await record_human_route_wait_on_conn(
+            conn, job_id=owner, route_id=UUID(episode["wait_key"])
+        )
+
+    recorded = json.loads(
+        await db.fetchval("SELECT workspace_idle_episode FROM jobs WHERE id=$1", owner)
+    )
+    assert recorded["wait_kind"] == "human_message"
+    assert recorded["wait_key"] == episode["wait_key"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("given_conn", [True, False], ids=["conn", "own_conn"])
+@pytest.mark.parametrize(
+    ("case", "seen"),
+    [
+        ("row_present", True),
+        ("no_row", False),
+        ("no_table", False),
+        ("sqlite", False),
+    ],
+)
+async def test_a_checkpoint_counts_only_when_it_is_seen(
+    db, monkeypatch, case, seen, given_conn
+):
+    monkeypatch.setenv(
+        "CHECKPOINTER_BACKEND", "sqlite" if case == "sqlite" else "postgres"
+    )
+    job_id = str(uuid4())
+
+    class RollBack(Exception):
+        pass
+
+    with pytest.raises(RollBack):
+        async with db.transaction_scope() as conn:
+            await conn.execute("DROP TABLE IF EXISTS checkpoints")
+            if case != "no_table":
+                await conn.execute(
+                    "CREATE TABLE checkpoints (thread_id text, checkpoint_id text)"
+                )
+                await conn.execute(
+                    "INSERT INTO checkpoints VALUES($1,'one')",
+                    str(uuid4()) if case == "no_row" else job_id,
+                )
+            assert (
+                await db.job_checkpoint_in_app_db(
+                    job_id, conn=conn if given_conn else None
+                )
+                is seen
+            )
+            assert await conn.fetchval("SELECT 1") == 1
+            raise RollBack
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_checkpoint_store_is_no_checkpoint(monkeypatch):
+    from orchestrator.database.postgres import PostgresDB
+
+    monkeypatch.setenv("CHECKPOINTER_BACKEND", "postgres")
+    unconnected = PostgresDB("postgresql://nobody@127.0.0.1:1/none")
+    assert await unconnected.job_checkpoint_in_app_db(str(uuid4())) is False
+
+    # The caller's own transaction is broken by an error; it has to see that.
+    conn = SimpleNamespace(fetchval=AsyncMock(side_effect=OSError("connection lost")))
+    with pytest.raises(OSError):
+        await unconnected.job_checkpoint_in_app_db(str(uuid4()), conn=conn)

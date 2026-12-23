@@ -241,7 +241,14 @@ async def pinned_wait_receipt_on_conn(
     source_id: UUID,
     episode: Any = None,
 ) -> dict[str, Any] | None:
-    """Read one accepted source and recheck the current exact assignment."""
+    """Read one accepted source and recheck the current exact assignment.
+
+    A pinned agent takes one Job and deletes its own row when it exits, often
+    before the wait is even recorded. ``agent_departed`` says that this
+    happened: the Job has no agent, and no agent row is left that sent this
+    report or names this Job. Then there is no agent to check. The delivery,
+    the dispatch marker, the VM and its disk are checked all the same.
+    """
 
     if source_kind not in {"route", "completion"} or _uuid(source_id) is None:
         return None
@@ -264,6 +271,16 @@ async def pinned_wait_receipt_on_conn(
     )
     if delivery is None or delivery["accepted_at"] is None:
         return None
+    agent_departed = job["assigned_agent_id"] is None and not await conn.fetchval(
+        "SELECT EXISTS(SELECT 1 FROM agents WHERE id=$1 OR current_job_id=$2)",
+        delivery["agent_id"],
+        job_id,
+    )
+    if not agent_departed and (
+        job["assigned_agent_id"] != delivery["agent_id"]
+        or job["lease_expires_at"] is None
+    ):
+        return None
     context = _object(job["context"])
     vm = _object(context.get("vm"))
     original_runtime = (
@@ -273,9 +290,7 @@ async def pinned_wait_receipt_on_conn(
         and _uuid(vm.get("active_pod_uid")) == delivery["launcher_uid"]
     )
     if (
-        job["assigned_agent_id"] != delivery["agent_id"]
-        or job["lease_expires_at"] is None
-        or _object(context.get("_workspace_dispatch_authority"))
+        _object(context.get("_workspace_dispatch_authority"))
         != _object(delivery["original_dispatch_marker"])
         or vm.get("status") != "ready"
         or _uuid(vm.get("rootdisk_pvc_uid")) != delivery["pvc_uid"]
@@ -337,23 +352,26 @@ async def pinned_wait_receipt_on_conn(
             pvc_uid=vm.get("rootdisk_pvc_uid"),
         ):
             return None
-    agent = await conn.fetchrow(
-        "SELECT hostname,pod_uid,current_job_id,metadata FROM agents WHERE id=$1",
-        delivery["agent_id"],
-    )
-    metadata = _object(agent["metadata"]) if agent is not None else {}
-    if (
-        agent is None
-        or agent["hostname"] != delivery["pod_name"]
-        or agent["pod_uid"] != delivery["pod_uid"]
-        or metadata.get("dispatch_process_generation") != delivery["process_generation"]
-        or agent["current_job_id"] not in {None, job_id}
-    ):
-        return None
+    if not agent_departed:
+        agent = await conn.fetchrow(
+            "SELECT hostname,pod_uid,current_job_id,metadata FROM agents WHERE id=$1",
+            delivery["agent_id"],
+        )
+        metadata = _object(agent["metadata"]) if agent is not None else {}
+        if (
+            agent is None
+            or agent["hostname"] != delivery["pod_name"]
+            or agent["pod_uid"] != delivery["pod_uid"]
+            or metadata.get("dispatch_process_generation")
+            != delivery["process_generation"]
+            or agent["current_job_id"] not in {None, job_id}
+        ):
+            return None
     return {
         "receipt": dict(receipt),
         "delivery": dict(delivery),
         "access_rebound": not original_runtime,
+        "agent_departed": agent_departed,
     }
 
 
