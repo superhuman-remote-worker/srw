@@ -26,6 +26,7 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import BaseMessage
 
 from agent.core.context import ContextConfig, ContextManager
+from agent.core.image_budget import request_image_limits
 from agent.core.source_embeddings import SourceEmbeddings
 from agent.core.summarizer import load_summarizer_prompt
 from shared.permission_modes import DEFAULT_PERMISSION_MODE
@@ -3905,6 +3906,9 @@ class PersistentSession:
             # Native compaction where the family uses it (WP6); a model swap
             # rebuilds this from the new model's config.
             compaction=getattr(cfg.llm, "compaction", None),
+            # What the images of one request may add up to; a model swap
+            # brings the new model's limits.
+            **request_image_limits(cfg.llm),
         )
 
     def _setup_context_manager(self) -> None:

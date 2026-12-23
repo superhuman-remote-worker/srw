@@ -95,6 +95,11 @@ from agent.core.context_injection import (
     max_memories_per_entry,
     plan_context_entries,
 )
+from agent.core.image_budget import (
+    ImageRetry,
+    request_image_limits,
+    request_within_budget,
+)
 from agent.core.memory_summary import conversation_memory_summary
 from shared.runtime.core.context_entries import (
     entry_kind,
@@ -1719,9 +1724,10 @@ def create_execute_node(
         # The unfolded request: the archiver's chat delta reads it (§D 7c).
         prepared_history = list(prepared_messages)
         # Typed context entries in the history ride their carriers (D27).
-        prepared_messages = with_officer_memory(
+        full_request = with_officer_memory(
             fold_context_entries(prepared_messages), officer_notes
         )
+        prepared_messages = request_within_budget(context_mgr, full_request)
 
         # Todo reminders are injected post-LLM-response (see below) so they
         # persist in conversation history and survive context compaction.
@@ -1781,9 +1787,10 @@ def create_execute_node(
             appended_entries = list(planned.entries)
             prepared_messages.extend(appended_entries)
             prepared_history = list(prepared_messages)
-            prepared_messages = with_officer_memory(
+            full_request = with_officer_memory(
                 fold_context_entries(prepared_messages), officer_notes
             )
+            prepared_messages = request_within_budget(context_mgr, full_request)
             logger.debug(
                 f"[{job_id}] Re-planned context entries after safety compaction"
             )
@@ -1866,6 +1873,7 @@ def create_execute_node(
         import asyncio
 
         llm_timeout = phase_llm_config.timeout or 600.0
+        image_retry = ImageRetry(context_mgr)
 
         while True:
             try:
@@ -1900,6 +1908,17 @@ def create_execute_node(
                             attempt=attempt + 1,
                             wire_attempts=wire_attempts,
                         )
+                    # Refused over the size or number of its images, or the
+                    # connection dropped twice: the same request with fewer
+                    # images. A refusal goes out again at once; a dropped
+                    # connection takes the ladder's wait and attempt below.
+                    fewer_images = image_retry.after(invoke_error, prepared_messages)
+                    if fewer_images:
+                        prepared_messages = request_within_budget(
+                            context_mgr, full_request
+                        )
+                    if fewer_images == ImageRetry.REFUSED:
+                        continue
                     # A 413 "request too big" is deterministic: hand it to
                     # the emergency compaction below, not the retry ladder.
                     overflow = _as_context_overflow(invoke_error)
@@ -2643,9 +2662,10 @@ def create_execute_node(
                     appended_entries = list(planned.entries)
                     prepared_messages.extend(appended_entries)
                     prepared_history = list(prepared_messages)
-                    prepared_messages = with_officer_memory(
+                    full_request = with_officer_memory(
                         fold_context_entries(prepared_messages), officer_notes
                     )
+                    prepared_messages = request_within_budget(context_mgr, full_request)
 
                     # Merge remove markers
                     if emergency_remove_markers:
@@ -6425,6 +6445,8 @@ def build_phase_alternation_graph(
         image_tokens=config.limits.image_tokens,
         # Native compaction where the family uses it (WP6).
         compaction=config.llm.compaction,
+        # What the images of one request may add up to.
+        **request_image_limits(config.llm),
     )
     # One model for every phase (U1): the default token counter serves both
     # phases — ContextManager.set_current_phase falls back to it.

@@ -166,6 +166,18 @@
           "default": null,
           "description": "Override max output tokens (auto-detected if null)"
         },
+        "max_request_image_bytes": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "default": null,
+          "description": "What the images of one request may add up to, in bytes as sent (base64). Every request carries the images of the whole conversation; over this the oldest ones go out as a text marker, down to about half, and the newest image always stays. null = the model family's value (default 25000000), 0 = no limit."
+        },
+        "max_request_images": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "default": null,
+          "description": "How many images one request may carry; the oldest ones go out as a text marker. null = the model family's value (default no limit), 0 = no limit."
+        },
         "summarization": {
           "$ref": "#/$defs/llmPhaseOverride",
           "description": "LLM overrides for context summarization. Can use different model for compacting conversation history."

@@ -67,6 +67,11 @@ class ModelMeta:
     # settings.max_output_tokens before _resolve_max_output_tokens clamps to the
     # context backstop. See knowledge-base/knowledge/features/reasoning_aware_max_output_tokens.md §5.2.
     max_output_tokens: Optional[int] = None
+    # What the images of one request may add up to for this model (stored in
+    # models.params_json like the output cap; 0 = no limit), seeded into the
+    # dispatched ``llm`` block over the family's settings.
+    max_request_image_bytes: Optional[int] = None
+    max_request_images: Optional[int] = None
     reasoning_level: Optional[str] = None
     origin: str = "catalog"
     endpoint_id: Optional[str] = None
@@ -532,6 +537,22 @@ def _params_max_output_tokens(row: dict[str, Any]) -> Optional[int]:
     return ival if ival > 0 else None
 
 
+def _params_image_limit(row: dict[str, Any], key: str) -> Optional[int]:
+    """An image limit from a catalog row's ``params_json``; ``0`` = no limit.
+
+    None for a missing or malformed value (→ the family's value applies).
+    """
+    pj = row.get("params_json")
+    value = pj.get(key) if isinstance(pj, dict) else None
+    if isinstance(value, bool):
+        return None
+    try:
+        limit = int(value)
+    except (TypeError, ValueError):
+        return None
+    return limit if limit >= 0 else None
+
+
 def _catalog_row_to_meta(row: dict[str, Any]) -> ModelMeta:
     """Build a ModelMeta from a ``models`` catalog row joined to its transport.
 
@@ -570,6 +591,8 @@ def _catalog_row_to_meta(row: dict[str, Any]) -> ModelMeta:
                 routing.subscription_sources,
             ),
             max_output_tokens=_params_max_output_tokens(row),
+            max_request_image_bytes=_params_image_limit(row, "max_request_image_bytes"),
+            max_request_images=_params_image_limit(row, "max_request_images"),
             reasoning_level=row.get("reasoning_level"),
             origin="catalog",
             endpoint_id=str(row["endpoint_id"]) if row.get("endpoint_id") else None,
@@ -592,6 +615,8 @@ def _catalog_row_to_meta(row: dict[str, Any]) -> ModelMeta:
             provider, row.get("context_window"), row["model_id"]
         ),
         max_output_tokens=_params_max_output_tokens(row),
+        max_request_image_bytes=_params_image_limit(row, "max_request_image_bytes"),
+        max_request_images=_params_image_limit(row, "max_request_images"),
         reasoning_level=row.get("reasoning_level"),
         origin="catalog",
         capability=capability,

@@ -75,6 +75,18 @@ default:
     # multimodal families below override with a dimension-aware mode. Verified
     # formulas: knowledge-history/done/context_token_accounting.md §4 + appendix.
     image_tokens: { mode: flat, flat: 1600 }
+    # What the images of ONE request may add up to: bytes as sent (base64), and
+    # optionally their number. Every request carries the images of the whole
+    # conversation, so a job that looks at many pages would outgrow the server's
+    # limit for a request body long before its token window. Over the budget the
+    # oldest images go out as a text marker, down to about half of it; the
+    # newest image always stays, and the stored history is not touched
+    # (agent.core.image_budget). 0 = no limit; null = no limit on the number.
+    # A family names its own value where its provider takes less. A server of
+    # your own (vLLM `--limit-mm-per-prompt`, a proxy's body limit) belongs to
+    # the model's catalog row: `params_json` takes the same two keys.
+    max_request_image_bytes: 25000000
+    max_request_images: null
     # How a long context is compacted: the auxiliary fold by default. A family
     # sets `strategy: native` with a recipe to have the working model summarize
     # itself (compaction refactor WP6; agent.core.native_compaction). Routed to
@@ -792,6 +804,9 @@ gemini:
     # ~1120 at Gemini-3 HIGH). 2304 = biased-high (256 + Pan&Scan upside). NOT
     # Vertex (which crop-tiles ~7x higher) — log the endpoint if that changes.
     image_tokens: { mode: flat, flat: 2304 }
+    # Google takes 20 MB per request with inline images, text and system prompt
+    # included (https://ai.google.dev/gemini-api/docs/image-understanding).
+    max_request_image_bytes: 15000000
 
 # Gemini 4 (`gemini-4-argon` GA 2026-10-13, `-carbon` 11-10, `-hydrogen` 11-12,
 # `-neon` 11-18; OpenRouter `google/...`) and Gemini 3.8 Flash (GA 2026-09-02,
@@ -873,6 +888,7 @@ gemini-4-argon:
     # media resolution (measured 1,094 on all four Gemini 4 models) and 2,240
     # at ULTRA_HIGH, which SRW does not request.
     image_tokens: { mode: flat, flat: 2304 }
+    max_request_image_bytes: 15000000  # Google: 20 MB per request, text included
 
 gemini-4-carbon:
   reasoning: *gemini_next_reasoning
@@ -1081,6 +1097,9 @@ claude-haiku:
     parallel_tool_calls: true
     session_max_concurrent: 10
     model_max_context_tokens: 200000  # Haiku 4.5: 200K context
+    # Anthropic takes 100 images per request for a 200K model, 600 for the 1M ones
+    # (https://platform.claude.com/docs/en/build-with-claude/vision).
+    max_request_images: 100
     image_tokens: { mode: anthropic_patches, patch_px: 28, max_edge: 1568, max_tokens: 1568, flat: 1568 }
     pdf_render_dpi: 130  # legacy 1568px cap — see claude-sonnet note
 

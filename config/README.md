@@ -387,7 +387,7 @@ Each family block can have these sections:
 |---------|-------|
 | `prompts` | Prompt type → file in `config/prompts/`: `systemprompt`, `systemprompt_interactive`, `persona`, `summarization`, `memory_extraction`, `curation`, `knowledge_assembler`, `citation_verification` |
 | `instructions` | Template type → file in `config/templates/`: `instructions`, `strategic_todos_initial`, `strategic_todos_transition`, `strategic_todos_resume`, `live_tactical_todos`, `live_post_session_todos`, `workspace_template` |
-| `settings` | Inference parameters and model limits, e.g. `temperature`, `top_p`, `top_k`, `multimodal`, `parallel_tool_calls`, `model_max_context_tokens`, `max_output_tokens`, `image_tokens`, `structured_output_method`, `shell_mode`, `session_max_concurrent` |
+| `settings` | Inference parameters and model limits, e.g. `temperature`, `top_p`, `top_k`, `multimodal`, `parallel_tool_calls`, `model_max_context_tokens`, `max_output_tokens`, `image_tokens`, `max_request_image_bytes`, `max_request_images`, `structured_output_method`, `shell_mode`, `session_max_concurrent` |
 | `reasoning` | How the family's reasoning is controlled: `method`, `default`, `options` |
 | `guardrails` | `file:` a file in `config/guardrails/` with tool-call examples and nudges |
 
@@ -458,6 +458,20 @@ How each section resolves:
 
 Context limits are derived from the model's window; see
 [Context Management](#context-management).
+
+**Images in one request.** Every request carries the images of the whole
+conversation, and a model server refuses a request body over its limit, however
+few tokens it holds. `llm.max_request_image_bytes` is what the images of one
+request may add up to, in bytes as sent (base64): 25 MB unless the family says
+less, `0` = no limit. `llm.max_request_images` limits their number: no limit
+unless the family sets one. Over a limit the oldest images go out as a short
+text marker, down to about half of it; the newest image always stays, and so
+does the text sent with an image. The stored history keeps every image. When the
+server still refuses a request over its images, or drops the connection twice,
+the request goes out once more with fewer, and later requests stay below that
+size. For a server of your own (vLLM `--limit-mm-per-prompt`, a proxy's body
+limit), set the two keys on the model: in the `params` of its Helm values entry,
+which is `params_json` of its catalog row.
 
 When a deployment enables database overrides (`agent.configDbOverridesEnabled`
 in the Helm values, `CONFIG_DB_OVERRIDES_ENABLED` for the agent), entries an

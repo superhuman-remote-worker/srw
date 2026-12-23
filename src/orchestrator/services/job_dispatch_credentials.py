@@ -30,6 +30,7 @@ from typing import Any, Awaitable, Callable, Protocol
 
 from orchestrator.security.config_redaction import strip_in_flight_only_keys
 from orchestrator.services.dispatch_credentials import (
+    catalog_image_limits,
     clear_env_route,
     clear_section_route,
     endpoint_tls_pin_wire,
@@ -379,6 +380,8 @@ async def inject_dispatch_credentials(
     # settings-matrix re-run and overrides the family settings.max_output_tokens.
     if meta is not None and meta.max_output_tokens:
         llm_over.setdefault("max_output_tokens", meta.max_output_tokens)
+    for key, value in catalog_image_limits(meta).items():
+        llm_over.setdefault(key, value)
     # Route transport headers — same contract as the nested slots below
     # (`inject_model_credentials`), restated here because the top-level model
     # is credentialed by this branch rather than by that helper. Written on

@@ -43,7 +43,7 @@ import re
 import socket
 import time
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Dict, Optional, Tuple, TypeVar
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, TypeVar
 from urllib.parse import urlsplit
 
 from shared.tls_pinning import pin_failure_in
@@ -685,6 +685,118 @@ def _is_context_overflow(exc: BaseException) -> bool:
         return True
     err_obj = _api_error_object(exc)
     return err_obj is not None and _error_field(err_obj, "code") == "context_overflow"
+
+
+# A refusal over the images of a request, in the providers' words: "At most 8
+# image(s) may be provided in one prompt" (vLLM), "... many-image requests ..."
+# (Anthropic), "Too many images". The status is a 400, 413 or 422.
+_IMAGE_COUNT_REFUSAL = re.compile(
+    r"many[- ]image"
+    r"|(too many|at most|up to|maximum|more than|limit|exceed)[^.]{0,60}\bimages?\b"
+    r"|\bimages?\b[^.]{0,60}(at most|up to|maximum number|per (request|prompt))"
+)
+# The same over their size: "image exceeds 5 MB maximum", "Request payload size
+# exceeds the limit: 20971520 bytes", "request entity too large".
+_IMAGE_SIZE_REFUSAL = re.compile(
+    r"\bimages?\b[^.]{0,60}(too large|too big|exceed|size)"
+    r"|(request|payload|body|entity|content)[^.]{0,30}(too large|too big|size exceed"
+    r"|exceeds the (size )?limit)"
+)
+_STATED_IMAGE_LIMIT = re.compile(
+    r"(?:at most|up to|maximum(?: of)?|limit(?: of)?)\s+(\d{1,4})\s+images?\b"
+)
+_IMAGE_REFUSAL_STATUS = frozenset({400, 413, 422})
+# A request too long in tokens is refused with the same statuses and similar
+# words. It needs compaction, so it is never read as one of the two above.
+_TOKEN_REFUSAL = re.compile(
+    r"context[_ ](length|window|overflow)|model length|\btokens\b"
+)
+
+
+def _refusal_text(error: BaseException) -> Tuple[Optional[int], str]:
+    """``(status, lowercase text)`` of the provider's answer behind ``error``."""
+    status: Optional[int] = None
+    parts: List[str] = []
+    current: Optional[BaseException] = error
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        code = getattr(current, "status_code", None)
+        if status is None and isinstance(code, int):
+            status = code
+        err_obj = _api_error_object(current)
+        if err_obj is not None:
+            parts.append(_error_field(err_obj, "message"))
+        parts.append(str(current))
+        current = getattr(current, "__cause__", None)
+    text = " ".join(parts).lower()
+    if status is None:
+        stated = re.search(r"error code:\s*(\d{3})", text)
+        status = int(stated.group(1)) if stated else None
+    return status, text
+
+
+def refused_over_images(error: BaseException) -> Optional[str]:
+    """Why fewer images could make a refused request pass.
+
+    ``"count"``: the provider takes fewer images. ``"size"``: the request body
+    (or an image in it) is too large. ``None``: the refusal is about something
+    else; a request too long in *tokens* is one of those, it needs compaction.
+    """
+    status, text = _refusal_text(error)
+    if status not in _IMAGE_REFUSAL_STATUS or _TOKEN_REFUSAL.search(text):
+        return None
+    if _IMAGE_COUNT_REFUSAL.search(text) and not re.search(
+        r"\bimages?\b[^.]{0,60}(\d\s*(mb|mib|bytes)|too large)", text
+    ):
+        return "count"
+    if status == 413 or _IMAGE_SIZE_REFUSAL.search(text):
+        return "size"
+    return None
+
+
+def stated_image_limit(error: BaseException) -> Optional[int]:
+    """The number of images a refusal says it takes, if it says one."""
+    match = _STATED_IMAGE_LIMIT.search(_refusal_text(error)[1])
+    return max(1, int(match.group(1))) if match else None
+
+
+# Exception classes of httpx, httpcore and the SDKs for a connection that ended
+# without an answer. A timeout is not one: the server may still be working.
+_DROPPED_CONNECTION_CLASSES = frozenset(
+    {
+        "APIConnectionError",
+        "RemoteProtocolError",
+        "ReadError",
+        "WriteError",
+        "ConnectionResetError",
+        "BrokenPipeError",
+    }
+)
+
+
+def is_dropped_connection(error: Exception) -> bool:
+    """True if the server took the request and closed without an answer.
+
+    A gateway reports that as a 502. An endpoint that was never reached, a
+    failed certificate check and a timeout are no dropped connection.
+    """
+    if pin_failure_in(error) is not None or _unreachable_endpoint(error) is not None:
+        return False
+    current: Optional[BaseException] = error
+    seen: set[int] = set()
+    dropped = False
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        name = type(current).__name__
+        if "Timeout" in name:
+            return False
+        status = getattr(current, "status_code", None)
+        if isinstance(status, int):
+            return status == 502 or _is_stream_disconnect(str(current).lower())
+        dropped = dropped or name in _DROPPED_CONNECTION_CLASSES
+        current = getattr(current, "__cause__", None)
+    return dropped or _is_stream_disconnect(str(error).lower())
 
 
 def _classify_llm_error(error: Exception) -> str:

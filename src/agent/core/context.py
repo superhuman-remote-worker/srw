@@ -35,6 +35,7 @@ from langchain_core.messages import (
 )
 
 from shared.runtime.core.context_entries import is_context_entry, is_legacy_injection
+from agent.core.image_budget import ImageBudget, request_within_budget
 from agent.core.native_compaction import (
     DEFAULT_OUTPUT_RESERVE,
     STRATEGY_AUXILIARY,
@@ -51,11 +52,11 @@ from agent.core.native_compaction import (
     summary_from_reply,
 )
 from shared.runtime.core.image_tokens import (
+    DEFAULT_MAX_REQUEST_IMAGE_BYTES,
     content_to_summary_text,
     estimate_image_block_tokens,
     has_image_content,
     split_text_and_image_blocks,
-    split_text_and_images,
 )
 from shared.runtime.core.message_markers import (
     COMPACTION_SUMMARY_KEY,
@@ -1065,6 +1066,10 @@ class ContextConfig:
     # model summarizes itself where the caller allows it (WP6); None or
     # anything else = the auxiliary fold. See agent.core.native_compaction.
     compaction: Optional[Dict[str, Any]] = None
+    # What the images of one request may add up to (``llm.max_request_*``,
+    # agent.core.image_budget). 0 / None = no limit.
+    max_request_image_bytes: int = DEFAULT_MAX_REQUEST_IMAGE_BYTES
+    max_request_images: Optional[int] = None
 
 
 def _replayed_reasoning(msg: BaseMessage) -> str:
@@ -1387,6 +1392,9 @@ class ContextManager:
             )
         self.token_counter = self._default_counter
         self._state = ContextManagementState()
+        # Set by agent.core.image_budget.ImageRetry after a refused request;
+        # holds until the model or its limits change.
+        self.lowered_image_budget: Optional[ImageBudget] = None
         self._summarization_call_timeout = summarization_call_timeout
         # Optional async (event_name, params) callback for compaction
         # progress (knowledge-base/knowledge/features/context_summarization_rework.md). The
@@ -1480,6 +1488,15 @@ class ContextManager:
             timeout=timeout,
         )
 
+    @property
+    def image_budget(self) -> ImageBudget:
+        """What the images of one request may add up to: the configured budget,
+        or the lower one a refused request taught us."""
+        return self.lowered_image_budget or ImageBudget(
+            max_bytes=self.config.max_request_image_bytes,
+            max_images=self.config.max_request_images,
+        )
+
     def clear_last_request(self) -> None:
         """Forget the kept main request (the next compaction folds)."""
         self._last_request = None
@@ -1525,6 +1542,7 @@ class ContextManager:
         knowledge-history/done/session_model_switch_stale_context_manager_empty_response.md.
         """
         self.config = config
+        self.lowered_image_budget = None
         # A model switch compacts with the fold (WP6 decision 3): the kept
         # request was sent by the previous model's client.
         self._last_request = None
@@ -1793,13 +1811,14 @@ class ContextManager:
     def _shed_image_messages(
         self, messages: List[BaseMessage]
     ) -> Tuple[List[BaseMessage], int]:
-        """Replace every multimodal image ``HumanMessage`` with a text marker.
+        """Replace the images of every ``HumanMessage`` with a text marker.
 
         Shared by both compaction-time elision tiers (S3). Image re-deliveries
         (the synthetic "image content from tool call …" messages, or a user's
         own uploaded image) are lossless to shed — the model already processed
         the image — and carry no tool-call pairing contract, so this is
-        unconditionally safe. Returns a new list (same length, order, and ids
+        unconditionally safe. The message's text stays: with an upload it is
+        what the person wrote. Returns a new list (same length, order, and ids
         preserved) and the number of messages shed.
         """
         result = list(messages)
@@ -1808,14 +1827,15 @@ class ContextManager:
             if is_protected_message(msg):
                 continue
             if isinstance(msg, HumanMessage) and has_image_content(msg.content):
-                tokens = self.token_counter([msg])
-                _text, n_images = split_text_and_images(msg.content)
+                text, images = split_text_and_image_blocks(msg.content)
+                tokens = self.token_counter([HumanMessage(content=images)])
+                marker = (
+                    f"[image content elided by compaction: {len(images)} image(s), "
+                    f"~{tokens:,} tokens. The model already processed it; "
+                    f"re-read the source if the visual is needed again.]"
+                )
                 replacement = HumanMessage(
-                    content=(
-                        f"[image content elided by compaction: {n_images} image(s), "
-                        f"~{tokens:,} tokens. The model already processed it; "
-                        f"re-read the source if the visual is needed again.]"
-                    )
+                    content=f"{marker}\n{text}" if text else marker
                 )
                 if getattr(msg, "id", None):
                     replacement.id = msg.id
@@ -2119,6 +2139,7 @@ class ContextManager:
             scrub_history_tool_call_arguments(list(added or [])),
             instruction_with_focus(instruction, focus),
         )
+        fork = request_within_budget(self, fork)
         tokens = fork_input_tokens(last, fork[len(last.messages) :], self.token_counter)
         reserve = output_cap(last.llm) or DEFAULT_OUTPUT_RESERVE
         window = max(self.config.model_max_context_tokens, 1)

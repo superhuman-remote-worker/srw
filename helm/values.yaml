@@ -4525,7 +4525,9 @@ llm:
     #
     # Each model may carry a free-form `params:` mapping that lands in the
     # catalog row's params_json — inference parameters, a `pricing_id` for
-    # self-hosted models, anything Settings → Models would let you type.
+    # self-hosted models, `max_request_images` / `max_request_image_bytes` for
+    # a server that takes fewer images per request (config/README.md), anything
+    # Settings → Models would let you type.
     #
     # `capability` on each model is optional and defaults to `chat`. Set it
     # to `embedding`, `rerank`, `vision`, `auxiliary`, or `whisper` to route

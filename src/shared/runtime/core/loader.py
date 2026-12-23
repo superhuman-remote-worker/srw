@@ -560,14 +560,16 @@ INHERIT_MODEL = "inherit"
 #: Marker on a materialised roster entry whose model came from the parent.
 ROSTER_INHERIT_MARKER = "_inherit_llm"
 #: The parent ``llm`` keys an inheriting entry copies: model identity plus the
-#: transport that reaches it (a per-model context window pinned by an admin
-#: travels with the model too — the family default would be the wrong window).
+#: transport that reaches it (a per-model context window or image limit pinned
+#: by an admin travels with the model too — the family default would be wrong).
 LLM_INHERITED_KEYS = (
     "model",
     "provider",
     "base_url",
     "api_key",
     "model_max_context_tokens",
+    "max_request_image_bytes",
+    "max_request_images",
     "served_model",
     "tls_pinned_cert",
 )
@@ -2229,6 +2231,16 @@ class LLMConfig:
     # See agent.core.native_compaction.
     compaction: Optional[Dict[str, Any]] = None
 
+    # What the images of ONE request may add up to: their bytes as sent
+    # (base64), and optionally their number. Every request carries the images
+    # of the whole conversation, and a server refuses a body over its limit;
+    # over the budget the oldest images go out as a text marker
+    # (agent.core.image_budget). Bytes: None = the default (25 MB), 0 = no
+    # limit. Number: None or 0 = no limit. From the family matrix, or a catalog
+    # row's params_json; an expert's or a job's ``llm`` value wins.
+    max_request_image_bytes: Optional[int] = None
+    max_request_images: Optional[int] = None
+
     # The one phase override that survived U1 (context compaction).
     summarization: Optional[PhaseLLMOverride] = None
 
@@ -2338,6 +2350,8 @@ class LLMConfig:
             tls_pinned_cert=tls_pinned_cert,
             replay_reasoning_content=self.replay_reasoning_content,
             compaction=self.compaction,
+            max_request_image_bytes=self.max_request_image_bytes,
+            max_request_images=self.max_request_images,
             # Phase overrides not inherited to resolved config
             summarization=None,
         )
@@ -3235,6 +3249,8 @@ def _parse_llm_config(llm_data: Dict[str, Any]) -> LLMConfig:
         tls_pinned_cert=llm_data.get("tls_pinned_cert"),
         replay_reasoning_content=llm_data.get("replay_reasoning_content"),
         compaction=llm_data.get("compaction"),
+        max_request_image_bytes=llm_data.get("max_request_image_bytes"),
+        max_request_images=llm_data.get("max_request_images"),
         summarization=_parse_phase_override(llm_data.get("summarization")),
     )
 

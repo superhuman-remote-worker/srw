@@ -359,7 +359,17 @@ def _model_limits(meta: Any) -> dict[str, int]:
         limits["model_max_context_tokens"] = meta.context_window
     if meta and meta.max_output_tokens:
         limits["max_output_tokens"] = meta.max_output_tokens
+    limits.update(catalog_image_limits(meta))
     return limits
+
+
+def catalog_image_limits(meta: Any) -> dict[str, int]:
+    """What a catalog row lets the images of one request add up to (0 = no limit)."""
+    return {
+        key: value
+        for key in ("max_request_image_bytes", "max_request_images")
+        if isinstance(value := getattr(meta, key, None), int)
+    }
 
 
 async def catalog_model_limits(
@@ -475,6 +485,9 @@ async def inject_model_credentials(
     # where output truncation bites); overrides the family value, ctx-clamped.
     if capability == "chat" and meta is not None and meta.max_output_tokens:
         section.setdefault("max_output_tokens", meta.max_output_tokens)
+    if capability == "chat":
+        for key, value in catalog_image_limits(meta).items():
+            section.setdefault(key, value)
 
     # Inject the agent-side factory name so the section always routes to the
     # correct LLM factory — e.g. an OpenRouter row → _create_openrouter_llm
