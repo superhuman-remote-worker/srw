@@ -60,6 +60,9 @@ from orchestrator.database.container_startup_stage import (
     scheduled_stage_deadlines,
 )
 from orchestrator.database.session_creation_candidates import SessionCreationCandidate
+from orchestrator.database.session_end_snapshot_hold import (
+    session_end_snapshot_generation,
+)
 from orchestrator.services.container_startup_config import (
     startup_stage_activation_enabled,
 )
@@ -1243,6 +1246,8 @@ class ContainerProvisioner:
         )
         # Where the clean-up's next look at the held Session Ends starts.
         self._held_session_end_page: int = 0
+        # Stopped Pods that wait for an answer of the snapshot store: named once.
+        self._stopped_pods_without_an_answer: set[str] = set()
         # rclone-backed cloud workspaces are the default container path. They
         # need FUSE inside the workspace pod because the agent shell runs there.
         self._fuse_enabled: bool = _env_flag("WORKSPACE_FUSE_ENABLED", True)
@@ -10086,7 +10091,9 @@ class ContainerProvisioner:
         read leaves the intent for a later pass. A Session's hold ends with
         its Pod: a stopped one has nothing left to save. An End at work may
         have read the home folder before that and still has to record the
-        archive, so its hold lasts as long as it does.
+        archive, so its hold lasts as long as it does. One that was cut off
+        there left the archive in the store: the hold lasts until the store
+        says that there is none.
         """
 
         is_held = getattr(
@@ -10122,6 +10129,7 @@ class ContainerProvisioner:
             and owner.kind == "session"
             and await self._workspace_pod_has_stopped(owner, runtime)
             and await self._no_end_is_at_work(owner)
+            and await self._no_snapshot_waits_in_the_store(owner, str(runtime))
         ):
             logger.info(
                 "Workspace cleanup of session %s (runtime %s, generation %s) goes "
@@ -10175,6 +10183,38 @@ class ContainerProvisioner:
                 exc_info=True,
             )
             return False
+
+    async def _no_snapshot_waits_in_the_store(
+        self, owner: WorkspaceOwner, runtime: str
+    ) -> bool:
+        """Whether the End of a Session whose Pod has stopped left no snapshot
+        in the store: once the Pod is settled, nothing can record it. True
+        without a store; False while the store gives no answer."""
+
+        try:
+            generation = session_end_snapshot_generation(
+                owner.id, thread_metadata_object(await self._db.get_thread(owner.id))
+            )
+            stored = (
+                generation is not None
+                and self._snapshot_service is not None
+                and await self._snapshot_service.terminal_snapshot_is_stored(
+                    owner.id, entity_type="threads", terminal_generation=generation
+                )
+            )
+        except Exception as exc:
+            if runtime not in self._stopped_pods_without_an_answer:
+                self._stopped_pods_without_an_answer.add(runtime)
+                logger.warning(
+                    "The stopped workspace Pod of session %s stays, and can hold "
+                    "up a drain of its node: whether the snapshot of its home "
+                    "folder is in the store could not be asked (%s)",
+                    owner.id,
+                    type(exc).__name__,
+                )
+            return False
+        self._stopped_pods_without_an_answer.discard(runtime)
+        return not stored
 
     async def _reconcile_workspace_cleanup_intent_guarded(
         self,

@@ -22,12 +22,14 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
+from botocore.exceptions import ClientError
 
 from orchestrator.database.session_end_snapshot_hold import (
     session_end_cleanup_hold_sql,
 )
 from orchestrator.services import account_retirement
 from orchestrator.services import stale_agent_detector as detector
+from orchestrator.services.snapshot_service import SnapshotService
 from orchestrator.services.thread_retirement import (
     ThreadRetirementOperations,
     end_thread_flow,
@@ -46,15 +48,43 @@ NO_SNAPSHOT = "Required emptyDir snapshot was not durably captured"
 NOT_LOOKED_UP = "Required emptyDir snapshot could not be looked up in the store"
 NOTHING_DONE = {"settled": 0, "superseded": 0, "retryable": 0}
 DONE = {"settled": 1, "superseded": 0, "retryable": 0}
+LEFT_FOR_LATER = {"settled": 0, "superseded": 0, "retryable": 1}
 
 
 async def clean_up(case):
     return await case.provisioner.reconcile_pending_workspace_cleanup_intents()
 
 
+class Store:
+    """The S3 client that the clean-up's one question goes to."""
+
+    def __init__(self):
+        self.keys = set()
+        self.error = None
+        self.asked = []
+
+    def head_object(self, *, Bucket, Key):
+        self.asked.append(Key)
+        if self.error is not None:
+            raise self.error
+        if Key not in self.keys:
+            raise ClientError({"Error": {"Code": "404"}}, "HeadObject")
+        return {}
+
+
 def with_the_store_of_its_pod(case):
-    """End looks where the Pod's snapshot is stored, as in production."""
+    """End looks where the Pod's snapshot is stored, as in production; the
+    clean-up asks that store too."""
     case.dependencies = replace(case.dependencies, snapshot_service=case.snapshots)
+    case.store = Store()
+    case.service = SnapshotService()
+    case.service._available = True
+    case.service._store_settings = {"endpoint": "http://store"}
+    case.service._bucket = "snapshots"
+    case.service._s3_check = case.store
+    case.snapshots.terminal_snapshot_is_stored = (
+        case.service.terminal_snapshot_is_stored
+    )
 
 
 async def end_without_a_snapshot(database, actor, monkeypatch):
@@ -78,6 +108,7 @@ async def end_that_stops_before_the_release(
     """An End (a Delete: ``permanent``) that died after it stopped the
     Session's processes and before it touched the Pod."""
     case = await sessions.idle_session(database, actor, monkeypatch, pvc_enabled=volume)
+    with_the_store_of_its_pod(case)
 
     async def died(*args, **kwargs):
         raise asyncio.CancelledError()

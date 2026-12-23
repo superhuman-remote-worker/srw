@@ -2314,6 +2314,30 @@ class SnapshotService:
             logger.warning("Snapshot manifest is malformed for %s", job_id)
             return None
 
+    async def terminal_snapshot_is_stored(
+        self, owner_id: str, *, entity_type: str, terminal_generation: str
+    ) -> bool:
+        """Whether the store has the manifest of exactly this terminal snapshot,
+        the last object of its history pair. One small request on the
+        store-check client, no proof that the archive is good. A store that is
+        not configured has none; one that gives no answer raises."""
+        if self.needs_reprobe:
+            raise SnapshotStoreUnreachable("the store has not answered its probe")
+        if not self._available:
+            return False
+        name = _terminal_generation_name(terminal_generation)
+        try:
+            await _joined_blocking_call(
+                self._check_client().head_object,
+                Bucket=self._bucket,
+                Key=f"{entity_type}/{owner_id}/history/{name}/manifest.json",
+            )
+        except ClientError as exc:
+            if _snapshot_object_missing(exc):
+                return False
+            raise
+        return True
+
     async def reconcile_terminal_snapshot_generation(
         self,
         job_id: str,

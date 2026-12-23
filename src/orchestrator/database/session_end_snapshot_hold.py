@@ -29,7 +29,11 @@ only blocks its node's drain. The clean-up therefore asks the cluster about
 the held intents (``list_session_end_held_workspace_cleanup_intents``), a page
 at each pass. A Pod it cannot read, or that is not there, stays held. So does
 one whose End is at work right now (it owns the Session's workspace lock): it
-may have read the home folder already and only has to record it.
+may have read the home folder already and only has to record it. An End that was
+cut off there left its archive in the store, where the next one finds it. The
+clean-up therefore asks the store for exactly that archive
+(:func:`session_end_snapshot_generation`), and a stopped Pod stays while it is
+there, or while the store does not answer.
 
 The clean-up's list leaves a held intent out, and its guarded reconcile reads
 the same predicate, and the Pod, again under the mutation guard. End, Delete
@@ -41,6 +45,9 @@ Standard library only, as its twin for jobs.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
+from typing import Any
+from uuid import UUID, uuid5
 
 _SQL_ALIAS = re.compile(r"^[a-z_][a-z0-9_]*$")
 _SESSION = "ending_session"
@@ -91,4 +98,29 @@ def session_end_cleanup_hold_sql(alias: str) -> str:
         f"OR NOT COALESCE({marker},remote_retired}}' = 'true'::jsonb, FALSE) "
         f"OR (NOT {intent}.snapshot_restore_required "
         f"AND {session_end_needs_snapshot_sql(_SESSION)}))))"
+    )
+
+
+def session_end_snapshot_generation(
+    thread_id: str, metadata: Mapping[str, Any]
+) -> str | None:
+    """The name under which the pending End of this Session stores its snapshot,
+    as that End computes it. None if it needs none (the End is permanent, the
+    home folder is on a volume) or has nothing to name one with."""
+
+    marker = metadata.get("_stateless_claim_retirement")
+    binding = metadata.get("_workspace_binding")
+    if not isinstance(marker, Mapping) or marker.get("permanent") is True:
+        return None
+    if isinstance(binding, Mapping) and str(binding.get("backing_id")).startswith(
+        "k8s-pvc:"
+    ):
+        return None
+    token, runtime = marker.get("terminal_token"), marker.get("runtime_incarnation")
+    if type(token) is not int or token <= 0 or not isinstance(runtime, str):
+        return None
+    return str(
+        uuid5(
+            UUID(thread_id), f"srw:session-end-terminal-snapshot:v1:{token}:{runtime}"
+        )
     )
