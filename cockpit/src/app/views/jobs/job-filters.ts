@@ -37,7 +37,6 @@ export interface JobListFilters {
 /** Lifecycle statuses plus server-owned terminal presentation outcomes. */
 export const KNOWN_JOB_STATUSES: readonly string[] = Object.freeze([
   'created',
-  'pending',
   'processing',
   'completed',
   'failed',
@@ -46,6 +45,7 @@ export const KNOWN_JOB_STATUSES: readonly string[] = Object.freeze([
   'paused',
   'reviewing',
   'waiting',
+  'waiting_for_reply',
   'blocked_undelivered',
 ]);
 

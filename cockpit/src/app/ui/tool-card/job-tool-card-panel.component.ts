@@ -232,9 +232,7 @@ export class JobToolCardPanelComponent {
      * `jobs.status.*` already exists in both locales and is what the Jobs page
      * shows; this card was rendering the raw database enum, underscore and all,
      * for the same row. Falls back to the raw value when a status has no
-     * translation — `waiting_for_reply` is in the DB CHECK constraint but not in
-     * the locale files, so that gap is real and shows up as `waiting_for_reply`
-     * rather than as a bare i18n key.
+     * translation, rather than to a bare i18n key.
      */
     protected readonly statusKey = computed(() => jobStatusLabelKey(this.effectiveStatus()));
     protected readonly rawStatus = computed(() => this.effectiveStatus());

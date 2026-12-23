@@ -817,13 +817,12 @@ class CompletionDecisionBlocked(RuntimeError):
         }
 
 
-#: Every lifecycle status a job row may carry. Mirrors the cockpit's
-#: ``JobStatus`` union; the jobs list validates ``?status=`` against it and
+#: Every lifecycle status a job row may carry: the values of the jobs table's
+#: ``valid_status`` constraint. Mirrors the cockpit's ``JobStatus`` union; the jobs list validates ``?status=`` against it and
 #: 422s on anything else, because silently returning zero rows for a typo
 #: produces bug reports that read as data loss.
 KNOWN_JOB_STATUSES: tuple[str, ...] = (
     "created",
-    "pending",
     "processing",
     "completed",
     "failed",
@@ -832,6 +831,7 @@ KNOWN_JOB_STATUSES: tuple[str, ...] = (
     "paused",
     "reviewing",
     "waiting",
+    "waiting_for_reply",
 )
 JOB_STATUS_FILTER_VALUES: tuple[str, ...] = (
     *KNOWN_JOB_STATUSES,

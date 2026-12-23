@@ -149,8 +149,8 @@ describe('JobToolCardPanelComponent — resume with feedback', () => {
     });
 
     it('falls back to the raw status rather than printing a bare i18n key', async () => {
-        // waiting_for_reply is in the jobs.status CHECK constraint; a status with
-        // no translation must degrade to something a human can still act on.
+        // A status with no translation must degrade to something a human can
+        // still act on.
         await render('some_new_status');
         expect(root().querySelector('app-badge')?.textContent?.trim()).toBe('some_new_status');
     });

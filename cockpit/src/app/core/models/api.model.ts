@@ -2630,7 +2630,7 @@ export interface Agent {
 /**
  * Job status types.
  */
-export type JobStatus = 'created' | 'pending' | 'processing' | 'completed' | 'failed' | 'cancelled' | 'blocked_undelivered' | 'pending_review' | 'paused' | 'reviewing' | 'waiting';
+export type JobStatus = 'created' | 'processing' | 'completed' | 'failed' | 'cancelled' | 'blocked_undelivered' | 'pending_review' | 'paused' | 'reviewing' | 'waiting' | 'waiting_for_reply';
 
 /** Live, normalized state of the pull request persisted against a job. */
 export interface PullRequestStatus {
@@ -3376,7 +3376,6 @@ export interface JobStatistics {
    */
   total_jobs: number;
   created: number;
-  pending: number;
   processing: number;
   completed: number;
   failed: number;
@@ -3386,6 +3385,7 @@ export interface JobStatistics {
   paused: number;
   reviewing: number;
   waiting: number;
+  waiting_for_reply: number;
   /** Raw server counts, including any status outside the known vocabulary. */
   by_status: Record<string, number>;
 }
