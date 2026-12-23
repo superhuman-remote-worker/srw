@@ -1944,7 +1944,14 @@ class SnapshotService:
                 verify_stderr_task = asyncio.create_task(
                     _read_stream_tail(verify_process.stderr)
                 )
-                await asyncio.wait_for(verify_process.wait(), timeout=120)
+                # What the reading left of the limit; a short limit was never
+                # one for the check.
+                await asyncio.wait_for(
+                    verify_process.wait(),
+                    timeout=max(
+                        120.0, capture_deadline - asyncio.get_running_loop().time()
+                    ),
+                )
                 verify_stderr = await verify_stderr_task
                 if verify_process.returncode != 0:
                     raise RuntimeError(

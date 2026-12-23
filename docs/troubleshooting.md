@@ -766,11 +766,23 @@ down it therefore answers 503 although the pod is gone; the orchestrator
 finishes it when the store answers again.
 
 A pod that has stopped (an eviction, a node drain) has lost its home folder at
-once, so it is not kept. If the pod is gone or has stopped and there is no
-snapshot, the files are lost: End and Resume answer `Required emptyDir snapshot
-was not durably captured`, and the orchestrator warns once `The files of thread
-… are lost`. In v0.6.1 and earlier the clean-up itself could remove the pod
-before the snapshot was taken. Such a session can only be deleted.
+once, so it is not kept, except while an End is still at work: that End may
+have read the home folder already. If End was cut off after it stored the
+snapshot, the next End finds it in the store and records it.
+
+If the pod is gone or has stopped and no snapshot is recorded or found, End and
+Resume answer `Required emptyDir snapshot was not durably captured`, and the
+orchestrator warns once `The workspace of thread … is gone and no snapshot of
+its home folder is recorded`. Such a session cannot be resumed. In v0.6.1 and
+earlier the clean-up itself could remove the pod before the snapshot was
+recorded, so look before you delete the session: a complete archive may be in
+the bucket of the snapshot store under `threads/<session>/history/`, as
+`env.tar.zst` with a `manifest.json` beside it. Copy it if somebody needs the
+files. **Deleting the session removes it.**
+
+If End answers `Required emptyDir snapshot could not be looked up in the store`,
+nothing is known about the files yet. Check that the store answers; the
+orchestrator asks again on its own.
 
 ## A Job shows "Workspace start needs attention"
 

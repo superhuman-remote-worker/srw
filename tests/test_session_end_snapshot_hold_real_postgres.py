@@ -15,6 +15,7 @@ against the real schema.
 import asyncio
 import json
 import logging
+from dataclasses import replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -42,6 +43,7 @@ database = end_resume.database
 postgres_url = end_resume.postgres_url
 
 NO_SNAPSHOT = "Required emptyDir snapshot was not durably captured"
+NOT_LOOKED_UP = "Required emptyDir snapshot could not be looked up in the store"
 NOTHING_DONE = {"settled": 0, "superseded": 0, "retryable": 0}
 DONE = {"settled": 1, "superseded": 0, "retryable": 0}
 
@@ -50,10 +52,16 @@ async def clean_up(case):
     return await case.provisioner.reconcile_pending_workspace_cleanup_intents()
 
 
+def with_the_store_of_its_pod(case):
+    """End looks where the Pod's snapshot is stored, as in production."""
+    case.dependencies = replace(case.dependencies, snapshot_service=case.snapshots)
+
+
 async def end_without_a_snapshot(database, actor, monkeypatch):
     """A Session without a volume whose End stopped its processes and then
     could not read its home folder; the Pod is still there."""
     case = await sessions.idle_session(database, actor, monkeypatch)
+    with_the_store_of_its_pod(case)
     case.snapshots.capture_vm_snapshot = AsyncMock(return_value=False)
     await sessions.end_refused(database, case)
     assert case.snapshots.capture_vm_snapshot.await_count == 1

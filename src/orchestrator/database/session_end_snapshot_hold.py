@@ -27,7 +27,9 @@ The hold ends with its Pod, which is not in the database: once the cluster
 reports this exact Pod as stopped, its emptyDir is gone and keeping the object
 only blocks its node's drain. The clean-up therefore asks the cluster about
 the held intents (``list_session_end_held_workspace_cleanup_intents``), a page
-at each pass. A Pod it cannot read, or that is not there, stays held.
+at each pass. A Pod it cannot read, or that is not there, stays held. So does
+one whose End is at work right now (it owns the Session's workspace lock): it
+may have read the home folder already and only has to record it.
 
 The clean-up's list leaves a held intent out, and its guarded reconcile reads
 the same predicate, and the Pod, again under the mutation guard. End, Delete

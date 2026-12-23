@@ -618,11 +618,11 @@ class _StatelessEndSnapshots:
         logger.warning(
             (
                 "The End of thread %s still has no snapshot of its home folder; "
-                "its workspace is kept until it has one or the Session is "
-                "deleted. Next attempt in %ds"
+                "its workspace, if it still runs, is kept until it has one or the "
+                "Session is deleted. Next attempt in %ds"
                 if candidate.get("needs_snapshot") is True
-                else "The End of thread %s is not finished; its workspace is kept "
-                "until it is. Next attempt in %ds"
+                else "The End of thread %s is not finished; its workspace, if it "
+                "still runs, is kept until it is. Next attempt in %ds"
             ),
             key[0],
             int(_back_off(key)),
@@ -631,9 +631,14 @@ class _StatelessEndSnapshots:
     def _files_are_lost(self, key: tuple[str, str]) -> None:
         _stateless_ends_without_files.add(key)
         _offline_retirement_backoff.pop(key, None)
+        # Not "lost": a clean-up before this one may have settled the workspace
+        # of an End whose archive was complete.
         logger.warning(
-            "The files of thread %s are lost: its workspace is gone, and there is "
-            "no snapshot of its home folder. The Session can only be deleted",
+            "The workspace of thread %s is gone and no snapshot of its home folder "
+            "is recorded. An archive that was stored and not recorded may be in "
+            "the snapshot store under threads/%s/history/; deleting the Session "
+            "removes it",
+            key[0],
             key[0],
         )
 
