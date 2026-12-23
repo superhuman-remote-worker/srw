@@ -4864,7 +4864,7 @@
       "next": "Nächsten Job prüfen",
       "note": "„Genehmigen“ schließt den Job ab. „Änderungen anfordern“ schickt ihn an den Agenten zurück.",
       "noteStop": "Der Job wartet, bis Sie entscheiden.",
-      "noteEnded": "Der Job wurde angehalten. Der Agent kann dort weitermachen, wo er aufgehört hat."
+      "noteEnded": "Der Job läuft nicht mehr. Mit „Fortsetzen“ startet der Agent erneut."
     }
   },
   "jobDiffReview": {

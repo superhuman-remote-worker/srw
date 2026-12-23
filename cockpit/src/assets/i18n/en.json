@@ -4864,7 +4864,7 @@
       "next": "Review the next one",
       "note": "Approving completes the job. Requesting changes sends it back to the agent.",
       "noteStop": "The job waits until you decide.",
-      "noteEnded": "The job has stopped. The agent can go on where it left off."
+      "noteEnded": "The job has stopped. Continuing starts the agent again."
     }
   },
   "jobDiffReview": {
