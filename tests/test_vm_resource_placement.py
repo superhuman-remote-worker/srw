@@ -34,7 +34,7 @@ def node():
     }
 
 
-def test_six_field_node_allocatable_requires_real_ephemeral_and_devices():
+def test_six_field_node_allocatable_preserves_advertised_resources():
     raw = node()
     raw["status"]["allocatable"].update(
         {
@@ -51,7 +51,48 @@ def test_six_field_node_allocatable_requires_real_ephemeral_and_devices():
         "tun_devices": 8,
         "vhost_net_devices": 8,
     }
-    del raw["status"]["allocatable"]["devices.kubevirt.io/tun"]
+
+
+@pytest.mark.parametrize("device", ["kvm", "tun", "vhost-net"])
+def test_missing_extended_device_is_zero_capacity(device):
+    raw = node()
+    raw["status"]["allocatable"].update(
+        {
+            "ephemeral-storage": "100G",
+            "devices.kubevirt.io/kvm": "8",
+            "devices.kubevirt.io/tun": "8",
+            "devices.kubevirt.io/vhost-net": "8",
+        }
+    )
+    del raw["status"]["allocatable"]["devices.kubevirt.io/" + device]
+    result = node_allocatable(raw, six=True).to_six_dict()
+    assert result[device.replace("-", "_") + "_devices"] == 0
+    assert result["cpu_millicores"] == 8000
+    assert result["ephemeral_storage_bytes"] == 100000000000
+
+
+@pytest.mark.parametrize("resource", ["cpu", "memory", "ephemeral-storage"])
+def test_missing_base_allocatable_still_refuses_inventory(resource):
+    raw = node()
+    raw["status"]["allocatable"]["ephemeral-storage"] = "100G"
+    del raw["status"]["allocatable"][resource]
+    with pytest.raises(ResourceAdmissionError):
+        node_allocatable(raw, six=True)
+
+
+@pytest.mark.parametrize("device", ["kvm", "tun", "vhost-net"])
+@pytest.mark.parametrize("value", [None, "", "broken", "0.5", "-1", True])
+def test_present_invalid_device_is_not_treated_as_absent(device, value):
+    raw = node()
+    raw["status"]["allocatable"].update(
+        {
+            "ephemeral-storage": "100G",
+            "devices.kubevirt.io/kvm": "8",
+            "devices.kubevirt.io/tun": "8",
+            "devices.kubevirt.io/vhost-net": "8",
+        }
+    )
+    raw["status"]["allocatable"]["devices.kubevirt.io/" + device] = value
     with pytest.raises(ResourceAdmissionError):
         node_allocatable(raw, six=True)
 

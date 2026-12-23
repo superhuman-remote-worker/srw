@@ -176,7 +176,14 @@ budget rows and durable holds are distinct from physical node remaining
 capacity; none alone establishes that a particular VM fits.
 
 Resource vectors contain CPU millicores, memory bytes, ephemeral-storage bytes,
-and KVM, TUN and vhost-net device counts. Node totals distinguish allocatable
+and KVM, TUN and vhost-net device counts. Nodes without a virtualization device
+plugin remain in the inventory with zero capacity for each absent device.
+Their other workloads still count against node capacity. Missing CPU, memory or
+ephemeral-storage values and explicitly invalid device quantities keep the
+inventory unavailable. A VM cannot use a node without its required devices;
+the final creation check also refuses devices lost after admission.
+
+Node totals distinguish allocatable
 resources, headroom, scheduled external demand, unbound reservations, bound
 reservations awaiting Ready (`bound_reserved`), active and warm VMs, teardown
 holds, remaining resources and shortfalls. A bound reservation retains its
