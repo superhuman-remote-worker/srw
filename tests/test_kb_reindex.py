@@ -693,6 +693,80 @@ class TestIndexSingleNote:
 # =============================================================================
 
 
+class TestDerivedNoteType:
+    """An attached vault sorts its notes by tag and folder, not by `type:`."""
+
+    @pytest.mark.parametrize(
+        "path,fm,expected",
+        [
+            # An explicit valid type always wins.
+            ("issues/a.md", {"type": "learning", "tags": ["feature"]}, "learning"),
+            ("issues/a.md", {"type": "Decision"}, "decision"),
+            # None or an unknown one: the first telling tag.
+            ("features/a.md", {"tags": ["ui", "issue", "feature"]}, "issue"),
+            ("a.md", {"type": "source-handoff", "tags": "#plans"}, "plan"),
+            # Then the folder, nearest first.
+            ("knowledge/issues/a.md", None, "issue"),
+            ("knowledge/features/tags/a.md", {"tags": ["ui"]}, "feature"),
+            ("superpowers/plans/a.md", None, "plan"),
+            ("decisions/a.md", None, "decision"),
+            ("research/mail/a.md", None, "report"),
+            ("research/mail/sources/a.md", None, "source"),
+            # The file name is no folder, and nothing guesses these types.
+            ("issues.md", None, "learning"),
+            ("charter/a.md", {"tags": ["charter", "state", "code"]}, "learning"),
+            ("notes/a.md", None, "learning"),
+        ],
+    )
+    def test_type(self, path, fm, expected):
+        assert note_fields(path, fm, "# T", derive_type=True)["note_type"] == expected
+
+    @pytest.mark.parametrize("path", ["knowledge/issues/a.md", "knowledge/plans/a.md"])
+    def test_a_projects_own_vault_is_never_guessed(self, path):
+        """There an `issue` is a backlog ticket and a `plan` can expire."""
+        fields = note_fields(path, {"tags": ["issue"]}, "# T")
+        assert fields["note_type"] == "learning"
+
+    @pytest.mark.asyncio
+    async def test_turning_it_on_reads_the_indexed_notes_once_more(self):
+        """The files did not change, so the diff alone would keep the old type."""
+        tree = [{"path": "knowledge/issues/a.md", "type": "blob", "sha": "s1"}]
+        gitea, store, svc = _make_deps(
+            head="headsha",
+            watermark=KbWatermark(
+                kb_id=uuid.uuid4(),
+                indexed_commit="headsha",
+                pipeline_version=CURRENT_VERSION,
+            ),
+            tree=tree,
+            indexed={"knowledge/issues/a.md": "s1"},
+            contents={"knowledge/issues/a.md": "# A\n\nBody\n"},
+        )
+
+        async def run(**kw):
+            return await reindex_kb(
+                gitea_client=gitea,
+                store=store,
+                embedding_service=svc,
+                kb_id=uuid.uuid4(),
+                repo_name="r",
+                **kw,
+            )
+
+        assert (await run())["status"] == "up-to-date"
+        store.upsert_kb_note.assert_not_awaited()
+
+        result = await run(derive_types=True)
+        assert result["upserted"] == 1
+        assert store.upsert_kb_note.await_args.kwargs["note_type"] == "issue"
+        # And only once: the new stamp is what the next run compares with.
+        stamped = store.upsert_watermark.await_args.kwargs["pipeline_version"]
+        store.get_watermark.return_value = KbWatermark(
+            kb_id=uuid.uuid4(), indexed_commit="headsha", pipeline_version=stamped
+        )
+        assert (await run(derive_types=True))["status"] == "up-to-date"
+
+
 class TestNoteFieldsCreatedAt:
     def test_frontmatter_created_maps_to_created_at(self):
         """The realistic path: _render_note_md writes `created:` unquoted, so
@@ -2416,6 +2490,8 @@ class TestKbSweepTick:
         assert kwargs["kb_id"] == self.p1
         assert kwargs["repo_name"] == "project-1-jobs"
         assert kwargs["branch"] == "main"
+        # A project's own notes are never typed by a guess (TestDerivedNoteType).
+        assert not kwargs.get("derive_types")
         # the work list enumerates KB-capable projects; it must not re-apply
         # the precedence rule (that lives in resolve_kb_repo alone)
         query = postgres_db.fetch.call_args[0][0]

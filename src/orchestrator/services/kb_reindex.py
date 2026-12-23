@@ -179,6 +179,29 @@ VALID_NOTE_TYPES = {
 }
 VALID_STATUSES = {"active", "resolved", "superseded", "archived"}
 _DEFAULT_NOTE_TYPE = "learning"
+
+# What a tag or a folder name says about a note's type, for vaults whose notes
+# carry no ``type:`` line. Singular and plural of the types people sort notes
+# by; ``research`` is a written-up finding. ``code`` and ``state`` are left out
+# because as a tag they name a topic, ``charter`` and ``datasource`` because
+# those notes are never a guess.
+_TYPE_BY_WORD = {
+    word: note_type
+    for note_type in (
+        "decision",
+        "feature",
+        "goal",
+        "idea",
+        "issue",
+        "learning",
+        "plan",
+        "question",
+        "report",
+        "retrospective",
+        "source",
+    )
+    for word in (note_type, f"{note_type}s")
+} | {"research": "report"}
 _DEFAULT_STATUS = "active"
 
 # Canonical copy: src/services/knowledge_graph.py PRIORITY_RANKS (not importable
@@ -207,10 +230,17 @@ def normalize_root_path(root_path: Optional[str]) -> str:
     return "/".join(part for part in root.split("/") if part not in ("", "."))
 
 
-def reindex_pipeline_version(embedding_stamp: str, root_path: Optional[str]) -> str:
-    """Watermark stamp for embedding, parser, and root-path semantics."""
+def reindex_pipeline_version(
+    embedding_stamp: str, root_path: Optional[str], *, derive_types: bool = False
+) -> str:
+    """Watermark stamp for embedding, parser, and root-path semantics.
+
+    ``derive_types`` is part of it because it changes what an unchanged file
+    parses to: the notes indexed before it was on have to be read once more.
+    """
     root = normalize_root_path(root_path)
-    scope = hashlib.sha256(f"{OKF_PARSER_VERSION}\0{root}".encode()).hexdigest()[:12]
+    parts = f"{OKF_PARSER_VERSION}\0{root}" + ("\0derived-types" * derive_types)
+    scope = hashlib.sha256(parts.encode()).hexdigest()[:12]
     return f"{embedding_stamp}:{OKF_PARSER_VERSION}:{scope}"
 
 
@@ -289,7 +319,31 @@ def _parse_created_at(value: Any) -> Optional[datetime]:
     return None
 
 
-def note_fields(path: str, fm: Optional[Dict[str, Any]], body: str) -> Dict[str, Any]:
+def _as_list(value: Any) -> List[str]:
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple)):
+        return [str(v) for v in value]
+    return [str(value)]
+
+
+def _derived_note_type(path: str, tags: List[str]) -> Optional[str]:
+    """The type a note's first telling tag names, else its nearest folder."""
+    folders = reversed(path.split("/")[:-1])
+    for word in (*(tag.lstrip("#") for tag in tags), *folders):
+        note_type = _TYPE_BY_WORD.get(word.strip().lower())
+        if note_type:
+            return note_type
+    return None
+
+
+def note_fields(
+    path: str,
+    fm: Optional[Dict[str, Any]],
+    body: str,
+    *,
+    derive_type: bool = False,
+) -> Dict[str, Any]:
     """Map a parsed note file onto ``upsert_kb_note`` arguments.
 
     The inverse of ``_render_note_md``'s frontmatter (id/type/description/
@@ -299,6 +353,13 @@ def note_fields(path: str, fm: Optional[Dict[str, Any]], body: str) -> Dict[str,
     CHECK-constraint vocabularies (valid_note_type / valid_note_status) — and
     unrecognised ``priority`` words — fall back to safe defaults rather than
     failing the INSERT.
+
+    ``derive_type`` is for an attached vault: without a valid ``type:`` its
+    note takes the type its tags or its folder name (``issues/``). A project's
+    own vault does not get this, because there the type is more than a label:
+    an active ``issue``, ``feature`` or ``idea`` is a backlog ticket, and a loop
+    lets a ``plan``, ``goal`` or ``question`` expire. No file becomes one of
+    those without saying so.
 
     ``priority`` is the one field that does NOT follow that "unknown ->
     default" rule (fix round 2, Finding 3): an *absent* ``priority`` key maps
@@ -349,7 +410,9 @@ def note_fields(path: str, fm: Optional[Dict[str, Any]], body: str) -> Dict[str,
 
     note_type = str(fm.get("type", "")).strip().lower()
     if note_type not in VALID_NOTE_TYPES:
-        note_type = _DEFAULT_NOTE_TYPE
+        note_type = (
+            _derived_note_type(path, _as_list(fm.get("tags"))) if derive_type else None
+        ) or _DEFAULT_NOTE_TYPE
 
     status = str(fm.get("status", "")).strip().lower()
     if status not in VALID_STATUSES:
@@ -373,13 +436,6 @@ def note_fields(path: str, fm: Optional[Dict[str, Any]], body: str) -> Dict[str,
             priority = PRIORITY_RANKS.get(
                 str(raw_priority).strip().lower(), _DEFAULT_PRIORITY_RANK
             )
-
-    def _as_list(value: Any) -> List[str]:
-        if value is None:
-            return []
-        if isinstance(value, (list, tuple)):
-            return [str(v) for v in value]
-        return [str(value)]
 
     confidence = fm.get("confidence")
     superseded_by = fm.get("superseded_by")
@@ -469,6 +525,7 @@ async def index_single_note(
     max_chunks: Optional[int] = None,
     retrieval_messages: Optional[List[str]] = None,
     job_id: Optional[uuid.UUID] = None,
+    derive_type: bool = False,
 ) -> NoteIndexOutcome:
     """Index ONE note into the disposable chunk index.
 
@@ -501,6 +558,8 @@ async def index_single_note(
     ``kb_list(job_id=...)``, and the file cannot carry it either. The sweep
     passes ``None`` because it re-indexes notes it did not write.
 
+    ``derive_type`` is :func:`note_fields`' own switch.
+
     Raises ``NoteIndexError`` for a genuine failure; returns a ``malformed``
     outcome for unparseable frontmatter, which is not an error here.
     """
@@ -515,7 +574,7 @@ async def index_single_note(
     # None first so the handler can still name the note it could not parse.
     note_id: Optional[str] = None
     try:
-        fields = note_fields(path, fm, body)
+        fields = note_fields(path, fm, body, derive_type=derive_type)
         note_id = fields["note_id"]
 
         if max_chunks is not None:
@@ -975,6 +1034,7 @@ async def reindex_kb(
     branch: Optional[str] = "main",
     force_full: bool = False,
     is_active: Optional[Callable[[], Awaitable[bool]]] = None,
+    derive_types: bool = False,
 ) -> Dict[str, Any]:
     """Bring a KB's chunk-granular index up to the repo's HEAD.
 
@@ -1045,6 +1105,7 @@ async def reindex_kb(
             branch=branch,
             root_path=normalized_root,
             force_full=force_full,
+            derive_types=derive_types,
         )
 
 
@@ -1058,6 +1119,7 @@ async def _reindex_kb_unlocked(
     branch: Optional[str],
     root_path: str,
     force_full: bool = False,
+    derive_types: bool = False,
 ) -> Dict[str, Any]:
     """The reindex cycle body — call through :func:`reindex_kb` (per-KB lock)."""
     # Read the durable as-of marker before contacting the source. Every failure
@@ -1096,7 +1158,9 @@ async def _reindex_kb_unlocked(
         return _empty_summary("no-head", indexed_commit=previous_indexed_commit)
 
     embedding_stamp = embedding_version_for_service(embedding_service)
-    current_version = reindex_pipeline_version(embedding_stamp, root_path)
+    current_version = reindex_pipeline_version(
+        embedding_stamp, root_path, derive_types=derive_types
+    )
     if (
         wm is not None
         and wm.indexed_commit == head
@@ -1206,6 +1270,7 @@ async def _reindex_kb_unlocked(
                 full=full,
                 plan_full=plan_full,
                 previous_indexed_commit=previous_indexed_commit,
+                derive_types=derive_types,
             )
     except Exception as exc:
         detail = str(exc)[-2000:] or "Git snapshot failed"
@@ -1244,6 +1309,7 @@ async def _reindex_snapshot(
     full: bool,
     previous_indexed_commit: Optional[str],
     plan_full: Optional[bool] = None,
+    derive_types: bool = False,
 ) -> Dict[str, Any]:
     """Index one immutable source snapshot, which owns all blob reads.
 
@@ -1334,6 +1400,7 @@ async def _reindex_snapshot(
                 blob_sha=current_map[path],
                 embedding_stamp=embedding_stamp,
                 movable_paths=delete_paths,
+                derive_type=derive_types,
             )
         except NoteIndexError as err:
             if err.note_id:

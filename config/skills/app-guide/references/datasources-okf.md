@@ -45,6 +45,15 @@ connector does not mean that every note is searchable yet.
 OKF connectors also work with shell-less session tiers because agents query
 the central index instead of cloning the Git repository.
 
+## Note types
+
+Search results and the type filter use a note's `type:` front matter (`issue`,
+`feature`, `plan`, `decision`, and so on). Without a valid one, a note of a
+connected knowledge base takes its type from its tags, then from its folder:
+`issues/` gives `issue`, `research/` gives `report`. Everything else is a
+`learning`. In a project's own knowledge base only `type:` counts, because
+issues, features and ideas are that project's backlog.
+
 ## Readiness and refresh
 
 Cockpit shows **Pending**, **Indexing**, **Ready**, **Partial**, or **Failed**
