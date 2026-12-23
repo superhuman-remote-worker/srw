@@ -24,6 +24,7 @@ import {
   CLOUD_OUTBOX,
   isCloudConnectorType,
   isPlatformOwned,
+  platformConnectorOwnerId,
   platformKindLabelKey,
   platformManagedLabelKey,
   platformOwnedKind,
@@ -52,6 +53,7 @@ import {AppFormFieldComponent} from '../../ui/form-field';
 import {ProjectLoopComponent} from './project-loop.component';
 import {HUMAN_ORIGINS, KNOWN_JOB_ORIGINS} from '../jobs/job-filters';
 import {ProjectOfficersComponent} from './project-officers.component';
+import {CloudRootStateComponent} from '../datasources/cloud-root-state.component';
 import {ProjectBacklogComponent} from './project-backlog.component';
 import {ExternalImageDirective} from '../../ui/external-image';
 import {
@@ -145,6 +147,7 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
     ProjectLoopComponent,
     ProjectOfficersComponent,
     ProjectBacklogComponent,
+    CloudRootStateComponent,
   ],
   template: `
     <div class="page-container">
@@ -760,6 +763,9 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
                               } @else {
                                 <span class="cx-name">{{ ds.name }}</span>
                                 <span class="cx-type">{{ 'datasources.filter.' + ds.type | transloco }}</span>
+                              }
+                              @if (ownCloudRoot(ds)) {
+                                <app-cloud-root-state />
                               }
                             </div>
 
@@ -3458,6 +3464,13 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
    *  null for a link the project's members may remove. */
   managedLabelKey(ds: Datasource): string | null {
     return platformManagedLabelKey(ds, this.userService.currentUser()?.id ?? null);
+  }
+
+  /** The reader's own "My cloud": the row that says whether it is connected.
+   *  Another member's state is not the reader's to see. */
+  ownCloudRoot(ds: Datasource): boolean {
+    return platformOwnedKind(ds) === USER_CLOUD_ROOT
+      && platformConnectorOwnerId(ds) === this.userService.currentUser()?.id;
   }
 
   /** Whether a link's access is the platform's, not this table's: a

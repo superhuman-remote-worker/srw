@@ -179,7 +179,9 @@ for where each credential sits.
 ## Connect your cloud
 
 My cloud needs your consent once (Nextcloud only). **Customize → Connectors**
-shows **My cloud** above the connector list:
+shows **My cloud** above the connector list (your personal project's
+**Connectors** tab shows the same state and links there while it is not
+connected):
 
 1. Click **Connect**. A tab opens on your cloud's sign-in page (Nextcloud's
    Login Flow v2). Sign in as yourself, single sign-on included, and grant

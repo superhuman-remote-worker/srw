@@ -1580,6 +1580,18 @@ describe('ProjectDetailPageComponent connectors tab', () => {
     expect(component.linkTitleKey(linked('pg'))).toBeNull();
   });
 
+  it("shows the connection state on the reader's own My cloud only", () => {
+    const {component} = createComponent({drivers: BUILTIN_DRIVERS});
+    const root = (user: string) =>
+      linked('root', {type: 'cloud_folder', config: {}, managed_key: `user-cloud-root:${user}`});
+    expect(component.ownCloudRoot(root('user-1'))).toBe(true);
+    // Another member's: its state is not the reader's to see or to change.
+    expect(component.ownCloudRoot(root('user-2'))).toBe(false);
+    expect(component.ownCloudRoot(FOLDER)).toBe(false);
+    expect(component.ownCloudRoot(linked('box', {type: 'cloud_outbox', managed_key: 'cloud-outbox:user-1'}))).toBe(false);
+    expect(component.ownCloudRoot(linked('pg'))).toBe(false);
+  });
+
   it('gives every type an icon, and an unknown one the generic icon', () => {
     const {component} = createComponent();
     expect(component.typeIcon('postgresql')).toBe('database');

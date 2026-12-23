@@ -71,7 +71,8 @@ at **Read-only**); a file written anywhere else in the workspace does not.
   as the cloud offers each), set on the project's **Connectors** tab under
   **Kept by SRW**; a session can choose another level when it is created.
 - A **personal project** has no folder of its own. Its cloud is its owner's
-  **My cloud** (connected once on the **Connectors** page), which only the
+  **My cloud** (connected once on the **Connectors** page; the project's
+  **Connectors** tab says when it is not connected and links there), which only the
   owner's own sessions mount; adding a member to a personal project shares no
   files.
 - **Sessions** can have a session folder in the cloud (the **Session outbox**
