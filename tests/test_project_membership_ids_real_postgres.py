@@ -15,6 +15,7 @@ from uuid import UUID, uuid4
 import asyncpg
 import pytest
 import pytest_asyncio
+from fastapi import HTTPException
 
 pytest.importorskip("testcontainers.postgres")
 from testcontainers.postgres import PostgresContainer  # noqa: E402
@@ -22,6 +23,7 @@ from testcontainers.postgres import PostgresContainer  # noqa: E402
 from orchestrator.database.postgres import PostgresDB  # noqa: E402
 from orchestrator.security.access import user_visible_project_ids  # noqa: E402
 from orchestrator.services.grant_enforcement import grant_project_ids  # noqa: E402
+from orchestrator.services.projects import list_projects  # noqa: E402
 
 SCHEMA_FILE = (
     Path(__file__).resolve().parents[1] / "src/orchestrator/database/schema_current.sql"
@@ -158,3 +160,32 @@ async def test_archived_projects_stay_visible_and_a_malformed_id_has_none(db):
 
     assert await db.list_member_project_ids(str(user_id)) == [archived]
     assert await db.list_member_project_ids("not-a-uuid") == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_admin", [False, True])
+async def test_the_project_list_shows_a_damaged_project_beside_the_others(
+    db, caplog, is_admin
+):
+    """One project without an active revision used to answer 409 for the list."""
+    user_id = await _user(db)
+    healthy, damaged = await _member_of(db, user_id, 2)
+    await _without_active_revision(db, damaged)
+
+    with caplog.at_level("WARNING"):
+        listed = await list_projects(
+            caller={"id": user_id, "is_admin": is_admin},
+            user_id=None,
+            status=None,
+            dependencies=SimpleNamespace(store=db),
+        )
+
+    rows = {row["id"]: row for row in listed}
+    assert {healthy, damaged} <= set(rows)
+    assert rows[damaged]["name"] == "p"
+    assert "manifest" not in rows[damaged]
+    assert str(damaged) in caplog.text
+    # The project itself still says what is wrong with it.
+    with pytest.raises(HTTPException) as excinfo:
+        await db.get_project(str(damaged))
+    assert excinfo.value.status_code == 409

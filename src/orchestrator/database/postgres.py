@@ -64017,9 +64017,9 @@ class PostgresDB:
                 *params,
             )
 
-        from orchestrator.services.manifest_projects import hydrate_project_row
+        from orchestrator.services.manifest_projects import hydrate_listed_project_row
 
-        return [await hydrate_project_row(self, row) for row in rows]
+        return [await hydrate_listed_project_row(self, row) for row in rows]
 
     async def park_project_jobs_for_archive(self, project_id: str) -> int:
         """Park every not-yet-started job in ``project_id``. Returns the count.
