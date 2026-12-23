@@ -182,7 +182,7 @@ type StorageKey = keyof typeof STORAGE_KEYS;
     }
     .temp-slider {
       padding: 0;
-      accent-color: var(--accent-color);
+      accent-color: var(--range-accent);
     }
     .group-label {
       font-size: 11px;

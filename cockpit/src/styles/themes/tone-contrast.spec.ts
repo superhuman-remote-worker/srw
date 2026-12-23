@@ -89,3 +89,27 @@ describe('labels of subtle badges and buttons', () => {
     });
   }
 });
+
+// Chromium paints a slider's track itself: in a dark theme it is dark
+// (#3b3b3b), but it turns to the light theme's near-white one when the
+// accent-color reaches less than 3:1 on the dark one.
+describe('range sliders', () => {
+  const SLIDERS: [string, string][] = [
+    ['agent-settings/model-group.component.ts', '.temp-slider'],
+    ['agent-settings/advanced-accordion.component.ts', '.form-range'],
+    ['config-editor/config-editor.component.ts', '.form-range'],
+  ];
+
+  it.each(SLIDERS)('%s %s takes the slider accent', (file, selector) => {
+    const source = read(`../../app/views/${file}`);
+    const rule = source.slice(source.indexOf(`${selector} {`)).split('}')[0];
+    expect(rule).toContain('accent-color: var(--range-accent);');
+  });
+
+  it.each(ACCENTS)('senate: the %s slider accent keeps the track dark', (accent) => {
+    const senate = config.slice(config.indexOf('$senate-theme: ('));
+    const [, share] = senate.match(/'range-accent':\s*'color-mix\(in srgb, var\(--accent-color\) (\d+)%, white\)'/)!;
+    const mixed = over([...tokens('senate', accent)('accent-color').slice(0, 3), Number(share) / 100] as Rgba, [255, 255, 255, 1]);
+    expect(contrast(mixed, parse('#3b3b3b'))).toBeGreaterThanOrEqual(3);
+  });
+});

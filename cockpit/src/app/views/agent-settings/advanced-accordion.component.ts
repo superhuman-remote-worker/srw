@@ -806,7 +806,7 @@ function validVmSizeGiB(value: number | null): value is number {
     }
     .form-range {
       flex: 1;
-      accent-color: var(--accent-color, var(--accent-color));
+      accent-color: var(--range-accent);
     }
     .toggle-row {
       display: flex;

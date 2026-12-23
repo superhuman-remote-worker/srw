@@ -521,7 +521,7 @@ function getNestedValue(obj: unknown, path: string): unknown {
 
     .form-range {
       flex: 1;
-      accent-color: var(--accent-color, var(--accent-color));
+      accent-color: var(--range-accent);
       cursor: pointer;
     }
 
