@@ -331,6 +331,7 @@ export type {JobCloudAction};
                       <span class="prompt-text" data-testid="job-name">
                         @if (canChange(row.job)) {
                           <app-inline-editable-text
+                            class="two-lines"
                             [value]="jobName(row.job)"
                             [editValue]="jobNameSuggestion(row.job)"
                             [maxLength]="jobTitleMaxLength"
@@ -1180,6 +1181,18 @@ export type {JobCloudAction};
           flex-wrap: wrap;
         }
 
+        /* A long status ("Prüfung ausstehend") takes a second line instead of
+           covering the kebab. */
+        .status-cell-inner app-badge {
+          flex-shrink: 1;
+          height: auto;
+          min-height: 20px;
+          padding-block: 3px;
+          line-height: 1.2;
+          white-space: normal;
+          overflow-wrap: anywhere;
+        }
+
         /* Job description: the only identifier on mobile (id + created columns
            are hidden), so let it wrap to two lines instead of a ~15-char
            single-line ellipsis. */
@@ -1220,6 +1233,14 @@ export type {JobCloudAction};
         .table-container {
           overflow-x: hidden;
         }
+      }
+
+      /* On a phone the shares above are narrower than the longest one-word
+         status ("Fehlgeschlagen") and the 44px kebab. */
+      @media (max-width: 480px) {
+        .col-prompt { width: auto; }
+        .col-status { width: 120px; }
+        .col-actions { width: 56px; }
       }
     `,
   ],

@@ -98,6 +98,17 @@ import {AppIconComponent} from '../icon';
         min-width: 0;
       }
 
+      /* class="two-lines": on a phone the text takes a second line before it is cut. */
+      @media (max-width: 768px) {
+        :host(.two-lines) .inline-edit__text {
+          display: -webkit-box;
+          -webkit-line-clamp: 2;
+          -webkit-box-orient: vertical;
+          white-space: normal;
+          overflow-wrap: anywhere;
+        }
+      }
+
       .inline-edit__text--clickable {
         cursor: text;
         padding: 0 4px;
