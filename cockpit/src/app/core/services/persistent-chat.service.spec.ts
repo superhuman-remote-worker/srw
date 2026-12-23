@@ -2642,8 +2642,8 @@ describe('PersistentChatService — SSE event dispatch', () => {
   });
 
   it('approveAll sends an explicit approval_id per entry', async () => {
-    // _resolve_pending_permission falls back to "most-recent-pending"
-    // when no id is given — with N gates open that resolves the WRONG one.
+    // Without an id _resolve_pending_permission decides only a gate that
+    // waits alone — with N gates open it decides nothing.
     const { service, es, mockHttp } = await setup();
     fireSseMessage(
       es,

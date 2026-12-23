@@ -381,10 +381,9 @@ async def serve_session_websocket(ws: WebSocket, ports: SessionSocketPorts) -> N
                 )
 
             elif method == "approve":
-                # Phase 3: resolve the most-recent-pending permission
-                # request in the DB. Cockpit can pass an explicit
-                # approval_id to disambiguate when multiple are
-                # pending (rare — agent's loop serializes most flows).
+                # Phase 3: resolve the pending permission request in the DB.
+                # Cockpit names it by approval_id; without one, only a
+                # request that waits alone is decided.
                 approval_id = data.get("approval_id")
                 _spawn_ws_effect(
                     operations.resolve_permission(

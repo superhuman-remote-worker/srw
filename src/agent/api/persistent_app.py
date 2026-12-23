@@ -6957,8 +6957,8 @@ async def _resolve_pending_permission(
     approval_id: Optional[str] = None,
     decided_by: str = "ws_client",
 ) -> Optional[Dict[str, Any]]:
-    """UPDATE a pending permission row by id, or the most-recent-pending if
-    no id given. Returns the resolved row dict or None if not found / no
+    """UPDATE a pending permission row by id, or the only pending one if no
+    id given. Returns the resolved row dict or None if not found / no
     pending request matched."""
     if (
         _session is None
@@ -6970,36 +6970,39 @@ async def _resolve_pending_permission(
         return None
     try:
         async with _session.postgres_conn.acquire() as conn:
-            if approval_id is not None:
-                # Scoped to this session's thread like the fallback below and
-                # the orchestrator's decide_permission_request: a caller-
-                # supplied id from another thread must not resolve its gate.
-                row = await conn.fetchrow(
-                    "UPDATE thread_permission_requests "
-                    "SET status = $2, decided_at = now(), decided_by = $3 "
-                    "WHERE id = $1 AND thread_id = $4 AND status = 'pending' "
-                    "  AND kind = 'tool' "
-                    "RETURNING id, status, tool_call_id, thread_id",
-                    approval_id,
-                    decision,
-                    decided_by,
+            if approval_id is None:
+                # A batch of tool calls opens several gates at once, so a
+                # decision that names none must not pick one.
+                waiting = await conn.fetch(
+                    "SELECT id FROM thread_permission_requests "
+                    "WHERE thread_id = $1 AND status = 'pending' "
+                    "  AND kind = 'tool'",
                     _session_identity.thread_id,
                 )
-            else:
-                row = await conn.fetchrow(
-                    "UPDATE thread_permission_requests "
-                    "SET status = $2, decided_at = now(), decided_by = $3 "
-                    "WHERE id = ("
-                    "  SELECT id FROM thread_permission_requests "
-                    "  WHERE thread_id = $1 AND status = 'pending' "
-                    "    AND kind = 'tool' "
-                    "  ORDER BY requested_at DESC LIMIT 1"
-                    ") "
-                    "RETURNING id, status, tool_call_id, thread_id",
-                    _session_identity.thread_id,
-                    decision,
-                    decided_by,
-                )
+                if len(waiting) > 1:
+                    logger.warning(
+                        "Ignored a decision (%s) without an approval_id: "
+                        "%d tool calls are waiting for one",
+                        decision,
+                        len(waiting),
+                    )
+                if len(waiting) != 1:
+                    return None
+                approval_id = waiting[0]["id"]
+            # Scoped to this session's thread like the orchestrator's
+            # decide_permission_request: a caller-supplied id from another
+            # thread must not resolve its gate.
+            row = await conn.fetchrow(
+                "UPDATE thread_permission_requests "
+                "SET status = $2, decided_at = now(), decided_by = $3 "
+                "WHERE id = $1 AND thread_id = $4 AND status = 'pending' "
+                "  AND kind = 'tool' "
+                "RETURNING id, status, tool_call_id, thread_id",
+                approval_id,
+                decision,
+                decided_by,
+                _session_identity.thread_id,
+            )
         return dict(row) if row else None
     except Exception as e:
         logger.warning("Resolve pending permission failed: %s", e)

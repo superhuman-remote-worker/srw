@@ -7473,7 +7473,8 @@ export class PersistentChatService {
   /** Map raw wire entries (snake_case `approval_id`) to `PermissionRequest`s
    *  (camelCase `approvalId`). Shared by `session.state`, `permission.request`,
    *  and `permission.request_batch` — an unmapped `approvalId` silently
-   *  degrades every decision to "most-recent-pending" REST resolution. */
+   *  sends every decision without an id, which the agent ignores while more
+   *  than one call is waiting. */
   private _toPermissionRequests(raw: unknown): PermissionRequest[] {
     const list = Array.isArray(raw) ? raw : [];
     const newestByToolCall = new Map<string, PermissionRequest>();
@@ -7499,9 +7500,9 @@ export class PersistentChatService {
   }
 
   /** Approve every pending gate. Each decision carries its own approval_id:
-   *  the no-id REST fallback resolves "most-recent-pending", which is the
-   *  wrong gate when a batch is open. Settles once every decision has been
-   *  answered (accepted, refused or failed); it never rejects. */
+   *  one without an id is ignored while a batch is open. Settles once
+   *  every decision has been answered (accepted, refused or failed); it
+   *  never rejects. */
   approveAll(): Promise<void> {
     const pending = this.pendingPermissions();
     const decisions: Promise<void>[] = [];
