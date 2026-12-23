@@ -23,6 +23,7 @@ Environment variables:
 """
 
 import asyncio
+import contextlib
 import email as email_lib
 import hashlib
 import imaplib
@@ -170,7 +171,11 @@ class ImapPoller:
             return 0
 
         # A mail that left the mailbox, or was read by a person, holds nothing.
-        unread = {self._mail_key(raw_email) for _, raw_email, _ in raw_emails}
+        unread = set()
+        for _, raw_email, _ in raw_emails:
+            # A mail without a key fails, and is reported, in the loop below.
+            with contextlib.suppress(Exception):
+                unread.add(self._mail_key(raw_email))
         self._held = {key: held for key, held in self._held.items() if key in unread}
 
         # Process each email asynchronously
@@ -258,15 +263,20 @@ class ImapPoller:
             for num in msg_nums:
                 try:
                     status, msg_data = conn.fetch(num, "(INTERNALDATE BODY.PEEK[])")
-                    if status != "OK" or not msg_data[0]:
+                    # The mail is the tuple. Lines beside it are plain bytes, and
+                    # the first may be news of another mail (a changed flag).
+                    mail = next((p for p in msg_data if isinstance(p, tuple)), None)
+                    if status != "OK" or mail is None:
+                        logger.warning(f"IMAP message {num} came without its text")
                         continue
-                    raw = msg_data[0][1]
+                    raw = mail[1]
                     if isinstance(raw, str):
                         raw = raw.encode("utf-8")
                     # The date stands before or after the body, as the server likes.
                     around = b" ".join(
                         part if isinstance(part, bytes) else part[0]
                         for part in msg_data
+                        if part
                     )
                     received = imaplib.Internaldate2tuple(around)
                     results.append(

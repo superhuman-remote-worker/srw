@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import asyncio
 from email.message import EmailMessage
+import imaplib
 import logging
+import socketserver
+import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -191,7 +195,9 @@ class Mailbox:
         monkeypatch.setattr(
             imap_module,
             "time",
-            SimpleNamespace(monotonic=lambda: self.now, time=lambda: self.now),
+            SimpleNamespace(
+                monotonic=lambda: self.now, time=lambda: self.now, mktime=time.mktime
+            ),
         )
         self.poller = self.start_poller()
 
@@ -470,3 +476,111 @@ def test_a_mail_is_fetched_with_the_date_the_server_received_it(
     assert poller._fetch_unseen() == [(b"7", b"raw", received)]
     # PEEK: fetching alone never marks a mail read.
     assert "BODY.PEEK[]" in server.fetch.call_args.args[1]
+
+
+@pytest.mark.asyncio
+async def test_an_error_of_one_mail_does_not_stop_the_others(monkeypatch, caplog):
+    mailbox = Mailbox(monkeypatch)
+    odd, whole = mailbox.arrive("odd"), mailbox.arrive("whole")
+    mail_key = ImapPoller._mail_key
+
+    def fails_for_one(raw):
+        if b"<odd@" in raw:
+            raise ValueError("no key")
+        return mail_key(raw)
+
+    monkeypatch.setattr(ImapPoller, "_mail_key", staticmethod(fails_for_one))
+    with caplog.at_level(logging.WARNING, logger=imap_module.__name__):
+        assert await mailbox.poll() == ["whole"]
+    assert mailbox.read == {whole}
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == [
+        f"Failed to process IMAP message {odd}: no key"
+    ]
+
+
+class ImapSession(socketserver.StreamRequestHandler):
+    """Just enough of an IMAP server for one poll."""
+
+    def handle(self):
+        server = self.server
+        self.wfile.write(b"* OK ready\r\n")
+        for line in self.rfile:
+            tag, command, *rest = line.split()
+            command = command.upper()
+            if command == b"CAPABILITY":
+                self.wfile.write(b"* CAPABILITY IMAP4rev1\r\n")
+            elif command == b"SEARCH":
+                numbers = sorted(set(server.mails) - server.read)
+                self.wfile.write(b"* SEARCH " + b" ".join(numbers) + b"\r\n")
+            elif command == b"FETCH":
+                self.wfile.write(self.fetched(rest[0]))
+            elif command == b"STORE" and rest[1].startswith(b"+"):
+                server.read.add(rest[0])
+            self.wfile.write(tag + b" OK done\r\n")
+            if command == b"LOGOUT":
+                return
+
+    def fetched(self, number):
+        raw = self.server.mails[number]
+        mail = (
+            b'* %s FETCH (INTERNALDATE "23-Dec-2026 22:00:00 +0100" BODY[] {%d}\r\n'
+            b"%s)\r\n" % (number, len(raw), raw)
+        )
+        # What another mail client changed; a server may tell it at any time.
+        news = b"* 9 FETCH (FLAGS (\\Seen))\r\n"
+        odd = self.server.odd if number == b"2" else None
+        return {
+            "news_first": news + mail,
+            "news_second": mail + news,
+            "no_body": news,
+            "nothing": b"",
+        }.get(odd, mail)
+
+
+@pytest.fixture
+def imap_server():
+    with socketserver.ThreadingTCPServer(("127.0.0.1", 0), ImapSession) as server:
+        server.daemon_threads = True
+        server.read, server.odd = set(), None
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        yield server
+        server.shutdown()
+        thread.join(5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("odd", ["news_first", "news_second", "no_body", "nothing"])
+async def test_one_odd_answer_of_the_server_does_not_stop_the_other_mails(
+    monkeypatch, caplog, imap_server, odd
+):
+    """With the real imaplib, which hands over whatever the server says."""
+    mailbox = Mailbox(monkeypatch)
+    for text in ("one", "two", "three"):
+        number = mailbox.arrive(text)
+        imap_server.mails = {
+            **getattr(imap_server, "mails", {}),
+            number: mailbox.mails[number][0].replace(b"\n", b"\r\n"),
+        }
+    imap_server.odd = odd
+    poller = mailbox.poller
+    del poller._fetch_unseen, poller._update_flags
+    monkeypatch.setattr(
+        poller, "_connect_imap", lambda: imaplib.IMAP4(*imap_server.server_address)
+    )
+    with caplog.at_level(logging.WARNING, logger=imap_module.__name__):
+        await poller.poll_once()
+    problems = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    if odd.startswith("news"):
+        assert mailbox.tries == ["one", "two", "three"]
+        assert imap_server.read == {b"1", b"2", b"3"} and problems == []
+        return
+    assert mailbox.tries == ["one", "three"]
+    assert imap_server.read == {b"1", b"3"}
+    (problem,) = problems
+    assert "without its text" in problem
+    # The mail is still there, and the next whole answer brings it in.
+    imap_server.odd = None
+    await poller.poll_once()
+    assert mailbox.tries == ["one", "three", "two"]
+    assert imap_server.read == {b"1", b"2", b"3"}

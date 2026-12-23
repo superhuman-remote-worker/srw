@@ -68535,6 +68535,8 @@ class PostgresDB:
         Only for a mail whose reply was refused before anything was written; a
         later poll can then claim and route it. The refusal is noted in a row of
         its own (see :meth:`inbound_email_was_refused`), which no claim meets.
+        A later clean-up of this table must keep the rows of mails that are
+        still unread.
         """
         async with self.acquire() as conn, conn.transaction():
             await conn.execute(
