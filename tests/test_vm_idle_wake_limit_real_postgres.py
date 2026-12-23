@@ -1909,6 +1909,12 @@ async def test_every_refusal_has_a_reason_while_a_session_wakes(
     def reads(value):
         return (db, "get_thread", answers(value))
 
+    restore = service.thread_workspace_suspension.restore_thread_workspace
+
+    async def answer_lost(*args, **kwargs):
+        assert await restore(*args, **kwargs)
+        return False
+
     lost = {"holds": [], "phase": "waking"}
     requested = (
         f"UPDATE vm_idle_operations SET wake_requested=true WHERE id='{session.id}'"
@@ -1969,6 +1975,19 @@ async def test_every_refusal_has_a_reason_while_a_session_wakes(
                         )
                     ],
                     "phase": "wake_held",
+                },
+            ),
+            "the answer of the start is lost": (
+                "vm_start_pending",
+                {
+                    "patch": [
+                        (
+                            service,
+                            "thread_workspace_suspension",
+                            SimpleNamespace(restore_thread_workspace=answer_lost),
+                        )
+                    ],
+                    "phase": "waking",
                 },
             ),
         }
@@ -2081,6 +2100,16 @@ async def test_every_refusal_has_a_reason_while_a_session_wakes(
                 {
                     "patch": [reads(created), (service, prepare, answers(True))],
                     "holds": [True, True],
+                },
+            ),
+            "the agent is not accepted": (
+                "wake_not_finished",
+                {
+                    "patch": [
+                        reads(created),
+                        (service, prepare, answers(True)),
+                        (VMIdleLifecycleStore, "finish_thread_wake", answers(False)),
+                    ]
                 },
             ),
         }
