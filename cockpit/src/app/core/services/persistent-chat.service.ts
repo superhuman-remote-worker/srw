@@ -8559,17 +8559,23 @@ export class PersistentChatService {
       this.workspaceUpgradeInProgress.set({tier: view.target_tier});
       return;
     }
-    this._advanceWorkspaceUpgrade(step);
+    this._advanceWorkspaceUpgrade(step, view.file_count ?? null);
   }
 
-  private _advanceWorkspaceUpgrade(step: UpgradeStep): void {
+  private _advanceWorkspaceUpgrade(step: UpgradeStep, files: number | null = null): void {
     const inProgress = this.workspaceUpgradeInProgress();
     if (!inProgress) return;
     const now = Date.now();
     const progress =
       this.workspaceUpgradeProgress() ??
       startUpgradeProgress(inProgress.tier, inProgress.template ?? null, now);
-    this.workspaceUpgradeProgress.set(advanceUpgradeProgress(progress, step, now));
+    this.workspaceUpgradeProgress.set(
+      advanceUpgradeProgress(
+        files === null || files === progress.files ? progress : { ...progress, files },
+        step,
+        now,
+      ),
+    );
   }
 
   private _announceWorkspaceUpgradeFailure(threadId: string): void {

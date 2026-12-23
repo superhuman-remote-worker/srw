@@ -14030,6 +14030,25 @@ describe('PersistentChatService — control transport is declared, never inferre
     expect(ctx.service.workspaceTier()).toBe('sandbox');
   });
 
+  it('the card names the number of files as soon as a read has it, and keeps it', async () => {
+    const ctx = await socketlessSession(upgradeable);
+    ctx.mockHttp.post.mockReturnValue(of({ state: 'pending' }));
+    ctx.service.upgradeWorkspace('sandbox');
+    TestBed.tick();
+    expect(ctx.service.workspaceUpgradeProgress()?.files).toBeNull();
+
+    await reread(ctx, {
+      workspace_upgrade: { target_tier: 'sandbox', phase: 'provisioning', file_count: 55 },
+    });
+    expect(ctx.service.workspaceUpgradeProgress()).toEqual(
+      expect.objectContaining({ active: 'starting', files: 55 }),
+    );
+    await reread(ctx, { workspace_upgrade: { target_tier: 'sandbox', phase: 'copying' } });
+    expect(ctx.service.workspaceUpgradeProgress()).toEqual(
+      expect.objectContaining({ active: 'copying', files: 55 }),
+    );
+  });
+
   it('after the done frame, a read that still says copying does not bring the card back', async () => {
     const ctx = await socketlessSession(upgradeable);
     ctx.mockHttp.post.mockReturnValue(of({ state: 'pending' }));

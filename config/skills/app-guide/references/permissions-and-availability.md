@@ -192,7 +192,8 @@ the installation tracks workspace startup: choose **Container**, or send
 `/upgrade-workspace` (or `/upgrade-workspace <container template>`). If a
 response is running, the upgrade starts after it. The session keeps its
 conversation; the next message runs in the container, with the earlier files
-copied in (files under a cloud folder come back from the cloud). If the
+copied in (files under a cloud folder come back from the cloud). The progress
+card in the chat says how many files that is, when it is known. If the
 container never starts, the chat says **Workspace upgrade failed** with the
 reason: End the session and start a new one; your files are kept.
 

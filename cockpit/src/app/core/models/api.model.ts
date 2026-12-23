@@ -2720,6 +2720,10 @@ export interface WorkspaceUpgradeView {
   target_tier: 'sandbox' | 'vm';
   phase: 'requested' | 'provisioning' | 'copying' | 'failed';
   reason_code?: string | null;
+  /** When the upgrade was requested; absent on one that failed. */
+  started_at?: string | null;
+  /** How many files it copies, when that was known at the start. */
+  file_count?: number | null;
 }
 
 /** Workspace compute state beside the human wait or Job/session status. */

@@ -3078,7 +3078,9 @@
         "startingContainer": "Container wird gestartet",
         "startingVm": "VM wird gestartet (das kann einige Minuten dauern)",
         "startingWorkspace": "Workspace wird gestartet",
-        "copying": "Deine Dateien werden kopiert"
+        "connecting": "Sitzung wird mit dem neuen Workspace verbunden, Dateien werden kopiert",
+        "connectingCount": "Sitzung wird mit dem neuen Workspace verbunden, {{count}} Datei(en) werden kopiert",
+        "connectingNoFiles": "Sitzung wird mit dem neuen Workspace verbunden"
       },
       "skippedFiles": "Diese Dateien waren größer als das Kopierlimit von 100 MB und wurden nicht kopiert; sie liegen weiter im alten Speicher: {{files}}",
       "ready": "Workspace bereit – Shell, Git und Datei-Tools sind jetzt verfügbar.",

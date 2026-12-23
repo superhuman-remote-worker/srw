@@ -2333,7 +2333,7 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
                       } @else {
                         <app-icon size="lg" class="step-icon">{{ stepIcon(step.state) }}</app-icon>
                       }
-                      <span class="step-label">{{ step.labelKey | transloco }}</span>
+                      <span class="step-label">{{ step.labelKey | transloco: (step.labelParams ?? {}) }}</span>
                       <time class="step-time">{{ formatElapsed(step.elapsedMs) }}</time>
                     </div>
                   }

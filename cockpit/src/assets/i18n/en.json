@@ -3078,7 +3078,9 @@
         "startingContainer": "Starting the Container",
         "startingVm": "Starting the VM (this can take a few minutes)",
         "startingWorkspace": "Starting the workspace",
-        "copying": "Copying your files"
+        "connecting": "Connecting to the new workspace and copying your files",
+        "connectingCount": "Connecting to the new workspace and copying {{count}} file(s)",
+        "connectingNoFiles": "Connecting to the new workspace"
       },
       "skippedFiles": "These files were over the 100 MB copy limit and weren't copied; they're still in the old storage: {{files}}",
       "ready": "Workspace ready — shell, git, and file tools are now available.",

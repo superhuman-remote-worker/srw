@@ -88,6 +88,7 @@ from orchestrator.services.session_create_overrides import (
 )
 from orchestrator.services.session_tool_policy import validated_tool_overrides
 from orchestrator.services.stateless_workspace_gate import thread_metadata_object
+from orchestrator.services.stateless_workspace_upgrade import carried_file_count
 from orchestrator.services.vm_workspace_config import vm_provisioning_options
 from orchestrator.services.session_runtime_admission import (
     protected_cloud_marker_state,
@@ -1234,6 +1235,15 @@ async def _upgrade_thread_to_vm(
         # The pinned agent reads only this 503 as a refusal (C2).
         raise HTTPException(status_code=503, detail=VM_PROVISIONING_NOT_AVAILABLE)
 
+    # What the person waiting is told; listed before the lock, not under it.
+    files = None
+    if control_request_id is not None:
+        files = await carried_file_count(
+            thread_id,
+            backend=thread_workspace_backend(thread) or "virtual",
+            binding=metadata.get("_workspace_binding"),
+        )
+
     # The capability read above is advisory.  Serialize with End/protected
     # lifecycle work, then re-read and install the provision generation under
     # the exact current T/G/actor tuple before dispatch.  If End won after the
@@ -1291,6 +1301,7 @@ async def _upgrade_thread_to_vm(
                 thread,
                 metadata,
                 control_request_id=control_request_id,
+                files=files,
             ),
         }
         # The provision CAS compares metadata.vm exactly: expect the record.

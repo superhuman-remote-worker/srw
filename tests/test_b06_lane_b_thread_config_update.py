@@ -379,6 +379,41 @@ class TestUpgradeToVm:
         assert call.kwargs["expected_vm_context"] == record
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("files", [55, None])
+    async def test_a_lane_switch_records_how_many_files_it_copies(
+        self, monkeypatch, files
+    ):
+        """The Session read then names them while the VM starts."""
+        count = AsyncMock(return_value=files)
+        monkeypatch.setattr(tcu, "carried_file_count", count)
+        binding = {"backing_kind": "virtual", "backing_id": "rclone:" + "a" * 64}
+        thread = _pinned_thread(
+            metadata={
+                "config_override": {"workspace": {"backend": "virtual"}},
+                "_workspace_binding": binding,
+            }
+        )
+        deps = _deps(
+            store={
+                "get_thread": AsyncMock(return_value=thread),
+                "fetchrow": AsyncMock(
+                    return_value={"verb": "upgrade-to-workspace", "outcome": None}
+                ),
+            }
+        )
+        await tcu.agent_upgrade_thread_to_vm(
+            MagicMock(), THREAD, dependencies=deps, control_request_id=GENERATION
+        )
+        count.assert_awaited_once_with(THREAD, backend="virtual", binding=binding)
+        record = deps.store.merge_thread_vm_context.await_args.args[1]
+        assert record["upgrade_seed"]["source"] == {
+            "backend": "virtual",
+            "prefix": f"threads/{THREAD}/",
+            "binding": binding,
+            **({"files": 55} if files else {}),
+        }
+
+    @pytest.mark.asyncio
     async def test_a_missing_owner_fails_before_any_write(self):
         deps = _deps(store={"get_user": AsyncMock(return_value=None)})
         with pytest.raises(HTTPException) as exc:
