@@ -41404,6 +41404,9 @@ class PostgresDB:
         first overall. Two capped halves rather than one cap over the whole
         table, so a busy installation never pushes the admin's own sessions
         (the rail's Recents) out of the answer.
+
+        A session without an owner (its user was deleted) is one of the
+        others: only an admin may open it (``require_thread_owner``).
         """
         conditions = ["kind = 'session'"]
         params = []
@@ -41411,8 +41414,8 @@ class PostgresDB:
 
         own_clause = others_clause = None
         if user_id:
-            own_clause = f"(user_id = ${idx} OR user_id IS NULL)"
-            others_clause = f"user_id <> ${idx}"
+            own_clause = f"user_id = ${idx}"
+            others_clause = f"user_id IS DISTINCT FROM ${idx}"
             conditions.append(own_clause)
             params.append(user_id)
             idx += 1
