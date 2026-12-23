@@ -17,6 +17,7 @@ from contextlib import ExitStack
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fastapi import HTTPException
 
 from orchestrator.routers import thread_session
 from orchestrator.schemas.thread_session import ToolGroupPreviewRequest
@@ -783,6 +784,9 @@ class TestPreviewEndpoint:
             patch(
                 "orchestrator.security.auth.require_approved_user", _approved(user_a)
             ),
+            patch(
+                "orchestrator.security.access.require_approved_user", _approved(user_a)
+            ),
             patch("orchestrator.main.app.state.resources.postgres_db", fake_db),
             patch(
                 "orchestrator.services.grant_enforcement.resolve_runner_grants",
@@ -817,6 +821,41 @@ class TestPreviewEndpoint:
             "installation": "home-allowed",
             "choices": choices(True, True, True),
         }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("expert_type", ["session", "worker"])
+    async def test_a_project_the_caller_is_not_in_is_refused_unread(
+        self, user_b, fake_db, fake_request, project_a, expert_type
+    ):
+        """The answer names the project's network and workspace defaults and
+        follows its expert link: its members' business."""
+        fake_db.fetchrow = AsyncMock(side_effect=AssertionError("project read"))
+        fake_db.get_project_expert_link = AsyncMock(
+            side_effect=AssertionError("project read")
+        )
+        with (
+            patch(
+                "orchestrator.security.auth.require_approved_user", _approved(user_b)
+            ),
+            patch(
+                "orchestrator.security.access.require_approved_user", _approved(user_b)
+            ),
+            patch("orchestrator.main.app.state.resources.postgres_db", fake_db),
+            patch(
+                "orchestrator.services.grant_enforcement.resolve_runner_grants",
+                AsyncMock(return_value=None),
+            ),
+            pytest.raises(HTTPException) as exc,
+        ):
+            await _preview_tool_groups(
+                ToolGroupPreviewRequest(
+                    expert_id="77777777-7777-7777-7777-777777777777",
+                    project_id=str(project_a["id"]),
+                    expert_type=expert_type,
+                ),
+                fake_request,
+            )
+        assert exc.value.status_code == 403
 
     @pytest.mark.asyncio
     async def test_reflects_the_requested_override(self, user_a, fake_db, fake_request):
@@ -1642,8 +1681,12 @@ async def _preview_cloud_folders(
     )
     need = AsyncMock(return_value=need_container)
     take = AsyncMock(return_value=can_take)
+    # A member of the project the form names.
+    db.get_project = AsyncMock(return_value={"id": _PROJECT, "status": "active"})
+    db.get_user_role_in_project = AsyncMock(return_value="viewer")
     with (
         patch("orchestrator.security.auth.require_approved_user", _approved(user)),
+        patch("orchestrator.security.access.require_approved_user", _approved(user)),
         patch("orchestrator.main.app.state.resources.postgres_db", db),
         patch(
             "orchestrator.services.grant_enforcement.resolve_runner_grants",

@@ -23,7 +23,7 @@ from orchestrator.schemas.thread_session import (
     ThreadControlRequest,
     ToolGroupPreviewRequest,
 )
-from orchestrator.security.access import log_security_event
+from orchestrator.security.access import log_security_event, require_project_member
 from orchestrator.services import session_tool_view
 from orchestrator.services.deployment_gates import require_pinned_status_identity
 from orchestrator.services.grant_enforcement import GrantDenied
@@ -670,6 +670,10 @@ async def preview_tool_groups(
     both surfaces.
     """
     user = await dependencies.require_approved_user(request, dependencies.store)
+    if body.project_id:
+        # The answer carries the project's network, workspace defaults and
+        # expert link, so it is for its members, as creating work in it is.
+        await require_project_member(request, dependencies.store, body.project_id)
     return await session_tool_view.preview_tool_groups(
         body, user, request=request, dependencies=dependencies.tool_view
     )

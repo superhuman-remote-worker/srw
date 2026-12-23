@@ -471,7 +471,7 @@ POST   /api/persistent/threads/{thread_id}/tts/plan                             
 POST   /api/persistent/threads/{thread_id}/tts/plan/stream                              pat=chat:write      gated:require_thread_owner
 POST   /api/persistent/threads/{thread_id}/uploads                                      pat=chat:write      gated:require_thread_owner
 DELETE /api/persistent/threads/{thread_id}/uploads/{path:path}                          pat=chat:write      gated:require_thread_owner
-POST   /api/persistent/tool-groups/preview                                              pat=chat:write      gated:require_approved_user
+POST   /api/persistent/tool-groups/preview                                              pat=chat:write      gated:require_project_member
 GET    /api/projects                                                                    pat=jobs:read       gated:require_approved_user
 POST   /api/projects                                                                    pat=admin           gated:require_approved_user
 GET    /api/projects/linkable-datasource-targets                                        pat=jobs:read       gated:require_datasource_owner
