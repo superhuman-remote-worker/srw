@@ -33239,6 +33239,13 @@ class PostgresDB:
           ``wake_notified_status IS DISTINCT FROM status`` keeps it from
           re-firing what was already delivered.
 
+        A wake for a pinned session that is asleep or being retired is left
+        unclaimed: that session refuses new input until it is back
+        (``persist_input_delivery``), so each claim would only spend one of the
+        few attempts before the wake is buried. An officer's wake is claimed
+        anyway, since it becomes an officer event and needs no runtime. An
+        ``ended`` session is claimed as well: it may never come back.
+
         INDEX CONTRACT: the states are LITERAL SQL here so the partial index
         idx_jobs_wake_pending (migration 0071) applies. Rewriting any of them to
         ``wake_state = ANY($n)`` makes the predicate non-immutable at plan time
@@ -33249,7 +33256,7 @@ class PostgresDB:
         """
         async with self.acquire() as conn:
             rows = await conn.fetch(
-                """
+                f"""
                 UPDATE jobs j
                    SET wake_state = 'sending',
                        wake_claimed_at = NOW(),
@@ -33273,6 +33280,16 @@ class PostgresDB:
                                     AND status IN ('completed', 'failed',
                                                    'cancelled', 'pending_review')
                                     AND wake_notified_status IS DISTINCT FROM status)
+                               )
+                           AND NOT EXISTS (
+                                SELECT 1 FROM threads t
+                                 WHERE t.id = jobs.created_by_thread_id
+                                   AND t.execution_lane = 'pinned'
+                                   AND (t.status IN ('suspended', 'ending')
+                                        OR (t.status <> 'ended'
+                                            AND t.runtime_retirement_token
+                                                IS NOT NULL))
+                                   AND NOT ({self.OFFICER_ENABLED_SQL})
                                )
                          ORDER BY updated_at
                          FOR UPDATE SKIP LOCKED
