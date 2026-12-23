@@ -17,7 +17,10 @@ import pytest
 
 from orchestrator.services import job_workspace_history_cleanup as job_history
 from orchestrator.services.container_provisioner import ContainerProvisioner
-from orchestrator.services.ide_session import IdeSessionService
+from orchestrator.services.ide_session import (
+    IDE_BEING_REMOVED_ERROR,
+    IdeSessionService,
+)
 from orchestrator.services.job_workspace_history_cleanup import (
     reclaim_job_workspace_history,
 )
@@ -421,3 +424,30 @@ async def test_open_ide_works_after_its_job_ended_while_the_ide_was_open(
     assert await complete_history(db, job_id) is True
     assert await db.job_workspace_delete_blocker(job_id) is None
     assert await db.delete_job(job_id) is True
+
+
+@pytest.mark.asyncio
+async def test_open_ide_says_so_while_the_previous_ide_pod_is_being_removed(
+    db, monkeypatch
+):
+    """Right after the job ended (or Stop): no new Pod can be reserved yet,
+    so the start must not promise one that nothing prepares."""
+    job_id = await new_job(db, "pending_review")
+    first = await open_ide(db, job_id)
+    assert await db.update_job_status(job_id, status="completed")
+    record = await ide_record(db, job_id)
+    assert record["status"] == "retiring_process_zero"
+    service = ide_service(db, monkeypatch)
+
+    assert await service.start_session(job_id) == {
+        "status": "unavailable",
+        "error": IDE_BEING_REMOVED_ERROR,
+    }
+
+    service._schedule_restore_task.assert_not_called()
+    assert await ide_record(db, job_id) == record
+
+    [removal] = await cleanup_rows(db, job_id)
+    await settle_ide_cleanup(db, job_id, removal["id"], first)
+    assert (await service.start_session(job_id))["status"] == "restoring"
+    service._schedule_restore_task.assert_called_once()

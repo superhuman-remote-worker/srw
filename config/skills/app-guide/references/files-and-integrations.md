@@ -118,8 +118,10 @@ When a full workspace supports it, **IDE** buttons (jobs list, job review,
 and the chat header's **More actions** (⋮) menu) open the agent's workspace in
 a browser-based code editor—the
 fastest way to inspect what an agent produced or make a quick edit. It starts
-on demand, so give it a moment on first open. Virtual and None sessions do not
-provide this workspace IDE.
+on demand, so give it a moment on first open. A finished job's IDE can be opened
+again; for a few minutes after it was stopped, or after the job ended while it
+was open, the old one is still being removed and **IDE** says so. Virtual and
+None sessions do not provide this workspace IDE.
 
 ## Citations
 
