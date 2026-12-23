@@ -2419,6 +2419,14 @@ spec:
                   name: {{ include "srw.configMapName" . }}
                   key: WORKSPACE_STARTUP_GATE
                   optional: true
+            # Appended at the end on purpose; see the note above. uvloop looks
+            # names up on libuv's thread pool, which has four threads by
+            # default. With a dead upstream DNS every lookup of an outside
+            # name holds one for up to 12 s; four of them made the lookup of
+            # the database host wait past its 5 s connect limit, and workspace
+            # creation failed.
+            - name: UV_THREADPOOL_SIZE
+              value: "32"
           volumeMounts:
             - name: workspace
               mountPath: /workspace

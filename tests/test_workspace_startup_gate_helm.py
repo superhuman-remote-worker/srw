@@ -429,18 +429,20 @@ def test_the_orchestrator_reads_the_gate_from_the_shared_config():
     docs = render()
     env = _orchestrator_container(docs)["env"]
 
-    # Appended last, as a reference into the shared ConfigMap; optional, so
-    # an orchestrator of this chart starts against an older ConfigMap.
-    assert env[-1] == {
-        "name": "WORKSPACE_STARTUP_GATE",
-        "valueFrom": {
-            "configMapKeyRef": {
-                "name": f"{FULLNAME}-config",
-                "key": "WORKSPACE_STARTUP_GATE",
-                "optional": True,
-            }
-        },
-    }
+    # A reference into the shared ConfigMap; optional, so an orchestrator of
+    # this chart starts against an older ConfigMap.
+    assert [e for e in env if e["name"] == "WORKSPACE_STARTUP_GATE"] == [
+        {
+            "name": "WORKSPACE_STARTUP_GATE",
+            "valueFrom": {
+                "configMapKeyRef": {
+                    "name": f"{FULLNAME}-config",
+                    "key": "WORKSPACE_STARTUP_GATE",
+                    "optional": True,
+                }
+            },
+        }
+    ]
     gate = json.loads(_config(docs)["WORKSPACE_STARTUP_GATE"])
     # The Service the orchestrator looks up is the one rendered.
     assert gate["service"] == _gate_objects(docs)["Service"]["metadata"]["name"]
