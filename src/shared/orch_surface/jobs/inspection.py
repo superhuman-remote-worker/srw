@@ -933,17 +933,25 @@ async def list_llm_requests(
     job_id: str,
     limit: int = 20,
     offset: int = 0,
+    call_type: str | None = None,
+    status: Literal["error", "rejected"] | None = None,
 ) -> str:
     """List LLM requests for a job with token usage and tool call summaries.
 
     Shows each request's model, timestamp, token counts, iteration number,
-    and which tools were called. Use the doc_id with get_llm_request to see
-    full message history for a specific request.
+    call type, which tools were called, and the error of a failed call. Use
+    the doc_id with get_llm_request to see full message history for a
+    specific request.
 
     Args:
         job_id: Job UUID
         limit: Maximum entries to return (max 100, default 20)
         offset: Pagination offset (default: 0)
+        call_type: Only calls of this type: main (the agent's own turns),
+            subagent, or a helper call such as memory_extraction or
+            summarization
+        status: Only calls that failed (error) or whose reply was not used
+            (rejected)
 
     Returns:
         Formatted list of LLM requests with token usage and tool calls
@@ -952,9 +960,15 @@ async def list_llm_requests(
     resolved = await resolve_job_id(client, caller, job_id)
     try:
         data = await client.list_llm_requests(
-            job_id=resolved, limit=limit, offset=offset
+            job_id=resolved,
+            limit=limit,
+            offset=offset,
+            call_type=call_type,
+            status=status,
         )
-        return fmt.format_llm_requests(resolved, data)
+        return fmt.format_llm_requests(
+            resolved, data, filtered=bool(call_type or status)
+        )
     except Exception as error:
         return fmt.format_workspace_error("list LLM requests", resolved, error)
 

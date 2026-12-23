@@ -2275,6 +2275,8 @@ class AsyncCockpitClient:
         job_id: str,
         limit: int = 20,
         offset: int = 0,
+        call_type: str | None = None,
+        status: str | None = None,
     ) -> dict[str, Any]:
         """List LLM requests for a job with summary fields.
 
@@ -2282,14 +2284,18 @@ class AsyncCockpitClient:
             job_id: Job UUID
             limit: Max entries (1-100)
             offset: Pagination offset
+            call_type: Only calls of this type (e.g. memory_extraction)
+            status: Only calls that ended like this (error, rejected)
 
         Returns:
             Dict with entries, total, offset, limit, hasMore
         """
-        resp = await self._client.get(
-            f"/api/jobs/{job_id}/llm-requests",
-            params={"limit": limit, "offset": offset},
-        )
+        params: dict[str, Any] = {"limit": limit, "offset": offset}
+        if call_type:
+            params["call_type"] = call_type
+        if status:
+            params["status"] = status
+        resp = await self._client.get(f"/api/jobs/{job_id}/llm-requests", params=params)
         resp.raise_for_status()
         return resp.json()
 

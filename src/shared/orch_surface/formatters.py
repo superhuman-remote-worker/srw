@@ -939,7 +939,9 @@ def format_thread_log(thread_id: str, data: dict[str, Any]) -> str:
     return _format_agent_log(f"session {thread_id}", data)
 
 
-def format_llm_requests(job_id: str, data: dict[str, Any]) -> str:
+def format_llm_requests(
+    job_id: str, data: dict[str, Any], *, filtered: bool = False
+) -> str:
     """Format LLM request listing as a compact table."""
     entries = data.get("entries", [])
     total = data.get("total", 0)
@@ -947,6 +949,8 @@ def format_llm_requests(job_id: str, data: dict[str, Any]) -> str:
     has_more = data.get("hasMore", False)
 
     if not entries:
+        if filtered:
+            return f"No LLM requests of job {job_id} match the filter."
         return f"No LLM requests found for job {job_id}."
 
     lines = [
@@ -971,11 +975,20 @@ def format_llm_requests(job_id: str, data: dict[str, Any]) -> str:
         )
         doc_id = entry.get("id", entry.get("_id", "?"))
         iteration = entry.get("iteration", "?")
+        kind = f"type={entry.get('call_type') or 'main'}"
+        if entry.get("status"):
+            kind += f" status={entry['status']}"
 
         lines.append(
-            f"[{i}] {model} {timestamp} tokens=[{prompt_t}/{comp_t}/{total_t}] "
+            f"[{i}] {model} {timestamp} {kind} tokens=[{prompt_t}/{comp_t}/{total_t}] "
             f"iter={iteration} -> {tool_names} (doc_id: {doc_id})"
         )
+        error = entry.get("error")
+        if isinstance(error, dict):
+            error = f"{error.get('type', 'Error')}: {error.get('message', '')}"
+        if error:
+            reason = truncate_text(" ".join(str(error).split()), limit=200)
+            lines.append(f"    error: {reason}")
 
     if has_more:
         lines.append(f"\n... more entries (use offset={offset + len(entries)})")
