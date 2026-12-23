@@ -24329,6 +24329,47 @@ class PostgresDB:
         limit: int = 100,
         after_generation: int = 0,
     ) -> list[dict[str, Any]]:
+        # Stateless End's Begin admits the terminal intent for the exact
+        # live runtime in the same transaction as its retirement marker.
+        # Until End has durably drained the residents, retired the shell
+        # and recorded the snapshot it needs of that runtime, the explicit
+        # owner (End, Delete or Resume retrying the marker) holds it
+        # (``session_end_cleanup_hold_sql``): deleting the Pod first would
+        # destroy the only object that can produce those proofs, and the
+        # home folder of a Session without a volume.
+        #
+        # The request that ended a job holds that job's intent while it
+        # reads the job's snapshot (``job_end_snapshot_hold_sql``):
+        # deleting the Pod first would cut the read off and lose the home
+        # folder. The clean-up's guarded reconcile reads the same
+        # predicates again under the mutation guard.
+        return await self._due_workspace_cleanup_intents(
+            f"NOT {job_end_snapshot_hold_sql('intent')} "
+            f"AND NOT {session_end_cleanup_hold_sql('intent')}",
+            limit=limit,
+            after_generation=after_generation,
+        )
+
+    async def list_session_end_held_workspace_cleanup_intents(
+        self,
+        *,
+        limit: int = 100,
+        after_generation: int = 0,
+    ) -> list[dict[str, Any]]:
+        """The cleanup intents that ending Sessions hold.
+
+        The clean-up may have one of them once the cluster reports its Pod as
+        stopped, which only the cluster can say.
+        """
+        return await self._due_workspace_cleanup_intents(
+            session_end_cleanup_hold_sql("intent"),
+            limit=limit,
+            after_generation=after_generation,
+        )
+
+    async def _due_workspace_cleanup_intents(
+        self, condition: str, *, limit: int, after_generation: int
+    ) -> list[dict[str, Any]]:
         if (
             isinstance(limit, bool)
             or not isinstance(limit, int)
@@ -24340,27 +24381,12 @@ class PostgresDB:
         ):
             return []
         async with self.acquire() as conn:
-            # Stateless End's Begin admits the terminal intent for the exact
-            # live runtime in the same transaction as its retirement marker.
-            # Until End has durably drained the residents, retired the shell
-            # and recorded the snapshot it needs of that runtime, the explicit
-            # owner (End, Delete or Resume retrying the marker) holds it
-            # (``session_end_cleanup_hold_sql``): deleting the Pod first would
-            # destroy the only object that can produce those proofs, and the
-            # home folder of a Session without a volume.
-            #
-            # The request that ended a job holds that job's intent while it
-            # reads the job's snapshot (``job_end_snapshot_hold_sql``):
-            # deleting the Pod first would cut the read off and lose the home
-            # folder. The clean-up's guarded reconcile reads the same
-            # predicates again under the mutation guard.
             rows = await conn.fetch(
                 "SELECT * FROM managed_repository_workspace_cleanup_intents "
                 "AS intent WHERE intent.settled_at IS NULL "
                 "AND intent.intent_generation > $1 "
                 "AND intent.next_attempt_at <= now() "
-                f"AND NOT {job_end_snapshot_hold_sql('intent')} "
-                f"AND NOT {session_end_cleanup_hold_sql('intent')} "
+                f"AND {condition} "
                 "ORDER BY intent.intent_generation LIMIT $2",
                 after_generation,
                 limit,
@@ -50361,17 +50387,26 @@ class PostgresDB:
         limit: int = 25,
         after: tuple[datetime, str] | None = None,
     ) -> list[dict[str, Any]]:
-        """Nominate acknowledged non-initial End owners for full fenced replay.
+        """Nominate non-initial End owners past their residents for full fenced
+        replay.
 
         Physical cleanup has its own retry owner, but cannot finish the
-        business End (including permanent owner deletion). These are hints;
-        the End funnel revalidates every proof under its lifecycle lock.
-        ``needs_snapshot`` says that the End still has to read the home
-        folder, which can take minutes.
+        business End (including permanent owner deletion), nor stop the shell
+        of an End that died before it did. These are hints; the End funnel
+        revalidates every proof under its lifecycle lock.
+
+        ``needs_shell`` and ``needs_snapshot`` say that the End still has to
+        stop the shell and to read the home folder, both over SSH: that can
+        take minutes. ``workspace_gone`` says that its Pod was deleted.
         """
         rows = await self.fetch(
             "SELECT thread.*, "
-            f"{session_end_needs_snapshot_sql('thread')} AS needs_snapshot "
+            f"{session_end_needs_snapshot_sql('thread')} AS needs_snapshot, "
+            "(thread.metadata ? '_stateless_workspace_retirement_pending' "
+            "AND retirement.marker->'remote_retired' IS DISTINCT FROM 'true'::jsonb) "
+            "AS needs_shell, "
+            "COALESCE(thread.metadata#>>'{workspace_container,status}' "
+            "IN ('deleted','released'), FALSE) AS workspace_gone "
             "FROM threads AS thread JOIN run_queue AS queue "
             "ON queue.unit_id=thread.id AND queue.unit_kind='session_turn' "
             "AND queue.state='done' AND queue.leased_by IS NULL "
@@ -50386,8 +50421,7 @@ class PostgresDB:
             "AND jsonb_typeof(retirement.marker->'runtime_incarnation')='string' "
             "AND ((thread.metadata->'_stateless_workspace_retirement_pending'='true'::jsonb "
             "AND retirement.marker->'claimant_quiesced'='true'::jsonb "
-            "AND retirement.marker->'residents_retired'='true'::jsonb "
-            "AND retirement.marker->'remote_retired'='true'::jsonb) "
+            "AND retirement.marker->'residents_retired'='true'::jsonb) "
             "OR (NOT (thread.metadata ? '_stateless_workspace_retirement_pending') "
             "AND retirement.marker->'permanent'='true'::jsonb "
             "AND retirement.marker->'cleanup_complete'='true'::jsonb)) "
@@ -51116,12 +51150,11 @@ class PostgresDB:
         release over; a Delete makes it a permanent End.
 
         A Delete also takes a pending soft End over, wherever it stopped. That
-        End may wait for good: for a cloud folder's uploads, for a Pod that
-        does not answer, between its stages (nobody but a person continues it
-        there), or for its snapshot. A Pod that is gone without one settles
-        it. An End of a workspace that never started keeps its intent, and so
-        does one the clean-up works on right now: the caller refuses the
-        Delete.
+        End may wait for good: for a cloud folder's uploads (nobody but a
+        person continues it there), for a Pod that does not answer, or for its
+        snapshot. A Pod that is gone without one settles it. An End of a
+        workspace that never started keeps its intent, and so does one the
+        clean-up works on right now: the caller refuses the Delete.
         """
         if disposition not in ("ended", "suspended"):
             raise ValueError("stateless retirement disposition is unknown")

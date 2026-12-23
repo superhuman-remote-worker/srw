@@ -19,13 +19,19 @@ alone until End has all of that: the Pod is the only thing that can give it.
 
 Unlike the hold of a finished job (``job_end_snapshot_hold``) it has no time
 limit. A job's end has one request that reads; an End that failed or died is
-taken up by the detector's settlement sweep, which reads the home folder again.
-A Pod whose snapshot keeps failing therefore stays, until it has one or a
-person deletes the Session.
+taken up by the detector's settlement sweep, which stops the shell and reads
+the home folder again. A Pod whose snapshot keeps failing therefore stays,
+until it has one, stops, or a person deletes the Session.
+
+The hold ends with its Pod, which is not in the database: once the cluster
+reports this exact Pod as stopped, its emptyDir is gone and keeping the object
+only blocks its node's drain. The clean-up therefore asks the cluster about
+the held intents (``list_session_end_held_workspace_cleanup_intents``), a page
+at each pass. A Pod it cannot read, or that is not there, stays held.
 
 The clean-up's list leaves a held intent out, and its guarded reconcile reads
-the same predicate again under the mutation guard. End, Delete and Resume
-reconcile their own intent without asking.
+the same predicate, and the Pod, again under the mutation guard. End, Delete
+and Resume reconcile their own intent without asking.
 
 Standard library only, as its twin for jobs.
 """

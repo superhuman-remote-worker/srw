@@ -29,6 +29,7 @@ import tempfile
 import unicodedata
 import uuid
 from collections.abc import Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Optional
@@ -61,6 +62,27 @@ CAPTURE_STOPPED_ERROR = (
 # The error of a capture or upload that timed out: the timeout itself carries
 # no text.
 CAPTURE_TIMED_OUT_ERROR = "The snapshot did not finish in time."
+
+# How much longer than configured the snapshot of an End may take. Only the
+# background End raises it, for its own attempt (``stale_agent_detector``): a
+# home folder that is too large for the usual limit gets through at some point.
+SNAPSHOT_LIMIT_FACTOR: ContextVar[float] = ContextVar(
+    "snapshot_limit_factor", default=1.0
+)
+SNAPSHOT_LIMIT_CEILING_S = 3600.0
+
+
+def snapshot_limit_seconds(name: str) -> float:
+    """The limit in the environment variable ``name``, 300 without one; a
+    raised one ends at an hour, or at the configured limit if that is longer."""
+    try:
+        configured = max(0.01, float(os.environ.get(name, "300")))
+    except ValueError:
+        configured = 300.0
+    return min(
+        configured * SNAPSHOT_LIMIT_FACTOR.get(),
+        max(configured, SNAPSHOT_LIMIT_CEILING_S),
+    )
 
 
 def _failure_text(exc: BaseException) -> str:
@@ -1795,18 +1817,11 @@ class SnapshotService:
                 stderr=asyncio.subprocess.PIPE,
             )
             stderr_task = asyncio.create_task(_read_stream_tail(process.stderr))
-            timeout_env = (
+            capture_timeout_s = snapshot_limit_seconds(
                 "STATELESS_TERMINAL_SNAPSHOT_TIMEOUT_S"
                 if strict_terminal
                 else "SNAPSHOT_CAPTURE_TIMEOUT_S"
             )
-            try:
-                capture_timeout_s = max(
-                    0.01,
-                    float(os.environ.get(timeout_env, "300")),
-                )
-            except (TypeError, ValueError):
-                capture_timeout_s = 300.0
             capture_deadline = asyncio.get_running_loop().time() + capture_timeout_s
 
             total_bytes = 0

@@ -41,6 +41,7 @@ from orchestrator.services.pinned_retirement import PinnedRetirementOperations
 from orchestrator.services.pinned_k8s_effect import PINNED_AUTHORITY_FINALIZER
 from orchestrator.services.session_provisioner import ensure_session_workspace
 from orchestrator.services.session_runtime_admission import thread_runtime_authority
+from orchestrator.services.snapshot_service import snapshot_limit_seconds
 from orchestrator.services.stateless_workspace_gate import (
     declared_thread_workspace_backend,
     stateless_session_workspace_check,
@@ -346,6 +347,17 @@ def idle_release_stop_reason(thread: Mapping[str, Any] | None) -> str:
     if marker is not None and (marker.get("disposition") or "ended") != "suspended":
         return "taken_over"
     return "person_acted"
+
+
+class SessionFilesLost(HTTPException):
+    """End's refusal once the Pod of a Session without a volume is gone, or has
+    stopped, and there is no snapshot of its home folder. No later End finds
+    the files either; only a Delete gets past it."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            503, detail="Required emptyDir snapshot was not durably captured"
+        )
 
 
 def session_workspace_lifecycle_busy() -> HTTPException:
@@ -1590,10 +1602,7 @@ async def reconcile_stateless_thread_retirement(
         )
     if runtime_authority == "exact_absent":
         if requires_snapshot and not snapshot_already_captured:
-            raise HTTPException(
-                status_code=503,
-                detail="Required emptyDir snapshot was not durably captured",
-            )
+            raise SessionFilesLost()
         if permanent:
             cleanup_intent = (
                 await container_provisioner.prepare_workspace_cleanup_intent(
@@ -1639,12 +1648,10 @@ async def reconcile_stateless_thread_retirement(
         if runtime_authority == "exact_terminal":
             if requires_snapshot and not snapshot_already_captured:
                 # An emptyDir whose runtime is already terminal cannot be
-                # archived now. Do not destroy its object or clear retirement
-                # authority without a previously committed snapshot proof.
-                raise HTTPException(
-                    status_code=503,
-                    detail="Required emptyDir snapshot was not durably captured",
-                )
+                # archived now. Do not clear retirement authority without a
+                # previously committed snapshot proof; the clean-up has the
+                # object.
+                raise SessionFilesLost()
             # Persist disposition and exact captured resource identities before
             # any Kubernetes effect. Permanent End cannot reuse preserve-only
             # authority to reclaim PVC/Service state.
@@ -1833,8 +1840,8 @@ async def reconcile_stateless_thread_retirement(
                         strict=True,
                         teardown_identity=teardown_identity,
                     ),
-                    timeout=float(
-                        os.environ.get("STATELESS_TERMINAL_RELEASE_TIMEOUT_S", "300")
+                    timeout=snapshot_limit_seconds(
+                        "STATELESS_TERMINAL_RELEASE_TIMEOUT_S"
                     ),
                 )
             except asyncio.TimeoutError as exc:
@@ -3109,7 +3116,7 @@ async def _end_thread_flow_owned(
                 try:
                     from shared.session_retirement import (
                         stateless_retirement_authority,
-                        stateless_retirement_release_authorized,
+                        stateless_retirement_past_residents,
                         stateless_settled_retirement_authority,
                     )
 
@@ -3121,7 +3128,7 @@ async def _end_thread_flow_owned(
                         and "_stateless_workspace_retirement_pending" in fresh_metadata
                         and "retained_startup_attention" not in expected_marker
                     ):
-                        expected_marker = stateless_retirement_release_authorized(
+                        expected_marker = stateless_retirement_past_residents(
                             fresh_metadata
                         )
                 except RuntimeError as exc:

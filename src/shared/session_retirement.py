@@ -746,8 +746,9 @@ async def keep_input_behind_idle_release_on_conn(
     )
 
 
-def stateless_retirement_release_authorized(metadata: Any) -> dict[str, Any]:
-    """Return exact terminal authority only when external cleanup may begin."""
+def stateless_retirement_past_residents(metadata: Any) -> dict[str, Any]:
+    """Return exact terminal authority whose residents are retired: the End can
+    go on without a person, its shell stage included."""
 
     marker = stateless_retirement_authority(metadata)
     if marker is None:
@@ -756,6 +757,13 @@ def stateless_retirement_release_authorized(metadata: Any) -> dict[str, Any]:
         raise RuntimeError("terminal claimant is not quiesced")
     if marker["resident_cleanup_required"] and not marker["residents_retired"]:
         raise RuntimeError("workspace residents are not retired")
+    return marker
+
+
+def stateless_retirement_release_authorized(metadata: Any) -> dict[str, Any]:
+    """Return exact terminal authority only when external cleanup may begin."""
+
+    marker = stateless_retirement_past_residents(metadata)
     if marker["shell_retirement_required"] and not marker["remote_retired"]:
         raise RuntimeError("workspace shell is not retired")
     return marker
@@ -1388,6 +1396,7 @@ __all__ = [
     "set_idle_release_wake_on_conn",
     "stateless_stop_markers",
     "stateless_retirement_authority",
+    "stateless_retirement_past_residents",
     "stateless_retirement_release_authorized",
     "stateless_settled_retirement_authority",
     "unresolved_claim_losses",
