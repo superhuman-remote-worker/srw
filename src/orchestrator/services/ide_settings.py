@@ -32,6 +32,7 @@ import base64
 import binascii
 import json
 import logging
+import math
 import os
 import shlex
 from typing import Any, Awaitable, Callable, Optional
@@ -120,10 +121,36 @@ def parse_pull_output(stdout: str) -> dict[str, dict]:
         except (binascii.Error, ValueError, UnicodeDecodeError):
             logger.warning("ide_settings: skipping unparseable config file %r", name)
         else:
-            if name:
+            if _tracked_config_name(name) and _config_clock(mtime):
                 result[name] = {"content": content, "mtime": mtime}
         i += 1  # step past the end marker
     return result
+
+
+def _tracked_config_name(name: object) -> bool:
+    """Whether the pull script can have sent this name: never a path elsewhere."""
+    if not isinstance(name, str) or any(ord(c) < 32 or ord(c) == 127 for c in name):
+        return False
+    if name in TRACKED_FILES:
+        return True
+    parts = name.split("/")
+    return (
+        len(parts) == 2
+        and parts[0] == SNIPPETS_SUBDIR
+        and parts[1] not in {"", ".", ".."}
+        and "\\" not in parts[1]
+    )
+
+
+def _config_clock(value: object, *, optional: bool = False) -> bool:
+    if optional and value is None:
+        return True
+    if type(value) not in {int, float}:
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 _EXT_THEME_FLAG = "THEME"
@@ -286,8 +313,18 @@ def build_seed_script(files: dict[str, dict]) -> str:
     script is both mounted into workspace containers (as a ConfigMap ``seed.sh``
     the entrypoint runs) and piped over SSH to VMs on ready / IDE-session restore.
     """
+    # Rows stored before the names were checked may still hold any path.
+    files = {
+        name: entry
+        for name, entry in files.items()
+        if _tracked_config_name(name)
+        and isinstance(entry, dict)
+        and _config_clock(entry.get("mtime"), optional=True)
+        and isinstance(entry.get("content", ""), str)
+    }
     if not files:
-        return "exit 0\n"
+        # Not "exit": the extension install follows in the same script.
+        return ":\n"
 
     parts: list[str] = [f"mkdir -p {CODE_SERVER_USER_DIR}/{SNIPPETS_SUBDIR}\n"]
     for name, entry in files.items():
@@ -318,9 +355,19 @@ def build_extension_install_script(items: dict[str, dict]) -> str:
 
     def _install(ext_id: str, version: str) -> str:
         ref = _shq(f"{ext_id}@{version}")
+        command = (
+            f"code-server --install-extension {ref} --extensions-dir {EXTENSIONS_DIR}"
+        )
+        # The whole command is quoted once more for su, so the version stays one
+        # argument there too. Only an older workspace image runs this as root;
+        # the present one and a VM run it as agent-host, for whom su would ask
+        # for a password.
         return (
-            f"su -c 'code-server --install-extension {ref} "
-            f"--extensions-dir {EXTENSIONS_DIR}' agent-host || true\n"
+            'if [ "$(/usr/bin/id -u)" = 0 ]; then\n'
+            f"  su -s /bin/sh agent-host -c {_shq(command)} || true\n"
+            "else\n"
+            f"  {command} || true\n"
+            "fi\n"
         )
 
     themes = [(k, v["version"]) for k, v in openvsx.items() if v.get("theme")]
@@ -1767,11 +1814,16 @@ class IdeSettingsStore:
 
         updated: list[str] = []
         for name, entry in pulled.items():
+            if not _tracked_config_name(name) or not isinstance(entry, dict):
+                continue
             mtime = entry.get("mtime")
-            if mtime is None:
+            if not _config_clock(mtime) or not isinstance(
+                entry.get("content", ""), str
+            ):
                 continue
             existing = files.get(name)
-            if existing is None or mtime > existing.get("mtime", float("-inf")):
+            prior_clock = existing.get("mtime") if isinstance(existing, dict) else None
+            if not _config_clock(prior_clock) or mtime > prior_clock:
                 files[name] = {"content": entry.get("content", ""), "mtime": mtime}
                 updated.append(name)
 

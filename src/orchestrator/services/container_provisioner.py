@@ -20145,8 +20145,10 @@ class ContainerProvisioner:
             _isolated_pod_exec,
             pod_name,
             self._namespace,
+            # As root, and exec searches the image's PATH, which starts with
+            # the agent's own folder: only the image's program may answer.
             command=[
-                "ssh-keygen",
+                "/usr/bin/ssh-keygen",
                 "-lf",
                 "/var/lib/srw-system/ssh/ssh_host_ed25519_key.pub",
                 "-E",

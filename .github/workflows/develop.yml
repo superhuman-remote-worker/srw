@@ -882,6 +882,7 @@ jobs:
             'cli/' \
             '.github/actions/' \
             'docker/prepare-tokenizer-cache.py' \
+            'docker/workspace-entrypoint.sh' 'docker/assert-workspace-contract.sh' \
             'cockpit/angular.json' 'docker/cockpit-nginx.conf' \
             'docker/Dockerfile.cockpit' \
             'harnesses/' 'docker/Dockerfile.harness-claude-code' 'examples/manifests/' \

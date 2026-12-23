@@ -5957,6 +5957,9 @@ class TestStrictStatelessWorkspaceCreation:
         assert (
             stream.call_args.args[0] is not p._core_api.connect_get_namespaced_pod_exec
         )
+        # It runs as root, and a bare name would be looked up on the image's
+        # PATH, which starts with a folder the agent writes.
+        assert stream.call_args.kwargs["command"][0] == "/usr/bin/ssh-keygen"
         isolated_client.close.assert_called_once_with()
 
     @pytest.mark.asyncio

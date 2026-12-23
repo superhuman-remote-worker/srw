@@ -124,7 +124,7 @@ echo "Asserting SRW workspace contract:"
 # Readiness: the pod is Ready when sshd answers on 30022 and agent-host can
 # log in with the key the entrypoint installs.
 _check "sshd"                      test -x /usr/sbin/sshd
-_check "ssh-keygen"                _on_path "ssh-keygen"
+_check "/usr/bin/ssh-keygen"       test -x /usr/bin/ssh-keygen
 _check "sftp-server"               test -x /usr/lib/openssh/sftp-server
 _check "sshd: Port 30022"          _sshd_setting "Port 30022"
 _check "sshd: AuthorizedKeysFile"  _sshd_setting "AuthorizedKeysFile /etc/ssh/authorized_keys/%u"
