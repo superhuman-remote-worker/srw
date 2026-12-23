@@ -277,19 +277,23 @@ class VMReadinessService:
 
     async def run(self, shutdown_event: asyncio.Event) -> None:
         logger.info("Same-cluster VM readiness prober started")
-        while not shutdown_event.is_set():
-            try:
-                await self.run_cycle()
-            except Exception:
-                logger.exception("VM readiness cycle failed")
-            try:
-                await asyncio.wait_for(shutdown_event.wait(), timeout=3.0)
-            except asyncio.TimeoutError:
-                pass
-        for task in self._tasks:
-            task.cancel()
-        if self._tasks:
-            await asyncio.gather(*self._tasks, return_exceptions=True)
+        try:
+            while not shutdown_event.is_set():
+                try:
+                    await self.run_cycle()
+                except Exception:
+                    logger.exception("VM readiness cycle failed")
+                try:
+                    await asyncio.wait_for(shutdown_event.wait(), timeout=3.0)
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            # Lost leadership cancels this loop; its probes must end with it.
+            probes = list(self._tasks)
+            for task in probes:
+                task.cancel()
+            if probes:
+                await asyncio.gather(*probes, return_exceptions=True)
         logger.info("Same-cluster VM readiness prober stopped")
 
     async def run_cycle(self) -> None:
