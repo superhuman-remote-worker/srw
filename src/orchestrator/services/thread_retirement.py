@@ -66,6 +66,7 @@ from orchestrator.services.vm_workspace_recovery_store import (
     complete_vm_cleanup_permit,
 )
 from shared.pinned_session_identity import PinnedSessionBinding
+from shared.workspace_disk import volume_uid_from_backing
 
 
 @dataclass(frozen=True, slots=True)
@@ -468,20 +469,21 @@ async def _restore_need_not_finish_before_end(
     permanent: bool,
     container_provisioner: Any,
 ) -> bool:
-    """A Session whose files wait in its snapshot that End need not restore.
+    """A Session whose files wait in its snapshot, or on its volume, that End
+    need not restore.
 
     Two shapes, both with the restore marker, no creation armed, and any
     pending retirement marker naming the same Pod:
 
     - asleep (:func:`stateless_workspace_asleep_for`): End and Delete retire
       the Pod as an absent Pod; its snapshot is the release's.
-    - a permanent Delete of a Session without a volume (``k8s-pod:``
-      backing) whose restore into a new Pod has not finished: ``restoring``
-      (the Pod is published, its files are not extracted), or ``ready`` with
-      the marker, which a restore published before 2026-09-26 could leave and
-      nothing now completes. The Delete gives the snapshot up and retires
-      that Pod as any other live Pod. The caller holds the lifecycle lock, so
-      no restore is running beside it.
+    - a permanent Delete of a Session whose restore into a new Pod has not
+      finished: ``restoring`` (the Pod is published, its files are not
+      extracted, or its volume is not attested), or ``ready`` with the
+      marker, which a restore published before 2026-09-26 could leave and
+      nothing now completes. The Delete gives the files up and retires that
+      Pod as any other live Pod. The caller holds the lifecycle lock, so no
+      restore is running beside it.
 
     Every other shape with the marker is restored first, as before.
     """
@@ -495,7 +497,7 @@ async def _restore_need_not_finish_before_end(
         return False
     if permanent and workspace.get("status") in {"restoring", "ready"}:
         backing = binding.get("backing_id") if isinstance(binding, Mapping) else None
-        return isinstance(backing, str) and backing.startswith("k8s-pod:")
+        return isinstance(backing, str) and backing.startswith(("k8s-pod:", "k8s-pvc:"))
     return await stateless_workspace_asleep_for(
         thread_id, workspace, runtime, container_provisioner=container_provisioner
     )
@@ -596,6 +598,7 @@ async def reconcile_stateless_thread_retirement(
     _build_agent_cloud_mount = dependencies.build_agent_cloud_mount
     _stateless_retirement_marker = stateless_retirement_marker
 
+    from orchestrator.services.agent_cloud_mounts import recorded_delivery
     from orchestrator.services.stateless_session_retirement import (
         ShellRetirementUnavailable,
         retire_stateless_session_shell,
@@ -1262,6 +1265,9 @@ async def reconcile_stateless_thread_retirement(
             # have uploaded their files. Otherwise the release gives itself
             # back; a refused cancel (End or Delete took the release over)
             # ends the pass too. Neither reaches the mark.
+            current_metadata = thread_metadata_object(current)
+            pod_is_dead = False
+
             async def cloud_mount(thread=current):
                 return await _build_agent_cloud_mount(
                     thread,
@@ -1275,10 +1281,25 @@ async def reconcile_stateless_thread_retirement(
             elif not await pod_attests():
                 give_back = "pod_not_live"
             else:
+                # A Session on a volume sleeps also after its Pod died. That
+                # Pod cannot answer, and it uploads nothing any more.
+                binding = current_metadata.get("_workspace_binding") or {}
+                pod_is_dead = (
+                    volume_uid_from_backing(binding.get("backing_id")) is not None
+                    and await container_provisioner.workspace_pod_authority(
+                        WorkspaceOwner.session(thread_id),
+                        expected_runtime_incarnation=pending["runtime_incarnation"],
+                    )
+                    == "exact_terminal"
+                )
                 # A write may still follow this answer: the strict check of
                 # the resident stage stays.
-                give_back = await workspace_uploads_refusal(
-                    current, terminal_token=terminal_token, cloud_mount=cloud_mount
+                give_back = (
+                    None
+                    if pod_is_dead
+                    else await workspace_uploads_refusal(
+                        current, terminal_token=terminal_token, cloud_mount=cloud_mount
+                    )
                 )
             if give_back is not None:
                 if await postgres_db.cancel_stateless_thread_idle_release(
@@ -1300,6 +1321,13 @@ async def reconcile_stateless_thread_retirement(
                         await postgres_db.get_thread(thread_id)
                     ),
                 }
+            if pod_is_dead and recorded_delivery(current_metadata):
+                logger.warning(
+                    "Session %s falls asleep after its workspace stopped by "
+                    "itself: files of its cloud folder that were not uploaded "
+                    "yet may be lost",
+                    thread_id,
+                )
 
     terminal_cloud_mount_cfg: dict[str, Any] | None = None
     if closure.get("resident_cleanup_required") and not closure.get(
@@ -1369,6 +1397,8 @@ async def reconcile_stateless_thread_retirement(
                         else type(exc).__name__
                     ),
                 )
+                # The cockpit shows the first sentence as it is, and knows it by
+                # its beginning (endRefusedForUploads).
                 raise HTTPException(
                     status_code=503,
                     detail=(
@@ -3311,6 +3341,9 @@ async def _end_thread_flow_owned(
                         )
                         or (str(terminal_backing_id or "").startswith("k8s-pod:"))
                     )
+                    # A Session on a volume keeps its files there: its mark of
+                    # sleep names no snapshot.
+                    and volume_uid_from_backing(terminal_backing_id) is None
                 )
                 if terminal_snapshot_exists and not snapshot_service.is_available:
                     raise HTTPException(

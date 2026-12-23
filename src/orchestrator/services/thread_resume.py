@@ -52,8 +52,10 @@ from orchestrator.services.session_runtime_admission import (
 )
 from orchestrator.services.stateless_workspace_gate import thread_metadata_object
 from orchestrator.services.thread_retirement import ThreadRetirementOperations
+from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 from shared.runtime.core.loader import canonical_config_name
 from shared.thread_rewind import UnsafeRewind
+from shared.workspace_disk import volume_uid_from_backing
 
 
 @dataclass(frozen=True, slots=True)
@@ -540,8 +542,6 @@ async def resume_thread(
                     )
                 settled = locked_metadata.get("_stateless_workspace_retirement_settled")
                 if isinstance(settled, dict) and "initial_creation" in settled:
-                    from orchestrator.services.workspace_lifecycle import WorkspaceOwner
-
                     if not await container_provisioner.validate_retained_initial_workspace_storage(
                         WorkspaceOwner.session(thread_id)
                     ):
@@ -570,6 +570,31 @@ async def resume_thread(
                             "can't be resumed; start a new Session"
                         ),
                     )
+                saved_volume_uid = volume_uid_from_backing(
+                    settled.get("backing_id") if isinstance(settled, dict) else None
+                )
+                if saved_volume_uid is not None:
+                    # Resumed without its volume, the Session would come back
+                    # empty, or wait for files that are gone.
+                    saved_volume = await container_provisioner.saved_volume_state(
+                        WorkspaceOwner.session(thread_id), pvc_uid=saved_volume_uid
+                    )
+                    if saved_volume == "missing":
+                        raise HTTPException(
+                            status_code=409,
+                            detail=(
+                                "The storage of this Session is gone, so it can't "
+                                "be resumed; start a new Session"
+                            ),
+                        )
+                    if saved_volume != "present":
+                        raise HTTPException(
+                            status_code=503,
+                            detail=(
+                                "The storage of this Session could not be checked. "
+                                "Try again."
+                            ),
+                        )
                 if not await postgres_db.resume_thread(thread_id):
                     raise HTTPException(
                         status_code=409,

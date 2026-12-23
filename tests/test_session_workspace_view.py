@@ -15,6 +15,7 @@ import pytest
 
 from orchestrator.services.session_workspace_view import (
     REASON_START_TIMED_OUT,
+    REASON_VOLUME_MISSING,
     projected_idle_release,
     session_container_lifecycle,
 )
@@ -256,6 +257,44 @@ def test_an_awake_session_whose_restore_is_on_its_way_is_waking(status, workspac
 def test_an_awake_session_with_an_asleep_record_and_nothing_armed_is_waking():
     # The admission woke it; its ensure has not armed the restore yet.
     assert session_container_lifecycle(_row("active", ASLEEP)) == _view("waking")
+
+
+def _without_its_volume(status="active", **missing):
+    """Woken, but the volume of the Pod that was released (A) is gone."""
+    return _row(
+        status,
+        {
+            **ASLEEP,
+            "_runtime_incarnation": POD_A,
+            "restore_volume_missing": {"replaces_uid": POD_A, "at": T1} | missing,
+        },
+    )
+
+
+@pytest.mark.parametrize("status", AWAKE_STATUSES)
+def test_a_wake_whose_volume_is_gone_is_waking_with_the_reason(status):
+    assert REASON_VOLUME_MISSING == "volume_missing"
+    assert session_container_lifecycle(_without_its_volume(status)) == _view(
+        "waking", reason_code="volume_missing"
+    )
+
+
+def test_a_missing_volume_is_not_shown_for_another_pod_or_another_state():
+    assert session_container_lifecycle(
+        _without_its_volume(replaces_uid=POD_B)
+    ) == _view("waking")
+    assert session_container_lifecycle(_without_its_volume(replaces_uid=None)) == _view(
+        "waking"
+    )
+    assert session_container_lifecycle(
+        _row("active", {**ASLEEP, "restore_volume_missing": "gone"})
+    ) == _view("waking")
+    # Asleep again, or on its way back: it is not what the person waits for.
+    asleep = session_container_lifecycle(_without_its_volume("suspended"))
+    assert (asleep["state"], asleep["reason_code"]) == ("suspended", None)
+    armed = json.loads(_without_its_volume()["metadata"])["workspace_container"]
+    armed["_runtime_creation"] = _restore_creation()
+    assert session_container_lifecycle(_row("active", armed)) == _view("waking")
 
 
 @pytest.mark.parametrize(

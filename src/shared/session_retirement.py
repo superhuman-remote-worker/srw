@@ -16,6 +16,8 @@ from datetime import datetime, timezone
 from typing import Any, AsyncIterator
 from uuid import UUID
 
+from shared.workspace_disk import volume_uid_from_backing
+
 
 CLAIM_RETIREMENT_KEY = "_stateless_claim_retirement"
 WORKSPACE_RETIREMENT_PENDING_KEY = "_stateless_workspace_retirement_pending"
@@ -849,10 +851,14 @@ def stateless_settled_retirement_authority(
         retained = unpublished.get("retained")
         restored = unpublished.get("restored")
         # A refused restore's files wait in the snapshot of the Pod it
-        # replaces, whose binding the Session keeps.
+        # replaces, or on that Pod's volume; the Session keeps the binding.
+        # Which claim it was, the database checks against ``restored``.
         if restored is not None:
+            volume_uid = volume_uid_from_backing(backing_id)
             expected_backing = (
                 f"k8s-pod:{unpublished['namespace']}:{restored['replaces_uid']}"
+                if volume_uid is None
+                else f"k8s-pvc:{unpublished['namespace']}:{volume_uid}"
             )
         elif retained is not None:
             expected_backing = (

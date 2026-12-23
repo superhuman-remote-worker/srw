@@ -44,6 +44,7 @@ from shared.workspace_disk import (
     WorkspaceTermination,
     WorkspaceVolumeGrowth,
     format_bytes,
+    volume_uid_from_backing,
 )
 from shared.workspace_recovery import WorkspaceRecoveryCode
 from shared.tls_trust import TrustCaSource
@@ -190,6 +191,9 @@ WORKSPACE_RESTORE_REFUSALS_KEY = "restore_refusals"
 # become ready within the restore start deadline or stopped before it was
 # ready, for one released Pod (written by the database's give-back).
 WORKSPACE_RESTORE_START_TIMEOUTS_KEY = "restore_start_timeouts"
+# A wake stopped because the claim the files are on is gone, for one released
+# Pod (written by the database's record of the missing volume).
+WORKSPACE_RESTORE_VOLUME_MISSING_KEY = "restore_volume_missing"
 # How long a give-back of a Session's unstarted restore Pod waits for that
 # Pod's retirement within one ensure pass; a retirement still waiting for the
 # Pod's process zero then continues on a later pass or in the cleanup sweep.
@@ -6426,6 +6430,11 @@ class ContainerProvisioner:
         :meth:`finalize_stateless_workspace_recreation_deletion` and restores.
         None otherwise, without any effect: an asleep (``suspended``) Session
         is refused by the creation context and stays asleep.
+
+        A Session on a volume is armed only while its claim is there: armed
+        without it, the wake could never finish, and neither could End or
+        Delete. A missing claim is recorded and logged once
+        (:meth:`_restore_volume_is_present`).
         """
 
         if owner.kind != "session" or not self._k8s_available or self._db is None:
@@ -6452,9 +6461,84 @@ class ContainerProvisioner:
             dict,
         ):
             return None
+        if not await self._restore_volume_is_present(
+            owner, expected_runtime_incarnation
+        ):
+            return None
         return await self._arm_stateless_creation(
             owner, expected_runtime_incarnation, "restore"
         )
+
+    async def _restore_volume_is_present(
+        self, owner: WorkspaceOwner, released_uid: str
+    ) -> bool:
+        """The claim the sleeping Session is bound to is there, or it needs none.
+
+        A missing claim is recorded on the woken Session's record and logged,
+        once for the released Pod. An API that does not answer is not a
+        missing claim: nothing is written, and a later pass asks again.
+        """
+
+        metadata = thread_metadata_object(await self._db.get_thread(owner.id))
+        binding = metadata.get("_workspace_binding")
+        pvc_uid = volume_uid_from_backing(
+            binding.get("backing_id") if isinstance(binding, dict) else None
+        )
+        if pvc_uid is None:
+            return True
+        state = await self.saved_volume_state(owner, pvc_uid=pvc_uid)
+        if state == "missing":
+            if await self._db.record_stateless_restore_volume_missing(
+                owner.id, replaces_uid=released_uid
+            ):
+                logger.warning(
+                    "Session %s cannot wake: its volume is gone (claim %s, UID %s). "
+                    "End or delete the Session; if that claim comes back, the "
+                    "next wake uses it.",
+                    owner.id,
+                    _pvc_name_for(owner),
+                    pvc_uid,
+                )
+        elif state == "unknown":
+            logger.info(
+                "The volume of Session %s could not be checked (claim %s); its "
+                "wake waits for the next try",
+                owner.id,
+                _pvc_name_for(owner),
+            )
+        return state == "present"
+
+    async def saved_volume_state(
+        self, owner: WorkspaceOwner, *, pvc_uid: str
+    ) -> Literal["present", "missing", "unknown"]:
+        """Whether the claim ``pvc_uid`` that keeps the owner's files is there.
+
+        One read of the owner's claim; it writes nothing. ``missing``: there
+        is no such claim, it has another UID, or it is being deleted.
+        ``present``: it has that UID and is the owner's, unchanged.
+        ``unknown``: anything else, also an API that does not answer.
+        """
+
+        if not self._k8s_available:
+            return "unknown"
+        pvc_name = _pvc_name_for(owner)
+        try:
+            claim = await self._bounded_kubernetes_call(
+                self._core_api.read_namespaced_persistent_volume_claim,
+                name=pvc_name,
+                namespace=self._namespace,
+            )
+            observed = str(claim.metadata.uid or "")
+            if observed and (
+                observed != pvc_uid or claim.metadata.deletion_timestamp is not None
+            ):
+                return "missing"
+            self._require_stateless_pvc_identity(
+                claim, owner=owner, pvc_name=pvc_name, allow_any_storage_class=True
+            )
+        except Exception as exc:
+            return "missing" if getattr(exc, "status", None) == 404 else "unknown"
+        return "present"
 
     async def _arm_stateless_creation(
         self, owner: WorkspaceOwner, expected_uid: str, mode: str

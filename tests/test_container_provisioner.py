@@ -8385,6 +8385,77 @@ class TestWorkspaceNamedResourceAuthority:
         assert p._core_api.read_namespaced_pod.call_count == 2
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("answer", "state"),
+        [
+            ("present", "present"),
+            (404, "missing"),
+            ("another_uid", "missing"),
+            ("another_uid_and_owner", "missing"),
+            ("deleting", "missing"),
+            ("another_owner", "unknown"),
+            ("no_uid", "unknown"),
+            (403, "unknown"),
+            ("timeout", "unknown"),
+        ],
+    )
+    async def test_saved_volume_state(self, answer, state):
+        p = self._provisioner()
+        read = p._core_api.read_namespaced_persistent_volume_claim
+        uid = "12345678-aaaa-4bbb-8ccc-dddddddddddd"
+        claim = TestStrictStatelessWorkspaceCreation._claim
+        if isinstance(answer, int):
+            read.side_effect = ApiException(status=answer)
+        elif answer == "timeout":
+            read.side_effect = TimeoutError("the API did not answer")
+        else:
+            read.return_value = {
+                "present": lambda: claim(p),
+                "another_uid": lambda: claim(p, uid=uid),
+                "another_uid_and_owner": lambda: claim(p, uid=uid, owner_id="other"),
+                "deleting": lambda: claim(p, deleting=True),
+                "another_owner": lambda: claim(p, owner_id="other"),
+                "no_uid": lambda: claim(p, uid=None),
+            }[answer]()
+
+        assert await p.saved_volume_state(self.OWNER, pvc_uid=self.RESOURCE_UID) == (
+            state
+        )
+
+        # One read, and nothing else.
+        assert [call[0] for call in p._core_api.method_calls] == [
+            "read_namespaced_persistent_volume_claim"
+        ]
+        assert read.call_args.kwargs["name"] == f"pvc-ws-thread-{self.OWNER.id[:12]}"
+
+    @pytest.mark.asyncio
+    async def test_saved_volume_state_of_a_job(self):
+        from orchestrator.services.container_provisioner import _pvc_name_for
+
+        p = self._provisioner()
+        job = WorkspaceOwner.job(self.OWNER.id)
+        read = p._core_api.read_namespaced_persistent_volume_claim
+        read.return_value = TestStrictStatelessWorkspaceCreation._claim(p, owner=job)
+
+        assert await p.saved_volume_state(job, pvc_uid=self.RESOURCE_UID) == "present"
+        assert read.call_args.kwargs["name"] == _pvc_name_for(job)
+        # A Session of the same id is another owner.
+        assert (
+            await p.saved_volume_state(self.OWNER, pvc_uid=self.RESOURCE_UID)
+            == "unknown"
+        )
+
+    @pytest.mark.asyncio
+    async def test_saved_volume_state_is_unknown_without_kubernetes(self):
+        p = self._provisioner()
+        p._k8s_available = False
+
+        assert (
+            await p.saved_volume_state(self.OWNER, pvc_uid=self.RESOURCE_UID)
+            == "unknown"
+        )
+
+    @pytest.mark.asyncio
     async def test_s36_terminal_capture_combines_uid_and_ssh_attestations(self):
         from orchestrator.services.container_provisioner import (
             WorkspaceRuntimeAttestation,

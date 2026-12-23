@@ -605,15 +605,67 @@ async def test_a_permanent_delete_removes_the_claim_an_earlier_runtime_left_behi
 
 
 @pytest.mark.asyncio
-async def test_a_volume_session_whose_claim_is_gone_resumes_on_a_new_empty_one(
+async def test_end_of_an_awake_session_on_a_volume_is_unchanged(
+    database, actor, monkeypatch
+):
+    """Nothing is restored after such an End: Resume creates a Pod on the
+    claim, as before Sessions on a volume fell asleep."""
+    case = await ready_session(database, actor, monkeypatch, pvc_enabled=True)
+    assert await end(case, database) == {"status": "ended"}
+
+    assert await initial.resume_case(database, case, actor)
+
+    resumed = await database.get_thread(case.thread_id)
+    assert metadata(resumed)["workspace_container"]["_runtime_creation"] == {
+        "generation": str(resumed["runtime_generation"]),
+        "mode": "create",
+        "attempted": False,
+        "replaces_uid": None,
+    }
+    passes = await ensure_passes(case, database)
+    assert passes[-1].outcome == EnsureOutcome.READY
+    assert case.cluster.objects["pvc"].metadata.uid == case.pvc_uid
+    case.suspension._extract_snapshot.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_session_ended_with_a_volume_that_is_gone_is_not_resumed(
+    database, actor, monkeypatch
+):
+    """It would come back on a new, empty volume (D6: stop and say so)."""
+    case = await ready_session(database, actor, monkeypatch, pvc_enabled=True)
+    assert await end(case, database) == {"status": "ended"}
+    del case.cluster.objects["pvc"]
+    before = await database.get_thread(case.thread_id)
+
+    with pytest.raises(HTTPException) as refused:
+        await initial.resume_case(database, case, actor)
+
+    assert (refused.value.status_code, refused.value.detail) == (
+        409,
+        "The storage of this Session is gone, so it can't be resumed; "
+        "start a new Session",
+    )
+    assert await database.get_thread(case.thread_id) == before
+    assert before["status"] == "ended"
+    assert await delete(case, database) == {"status": "deleted"}
+    assert await database.get_thread(case.thread_id) is None
+    assert case.cluster.objects == {}
+
+
+@pytest.mark.asyncio
+async def test_a_volume_session_whose_claim_goes_after_its_resume_gets_a_new_empty_one(
     database, actor, monkeypatch, caplog
 ):
     case = await ended_with_a_volume_then_volumes_off(database, actor, monkeypatch)
+    assert await initial.resume_case(database, case, actor)
     del case.cluster.objects["pvc"]
     caplog.set_level(logging.WARNING, logger=PROVISIONER_LOGGER)
     caplog.clear()
 
-    await resume_until_ready(case, database, actor)
+    passes = await ensure_passes(case, database)
+
+    assert passes[-1].outcome == EnsureOutcome.READY
 
     pvc_name = f"pvc-ws-thread-{str(case.thread_id)[:12]}"
     assert claim_name_of_the_home(case.cluster.objects["pod"]) == pvc_name

@@ -279,15 +279,21 @@ def _decoded_metadata(thread: dict) -> dict:
     return metadata if isinstance(metadata, dict) else {}
 
 
-def _on_a_volume(thread: dict | None) -> bool:
-    """The Session's home folder is on a volume, which outlives its Pod."""
+def _volume_uid(thread: dict | None) -> str | None:
+    """The UID of the claim the Session's home folder is on; None without one."""
     if thread is None:
-        return False
+        return None
     binding = _decoded_metadata(thread).get("_workspace_binding")
     return (
-        isinstance(binding, dict)
-        and volume_uid_from_backing(binding.get("backing_id")) is not None
+        volume_uid_from_backing(binding.get("backing_id"))
+        if isinstance(binding, dict)
+        else None
     )
+
+
+def _on_a_volume(thread: dict | None) -> bool:
+    """The Session's home folder is on a volume, which outlives its Pod."""
+    return _volume_uid(thread) is not None
 
 
 async def _store_not_needed() -> bool:
@@ -1283,6 +1289,8 @@ class ContainerIdleReleaseService:
         "not live". On a volume a Pod that died while its object is still
         there can be released too: nothing of it runs, and its files are not
         in it. Without the object nothing proves that its processes stopped.
+        On a volume the claim must be the Session's own as well
+        (:meth:`_keeps_its_own_claim`).
         """
         workspace = (
             _decoded_metadata(thread).get("workspace_container") if thread else None
@@ -1305,9 +1313,36 @@ class ContainerIdleReleaseService:
                 "Pod of Session %s could not be read: %s", thread_id, type(exc).__name__
             )
             return True
-        if authority == "exact_terminal" and _on_a_volume(thread):
-            return False
+        if _on_a_volume(thread):
+            return authority not in {
+                "exact_live",
+                "exact_terminal",
+            } or not await self._keeps_its_own_claim(thread_id, thread, runtime)
         return authority != "exact_live"
+
+    async def _keeps_its_own_claim(
+        self, thread_id: str, thread: dict | None, runtime: str
+    ) -> bool:
+        """The claim the Pod's deletion would keep is the one the Session is
+        bound to. With another one the Session could never wake again, and a
+        claim that is being deleted is held only by the Pod.
+        """
+        try:
+            identity = await self._provisioner.capture_workspace_teardown_identity(
+                WorkspaceOwner.session(thread_id), expected_runtime_incarnation=runtime
+            )
+        except WorkspaceRuntimeAuthorityError as exc:
+            logger.info("Volume of Session %s cannot be attested: %s", thread_id, exc)
+            return False
+        if identity.pvc_uid == _volume_uid(thread):
+            return True
+        logger.info(
+            "Session %s does not go to sleep: the claim of its Pod (UID %s) is "
+            "not the one it is bound to",
+            thread_id,
+            identity.pvc_uid,
+        )
+        return False
 
     async def _fresh_release_does_not_fit(
         self, thread_id: str, thread: dict | None
@@ -1411,7 +1446,9 @@ class ContainerIdleReleaseService:
     def _pod_attests(self, thread_id: str) -> Callable[[], Awaitable[bool]]:
         """Whether the Pod is the exact live one the pending release names, by
         the comparisons the capture makes. Any error is "not live". On a
-        volume a dead Pod needs no attestation: nothing connects to it."""
+        volume a dead Pod needs no attestation: nothing connects to it; live
+        or dead, its claim must be the Session's own
+        (:meth:`_keeps_its_own_claim`)."""
 
         async def attests() -> bool:
             try:
@@ -1421,15 +1458,16 @@ class ContainerIdleReleaseService:
                     return False
                 owner = WorkspaceOwner.session(thread_id)
                 runtime = pending.get("runtime_incarnation")
-                if (
-                    _on_a_volume(thread)
-                    and isinstance(runtime, str)
-                    and await self._provisioner.workspace_pod_authority(
-                        owner, expected_runtime_incarnation=runtime
-                    )
-                    == "exact_terminal"
-                ):
-                    return True
+                if _on_a_volume(thread) and isinstance(runtime, str):
+                    if not await self._keeps_its_own_claim(thread_id, thread, runtime):
+                        return False
+                    if (
+                        await self._provisioner.workspace_pod_authority(
+                            owner, expected_runtime_incarnation=runtime
+                        )
+                        == "exact_terminal"
+                    ):
+                        return True
                 identity = await self._session_pod_identity(owner)
                 live = _attested_live_pod(
                     identity,

@@ -80,9 +80,11 @@ def give_back():
     return test_stateless_refused_restore_give_back_real_postgres
 
 
-async def restore_pod_refused(database, actor, monkeypatch):
+async def restore_pod_refused(database, actor, monkeypatch, *, pvc_enabled=False):
     """Asleep, woken by a message, and the restore's Pod create refused."""
-    case = await idle.asleep_session(database, actor, monkeypatch)
+    case = await idle.asleep_session(
+        database, actor, monkeypatch, pvc_enabled=pvc_enabled
+    )
     idle.restored_pods_have_their_own_host_key(monkeypatch)
     await idle.admit(database, case)
 
@@ -1063,6 +1065,97 @@ async def test_after_the_resume_a_refused_restore_pod_keeps_end_and_delete_on_th
     )
     assert ensures
     assert_live_and_unended(thread)
+
+
+# The same on a volume: the files wait on the claim, not in a snapshot.
+
+
+@pytest.mark.asyncio
+async def test_end_and_resume_of_a_refused_wake_on_a_volume_keep_the_files(
+    database, actor, monkeypatch
+):
+    case = await restore_pod_refused(database, actor, monkeypatch, pvc_enabled=True)
+    idle_protocol.with_deletable_snapshots(case)
+    restored = await restored_lineage(database, case)
+    creates = case.cluster.pod_create_calls
+
+    assert await idle.end_or_delete(database, case, permanent=False, force=True) == {
+        "status": "ended"
+    }
+
+    await assert_ended_keeping_the_snapshot(
+        database, case, creates=creates, restored=restored
+    )
+    ended = await database.get_thread(case.thread_id)
+    assert (
+        metadata(ended)["_stateless_workspace_retirement_settled"]["backing_id"]
+        == f"k8s-pvc:agent-workspaces:{case.pvc_uid}"
+    )
+    assert case.cluster.objects["pvc"].metadata.uid == case.pvc_uid
+    # A Delete after such an End is refused, as without a volume.
+    with pytest.raises(HTTPException) as refused_delete:
+        await idle.end_or_delete(database, case, permanent=True, force=True)
+    assert (refused_delete.value.status_code, refused_delete.value.detail) == (
+        409,
+        ENDED_DURING_A_REFUSAL,
+    )
+
+    accept_again(case, monkeypatch)
+    await resume(database, case, actor)
+    await assert_resumed_into_a_restore_of(database, case, ended=ended)
+    passes = await end_resume.ensure_passes(case, database)
+
+    assert passes[-1].outcome == EnsureOutcome.READY
+    assert case.cluster.pod_create_calls == creates + 1
+    assert case.cluster.objects["pvc"].metadata.uid == case.pvc_uid
+    case.suspension._extract_snapshot.assert_not_awaited()
+    assert "_runtime_creation" not in await workspace_of(database, case)
+    assert await end_thread(database, case, permanent=True, force=True) == {
+        "status": "deleted"
+    }
+    assert case.cluster.objects == {}
+
+
+@pytest.mark.asyncio
+async def test_the_end_of_a_refused_wake_needs_the_claim_the_session_is_bound_to(
+    database, actor, monkeypatch
+):
+    case = await restore_pod_refused(database, actor, monkeypatch, pvc_enabled=True)
+    unpublished = await database.get_stateless_unpublished_creation_candidate(
+        case.thread_id, namespace="agent-workspaces"
+    )
+    assert unpublished["restored"] == await restored_lineage(database, case)
+    found = {}
+    async with database.acquire() as conn, conn.transaction():
+        row = await conn.fetchrow(
+            "SELECT id, status::text AS status, execution_lane, runtime_generation, "
+            "metadata FROM threads WHERE id=$1::uuid FOR UPDATE",
+            case.thread_id,
+        )
+        for backing in (
+            f"k8s-pvc:agent-workspaces:{case.pvc_uid}",
+            f"k8s-pvc:agent-workspaces:{uuid4()}",
+            f"k8s-pvc:elsewhere:{case.pvc_uid}",
+            f"k8s-pod:agent-workspaces:{case.pod_uid}",
+        ):
+            state = dict(metadata(row))
+            state["_workspace_binding"] = {
+                **state["_workspace_binding"],
+                "backing_id": backing,
+            }
+            # An in-memory row: the schema forbids storing another binding.
+            found[
+                backing
+            ] = await database._unpublished_creation_retirement_is_current_on_conn(
+                conn,
+                {**dict(row), "metadata": json.dumps(state)},
+                unpublished,
+                admission=True,
+            )
+
+    own, *others = found.values()
+    assert str(own["id"]) == unpublished["reservation_id"]
+    assert others == [None, None, None]
 
 
 # A restore Pod stopped by its network gate (Task 5).

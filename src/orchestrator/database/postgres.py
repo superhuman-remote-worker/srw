@@ -277,6 +277,7 @@ from shared.workspace_disk import (
     decide_memory_growth,
     new_memory_growth_record,
     recorded_termination,
+    volume_uid_from_backing,
     workspace_disk_full_action,
     workspace_hold_facts,
     workspace_kept_clause,
@@ -514,6 +515,10 @@ def restore_refusal_pause_seconds(given_back: int) -> int:
 # did not become ready within the restore start deadline, or stopped before
 # it was ready, for one released Pod (``replaces_uid``).
 _RESTORE_START_TIMEOUTS_KEY = "restore_start_timeouts"
+
+# A Session's wake stopped before its restore was armed because the claim its
+# files are on is gone, for one released Pod (``replaces_uid``).
+_RESTORE_VOLUME_MISSING_KEY = "restore_volume_missing"
 
 # The creation reservation a cleanup record ``i`` was handed off from, by its
 # number: ``lifecycle_fingerprint.cancelled_creation_generation``, written
@@ -25667,6 +25672,8 @@ class PostgresDB:
                     "replaces_uid": expected_runtime,
                 }
                 workspace[_STATELESS_RUNTIME_CREATION_KEY] = next_marker
+                # The caller found the claim: it is not missing any more.
+                workspace.pop(_RESTORE_VOLUME_MISSING_KEY, None)
                 metadata["workspace_container"] = workspace
                 result = await conn.execute(
                     """
@@ -26100,19 +26107,22 @@ class PostgresDB:
         Pod's process zero, deletes it and settles its cleanup intent; the
         projection keeps no runtime. That settled deletion is both the source
         the restore names and the receipt that cleared the runtime. End of a
+        Session asleep on its volume retires the released Pod the same way and
+        keeps its claim, which the deletion names. End of a
         woken Session whose restore Pod the cluster refused writes no deletion:
         the clear the wake wrote for the released Pod stays its last record,
         and serves the same way. Anything that does not prove that exact Pod
         gone answers None: a newer or unsettled intent (other than the
         deletion of a restore Pod given back before it was ready, of any
-        generation), a reclaim, a volume, a missing process-zero receipt, or
-        a binding that names another backing.
+        generation), a reclaim, a missing process-zero receipt, or a binding
+        that names another backing than the claim the deletion kept, or, when
+        it kept none, than that Pod.
         """
         if workspace.get("status") != "deleted":
             return None
         # The owner's latest record must itself be End's deletion of this Pod,
         # or the wake's clear of it that an End through the refusal left: End
-        # leaves no newer record, and its Pod had no volume. The deletions of
+        # leaves no newer record. The deletions of
         # restore Pods given back before they were ready are looked past, also
         # those an earlier generation asked for (Resume after an End through
         # a refused retry).
@@ -26121,7 +26131,6 @@ class PostgresDB:
         )
         if (
             latest is None
-            or latest["pvc_uid"] is not None
             or not _settled_preserved_cleanup_matches(
                 latest, runtime=expected_runtime, target="deleted"
             )
@@ -26181,6 +26190,67 @@ class PostgresDB:
                     expected_runtime=marker["replaces_uid"],
                 )
                 return proof[0] if proof is not None and proof[1] is not None else None
+
+    async def record_stateless_restore_volume_missing(
+        self,
+        thread_id: str,
+        *,
+        replaces_uid: str,
+    ) -> bool:
+        """Record that a woken Session's wake stopped: its claim is gone.
+
+        Under the thread's row lock, only while the woken Session is still
+        asleep for exactly the Pod ``replaces_uid``, with no restore armed.
+        Written once for that Pod; True when this call wrote it. Arming a
+        restore (the claim is there again) drops it.
+        """
+
+        try:
+            thread_uuid = UUID(str(thread_id))
+        except (TypeError, ValueError):
+            return False
+        replaces_uid = _canonical_uuid_text(
+            replaces_uid, label="released workspace runtime incarnation"
+        )
+        async with self.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    "SELECT status::text AS status, execution_lane, "
+                    "runtime_generation, metadata, now() AS database_now "
+                    "FROM threads WHERE id = $1 FOR UPDATE",
+                    thread_uuid,
+                )
+                if row is None:
+                    return False
+                try:
+                    metadata, workspace, runtime, marker = (
+                        _stateless_runtime_creation_context(row)
+                    )
+                except RuntimeError:
+                    return False
+                recorded = workspace.get(_RESTORE_VOLUME_MISSING_KEY)
+                if (
+                    runtime != replaces_uid
+                    or marker is not None
+                    or workspace.get("status") != "suspended"
+                    or workspace.get("_snapshot_restore_required") is not True
+                    or isinstance(recorded, dict)
+                    and recorded.get("replaces_uid") == replaces_uid
+                ):
+                    return False
+                workspace[_RESTORE_VOLUME_MISSING_KEY] = {
+                    "replaces_uid": replaces_uid,
+                    "at": row["database_now"].isoformat(),
+                }
+                metadata["workspace_container"] = workspace
+                return (
+                    await conn.execute(
+                        "UPDATE threads SET metadata = $2::jsonb WHERE id = $1",
+                        thread_uuid,
+                        json.dumps(metadata),
+                    )
+                    == "UPDATE 1"
+                )
 
     async def _refused_stateless_restore_on_conn(
         self,
@@ -50553,10 +50623,11 @@ class PostgresDB:
         replace the first-generation rule that nothing else ever existed.
 
         A woken Session's refused restore names its ``restored`` lineage: the
-        released Pod A it replaces (the binding still names A, and the restore
-        marker stays), A's settled suspension S whose restore claimed the
-        creation, and the clear D the wake wrote for A. D must still be the
-        owner's latest cleanup and none may be open, in place of that rule.
+        released Pod A it replaces (the binding still names A, or the claim A
+        was on, and the restore marker stays), A's settled suspension S whose
+        restore claimed the creation, and the clear D the wake wrote for A. D
+        must still be the owner's latest cleanup, name the claim the binding
+        names, and none may be open, in place of that rule.
         """
         from shared.session_retirement import (
             active_claim_authority,
@@ -50576,11 +50647,22 @@ class PostgresDB:
         workspace = metadata.get("workspace_container")
         binding = metadata.get("_workspace_binding")
         if restored is not None:
+            # The claim of a Session on a volume; the clear D is held against
+            # it below.
+            restored_pvc_uid = (
+                volume_uid_from_backing(binding.get("backing_id"))
+                if isinstance(binding, dict)
+                else None
+            )
             lineage_matches = bool(
                 isinstance(binding, dict)
                 and isinstance(workspace, dict)
                 and binding.get("backing_id")
-                == f"k8s-pod:{unpublished['namespace']}:{restored['replaces_uid']}"
+                == (
+                    f"k8s-pod:{unpublished['namespace']}:{restored['replaces_uid']}"
+                    if restored_pvc_uid is None
+                    else f"k8s-pvc:{unpublished['namespace']}:{restored_pvc_uid}"
+                )
                 and workspace.get("namespace") == unpublished["namespace"]
             )
         elif retained is None:
@@ -50749,6 +50831,8 @@ class PostgresDB:
                 )
                 or latest is None
                 or str(latest["id"]) != restored["clear_intent_id"]
+                or (None if latest["pvc_uid"] is None else str(latest["pvc_uid"]))
+                != restored_pvc_uid
                 or await conn.fetchval(
                     "SELECT EXISTS (SELECT 1 FROM "
                     "managed_repository_workspace_cleanup_intents "
@@ -53743,10 +53827,13 @@ class PostgresDB:
                             return False
                         if (
                             restore_required
-                            and str(settled_backing or "").startswith("k8s-pod:")
+                            and str(settled_backing or "").startswith(
+                                ("k8s-pod:", "k8s-pvc:")
+                            )
                             and settled["runtime_incarnation"] is not None
                         ):
-                            # End captured this Pod's strict snapshot and
+                            # End kept this Pod's files (its strict snapshot,
+                            # or the volume the Session was asleep on) and
                             # settled its deletion. Name the Pod, so that the
                             # restore takes only that settled deletion as the
                             # proof the Pod is gone.
@@ -53779,6 +53866,7 @@ class PostgresDB:
                         # deadline were an earlier restore's; this one counts
                         # its own.
                         next_workspace.pop(_RESTORE_START_TIMEOUTS_KEY, None)
+                        next_workspace.pop(_RESTORE_VOLUME_MISSING_KEY, None)
                         resume_creation_mode = (
                             "restore" if restore_required else "create"
                         )

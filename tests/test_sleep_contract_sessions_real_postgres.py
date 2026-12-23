@@ -534,12 +534,6 @@ class TestSessionWithoutVolume(SleepContract):
 
 
 class TestSessionOnAVolume(SleepContract):
-    gaps = {
-        "a_missing_volume_stops_the_wake": (
-            "Slice 2, task 5: a wake does not check for a missing volume"
-        ),
-    }
-
     @pytest_asyncio.fixture
     async def kind(self, database, actor, monkeypatch):
         return await session_kind(database, actor, monkeypatch, pvc_enabled=True)
