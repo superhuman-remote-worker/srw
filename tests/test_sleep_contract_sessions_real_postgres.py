@@ -535,27 +535,6 @@ class TestSessionWithoutVolume(SleepContract):
 
 class TestSessionOnAVolume(SleepContract):
     gaps = {
-        **dict.fromkeys(
-            (
-                "a_waiting_workspace_falls_asleep",
-                "unfinished_work_keeps_it_awake",
-                "the_clock_starts_at_the_last_access",
-                "files_survive",
-                "a_reply_before_the_stop_wins",
-                "a_reply_after_the_stop_is_kept",
-                "opening_wakes_without_work",
-                "a_reply_wakes_and_work_goes_on",
-                "two_wakes_make_one_compute",
-                "a_restart_during_sleep_loses_nothing",
-                "a_restart_during_wake_loses_nothing",
-                "a_failed_sleep_is_visible_and_loses_nothing",
-                "a_failed_wake_leaves_it_asleep",
-                "end_while_asleep",
-                "delete_while_asleep",
-                "switched_off_it_still_wakes",
-            ),
-            "Slice 2, task 4: the idle release leaves volumes out",
-        ),
         "a_missing_volume_stops_the_wake": (
             "Slice 2, task 5: a wake does not check for a missing volume"
         ),

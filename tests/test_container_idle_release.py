@@ -1666,7 +1666,8 @@ class SessionLockDB(FakeDB):
         self.lock_calls.append((thread_id, wait))
         yield self.lock_free
 
-    #: The thread a switched-off release reads; None: it must read none.
+    #: The thread a release reads that is switched off or has no store; None: it
+    #: must read none.
     thread: dict | None = None
 
     async def get_thread(self, thread_id):
@@ -1754,15 +1755,19 @@ def test_release_session_skips(world, monkeypatch, reason):
         db=db,
         session_retirement=None if reason == "not_configured" else "operations",
     )
-    if reason == "switch_off":
-        monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED")
-        # A waiting Session without a pending release.
+    if reason in {"switch_off", "store_unavailable"}:
+        # A waiting Session without a volume and without a pending release.
         db.thread = {
             "id": THREAD_ID,
             "status": "awaiting_user",
             "execution_lane": "stateless",
-            "metadata": {"workspace_container": {"status": "ready"}},
+            "metadata": {
+                "workspace_container": {"status": "ready"},
+                "_workspace_binding": {"backing_id": f"k8s-pod:ns:{THREAD_ID}"},
+            },
         }
+    if reason == "switch_off":
+        monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED")
     elif reason == "store_unavailable":
         service._snapshot_service.available = False
 

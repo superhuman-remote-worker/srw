@@ -16,7 +16,7 @@ gives the lease back.
 
 An SSH connection to a Session whose workspace an idle release put to sleep
 wakes it (:func:`admit_session_ssh_access`): no message, no input and no
-agent turn; the scheduled ensure restores its files into a new Pod and the
+agent turn; the scheduled ensure brings its files back into a new Pod and the
 person is told to reconnect. A connection to an awake Session whose restore is
 on its way schedules that ensure again, so a restore that failed once is tried
 again. The IDE never wakes a Session.
@@ -161,7 +161,7 @@ def _is_container_session(
     metadata: Mapping[str, Any],
     thread_is_vm_tier: Callable[[dict, dict, dict], bool],
 ) -> bool:
-    """A stateless Session whose workspace is a Kubernetes Pod without a volume."""
+    """A stateless Session whose workspace is a Kubernetes Pod."""
     if thread.get("execution_lane") != "stateless":
         return False
     workspace = metadata.get("workspace_container")
@@ -175,7 +175,7 @@ def _is_container_session(
     binding = metadata.get("_workspace_binding")
     return isinstance(binding, Mapping) and str(
         binding.get("backing_id") or ""
-    ).startswith("k8s-pod:")
+    ).startswith(("k8s-pod:", "k8s-pvc:"))
 
 
 async def _wake(

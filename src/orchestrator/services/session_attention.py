@@ -542,9 +542,9 @@ async def thread_permission_notify_sweeper(
 
 
 # The stateless Sessions whose Pod the container idle release may save and
-# retire: waiting longer than the wait period, with a ready emptyDir Pod and
-# no pending release, or with a pending idle release to retry. Officer and
-# conference Sessions, volume-backed workspaces and Sessions set to "Never
+# retire: waiting longer than the wait period, with a ready Pod (its home
+# folder on a volume or not) and no pending release, or with a pending idle
+# release to retry. Officer and conference Sessions and Sessions set to "Never
 # auto-suspend" are never listed as candidates for a new release, nor are
 # Sessions with a pending follow-up ($6): asleep, they would refuse the message
 # that wakes them and the follow-ups' own Resume. A release that has begun is
@@ -575,7 +575,8 @@ SELECT t.id::text,
           AND COALESCE(t.metadata->'config_override'->'officer'->>'enabled', 'false') <> 'true'
           AND COALESCE(t.metadata->'config_override'->'officer'->>'conference', 'false') <> 'true'
           AND t.metadata->'workspace_container'->>'provisioner' = 'k8s'
-          AND t.metadata->'_workspace_binding'->>'backing_id' LIKE 'k8s-pod:%'
+          AND t.metadata->'_workspace_binding'->>'backing_id'
+                LIKE ANY (ARRAY['k8s-pod:%', 'k8s-pvc:%'])
           AND COALESCE(
                 NULLIF(t.metadata->'config_override'->'headless'->>'attention_sleep_minutes', '')::int,
                 NULLIF(u.settings->'persistent_agent'->>'headless_attention_sleep_minutes', '')::int,

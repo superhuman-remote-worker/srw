@@ -15,11 +15,13 @@ from shared.workspace_disk import (
     RESUME_REQUIRED,
     recorded_workspace_kept_clause,
     volume_kept_from_backing,
+    volume_uid_from_backing,
     workspace_hold_facts,
     workspace_kept_clause,
 )
 
 SAVED = "The job's saved progress is kept."
+CLAIM_UID = "5f0c9a5e-3b1d-4c55-9d0e-0a1b2c3d4e5f"
 
 
 class TestFacts:
@@ -36,6 +38,29 @@ class TestFacts:
     )
     def test_volume_from_backing_prefix(self, backing_id, kept):
         assert volume_kept_from_backing(backing_id) is kept
+
+    @pytest.mark.parametrize(
+        ("backing_id", "uid"),
+        [
+            (f"k8s-pvc:agent-workspaces:{CLAIM_UID}", CLAIM_UID),
+            # Not a claim.
+            (f"k8s-pod:agent-workspaces:{CLAIM_UID}", None),
+            (f"vm:agent-workspaces:{CLAIM_UID}", None),
+            (CLAIM_UID, None),
+            # A claim, but not exactly named.
+            ("k8s-pvc:agent-workspaces:uid", None),
+            (f"k8s-pvc:agent-workspaces:{CLAIM_UID.upper()}", None),
+            (f"k8s-pvc:agent-workspaces:{CLAIM_UID.replace('-', '')}", None),
+            (f"k8s-pvc:agent-workspaces:{CLAIM_UID}:more", None),
+            (f"k8s-pvc::{CLAIM_UID}", None),
+            (f"k8s-pvc:{CLAIM_UID}", None),
+            ("", None),
+            (None, None),
+            (42, None),
+        ],
+    )
+    def test_volume_uid_from_backing(self, backing_id, uid):
+        assert volume_uid_from_backing(backing_id) == uid
 
     def test_facts_read_the_binding(self):
         assert workspace_hold_facts(

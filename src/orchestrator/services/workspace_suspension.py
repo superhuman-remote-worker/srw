@@ -84,6 +84,7 @@ from orchestrator.services.workspace_lifecycle import (
     SessionWorkspaceObservationYielded,
     WorkspaceOwner,
 )
+from shared.workspace_disk import volume_uid_from_backing
 
 try:
     from kubernetes.client.exceptions import ApiException as _KubernetesApiError
@@ -673,6 +674,16 @@ class WorkspaceSuspensionService:
             self._container_provisioner is not None
             and self._container_provisioner.is_available
         ) or (self._vm_provisioner is not None and self._vm_provisioner.is_available)
+
+    def _wakes_on_its_volume(self, thread: dict) -> bool:
+        """A stateless Session whose home folder is on a volume, while
+        Kubernetes is there to mount it: its wake needs no snapshot store."""
+        return bool(
+            thread.get("execution_lane") == "stateless"
+            and self._container_provisioner is not None
+            and self._container_provisioner.is_available
+            and volume_uid_from_backing(_workspace_backing_id(_thread_metadata(thread)))
+        )
 
     @property
     def idle_timeout_minutes(self) -> int:
@@ -3103,15 +3114,23 @@ class WorkspaceSuspensionService:
     ) -> bool:
         """Provision a fresh workspace and extract the S3 snapshot into it.
 
-        Dispatches to the correct provisioner based on workspace metadata.
+        Dispatches to the correct provisioner based on workspace metadata. A
+        stateless Session on a volume gets its files back with the volume, so
+        it is restored without a snapshot store too.
 
         Returns True if provisioning + snapshot extraction succeeded.
         """
-        if not self._db or (wake_operation_id is None and not self.is_enabled):
+        if not self._db:
             return False
 
         thread = await self._db.get_thread(thread_id)
         if not thread:
+            return False
+        if (
+            wake_operation_id is None
+            and not self.is_enabled
+            and not self._wakes_on_its_volume(thread)
+        ):
             return False
 
         if thread.get("execution_lane") == "pinned" and not _pinned_runtime_lock_held:

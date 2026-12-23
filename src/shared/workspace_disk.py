@@ -26,6 +26,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal
+from uuid import UUID
 
 WORKSPACE_DISK_FULL_REASON = "workspace_disk_full"
 
@@ -273,6 +274,24 @@ def volume_kept_from_backing(backing_id: Any) -> bool | None:
     if backing_id.startswith("k8s-pod:"):
         return False
     return None
+
+
+def volume_uid_from_backing(backing_id: Any) -> str | None:
+    """The UID of the claim a Kubernetes workspace's home directory is on.
+
+    Only for ``k8s-pvc:<namespace>:<uid>`` with a canonical UUID; None for a
+    home without a volume and for anything that does not name one exactly.
+    """
+    if not isinstance(backing_id, str):
+        return None
+    kind, _, claim = backing_id.partition(":")
+    namespace, _, uid = claim.partition(":")
+    if kind != "k8s-pvc" or not namespace:
+        return None
+    try:
+        return uid if str(UUID(uid)) == uid else None
+    except ValueError:
+        return None
 
 
 def workspace_hold_facts(

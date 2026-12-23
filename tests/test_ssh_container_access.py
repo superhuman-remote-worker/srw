@@ -642,16 +642,58 @@ async def test_the_internal_key_is_checked_first_and_the_access_check_gets_the_p
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", ["awaiting_user", "active"])
-async def test_admit_on_a_stateless_session_with_a_volume_answers_live_and_takes_no_lease(
+async def test_admit_on_a_stateless_session_with_a_volume_acquires_a_lease(
     gateway, leases, status
 ):
-    """A Session on a volume is never released: the admit answers the target
-    read's ``live`` (the gateway serves it as before the stage) and touches
-    nothing."""
+    """A Session on a volume falls asleep like one without: the connection
+    holds a lease on its Pod, so that it stays awake while a person works."""
     thread = session(status=status)
     thread["metadata"]["_workspace_binding"] = {
         "backing_id": "k8s-pvc:agent-workspaces:workspace-22222222"
     }
+    store = Store(leases, thread)
+    scheduled = []
+
+    answer = await call(gateway, route(gateway, store, scheduled=scheduled))
+
+    assert answer == {
+        "state": "ready",
+        "lease_id": next(iter(leases.rows)),
+        "binding": binding_of(POD_UID),
+    }
+    [acquired] = leases.named("acquire")
+    assert acquired["runtime_incarnation"] == POD_UID
+    assert leases.named("close") == []
+    assert scheduled == []
+
+
+@pytest.mark.asyncio
+async def test_admit_on_a_sleeping_session_with_a_volume_wakes_it(gateway, leases):
+    thread = asleep("suspended")
+    thread["metadata"]["_workspace_binding"] = {
+        "backing_id": "k8s-pvc:agent-workspaces:workspace-22222222"
+    }
+    store = Store(leases, thread)
+    scheduled = []
+
+    assert await call(gateway, route(gateway, store, scheduled=scheduled)) == {
+        "state": "waking"
+    }
+    store.wake_suspended_stateless_thread_for_access.assert_awaited_once_with(THREAD)
+    assert scheduled == [THREAD]
+    assert leases.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backing_id", ["docker:22222222", "", None])
+async def test_admit_on_a_session_bound_to_no_pod_answers_live_and_takes_no_lease(
+    gateway, leases, backing_id
+):
+    """No idle release puts such a Session to sleep: the admit answers the
+    target read's ``live`` (the gateway serves it without a lease) and touches
+    nothing."""
+    thread = session()
+    thread["metadata"]["_workspace_binding"] = {"backing_id": backing_id}
     store = Store(leases, thread)
     provisioner = Provisioner()
     scheduled = []

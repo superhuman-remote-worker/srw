@@ -401,36 +401,24 @@ async def test_begin_suspended_refuses_a_live_or_recent_access(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("shape", ["restoring", "volume"])
 async def test_begin_suspended_refuses_a_workspace_that_is_not_ready(
-    database, actor, monkeypatch, shape
+    database, actor, monkeypatch
 ):
     # The schema refuses a raw write of the workspace's status or restore
     # marker (managed_repository_workspace_authority_envelope_immutable), so
-    # each shape is built by the production writers that leave it.
-    if shape == "volume":
-        case = await continuation.workspace_attempt(
-            database, actor, monkeypatch, first_wait="ready", pvc_enabled=True
-        )
-        assert metadata(case.before)["_workspace_binding"]["backing_id"].startswith(
-            "k8s-pvc:"
-        )
-        case = await wait_for_person(database, case)
-    else:
-        # End, Resume, and a restore whose extraction keeps failing: the new
-        # Pod stays `restoring` with the restore marker.
-        case = await end_resume.ready_session_without_volume(
-            database, actor, monkeypatch
-        )
-        assert await end_resume.end(case, database) == {"status": "ended"}
-        assert await initial.resume_case(database, case, actor)
-        case.suspension._extract_snapshot = AsyncMock(return_value=False)
-        await end_resume.ensure_passes(case, database, limit=2)
-        workspace = (await current(database, case))["workspace_container"]
-        assert workspace["status"] == "restoring"
-        assert workspace["_snapshot_restore_required"] is True
-        assert workspace["_runtime_incarnation"]
-        case = await wait_for_person(database, case)
+    # the shape is built by the production writers that leave it: End, Resume,
+    # and a restore whose extraction keeps failing. The new Pod stays
+    # `restoring` with the restore marker.
+    case = await end_resume.ready_session_without_volume(database, actor, monkeypatch)
+    assert await end_resume.end(case, database) == {"status": "ended"}
+    assert await initial.resume_case(database, case, actor)
+    case.suspension._extract_snapshot = AsyncMock(return_value=False)
+    await end_resume.ensure_passes(case, database, limit=2)
+    workspace = (await current(database, case))["workspace_container"]
+    assert workspace["status"] == "restoring"
+    assert workspace["_snapshot_restore_required"] is True
+    assert workspace["_runtime_incarnation"]
+    case = await wait_for_person(database, case)
     before = await rows(database, case)
 
     assert await begin_idle(database, case) == {
@@ -440,65 +428,73 @@ async def test_begin_suspended_refuses_a_workspace_that_is_not_ready(
     assert await rows(database, case) == before
 
 
+async def refusal_for(database, case, state, *, claim_debt=False):
+    """Begin's own decision about the real row, with ``state`` as its metadata:
+    for shapes no production writer a test can drive leaves, and whose raw
+    write the schema refuses."""
+    async with database.acquire() as conn:
+        return await database._stateless_idle_release_refusal_on_conn(
+            conn,
+            case.thread_id,
+            status="awaiting_user",
+            metadata=state,
+            work={
+                "queue_state": "done",
+                "pending_input": False,
+                "pending_control": False,
+                "pending_interrupt": False,
+                "pending_permission": False,
+                "held_tool_input": False,
+            },
+            claim_debt=claim_debt,
+            idle_wait_seconds=60,
+            queue_lease_token=(await rows(database, case))[1]["lease_token"],
+        )
+
+
 @pytest.mark.asyncio
 async def test_begin_suspended_refuses_a_ready_workspace_with_the_restore_marker(
     database, actor, monkeypatch
 ):
-    # A `ready` Pod whose files were not yet extracted. No production writer
-    # this test can drive leaves that shape, and the schema refuses a raw
-    # write of the marker, so the decision is asked about the real row with
-    # the marker added in memory only.
+    # A `ready` Pod whose files were not yet extracted.
     case = await idle_session(database, actor, monkeypatch)
     state = await current(database, case)
     assert state["workspace_container"]["status"] == "ready"
-    queue_token = (await rows(database, case))[1]["lease_token"]
-    work = {
-        "queue_state": "done",
-        "pending_input": False,
-        "pending_control": False,
-        "pending_interrupt": False,
-        "pending_permission": False,
-        "held_tool_input": False,
+
+    assert await refusal_for(database, case, state) is None
+    marked = {
+        **state,
+        "workspace_container": {
+            **state["workspace_container"],
+            "_snapshot_restore_required": True,
+        },
     }
+    assert await refusal_for(database, case, marked) == "not_releasable"
+    # An old executor's unresolved claim keeps the release away too.
+    assert await refusal_for(database, case, state, claim_debt=True) == "pending_work"
 
-    async with database.acquire() as conn:
-        refusal = database._stateless_idle_release_refusal_on_conn
 
-        async def ask(metadata_):
-            return await refusal(
-                conn,
-                case.thread_id,
-                status="awaiting_user",
-                metadata=metadata_,
-                work=work,
-                claim_debt=False,
-                idle_wait_seconds=60,
-                queue_lease_token=queue_token,
-            )
+@pytest.mark.asyncio
+async def test_begin_suspended_takes_a_pod_with_or_without_a_volume_and_nothing_else(
+    database, actor, monkeypatch
+):
+    case = await idle_session(database, actor, monkeypatch)
+    state = await current(database, case)
 
-        assert await ask(state) is None
-        marked = {
-            **state,
-            "workspace_container": {
-                **state["workspace_container"],
-                "_snapshot_restore_required": True,
-            },
-        }
-        assert await ask(marked) == "not_releasable"
-        # An old executor's unresolved claim keeps the release away too.
-        assert (
-            await refusal(
-                conn,
-                case.thread_id,
-                status="awaiting_user",
-                metadata=state,
-                work=work,
-                claim_debt=True,
-                idle_wait_seconds=60,
-                queue_lease_token=queue_token,
-            )
-            == "pending_work"
-        )
+    for backing_id, refusal in (
+        (f"k8s-pod:agent-workspaces:{case.pod_uid}", None),
+        (f"k8s-pvc:agent-workspaces:{uuid4()}", None),
+        (f"k8s-vm:agent-workspaces:{uuid4()}", "not_releasable"),
+        (f"docker:{uuid4()}", "not_releasable"),
+        ("", "not_releasable"),
+        (None, "not_releasable"),
+    ):
+        bound = {**state, "_workspace_binding": {"backing_id": backing_id}}
+        assert await refusal_for(database, case, bound) == refusal, backing_id
+    # Not bound to anything yet.
+    for binding in ({}, None):
+        unbound = {**state, "_workspace_binding": binding}
+        assert await refusal_for(database, case, unbound) == "not_releasable"
 
 
 @pytest.mark.asyncio
@@ -1129,7 +1125,7 @@ async def test_delete_takes_over_a_soft_end_that_waits_for_an_upload(
 
 def with_a_shell_that_does_not_answer(monkeypatch, *, times):
     """The shell stage fails ``times`` times, then it works again: an End
-    stops between its stages, and nothing finishes that End by itself."""
+    stops between its stages."""
     stage = protocol.retire_stateless_session_shell
     left = [None] * times
 
@@ -1150,8 +1146,9 @@ async def end_that_stopped_between_its_stages(
     await end_refused(database, case)
     pending = await marker(database, case)
     assert (pending["residents_retired"], pending["remote_retired"]) == (True, False)
-    # The reaper finishes only an End that has stopped everything.
-    assert await database.list_retryable_stateless_end_settlements() == []
+    # The reaper takes it from there, with time for the shell.
+    (candidate,) = await database.list_retryable_stateless_end_settlements()
+    assert candidate["needs_shell"] is True
     return case
 
 

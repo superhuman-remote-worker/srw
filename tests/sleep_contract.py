@@ -483,6 +483,9 @@ class SleepContract:
         kind.cut("after_stop")
         await kind.pass_()
         _expect_the_cut(kind, "after the stop")
+        assert await kind.state() != "awake", (
+            f"{kind.label} is shown awake although its work is stopped"
+        )
         assert kind.storage.computes, f"{kind.label}: the stop took its compute"
         await kind.restart()
         kind.cut("after_delete")

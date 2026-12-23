@@ -52076,7 +52076,9 @@ class PostgresDB:
             or not workspace.get(_STATELESS_RUNTIME_INCARNATION_KEY)
             or workspace.get("_snapshot_restore_required") is True
             or _STATELESS_RUNTIME_CREATION_KEY in workspace
-            or not str(binding.get("backing_id") or "").startswith("k8s-pod:")
+            or not str(binding.get("backing_id") or "").startswith(
+                ("k8s-pod:", "k8s-pvc:")
+            )
         ):
             return "not_releasable"
         # Officer and conference Sessions are never released, whoever asks:
@@ -52357,9 +52359,9 @@ class PostgresDB:
         a full wait passes before it can be released again, and its magic-link
         extension count restarts as every wake restarts it), without an agent;
         no message, no input and no queue change. The caller schedules the
-        ensure, which restores the workspace's files into a new Pod. True only
-        for the asleep shape of a stateless ``k8s-pod`` Session with no pending
-        retirement.
+        ensure, which brings the workspace's files back into a new Pod (from
+        its snapshot, or on its volume). True only for the asleep shape of a
+        stateless Session in a Kubernetes Pod with no pending retirement.
         """
         async with self.acquire() as conn:
             woken = await conn.fetchval(
@@ -52377,7 +52379,8 @@ class PostgresDB:
                        = 'true'::jsonb
                    AND metadata->'workspace_container'->>'_runtime_incarnation'
                        IS NOT NULL
-                   AND metadata->'_workspace_binding'->>'backing_id' LIKE 'k8s-pod:%'
+                   AND metadata->'_workspace_binding'->>'backing_id'
+                       LIKE ANY (ARRAY['k8s-pod:%', 'k8s-pvc:%'])
                 RETURNING id
                 """,
                 thread_id,
