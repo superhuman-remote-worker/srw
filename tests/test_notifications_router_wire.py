@@ -3,7 +3,8 @@
 ``GET /api/notifications/events`` keeps a connection open per caller, so the
 refusal has to come before the subscription: a caller who fails authentication
 must get the gate's own status and never a queue. ``POST .../act`` runs what a
-button does, so an MCP token restricted to one project acts on its work only.
+button does, so an MCP token restricted to one project acts on its work only,
+and which work that is comes from the stored notification, never from the body.
 """
 
 import asyncio
@@ -124,18 +125,39 @@ EFFECTS = [
 ]
 
 
-class TestActWithAProjectToken:
+def _sign_in(monkeypatch):
+    """An ordinary browser sign-in of the notifications' recipient."""
+
+    async def _approve(_request, _db):
+        return {"id": USER_ID, "is_approved": True}
+
+    monkeypatch.setattr(notification_routes, "require_approved_user", _approve)
+
+
+class _ActFixture:
     """The real token resolver, notification service and action handlers; the
     operations behind the buttons are recorded, not run."""
 
     @pytest.fixture
     def act(self):
-        def _act(category, action, typed, *, project_id, scope, sudo_for="job"):
+        def _act(
+            category,
+            action,
+            typed,
+            *,
+            project_id,
+            scope="user",
+            sudo_for="job",
+            stored=None,
+            sudo_requests=None,
+        ):
             done: list[str] = []
+            self.calls = calls = []
 
             def _effect(name, answer):
-                async def _run(*_args, **_kwargs):
+                async def _run(*args, **kwargs):
                     done.append(name)
+                    calls.append((args, kwargs))
                     return answer
 
                 return _run
@@ -167,7 +189,9 @@ class TestActWithAProjectToken:
                         "thread_id": THREAD_ID,
                         "request_id": REQUEST_ID,
                         "project_id": project_id,
-                    },
+                    }
+                    if stored is None
+                    else stored,
                 ),
             }
             store.get_notification.return_value = row
@@ -178,18 +202,20 @@ class TestActWithAProjectToken:
             notifier._db = store
             notifier._broadcast_update = MagicMock()
             notifier.resolve_source = AsyncMock()
-            sudo_row = {
-                "id": REQUEST_ID,
-                "request_type": "sudo",
-                "job_id": JOB_ID if sudo_for == "job" else None,
-                "thread_id": THREAD_ID if sudo_for == "thread" else None,
+            requests = sudo_requests or {
+                REQUEST_ID: {
+                    "id": REQUEST_ID,
+                    "request_type": "sudo",
+                    "job_id": JOB_ID if sudo_for == "job" else None,
+                    "thread_id": THREAD_ID if sudo_for == "thread" else None,
+                }
             }
             register_notification_actions(
                 dependencies=NotificationActionDependencies(
                     store=store,
                     notifier=notifier,
                     sudo_gate=SimpleNamespace(
-                        _get_request=AsyncMock(return_value=sudo_row),
+                        _get_request=AsyncMock(side_effect=requests.get),
                         approve_request=_effect("sudo_approve", {"status": "ok"}),
                         deny_request=_effect("sudo_deny", {"status": "ok"}),
                     ),
@@ -224,6 +250,8 @@ class TestActWithAProjectToken:
 
         return _act
 
+
+class TestActWithAProjectToken(_ActFixture):
     @pytest.mark.parametrize("project_id", [OTHER_PROJECT, None])
     @pytest.mark.parametrize(("category", "action", "typed", "effect"), EFFECTS)
     def test_work_outside_its_project_is_refused(
@@ -273,3 +301,137 @@ class TestActWithAProjectToken:
             sudo_for="thread",
         )
         assert response.status_code == status, response.text
+
+
+OTHER_JOB = "44444444-4444-4444-8444-444444444444"
+OTHER_THREAD = "55555555-5555-4555-8555-555555555555"
+OTHER_REQUEST = "99999999-9999-4999-8999-999999999999"
+
+#: Every action whose handler needs an id, with the ids its row can lack.
+ID_ACTIONS = [
+    ("review_queue", "approve", {}, {}),
+    ("review_queue", "resume", {}, {}),
+    ("budget_exceeded", "resume", {}, {}),
+    ("vm_upgrade", "approve_upgrade", {}, {"job_id": JOB_ID}),
+    ("vm_upgrade", "resume_without_vm", {}, {"job_id": JOB_ID}),
+    ("vm_upgrade", "deny", {"reason": "no"}, {"job_id": JOB_ID}),
+    ("sudo_request", "approve", {}, {"job_id": JOB_ID}),
+    ("sudo_request", "deny", {}, {"job_id": JOB_ID}),
+    ("officer_question", "reply", {"message": "hi"}, {"thread_id": THREAD_ID}),
+]
+
+
+@pytest.mark.parametrize("signed_in", [True, False], ids=["browser", "user token"])
+class TestActTakesItsIdsFromTheRow(_ActFixture):
+    """The body carries what the person typed. An id in it is not one: the
+    recipient of a notification must not reach other people's work through it."""
+
+    @pytest.fixture(autouse=True)
+    def _caller(self, signed_in, monkeypatch):
+        if signed_in:
+            _sign_in(monkeypatch)
+
+    @pytest.mark.parametrize(("category", "action", "typed", "stored"), ID_ACTIONS)
+    def test_an_id_the_row_lacks_is_not_taken_from_the_body(
+        self, act, category, action, typed, stored
+    ):
+        response, done, store = act(
+            category,
+            action,
+            {
+                **typed,
+                "job_id": OTHER_JOB,
+                "thread_id": OTHER_THREAD,
+                "request_id": OTHER_REQUEST,
+                "project_id": OTHER_PROJECT,
+            },
+            project_id=TOKEN_PROJECT,
+            stored=stored,
+            sudo_requests={
+                OTHER_REQUEST: {
+                    "id": OTHER_REQUEST,
+                    "request_type": "vm_upgrade",
+                    "job_id": OTHER_JOB,
+                    "thread_id": None,
+                }
+            },
+        )
+        assert done == []
+        assert response.status_code in (404, 409), response.text
+        store.stamp_notification_interacted.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        ("category", "action", "typed"),
+        [
+            ("session_permission", "approve", {}),
+            ("session_permission", "deny", {}),
+            ("agent_message", "reply", {"message": "hi"}),
+        ],
+    )
+    def test_the_operation_never_sees_an_id_of_the_body(
+        self, act, category, action, typed
+    ):
+        act(
+            category,
+            action,
+            {
+                **typed,
+                "job_id": OTHER_JOB,
+                "thread_id": OTHER_THREAD,
+                "request_id": OTHER_REQUEST,
+            },
+            project_id=TOKEN_PROJECT,
+            stored={},
+        )
+        for foreign in (OTHER_JOB, OTHER_THREAD, OTHER_REQUEST):
+            assert foreign not in repr(self.calls)
+
+    @pytest.mark.parametrize(
+        ("category", "action"),
+        [("incident", "open"), ("session_wake", "open_session")],
+    )
+    def test_a_link_names_the_row_not_the_body(self, act, category, action):
+        response, _done, _store = act(
+            category,
+            action,
+            {"job_id": OTHER_JOB, "thread_id": OTHER_THREAD},
+            project_id=TOKEN_PROJECT,
+            stored={},
+        )
+        assert OTHER_JOB not in response.text
+        assert OTHER_THREAD not in response.text
+
+    @pytest.mark.parametrize(
+        ("category", "action", "typed"),
+        [row[:3] for row in EFFECTS if row[0] in ("vm_upgrade", "sudo_request")],
+    )
+    @pytest.mark.parametrize(
+        "owner",
+        [
+            {"job_id": OTHER_JOB, "thread_id": None},
+            {"job_id": None, "thread_id": OTHER_THREAD},
+        ],
+        ids=["another job", "another session"],
+    )
+    def test_a_request_of_other_work_is_not_decided(
+        self, act, category, action, typed, owner
+    ):
+        response, done, _store = act(
+            category,
+            action,
+            typed,
+            project_id=TOKEN_PROJECT,
+            sudo_requests={
+                REQUEST_ID: {"id": REQUEST_ID, "request_type": "sudo", **owner}
+            },
+        )
+        assert done == []
+        assert response.status_code == 404, response.text
+
+    def test_what_the_person_typed_arrives(self, act):
+        response, _done, _store = act(
+            "sudo_request", "deny", {"reason": "not now"}, project_id=TOKEN_PROJECT
+        )
+        assert response.status_code == 200, response.text
+        ((args, kwargs),) = self.calls
+        assert (args, kwargs["reason"]) == ((REQUEST_ID,), "not now")

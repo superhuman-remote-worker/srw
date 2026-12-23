@@ -289,7 +289,9 @@ class NotificationService:
 
         # Server-declared params win over anything the client sends; the
         # client contributes only the collected input (feedback, reason, …).
-        merged = dict(params or {})
+        # What the action is about is the row's to say: a row that declares
+        # no request or job must not take one from the body.
+        merged = {k: v for k, v in (params or {}).items() if not k.endswith("_id")}
         merged.update(declared.get("params") or {})
         context = ActionContext(notification=row, user=user, params=merged, db=self._db)
         result = await handler(context)

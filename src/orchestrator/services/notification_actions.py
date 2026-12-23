@@ -155,7 +155,11 @@ def register_notification_actions(
             if request_id
             else None
         )
-        if not row:
+        # Only a request of the job or session the notification is about.
+        if not row or not any(
+            row.get(key) and str(row[key]) == str(ctx.params.get(key))
+            for key in ("job_id", "thread_id")
+        ):
             raise HTTPException(
                 status_code=404, detail=f"Sudo request '{request_id}' not found"
             )
