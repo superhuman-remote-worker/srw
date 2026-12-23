@@ -329,6 +329,11 @@
   }
   .row-actions {
     align-self: stretch;
+    flex-wrap: wrap;
     justify-content: space-between;
+  }
+
+  .editor-actions {
+    flex-wrap: wrap;
   }
 }

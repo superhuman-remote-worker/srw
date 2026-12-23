@@ -578,10 +578,13 @@ export function allDatasourcesSelected(
       flex-direction: column;
       gap: 4px;
     }
+    /* In a narrow list the badges go below the name, not over it. */
     .ds-option {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
-      gap: 10px;
+      justify-content: flex-end;
+      gap: 4px 10px;
       padding: 8px 10px;
       border-radius: var(--radius-control);
       cursor: pointer;
@@ -617,13 +620,14 @@ export function allDatasourcesSelected(
       display: flex;
       flex-direction: column;
       gap: 1px;
-      flex: 1;
+      flex: 1 1 8rem;
       min-width: 0;
     }
     .ds-name {
       font-size: 13px;
       font-weight: 500;
       color: var(--text-primary, var(--text-primary));
+      overflow-wrap: anywhere;
     }
     .ds-desc {
       font-size: 11px;
@@ -646,11 +650,10 @@ export function allDatasourcesSelected(
       border-radius: var(--radius-tag);
       background: rgba(255, 255, 255, 0.06);
       color: var(--text-muted, var(--text-muted));
-      flex-shrink: 0;
     }
     .ds-access-select {
       flex-shrink: 0;
-      max-width: 16rem;
+      max-width: min(16rem, 100%);
       min-height: 28px;
       padding: 2px 6px;
       border: 1px solid var(--border-color);
