@@ -1729,3 +1729,23 @@ async def test_a_non_strict_or_vm_capture_runs_no_strip(capture_kwargs):
     assert strip_checkout_tokens_command() not in command
     # The remote command is the archive alone.
     assert command.startswith(("bash -c 'tar ", "bash -o pipefail -c 'tar "))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("entity_type", "name"), [("jobs", "job"), ("threads", "thread")]
+)
+async def test_a_failed_delete_names_what_the_snapshot_belongs_to(
+    entity_type, name, caplog
+):
+    service = SnapshotService()
+    service._available = True
+    service._s3 = MagicMock()
+    service._s3.get_paginator.side_effect = ClientError(
+        {"Error": {"Code": "AccessDenied"}}, "ListObjectsV2"
+    )
+
+    assert await service.delete_snapshot("an-id", entity_type=entity_type) is False
+
+    (record,) = [r for r in caplog.records if "delete snapshot" in r.getMessage()]
+    assert f"for {name} an-id" in record.getMessage()

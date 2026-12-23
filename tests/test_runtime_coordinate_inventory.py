@@ -102,7 +102,9 @@ async def mutate_reused_endpoint(client, row):
     ]
 
 
-@pytest.mark.parametrize("call", ["quiesce_job_workspace(host=pod_ip)"])
+@pytest.mark.parametrize(
+    "call", ["quiesce_job_workspace(host=pod_ip)", "measure(pod_ip, 30022)"]
+)
 def test_scanner_detects_a_command_run_in_the_workspace(call):
     script = _load_script()
     source = f"async def release(pod_ip):\n    await {call}\n"
@@ -111,7 +113,11 @@ def test_scanner_detects_a_command_run_in_the_workspace(call):
 
 
 @pytest.mark.parametrize(
-    "call", ["store.acknowledge_pinned_thread_local_quiescence(pod_ip)"]
+    "call",
+    [
+        "store.acknowledge_pinned_thread_local_quiescence(pod_ip)",
+        "parse_home_measurement(pod_ip)",
+    ],
 )
 def test_scanner_ignores_a_record_of_such_a_command(call):
     script = _load_script()

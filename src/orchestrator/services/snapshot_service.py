@@ -2778,7 +2778,12 @@ class SnapshotService:
             return True
 
         except ClientError as e:
-            logger.error("Failed to delete snapshot for job %s: %s", job_id, e)
+            logger.error(
+                "Failed to delete snapshot for %s %s: %s",
+                entity_type.rstrip("s"),
+                job_id,
+                e,
+            )
             return False
 
     async def get_snapshot_status(self, job_id: str) -> dict[str, Any]:
