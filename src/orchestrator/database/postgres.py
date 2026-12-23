@@ -163,6 +163,7 @@ from orchestrator.database.repositories.contacts import (
     ContactsRepository,
 )
 
+from orchestrator.schemas.provider_catalog import DEFAULT_PIN_CAPABILITY_BY_KIND
 from orchestrator.security.crypto import (
     DecryptionError,
     decrypt,
@@ -62546,10 +62547,12 @@ class PostgresDB:
           ``enabled=false`` row is treated as absent, and the first
           enabled catalog row for the capability (sorted alphabetically by
           ``display_label``) is returned instead.
-        - For any capability not in ``_CATALOG_CAPABILITIES`` the pin is
-          returned verbatim. As of catalog v1.1 every capability is
-          catalog-backed, so this branch is currently a no-op kept for
-          forward compat.
+        - A kind that is no capability of its own (``citation``, ``browser``,
+          ``search_fallback``) is validated the same way against the
+          capability it uses, but never falls back: these slots are the
+          admin's explicit choice, so an unusable pin means ``None``.
+        - A pin of a kind the catalog does not know (``builder``) is returned
+          verbatim.
         - Returns ``None`` only when no pin exists AND no enabled catalog
           row is available.
         - A pin-only capability (``image_generation``) never falls back: no
@@ -62559,19 +62562,18 @@ class PostgresDB:
           never a system default (restricted_models.md decision 6).
         """
         pinned = await self.get_default_llm_model(capability)
-        if capability not in self._CATALOG_CAPABILITIES:
+        needed = DEFAULT_PIN_CAPABILITY_BY_KIND.get(capability)
+        if needed is None:
             return pinned
         if pinned:
-            catalog_row = await self.resolve_catalog_model(
-                pinned, capability=capability
-            )
+            catalog_row = await self.resolve_catalog_model(pinned, capability=needed)
             if (
                 catalog_row is not None
                 and catalog_row.get("enabled")
                 and catalog_row.get("access", "everyone") != "restricted"
             ):
                 return pinned
-        if capability in self._PIN_ONLY_CAPABILITIES:
+        if needed != capability or capability in self._PIN_ONLY_CAPABILITIES:
             return None
         candidates = await self.list_models_by_capability_alphabetical(capability)
         if candidates:

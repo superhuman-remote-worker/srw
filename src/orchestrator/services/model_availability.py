@@ -393,12 +393,19 @@ def keeps_explicit_transport(section: dict[str, Any], reason: str) -> bool:
 
 
 def render_fallback_notice(notice: dict[str, Any]) -> str:
-    """The § Messages fallback notice for a skipped account preference."""
-    return _clip(
-        f"Your default model `{notice['skipped']}` is no longer available, so "
-        f"this session uses `{notice['used']}`. Choose a new default in "
-        f"{WHERE_ACCOUNT}."
-    )
+    """The § Messages fallback notice for a skipped default: the user's own, or
+    a system default their models do not include."""
+    slot = notice["slot"]
+    kind = "model" if slot == "llm" else slot_display(slot)
+    if str(notice.get("source") or "").startswith("system."):
+        text = (
+            f"The system's default {kind} `{notice['skipped']}` is not available to you"
+        )
+    else:
+        text = f"Your default {kind} `{notice['skipped']}` is no longer available"
+    if notice.get("used"):
+        text += f", so this session uses `{notice['used']}`"
+    return _clip(f"{text}. Choose a new default in {WHERE_ACCOUNT}.")
 
 
 async def stale_account_model_reason(
