@@ -1284,7 +1284,7 @@ class NotificationService:
                     body=(
                         f"{runnable} chat message(s) have been waiting for "
                         f"{minutes} min and no chat executor is working on any "
-                        "of them. Open Admin › Capacity and check the "
+                        "of them. Open Settings › Capacity and check the "
                         "srw-agent-stateless pods."
                     ),
                     source_kind="chat_pool",

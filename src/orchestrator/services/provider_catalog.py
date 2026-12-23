@@ -442,7 +442,7 @@ class ProviderCatalogService:
                 status_code=400,
                 detail=(
                     f"Provider '{provider}' has no discovery source. "
-                    "Add models manually via Admin → Models."
+                    "Add models manually via Settings → Models."
                 ),
             )
         if not await self._discovery_enabled():

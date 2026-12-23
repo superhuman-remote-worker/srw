@@ -431,7 +431,7 @@ def create_image_generation_tools(context: ToolContext) -> List[Any]:
                 "auth": " The image model's key or login is not valid.",
                 "quota": " The provider's quota or credit is used up.",
                 "rate_limit": " The provider is rate-limiting; try again later.",
-                "certificate": " Do not retry; an admin must re-trust it in Admin \u2192 Models.",
+                "certificate": " Do not retry; an admin must re-trust it in Settings \u2192 Models.",
                 "timeout": " The call timed out; the image may still have been billed.",
             }.get(exc.kind, "")
             return f"Error: no image was generated ({exc.kind}): {str(exc).rstrip('.')}.{hint}"

@@ -569,7 +569,7 @@ def _describe_llm_rejection(error: Exception, model: Optional[str] = None) -> st
         f"{who} rejected the request ({', '.join(facts)})"
         + (f": {detail}" if detail else "")
         + ". Not retried: the identical request fails identically. Fix the "
-        "model configuration (Admin → Models) or the job's model/reasoning "
+        "model configuration (Settings → Models) or the job's model/reasoning "
         "override, then re-run."
     )
 

@@ -320,13 +320,13 @@ def _endpoint_pin_text(entries: list[UnavailableModel]) -> str:
         return (
             f"The certificate pinned for the model endpoint '{labels[0]}' can't "
             "be read. Trust its certificate again or remove the pin in "
-            "Admin → Models."
+            "Settings → Models."
         )
     listed = ", ".join(f"'{label}'" for label in labels)
     return (
         f"The certificates pinned for the model endpoints {listed} can't be "
         "read. Trust their certificates again or remove the pins in "
-        "Admin → Models."
+        "Settings → Models."
     )
 
 
@@ -335,12 +335,12 @@ def _endpoint_key_text(entries: list[UnavailableModel]) -> str:
     if len(labels) == 1:
         return (
             f"The model endpoint '{labels[0]}' has a stored API key that can't "
-            "be decrypted. Re-add the key in Admin → Models."
+            "be decrypted. Re-add the key in Settings → Models."
         )
     listed = ", ".join(f"'{label}'" for label in labels)
     return (
         f"The model endpoints {listed} have stored API keys that can't be "
-        "decrypted. Re-add the keys in Admin → Models."
+        "decrypted. Re-add the keys in Settings → Models."
     )
 
 

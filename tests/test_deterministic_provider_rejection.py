@@ -1158,7 +1158,7 @@ def test_rejection_message_names_model_status_and_provider_fields():
     assert "param 'reasoning_effort'" in message
     assert "code 'unsupported_value'" in message
     assert "does not support 'max'" in message
-    assert "Admin → Models" in message
+    assert "Settings → Models" in message
     assert FIXTURE_KEY not in message
 
 

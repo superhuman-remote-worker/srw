@@ -354,7 +354,7 @@ async def llm_outage_sweep_once(
                 "LLM endpoint unavailable past the give-up ceiling "
                 f"({evaluation['ceiling_reason']}, {evaluation['attempt']} attempts) "
                 "— failed by the outage sweeper. Check the model "
-                "endpoint/provider (Admin → Models)."
+                "endpoint/provider (Settings → Models)."
             )
             if await store.fail_llm_outage_job(
                 job_id,

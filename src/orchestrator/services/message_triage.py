@@ -142,7 +142,7 @@ async def _resolve_triage_config(
                                     "triage: endpoint %s has a pinned TLS "
                                     "certificate that can't be read (%s); "
                                     "trust it again or remove the pin in "
-                                    "Admin \u2192 Models",
+                                    "Settings \u2192 Models",
                                     provider_ref,
                                     e,
                                 )

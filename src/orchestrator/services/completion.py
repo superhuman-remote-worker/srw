@@ -1904,7 +1904,7 @@ def determine_job_status(
         return (
             "failed",
             f"{reason} Still unavailable after {retries} re-dispatch attempt(s) "
-            f"— check the embedding model/endpoint (Admin → Models).",
+            f"— check the embedding model/endpoint (Settings → Models).",
         )
     if freeze_type == "llm_unavailable":
         # A transient LLM outage exhausted the worker's Tier-1 in-process
@@ -1936,7 +1936,7 @@ def determine_job_status(
                 f"LLM endpoint unavailable — {detail}. Giving up. Last error: "
                 f"{str(summary)[:200]}"
                 + (f" (model '{model}')" if model else "")
-                + ". Check the model endpoint/provider (Admin → Models).",
+                + ". Check the model endpoint/provider (Settings → Models).",
             )
         # Determinism fail-fast: a request-shaped 4xx whose normalized text is
         # identical to the PREVIOUS pause's is deterministic — a third, fourth,
@@ -1957,7 +1957,7 @@ def determine_job_status(
                     f"{str(summary)[:200]}. The request/history is likely "
                     "poisoned or the model config is wrong — resume with "
                     "feedback (compacts context) or fix the model "
-                    "(Admin → Models).",
+                    "(Settings → Models).",
                 )
         # Repeat give-up: the same error (5xx/transport included) surviving
         # LLM_OUTAGE_REPEAT_CEILING consecutive pauses is not an outage we are
@@ -2009,7 +2009,7 @@ def determine_job_status(
                     f"{LLM_OUTAGE_CEILING_SECONDS / 3600:.0f}h ceiling. First "
                     f"error of the last attempt: {str(summary)[:200]}. Resume "
                     "with feedback (compacts context) or check the model "
-                    "endpoint/provider (Admin → Models)."
+                    "endpoint/provider (Settings → Models)."
                     + (
                         " A request-shape nudge was already tried and did not clear it."
                         if prior.get("shape_nudge_attempted")

@@ -274,7 +274,7 @@ async def test_record_chat_executors_unavailable_notifies_every_admin():
         assert c["subject"] == "Chat is unavailable: no agent is taking messages"
         assert c["body"] == (
             "3 chat message(s) have been waiting for 15 min and no chat executor "
-            "is working on any of them. Open Admin › Capacity and check the "
+            "is working on any of them. Open Settings › Capacity and check the "
             "srw-agent-stateless pods."
         )
 

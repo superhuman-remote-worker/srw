@@ -923,7 +923,7 @@ async def build_job_start_request(
                 msg = (
                     "Pinned model(s) have no resolvable endpoint or provider after "
                     f"dispatch resolution: {', '.join(_unrouted)}. Set the model's "
-                    "endpoint/provider key (Admin → Providers / Models) or pin a "
+                    "endpoint/provider key (Settings → Models) or pin a "
                     "different model."
                 )
                 logger.error(

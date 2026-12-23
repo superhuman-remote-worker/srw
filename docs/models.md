@@ -329,7 +329,7 @@ the legion.
 
 [Cortecs](https://cortecs.ai) is a European router in the OpenRouter mould,
 based in Vienna: one key reaches many labs' models through GDPR-compliant
-providers, billed in euros. Saving a Cortecs key in Admin → Providers lists the
+providers, billed in euros. Saving a Cortecs key in Settings → Models → Providers lists the
 models that key can reach. SRW imports them with a `cortecs/` routing prefix,
 for example `cortecs/glm-5.4`, and removes the prefix before it calls
 `https://api.cortecs.ai/v1`.
@@ -444,7 +444,7 @@ Plain `http://` endpoints still need **Allow http**; pinning applies only to
 
 ### Trust a certificate
 
-1. In **Admin → Models → Providers**, save the endpoint with its `https://`
+1. In **Settings → Models → Providers**, save the endpoint with its `https://`
    address and select **Test**.
 2. When the certificate does not verify, Test shows why (self-signed,
    untrusted issuer, not valid for this address, expired or not yet valid). It
@@ -490,7 +490,7 @@ uses the new pin from its next turn, and an open Session on a pinned agent
 
 Nothing is accepted automatically. If the server presents a different
 certificate, calls fail with `TLS certificate changed for host:port: pinned
-SHA-256 …, server presents …. An admin must re-trust it in Admin → Models.`
+SHA-256 …, server presents …. An admin must re-trust it in Settings → Models.`
 Test then shows the old and the new fingerprint, and **Trust the new
 certificate** replaces the pin.
 

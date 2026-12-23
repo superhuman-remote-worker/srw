@@ -324,7 +324,7 @@ async def materialize_knowledge_note(
             dependencies.logger.info(
                 "kb-materialize: no embedding service resolvable for project "
                 "%s — the note will commit and be indexed by the next sweep "
-                "(check the system embedding in Admin → Models)",
+                "(check the system embedding in Settings → Models)",
                 project_id,
             )
     except Exception:

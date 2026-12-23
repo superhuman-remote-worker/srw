@@ -76,7 +76,7 @@ An MCP server can ask a question while one of its tools runs, such as "Spend
 6 Buzz to run imageGen?". The MCP connector's setting **When the server asks a
 question mid-call** decides what such a question gets: **Decline**, or
 **Accept yes/no confirmations**. **Follow the installation default** uses the
-**MCP server questions default** an administrator sets under **Admin →
+**MCP server questions default** an administrator sets under **Settings →
 Users**; without one, the question is declined.
 
 - A job and an **Autonomous** session apply the setting; nobody is asked.

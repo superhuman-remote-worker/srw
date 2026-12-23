@@ -183,7 +183,7 @@ class GptLiveSipDriver(DatasourceDriver):
             raise HTTPException(
                 400,
                 f"{model!r} is no usable live_voice model in the catalog "
-                "(Admin → Models: a live_voice row on an endpoint with a key)",
+                "(Settings → Models: a live_voice row on an endpoint with a key)",
             )
         parts = urlsplit(engine["api_base"])
         if parts.scheme not in ("http", "https") or not parts.hostname:

@@ -1414,7 +1414,7 @@ cockpit:
   # `GET /api/models`, which is the authoritative source (system endpoints
   # seeded via `llm.seed.systemEndpoints` + user endpoints). Empty catalogs
   # render a role-aware empty-state banner pointing operators to
-  # Admin → Providers. See https://docs.superhuman-remote-worker.com/models/.
+  # Settings → Models → Providers. See https://docs.superhuman-remote-worker.com/models/.
 
 # =============================================================================
 # Dynamic Canvas
@@ -1991,12 +1991,12 @@ secrets:
 # =============================================================================
 # Certificates the platform trusts on top of the public roots, for a service
 # whose certificate comes from a private or self-signed CA: typically an
-# on-premises model API added under Admin → Models. Mounted into the
+# on-premises model API added under Settings → Models. Mounted into the
 # orchestrator, every agent pod and every container workspace (whose
 # entrypoint adds it to the system store). Certificate verification is never
 # switched off; without this, such an endpoint fails its TLS handshake.
 # For one self-signed certificate that cannot be verified for its address, trust
-# it per endpoint in Admin → Models instead (see docs/models.md).
+# it per endpoint in Settings → Models instead (see docs/models.md).
 trust:
   # -- PEM, one or more certificates (-----BEGIN CERTIFICATE----- …). The chart
   # puts it into the ConfigMap <fullname>-trust-ca.
@@ -4433,14 +4433,14 @@ reloader:
 llm:
   # NOTE: builder/browser/citation/vision/embedding model IDs and base URLs
   # are admin-curated catalog rows now (system_api_keys + llm_endpoints
-  # tables, plus default-model pins via Admin → Providers → Defaults).
+  # tables, plus default-model pins via Settings → Models → Defaults).
   # The orchestrator resolves them at runtime through the model registry.
   # See https://docs.superhuman-remote-worker.com/models/.
   #
   # Removed in chunk 7 of models_yaml_removal:
   #   visionModel, embeddingModel, embeddingBaseUrl, codexBaseUrl,
   #   builderProvider
-  # Pin replacement defaults via Admin → Models → Defaults.
+  # Pin replacement defaults via Settings → Models → Defaults.
   keyCooldownSeconds: "3600"
 
   # Codex raw-response diagnostic. When "1"/"true", the codex lane dumps each
@@ -4520,11 +4520,11 @@ llm:
     #
     # Each model may carry a free-form `params:` mapping that lands in the
     # catalog row's params_json — inference parameters, a `pricing_id` for
-    # self-hosted models, anything Admin → Models would let you type.
+    # self-hosted models, anything Settings → Models would let you type.
     #
     # `capability` on each model is optional and defaults to `chat`. Set it
     # to `embedding`, `rerank`, `vision`, `auxiliary`, or `whisper` to route
-    # the row to the matching slot in Admin → Models → Defaults. A single
+    # the row to the matching slot in Settings → Models → Defaults. A single
     # endpoint can back multiple capabilities (e.g., a vLLM host serving chat,
     # a 4096-dim embedding model and a reranker) by listing the same
     # `apiKeyRef` once and adding one model row per physical model — a single
@@ -4593,7 +4593,7 @@ llm:
     #
     # OpenRouter model ids carry the `openrouter/` routing prefix
     # (`openrouter/<vendor>/<model>`); SRW strips it before calling
-    # OpenRouter. Admin → Models adds the prefix for you, the seed does not.
+    # OpenRouter. Settings → Models adds the prefix for you, the seed does not.
     #
     # A model id names ONE catalog row across every provider (and every
     # endpoint above): the seed skips an entry whose id another provider
@@ -4651,7 +4651,7 @@ llm:
 
     # -- Optional: default-model pins, one per workload kind. Each entry
     # writes the system_settings row `llm.default_<kind>_model` — the same
-    # rows Admin → Models → Defaults edits — so a rebuilt cluster comes up
+    # rows Settings → Models → Defaults edits — so a rebuilt cluster comes up
     # with its defaults chosen instead of waiting for an admin to click
     # through them. Same insert-only contract as everything above: a kind
     # that already has a pin (set by an admin, or claimed by the boot-time
@@ -4674,7 +4674,7 @@ llm:
     # The readiness gate needs chat, auxiliary, embedding and rerank pinned
     # before jobs and sessions can start. You rarely need to declare them:
     # when one of those four has enabled catalog rows but no pin, the Job
-    # (and the orchestrator at startup, and Admin → Models on every catalog
+    # (and the orchestrator at startup, and Settings → Models on every catalog
     # write) pins the row dispatch would fall back to anyway — the first by
     # display label, i.e. the only one when you seed one model per
     # capability. Declare a kind here to choose among several.
@@ -4695,7 +4695,7 @@ llm:
     # EVERY helm upgrade: a row that differs from the declared value is
     # rewritten, and an admin's edit is reverted (logged as such in the Job).
     # The Job records the reconciled entries in the system_settings row
-    # `helm.reconcile`; Admin → Models shows a "Helm" badge on those rows and
+    # `helm.reconcile`; Settings → Models shows a "Helm" badge on those rows and
     # warns before an edit. Remove the flag and upgrade to release a row back
     # to the UI. An endpoint whose declared credential does not resolve keeps
     # its stored key and only has its URL re-applied.
@@ -4715,7 +4715,7 @@ llm:
     # -- Who may use a catalog model: any model entry (systemModels[] or
     # systemEndpoints[].models[]) may say `access: restricted`, or
     # `access: everyone` (the default). A restricted model is open only to the
-    # users and projects an admin lists for it in Admin → Models → Access;
+    # users and projects an admin lists for it in Settings → Models → Catalog → Access;
     # Helm never names them, so the list survives every upgrade. A new row
     # takes the value when it is inserted; an existing row only when its entry
     # has `reconcile: true` (then switching it back in the UI is reverted on
@@ -4749,7 +4749,7 @@ llm:
 # vector store (VECTOR_POSTGRES_*) for storage and SRW's EMBEDDING_* service
 # for embeddings — no separate citation DB, role, or embedding config.
 # `llmUrl` / `llmModel` / `reasoningLevel` for the verifier are passed via job
-# `config_override` at dispatch (default set in Admin → Models).
+# `config_override` at dispatch (default set in Settings → Models).
 
 # =============================================================================
 # Personal memory

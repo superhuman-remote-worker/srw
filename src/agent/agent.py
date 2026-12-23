@@ -1195,7 +1195,7 @@ class UniversalAgent:
                             "Embedding service unavailable at startup — memory "
                             "(RecallStore)/KB failed to initialize and this job "
                             "requires memory (memory.required=true). Check the "
-                            "embedding model/endpoint (Admin → Models)."
+                            "embedding model/endpoint (Settings → Models)."
                         ),
                     },
                 }

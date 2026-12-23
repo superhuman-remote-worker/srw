@@ -260,7 +260,7 @@ async def inject_dispatch_credentials(
             # by sending the base URL without it.
             logger.error(
                 "Dispatch: job %s main model %r refused: endpoint %r (%s) has a "
-                "stored API key that did not decrypt; re-add the key in Admin → "
+                "stored API key that did not decrypt; re-add the key in Settings → "
                 "Models.",
                 job_id,
                 model_id,
@@ -282,7 +282,7 @@ async def inject_dispatch_credentials(
                 logger.error(
                     "Dispatch: job %s main model %r refused: endpoint %r (%s) "
                     "has a pinned TLS certificate that can't be read (%s); "
-                    "trust its certificate again or remove the pin in Admin → "
+                    "trust its certificate again or remove the pin in Settings → "
                     "Models.",
                     job_id,
                     model_id,
@@ -801,7 +801,7 @@ async def inject_dispatch_credentials(
                 logger.error(
                     f"Dispatch: system embedding model {_emb_model!r} resolved no "
                     f"usable API key for job {job_id} — memory/KB will be "
-                    f"unavailable. Check the embedding endpoint (Admin → Models)."
+                    f"unavailable. Check the embedding endpoint (Settings → Models)."
                 )
 
     if include_kb_profile:

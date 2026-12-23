@@ -612,7 +612,7 @@ class TestImageTool:
         (generate_image,) = create_image_generation_tools(context)
         out = await generate_image.ainvoke({"prompt": "a cat", "n": 2})
         assert "(certificate)" in out
-        assert "re-trust it in Admin" in out and "do not retry" in out.lower()
+        assert "re-trust it in Settings" in out and "do not retry" in out.lower()
         assert ".." not in out
         store.release_image_generation.assert_awaited_once_with("thread", "t1", 2)
 

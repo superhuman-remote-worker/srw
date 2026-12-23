@@ -159,7 +159,7 @@ def format_freeze_notification(
             f"**Attempts:** {attempt}\n"
             f"**Last error:** {str(summary)[:300]}\n\n"
             f"**Description:** {description}\n\n"
-            f"Check the model endpoint/provider (Admin → Models), then re-run."
+            f"Check the model endpoint/provider (Settings → Models), then re-run."
         )
 
     else:

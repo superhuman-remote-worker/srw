@@ -166,7 +166,7 @@ node, as any other workload does.
 
 ## Reading capacity
 
-In Cockpit, open **Admin → Capacity → VM capacity**. Each installed cluster has
+In Cockpit, open **Settings → Capacity → VM capacity**. Each installed cluster has
 its own policy mode, inventory freshness, configured admission budgets, count
 backstop, waiting and teardown diagnostics, durable holds, and six-dimensional
 resource tables. Expand **Nodes**

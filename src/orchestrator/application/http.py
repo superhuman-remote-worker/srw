@@ -88,8 +88,8 @@ async def unknown_model_handler(
             "detail": str(exc),
             "model_id": exc.model_id,
             "hint": (
-                "Register this model under Admin → Models (anchored to a "
-                "system provider key or a system endpoint from Admin → "
+                "Register this model under Settings → Models (anchored to a "
+                "system provider key or a system endpoint from Settings → Models → "
                 "Providers), or pick an ID from /api/models."
             ),
         },

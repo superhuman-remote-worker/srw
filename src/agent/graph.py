@@ -3031,7 +3031,7 @@ def create_execute_node(
                 auth_hint = (
                     " [Codex/LLM OAuth token unavailable after retries — the "
                     "proxy token is invalidated or stuck mid-refresh. "
-                    "Re-authenticate the Codex proxy (Admin → Models), then "
+                    "Re-authenticate the Codex proxy (Settings → Subscriptions), then "
                     "resume this job from its checkpoint.]"
                     if classification == "auth_unavailable"
                     else ""

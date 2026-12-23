@@ -443,7 +443,7 @@ class TestUnknownModels:
         with pytest.raises(UnknownModelError) as exc_info:
             await resolve_model("never-heard-of")
         msg = str(exc_info.value)
-        assert "Admin → Models" in msg or "Admin -> Models" in msg
+        assert "Settings → Models" in msg or "Settings -> Models" in msg
         assert "system endpoint" in msg
 
     @pytest.mark.asyncio

@@ -62,7 +62,7 @@ describes the setting, and the
 list it.
 
 Running an approved image also needs the `custom_harness_images` capability
-grant (Admin → Grants). It is denied by default and resolves user, then
+grant (Settings → Grants). It is denied by default and resolves user, then
 project, then global. Administrators bypass it.
 
 Two operator notes on capacity and upgrades:
@@ -251,7 +251,7 @@ After the report, deregister and exit.
 
 The model for the Job arrives in `resolved_config.agent.llm` with the API
 shape it is called with in `client_protocol`. An endpoint-backed model in the
-catalog has an **API shape** select (Admin → Models), so one Anthropic-only
+catalog has an **API shape** select (Settings → Models), so one Anthropic-only
 harness can use an Anthropic-compatible server or the subscription proxy: set
 `anthropic-messages` on that endpoint's model. List the shapes your image
 speaks in `model_protocols` so SRW refuses a mismatch before the pod starts.

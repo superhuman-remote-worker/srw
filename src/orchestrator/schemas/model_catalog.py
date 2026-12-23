@@ -7,7 +7,7 @@ from shared.model_makers import MODEL_COLOR_PATTERN
 from shared.subscription_routing import validate_routing_params
 
 _COLOR_DESCRIPTION = (
-    "The model's colour (legion view, Admin → Models): the admin's own "
+    "The model's colour (legion view, Settings → Models): the admin's own "
     "'#rrggbb' (stored lower-case, used as it is in both themes) or a default "
     "key (copper, lapis, grey, ink, teal, violet, mauve, olive) that each "
     "client renders per theme. Null means the default for the model's maker."

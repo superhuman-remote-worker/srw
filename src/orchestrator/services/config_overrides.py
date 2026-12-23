@@ -47,7 +47,7 @@ def refuse_caller_transport_keys(config_override: Any) -> None:
                 + ", ".join(sorted(offending))
                 + "). Routing is resolved server-side from the model ID — pass "
                 '{"llm": {"model": "<id>"}} and pin any custom endpoint in the '
-                "model catalog (Admin -> Models)."
+                "model catalog (Settings -> Models)."
             ),
         )
 

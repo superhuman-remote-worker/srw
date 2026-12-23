@@ -67,7 +67,7 @@ def _endpoint_pin(
         logger.error(
             "Capability model %r not resolved: its endpoint (%s) has a pinned "
             "TLS certificate that can't be read (%s); an admin must trust it "
-            "again or remove the pin in Admin \u2192 Models.",
+            "again or remove the pin in Settings \u2192 Models.",
             model_id,
             base_url,
             exc,

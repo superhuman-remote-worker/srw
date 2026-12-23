@@ -357,7 +357,7 @@ def test_image_skill_offers_only_the_ways_in_that_are_bound():
     assert "No image model is pinned here" not in full
 
     assert "No image model is pinned here" in virtual
-    assert "Admin → Models → Defaults → Image generation" in virtual
+    assert "Settings → Models → Defaults → Image generation" in virtual
     assert "batch.py" not in virtual
     assert "these need a shell" in virtual
     for rendered in (full, virtual):

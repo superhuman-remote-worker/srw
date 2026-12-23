@@ -108,7 +108,7 @@ class RerankerScorer:
     ) -> None:
         if not base_url:
             raise ValueError(
-                "reranker needs a base_url: pin a rerank model in Admin → Models "
+                "reranker needs a base_url: pin a rerank model in Settings → Models "
                 "(RERANK_BASE_URL), set memory.reranker.base_url, or provide "
                 "EMBEDDING_BASE_URL (the reranker rides the embedding endpoint)"
             )

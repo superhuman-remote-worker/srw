@@ -44,9 +44,9 @@ class UnknownModelError(LookupError):
 
     def __init__(self, model_id: str) -> None:
         super().__init__(
-            f"Unknown model '{model_id}'. Configure it via Admin → Models "
+            f"Unknown model '{model_id}'. Configure it via Settings → Models "
             f"(a catalog row anchored to a system API key or a system endpoint "
-            f"registered under Admin → Providers)."
+            f"registered under Settings → Models → Providers)."
         )
         self.model_id = model_id
 

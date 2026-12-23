@@ -534,7 +534,7 @@ async def inject_model_credentials(
             # is not this case and runs keyless below.
             dependencies.logger.error(
                 "Dispatch: %s model %r refused: endpoint %r (%s) has a stored "
-                "API key that did not decrypt; re-add the key in Admin → Models.",
+                "API key that did not decrypt; re-add the key in Settings → Models.",
                 capability,
                 model_id,
                 unreadable.endpoint,
@@ -555,7 +555,7 @@ async def inject_model_credentials(
                 dependencies.logger.error(
                     "Dispatch: %s model %r refused: endpoint %r (%s) has a "
                     "pinned TLS certificate that can't be read (%s); trust its "
-                    "certificate again or remove the pin in Admin → Models.",
+                    "certificate again or remove the pin in Settings → Models.",
                     capability,
                     model_id,
                     endpoint_row.get("label"),
@@ -710,7 +710,7 @@ async def inject_env_key_credentials(
                     logging.INFO if reported else logging.ERROR,
                     "Dispatch: %s endpoint %s resolved a base_url but no usable "
                     "api_key (decrypt failed or empty) — not injecting "
-                    "%s_BASE_URL/_API_KEY; re-add the key in Admin → Models.",
+                    "%s_BASE_URL/_API_KEY; re-add the key in Settings → Models.",
                     prefix,
                     meta.endpoint_id,
                     prefix,
@@ -725,7 +725,7 @@ async def inject_env_key_credentials(
                 dependencies.logger.error(
                     "Dispatch: %s endpoint %s has a pinned TLS certificate that "
                     "can't be read (%s) — not injecting %s_BASE_URL/_API_KEY; "
-                    "trust its certificate again or remove the pin in Admin → "
+                    "trust its certificate again or remove the pin in Settings → "
                     "Models.",
                     prefix,
                     meta.endpoint_id,
@@ -785,7 +785,7 @@ async def inject_env_key_credentials(
                 "Dispatch: %s model %r routes on the %s provider key, but that "
                 "provider has no OpenAI-compatible API for this capability; "
                 "withholding the key so it is not sent to api.openai.com. Pick "
-                "another model, or add it under an endpoint in Admin → Models.",
+                "another model, or add it under an endpoint in Settings → Models.",
                 prefix,
                 model_id,
                 provider,

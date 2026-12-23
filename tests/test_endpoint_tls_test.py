@@ -312,7 +312,7 @@ async def test_changed_certificate_that_fails_verification_offers_a_retrust(
         "TLS certificate changed for 10.18.2.105:8090: pinned SHA-256 "
         f"{details(tls_certs.leaf).sha256}, server presents "
         f"{details(tls_certs.swap).sha256}. "
-        "An admin must re-trust it in Admin → Models."
+        "An admin must re-trust it in Settings → Models."
     )
     assert probe.calls == []
     assert body["ok"] is False and body["status"] is None

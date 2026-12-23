@@ -675,7 +675,7 @@ async def test_a_saved_expert_on_an_approved_image_needs_the_grant(deps, scope):
     assert denied.value.status_code == 403
     assert denied.value.detail == (
         "Running approved harness images requires the 'custom_harness_images' "
-        "capability grant. Ask an administrator to grant it (Admin → Grants)."
+        "capability grant. Ask an administrator to grant it (Settings → Grants)."
     )
     deps.store.user_can_run_custom_harness_images.assert_awaited_once_with(
         scope.principal, PROJECT
