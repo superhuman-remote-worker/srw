@@ -123,7 +123,7 @@ async def test_an_error_after_the_write_is_no_refusal(monkeypatch, caplog, lane)
     assert strategy and sequence == 2
     assert "feed" in funnel.calls
     store.log_message.assert_awaited_once()
-    assert caplog.records
+    assert any(record.levelno == logging.ERROR for record in caplog.records)
     assert "comma" not in "".join(record.getMessage() for record in caplog.records)
 
 
@@ -242,8 +242,13 @@ class Mailbox:
         return self.tries
 
 
-def warnings(caplog, words):
-    found = [r.getMessage() for r in caplog.records if words in r.getMessage()]
+def warnings(caplog, words=""):
+    # By level: another test file of the same process may have turned INFO on.
+    found = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno >= logging.WARNING and words in record.getMessage()
+    ]
     for message in found:
         # Neither the person's address nor their words belong in a log line.
         assert JOB[:8] in message
@@ -286,7 +291,7 @@ async def test_a_mail_that_is_always_refused_ends_with_one_warning(monkeypatch, 
         await mailbox.poll(after=60, times=200)
     assert len(mailbox.tries) == len(imap_module.REFUSED_RETRY_SECONDS) + 1
     assert not mailbox.read and not mailbox.db.claimed
-    assert warnings(caplog, "stays unread") == len(caplog.records) == 1
+    assert warnings(caplog, "stays unread") == warnings(caplog) == 1
 
 
 @pytest.mark.asyncio
@@ -343,7 +348,7 @@ async def test_a_failed_read_behind_a_lost_claim_is_an_unknown_outcome(
         await mailbox.poll(after=30)
         await mailbox.poll(after=600, times=5)
     assert mailbox.tries == ["comma"] and not mailbox.read
-    assert warnings(caplog, UNKNOWN) == len(caplog.records) == 1
+    assert warnings(caplog, UNKNOWN) == warnings(caplog) == 1
 
 
 @pytest.mark.asyncio
@@ -370,7 +375,7 @@ async def test_a_second_leader_waits_for_the_first(monkeypatch, caplog, first):
         await mailbox.poll(after=600)
     assert mailbox.tries == ["comma"] * (1 if first == "delivers" else 2)
     assert mailbox.read == {mail}
-    assert not caplog.records
+    assert warnings(caplog) == 0
 
 
 @pytest.mark.asyncio
@@ -419,7 +424,7 @@ async def test_an_old_refused_mail_is_not_offered_again_after_a_restart(
         await mailbox.poll(after=120, times=5)
     assert mailbox.tries == ["old", "old", "correction"]
     assert mailbox.read == {later}
-    assert warnings(caplog, "stays unread") == len(caplog.records) == 1
+    assert warnings(caplog, "stays unread") == warnings(caplog) == 1
 
 
 @pytest.mark.asyncio
