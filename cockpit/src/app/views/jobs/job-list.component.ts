@@ -40,6 +40,7 @@ import {AppInputComponent} from '../../ui/input';
 import {AppSpinnerComponent} from '../../ui/spinner';
 import {AppIconComponent} from '../../ui/icon';
 import {AppIconButtonComponent} from '../../ui/icon-button';
+import {AppConfirmNameDialogComponent} from '../../ui/confirm-name-dialog';
 import {AppDialogComponent} from '../../ui/dialog';
 import {AppToastService} from '../../ui/toast';
 import {AppMenuComponent, AppMenuItemComponent, AppMenuTriggerDirective} from '../../ui/menu';
@@ -131,6 +132,7 @@ export type {JobCloudAction};
     AppSpinnerComponent,
     AppIconComponent,
     AppIconButtonComponent,
+    AppConfirmNameDialogComponent,
     AppDialogComponent,
     AppMenuComponent,
     AppMenuItemComponent,
@@ -683,6 +685,18 @@ export type {JobCloudAction};
           </app-button>
         </div>
       </app-dialog>
+
+      <!-- A finished job's files could not be saved: wait, or give them up. -->
+      <app-confirm-name-dialog
+        [open]="unsavedResumeJobId() !== null"
+        [title]="'jobs.unsavedResume.title' | transloco"
+        [message]="'jobs.unsavedResume.message' | transloco"
+        [cancelLabel]="'jobs.unsavedResume.dismiss' | transloco"
+        [confirmLabel]="'jobs.unsavedResume.confirm' | transloco"
+        confirmVariant="danger"
+        (confirmed)="resumeWithoutUnsavedFiles()"
+        (dismissed)="unsavedResumeJobId.set(null)"
+      />
     </div>
   `,
   styles: [
@@ -1331,6 +1345,8 @@ export class JobListComponent implements OnInit, OnDestroy {
   // Themed confirm-dialog state (delete + cancel), replacing the old inline
   // two-tap confirms — consistent with the Sessions page.
   readonly confirmDeleteOpen = signal(false);
+  /** The job whose Resume was refused because its files are not saved. */
+  readonly unsavedResumeJobId = signal<string | null>(null);
   readonly confirmCancelOpen = signal(false);
   readonly pendingJob = signal<JobSummary | null>(null);
 
@@ -2306,11 +2322,24 @@ export class JobListComponent implements OnInit, OnDestroy {
     // The row can change between render and click (a VM creation stops
     // asking for a retry, a workspace leaves attention).
     if (job && !canResumeFromJobsList(job)) return;
-    this.api.resumeJob(jobId).subscribe((result) => {
-      if (result) {
-        this.refresh();
-      }
-    });
+    this.api
+      .resumeJob(jobId, undefined, undefined, {refused: () => this.unsavedResumeJobId.set(jobId)})
+      .subscribe((result) => {
+        if (result) {
+          this.refresh();
+        }
+      });
+  }
+
+  /** The person gave the unsaved files up: the job starts again from Git. */
+  resumeWithoutUnsavedFiles(): void {
+    const jobId = this.unsavedResumeJobId();
+    this.unsavedResumeJobId.set(null);
+    if (jobId === null) return;
+    // Refreshed on a refusal too: the kept workspace may be going by then.
+    this.api
+      .resumeJob(jobId, undefined, undefined, {discard: true})
+      .subscribe(() => this.refresh());
   }
 
   retryWorkspaceRecovery(job: JobSummary): void {

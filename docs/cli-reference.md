@@ -972,10 +972,15 @@ running, resume interrupts it and queues it again.
 A job shows that it stopped for review a moment before the server has
 finished stopping it. A resume in that moment is refused as a conflict; srw
 sends it again for up to 20 seconds while the job still waits for review.
+
+A failed or cancelled job whose files could not be saved keeps its workspace,
+and resume is refused until they are saved. --discard-unsaved-files gives them
+up: they are lost for good, and the job starts again from its Git repository.
 ```
 
 | Flag | Meaning |
 |---|---|
+| `--discard-unsaved-files` | Delete the kept workspace of a finished job whose files could not be saved, and start again from Git |
 | `--feedback string` | What the job should do differently |
 
 ## srw run

@@ -220,8 +220,13 @@ until it is saved or deleted:
 The job's status does not change. While a failed or cancelled job is in this
 state, `POST /api/jobs/{id}/resume` answers `409` with
 `"code": "workspace_files_not_saved"` and makes the next try due at once, so
-resume it again a few minutes later. `DELETE /api/jobs/{id}` deletes the
-workspace with the job.
+resume it again a few minutes later. To give the unsaved files up instead, send
+`{"discard_unsaved_files": true}` with the resume: the workspace is deleted
+with them, and the job starts again from its Git repository. The answer is
+`409` "Workspace cleanup is still pending" while the deletion is not finished:
+repeat the resume then. A workspace that runs but does not answer is deleted
+only once it answers again or its containers have ended.
+`DELETE /api/jobs/{id}` deletes the workspace with the job.
 
 `GET /api/jobs/{id}` and the job list also carry `workspace_creation`, the
 start of the job's container workspace. It is `null` when no start is under

@@ -68,6 +68,39 @@ describe('ApiService.createJob public wire contract', () => {
   });
 });
 
+describe('ApiService.resumeJob with files that are not saved', () => {
+  it('hands the refusal to the caller, sends the choice, and shows any other error', () => {
+    const error = vi.fn();
+    TestBed.resetTestingModule();
+    TestBed.configureTestingModule({providers: [
+      ApiService, provideHttpClient(), provideHttpClientTesting(),
+      {provide: AppToastService, useValue: {error, danger: error, show: error}},
+      {provide: TranslocoService, useValue: {translate: (key: string) => key}},
+      {provide: ErrorMessageService, useValue: {translate: () => 'message', from: () => 'message', forError: () => 'message'}},
+    ]});
+    const api = TestBed.inject(ApiService);
+    const http = TestBed.inject(HttpTestingController);
+    const refused = vi.fn();
+    const answers: unknown[] = [];
+
+    api.resumeJob('job-1', undefined, undefined, {refused}).subscribe((answer) => answers.push(answer));
+    const first = http.expectOne((item) => item.url.endsWith('/jobs/job-1/resume'));
+    expect(first.request.body).toEqual({});
+    first.flush({detail: {code: 'workspace_files_not_saved', message: 'Not saved'}}, {status: 409, statusText: 'Conflict'});
+    expect(refused).toHaveBeenCalledTimes(1);
+    expect(error).not.toHaveBeenCalled();
+
+    api.resumeJob('job-1', undefined, undefined, {discard: true, refused}).subscribe((answer) => answers.push(answer));
+    const second = http.expectOne((item) => item.url.endsWith('/jobs/job-1/resume'));
+    expect(second.request.body).toEqual({discard_unsaved_files: true});
+    second.flush({detail: 'Workspace cleanup is still pending'}, {status: 409, statusText: 'Conflict'});
+    expect(refused).toHaveBeenCalledTimes(1);
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(answers).toEqual([null, null]);
+    http.verify();
+  });
+});
+
 describe('ApiService.testDatasource', () => {
   let api: ApiService;
   let httpMock: HttpTestingController;

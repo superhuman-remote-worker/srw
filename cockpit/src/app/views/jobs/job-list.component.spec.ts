@@ -917,7 +917,28 @@ describe('JobListComponent — server-resolved tree', () => {
     expect(api.resumeJob).not.toHaveBeenCalled();
     component.jobs.update(rows => rows.map(row => ({...row, vm_creation: {...row.vm_creation!, resumable: true}})));
     component.resumeJob('creation-job');
-    expect(api.resumeJob).toHaveBeenCalledWith('creation-job');
+    expect(api.resumeJob).toHaveBeenCalledWith('creation-job', undefined, undefined, expect.anything());
+  });
+
+  it('asks before a Resume that gives up files that are not saved, and sends it once', () => {
+    const {fixture, component, api} = mountLogic();
+    fixture.detectChanges();
+    component.jobs.set([job('kept', {status: 'failed'}) as JobSummary]);
+    const resume = vi.mocked(api.resumeJob);
+    resume.mockImplementation((_id, _feedback, _agent, unsaved) => {
+      unsaved?.refused?.();
+      return of(unsaved?.discard ? {status: 'queued', job_id: 'kept', agent_id: ''} : null);
+    });
+
+    component.resumeJob('kept');
+    expect(component.unsavedResumeJobId()).toBe('kept');
+    expect(resume.mock.calls[0][3]?.discard).toBeUndefined();
+
+    component.resumeWithoutUnsavedFiles();
+    component.resumeWithoutUnsavedFiles();
+    expect(resume).toHaveBeenCalledTimes(2);
+    expect(resume).toHaveBeenLastCalledWith('kept', undefined, undefined, {discard: true});
+    expect(component.unsavedResumeJobId()).toBeNull();
   });
 
   it('routes paused workspace recovery through Retry and keeps Cancel available', () => {

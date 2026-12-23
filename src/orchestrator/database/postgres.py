@@ -24593,7 +24593,8 @@ class PostgresDB:
                 "AND NOT EXISTS (SELECT 1 FROM jobs AS job "
                 "WHERE job.id = intent.owner_id "
                 "AND job.context -> $4::text ->> 'runtime_incarnation' "
-                "= intent.runtime_incarnation::text) "
+                "= intent.runtime_incarnation::text "
+                "AND job.context -> $4::text -> 'let_go' IS NULL) "
                 "RETURNING intent.id",
                 owner_uuid,
                 runtime,

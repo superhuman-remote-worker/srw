@@ -11,9 +11,10 @@ Two things say so, written together under the job's row lock:
 
 * ``jobs.context`` holds a record under :data:`UNSAVED_WORKSPACE_KEY`:
   ``runtime_incarnation`` (the Pod it is about), ``since``, ``reason_code``,
-  ``attempts``, ``next_try_at`` (null: nobody tries again by itself) and
-  ``kept_until`` (null: until the job is deleted). The job API shows it as
-  ``workspace_lifecycle`` (``container_lifecycle_view``).
+  ``attempts``, ``next_try_at`` (null: nobody tries again by itself),
+  ``kept_until`` (null: until the job is deleted) and ``let_go`` (true: saved
+  or given up, only the deletion is left). The job API shows it as
+  ``workspace_lifecycle`` (``container_lifecycle_view``) until it is let go.
 * ``eligible_after`` of the job's cleanup intent holds the background
   clean-up off until then: it is the hold the request that ended the job
   writes during its snapshot read
@@ -125,8 +126,9 @@ class UnsavedWorkspaces:
         """Keep a finished job's workspace after a try that did not save it.
 
         False when there is nothing to keep: the job is not finished, or no
-        cleanup of its end waits for this Pod, or the workspace cannot be
-        reached and was not ready when the job ended (nothing worked in it).
+        cleanup of its end waits for this Pod, or it was let go, or the
+        workspace cannot be reached and was not ready when the job ended
+        (nothing worked in it).
         The first call sets how long it is kept; later ones count the try and
         set the next. ``tried_again=False`` leaves the next try to the caller
         (a completion command repeats its own steps).
@@ -158,6 +160,8 @@ class UnsavedWorkspaces:
                 earlier = _decoded(job["record"])
                 if earlier.get("runtime_incarnation") != runtime:
                     earlier = {}
+                if earlier.get("let_go") is True:
+                    return False
                 if (
                     not earlier
                     and reason_code == WORKSPACE_UNREACHABLE
@@ -201,26 +205,32 @@ class UnsavedWorkspaces:
                 )
         return True
 
-    async def saved(self, job_id: str, runtime_incarnation: str) -> bool:
-        """The files are in the snapshot store: drop the record and the hold.
+    async def let_go(self, job_id: str, runtime_incarnation: str) -> None:
+        """Hold the workspace no longer: its files are in the snapshot store,
+        or a person gave them up.
 
-        Changes nothing for a workspace that was never kept. Always True: it
-        is the capture's acknowledgement
-        (``release_workspace(on_snapshot_captured=…)``).
+        The clean-up may delete it from now on, and no later try keeps it
+        again. The record stays until the workspace is gone (:meth:`forget`):
+        the clean-up deletes the workspace of a finished job only, so a job
+        resumed before then would wait for it for ever. Changes nothing for a
+        workspace that was never kept.
         """
 
         job_uuid, runtime = UUID(str(job_id)), str(UUID(str(runtime_incarnation)))
         async with self._store.acquire() as conn:
             async with conn.transaction():
-                dropped = await conn.fetchval(
-                    "UPDATE jobs SET context = context - $2::text WHERE id = $1 "
+                kept = await conn.fetchval(
+                    "UPDATE jobs SET context = jsonb_set(context, ARRAY[$2::text], "
+                    "context -> $2::text "
+                    """|| '{"let_go": true, "next_try_at": null}'::jsonb) """
+                    "WHERE id = $1 "
                     "AND context -> $2::text ->> 'runtime_incarnation' = $3 "
                     "RETURNING id",
                     job_uuid,
                     UNSAVED_WORKSPACE_KEY,
                     runtime,
                 )
-                if dropped is not None:
+                if kept is not None:
                     await conn.execute(
                         "UPDATE managed_repository_workspace_cleanup_intents "
                         "AS intent SET eligible_after = GREATEST(now(), "
@@ -230,7 +240,19 @@ class UnsavedWorkspaces:
                         job_uuid,
                         runtime,
                     )
-        return True
+
+    async def forget(self, job_id: str, runtime_incarnation: str) -> None:
+        """The workspace is gone: drop its record. One that stays is a leftover
+        (:func:`unsaved_workspace_record`)."""
+
+        async with self._store.acquire() as conn:
+            await conn.execute(
+                "UPDATE jobs SET context = context - $2::text WHERE id = $1 "
+                "AND context -> $2::text ->> 'runtime_incarnation' = $3",
+                UUID(str(job_id)),
+                UNSAVED_WORKSPACE_KEY,
+                str(UUID(str(runtime_incarnation))),
+            )
 
     async def try_now(self, job_id: str) -> bool:
         """Make a kept workspace due now; False when nothing tries it again."""

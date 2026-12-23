@@ -48,6 +48,15 @@ class JobResumeRequest(BaseModel):
     agent_id: str | None = Field(
         None, description="Override agent ID if original is offline"
     )
+    discard_unsaved_files: bool = Field(
+        False,
+        description=(
+            "Resume a job whose workspace is kept because its files could not "
+            "be saved (409 workspace_files_not_saved): the kept workspace is "
+            "deleted with those files, and the job starts again from its Git "
+            "repository. Without a kept workspace it changes nothing."
+        ),
+    )
 
 
 class JobApproveRequest(BaseModel):

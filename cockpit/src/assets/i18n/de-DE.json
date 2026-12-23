@@ -995,6 +995,12 @@
     "confirmCancelHint": "Sie können ihn später von einem Checkpoint fortsetzen.",
     "confirmCancelDismiss": "Weiterlaufen lassen",
     "confirmCancelConfirm": "Job abbrechen",
+    "unsavedResume": {
+      "title": "Die Dateien dieses Jobs sind noch nicht gespeichert",
+      "message": "SRW behält den Arbeitsbereich des Jobs und versucht gerade erneut, seine Dateien zu speichern. Warten Sie einige Minuten und setzen Sie den Job dann fort, um sie zu behalten. Oder setzen Sie ihn jetzt ohne diese Dateien fort: Der Arbeitsbereich wird gelöscht, seine nicht gespeicherten Dateien gehen endgültig verloren, und der Job beginnt wieder aus seinem Git-Repository.",
+      "dismiss": "Warten",
+      "confirm": "Ohne diese Dateien fortsetzen"
+    },
     "loading": "Aufträge werden geladen...",
     "refresh": "Aktualisieren",
     "newJob": "Neuer Auftrag",

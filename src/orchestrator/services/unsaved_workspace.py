@@ -66,7 +66,10 @@ class KeepUnsavedWorkspace:
         return self.kept
 
     async def saved(self) -> bool:
-        return await self._workspaces.saved(self._job_id, self._runtime)
+        """The capture's acknowledgement (``on_snapshot_captured``)."""
+
+        await self._workspaces.let_go(self._job_id, self._runtime)
+        return True
 
 
 async def release_finished_job_workspace(
@@ -125,6 +128,36 @@ async def release_finished_job_workspace(
     return KEPT if files.kept else INCOMPLETE
 
 
+async def discard_unsaved_workspace(
+    provisioner: Any, store: Any, job_id: str, runtime_incarnation: str
+) -> bool:
+    """Delete a kept workspace without its files: a person gave them up.
+
+    It is the deletion the clean-up makes once the time has passed, asked for
+    now: it names the exact Pod and waits until it is gone. False when that
+    did not finish; the clean-up goes on with it. That is the answer for a Pod
+    that runs and does not answer, too: nothing deletes one before its
+    repository credentials are known to be out of use.
+    """
+
+    workspaces = UnsavedWorkspaces(store)
+    # Before the deletion, so that a try that runs now cannot keep it again.
+    await workspaces.let_go(job_id, runtime_incarnation)
+    outcome = await provisioner.reconcile_workspace_cleanup_intent(
+        WorkspaceOwner.job(job_id),
+        expected_runtime_incarnation=runtime_incarnation,
+    )
+    if outcome.settled:
+        await workspaces.forget(job_id, runtime_incarnation)
+    logger.info(
+        "The unsaved files of finished job %s were given up; the deletion of its "
+        "kept workspace is %s",
+        job_id,
+        outcome.state,
+    )
+    return outcome.settled
+
+
 async def retry_unsaved_workspaces(provisioner: Any, store: Any) -> int:
     """Try every kept workspace that is due, one after another; returns how
     many were saved and deleted."""
@@ -147,6 +180,8 @@ async def retry_unsaved_workspaces(provisioner: Any, store: Any) -> int:
             outcome = await release_finished_job_workspace(
                 provisioner, store, job_id, runtime
             )
+            if outcome == RELEASED:
+                await workspaces.forget(job_id, runtime)
         except Exception:
             # Due again after the claim's wait.
             logger.warning(
@@ -191,6 +226,7 @@ __all__ = [
     "KEPT",
     "KeepUnsavedWorkspace",
     "RELEASED",
+    "discard_unsaved_workspace",
     "release_finished_job_workspace",
     "retry_unsaved_workspaces",
     "start_unsaved_workspace_retries",

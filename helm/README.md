@@ -1416,7 +1416,8 @@ The Job's panel shows **Files not saved**, the reason, the next try and until
 when the workspace is kept; the API has it in `workspace_lifecycle` (see
 [API](../docs/api.md#follow-and-control-a-job)). Resume of such a Job is
 refused, because a new workspace would replace the kept one, and makes the
-next try due at once.
+next try due at once. The person can choose there to resume without these
+files: the kept workspace is deleted and the Job starts again from Git.
 
 A kept workspace goes on using its CPU, memory and disk, and its hours go on
 being recorded. With a snapshot store that stays broken, every Job that ends

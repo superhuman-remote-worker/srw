@@ -79,6 +79,7 @@ from shared.phase_boundary_approval import (
 )
 from shared.pinned_job_delivery import stamp_pinned_resume_input_ids
 from shared.container_recovery import CONTAINER_CREATING_STATUSES
+from orchestrator.services.unsaved_workspace import discard_unsaved_workspace
 from orchestrator.services.workspace_start_retry import (
     retire_unstarted_job_workspace,
 )
@@ -1462,7 +1463,29 @@ class JobControlOperations:
                     status_code=400,
                     detail=f"Job cannot be resumed (status: {job['status']}).",
                 )
-            if unsaved_workspace_record(resume_context) is not None:
+            unsaved = unsaved_workspace_record(resume_context)
+            if unsaved is not None and (
+                unsaved.get("let_go") is True
+                or (request is not None and request.discard_unsaved_files)
+            ):
+                # The person gave the files up, or they are saved. The kept
+                # workspace has to be gone first: the job must never have two,
+                # and the clean-up deletes one of a finished job only.
+                if not await discard_unsaved_workspace(
+                    self.dependencies.container_provisioner,
+                    self.dependencies.store,
+                    job_id,
+                    str(unsaved["runtime_incarnation"]),
+                ):
+                    raise HTTPException(409, "Workspace cleanup is still pending")
+                refreshed = await self.dependencies.store.get_job(job_id)
+                if refreshed is None or refreshed["status"] != job["status"]:
+                    raise HTTPException(
+                        409, "Job changed while it was being queued for resume"
+                    )
+                job = {**job, **refreshed}
+                resume_context = _job_context(job)
+            elif unsaved is not None:
                 # A new workspace would start without the files that are only
                 # in the kept one, so save them first: this Resume makes the
                 # next try due now.
@@ -1477,7 +1500,10 @@ class JobControlOperations:
                             "start a new one. SRW tries to save them again now: "
                             "resume the job in a few minutes. If it stays like "
                             "this, an administrator has to check the snapshot "
-                            "store."
+                            "store. To go on without these files, resume the "
+                            "job with discard_unsaved_files: true; they are "
+                            "deleted then, and the job starts again from its "
+                            "Git repository."
                         ),
                     },
                 )

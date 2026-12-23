@@ -640,6 +640,7 @@ func (a *App) sleep(ctx context.Context, pause time.Duration) error {
 // lifecycleCommand builds cancel, pause, resume and approve.
 func (a *App) lifecycleCommand(verb, short, long string, route routes.Route, textFlag, bodyKey, textHelp string) *cobra.Command {
 	var text string
+	var discardFiles bool
 	command := &cobra.Command{
 		Use:   verb + " JOB",
 		Short: short,
@@ -659,12 +660,17 @@ func (a *App) lifecycleCommand(verb, short, long string, route routes.Route, tex
 				return err
 			}
 			request := api.Request{Method: route.Method, Path: jobPath(route, id), Known: true}
+			body := map[string]any{}
 			if bodyKey != "" && text != "" {
-				request.Body = map[string]string{bodyKey: text}
-			} else if route.Method == http.MethodPost {
-				request.Body = map[string]string{}
+				body[bodyKey] = text
 			}
-			if verb == "cancel" {
+			if discardFiles {
+				body["discard_unsaved_files"] = true
+			}
+			if route.Method == http.MethodPost || len(body) > 0 {
+				request.Body = body
+			}
+			if verb == "cancel" || discardFiles {
 				request.Timeout = api.TeardownTimeout
 			}
 			response, err := client.Send(command.Context(), request)
@@ -700,6 +706,9 @@ func (a *App) lifecycleCommand(verb, short, long string, route routes.Route, tex
 	}
 	if textFlag != "" {
 		command.Flags().StringVar(&text, textFlag, "", textHelp)
+	}
+	if verb == "resume" {
+		command.Flags().BoolVar(&discardFiles, "discard-unsaved-files", false, "Delete the kept workspace of a finished job whose files could not be saved, and start again from Git")
 	}
 	return command
 }
@@ -766,11 +775,15 @@ func (a *App) reviewAgain(ctx context.Context, client *api.Client, request api.R
 }
 
 // stillReleasing adds what to do to the server's 503 for a job whose
-// workspace it has not finished releasing.
+// workspace it has not finished releasing, and to its refusal to resume a job
+// whose files are only in its kept workspace.
 func stillReleasing(err error, verb, id string) error {
 	var failure *exit.Error
 	if errors.As(err, &failure) && failure.Status == http.StatusServiceUnavailable && failure.Hint == "" {
 		failure.Hint = fmt.Sprintf("the server may still be releasing the job's workspace; look at `srw get job/%s`, then run `srw %s` again", id, verb)
+	}
+	if errors.As(err, &failure) && failure.ErrCode == "workspace_files_not_saved" && failure.Hint == "" {
+		failure.Hint = fmt.Sprintf("to go on without these files, which are lost then: srw resume job/%s --discard-unsaved-files", id)
 	}
 	return err
 }
@@ -791,7 +804,10 @@ func (a *App) lifecycleCommands() []*cobra.Command {
 				"running, resume interrupts it and queues it again.\n\n"+
 				"A job shows that it stopped for review a moment before the server has\n"+
 				"finished stopping it. A resume in that moment is refused as a conflict; srw\n"+
-				"sends it again for up to 20 seconds while the job still waits for review.",
+				"sends it again for up to 20 seconds while the job still waits for review.\n\n"+
+				"A failed or cancelled job whose files could not be saved keeps its workspace,\n"+
+				"and resume is refused until they are saved. --discard-unsaved-files gives them\n"+
+				"up: they are lost for good, and the job starts again from its Git repository.",
 			routes.JobResume, "feedback", "feedback", "What the job should do differently"),
 		a.lifecycleCommand("approve", "Approve a job that stopped for review",
 			"Approve a job that stopped for a person. A job that stopped at the end of its\n"+

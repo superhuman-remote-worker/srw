@@ -18,10 +18,16 @@ from orchestrator.database.unsaved_workspace import (
     UNSAVED_WORKSPACE_KEY,
     UnsavedWorkspaces,
     unsaved_workspace_keep_days,
+    unsaved_workspace_record,
 )
 from orchestrator.services import thread_retirement, unsaved_workspace
 from orchestrator.services.container_lifecycle_view import container_job_lifecycle_view
-from orchestrator.services.container_provisioner import WorkspaceRuntimeAuthorityError
+from orchestrator.schemas.job_controls import JobResumeRequest
+from orchestrator.services.job_workspace_wake import job_workspace_needs_wake
+from orchestrator.services.container_provisioner import (
+    WorkspaceCleanupOutcome,
+    WorkspaceRuntimeAuthorityError,
+)
 from orchestrator.services.job_end_snapshot_hold import JobEndSnapshotHold
 from tests.test_container_idle_release_real_postgres import (
     FakeSnapshots,
@@ -373,12 +379,13 @@ async def test_deleting_the_job_deletes_a_kept_workspace_without_another_try(
 ):
     w = await ended_job(db, monkeypatch)
     await teardown(db, w)
+    tries = len(w.snapshots.captures)
 
     assert await teardown(db, w, discard_unsaved_files=True) == [
         "k8s workspace released"
     ]
 
-    assert len(w.snapshots.captures) == 2
+    assert len(w.snapshots.captures) == tries
     assert "pod" not in w.cluster.resources
     assert (await job_intent(db, w))["result_kind"] == "settled"
 
@@ -413,6 +420,154 @@ async def test_a_resume_saves_the_kept_files_first(db, monkeypatch, tmp_path, en
     assert (await context_of(db, w))["snapshot"]["status"] == "available"
 
 
+async def resume(ops, db, w, request=None):
+    return await ops._resume_job_internal(
+        str(w.job_id),
+        user=None,
+        job=await db.get_job(str(w.job_id)),
+        request=request,
+    )
+
+
+GIVE_UP = JobResumeRequest(feedback="go on", discard_unsaved_files=True)
+
+
+async def is_queued_for_a_new_workspace(db, w):
+    row = await job_row(db, w.job_id)
+    assert row["status"] == "paused"
+    assert UNSAVED_WORKSPACE_KEY not in row["context"]
+    assert not job_workspace_needs_wake({**row, "id": str(w.job_id)})
+    assert container_job_lifecycle_view(row) is None
+    assert (await job_intent(db, w))["result_kind"] == "settled"
+    assert "pod" not in w.cluster.resources
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end", ["failed", "cancelled"])
+async def test_a_person_can_resume_without_the_unsaved_files(
+    db, monkeypatch, tmp_path, end
+):
+    # A store that never takes the files: only a person can say that the job
+    # goes on without them.
+    w = await ended_job(db, monkeypatch, end=end)
+    assert await teardown(db, w) == [KEPT_ACTION]
+    tries = len(w.snapshots.captures)
+    ops = _ops(tmp_path, db, w.provisioner)
+    # Without the field the files stay the job's, also in a body without it.
+    with pytest.raises(HTTPException) as refused:
+        await resume(ops, db, w, JobResumeRequest(feedback="go on"))
+    assert refused.value.detail["code"] == "workspace_files_not_saved"
+    assert "discard_unsaved_files" in refused.value.detail["message"]
+    assert is_there(w)
+
+    assert (await resume(ops, db, w, GIVE_UP))["status"] == "queued"
+
+    assert len(w.snapshots.captures) == tries
+    await is_queued_for_a_new_workspace(db, w)
+    assert (await context_of(db, w))["queued_feedback"] == "go on"
+
+
+@pytest.mark.asyncio
+async def test_a_kept_workspace_that_does_not_answer_gets_no_second_one_beside_it(
+    db, monkeypatch, tmp_path
+):
+    # A Pod that runs may still use the job's repository credentials. Nothing
+    # deletes it before it could be asked to stop (Delete neither).
+    w = await ended_job(db, monkeypatch, end="failed")
+    attest = w.provisioner.attest_workspace_runtime
+
+    async def not_ready(owner):
+        raise WorkspaceRuntimeAuthorityError("workspace Pod is not ready")
+
+    monkeypatch.setattr(w.provisioner, "attest_workspace_runtime", not_ready)
+    assert await teardown(db, w) == [KEPT_ACTION]
+    ops = _ops(tmp_path, db, w.provisioner)
+
+    for request in (GIVE_UP, None):
+        with pytest.raises(HTTPException) as refused:
+            await resume(ops, db, w, request)
+        assert refused.value.status_code == 409
+        assert refused.value.detail == "Workspace cleanup is still pending"
+    assert is_there(w)
+    row = await job_row(db, w.job_id)
+    assert row["status"] == "failed"
+    assert container_job_lifecycle_view(row) is None
+
+    monkeypatch.setattr(w.provisioner, "attest_workspace_runtime", attest)
+    assert (await resume(ops, db, w))["status"] == "queued"
+    await is_queued_for_a_new_workspace(db, w)
+
+
+@pytest.mark.asyncio
+async def test_no_second_workspace_while_the_kept_one_is_being_deleted(
+    db, monkeypatch, tmp_path
+):
+    w = await ended_job(db, monkeypatch, end="failed")
+    await teardown(db, w)
+    ops = _ops(tmp_path, db, w.provisioner)
+    reconcile = w.provisioner.reconcile_workspace_cleanup_intent
+    monkeypatch.setattr(
+        w.provisioner,
+        "reconcile_workspace_cleanup_intent",
+        _answers(WorkspaceCleanupOutcome("retryable")),
+    )
+
+    for request in (GIVE_UP, None):
+        with pytest.raises(HTTPException) as refused:
+            await resume(ops, db, w, request)
+        assert refused.value.status_code == 409
+        assert refused.value.detail == "Workspace cleanup is still pending"
+    assert (await job_row(db, w.job_id))["status"] == "failed"
+
+    # The choice stands: a try that was running cannot keep it again, and the
+    # clean-up deletes it without another request.
+    assert not await UnsavedWorkspaces(db).keep(
+        str(w.job_id), str(w.runtime), "snapshot_failed"
+    )
+    assert await UnsavedWorkspaces(db).claim_due() is None
+    monkeypatch.setattr(w.provisioner, "reconcile_workspace_cleanup_intent", reconcile)
+    await sweep(w)
+    assert "pod" not in w.cluster.resources
+    assert (await resume(ops, db, w))["status"] == "queued"
+
+
+@pytest.mark.asyncio
+async def test_a_resume_right_after_the_files_were_saved_waits_for_the_deletion(
+    db, monkeypatch, tmp_path
+):
+    # A job queued before its old Pod is gone would wait for it for ever.
+    w = await ended_job(db, monkeypatch, end="failed")
+    await teardown(db, w)
+    ops = _ops(tmp_path, db, w.provisioner)
+    await UnsavedWorkspaces(db).let_go(str(w.job_id), str(w.runtime))
+
+    assert (await resume(ops, db, w))["status"] == "queued"
+
+    assert "pod" not in w.cluster.resources
+    assert not job_workspace_needs_wake(
+        {**await job_row(db, w.job_id), "id": str(w.job_id)}
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_job_without_a_kept_workspace_ignores_the_field(
+    db, monkeypatch, tmp_path
+):
+    w = await ended_job(db, monkeypatch, end="failed")
+    w.snapshots.broken = False
+    assert await teardown(db, w) == ["k8s workspace released"]
+
+    answer = await resume(
+        _ops(tmp_path, db, w.provisioner),
+        db,
+        w,
+        JobResumeRequest(discard_unsaved_files=True),
+    )
+
+    assert answer["status"] == "queued"
+    assert (await context_of(db, w))["snapshot"]["status"] == "available"
+
+
 @pytest.mark.asyncio
 async def test_a_completion_command_keeps_the_workspace_between_its_own_tries(
     db, monkeypatch
@@ -444,7 +599,7 @@ async def test_a_completion_command_keeps_the_workspace_between_its_own_tries(
 
     snapshots.write_answer = True
     assert await the_request(db, w, "s36") is True
-    assert UNSAVED_WORKSPACE_KEY not in await context_of(db, w)
+    assert unsaved_workspace_record(await context_of(db, w)) is None
     assert "pod" not in w.cluster.resources
 
 

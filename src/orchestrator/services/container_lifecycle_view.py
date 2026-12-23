@@ -106,7 +106,7 @@ def container_job_lifecycle_view(
     context = _context(job.get("context"))
     if _text(job.get("status")) in _TERMINAL_JOB_STATUSES:
         unsaved = unsaved_workspace_record(context)
-        if unsaved is None:
+        if unsaved is None or unsaved.get("let_go") is True:
             return None
         return {
             **_view(

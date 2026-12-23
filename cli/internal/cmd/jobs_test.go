@@ -1132,6 +1132,28 @@ func TestDescribeJobSaysWhyItsWorkspaceDoesNotStart(t *testing.T) {
 	}
 }
 
+// A finished job whose files could not be saved resumes without them only when
+// the person says so.
+func TestResumeWithoutUnsavedFiles(t *testing.T) {
+	h := newHarness(t)
+	h.login()
+	refused := h.record("POST "+jobRoute("/resume"), 409, map[string]any{"detail": map[string]any{
+		"code": "workspace_files_not_saved", "message": "The files of this job's workspace could not be saved yet."}})
+	_, errOut, code := h.run("", "resume", jobID)
+	if _, sent := (*refused)[0]["discard_unsaved_files"]; code != exit.Conflict || sent {
+		t.Fatalf("code %d, body %v", code, (*refused)[0])
+	}
+	want(t, errOut, "could not be saved yet", "srw resume job/"+jobID+" --discard-unsaved-files")
+
+	resumed := h.record("POST "+jobRoute("/resume"), 200, map[string]any{"status": "queued"})
+	if _, errOut, code := h.run("", "resume", jobID, "--discard-unsaved-files", "--feedback", "Go on"); code != 0 {
+		t.Fatal(errOut)
+	}
+	if body := (*resumed)[0]; body["discard_unsaved_files"] != true || body["feedback"] != "Go on" {
+		t.Errorf("sent %v", body)
+	}
+}
+
 func TestDescribeJobSaysUntilWhenItsFilesAreKept(t *testing.T) {
 	for _, until := range []any{nil, "2027-03-23T10:00:00+00:00"} {
 		h := newHarness(t)

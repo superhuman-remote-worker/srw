@@ -57,6 +57,7 @@ from orchestrator.services.workspace_suspension import (
 from orchestrator.services.unsaved_workspace import (
     KEPT,
     RELEASED,
+    discard_unsaved_workspace,
     release_finished_job_workspace,
 )
 from orchestrator.services.vm_thread_legacy_absence import (
@@ -3784,16 +3785,19 @@ async def archive_and_cleanup_workspace(
                 if replay is not None:
                     released = replay.settled
                 elif (
+                    discard_unsaved_files
+                    and unsaved_workspace_record(raw_context) is not None
+                ):
+                    # A person deletes the job with the files that could not
+                    # be saved: no other try.
+                    released = await discard_unsaved_workspace(
+                        container_provisioner, postgres_db, entity_id, str(runtime)
+                    )
+                elif (
                     # ``ws_ctx`` is the job's row as this teardown read it.
                     # The idle snapshot is the last whole copy; this Pod is
                     # only partly restored.
                     ws_ctx.get(WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY) is True
-                    # A person deletes the job with the files that could not
-                    # be saved: do not wait for another try.
-                    or (
-                        discard_unsaved_files
-                        and unsaved_workspace_record(raw_context) is not None
-                    )
                 ):
                     released = await container_provisioner.release_workspace(
                         owner,

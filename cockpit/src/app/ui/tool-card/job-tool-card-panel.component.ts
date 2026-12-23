@@ -88,7 +88,24 @@ import {
         <!-- Composing replaces the action row rather than sitting under it, so
              the only "cancel" on screen means "cancel writing" — next to a
              "Cancel job" button it would be a one-click accident. -->
-        @if (composing()) {
+        @if (unsavedFiles()) {
+          <!-- The job's files could not be saved: wait, or give them up. -->
+          <div class="jc__unsaved" role="alert">
+            <strong>{{ 'jobs.unsavedResume.title' | transloco }}</strong>
+            <span>{{ 'jobs.unsavedResume.message' | transloco }}</span>
+            <div class="jc__actions">
+              <button type="button" class="jc__btn" [disabled]="busy()"
+                      (click)="unsavedFiles.set(false)">
+                {{ 'jobs.unsavedResume.dismiss' | transloco }}
+              </button>
+              <button type="button" class="jc__btn jc__btn--danger"
+                      [disabled]="busy() || !canResume()"
+                      (click)="resumeWithFeedback(true)">
+                {{ 'jobs.unsavedResume.confirm' | transloco }}
+              </button>
+            </div>
+          </div>
+        } @else if (composing()) {
           <div class="jc__compose">
             <textarea class="jc__input" rows="3" [value]="feedback()"
                       [disabled]="busy()"
@@ -166,6 +183,7 @@ import {
     }
     .jc__input:focus { outline: 1px solid var(--accent-color); outline-offset: -1px; }
     .jc__input:disabled { opacity: 0.5; }
+    .jc__unsaved { display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
     .jc__btn {
       padding: 4px 10px; min-height: 24px; font-size: 11.5px;
       border-radius: var(--radius-control); cursor: pointer;
@@ -207,6 +225,8 @@ export class JobToolCardPanelComponent {
      *  every historical job call three lines taller. */
     protected readonly composing = signal(false);
     protected readonly feedback = signal('');
+    /** The last Resume was refused because the job's files are not saved. */
+    protected readonly unsavedFiles = signal(false);
 
     constructor() {
         // Subscribe on first render and whenever the card is pointed at a
@@ -298,11 +318,18 @@ export class JobToolCardPanelComponent {
      * grant denial, 409 on an unresolvable stored config — main.py:13597) leaves
      * the composer open with the text still in it. Clearing on failure would
      * discard what the user wrote and show only a toast.
+     *
+     * A finished job whose files could not be saved refuses a Resume: the card
+     * asks then, and `discard` is the person's answer that they may be lost.
      */
-    async resumeWithFeedback(): Promise<void> {
+    async resumeWithFeedback(discard = false): Promise<void> {
         const text = this.feedback().trim();
         if (!text || this.busy() || !this.canResume()) return;
-        const result = await this.run(this.api.resumeJob(this.entity().id, text));
+        this.unsavedFiles.set(false);
+        const result = await this.run(this.api.resumeJob(this.entity().id, text, undefined, {
+            discard,
+            refused: () => this.unsavedFiles.set(true),
+        }));
         if (result === null) return;
         this.feedback.set('');
         this.composing.set(false);
