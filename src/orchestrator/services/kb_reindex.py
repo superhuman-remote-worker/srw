@@ -197,6 +197,9 @@ _CONFIDENCE_MAX = 20
 # Trim title whitespace at the call site instead.
 _H1_RE = re.compile(r"^#\s+(.+)", re.MULTILINE)
 
+# The ``id:`` line of a file whose front matter does not parse.
+_RAW_ID_RE = re.compile(r"^id:[ \t]*(\S.*)", re.MULTILINE)
+
 
 def normalize_root_path(root_path: Optional[str]) -> str:
     """Normalize an already-validated repository-relative OKF root."""
@@ -1305,10 +1308,19 @@ async def _reindex_snapshot(
     skipped_duplicates: List[Tuple[str, str, Optional[str]]] = []
     invalid_paths: List[str] = []
     note_errors: List[str] = []
+    # The note id of every file in the tree, for the orphan pass below. An
+    # indexed file's id is on its row; a file that is not indexed after this
+    # run is the one a pathless row may still be waiting for, and its id can
+    # differ from its name.
+    file_ids = {
+        posixpath.basename(p)[: -len(".md")][:_NOTE_ID_MAX] for p in current_map
+    }
+    unread_files = False
     for path in upsert_paths:
         try:
             text = await snapshot.get_file(path)
             if text is None:
+                unread_files = True
                 logger.warning("kb_reindex[%s]: fetch failed for %s", kb_id, path)
                 errors += 1
                 note_errors.append(f"{path}: fetch failed")
@@ -1324,6 +1336,10 @@ async def _reindex_snapshot(
                 movable_paths=delete_paths,
             )
         except NoteIndexError as err:
+            if err.note_id:
+                file_ids.add(err.note_id)
+            else:
+                unread_files = True
             if await _log_duplicate_note_id(store, kb_id, path, err.note_id, err.cause):
                 # H2: a second file claiming a live id is a lint condition, not a
                 # sweep failure. Skip it, say so once, and let the KB reach ready.
@@ -1335,6 +1351,7 @@ async def _reindex_snapshot(
             note_errors.append(f"{path}: {err.cause}")
             continue
         except Exception as exc:
+            unread_files = True
             logger.warning("kb_reindex[%s]: error on %s: %s", kb_id, path, exc)
             errors += 1
             note_errors.append(f"{path}: {exc}")
@@ -1349,6 +1366,9 @@ async def _reindex_snapshot(
                 "kb_reindex[%s]: skipping %s: %s", kb_id, path, outcome.detail
             )
             invalid_paths.append(path)
+            raw_id = _RAW_ID_RE.search(text)
+            if raw_id:
+                file_ids.add(raw_id.group(1).strip().strip("\"'")[:_NOTE_ID_MAX])
             skipped += 1
             continue
 
@@ -1370,17 +1390,20 @@ async def _reindex_snapshot(
             errors += 1
             note_errors.append(f"{path}: delete failed: {exc}")
 
-    # Reconcile orphaned provisional rows (R-1): pathless active rows the tree can
-    # never adopt (failed/squashed commit, slug mismatch, create-then-delete).
-    # current_map holds EVERY knowledge file in the tree, so the slug set is
-    # complete even on an incremental run. Non-fatal and outside the error count —
-    # a hygiene pass must never wedge the watermark or fail the reindex.
+    # Reconcile orphaned provisional rows (R-1): pathless active rows without a
+    # file (failed/squashed commit, slug mismatch, create-then-delete).
+    # current_map holds EVERY knowledge file in the tree, so the id set is
+    # complete even on an incremental run, unless a file could not be read: then
+    # the pass waits for the next run, because archiving a row whose file exists
+    # changes the row only and the next sweep would undo it. Non-fatal and
+    # outside the error count — a hygiene pass must never wedge the watermark or
+    # fail the reindex.
     reconciled = 0
     try:
-        tree_slugs = [posixpath.basename(p)[: -len(".md")] for p in current_map]
-        reconciled = await store.reconcile_orphans(
-            project_id=kb_id, tree_slugs=tree_slugs
-        )
+        if not unread_files:
+            reconciled = await store.reconcile_orphans(
+                project_id=kb_id, tree_slugs=sorted(file_ids)
+            )
     except Exception as exc:
         logger.warning("kb_reindex[%s]: reconcile pass skipped: %s", kb_id, exc)
 

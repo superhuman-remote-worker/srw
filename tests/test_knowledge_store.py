@@ -403,15 +403,15 @@ class TestUpsertNotePriorityCoalesceSentinel:
             priority=None,
         )
         insert_call = mock_db.fetchval.call_args_list[1]
-        assert "COALESCE($19, 1)" in insert_call[0][0]
-        # $19 is still bound as None -- the VALUES-list COALESCE (not Python)
+        assert "COALESCE($18, 1)" in insert_call[0][0]
+        # $18 is still bound as None -- the VALUES-list COALESCE (not Python)
         # is what turns it into 1 for the genuinely-new row.
         assert insert_call[0][-1] is None
 
     @pytest.mark.asyncio
     async def test_insert_branch_on_conflict_preserves_existing_not_excluded(self):
         """The ON CONFLICT branch must reference the raw bound parameter
-        ($19), never EXCLUDED.priority -- EXCLUDED.priority is already the
+        ($18), never EXCLUDED.priority -- EXCLUDED.priority is already the
         VALUES-list COALESCE(_, 1) result and would never be NULL, so
         referencing it here would silently reintroduce the clobber bug on
         every conflicting upsert with priority=None."""
@@ -427,7 +427,7 @@ class TestUpsertNotePriorityCoalesceSentinel:
         )
         query = mock_db.fetchval.call_args_list[1][0][0]
         conflict_clause = query.split("ON CONFLICT")[1]
-        assert "priority = COALESCE($19, knowledge_index.priority)" in conflict_clause
+        assert "priority = COALESCE($18, knowledge_index.priority)" in conflict_clause
         assert "EXCLUDED.priority" not in conflict_clause
 
     @pytest.mark.asyncio

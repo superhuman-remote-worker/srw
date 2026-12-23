@@ -2898,6 +2898,40 @@ class TestReindexKbReconciliation:
         assert result["reconciled"] == 3
 
     @pytest.mark.asyncio
+    async def test_a_file_that_did_not_index_still_protects_its_row(self):
+        """Its id is in the front matter, not in the name. Archiving the row
+        would change the row only, and the next sweep would undo it."""
+        good = "---\nid: real-id\ntype: decision\n---\n# T\n\nBody\n"
+        broken = "---\nid: broken-id\ntags: [a\n---\n# T\n\nBody\n"
+        gitea, store, svc = _make_deps(
+            head="headsha",
+            tree=[
+                {"path": "knowledge/file-a.md", "type": "blob", "sha": "s1"},
+                {"path": "knowledge/file-b.md", "type": "blob", "sha": "s2"},
+            ],
+            contents={"knowledge/file-a.md": good, "knowledge/file-b.md": broken},
+        )
+        store.replace_note_chunks.side_effect = RuntimeError("db hiccup")
+        store.reconcile_orphans.return_value = 0
+        result = await self._run(uuid.uuid4(), store, gitea, svc)
+        assert result["errors"] == 1 and result["skipped"] == 1
+        kwargs = store.reconcile_orphans.await_args.kwargs
+        assert set(kwargs["tree_slugs"]) == {
+            "file-a",
+            "file-b",
+            "real-id",
+            "broken-id",
+        }
+
+    @pytest.mark.asyncio
+    async def test_no_reconcile_while_a_file_could_not_be_read(self):
+        # Its id is unknown, so no row can be called an orphan in this run.
+        gitea, store, svc = _make_deps(head="headsha", tree=self._tree(), contents={})
+        result = await self._run(uuid.uuid4(), store, gitea, svc)
+        assert result["errors"] == 1
+        store.reconcile_orphans.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_no_reconcile_when_tree_fetch_fails(self):
         gitea, store, svc = _make_deps(head="headsha")
         gitea.list_tree.return_value = None

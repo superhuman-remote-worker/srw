@@ -3,7 +3,7 @@
 Design: knowledge-base/knowledge/features/kb_convergence_ttl_reverification.md (loop_review F13).
 
 Covers:
-  - KnowledgeStore TTL: _ttl_for_note_type, upsert TTL assignment (INSERT only),
+  - KnowledgeStore TTL: _ttl_for_note_type, no TTL at write time,
     decrement_ttl, get_stale_notes, refresh_ttl
   - AssembleKnowledgeTask (the converge aux task) + KnowledgeAssemblyResult schema
   - assemble_and_converge_knowledge runner: stale-queue gate, refresh bookkeeping,
@@ -61,13 +61,15 @@ class TestTtlForNoteType:
 
 
 # =============================================================================
-# upsert_note sets remaining_cycles on INSERT (not on the ON CONFLICT branch)
+# upsert_note leaves remaining_cycles to the loop
 # =============================================================================
 
 
-class TestUpsertSetsTtl:
+class TestUpsertLeavesTheTtlAlone:
     @pytest.mark.asyncio
-    async def test_insert_sets_moving_target_ttl(self):
+    async def test_a_new_moving_target_note_gets_no_ttl(self):
+        """A project without a loop must not hold notes that look as if they
+        expire: only a completed loop cycle gives a note its TTL."""
         store, mock_db, _ = _make_store()
         mock_db.fetchval.side_effect = [None, uuid.uuid4()]  # no existing -> INSERT
         await store.upsert_note(
@@ -77,43 +79,7 @@ class TestUpsertSetsTtl:
             note_type="state",
             content="body",
         )
-        insert_call = mock_db.fetchval.call_args_list[1]
-        assert "remaining_cycles" in insert_call[0][0]
-        # ttl_value is $18, so index 18 (args[0] is the query). Pinned
-        # absolutely: this assertion has now been chased twice by a new
-        # trailing parameter — priority ($19), then ready ($20) — and a
-        # relative pin quietly starts asserting about the newcomer instead.
-        assert insert_call[0][18] == 2
-
-    @pytest.mark.asyncio
-    async def test_insert_sets_null_ttl_for_durable(self):
-        store, mock_db, _ = _make_store()
-        mock_db.fetchval.side_effect = [None, uuid.uuid4()]
-        await store.upsert_note(
-            note_id="n1",
-            project_id=uuid.uuid4(),
-            title="T",
-            note_type="decision",
-            content="body",
-        )
-        assert mock_db.fetchval.call_args_list[1][0][18] is None  # $18 = ttl_value
-
-    @pytest.mark.asyncio
-    async def test_on_conflict_branch_preserves_ttl(self):
-        # The ON CONFLICT DO UPDATE must NOT touch remaining_cycles, so an
-        # existing note's countdown survives a content edit.
-        store, mock_db, _ = _make_store()
-        mock_db.fetchval.side_effect = [None, uuid.uuid4()]
-        await store.upsert_note(
-            note_id="n1",
-            project_id=uuid.uuid4(),
-            title="T",
-            note_type="state",
-            content="body",
-        )
-        query = mock_db.fetchval.call_args_list[1][0][0]
-        conflict_clause = query.split("ON CONFLICT")[1]
-        assert "remaining_cycles" not in conflict_clause
+        assert "remaining_cycles" not in mock_db.fetchval.call_args_list[1][0][0]
 
 
 # =============================================================================
@@ -138,7 +104,7 @@ class TestUpsertNotePriorityBinding:
         )
         insert_call = mock_db.fetchval.call_args_list[1]
         assert "priority" in insert_call[0][0]
-        assert insert_call[0][19] == 0  # $19 = priority; $20 = ready (B2)
+        assert insert_call[0][18] == 0  # $18 = priority; $19 = ready (B2)
 
     @pytest.mark.asyncio
     async def test_metadata_only_branch_binds_priority(self):
@@ -167,22 +133,20 @@ class TestUpsertNotePriorityBinding:
 
 
 class TestDecrementTtl:
-    @pytest.mark.asyncio
-    async def test_decrements_active_ttl_bearing_notes(self):
-        store, mock_db, _ = _make_store()
-        mock_db.fetch.return_value = [{"id": uuid.uuid4()}, {"id": uuid.uuid4()}]
-        n = await store.decrement_ttl(uuid.uuid4())
-        assert n == 2
-        query = mock_db.fetch.call_args[0][0]
-        assert "remaining_cycles = remaining_cycles - 1" in query
-        assert "remaining_cycles IS NOT NULL" in query
-        assert "status = 'active'" in query
+    """The SQL itself runs in test_kb_loop_ttl_real_postgres.py."""
 
     @pytest.mark.asyncio
-    async def test_returns_zero_when_nothing_decremented(self):
+    async def test_returns_the_number_of_notes_counted_down(self):
         store, mock_db, _ = _make_store()
-        mock_db.fetch.return_value = []
-        assert await store.decrement_ttl(uuid.uuid4()) == 0
+        mock_db.fetch.return_value = [{"id": uuid.uuid4()}, {"id": uuid.uuid4()}]
+        assert await store.decrement_ttl(uuid.uuid4()) == 2
+        _query, _project, types, ttls = mock_db.fetch.call_args[0]
+        assert dict(zip(types, ttls)) == {
+            "state": 2,
+            "goal": 3,
+            "plan": 3,
+            "question": 3,
+        }
 
 
 class TestGetStaleNotes:

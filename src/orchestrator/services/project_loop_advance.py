@@ -53,6 +53,7 @@ from orchestrator.services.project_loop_spawn import (
     writeback_loop_stage,
 )
 from orchestrator.services.session_wake import notify_officer
+from shared.runtime.services.knowledge_store import age_moving_notes
 
 logger = logging.getLogger(__name__)
 
@@ -592,24 +593,14 @@ async def rotate_loop_to_next_stage(
     # KB convergence (knowledge-base/knowledge/features/kb_convergence_ttl_reverification.md, F13): a
     # full cycle completed when the rotation wraps back to the first stage. Tick
     # the per-note cycle TTL down once; notes that reach <= 0 become the stale
-    # queue the next job's knowledge-assembler pass re-verifies. Mirrors
-    # KnowledgeStore.decrement_ttl (run inline — the orchestrator can't import
-    # src/). Non-fatal. A retried stage is NOT a wrap: ageing notes on the
+    # queue the next job's knowledge-assembler pass re-verifies.
+    # Non-fatal. A retried stage is NOT a wrap: ageing notes on the
     # strength of a cycle that never completed would re-verify them early.
     project_id_for_ttl = loop.get("project_id")
     if cycle_wrapped and project_id_for_ttl:
         try:
             async with dependencies.vector_store.acquire() as conn:
-                await conn.execute(
-                    """
-                    UPDATE knowledge_index
-                    SET remaining_cycles = remaining_cycles - 1
-                    WHERE project_id = $1::uuid
-                      AND remaining_cycles IS NOT NULL
-                      AND status = 'active'
-                    """,
-                    str(project_id_for_ttl),
-                )
+                await age_moving_notes(conn, str(project_id_for_ttl))
         except Exception:
             logger.exception(
                 "project loop %s: KB TTL decrement failed (non-fatal)", loop_id
@@ -871,16 +862,7 @@ async def decrement_project_loop_kb_ttl_once(
                 str(project_id),
             )
             if inserted is not None:
-                await conn.execute(
-                    """
-                    UPDATE knowledge_index
-                    SET remaining_cycles = remaining_cycles - 1
-                    WHERE project_id = $1::uuid
-                      AND remaining_cycles IS NOT NULL
-                      AND status = 'active'
-                    """,
-                    str(project_id),
-                )
+                await age_moving_notes(conn, str(project_id))
                 return True
 
             # Separate statement takes a fresh READ COMMITTED snapshot after a

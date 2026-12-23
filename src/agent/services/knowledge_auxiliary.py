@@ -127,7 +127,8 @@ async def assemble_and_converge_knowledge(
         auxiliary_llm: AuxiliaryLLM instance
         tool_context: ToolContext with knowledge_graph and knowledge_store
         knowledge_assembler_prompt: System prompt for the convergence pass
-        current_cycle: Loop cycle number (total_jobs_run), stamped on survivors
+        current_cycle: The loop's job count (``context.loop_iteration``), stamped
+            on survivors as ``last_verified_cycle``; None outside a loop
 
     Returns:
         KnowledgeAssemblyResult on success, None if KB unavailable or queue empty

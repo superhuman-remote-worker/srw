@@ -563,87 +563,30 @@ class TestUpsertKbNote:
 
 
 # =============================================================================
-# upsert_kb_note seeds the convergence TTL (Slice A task 5): after Slice A
-# the file-canonical write is the only writer for a new note, so it must seed
-# remaining_cycles the same way upsert_note (the agent-write path) already
-# does -- and must never reset it on a later reindex.
+# upsert_kb_note says nothing about the convergence TTL: only a completed loop
+# cycle gives a note one (age_moving_notes), and a reindex is a replay that must
+# not reset a countdown.
 # =============================================================================
 
 
-class TestUpsertKbNoteSeedsTtl:
-    """A file-canonical write must seed the convergence TTL, because after
-    Slice A nothing else does — and must never reset it on a later reindex."""
-
+class TestUpsertKbNoteLeavesTheTtlAlone:
     @pytest.mark.asyncio
-    async def test_seeds_the_note_types_ttl_on_insert(self):
+    @pytest.mark.parametrize("note_type", ["state", "decision"])
+    async def test_never_writes_remaining_cycles(self, note_type):
         store, mock_db, _ = _make_store()
         mock_db.fetchval.return_value = uuid.uuid4()
         await store.upsert_kb_note(
             kb_id=uuid.uuid4(),
-            note_id="ttl-seed",
-            path="knowledge/ttl-seed.md",
-            title="TTL seed",
-            note_type="state",  # KB_TTL_BY_NOTE_TYPE['state'] == 2
-            content="body",
-            blob_sha=None,
-            embedding_version=None,
-        )
-        query, *params = mock_db.fetchval.call_args[0]
-        # Fix round: pin the column list AND the bound value's own ordinal
-        # ($23, params[22]) -- "remaining_cycles" in query / "2 in params"
-        # would each pass even if the value landed at the wrong position
-        # (swapped with a neighbour) or the identifier only appeared in a
-        # comment. The $21/$22 tests above constrain renumbering below this
-        # point; this is the tripwire for $23 itself.
-        assert "priority, ready_at, remaining_cycles, description)" in query
-        assert params[22] == 2
-
-    @pytest.mark.asyncio
-    async def test_a_durable_note_type_stays_null(self):
-        # KB_TTL_DEFAULT is None: 'decision' notes never count down. Coercing
-        # that to a number would put durable knowledge on a countdown.
-        store, mock_db, _ = _make_store()
-        mock_db.fetchval.return_value = uuid.uuid4()
-        await store.upsert_kb_note(
-            kb_id=uuid.uuid4(),
-            note_id="durable",
-            path="knowledge/durable.md",
-            title="Durable",
-            note_type="decision",
-            content="body",
-            blob_sha=None,
-            embedding_version=None,
-        )
-        _query, *params = mock_db.fetchval.call_args[0]
-        # Fix round: `2 not in params` / `3 not in params` waved through the
-        # most dangerous coercion -- None becoming 0. Per
-        # 0007_knowledge_index_ttl.sql:42-46 the expiry sweep is
-        # `WHERE remaining_cycles <= 0 AND status = 'active'`, so a stray 0
-        # here would mark every durable note in the vault as already
-        # expired. Pin the exact ordinal ($23 / params[22]) to its exact
-        # expected value instead of merely excluding two unrelated numbers.
-        assert params[22] is None
-
-    @pytest.mark.asyncio
-    async def test_on_conflict_never_touches_remaining_cycles(self):
-        # The mechanism that preserves a decremented TTL across reindexes: the
-        # column is seeded on INSERT and absent from DO UPDATE. If it appeared
-        # there, every sweep would re-arm every note's countdown.
-        store, mock_db, _ = _make_store()
-        mock_db.fetchval.return_value = uuid.uuid4()
-        await store.upsert_kb_note(
-            kb_id=uuid.uuid4(),
-            note_id="ttl-keep",
-            path="knowledge/ttl-keep.md",
-            title="TTL keep",
-            note_type="state",
+            note_id="n",
+            path="knowledge/n.md",
+            title="N",
+            note_type=note_type,
             content="body",
             blob_sha=None,
             embedding_version=None,
         )
         query, *_params = mock_db.fetchval.call_args[0]
-        _insert_half, conflict_half = query.split("DO UPDATE", 1)
-        assert "remaining_cycles" not in conflict_half
+        assert "remaining_cycles" not in query
 
 
 # =============================================================================
@@ -680,16 +623,16 @@ class TestUpsertKbNoteDescription:
     @pytest.mark.asyncio
     async def test_binds_the_description_as_the_last_parameter(self):
         query, params = await self._upsert(description="Why JWT.")
-        assert "remaining_cycles, description)" in query
-        assert "$23, $24)" in query
-        assert params[23] == "Why JWT."
+        assert "ready_at, description)" in query
+        assert "$22, $23)" in query
+        assert params[22] == "Why JWT."
 
     @pytest.mark.asyncio
     async def test_overwrites_on_conflict_without_a_sentinel(self):
         query, params = await self._upsert()
-        assert "description = $24" in query
-        assert "COALESCE($24" not in query
-        assert params[23] is None
+        assert "description = $23" in query
+        assert "COALESCE($23" not in query
+        assert params[22] is None
 
 
 class TestUpsertKbNoteRetrievalMessagesCoalesceSentinel:

@@ -81,6 +81,13 @@ GENERATED_PATHLESS_NOTE_TYPES: Tuple[str, ...] = ("datasource",)
 # Moving-target governance notes get a short TTL and are re-verified by the
 # knowledge-assembler aux pass when the counter runs out. Unknown types default to
 # ``None`` (conservative: never auto-expire something we don't recognise).
+#
+# Only a loop has cycles, so only a loop gives a note its TTL, and it does so
+# when a cycle completes (:func:`age_moving_notes`), never at write time:
+#   - a project without a loop: no note has a TTL;
+#   - a loop starts: its first completed cycle gives one to every moving-target
+#     note, also to those written before the loop;
+#   - a loop stops: the counters stand still, and go on if it runs again.
 KB_TTL_BY_NOTE_TYPE: Dict[str, Optional[int]] = {
     # moving-target — expire + re-verify
     "state": 2,
@@ -105,6 +112,34 @@ KB_TTL_BY_NOTE_TYPE: Dict[str, Optional[int]] = {
     "report": None,
 }
 KB_TTL_DEFAULT: Optional[int] = None
+
+
+async def age_moving_notes(conn: Any, project_id: Union[uuid.UUID, str]) -> int:
+    """One completed loop cycle: count the project's moving-target notes down.
+
+    A note without a counter gets its type's TTL first, so a note written
+    during the cycle ages by that cycle like any other. Durable types have no
+    counter and are left alone. A note at ``<= 0`` is in the stale queue
+    (:meth:`KnowledgeStore.get_stale_notes`). Runs on ``conn``, so the caller
+    can put it in the transaction that records the cycle. Returns the number of
+    notes counted down.
+    """
+    moving = {t: ttl for t, ttl in KB_TTL_BY_NOTE_TYPE.items() if ttl is not None}
+    rows = await conn.fetch(
+        """
+        UPDATE knowledge_index AS ki
+        SET remaining_cycles = COALESCE(ki.remaining_cycles, moving.ttl) - 1
+        FROM unnest($2::text[], $3::int[]) AS moving(note_type, ttl)
+        WHERE ki.project_id = $1::uuid
+          AND ki.note_type = moving.note_type
+          AND ki.status = 'active'
+        RETURNING ki.id
+        """,
+        project_id,
+        list(moving),
+        list(moving.values()),
+    )
+    return len(rows)
 
 
 @dataclass
@@ -625,24 +660,21 @@ class KnowledgeStore:
             ]
         )
 
-        # Initial TTL (loop cycles) by note_type — set only on INSERT. The
-        # ON CONFLICT branch below deliberately omits remaining_cycles so an
-        # existing note's countdown is preserved across content edits, and a
-        # status-only change (kb_update → superseded) takes the metadata-only
-        # path above which never touches it. See kb_convergence design doc.
-        ttl_value = self._ttl_for_note_type(note_type)
-
-        # priority is bound as $19 and referenced twice below, each with a
+        # remaining_cycles is not written here: only a completed loop cycle
+        # gives a note its TTL (age_moving_notes), and a note's countdown
+        # survives its edits.
+        #
+        # priority is bound as $18 and referenced twice below, each with a
         # different COALESCE fallback: the VALUES list needs *some* concrete,
         # NOT-NULL value for a genuinely new row (nothing to preserve, so 1 —
         # DEFAULT_PRIORITY_RANK — is an honest default, not a guess), while
         # the ON CONFLICT branch is a real existing row and must fall back to
-        # ITS current value, not 1, when $19 is NULL ("unknown, leave
+        # ITS current value, not 1, when $18 is NULL ("unknown, leave
         # unchanged"). Referencing EXCLUDED.priority there instead would be
         # wrong: it would already be the coalesced-to-1 VALUES-list result,
         # never NULL, so the "leave unchanged" case could never trigger.
         #
-        # ready ($20) splits the same way for a different reason: a brand-new
+        # ready ($19) splits the same way for a different reason: a brand-new
         # row has no authorization to preserve, so NULL and False both mean
         # "not ready" there, while the ON CONFLICT branch must distinguish
         # them — NULL preserves an existing ready_at (this write said nothing
@@ -653,13 +685,13 @@ class KnowledgeStore:
                 note_id, project_id, title, note_type, status, confidence,
                 tags, keywords, job_id, phase, content, retrieval_messages,
                 embedding, search_doc, created_at, modified_at, indexed_at,
-                content_hash, remaining_cycles, priority, ready_at
+                content_hash, priority, ready_at
             ) VALUES (
                 $1, $2, $3, $4, $5, $6,
                 $7, $8, $9, $10, $11, $12,
                 $13, to_tsvector('english', $14), $15, $16, NOW(),
-                $17, $18, COALESCE($19, 1),
-                CASE WHEN $20::boolean THEN COALESCE($21, NOW()) ELSE NULL END
+                $17, COALESCE($18, 1),
+                CASE WHEN $19::boolean THEN COALESCE($20, NOW()) ELSE NULL END
             )
             ON CONFLICT (project_id, note_id) DO UPDATE SET
                 title = EXCLUDED.title,
@@ -677,10 +709,10 @@ class KnowledgeStore:
                 modified_at = EXCLUDED.modified_at,
                 indexed_at = NOW(),
                 content_hash = EXCLUDED.content_hash,
-                priority = COALESCE($19, knowledge_index.priority),
+                priority = COALESCE($18, knowledge_index.priority),
                 ready_at = CASE
-                    WHEN $20::boolean IS NULL THEN knowledge_index.ready_at
-                    WHEN $20::boolean THEN COALESCE($21, NOW())
+                    WHEN $19::boolean IS NULL THEN knowledge_index.ready_at
+                    WHEN $19::boolean THEN COALESCE($20, NOW())
                     ELSE NULL
                 END
             RETURNING id
@@ -702,7 +734,6 @@ class KnowledgeStore:
             created_at,
             modified_at,
             new_hash,
-            ttl_value,
             priority,
             ready,
             ready_at,
@@ -1446,12 +1477,9 @@ class KnowledgeStore:
         absent from this branch entirely, which is what stops a second write
         from moving a note's creation time.
 
-        ``remaining_cycles`` is seeded on INSERT only. After Slice A the
-        file-canonical path is the only writer for a new note, so if it did
-        not seed the TTL, convergence re-verification would never see the
-        note. It is deliberately absent from the ON CONFLICT branch: a
-        reindex is a replay, not a new authorization, and re-seeding would
-        reset every note's TTL on every sweep.
+        ``remaining_cycles`` is not written: only a completed loop cycle gives
+        a note its TTL (:func:`age_moving_notes`), and a reindex is a replay
+        that must not reset a countdown.
 
         ``description`` is written on both branches with NO sentinel, unlike
         the fields above: the file's frontmatter is its only source, so a
@@ -1463,10 +1491,6 @@ class KnowledgeStore:
         Returns the row id (for the chunk FK).
         """
         content_hash = self._content_hash(content)
-        # Initial TTL (loop cycles) by note_type — set only on INSERT, the same
-        # rule (and the same helper) as upsert_note. After Slice A this is the
-        # only writer for a new note, so without it convergence never sees one.
-        ttl_value = self._ttl_for_note_type(note_type)
         # priority ($21) is referenced twice below with two different
         # COALESCE fallbacks, mirroring upsert_note's INSERT branch (see the
         # comment there): the VALUES list needs a concrete NOT-NULL value for
@@ -1485,9 +1509,6 @@ class KnowledgeStore:
         # Postgres's fallback type for an all-unknown COALESCE is scalar
         # ``text``, not ``text[]`` (this mock-based suite cannot catch that
         # mistake — it never executes real SQL).
-        #
-        # remaining_cycles ($23) is new (task 5) and does NOT follow this
-        # pattern — it has no ON CONFLICT branch at all (see the docstring).
         return await self.db.fetchval(
             """
             INSERT INTO knowledge_index
@@ -1496,14 +1517,14 @@ class KnowledgeStore:
                  status, confidence, tags, keywords, retrieval_messages,
                  blob_sha, embedding_version, superseded_by, invalidated_at,
                  job_id, phase, content_hash, created_at, modified_at, indexed_at,
-                 priority, ready_at, remaining_cycles, description)
+                 priority, ready_at, description)
             VALUES
                 ($1, $1, $2, $3, $4, $5, $6,
                  to_tsvector('english', $6),
                  $7, $8, $9, $10, COALESCE($11::text[], '{}'::text[]),
                  $12, $13, $14, $15,
                  $16, $17, $18, $19, $20, NOW(),
-                 COALESCE($21, 1), $22, $23, $24)
+                 COALESCE($21, 1), $22, $23)
             ON CONFLICT (kb_id, path) WHERE kb_id IS NOT NULL AND path IS NOT NULL
             DO UPDATE SET
                 note_id = $2, title = $4, note_type = $5, content = $6,
@@ -1519,7 +1540,7 @@ class KnowledgeStore:
                 search_doc = EXCLUDED.search_doc,
                 priority = COALESCE($21, knowledge_index.priority),
                 ready_at = COALESCE($22, knowledge_index.ready_at),
-                description = $24
+                description = $23
             RETURNING id
             """,
             kb_id,
@@ -1544,7 +1565,6 @@ class KnowledgeStore:
             modified_at,
             priority,
             ready_at,
-            ttl_value,
             description,
         )
 
@@ -1664,7 +1684,7 @@ class KnowledgeStore:
         tree_slugs: List[str],
         grace: timedelta = timedelta(hours=1),
     ) -> int:
-        """Archive pathless active rows the git tree can never adopt (R-1).
+        """Archive pathless active rows that have no file in the tree (R-1).
 
         A row written by the agent write-through (:meth:`upsert_note`) carries
         ``(project_id, note_id)`` but no ``kb_id``/``path``; the reindexer adopts
@@ -1675,6 +1695,12 @@ class KnowledgeStore:
         create-then-delete). Soft-archive it — reversible, and it drops out of
         every functional surface (search/near-dup via status, list/read via the
         path guard); ``invalidated_at`` leaves an audit trail.
+
+        This changes the row and nothing else, which is right only because
+        there is no file: the reindexer takes ``status`` from the file, so a
+        row whose file exists would come back ``active`` with the next sweep.
+        ``tree_slugs`` must therefore hold the note id of every file in the
+        tree, not only the file names.
 
         Keyed on ``project_id``, **not** ``kb_id``: un-adopted ghosts have
         ``kb_id IS NULL``, so a ``kb_id`` filter would match none of them. The
@@ -2476,29 +2502,8 @@ class KnowledgeStore:
     # =========================================================================
 
     async def decrement_ttl(self, project_id: uuid.UUID) -> int:
-        """Decrement the cycle TTL of every active, TTL-bearing note in a project.
-
-        Called once per loop cycle (at the developer→scholar wrap). Durable notes
-        (``remaining_cycles IS NULL``) are untouched; only moving-target notes
-        count down. A note reaching ``<= 0`` enters the stale queue
-        (:meth:`get_stale_notes`) for re-verification. Returns rows decremented.
-
-        NOTE: the orchestrator runs the equivalent UPDATE inline against the
-        vector DB at the cycle boundary (it can't safely import this module). This
-        method is the canonical agent-side / test form — keep the two in sync.
-        """
-        rows = await self.db.fetch(
-            """
-            UPDATE knowledge_index
-            SET remaining_cycles = remaining_cycles - 1
-            WHERE project_id = $1
-              AND remaining_cycles IS NOT NULL
-              AND status = 'active'
-            RETURNING id
-            """,
-            project_id,
-        )
-        return len(rows)
+        """:func:`age_moving_notes` on this store's connection."""
+        return await age_moving_notes(self.db, project_id)
 
     async def get_stale_notes(
         self, project_id: uuid.UUID, limit: int = 50
@@ -2533,7 +2538,9 @@ class KnowledgeStore:
         Called by the assembler runner AFTER the agent pass. Only notes still
         ``active`` are refreshed (the WHERE clause skips any the agent superseded
         or archived), each back to its note_type's initial TTL. Durable notes are
-        ignored. Returns the number of notes refreshed.
+        ignored. ``current_cycle`` is the loop's job count at the pass; without
+        one (a job outside a loop) the last known cycle stays. Returns the
+        number of notes refreshed.
         """
         refreshed = 0
         for note in notes:
@@ -2544,7 +2551,7 @@ class KnowledgeStore:
                 """
                 UPDATE knowledge_index
                 SET remaining_cycles = $1,
-                    last_verified_cycle = $2
+                    last_verified_cycle = COALESCE($2::int, last_verified_cycle)
                 WHERE project_id = $3 AND note_id = $4 AND status = 'active'
                 RETURNING id
                 """,

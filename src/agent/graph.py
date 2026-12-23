@@ -3697,6 +3697,11 @@ def create_archive_phase_node(
                         auxiliary_llm=auxiliary_llm,
                         tool_context=tool_context,
                         knowledge_assembler_prompt=knowledge_assembler_prompt,
+                        # The loop's job count when it started this job; None
+                        # for a job outside a loop.
+                        current_cycle=(state.get("metadata") or {}).get(
+                            "loop_iteration"
+                        ),
                     )
                 )
             except Exception as e:
