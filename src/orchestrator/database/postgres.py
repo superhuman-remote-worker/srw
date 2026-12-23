@@ -60954,6 +60954,10 @@ class PostgresDB:
         is_admin: bool = False,
     ) -> Dict[str, Any] | None:
         """Return an expert only when the principal may select it."""
+        try:
+            wanted = UUID(str(expert_id))
+        except ValueError:
+            return None  # the caller's text; a value that is no id names no expert
         proj = [UUID(str(p)) for p in (project_ids or [])]
         row = await self.fetchrow(
             """
@@ -60970,7 +60974,7 @@ class PostgresDB:
                 )
               )
             """,
-            UUID(str(expert_id)),
+            wanted,
             UUID(str(user_id)),
             proj,
             is_admin,

@@ -8,11 +8,14 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from orchestrator.database.postgres import PostgresDB
 from orchestrator.services.default_experts import (
     MANAGED_SEEDS,
+    ExpertSelectionError,
     load_seed_bundle,
     resolve_root_expert,
     seed_managed_default_experts,
+    validate_explicit_expert,
 )
 from shared.runtime.core.loader import canonical_config_name, resolve_config_path
 from orchestrator.application import preparation as preparation_composition
@@ -762,3 +765,17 @@ def test_seed_bundle_leaves_expert_local_phase_skills_out_of_prompts(tmp_path):
         ROOT / "config", directory="general-worker", expert_type="worker"
     )
     assert "strategic" not in seed["prompts"] and "tactical" not in seed["prompts"]
+
+
+@pytest.mark.asyncio
+async def test_an_expert_id_that_is_no_uuid_names_no_expert():
+    """`expert_id: "scholar"` on POST /api/jobs was a 500; it is the caller's 422."""
+    db = PostgresDB.__new__(PostgresDB)
+    db.fetchrow = AsyncMock(side_effect=AssertionError("must not reach the database"))
+    user = "00000000-0000-4000-8000-000000000001"
+
+    assert await db.get_expert_visible_by_id("scholar", user_id=user) is None
+    with pytest.raises(ExpertSelectionError, match="Expert is unavailable"):
+        await validate_explicit_expert(
+            db, expert_id="scholar", expert_type="worker", user_id=user
+        )
