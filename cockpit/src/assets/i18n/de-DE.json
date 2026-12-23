@@ -2282,6 +2282,7 @@
       "edit": "Bearbeiten",
       "archivedReadOnly": "Dieses Projekt ist archiviert. Beschreibung und Ziel sind schreibgeschützt — heben Sie die Archivierung auf, um sie zu bearbeiten.",
       "openFolder": "Projektordner öffnen",
+      "openMyCloud": "Meine Cloud öffnen (nur für dich)",
       "manageAutomations": "Automationen verwalten",
       "save": "Speichern",
       "cancel": "Abbrechen"
@@ -2449,6 +2450,8 @@
       "cloudStorage": "Cloud-Speicher",
       "folder": "Ordner",
       "cloudAccessHint": "Agenten erhalten diesen Ordner über seinen Konnektor, mit der Stufe aus Konnektoren → Von SRW verwaltet (oder der für eine Session gewählten).",
+      "myCloud": "Meine Cloud (nur für dich)",
+      "myCloudHint": "Deine eigene Cloud, kein Ordner dieses Projekts. Über dieses Projekt bekommt niemand sonst Zugriff darauf.",
       "cloudUnavailable": "Cloud-Speicher nicht verfügbar — nicht konfiguriert.",
       "cloudFolderFailed": {
         "nameTaken": "Dieses Projekt hat keinen Cloud-Ordner: In der Cloud gibt es schon Ordner mit seinem Namen und seinem Ausweichnamen. Benennen Sie das Projekt um; SRW versucht es erneut, wenn es geöffnet wird, höchstens einmal pro Stunde.",

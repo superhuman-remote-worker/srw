@@ -1,7 +1,8 @@
-import {Injector, runInInjectionContext, signal} from '@angular/core';
+import {Injector, NO_ERRORS_SCHEMA, runInInjectionContext, signal} from '@angular/core';
+import {TestBed} from '@angular/core/testing';
 import {HttpErrorResponse} from '@angular/common/http';
 import {ActivatedRoute, Router} from '@angular/router';
-import {TranslocoService} from '@jsverse/transloco';
+import {TranslocoPipe, TranslocoService, TranslocoTestingModule} from '@jsverse/transloco';
 import {of, Subject, throwError} from 'rxjs';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 
@@ -18,6 +19,7 @@ import {
 } from '../../core/models/api.model';
 import {ApiService} from '../../core/services/api.service';
 import {CapabilitiesService} from '../../core/services/capabilities.service';
+import {ProjectNamePipe} from '../../core/pipes/project-name.pipe';
 import {PersonalMemoryService} from '../../core/services/personal-memory.service';
 import {ErrorMessageService} from '../../core/services/error-message.service';
 import {UserService} from '../../core/services/user.service';
@@ -1364,6 +1366,85 @@ describe('ProjectDetailPageComponent cloud storage settings', () => {
       'projectDetail.settings.cloudFolderFailed.other',
     );
     expect(Object.keys(failedDe).sort()).toEqual(Object.keys(failed).sort());
+  });
+});
+
+describe('ProjectDetailPageComponent cloud link', () => {
+  // The real template with inert child elements: what the page says the link is.
+  const cloudLinks = (isDefault: boolean) => {
+    const project = {
+      id: 'project-a',
+      name: 'Agentur',
+      status: 'active',
+      is_default: isDefault,
+      cloud_storage_url: 'https://cloud.example/files',
+    };
+    TestBed.configureTestingModule({
+      imports: [
+        TranslocoTestingModule.forRoot({
+          langs: {en},
+          translocoConfig: {availableLangs: ['en'], defaultLang: 'en'},
+          preloadLangs: true,
+        }),
+      ],
+      providers: [
+        {
+          provide: ApiService,
+          useValue: {
+            ...createComponent({userRole: 'owner'}).api,
+            getUsers: () => of([]),
+            getExpertDetail: () => of(null),
+          },
+        },
+        {provide: ActivatedRoute, useValue: {paramMap: of({get: () => null}), queryParamMap: of({get: () => null})}},
+        {provide: Router, useValue: {navigate: vi.fn()}},
+        {provide: UserService, useValue: {currentUser: signal({id: 'user-1', is_admin: false})}},
+        {
+          provide: CapabilitiesService,
+          useValue: {
+            datasourceScopeAutoAttachAvailable: () => true,
+            datasourceScopeAutoAttachAvailability$: of(true),
+            personalMemoryAvailable: () => true,
+            canRunUnattendedOperations: () => true,
+          },
+        },
+        {provide: PersonalMemoryService, useValue: {}},
+        {provide: ViewportService, useValue: {isMobile: signal(false)}},
+        {provide: ConnectorDriversService, useValue: {drivers: signal(null), load: vi.fn(), forType: () => null}},
+      ],
+    }).overrideComponent(ProjectDetailPageComponent, {
+      set: {imports: [TranslocoPipe, ProjectNamePipe], schemas: [NO_ERRORS_SCHEMA]},
+    });
+    const fixture = TestBed.createComponent(ProjectDetailPageComponent);
+    fixture.componentInstance.project.set(project as never);
+    const links = (tab: 'overview' | 'settings') => {
+      fixture.componentInstance.activeTab.set(tab);
+      fixture.detectChanges();
+      const link = (fixture.nativeElement as HTMLElement).querySelector(`a[href="${project.cloud_storage_url}"]`);
+      const text = (element: Element | null | undefined) => element?.textContent?.replace(/\s+/g, ' ').trim();
+      return {link: text(link), section: text(link?.closest('.settings-group'))};
+    };
+    return {overview: links('overview'), settings: links('settings')};
+  };
+
+  afterEach(() => TestBed.resetTestingModule());
+
+  it("calls a personal project's link the user's own cloud, never a folder under the project's name", () => {
+    const {overview, settings} = cloudLinks(true);
+    expect(overview.link).toBe('Open My cloud (only you)');
+    expect(settings.link).toBe('My cloud (only you) open_in_new');
+    expect(settings.section).toContain('not a folder of this project');
+    expect(settings.section).not.toContain('Agentur');
+    expect(settings.section).not.toContain('Agents get this folder');
+    // The connector is called the same.
+    expect(settings.link).toContain(en.datasources.platform.kind.userCloudRoot);
+  });
+
+  it("keeps a team project's link a folder under the project's name", () => {
+    const {overview, settings} = cloudLinks(false);
+    expect(overview.link).toBe('Open Project Folder');
+    expect(settings.link).toBe('Agentur open_in_new');
+    expect(settings.section).toContain('Agents get this folder');
   });
 });
 

@@ -2282,6 +2282,7 @@
       "edit": "Edit",
       "archivedReadOnly": "This project is archived. Its description and goal are read-only — unarchive it to edit them.",
       "openFolder": "Open Project Folder",
+      "openMyCloud": "Open My cloud (only you)",
       "manageAutomations": "Manage automations",
       "save": "Save",
       "cancel": "Cancel"
@@ -2449,6 +2450,8 @@
       "cloudStorage": "Cloud Storage",
       "folder": "Folder",
       "cloudAccessHint": "Agents get this folder through its connector, at the level set under Connectors → Kept by SRW (or chosen for a session).",
+      "myCloud": "My cloud (only you)",
+      "myCloudHint": "Your own cloud, not a folder of this project. Nobody else gets access to it through this project.",
       "cloudUnavailable": "Cloud storage unavailable — not configured.",
       "cloudFolderFailed": {
         "nameTaken": "This project has no cloud folder: the cloud already has folders with its name and its fallback name. Rename the project; SRW retries when it is opened, at most once an hour.",

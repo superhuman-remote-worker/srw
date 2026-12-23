@@ -302,7 +302,7 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
                   </app-button>
                   @if (proj.cloud_storage_url) {
                     <a class="ghost-link" [href]="proj.cloud_storage_url" target="_blank" rel="noopener">
-                      {{ 'projectDetail.overview.openFolder' | transloco }}
+                      {{ (proj.is_default ? 'projectDetail.overview.openMyCloud' : 'projectDetail.overview.openFolder') | transloco }}
                     </a>
                   }
                 }
@@ -1409,7 +1409,19 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
               <!-- Cloud Storage -->
               <div class="settings-group">
                 <h3 class="settings-heading">{{ 'projectDetail.settings.cloudStorage' | transloco }}</h3>
-                @if (proj.cloud_storage_url) {
+                @if (proj.cloud_storage_url && proj.is_default) {
+                  <!-- A personal project has no folder: the link opens its
+                       owner's whole cloud. -->
+                  <div class="cloud-folder-row">
+                    <a [href]="proj.cloud_storage_url" target="_blank" rel="noopener" class="cloud-folder-link">
+                      {{ 'projectDetail.settings.myCloud' | transloco }}
+                      <app-icon size="xs">open_in_new</app-icon>
+                    </a>
+                  </div>
+                  <p class="text-muted setting-desc">
+                    {{ 'projectDetail.settings.myCloudHint' | transloco }}
+                  </p>
+                } @else if (proj.cloud_storage_url) {
                   <div class="cloud-folder-row">
                     <label class="form-label-sm">{{ 'projectDetail.settings.folder' | transloco }}</label>
                     <a [href]="proj.cloud_storage_url" target="_blank" rel="noopener" class="cloud-folder-link">
