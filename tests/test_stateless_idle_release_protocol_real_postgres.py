@@ -1145,6 +1145,9 @@ async def test_delete_on_a_soft_end_past_its_residents_is_still_refused(
     with_a_shell_that_does_not_answer(monkeypatch, times=1)
     await end_refused(database, case)
     assert (await marker(database, case))["residents_retired"] is True
+    # The reaper takes it from there, with time for the shell.
+    (candidate,) = await database.list_retryable_stateless_end_settlements()
+    assert candidate["needs_shell"] is True
     before = await rows(database, case)
     with_deletable_snapshots(case)
 
