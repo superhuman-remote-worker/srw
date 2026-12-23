@@ -67,7 +67,7 @@ def _store(**over):
         list_eligible_datasources=AsyncMock(return_value=[dict(SECRET_ROW)]),
         list_datasource_projects=AsyncMock(return_value=[PROJECT_ID]),
         list_datasource_projects_bulk=AsyncMock(return_value={}),
-        get_projects_for_user=AsyncMock(return_value=[{"id": PROJECT_ID}]),
+        list_member_project_ids=AsyncMock(return_value=[PROJECT_ID]),
         resolve_datasources_for_job=AsyncMock(return_value=[dict(SECRET_ROW)]),
         get_datasource=AsyncMock(return_value=dict(SECRET_ROW)),
         create_datasource=AsyncMock(return_value={"id": DATASOURCE_ID, "type": "kb"}),

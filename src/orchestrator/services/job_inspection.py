@@ -33,12 +33,7 @@ class JobInspectionStore(Protocol):
     async def list_session_subagent_threads(
         self, thread_id: str
     ) -> list[dict[str, Any]]: ...
-    async def get_projects_for_user(
-        self,
-        user_id: str,
-        limit: int = 100,
-        statuses: list[str] | None = None,
-    ) -> list[dict[str, Any]]: ...
+    async def list_member_project_ids(self, user_id: str) -> list[UUID]: ...
     async def query_jobs(
         self,
         *,

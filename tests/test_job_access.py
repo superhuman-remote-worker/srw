@@ -169,7 +169,7 @@ class TestListJobs:
     ):
         """Empty visible_project_ids → OR-clause still returns own-user jobs."""
         # Strip user_a's project memberships.
-        fake_db.get_projects_for_user = AsyncMock(return_value=[])
+        fake_db.list_member_project_ids = AsyncMock(return_value=[])
         fake_db.query_jobs = AsyncMock(return_value=_result())
         with _patch_caller_and_db(user_a, fake_db), _patch_audit_unavailable():
             await _list_jobs(fake_request)

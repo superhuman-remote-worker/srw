@@ -63937,6 +63937,20 @@ class PostgresDB:
         async with self.acquire() as conn:
             return await effective_network_tier(conn, uuid_val, kind, default=default)
 
+    async def list_member_project_ids(self, user_id: str) -> List[UUID]:
+        """Every project a user is a member of, as ids: what an access check
+        needs. No row limit, no counts and no manifest, unlike
+        ``get_projects_for_user``; archived projects are included, because
+        their members keep access."""
+        try:
+            uuid_val = UUID(user_id)
+        except ValueError:
+            return []
+        rows = await self.fetch(
+            "SELECT project_id FROM project_members WHERE user_id = $1", uuid_val
+        )
+        return [r["project_id"] for r in rows]
+
     async def get_projects_for_user(
         self, user_id: str, limit: int = 100, statuses: List[str] | None = None
     ) -> List[Dict[str, Any]]:
@@ -63946,9 +63960,8 @@ class PostgresDB:
             user_id: User UUID as string
             limit: Maximum projects to return
             statuses: Lifecycle statuses to include. ``None`` (the default)
-                applies NO filter — every existing caller, including
-                ``user_visible_project_ids``, resolves *visibility* and must
-                keep seeing archived projects. ``GET /api/projects`` is the
+                applies NO filter. A check of what the user may reach asks
+                ``list_member_project_ids`` instead. ``GET /api/projects`` is the
                 one caller that narrows, and it passes ``['active']`` unless
                 the client asked otherwise. Unknown/NULL statuses always
                 survive the filter (see ``project_status_filter_sql``). A

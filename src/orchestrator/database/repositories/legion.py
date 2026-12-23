@@ -32,9 +32,8 @@ the plans).
 
 **Whose jobs.** Own, or in a project the caller is a member of (any role);
 everything when the caller's effective ``is_admin`` is true ("All data"). The
-membership is resolved inside each statement, never through
-``user_visible_project_ids`` (which stops at 100 memberships and counts every
-job of every member project). Archived projects and projects being deleted
+membership is resolved inside each statement, not through a second query for
+``user_visible_project_ids``. Archived projects and projects being deleted
 are out; project-less jobs are the "No project" frame. An MCP ``project:``
 scope narrows to its project and has no "No project" frame.
 """

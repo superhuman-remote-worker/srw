@@ -40,7 +40,7 @@ class TestUserVisibleProjectIds:
         result = await access.user_visible_project_ids(user_admin, fake_db)
         assert result == "all"
         # Admin bypass means we never even hit the DB
-        fake_db.get_projects_for_user.assert_not_awaited()
+        fake_db.list_member_project_ids.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_user_returns_their_projects(self, user_a, project_a, fake_db):

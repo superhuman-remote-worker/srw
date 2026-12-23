@@ -107,7 +107,7 @@ async def test_enforce_save_grants_raises_422_for_ungranted(monkeypatch):
     fake.list_grants_for_scopes = AsyncMock(
         return_value={"user": [], "project": [], "global": _SHELL_OFF}
     )
-    fake.get_projects_for_user = AsyncMock(return_value=[])
+    fake.list_member_project_ids = AsyncMock(return_value=[])
     monkeypatch.setattr(m.app.state.resources, "postgres_db", fake)
     with pytest.raises(HTTPException) as ei:
         await grant_enforcement.enforce_save_grants(

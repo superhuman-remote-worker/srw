@@ -113,8 +113,8 @@ class ManifestAuthority:
                 await self.scope({"kind": "Project", "name": str(token_project)})
                 project_ids = [str(token_project)]
             else:
-                projects = await self.db.get_projects_for_user(str(self.user["id"]))
-                project_ids = [str(project["id"]) for project in projects]
+                member_of = await self.db.list_member_project_ids(str(self.user["id"]))
+                project_ids = [str(pid) for pid in member_of]
             expert = await self.db.get_expert_visible_by_id(
                 str(row["linked_id"]),
                 user_id=str(self.user["id"]),

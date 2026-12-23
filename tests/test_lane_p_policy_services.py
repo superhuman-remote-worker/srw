@@ -1162,7 +1162,7 @@ class TestWorkspaceUpgradeGate:
         calls: list = []
         store = MagicMock()
         store.get_user = AsyncMock(return_value={"id": "u", "is_admin": False})
-        store.get_projects_for_user = AsyncMock(return_value=[])
+        store.list_member_project_ids = AsyncMock(return_value=[])
         deps = _grant_deps(store=store, calls=calls)
         await grants.enforce_workspace_upgrade_grants_for_config(
             owner_id="u",
@@ -1197,7 +1197,7 @@ class TestWorkspaceUpgradeGate:
 
         store = MagicMock()
         store.get_user = AsyncMock(return_value={"id": "u", "is_admin": False})
-        store.get_projects_for_user = AsyncMock(return_value=[])
+        store.list_member_project_ids = AsyncMock(return_value=[])
         deps = _grant_deps(store=store, dispatch=deny)
         with pytest.raises(HTTPException) as exc:
             await grants.enforce_workspace_upgrade_grants_for_config(

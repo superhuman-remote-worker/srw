@@ -572,8 +572,7 @@ async def user_visible_project_ids(
     scope_pid = _scope_project_id(user)
     if user.get("is_admin"):
         return {scope_pid} if scope_pid else "all"
-    rows = await db.get_projects_for_user(str(user["id"]))
-    visible = {row["id"] for row in rows}
+    visible = set(await db.list_member_project_ids(str(user["id"])))
     if scope_pid:
         return visible & {scope_pid}
     return visible
@@ -1430,7 +1429,7 @@ async def filter_visible_datasources(
     * project-scoped token → rows linked to the scoped project the caller sees.
 
     Membership is sourced from the same ``project_members`` table as the per-row
-    path (via ``user_visible_project_ids`` → ``get_projects_for_user``), so the
+    path (via ``user_visible_project_ids`` → ``list_member_project_ids``), so the
     visible set matches ``get_user_role_in_project`` truthiness.
     """
     if not rows:

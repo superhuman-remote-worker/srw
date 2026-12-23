@@ -550,6 +550,10 @@ def fake_db(
     async def get_user_role_in_project(pid, uid):
         return memberships.get((_to_uuid(pid), _to_uuid(uid)))
 
+    async def list_member_project_ids(uid):
+        u = _to_uuid(uid)
+        return [pid for (pid, member_uid) in memberships if member_uid == u]
+
     async def get_projects_for_user(uid, limit=100, statuses=None):
         u = _to_uuid(uid)
         rows = [
@@ -596,6 +600,7 @@ def fake_db(
     db.get_job = AsyncMock(side_effect=get_job)
     db.get_thread = AsyncMock(side_effect=get_thread)
     db.get_user_role_in_project = AsyncMock(side_effect=get_user_role_in_project)
+    db.list_member_project_ids = AsyncMock(side_effect=list_member_project_ids)
     db.get_projects_for_user = AsyncMock(side_effect=get_projects_for_user)
     db.get_datasource = AsyncMock(side_effect=get_datasource)
     db.list_datasource_projects = AsyncMock(side_effect=list_datasource_projects)

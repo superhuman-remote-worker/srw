@@ -432,7 +432,7 @@ class TestResourceReadRedaction:
             return_value={"id": self.PROJECT_ID, "status": "active"}
         )
         db.get_user_role_in_project = AsyncMock(return_value=role)
-        db.get_projects_for_user = AsyncMock(return_value=[{"id": self.PROJECT_ID}])
+        db.list_member_project_ids = AsyncMock(return_value=[self.PROJECT_ID])
         db.get_expert_visible_by_id = AsyncMock(return_value={"is_global": False})
         service = ManifestResourceService(db)
         rows = {str(project_row["id"]): project_row, str(child_row["id"]): child_row}
