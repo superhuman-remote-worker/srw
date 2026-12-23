@@ -52045,6 +52045,7 @@ class PostgresDB:
         from orchestrator.services.workspace_access_leases import (
             read_access_state_on_conn,
         )
+        from shared.session_submission_guard import pending_humans
 
         if status != "awaiting_user":
             return "not_waiting"
@@ -52094,6 +52095,10 @@ class PostgresDB:
             thread_id,
         ):
             return "subagents"
+        # Asleep, a pending follow-up would refuse the message that wakes the
+        # Session, and its own Resume would be refused too.
+        if await pending_humans(conn, thread_id):
+            return "follow_ups"
         access = await read_access_state_on_conn(
             conn, owner_kind="thread", owner_id=thread_id
         )

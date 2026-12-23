@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import asyncpg
 import asyncssh
@@ -36,6 +36,7 @@ from orchestrator.routers.ssh_access import (
     SshAccessDependencies,
     internal_container_ssh_access,
 )
+from orchestrator.schemas.session_submissions import SubmissionMutation
 from orchestrator.schemas.ssh_access import VMGatewayAccessRequest
 from orchestrator.services import agent_cloud_mounts
 from orchestrator.services import ide_access_lease as ide_lease_module
@@ -57,6 +58,7 @@ from orchestrator.services.session_attention import (
 )
 from orchestrator.services.session_provisioner import ensure_session_workspace
 from orchestrator.services.session_runtime_identity import thread_accepts_runtime
+from orchestrator.services.session_submissions import mutate_submission
 from orchestrator.services.snapshot_service import SnapshotStoreUnreachable
 from orchestrator.services.ssh_gateway_vm_access_proof import mint_vm_access_proof
 from orchestrator.services.ssh_helpers import EXTRACT_HOME_REMOTE_CMD
@@ -641,6 +643,104 @@ async def test_live_subagents_skip_the_release(database, actor, monkeypatch):
     )
     assert (await database.get_thread(case.thread_id))["status"] == "awaiting_user"
     assert case.process_stage == []
+
+
+async def add_paused_follow_up(database, case, actor):
+    """A follow-up that waits for its person's Resume, as an interrupted turn
+    leaves it. Returns its id."""
+    return await database.fetchval(
+        "INSERT INTO thread_submissions (thread_id, actor_id, request_id, action, "
+        "content, conversation_revision, state) "
+        "VALUES ($1::uuid, $2, $3, 'queue', 'and then this', 0, 'paused') "
+        "RETURNING id",
+        case.thread_id,
+        actor["id"],
+        uuid4(),
+    )
+
+
+async def resume_follow_ups(database, case, actor):
+    """The queue's own Resume."""
+    return await mutate_submission(
+        database,
+        UUID(case.thread_id),
+        dict(actor),
+        "queue",
+        SubmissionMutation(request_id=uuid4(), expected_conversation_revision=0),
+    )
+
+
+async def assert_message_refused_for_follow_ups(database, case):
+    with pytest.raises(HTTPException) as refused:
+        await admit(database, case)
+    assert refused.value.status_code == 409
+    assert refused.value.detail == {"code": "follow_ups_pending"}
+
+
+@pytest.mark.asyncio
+async def test_a_session_with_paused_follow_ups_is_never_put_to_sleep(
+    database, actor, monkeypatch
+):
+    case = await idle_case(database, actor, monkeypatch)
+    assert await due(database, limit=10) == [case.thread_id]
+    follow_up = await add_paused_follow_up(database, case, actor)
+
+    assert await due(database, limit=10) == []
+    assert await case.service.release_session(case.thread_id) == ReleaseOutcome(
+        "skipped", "follow_ups"
+    )
+
+    assert (await database.get_thread(case.thread_id))["status"] == "awaiting_user"
+    assert case.process_stage == []
+    # Awake, its person has a way on: not a new message, but Resume.
+    await assert_message_refused_for_follow_ups(database, case)
+    assert (await resume_follow_ups(database, case, actor))["accepted"] is True
+    assert (
+        await database.fetchval(
+            "SELECT state FROM thread_submissions WHERE id=$1", follow_up
+        )
+        == "waiting"
+    )
+
+
+@pytest.mark.asyncio
+async def test_asleep_with_paused_follow_ups_is_the_dead_end(
+    database, actor, monkeypatch
+):
+    """Why such a Session is kept awake: asleep, it refuses the message that
+    would wake it and the Resume of its follow-ups."""
+    case = await asleep_session(database, actor, monkeypatch)
+    await add_paused_follow_up(database, case, actor)
+
+    await assert_message_refused_for_follow_ups(database, case)
+    with pytest.raises(HTTPException) as refused:
+        await resume_follow_ups(database, case, actor)
+    assert refused.value.status_code == 409
+    assert refused.value.detail["code"] == "queue_unavailable"
+    assert (await database.get_thread(case.thread_id))["status"] == "suspended"
+
+
+@pytest.mark.asyncio
+async def test_follow_ups_take_a_session_off_the_due_list_only_before_its_release(
+    database, actor, monkeypatch
+):
+    """Such a Session takes no turn from another one. A release that has begun
+    is finished whatever waits."""
+    monkeypatch.delenv("CONTAINER_IDLE_RELEASE_WAIT_MINUTES", raising=False)
+    waits = await waited(database, await plain_session(database, actor, monkeypatch), 3)
+    other = await waited(database, await plain_session(database, actor, monkeypatch), 2)
+    begun = await plain_session(database, actor, monkeypatch)
+    assert (await idle_protocol.begin_idle(database, begun))["state"] == "closed"
+    follow_up = await add_paused_follow_up(database, waits, actor)
+    await add_paused_follow_up(database, begun, actor)
+
+    assert await due(database, limit=2) == [begun.thread_id, other.thread_id]
+
+    # A follow-up that its person removed holds nothing.
+    await database.execute(
+        "UPDATE thread_submissions SET state='removed' WHERE id=$1", follow_up
+    )
+    assert await due(database, limit=2) == [begun.thread_id, waits.thread_id]
 
 
 async def plain_session(database, actor, monkeypatch, **attempt):

@@ -98,7 +98,12 @@ class ObjectsWithFiles(dict):
 class SessionKind(SleepKind):
     """A stateless Session, over the case of the idle release's own tests."""
 
-    holds = ("subagent", "queued_message", "permission_request")
+    holds = (
+        "subagent",
+        "queued_message",
+        "permission_request",
+        "paused_follow_up",
+    )
 
     def __init__(self, case, database, actor, monkeypatch, *, keeps_volume):
         self.label = (
@@ -290,6 +295,8 @@ class SessionKind(SleepKind):
                 self.owner_id,
                 f"call-{uuid4()}",
             )
+        elif name == "paused_follow_up":
+            await idle.add_paused_follow_up(self._database, self._case, self._actor)
         else:
             raise NotImplementedError(name)
 
@@ -305,6 +312,12 @@ class SessionKind(SleepKind):
             await self._database.execute(
                 "UPDATE thread_permission_requests SET status = 'approved', "
                 "decided_at = now(), decided_by = 'person' WHERE thread_id = $1::uuid",
+                self.owner_id,
+            )
+        elif name == "paused_follow_up":
+            await self._database.execute(
+                "UPDATE thread_submissions SET state = 'removed', content = '' "
+                "WHERE thread_id = $1::uuid",
                 self.owner_id,
             )
         else:
