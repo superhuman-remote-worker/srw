@@ -685,6 +685,43 @@ class _WorkerFiles:
         return None
 
 
+def _without_leftovers(
+    entries: list[dict[str, Any]], job: dict[str, Any], *, revision: str | None
+) -> list[dict[str, Any]]:
+    """The entries less collected files that would mislead beside named ones.
+
+    A copy of a named file says nothing new, and a file unchanged since an
+    earlier round shows the work as it was then. A worker that names nothing
+    leaves the choice to the folder, so everything in it stays.
+    """
+    named = {
+        entry["sha256"]
+        for entry in entries
+        if entry["origin"] == "declared" and entry["sha256"]
+    }
+    if not named:
+        return entries
+    before = payload_dict(
+        (payload_dict(job.get("context")) or {}).get("evidence_manifest")
+    )
+    earlier: set[tuple[str, str]] = set()
+    if before and before.get("source_revision") != revision:
+        for entry in before.get("entries") or []:
+            source = entry.get("source") if isinstance(entry, dict) else None
+            if isinstance(source, dict) and source.get("path"):
+                earlier.add((source["path"], entry.get("sha256")))
+    return [
+        entry
+        for entry in entries
+        if entry["origin"] != "collected"
+        or not entry["sha256"]
+        or (
+            entry["sha256"] not in named
+            and (entry["source"]["path"], entry["sha256"]) not in earlier
+        )
+    ]
+
+
 async def build_evidence_manifest(
     job: dict[str, Any],
     result: dict[str, Any],
@@ -736,6 +773,7 @@ async def build_evidence_manifest(
         await recorder.record(candidate)
         for candidate in candidates[:MAX_WORKER_ENTRIES]
     ]
+    worker_entries = _without_leftovers(worker_entries, job, revision=head_sha)
     omitted = max(0, len(candidates) - MAX_WORKER_ENTRIES)
 
     entries: list[dict[str, Any]] = []

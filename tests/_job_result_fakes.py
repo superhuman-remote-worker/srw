@@ -25,9 +25,9 @@ RECORDED_AT = "2026-12-22T14:10:07+00:00"
 REPO = "job-7c1f3a52"
 
 
-def png(width: int, height: int) -> bytes:
-    """A black one-bit PNG whose size depends on no compressor's version."""
-    row = b"\0" + b"\0" * ((width + 7) // 8)
+def png(width: int, height: int, fill: bytes = b"\0") -> bytes:
+    """A plain one-bit PNG whose size depends on no compressor's version."""
+    row = b"\0" + fill * ((width + 7) // 8)
     raw = row * height
     blocks = [raw[i : i + 65535] for i in range(0, len(raw), 65535)]
     body = b"".join(
@@ -119,7 +119,7 @@ FILES: dict[str, bytes] = {
     "evidence/tablet-768.png": png(768, 1024),
     "evidence/phone-375.png": png(375, 812),
     "evidence/phone-menu-375.png": png(375, 812),
-    "evidence/yearly-toggle.png": png(1440, 900),
+    "evidence/yearly-toggle.png": png(1440, 900, b"\xff"),
     "evidence/playwright.txt": b"Running 14 tests using 2 workers\n14 passed (9.8s)\n",
     "todos.yaml": b"todos: []\n",
 }

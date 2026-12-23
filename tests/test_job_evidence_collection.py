@@ -91,7 +91,7 @@ class TestCollecting:
 
     @pytest.mark.asyncio
     async def test_a_listed_file_is_not_collected_a_second_time(self):
-        forge = FakeForge({"evidence/a.png": png(8, 8), "evidence/b.png": png(8, 8)})
+        forge = FakeForge({"evidence/a.png": png(8, 8), "evidence/b.png": png(9, 9)})
         payload = {**CLAIM, "evidence": [{"label": "A", "source": "./evidence/a.png"}]}
 
         job = await completed_job(payload, forge)
@@ -100,6 +100,55 @@ class TestCollecting:
             ("A", "declared"),
             ("B", "collected"),
         ]
+
+    @pytest.mark.asyncio
+    async def test_a_copy_of_a_listed_file_is_not_shown_again(self):
+        forge = FakeForge(
+            {"evidence/phone.png": png(8, 8), "evidence/phone-open.png": png(8, 8)}
+        )
+        payload = {
+            **CLAIM,
+            "evidence": [{"label": "Phone", "source": "evidence/phone.png"}],
+        }
+
+        job = await completed_job(payload, forge)
+
+        assert [entry["label"] for entry in worker_entries(job)] == ["Phone"]
+
+    @pytest.mark.asyncio
+    async def test_a_file_left_from_an_earlier_round_is_not_this_rounds_evidence(self):
+        first = FakeForge(
+            {"evidence/old.png": png(8, 8), "evidence/new.png": png(9, 9)}
+        )
+        before = await completed_job(CLAIM, first)
+        assert len(worker_entries(before)) == 2
+        second = FakeForge(
+            {
+                "evidence/old.png": png(8, 8),
+                "evidence/new.png": png(10, 10),
+                "evidence/named.png": png(11, 11),
+            }
+        )
+        second.head = "b" * 40
+        named = {
+            **CLAIM,
+            "evidence": [{"label": "Named", "source": "evidence/named.png"}],
+        }
+
+        job = await completed_job(named, second, context=before["context"])
+        assert [entry["label"] for entry in worker_entries(job)] == ["Named", "New"]
+
+        # An agent that names nothing leaves the choice to the folder.
+        job = await completed_job(CLAIM, second, context=before["context"])
+        assert {entry["label"] for entry in worker_entries(job)} == {
+            "Named",
+            "New",
+            "Old",
+        }
+
+        # The same completion recorded twice is not a new round.
+        job = await completed_job(named, first, context=before["context"])
+        assert "Old" in {entry["label"] for entry in worker_entries(job)}
 
     @pytest.mark.asyncio
     async def test_naming_the_folder_itself_is_the_same_as_leaving_it(self):
