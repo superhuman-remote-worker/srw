@@ -147,9 +147,9 @@ sources it cites. Bibliographies can be generated from the collected sources.
 Under **Settings → MCP Tokens** you can mint tokens that let external AI
 tools (like Claude Code) talk to this app — list jobs, read results, create
 work — with copy-paste connection instructions. Scope tokens to yourself or
-a project, and set an expiry. A token scoped to a project lists only your
-sessions of that project. Personal access tokens for the REST API are
-managed under **Settings → API Keys**.
+a project, and set an expiry. Of your sessions and notifications, a token
+scoped to a project sees only those of that project. Personal access tokens
+for the REST API are managed under **Settings → API Keys**.
 
 ## Publish or host something the agent builds
 

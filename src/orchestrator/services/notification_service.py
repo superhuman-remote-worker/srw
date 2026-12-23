@@ -324,10 +324,18 @@ class NotificationService:
         }
 
     async def mark_seen(
-        self, *, recipient_kind: str, recipient_id: str, ids: list[str]
+        self,
+        *,
+        recipient_kind: str,
+        recipient_id: str,
+        ids: list[str],
+        project_id: str | None = None,
     ) -> list[str]:
         stamped = await self._db.mark_notifications_seen(
-            recipient_kind=recipient_kind, recipient_id=recipient_id, ids=ids
+            recipient_kind=recipient_kind,
+            recipient_id=recipient_id,
+            ids=ids,
+            project_id=project_id,
         )
         for entry in stamped:
             seen_at = entry.get("seen_at")
@@ -426,6 +434,7 @@ class NotificationService:
         status: str = "all",
         source_kind: str | None = None,
         source_id: str | None = None,
+        project_id: str | None = None,
     ) -> dict[str, Any]:
         rows, next_before = await self._db.list_notifications_page(
             recipient_kind=recipient_kind,
@@ -436,9 +445,12 @@ class NotificationService:
             status=status,
             source_kind=source_kind,
             source_id=source_id,
+            project_id=project_id,
         )
         counts = await self._db.get_notification_counts(
-            recipient_kind=recipient_kind, recipient_id=recipient_id
+            recipient_kind=recipient_kind,
+            recipient_id=recipient_id,
+            project_id=project_id,
         )
         return {
             "items": [serialize_notification(r) for r in rows],

@@ -942,6 +942,47 @@ def _session_in_project_sql(thread: str, project: str) -> str:
     )
 
 
+_UUID_SHAPE = "^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$"
+
+
+def _notification_in_project_sql(project: str) -> str:
+    """SQL predicate on ``notifications``: everything the row is about belongs
+    to this project (a uuid expression).
+
+    A row stores no project. Its actions all carry the ids of the work it is
+    about, and those are what the action handlers use, so each named project,
+    job, session and automation has to be inside. A row that names none (an SSH
+    key, a new user) is about the account.
+    """
+
+    about = "notifications.actions->0->'params'"
+
+    def named(key: str) -> str:
+        return f"{about}->>'{key}'"
+
+    def inside(key: str, table: str, condition: str) -> str:
+        # An id that is no uuid finds nothing instead of failing the feed.
+        row_id = (
+            f"CASE WHEN {named(key)} ~ '{_UUID_SHAPE}' THEN ({named(key)})::uuid END"
+        )
+        return f"EXISTS (SELECT 1 FROM {table} w WHERE w.id = {row_id} AND {condition})"
+
+    in_project = f"w.project_id = {project}"
+    session = inside("thread_id", "threads", _session_in_project_sql("w", project))
+    return (
+        f"(COALESCE({named('project_id')}, {named('job_id')}, {named('thread_id')}, "
+        f"{named('automation_id')}) IS NOT NULL "
+        f"AND COALESCE({named('project_id')} = {project}::text, true) "
+        f"AND ({named('job_id')} IS NULL OR {inside('job_id', 'jobs', in_project)}) "
+        # A worker's message names its mail thread, which is no session.
+        f"AND ({named('thread_id')} IS NULL "
+        "OR CASE WHEN notifications.source_kind = 'message_thread' "
+        f"THEN {named('job_id')} IS NOT NULL ELSE {session} END) "
+        f"AND ({named('automation_id')} IS NULL "
+        f"OR {inside('automation_id', 'automations', in_project)}))"
+    )
+
+
 def _completion_control_active_sql(context_expression: str) -> str:
     """SQL predicate for a live or malformed control marker.
 
@@ -69559,12 +69600,14 @@ class PostgresDB:
         status: str = "all",
         source_kind: Optional[str] = None,
         source_id: Optional[str] = None,
+        project_id: Optional[str] = None,
     ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
         """Keyset page, newest first. ``before`` is ``"{created_at_iso}|{id}"``
         from a previous page; returns ``(rows, next_before)`` with the cursor
         set only when a ``limit + 1`` probe row proved there is more. A
         ``source_kind``/``source_id`` pair narrows to one source (the officer
-        card's "pages about this officer")."""
+        card's "pages about this officer"), ``project_id`` to the rows about
+        that project's work alone."""
         status_clause = self._NOTIFICATION_STATUS_CLAUSES.get(status)
         if status_clause is None:
             raise ValueError(f"unknown notification status filter {status!r}")
@@ -69578,6 +69621,9 @@ class PostgresDB:
             where.append(f"source_kind = ${len(params)}::text")
             params.append(str(source_id))
             where.append(f"source_id = ${len(params)}::text")
+        if project_id is not None:
+            params.append(UUID(str(project_id)))
+            where.append(_notification_in_project_sql(f"${len(params)}::uuid"))
         if before:
             ts_text, _, id_text = before.partition("|")
             params.append(datetime.fromisoformat(ts_text))
@@ -69605,12 +69651,35 @@ class PostgresDB:
             next_before = f"{last['created_at'].isoformat()}|{last['id']}"
         return page, next_before
 
+    async def notification_in_project(
+        self, notification_id: str, project_id: str
+    ) -> bool:
+        """Whether everything the row is about belongs to the project."""
+        async with self.acquire() as conn:
+            return bool(
+                await conn.fetchval(
+                    "SELECT 1 FROM notifications WHERE id = $1::uuid AND "
+                    + _notification_in_project_sql("$2::uuid"),
+                    UUID(str(notification_id)),
+                    UUID(str(project_id)),
+                )
+            )
+
     async def get_notification_counts(
-        self, *, recipient_kind: str, recipient_id: str
+        self,
+        *,
+        recipient_kind: str,
+        recipient_id: str,
+        project_id: Optional[str] = None,
     ) -> Dict[str, Any]:
+        params: List[Any] = [recipient_kind, UUID(str(recipient_id))]
+        in_project = ""
+        if project_id is not None:
+            params.append(UUID(str(project_id)))
+            in_project = " AND " + _notification_in_project_sql("$3::uuid")
         async with self.acquire() as conn:
             rows = await conn.fetch(
-                """
+                f"""
                 -- feature:unified-notifications
                 SELECT category,
                        count(*) FILTER (WHERE seen_at IS NULL)     AS unseen,
@@ -69618,11 +69687,10 @@ class PostgresDB:
                        count(*) FILTER (WHERE resolved_at IS NULL) AS pending
                   FROM notifications
                  WHERE recipient_kind = $1 AND recipient_id = $2
-                   AND archived_at IS NULL
+                   AND archived_at IS NULL{in_project}
                  GROUP BY category
                 """,
-                recipient_kind,
-                UUID(str(recipient_id)),
+                *params,
             )
         counts: Dict[str, Any] = {
             "unseen": 0,
@@ -69641,25 +69709,36 @@ class PostgresDB:
         return counts
 
     async def mark_notifications_seen(
-        self, *, recipient_kind: str, recipient_id: str, ids: List[str]
+        self,
+        *,
+        recipient_kind: str,
+        recipient_id: str,
+        ids: List[str],
+        project_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """Stamp ``seen_at`` once; never regresses an earlier stamp."""
         if not ids:
             return []
-        uuids = [UUID(str(i)) for i in ids]
+        params: List[Any] = [
+            recipient_kind,
+            UUID(str(recipient_id)),
+            [UUID(str(i)) for i in ids],
+        ]
+        in_project = ""
+        if project_id is not None:
+            params.append(UUID(str(project_id)))
+            in_project = " AND " + _notification_in_project_sql("$4::uuid")
         async with self.acquire() as conn:
             rows = await conn.fetch(
-                """
+                f"""
                 -- feature:unified-notifications
                 UPDATE notifications
                    SET seen_at = now()
                  WHERE recipient_kind = $1 AND recipient_id = $2
-                   AND id = ANY($3::uuid[]) AND seen_at IS NULL
+                   AND id = ANY($3::uuid[]) AND seen_at IS NULL{in_project}
                 RETURNING id, seen_at
                 """,
-                recipient_kind,
-                UUID(str(recipient_id)),
-                uuids,
+                *params,
             )
         return [dict(r) for r in rows]
 
