@@ -1,7 +1,5 @@
 import {expect, test as base, type Page} from '@playwright/test';
 
-/** Mirrors `JOBS` in scenarios.mjs: Playwright loads specs as CJS and cannot import it. */
-const id = (n: number) => `00000000-0000-4000-8000-00000000000${n}`;
 /** Mirrors `JOB_IDS` in scenarios.mjs: Playwright loads specs as CJS and cannot import it. */
 export const JOB = {
   ready: '7f3a9c52-1d4e-4b8a-9c06-2e5b8d71f034',
@@ -13,6 +11,7 @@ export const JOB = {
   words: 'a80d4e63-f152-4b97-8c0e-7d29b5f3164a',
   failing: '16f7b92d-84c3-4e0a-b56f-e91d2a7c03b8',
   working: 'd2e91c5a-6b0f-47d8-a3c4-80f5b7e6192d',
+  failed: '6b83d0e4-27fa-4c19-8e5d-4f1c9ab7206e',
 } as const;
 
 export interface FixtureState {

@@ -27,6 +27,7 @@ const JOB_IDS = [
   'a80d4e63-f152-4b97-8c0e-7d29b5f3164a',
   '16f7b92d-84c3-4e0a-b56f-e91d2a7c03b8',
   'd2e91c5a-6b0f-47d8-a3c4-80f5b7e6192d',
+  '6b83d0e4-27fa-4c19-8e5d-4f1c9ab7206e',
 ];
 const jobId = (n) => JOB_IDS[n - 1];
 /** Jobs started and finished one after the other. */
@@ -173,6 +174,7 @@ export const JOBS = {
   words: jobId(7),
   failing: jobId(8),
   working: jobId(9),
+  failed: jobId(10),
 };
 
 export function freshJobs() {
@@ -308,6 +310,16 @@ export function freshJobs() {
     },
     {
       job: job(9, {status: 'processing', title: 'Update the staff list', description: 'The staff page still names people who left. Compare it with the list from the office and correct names, roles and photos.'}),
+      result: null,
+      files: {},
+    },
+    {
+      job: job(10, {
+        status: 'failed',
+        title: 'Count the visitors of the night tour',
+        description: 'Count how many visitors joined each night tour this year, from the ticket list, and say which month was the busiest.',
+        error_message: 'The model `night-owl-2` cannot be used as the auxiliary model. Choose another model in the job\'s configuration.',
+      }),
       result: null,
       files: {},
     },

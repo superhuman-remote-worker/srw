@@ -261,6 +261,27 @@ test('the stops that are not results offer their own way on', async ({page}) => 
   await expect(page.getByTestId('review-approve')).toHaveCount(0);
 });
 
+test('a job that failed says why', async ({page}) => {
+  await openResult(page, JOB.failed);
+  const verdict = page.locator('.verdict');
+  await expect(verdict).toHaveAttribute('data-state', 'problem');
+  await expect(verdict.locator('.verdict-title')).toHaveText('The job failed before it handed anything in');
+  await expect(page.getByTestId('result-reason')).toContainText('cannot be used as the auxiliary model');
+  await expect(page.getByText('This job did not report a result.')).toHaveCount(0);
+});
+
+test('a job that stopped can go on from its page', async ({page}) => {
+  await openResult(page, JOB.failed);
+  const dock = page.locator('.dock');
+  await expect(dock.getByRole('button', {name: 'Give feedback'})).toBeVisible();
+  await expect(page.getByTestId('review-approve')).toHaveCount(0);
+  await dock.getByTestId('review-restart').click();
+  await expect(dock).toContainText('The agent continues.');
+  await expect(page.getByTestId('review-restart')).toHaveCount(0);
+  await openResult(page, JOB.working);
+  await expect(page.getByTestId('review-restart')).toHaveCount(0);
+});
+
 test('a project viewer reads everything and decides nothing', async ({page}) => {
   await openResult(page, JOB.ready, {role: 'viewer'});
   await expect(page.locator('.viewer .picture img')).toBeVisible();

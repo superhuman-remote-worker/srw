@@ -18,6 +18,7 @@ import {
   resultPhase,
   reviewCounts,
   rowName,
+  statedReason,
   taskText,
   verdictLines,
   verdictParagraphs,
@@ -152,6 +153,22 @@ describe('the rows below the files', () => {
     const review = {rounds: 1, open_findings: []};
     expect(row(reviewCounts({...review, state: 'approved'}))).toEqual([['review.count.none', 0]]);
     expect(row(reviewCounts({...review, state: 'returned'}))).toEqual([['review.count.returned', 0]]);
+  });
+});
+
+describe('statedReason', () => {
+  const why = 'The workspace image could not be pulled.';
+
+  it.each(['failed', 'paused', 'pending_review', 'blocked_undelivered'])('says why a job is %s', (status) => {
+    expect(statedReason({status, error_message: ` ${why}\n`})).toBe(why);
+  });
+
+  it('stays silent without a reason, and on a job the message no longer describes', () => {
+    expect(statedReason(null)).toBeNull();
+    expect(statedReason({status: 'failed', error_message: '  '})).toBeNull();
+    expect(statedReason({status: 'failed'})).toBeNull();
+    expect(statedReason({status: 'processing', error_message: why})).toBeNull();
+    expect(statedReason({status: 'completed', error_message: why})).toBeNull();
   });
 });
 

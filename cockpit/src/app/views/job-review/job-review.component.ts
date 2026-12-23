@@ -39,6 +39,7 @@ import {
   deskItems,
   resultPhase,
   reviewCounts,
+  statedReason,
   taskText,
   verdictLines,
   verdictParagraphs,
@@ -46,6 +47,8 @@ import {
 } from './job-result-presentation';
 import {
   asRecord,
+  canResumeFromJobsList,
+  canResumeJob,
   effectiveJobStatus,
   jobStatusLabelKey,
   jobStatusTone as sharedJobStatusTone,
@@ -324,6 +327,9 @@ export function selectDeliveryRepository(
                   <app-icon class="verdict-mark" size="lg">{{ verdictIcon() }}</app-icon>
                   <div>
                     <h3 class="verdict-title">{{ verdictTitle() | transloco }}</h3>
+                    @if (reason(); as why) {
+                      <p class="verdict-line reason" data-testid="result-reason">{{ why }}</p>
+                    }
                     @if (phase() === 'working' && sentFeedback(); as text) {
                       <p class="verdict-line">{{ 'jobResult.decision.sent' | transloco }}</p>
                       <blockquote class="sent">{{ text }}</blockquote>
@@ -348,11 +354,15 @@ export function selectDeliveryRepository(
                   </div>
                 </div>
               } @else if (settled()) {
-                <div class="verdict" data-state="pause">
-                  <app-icon class="verdict-mark" size="lg">{{ underway() ? 'hourglass_empty' : 'remove' }}</app-icon>
+                <div class="verdict" [attr.data-state]="failed() ? 'problem' : 'pause'">
+                  <app-icon class="verdict-mark" size="lg">{{ underway() ? 'hourglass_empty' : failed() ? 'close' : 'remove' }}</app-icon>
                   <div>
-                    <h3 class="verdict-title">{{ (underway() ? 'jobResult.none.title' : 'jobResult.none.titleEnded') | transloco }}</h3>
-                    <p class="verdict-line">{{ (underway() ? 'jobResult.none.text' : 'jobResult.none.textEnded') | transloco }}</p>
+                    <h3 class="verdict-title">{{ 'jobResult.none.' + (underway() ? 'title' : failed() ? 'titleFailed' : 'titleEnded') | transloco }}</h3>
+                    @if (reason(); as why) {
+                      <p class="verdict-line reason" data-testid="result-reason">{{ why }}</p>
+                    } @else {
+                      <p class="verdict-line">{{ (underway() ? 'jobResult.none.text' : 'jobResult.none.textEnded') | transloco }}</p>
+                    }
                   </div>
                 </div>
               }
@@ -460,7 +470,7 @@ export function selectDeliveryRepository(
               <!-- The decision belongs to this part, and stays at the window's
                    lower edge until the reader gets here: one set of buttons,
                    always in reach. -->
-              @if (phase() === 'waiting' || resultMessage()) {
+              @if (phase() === 'waiting' || restartable() || resultMessage()) {
                 <div class="dock" [class.dock--open]="feedbackOpen()">
                     @if (resultMessage()) {
                       <p class="message" tabindex="-1" [class.error]="resultIsError()" [attr.role]="resultIsError() ? 'alert' : 'status'">{{ resultMessage() }}</p>
@@ -468,7 +478,7 @@ export function selectDeliveryRepository(
                         <app-button variant="primary" (clicked)="goOn()" data-testid="review-next">{{ 'jobResult.decision.next' | transloco }}</app-button>
                       }
                     }
-                    @if (phase() === 'waiting' && frozenLoaded()) {
+                    @if (restartable() || (phase() === 'waiting' && frozenLoaded())) {
                       @if (!canChange()) {
                         <!-- A project viewer reads the review; approving, continuing and
                              sending feedback need an editor (the server refuses them). -->
@@ -490,13 +500,19 @@ export function selectDeliveryRepository(
                         </div>
                       } @else {
                         @if (!resultMessage()) {
-                          <p class="dock-note">{{ 'jobResult.decision.' + (freezeType() ? 'noteStop' : 'note') | transloco }}</p>
+                          <p class="dock-note">{{ 'jobResult.decision.' + (restartable() ? 'noteEnded' : freezeType() ? 'noteStop' : 'note') | transloco }}</p>
                         }
                         <div class="dock-actions">
-                          <app-button [variant]="advisesChanges() ? 'primary' : 'secondary'" (clicked)="openFeedback()" data-testid="review-request-changes">
-                            {{ (freezeType() ? 'jobResult.decision.giveFeedback' : 'jobResult.decision.requestChanges') | transloco }}
-                          </app-button>
-                          @if (freezeType() === 'vm_upgrade_required') {
+                          @if (!restartable() || takesFeedback()) {
+                            <app-button [variant]="advisesChanges() && !restartable() ? 'primary' : 'secondary'" (clicked)="openFeedback()" data-testid="review-request-changes">
+                              {{ (freezeType() || restartable() ? 'jobResult.decision.giveFeedback' : 'jobResult.decision.requestChanges') | transloco }}
+                            </app-button>
+                          }
+                          @if (restartable()) {
+                            <app-button variant="primary" [loading]="isResuming()" (clicked)="continueJob()" data-testid="review-restart">
+                              {{ (isResuming() ? 'jobReview.actions.continuing' : 'jobReview.actions.continue') | transloco }}
+                            </app-button>
+                          } @else if (freezeType() === 'vm_upgrade_required') {
                             <app-button variant="secondary" [loading]="isResuming()" (clicked)="continueJob()">
                               {{ (isResuming() ? 'jobReview.vmUpgrade.resuming' : 'jobReview.vmUpgrade.resumeWithoutVm') | transloco }}
                             </app-button>
@@ -712,6 +728,7 @@ export function selectDeliveryRepository(
       .verdict-line [data-tone='problem'], .verdict-line [data-tone='look'] { color: var(--text-primary); }
       .title:focus { outline: none; }
       .sent { max-width: 72ch; margin: 6px 0 0; padding: 8px 12px; border-radius: var(--radius-control); background: var(--surface-0); color: var(--text-primary); font-size: 0.9375rem; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+      .reason { white-space: pre-line; overflow-wrap: anywhere; }
       .verdict app-button { margin-top: 10px; }
       .command { display: block; max-width: 72ch; box-sizing: border-box; margin: 8px 0; padding: 8px 12px; border: 1px solid var(--border-hairline); border-radius: var(--radius-tag); background: var(--surface-sunken); font-family: var(--font-mono); font-size: 0.8125rem; overflow-wrap: anywhere; }
 
@@ -936,6 +953,11 @@ export class JobReviewComponent {
   );
   /** A job nobody named is called by its task text; its first line is the title. */
   readonly title = computed(() => jobHeading(this.job()) || this.job()?.id.slice(0, 8) || '');
+  readonly reason = computed(() => statedReason(this.job()));
+  readonly failed = computed(() => this.job()?.status === 'failed');
+  /** A job that stopped can go on, by the rules of the jobs list. */
+  readonly restartable = computed(() => canResumeFromJobsList(this.job()));
+  readonly takesFeedback = computed(() => canResumeJob(this.job()));
   readonly task = computed(() => taskText(this.job()?.description, this.title()));
   readonly expert = computed(() => this.job()?.expert_display_name?.trim() || null);
   readonly projectName = computed(() => {

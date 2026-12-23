@@ -189,6 +189,16 @@ export function reviewCounts(review: NonNullable<JobResult['review']>): RowCount
   ]);
 }
 
+/** Statuses whose `error_message` says why the job stands where it does. */
+const EXPLAINED = new Set(['failed', 'paused', 'pending_review', 'blocked_undelivered']);
+
+/** Why a job failed, paused or is held for review, when the server said so. */
+export function statedReason(
+  job: {status: string; error_message?: string | null} | null | undefined,
+): string | null {
+  return (job && EXPLAINED.has(job.status) && job.error_message?.trim()) || null;
+}
+
 const bare = (text: string): string => text.replace(/[\s.…]+$/u, '');
 
 /**

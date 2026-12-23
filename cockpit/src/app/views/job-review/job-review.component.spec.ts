@@ -861,13 +861,21 @@ describe('JobReviewComponent delivery section', () => {
     });
   });
 
-  it('shows a cancelled job without a decision', async () => {
+  it('asks for no verdict on a cancelled job, but lets it go on', async () => {
     const root = await render(undefined, OPEN_STATUS, {
       requested_backend: 'vm', assigned_backend: 'vm', effective_backend: null,
       state: 'waiting', failure: 'vm_runtime_not_ready',
     }, {status: 'cancelled'});
 
     expect(root.querySelector('[data-testid="review-approve"]')).toBeNull();
+    expect(root.querySelector('[data-testid="review-restart"]')).not.toBeNull();
+  });
+
+  it('offers no way on for a job that cannot be resumed', async () => {
+    const root = await render(undefined, OPEN_STATUS, undefined, {
+      status: 'failed', completion_outcome_kind: 'blocked_undelivered',
+    });
+
     expect(root.querySelector('.dock')).toBeNull();
   });
 
