@@ -2561,6 +2561,22 @@ class PersistentSession:
         for key in [key for key in current if key not in fresh]:
             del current[key]
 
+    def refresh_subagent_models(self) -> None:
+        """Hand subagents the CURRENT main model config and auxiliary model.
+
+        ``_setup_tools`` handed both over once, so after a live model change a
+        subagent that inherits its parent's model kept the old model and key.
+        """
+        context = self.tool_context
+        if context is None:
+            return
+        context._llm_config = self.config.llm
+        context.auxiliary_llm = self.auxiliary_llm
+        host = context._parent_host
+        if host is not None:
+            host.live_llm_config = self.config.llm
+            host.auxiliary_llm = self.auxiliary_llm
+
     def apply_subagent_fanout_advertisement(
         self, *, batch_settle_contract: bool, fanout: bool
     ) -> bool:

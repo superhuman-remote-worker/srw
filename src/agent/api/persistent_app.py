@@ -11780,6 +11780,9 @@ async def _handle_config_update(
                 _session.memory_extraction_prompt
             )
 
+        # Subagents inherit both models from what setup handed their host.
+        _session.refresh_subagent_models()
+
         # The swap replaced the aux LLM with a fresh (unwired) instance — re-point
         # it at the archiver so its failures keep landing in llm_requests.
         _wire_session_aux_archiver()
