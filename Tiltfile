@@ -590,6 +590,22 @@ k8s_resource(
 )
 
 # -----------------------------------------------------------------------------
+# Does the cluster run this tree? Now and then Tilt registers an edit and does
+# not rebuild the agent image, or misses a file it should have synced; `srw`
+# stays green and the smoke test behaves like the old code. This resource looks
+# after each edit, gives the build three minutes to land, and turns red with the
+# names of the files that did not arrive. It only reads.
+# -----------------------------------------------------------------------------
+local_resource(
+    'running-source',
+    cmd=['python3', 'scripts/check-running-source.py', '--wait', '180'],
+    deps=['src/agent/', 'src/orchestrator/', 'src/mcp_server/', 'src/shared/', 'config/'],
+    ignore=['**/__pycache__', '**/*.pyc', '**/*.egg-info', '**/.pytest_cache', '**/.ruff_cache'],
+    resource_deps=['srw'],
+    allow_parallel=True,
+)
+
+# -----------------------------------------------------------------------------
 # Object store: the bundled single-node Garage provides S3 for local dev — the
 # same path self-hosters get. The chart deploys Garage + an idempotent bootstrap
 # Job and auto-wires both seams (snapshots + virtual tier) to it, so there is no

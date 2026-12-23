@@ -229,10 +229,21 @@ Existing agent pods retain the image and imported code with which they started.
 End the disposable session or job and create another when validating an agent
 image change.
 
+Tilt sometimes misses an edit, most often in the agent image, and still shows
+`srw` as green. The resource `running-source` compares the tree with what runs
+and turns red with the names of the files that did not arrive. You can run the
+same check by hand:
+
+```bash
+scripts/check-running-source.py
+```
+
+To repair it, write one of the named files again with the same bytes. Do not use
+`tilt trigger srw`: it uninstalls the release first.
+
 Common commands:
 
 ```bash
-tilt trigger srw-agent
 tilt args -- --port 10351
 tilt down
 ```
