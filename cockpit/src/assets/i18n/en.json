@@ -3333,6 +3333,7 @@
       "browser_direct": "Browsing",
       "core": "Task management",
       "session_task": "Task management",
+      "tasks": "Task management",
       "knowledge": "Knowledge base",
       "citation": "Citations & sources",
       "sql": "Database queries",
@@ -3380,6 +3381,7 @@
       "repo": "repo ops",
       "research": "searches",
       "session_task": "tasks",
+      "tasks": "tasks",
       "shell": "commands",
       "skills": "skills",
       "sql": "queries",
@@ -3417,6 +3419,7 @@
       "repo": "repo op",
       "research": "search",
       "session_task": "task",
+      "tasks": "task",
       "shell": "command",
       "skills": "skill",
       "sql": "query",
@@ -5237,10 +5240,6 @@
         "label": "Research",
         "description": "Ability to search the web, find academic papers, and browse websites"
       },
-      "session_task": {
-        "label": "Session Tasks",
-        "description": "The session's own task list"
-      },
       "shell": {
         "label": "Shell",
         "description": "Ability to run shell commands in a sandboxed terminal"
@@ -5248,6 +5247,10 @@
       "sql": {
         "label": "SQL",
         "description": "Query attached PostgreSQL datasources"
+      },
+      "tasks": {
+        "label": "Task List",
+        "description": "The agent's own list of the steps it works through"
       },
       "unclassified": {
         "label": "Other",

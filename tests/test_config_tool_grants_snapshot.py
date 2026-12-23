@@ -178,7 +178,7 @@ def test_declared_tool_categories_are_read_by_the_loader(config_name):
     ``ToolsConfig`` now has one field per registry category plus ``mcp``, so the
     only keys that go nowhere are typos (``tools.workspaces``). Until
     2026-08-02 it had 23 fields against the registry's 24 categories, and
-    ``tools.product_help:`` / ``tools.session_task:`` parsed and did nothing;
+    ``tools.product_help:`` / ``tools.tasks:`` parsed and did nothing;
     those fields now exist and the three vocabularies are pinned to agree by
     ``tests/test_tool_policy.py::TestCategoryVocabularyAgreement``. This
     assertion is unchanged and still the tripwire for a key that goes nowhere.

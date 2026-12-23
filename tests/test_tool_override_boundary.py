@@ -2192,7 +2192,7 @@ class TestAffirmativeThatExpandsToNothing:
             "email",
             "repo",
             "product_help",
-            "session_task",
+            "tasks",
         ],
     )
     def test_true_on_a_wholly_code_granted_category_is_a_400(self, category):

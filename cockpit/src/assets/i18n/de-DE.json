@@ -3333,6 +3333,7 @@
       "browser_direct": "Browsen",
       "core": "Aufgabenverwaltung",
       "session_task": "Aufgabenverwaltung",
+      "tasks": "Aufgabenverwaltung",
       "knowledge": "Wissensdatenbank",
       "citation": "Zitate & Quellen",
       "sql": "Datenbankabfragen",
@@ -3380,6 +3381,7 @@
       "repo": "Repo-Aktionen",
       "research": "Suchen",
       "session_task": "Aufgaben",
+      "tasks": "Aufgaben",
       "shell": "Befehle",
       "skills": "Skills",
       "sql": "Abfragen",
@@ -3417,6 +3419,7 @@
       "repo": "Repo-Aktion",
       "research": "Suche",
       "session_task": "Aufgabe",
+      "tasks": "Aufgabe",
       "shell": "Befehl",
       "skills": "Skill",
       "sql": "Abfrage",
@@ -5228,10 +5231,6 @@
         "label": "Recherche",
         "description": "Kann das Web durchsuchen, wissenschaftliche Quellen finden und Websites besuchen"
       },
-      "session_task": {
-        "label": "Sitzungsaufgaben",
-        "description": "Die eigene Aufgabenliste der Sitzung"
-      },
       "shell": {
         "label": "Shell",
         "description": "Kann Shell-Befehle in einem isolierten Terminal ausführen"
@@ -5239,6 +5238,10 @@
       "sql": {
         "label": "SQL",
         "description": "Angebundene PostgreSQL-Datenquellen abfragen"
+      },
+      "tasks": {
+        "label": "Aufgabenliste",
+        "description": "Die eigene Liste des Agenten mit den Schritten, die er abarbeitet"
       },
       "unclassified": {
         "label": "Sonstige",

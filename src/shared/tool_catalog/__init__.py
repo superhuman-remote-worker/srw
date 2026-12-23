@@ -168,8 +168,8 @@ CODE_GRANTED_CATEGORIES: Dict[str, str] = {
     # today (src/core/loader.py).  Recording it as a code grant makes that a
     # stated rule instead of an accident of a missing dataclass field.
     "product_help": "persistent-session floor; see each tool's own gate",
-    "session_task": "persistent session, unconditional "
-    "(src/api/persistent_session.py:1415)",
+    "tasks": "persistent session, unconditional "
+    "(agent/api/persistent_session.py, _load_tools_for_backend)",
     # No ToolsConfig field: a config cannot list these, and the session
     # removes the names unless its stored grant includes them.
     "personal_memory": "a human session's stored personal memory grant "

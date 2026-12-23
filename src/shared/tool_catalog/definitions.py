@@ -303,8 +303,8 @@ SESSION_TASK_METADATA: Dict[str, Dict[str, Any]] = {
     "task_add": {
         "module": "core.session_task_tools",
         "function": "task_add",
-        "description": "Add a task to the session task list",
-        "category": "session_task",
+        "description": "Add a task to your task list",
+        "category": "tasks",
         "effect": "bookkeeping",
         "public_internet": False,
         "phases": ["strategic", "tactical"],
@@ -312,8 +312,8 @@ SESSION_TASK_METADATA: Dict[str, Dict[str, Any]] = {
     "task_complete": {
         "module": "core.session_task_tools",
         "function": "task_complete",
-        "description": "Mark a session task as completed",
-        "category": "session_task",
+        "description": "Mark a task on your list as completed",
+        "category": "tasks",
         "effect": "bookkeeping",
         "public_internet": False,
         "phases": ["strategic", "tactical"],
@@ -321,8 +321,8 @@ SESSION_TASK_METADATA: Dict[str, Dict[str, Any]] = {
     "task_list": {
         "module": "core.session_task_tools",
         "function": "task_list",
-        "description": "List all session tasks with status",
-        "category": "session_task",
+        "description": "List your tasks with their status",
+        "category": "tasks",
         "effect": "read",
         "public_internet": False,
         "phases": ["strategic", "tactical"],

@@ -525,17 +525,17 @@ def load_tools(tool_names: List[str], context: ToolContext) -> List[Any]:
                 all_tools.append(tool)
                 logger.debug(f"Loaded core tool: {tool.name}")
 
-    # Session task tools (lightweight todos for persistent sessions)
-    if "session_task" in tools_by_category:
+    # Task list tools (the agent's own list of steps)
+    if "tasks" in tools_by_category:
         try:
             st_tools = create_session_task_tools(context)
-            requested = set(tools_by_category["session_task"])
+            requested = set(tools_by_category["tasks"])
             for tool in st_tools:
                 if tool.name in requested:
                     all_tools.append(tool)
-                    logger.debug(f"Loaded session task tool: {tool.name}")
+                    logger.debug(f"Loaded task list tool: {tool.name}")
         except Exception as e:
-            logger.debug(f"Session task tools not available: {e}")
+            logger.debug(f"Task list tools not available: {e}")
 
     # Research tools
     if "research" in tools_by_category:

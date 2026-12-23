@@ -684,7 +684,7 @@ tools:
 | `workspace` | Workspace file operations | `read_file`, `write_file`, `edit_file`, `list_files`, `delete_file`, `search_files`, `file_exists`, `move_file`, `rename_file`, `copy_file`, `get_document_info`, `create_directory`, `delete_directory` |
 | `skills` | Load a skill (see [Skills](#skills)) | `use_skill` |
 | `core` | Worker todos and job completion (the phase loop) | `next_phase_todos`, `todo_complete`, `todo_list`, `request_replan`, `mark_complete`, `job_complete`, `request_workspace_upgrade`, `sleep`, `notify_user` |
-| `session_task` | A session's lightweight todo list | `task_add`, `task_complete`, `task_list` |
+| `tasks` | The agent's own list of steps (called `session_task` before; the old key is still read, with a warning) | `task_add`, `task_complete`, `task_list` |
 | `research` | Web search, page extraction, papers | `web_search`, `extract_webpage`, `crawl_website`, `map_website`, `search_papers`, `download_paper`, `get_paper_info`, `research_topic` |
 | `browser_direct` | Step-by-step control of a browser on the workspace | `browser_navigate`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_select`, `browser_scroll`, `browser_screenshot`, `browser_back`, `browser_close` |
 | `citation` | Citations and the source library | `cite_document`, `cite_web`, `list_sources`, `get_citation`, `list_citations`, `edit_citation`, `withdraw_citation`, `annotate_source`, `get_annotations`, `tag_source`, `search_library`, `generate_bibliography` |
@@ -736,7 +736,7 @@ in its strategic phase as well.
   out. `graph`, `sql`, `mongodb`, `webdav`, `repo` and `email` are bound when
   a datasource of that type is attached (see
   [Multi-Stage Config Pipeline](#multi-stage-config-pipeline-database-tools)).
-  `session_task` and `product_help` are bound in sessions. The single tools
+  `tasks` and `product_help` are bound in sessions. The single tools
   `request_workspace_upgrade`, `sleep`, `notify_user`,
   `checkout_project_repository` and `srw_cloud_status` each have their own
   runtime switch.

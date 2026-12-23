@@ -62,7 +62,7 @@ export const SESSION_TOOL_CATEGORIES: ToolCategoryMeta[] = [
 export const AUXILIARY_TOOL_CATEGORIES: ToolCategoryMeta[] = [
   { key: 'workspace', label: 'Workspace Files', icon: 'folder_open', description: 'Read, write, move and search files in the session workspace' },
   { key: 'core', label: 'Core', icon: 'bolt', description: 'Planning, progress and completion — todos, replanning, notifications, sleep' },
-  { key: 'session_task', label: 'Session Tasks', icon: 'checklist', description: "The session's own task list" },
+  { key: 'tasks', label: 'Task List', icon: 'checklist', description: "The agent's own list of the steps it works through" },
   { key: 'product_help', label: 'Product Help', icon: 'help_center', description: 'Read the SRW product guide and capability reference' },
   { key: 'evaluation', label: 'Evaluation', icon: 'rule', description: 'Approve or return worker jobs with feedback' },
   { key: 'loop', label: 'Project Loop', icon: 'restart_alt', description: 'Plan an autonomous project loop' },

@@ -306,7 +306,7 @@ describe('ToolsGroupComponent rendering', () => {
   });
 
   it('a bound-but-locked category renders CHECKED and locked, never blocked', () => {
-    // `product_help` and `session_task` are unconditional persistent-session
+    // `product_help` and `tasks` are unconditional persistent-session
     // floors, so every single session has two of these. Drawing a block glyph
     // over tools the agent is actively holding is the same class of lie as the
     // checkbox this control replaces, pointed the other way — and it recolours
@@ -413,7 +413,7 @@ describe('ToolsGroupComponent rendering', () => {
   });
 
   it('a locked-ON row whose category config cannot add offers NO add control', () => {
-    // `product_help` and `session_task` are wholly grant:"code" — `true`
+    // `product_help` and `tasks` are wholly grant:"code" — `true`
     // expands to nothing there, so an Add button would be a write boundary 400
     // dressed as an affordance. Silence is the honest render.
     const fixture = mount({
@@ -517,7 +517,7 @@ describe('ToolsGroupComponent rendering', () => {
       'research', 'browser_direct', 'citation', 'shell', 'communication', 'delegation',
       'canvas', 'job_control', 'job_inspection', 'orchestrator', 'agent_catalog', 'workflows', 'catalog_authoring',
       'knowledge', 'git',
-      'workspace', 'core', 'session_task', 'product_help', 'evaluation', 'loop',
+      'workspace', 'core', 'tasks', 'product_help', 'evaluation', 'loop',
       'sql', 'mongodb', 'graph', 'webdav', 'email', 'repo', 'mcp', 'unclassified',
     ]) {
       categories[key] = cat({state: 'off'});

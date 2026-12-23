@@ -1588,8 +1588,8 @@
             }
           ]
         },
-        "session_task": {
-          "description": "Lightweight session todo tools (src/agent/tools/core/session_task_tools.py). Machine-owned: every tool here is code-granted (persistent session, unconditional (src/agent/api/persistent_session.py:1415)), so `true` resolves to [] and the key is better deleted than declared. Policy, not membership: true / false / {only: [...]} / {except: [...]}, or a bare list.",
+        "tasks": {
+          "description": "The agent's own task list (src/agent/tools/core/session_task_tools.py). The old name session_task is still read as tasks, with a deprecation warning. Machine-owned: every tool here is code-granted (persistent session, unconditional (src/agent/api/persistent_session.py)), so `true` resolves to [] and the key is better deleted than declared. Policy, not membership: true / false / {only: [...]} / {except: [...]}, or a bare list.",
           "oneOf": [
             {
               "type": "boolean"

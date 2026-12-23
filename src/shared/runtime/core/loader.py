@@ -2451,7 +2451,7 @@ class ToolsConfig:
     # loop's checkpoint critic (knowledge-base/knowledge/features/loop_campaign_scheduling.md).
     loop: List[str] = field(default_factory=list)
     # Registry categories that had no field until 2026-08-02, so a
-    # `tools.product_help:` / `tools.session_task:` key parsed and did nothing.
+    # `tools.product_help:` / `tools.tasks:` key parsed and did nothing.
     # Both are wholly `grant: "code"` (bound by the persistent-session floors
     # at src/api/persistent_session.py), so `true` expands to [] and the fields
     # grant nothing new — `load_tools` already binds their tools when named
@@ -2459,7 +2459,9 @@ class ToolsConfig:
     # key a name arrived under. Having the field makes the natural key work and
     # makes the vocabulary agreement testable.
     product_help: List[str] = field(default_factory=list)
-    session_task: List[str] = field(default_factory=list)
+    # The agent's own task list (task_add, task_complete, task_list); named
+    # `session_task` until 2026-12.
+    tasks: List[str] = field(default_factory=list)
     # The session's notes about its user (features/personal_memory.md §4.3).
     # Wholly `grant: "code"`: get_all_tool_names drops these names whatever
     # key lists them, and a session binds them from its stored grant alone.
@@ -3747,7 +3749,9 @@ def load_agent_config(
         catalog_authoring=tools_data.get("catalog_authoring", []),
         loop=tools_data.get("loop", []),
         product_help=tools_data.get("product_help", []),
-        session_task=tools_data.get("session_task", []),
+        # ``session_task`` is the group's old name (a stored config may
+        # still carry it; layers are rewritten in normalize_tool_policy).
+        tasks=tools_data.get("tasks", tools_data.get("session_task", [])),
         personal_memory=tools_data.get("personal_memory", []),
         past_sessions=tools_data.get("past_sessions", []),
     )
@@ -4039,7 +4043,9 @@ def load_agent_config_from_dict(
         catalog_authoring=tools_data.get("catalog_authoring", []),
         loop=tools_data.get("loop", []),
         product_help=tools_data.get("product_help", []),
-        session_task=tools_data.get("session_task", []),
+        # ``session_task`` is the group's old name (a stored config may
+        # still carry it; layers are rewritten in normalize_tool_policy).
+        tasks=tools_data.get("tasks", tools_data.get("session_task", [])),
         personal_memory=tools_data.get("personal_memory", []),
         past_sessions=tools_data.get("past_sessions", []),
     )

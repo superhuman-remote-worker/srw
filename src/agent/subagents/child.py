@@ -63,7 +63,7 @@ CONTROL_PLANE_CATEGORIES = frozenset(
         "communication",
         "loop",
         "evaluation",
-        "session_task",
+        "tasks",
         "canvas",
         "orchestrator",
         "job_control",

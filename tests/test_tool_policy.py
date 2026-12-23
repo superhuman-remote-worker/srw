@@ -494,7 +494,7 @@ class TestMachineOwnedCategories:
         "repo",
         "email",
         "product_help",
-        "session_task",
+        "tasks",
         "personal_memory",
         "past_sessions",
     )
@@ -745,13 +745,13 @@ class TestCategoryVocabularyAgreement:
         (it groups by registry metadata, not by the key) — so this adds no
         reachable capability, it only makes the natural key work."""
         fields = {f.name for f in dataclasses.fields(ToolsConfig)}
-        assert {"product_help", "session_task"} <= fields
+        assert {"product_help", "tasks"} <= fields
         assert expand_category_true("product_help") == []
-        assert expand_category_true("session_task") == []
+        assert expand_category_true("tasks") == []
 
     def test_no_shipped_config_declares_the_two_new_keys(self):
         declared = {cat for _, cat, _ in _DECLARATIONS}
-        assert not declared & {"product_help", "session_task"}
+        assert not declared & {"product_help", "tasks"}
 
 
 # ===========================================================================

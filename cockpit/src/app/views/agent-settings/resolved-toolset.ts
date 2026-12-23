@@ -161,7 +161,7 @@ export function resolvedToolRows(
             meta: byKey.get(key) ?? null,
             // A LOCKED row keeps the server's own state. `on` + `settable:
             // false` is a category the agent is actively HOLDING and the user
-            // cannot switch off — `product_help` and `session_task` are
+            // cannot switch off — `product_help` and `tasks` are
             // unconditional persistent-session floors, so every session has
             // two of them, and every connector category joins them the moment
             // a datasource is attached. Collapsing that to `unavailable` drew
@@ -243,7 +243,7 @@ export function enablePolicy(
  * **A `true` policy therefore returns `[]`, deliberately.** `true` expands
  * server-side against the registry and the client cannot know whether the
  * expansion is empty — and for the locked categories that take `true` it *is*
- * empty (`product_help`, `session_task` and the connector categories are
+ * empty (`product_help`, `tasks` and the connector categories are
  * wholly `grant: "code"`; `core`'s officer case has `configured` ⊇ `bound`
  * already). Offering an "add" that expands to nothing would be a 400 at the
  * write boundary dressed up as an affordance — the unrecoverable dead end this

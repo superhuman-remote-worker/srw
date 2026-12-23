@@ -405,7 +405,7 @@ class TestTrueExpansionIsSafe:
 
         ...except the ones where that IS the statement: the six connector
         categories plus the two persistent-session floors have no config-facing
-        membership at all, and ``product_help`` / ``session_task`` do not even
+        membership at all, and ``product_help`` / ``tasks`` do not even
         have a ``ToolsConfig`` field to name.
         """
         from shared.runtime.core.tool_policy import ENUMERATE_ONLY_CATEGORIES
