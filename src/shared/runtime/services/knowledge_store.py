@@ -147,7 +147,9 @@ class KnowledgeRecord:
             title=row.get("title", ""),
             note_type=row.get("note_type", ""),
             status=row.get("status", "active"),
-            priority=row.get("priority", 1),
+            # Indexed, not .get(): a query that forgets the column must fail
+            # instead of calling every ticket "normal".
+            priority=row["priority"],
             confidence=row.get("confidence"),
             tags=row.get("tags") or [],
             keywords=row.get("keywords") or [],
@@ -2100,7 +2102,7 @@ class KnowledgeStore:
             # Backlog rank (project-backlog-pipeline task 3) — read back so
             # kb_update can preserve an existing ticket's priority when the
             # caller doesn't specify a new one.
-            "priority": r.get("priority", 1),
+            "priority": r["priority"],
             # Dispatch authorization (B2) — read back for the same reason:
             # every kb_update rewrites the canonical OKF file, and a file that
             # silently dropped ready_at would lose the ticket's authorization
@@ -2231,10 +2233,7 @@ class KnowledgeStore:
                 "type": r["note_type"],
                 "status": r["status"],
                 "confidence": r["confidence"],
-                # dict(r) rather than r["priority"]: tolerates fake rows in
-                # existing tests that predate this column (mock dicts without
-                # a "priority" key), same as a real row's column default.
-                "priority": dict(r).get("priority", 1),
+                "priority": r["priority"],
             }
             for r in rows
         ]
@@ -2294,9 +2293,7 @@ class KnowledgeStore:
                 "status": r["status"],
                 "content": r["content"],
                 "confidence": r["confidence"],
-                # dict(r).get: tolerates fake rows in tests that predate a
-                # column, same convention as list_notes' priority read.
-                "priority": dict(r).get("priority", 1),
+                "priority": r["priority"],
                 "tags": r["tags"] or [],
                 "keywords": r["keywords"] or [],
                 "job_id": r["job_id"],
@@ -2936,6 +2933,9 @@ class KnowledgeStore:
         """Rebuild the search index from Neo4j note data.
 
         Used for cold start or recovery when pgvector drifts from Neo4j.
+        Nothing calls it today. Neo4j does not hold ``priority`` or
+        ``ready_at``, so every rebuilt ticket comes back as normal and not
+        ready; rebuild from the files (the KB reindex) to keep both.
 
         Args:
             project_id: Project UUID

@@ -1283,6 +1283,7 @@ class TestGetNoteBySlug:
         store, mock_db, _ = _make_store()
         mock_db.fetchrow.return_value = {
             "note_id": "chose-jwt",
+            "priority": 1,
             "title": "Chose JWT",
             "note_type": "decision",
             "status": "active",
@@ -1338,6 +1339,7 @@ class TestListNotes:
         mock_db.fetch.return_value = [
             {
                 "note_id": "n1",
+                "priority": 1,
                 "title": "T",
                 "note_type": "decision",
                 "status": "active",

@@ -89,27 +89,34 @@ class TestKnowledgeRecord:
             "note_type": "decision",
             "status": "active",
             "content": "body text",
+            "priority": 0,
         }
         r = KnowledgeRecord.from_row(row)
         assert r.note_id == "my-note"
         assert r.title == "My Note"
+        assert r.priority == 0
 
     def test_from_row_handles_missing_keys(self):
-        r = KnowledgeRecord.from_row({})
+        r = KnowledgeRecord.from_row({"priority": 1})
         assert r.note_id == ""
         assert r.status == "active"
         assert r.tags == []
 
+    def test_from_row_refuses_a_row_without_its_priority(self):
+        # A default here would report every ticket as "normal".
+        with pytest.raises(KeyError, match="priority"):
+            KnowledgeRecord.from_row({"note_id": "n1"})
+
     def test_from_row_none_tags_become_empty_list(self):
-        r = KnowledgeRecord.from_row({"tags": None})
+        r = KnowledgeRecord.from_row({"priority": 1, "tags": None})
         assert r.tags == []
 
     def test_from_row_none_keywords_become_empty_list(self):
-        r = KnowledgeRecord.from_row({"keywords": None})
+        r = KnowledgeRecord.from_row({"priority": 1, "keywords": None})
         assert r.keywords == []
 
     def test_from_row_none_retrieval_messages_become_empty_list(self):
-        r = KnowledgeRecord.from_row({"retrieval_messages": None})
+        r = KnowledgeRecord.from_row({"priority": 1, "retrieval_messages": None})
         assert r.retrieval_messages == []
 
 
@@ -629,6 +636,7 @@ class TestHybridSearch:
         mock_row_dict = {
             "note_id": "n1",
             "title": "A",
+            "priority": 1,
             "note_type": "decision",
             "status": "active",
             "content": "body",
@@ -665,7 +673,13 @@ class TestFindSimilarMany:
     async def test_returns_records_with_similarity(self):
         store, mock_db, _ = _make_store()
         mock_db.fetch.return_value = [
-            {"note_id": "n1", "title": "A", "content": "body", "similarity": 0.91},
+            {
+                "note_id": "n1",
+                "title": "A",
+                "content": "body",
+                "priority": 1,
+                "similarity": 0.91,
+            },
         ]
 
         result = await store.find_similar_many(
@@ -1056,6 +1070,7 @@ class TestGetNoteBySlug:
             "note_type": "decision",
             "status": "superseded",
             "content": "body",
+            "priority": 0,
             "confidence": "high",
             "tags": ["a"],
             "keywords": ["k"],
@@ -1068,6 +1083,7 @@ class TestGetNoteBySlug:
         assert out["id"] == "n1"
         assert out["type"] == "decision"
         assert out["status"] == "superseded"
+        assert out["priority"] == 0
         assert out["tags"] == ["a"]
 
     @pytest.mark.asyncio
@@ -1087,6 +1103,7 @@ class TestGetNoteBySlug:
             "note_type": "decision",
             "status": "active",
             "content": "body",
+            "priority": 1,
             "description": "Why we chose JWT.",
         }
         out = await store.get_note_by_slug(uuid.uuid4(), "n1")
@@ -1104,6 +1121,7 @@ class TestGetNoteBySlug:
             "note_type": "state",
             "status": "active",
             "content": "body",
+            "priority": 1,
             "blob_sha": "a" * 40,
         }
         out = await store.get_note_by_slug(uuid.uuid4(), "n1")
@@ -1367,6 +1385,7 @@ class TestListNotes:
                 "note_type": "decision",
                 "status": "active",
                 "confidence": "high",
+                "priority": 0,
             }
         ]
         out = await store.list_notes(uuid.uuid4())
@@ -1377,7 +1396,7 @@ class TestListNotes:
                 "type": "decision",
                 "status": "active",
                 "confidence": "high",
-                "priority": 1,
+                "priority": 0,
             }
         ]
 
@@ -1587,7 +1606,8 @@ class TestSearchChunks:
         # The function over-fetches ~over_fetch fused candidates; the method
         # reranks (no-op v1) then truncates to match_count.
         mock_db.fetch.return_value = [
-            {"note_id": f"n{i}", "title": "T", "content": "b"} for i in range(50)
+            {"note_id": f"n{i}", "title": "T", "content": "b", "priority": 1}
+            for i in range(50)
         ]
         result = await store.search_chunks(
             kb_ids=[uuid.uuid4()], query="q", match_count=15
@@ -1607,6 +1627,7 @@ class TestSearchChunks:
                 "note_type": "decision",
                 "status": "active",
                 "content": "body",
+                "priority": 1,
             }
         ]
         result = await store.search_chunks(kb_ids=[uuid.uuid4()], query="q")
@@ -1618,8 +1639,8 @@ class TestSearchChunks:
     async def test_reranker_slot_preserves_fusion_order_by_default(self):
         store, mock_db, _ = _make_store()
         mock_db.fetch.return_value = [
-            {"note_id": "first", "title": "A", "content": "b"},
-            {"note_id": "second", "title": "B", "content": "b"},
+            {"note_id": "first", "title": "A", "content": "b", "priority": 1},
+            {"note_id": "second", "title": "B", "content": "b", "priority": 1},
         ]
         result = await store.search_chunks(kb_ids=[uuid.uuid4()], query="q")
         # The no-op reranker slot must not reorder the RRF ranking.

@@ -40,6 +40,7 @@ def _row(note_row, note_id):
         "title": note_id.upper(),
         "note_type": "learning",
         "status": "active",
+        "priority": 1,
         "content": "body",
     }
 
@@ -296,7 +297,7 @@ def test_matched_arms_defaults_empty_and_is_not_read_from_a_row():
     assert KnowledgeRecord().matched_arms == []
     assert (
         KnowledgeRecord.from_row(
-            {"note_id": "n", "matched_arms": ["exact"]}
+            {"note_id": "n", "priority": 1, "matched_arms": ["exact"]}
         ).matched_arms
         == []
     )

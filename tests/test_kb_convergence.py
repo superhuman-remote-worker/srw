@@ -192,6 +192,7 @@ class TestGetStaleNotes:
         mock_db.fetch.return_value = [
             {
                 "note_id": "n1",
+                "priority": 1,
                 "note_type": "state",
                 "title": "S",
                 "content": "c",
