@@ -900,9 +900,10 @@ export class AgentSettingsComponent {
     return this.toolsGroup?.hasToolEdits() ?? false;
   }
 
-  /** Called by the parent when the expert changes. Propagates to all groups. */
-  prefillFromConfig(config: Record<string, unknown>): void {
-    this.modelGroup?.prefillFromConfig(config);
+  /** Called by the parent when the expert changes. Propagates to all groups.
+   *  `quiet`: the same settings read again, which takes no pick away. */
+  prefillFromConfig(config: Record<string, unknown>, options: {quiet?: boolean} = {}): void {
+    this.modelGroup?.prefillFromConfig(config, options);
     this.toolsGroup?.prefillFromConfig(config);
     this.advancedAccordion?.prefillFromConfig(config);
     this.executionExpertGroup?.resetAll();

@@ -552,7 +552,7 @@ export class ModelGroupComponent {
    *  Falls back to saved user preferences when config doesn't specify a model.
    *  A pre-U1 fragment's `llm.strategic` / `llm.subagent` pins count as the
    *  model / subagent model here (compat mapping), never as user overrides. */
-  prefillFromConfig(config: Record<string, unknown>): void {
+  prefillFromConfig(config: Record<string, unknown>, options: {quiet?: boolean} = {}): void {
     const lifted = liftLegacyTiers(config, {merged: true});
     const llm = lifted['llm'] as Record<string, unknown> | undefined;
     const baseModel = (llm?.['model'] as string) ?? null;
@@ -579,7 +579,7 @@ export class ModelGroupComponent {
     // the effective default expert, which nothing in this component's own
     // controls gates — so surface it the same as the model-change clearer
     // above (task-3 fix), only when there was a pick to lose.
-    if (this.sessionReasoning() !== null) this.reasoningResetNotice.set(true);
+    if (this.sessionReasoning() !== null && !options.quiet) this.reasoningResetNotice.set(true);
     this.sessionReasoning.set(null);
   }
 

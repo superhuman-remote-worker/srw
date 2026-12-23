@@ -178,7 +178,8 @@ function createPane(options: {
   });
   const component = TestBed.inject(SettingsPaneComponent);
   // Pane is open; templates aren't rendered, so stub the input + viewChild.
-  Object.defineProperty(component, 'active', {value: () => true});
+  const active = signal(true);
+  Object.defineProperty(component, 'active', {value: active});
   const fakeSettings = {
     prefillFromConfig: vi.fn(),
     prefillFromResolvedToolset: vi.fn(),
@@ -192,7 +193,13 @@ function createPane(options: {
   };
   Object.defineProperty(component, 'settings', {value: () => fakeSettings});
   TestBed.tick(); // fire the load effect
-  return {component, chat, api, fakeSettings, connectorDrivers};
+  const reopen = () => {
+    active.set(false);
+    TestBed.tick();
+    active.set(true);
+    TestBed.tick();
+  };
+  return {component, chat, api, fakeSettings, connectorDrivers, reopen};
 }
 
 /** `shell` bound to exactly the code-granted `srw_cloud_status` — the default
@@ -828,6 +835,136 @@ describe('SettingsPaneComponent apply diff', () => {
     component.onSettingsChange();
     vi.runAllTimers();
     expect(chat.updateConfig).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('SettingsPaneComponent opened again', () => {
+  // Another client, an admin's edit of the Expert or a changed default moves a
+  // session's settings while its pane is closed.
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => {
+    vi.useRealTimers();
+    TestBed.resetTestingModule();
+  });
+
+  const threadWith = (override: Record<string, unknown>, ids: string[] = []) =>
+    ({metadata: {config_override: override, datasource_ids: ids}, project_ids: []});
+  async function settled() {
+    for (let i = 0; i < 4; i++) await Promise.resolve();
+  }
+  const backend = (c: SettingsPaneComponent) =>
+    (c.liveConfig()['llm'] as Record<string, unknown>)['reasoning_level'];
+
+  it('reads the settings again, shows the old ones meanwhile, then the new ones', () => {
+    const {component, chat, api, fakeSettings, reopen} = createPane({
+      override: {llm: {reasoning_level: 'low'}}, attachedIds: ['ds-a'], toolGroups: toolsetAnswer({canvas: 'on'}),
+    });
+    // As the real group: untouched, the selection is what is attached.
+    fakeSettings.getSelectedDatasourceIds.mockImplementation(() => component.attachedIds());
+    const thread$ = new Subject<unknown>();
+    api.getPersistentThread.mockReturnValue(thread$);
+    api.getSessionToolGroups.mockReturnValue(of(toolsetAnswer({canvas: 'off'})));
+    reopen();
+    expect(api.getPersistentThread).toHaveBeenCalledTimes(2);
+    expect(backend(component)).toBe('low');
+    expect(component.attachedIds()).toEqual(['ds-a']);
+    expect(component.resolvedToolset()?.categories['canvas'].state).toBe('on');
+
+    thread$.next(threadWith({llm: {reasoning_level: 'high'}}, ['ds-b']));
+    thread$.complete();
+    expect(backend(component)).toBe('high');
+    expect(component.attachedIds()).toEqual(['ds-b']);
+    expect(component.resolvedToolset()?.categories['canvas'].state).toBe('off');
+
+    // The baseline moved with them: the next edit carries only itself.
+    fakeSettings.getOverrides.mockReturnValue({llm: {model: 'x'}});
+    component.onSettingsChange();
+    vi.runAllTimers();
+    expect(chat.updateConfig).toHaveBeenCalledExactlyOnceWith({llm: {model: 'x'}});
+  });
+
+  it('never overwrites an unsaved edit: it is saved as made, and the rest follows after', async () => {
+    const {component, chat, api, fakeSettings, reopen} = createPane({
+      override: {llm: {reasoning_level: 'low'}}, toolGroups: toolsetAnswer({canvas: 'on'}),
+    });
+    const thread$ = new Subject<unknown>();
+    api.getPersistentThread.mockReturnValueOnce(thread$)
+      .mockReturnValue(of(threadWith({llm: {reasoning_level: 'high', model: 'mine'}})));
+    api.getSessionToolGroups.mockReturnValue(of(toolsetAnswer({canvas: 'off'})));
+    fakeSettings.prefillFromConfig.mockClear();
+    reopen();
+    fakeSettings.getOverrides.mockReturnValue({llm: {model: 'mine'}});
+    component.onSettingsChange();
+    // The answer lands inside the debounce, with the edit still unsaved.
+    thread$.next(threadWith({llm: {reasoning_level: 'high'}}));
+    thread$.complete();
+    expect(fakeSettings.prefillFromConfig).not.toHaveBeenCalled();
+    expect(backend(component)).toBe('low');
+
+    vi.advanceTimersByTime(400);
+    // Only the edit: neither the changed level nor the tool group rides along.
+    expect(chat.updateConfig).toHaveBeenCalledExactlyOnceWith({llm: {model: 'mine'}});
+    fakeSettings.getOverrides.mockReturnValue({});
+    await settled();
+    expect(api.getPersistentThread).toHaveBeenCalledTimes(3);
+    expect(backend(component)).toBe('high');
+    expect(component.resolvedToolset()?.categories['canvas'].state).toBe('off');
+    vi.runAllTimers();
+    expect(chat.updateConfig).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not take an answer read before an edit went out', async () => {
+    const {component, chat, api, fakeSettings, reopen} = createPane({override: {llm: {reasoning_level: 'low'}}});
+    const thread$ = new Subject<unknown>();
+    api.getPersistentThread.mockReturnValueOnce(thread$)
+      .mockReturnValue(of(threadWith({llm: {reasoning_level: 'max'}})));
+    let accept!: (outcome: unknown) => void;
+    chat.updateConfig.mockReturnValue(new Promise((resolve) => { accept = resolve; }));
+    reopen();
+    fakeSettings.getOverrides.mockReturnValue({llm: {reasoning_level: 'max'}});
+    component.onSettingsChange();
+    vi.advanceTimersByTime(400);
+    thread$.next(threadWith({llm: {reasoning_level: 'low'}}));
+    thread$.complete();
+    fakeSettings.getOverrides.mockReturnValue({});
+    accept({ok: true, requestId: 'r', transport: 'rest', applied: {llm: {reasoning_level: 'max'}}, effective: 'next_turn'});
+    await settled();
+    expect(api.getPersistentThread).toHaveBeenCalledTimes(3);
+    expect(backend(component)).toBe('max');
+  });
+
+  it('a live value that moved by itself is no edit: nothing is sent by opening the pane', () => {
+    const {chat, reopen} = createPane();
+    chat.modelName.set('resolved-later');
+    chat.temperature.set(0.3);
+    reopen();
+    vi.runAllTimers();
+    expect(chat.updateConfig).not.toHaveBeenCalled();
+  });
+
+  it('keeps what it shows when the read fails', () => {
+    const {component, api, fakeSettings, reopen} = createPane({
+      override: {llm: {reasoning_level: 'low'}}, toolGroups: toolsetAnswer({canvas: 'on'}),
+    });
+    fakeSettings.prefillFromConfig.mockClear();
+    api.getPersistentThread.mockReturnValue(of(null));
+    api.getSessionToolGroups.mockReturnValue(of(null));
+    reopen();
+    expect(backend(component)).toBe('low');
+    expect(component.resolvedToolset()).not.toBeNull();
+    expect(fakeSettings.prefillFromConfig).not.toHaveBeenCalled();
+  });
+
+  it('follows a model changed elsewhere where no running agent announces it', () => {
+    const {chat, api, reopen} = createPane();
+    api.getPersistentThread.mockReturnValue(of(threadWith({llm: {model: 'chosen-elsewhere', temperature: 0.2}})));
+    // Pinned: the running agent's own word stands.
+    reopen();
+    expect(chat.modelName()).toBe('gemma-4-moe');
+    chat.controlTransport.mockReturnValue('rest');
+    reopen();
+    expect(chat.modelName()).toBe('chosen-elsewhere');
+    expect(chat.temperature()).toBe(0.2);
   });
 });
 
