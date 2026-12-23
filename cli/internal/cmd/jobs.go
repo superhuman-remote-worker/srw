@@ -862,9 +862,12 @@ func (a *App) getJobs(ctx context.Context, client *api.Client, to string, format
 		}
 		rows := decodeRows([]json.RawMessage{response.Body})
 		if format == output.Default {
-			// The detail names neither the expert nor the project; the
-			// list row does.
+			// The detail does not name the project; the list row does. The
+			// detail names an inline expert the list cannot.
 			if listed := a.jobListRow(ctx, client, id); listed != nil {
+				if name := rows[0].text("expert_display_name"); name != "" {
+					listed.fields["expert_display_name"] = name
+				}
 				rows = []row{*listed}
 			}
 		}
@@ -973,9 +976,20 @@ func (a *App) presentJobs(rows []row) {
 			}
 		}
 		if job.text("expert_display_name") == "" {
-			job.fields["expert_display_name"] = job.text("config_name")
+			job.fields["expert_display_name"] = configExpert(job.text("config_name"))
 		}
 	}
+}
+
+// configExpert is the bundled expert a job's config_name names. A job whose
+// expert is not a bundled one stores the framework root its configuration
+// extends, which names no expert; the Cockpit leaves the same names out.
+func configExpert(name string) string {
+	switch name {
+	case "worker_base", "session_base", "subagent_base", "expert_base", "default", "defaults":
+		return ""
+	}
+	return name
 }
 
 func ago(elapsed time.Duration) string {
@@ -1110,14 +1124,17 @@ func (a *App) describeJob(ctx context.Context, typed string) error {
 	if tier := text(job, "network_tier"); tier != "" {
 		fmt.Fprintf(table, "Network:\t%s\n", networkLine(tier, text(job, "network_tier_source")))
 	}
-	expert, project := text(job, "config_name"), text(job, "project_id")
+	expert, project := text(job, "expert_display_name"), text(job, "project_id")
 	if listed := a.jobListRow(ctx, client, id); listed != nil {
-		if name := listed.text("expert_display_name"); name != "" {
-			expert = name
+		if expert == "" {
+			expert = listed.text("expert_display_name")
 		}
 		if name := listed.text("project_name"); name != "" {
 			project = name + " (" + project + ")"
 		}
+	}
+	if expert == "" {
+		expert = configExpert(text(job, "config_name"))
 	}
 	for _, field := range [][2]string{{"Expert", expert}, {"Lane", text(job, "execution_lane")}, {"Project", project}, {"Created", text(job, "created_at")}, {"Error", text(job, "error_message")}} {
 		if field[1] != "" {

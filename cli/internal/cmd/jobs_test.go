@@ -871,7 +871,7 @@ func TestGetJobs(t *testing.T) {
 	}
 	h.stdoutTerminal = false
 	// One job: the server's object as JSON; in the table the names come
-	// from the list row, because the detail has neither.
+	// from the list row where the detail has none.
 	detail := jobRow(jobID, "completed", "One job", true)
 	delete(detail, "expert_display_name")
 	delete(detail, "project_name")
@@ -891,6 +891,55 @@ func TestGetJobs(t *testing.T) {
 	h.record("GET /api/persistent/threads", 200, map[string]any{"threads": []any{map[string]any{"id": "t1", "status": "active", "title": "Planning"}}})
 	if out, _, _ := h.run("", "get", "sessions"); !strings.Contains(out, "t1  active  Planning") {
 		t.Errorf("sessions:\n%s", out)
+	}
+}
+
+// A job whose Expert is not a bundled one stores the framework root its
+// configuration extends. That names no Expert, so srw never prints it.
+func TestAJobsExpertIsNeverAFrameworkRoot(t *testing.T) {
+	h := newHarness(t)
+	h.login()
+	listsOf(h)
+	unnamed := func(config string) map[string]any {
+		job := jobRow(jobID, "completed", "Graph", true)
+		delete(job, "expert_display_name")
+		job["config_name"] = config
+		return job
+	}
+	expert := func(args ...string) string {
+		out, errOut, code := h.run("", append(args, "--no-headers")...)
+		if code != 0 {
+			t.Fatal(errOut)
+		}
+		return strings.Fields(out)[2]
+	}
+	for config, shown := range map[string]string{"worker_base": "-", "session_base": "-", "subagent_base": "-", "expert_base": "-", "default": "-", "defaults": "-", "scholar": "scholar"} {
+		h.record("GET /api/jobs", 200, map[string]any{"has_more": false, "jobs": []any{unnamed(config)}})
+		h.record("GET /api/jobs/"+jobID, 200, unnamed(config))
+		if got := expert("get", "jobs"); got != shown {
+			t.Errorf("the list shows %q for %s", got, config)
+		}
+		if got := expert("get", "job", jobID); got != shown {
+			t.Errorf("one job shows %q for %s", got, config)
+		}
+	}
+	// An inline Expert that only names itself: the list cannot name it, the
+	// job's own read does.
+	h.record("GET /api/jobs", 200, map[string]any{"has_more": false, "jobs": []any{unnamed("worker_base")}})
+	named := unnamed("worker_base")
+	named["expert_display_name"] = "Graph-builder"
+	h.record("GET /api/jobs/"+jobID, 200, named)
+	if out, _, _ := h.run("", "get", "job", jobID, "--no-headers"); strings.Join(strings.Fields(out), " ") != jobID+" completed Graph-builder website 2026-11-17T09:00:00Z Graph" {
+		t.Errorf("an inline Expert: %q", out)
+	}
+	for _, facet := range []string{"/progress", "/todos", "/frozen", "/completion-report"} {
+		h.record("GET "+jobRoute(facet), 200, map[string]any{})
+	}
+	out, _, _ := h.run("", "describe", "job", jobID)
+	want(t, out, "Expert:   Graph-builder", "Project:  website")
+	h.record("GET /api/jobs/"+jobID, 200, unnamed("worker_base"))
+	if out, _, _ := h.run("", "describe", "job", jobID); strings.Contains(out, "Expert:") {
+		t.Errorf("a job nothing names:\n%s", out)
 	}
 }
 
@@ -916,8 +965,8 @@ func TestDescribeJob(t *testing.T) {
 	if strings.Contains(out, "Completion report") {
 		t.Errorf("a missing report was printed:\n%s", out)
 	}
-	// The detail names neither the expert nor the project; the list row
-	// does. And a finished job's report repeats what it handed over, so that
+	// An older server's detail names neither the expert nor the project; the
+	// list row does. And a finished job's report repeats what it handed over, so that
 	// is printed once.
 	h.record("GET /api/jobs", 200, map[string]any{"has_more": false, "jobs": []any{map[string]any{"id": jobID, "expert_display_name": "Scholar", "project_name": "website"}}})
 	h.record("GET /api/jobs/"+jobID, 200, map[string]any{"id": jobID, "config_name": "scholar", "project_id": "bbbbbbbb-0000-4000-8000-000000000001"})
