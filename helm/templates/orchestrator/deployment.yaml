@@ -1446,6 +1446,12 @@ spec:
                 configMapKeyRef:
                   name: {{ include "srw.configMapName" . }}
                   key: SMTP_FROM
+            - name: SMTP_TIMEOUT_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "srw.configMapName" . }}
+                  key: SMTP_TIMEOUT_SECONDS
+                  optional: true
             # Notification — IMAP (inbound email replies)
             - name: IMAP_HOST
               valueFrom:

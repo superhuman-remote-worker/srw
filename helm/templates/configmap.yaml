@@ -748,6 +748,7 @@ data:
   SMTP_USE_TLS: {{ .Values.email.smtp.useTls | quote }}
   SMTP_TRUST_SELF_SIGNED: {{ .Values.email.smtp.trustSelfSigned | quote }}
   SMTP_FROM: {{ .Values.email.smtp.from | quote }}
+  SMTP_TIMEOUT_SECONDS: {{ .Values.email.smtp.timeoutSeconds | int | quote }}
 
   # Notification — IMAP
   IMAP_HOST: {{ .Values.email.imap.host | quote }}

@@ -4797,6 +4797,10 @@ email:
     useTls: "true"
     trustSelfSigned: "true"
     from: ""
+    # Longest time, in whole seconds, that sending one e-mail may take. The
+    # end of a Job waits for its e-mail. An e-mail that is not taken in time
+    # is logged and not sent again. 0: no limit.
+    timeoutSeconds: 20
   imap:
     host: ""
     port: "1143"

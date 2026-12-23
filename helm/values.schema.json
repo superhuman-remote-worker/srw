@@ -3163,6 +3163,17 @@
         }
       }
     },
+    "email": {
+      "type": "object",
+      "properties": {
+        "smtp": {
+          "type": "object",
+          "properties": {
+            "timeoutSeconds": {"type": "integer", "minimum": 0}
+          }
+        }
+      }
+    },
     "workspace": {
       "type": "object",
       "additionalProperties": true,
