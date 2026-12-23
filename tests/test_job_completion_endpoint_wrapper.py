@@ -2689,9 +2689,20 @@ async def test_docker_vm_s36_keeps_durable_legacy_cleanup_without_identity_probe
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("unsaved", "action", "disposition"),
+    [
+        (False, "k8s workspace released", "completed"),
+        (True, "k8s workspace kept: its files could not be saved", "kept"),
+    ],
+)
 async def test_hybrid_vm_and_kubernetes_s36_captures_and_releases_both(
     monkeypatch: pytest.MonkeyPatch,
+    unsaved: bool,
+    action: str,
+    disposition: str,
 ) -> None:
+    from orchestrator.database.unsaved_workspace import UnsavedWorkspaces
     from orchestrator.services.vm_provisioner import (
         VMTeardownIdentity,
         VMTeardownResult,
@@ -2728,6 +2739,7 @@ async def test_hybrid_vm_and_kubernetes_s36_captures_and_releases_both(
     runner = _RecordingRunner()
     release_order: list[str] = []
     cleanup_requests: list[UUID] = []
+    cleanup_outcomes: list[str] = []
     active_cleanup: UUID | None = None
 
     class SequentialCleanupStore:
@@ -2744,7 +2756,7 @@ async def test_hybrid_vm_and_kubernetes_s36_captures_and_releases_both(
         async def complete_cleanup_permit(self, admission_id, *, outcome):
             nonlocal active_cleanup
             assert admission_id == active_cleanup
-            assert outcome == "completed"
+            cleanup_outcomes.append(outcome)
             active_cleanup = None
             return True
 
@@ -2752,9 +2764,11 @@ async def test_hybrid_vm_and_kubernetes_s36_captures_and_releases_both(
         release_order.append("vm")
         return VMTeardownResult("completed", True)
 
-    async def release_kubernetes(*_args, **_kwargs):
+    async def release_kubernetes(*_args, **kwargs):
         release_order.append("kubernetes")
-        return True
+        return not (unsaved and await kwargs["keep_unsaved"]("snapshot_failed"))
+
+    monkeypatch.setattr(UnsavedWorkspaces, "keep", AsyncMock(return_value=True))
 
     monkeypatch.setattr(
         orchestrator.main.app.state.resources, "postgres_db", _RouteDB(job)
@@ -2801,8 +2815,8 @@ async def test_hybrid_vm_and_kubernetes_s36_captures_and_releases_both(
         first
         == replay
         == {
-            "actions": ["vm released", "k8s workspace released"],
-            "teardown_disposition": "completed",
+            "actions": ["vm released", action],
+            "teardown_disposition": disposition,
         }
     )
     intent = runner.intents["workspace_archive_teardown"]
@@ -2829,6 +2843,7 @@ async def test_hybrid_vm_and_kubernetes_s36_captures_and_releases_both(
     assert len(cleanup_requests) == 2
     assert cleanup_requests[0] != cleanup_requests[1]
     assert active_cleanup is None
+    assert cleanup_outcomes == ["completed", disposition]
     assert runner.callback_counts["workspace_archive_teardown"] == 1
     legacy_cleanup.assert_not_awaited()
 

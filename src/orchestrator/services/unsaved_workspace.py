@@ -2,9 +2,11 @@
 
 :func:`release_finished_job_workspace` is the container part of a job's
 teardown (``thread_retirement.archive_and_cleanup_workspace``): last snapshot,
-then deletion. A workspace whose files could not be saved is kept, and
-:func:`start_unsaved_workspace_retries` (the lifecycle tick, on the leader)
-tries it again when it is due. How long and how often is
+then deletion. A completion command releases the exact resources it captured
+instead (``completion_effects``), with the same :class:`KeepUnsavedWorkspace`.
+A workspace whose files could not be saved is kept, the job's end is done with
+it, and :func:`start_unsaved_workspace_retries` (the lifecycle tick, on the
+leader) tries it again when it is due. How long and how often is
 :mod:`orchestrator.database.unsaved_workspace`'s; the clean-up deletes a
 workspace whose time has passed.
 """
@@ -19,7 +21,10 @@ from orchestrator.database.unsaved_workspace import (
     WORKSPACE_UNREACHABLE,
     UnsavedWorkspaces,
 )
-from orchestrator.services.container_provisioner import WorkspaceRuntimeAuthorityError
+from orchestrator.services.container_provisioner import (
+    WorkspaceRuntimeAuthorityError,
+    WorkspaceTeardownIdentity,
+)
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 
 logger = logging.getLogger(__name__)
@@ -27,6 +32,9 @@ logger = logging.getLogger(__name__)
 RELEASED = "released"
 KEPT = "kept"
 INCOMPLETE = "incomplete"
+
+#: What a teardown that kept the workspace reports among its actions.
+KEPT_ACTION = "k8s workspace kept: its files could not be saved"
 
 #: The running retry pass. One per process and one workspace at a time: every
 #: try reads a whole home folder, and many ends at once are what broke the
@@ -38,24 +46,35 @@ class KeepUnsavedWorkspace:
     """What a release asks when it could not save a job's files
     (``release_workspace(keep_unsaved=…, on_snapshot_captured=…)``)."""
 
-    def __init__(
-        self,
-        store: Any,
-        job_id: str,
-        runtime_incarnation: str,
-        *,
-        tried_again: bool = True,
-    ) -> None:
+    def __init__(self, store: Any, job_id: str, runtime_incarnation: str) -> None:
         self._workspaces = UnsavedWorkspaces(store)
         self._job_id = str(job_id)
         self._runtime = str(runtime_incarnation)
-        self._tried_again = tried_again
         self.kept = False
 
+    async def capture_identity(
+        self, provisioner: Any
+    ) -> WorkspaceTeardownIdentity | None:
+        """The exact workspace to release, or None: it is kept, because its
+        Pod is there and does not answer. Raises what the capture raises."""
+
+        owner = WorkspaceOwner.job(self._job_id)
+        try:
+            return await provisioner.capture_terminal_workspace_identity(owner)
+        except WorkspaceRuntimeAuthorityError:
+            if (
+                provisioner.snapshot_store_configured
+                and await provisioner.workspace_pod_authority(
+                    owner, expected_runtime_incarnation=self._runtime
+                )
+                == "exact_live"
+                and await self.keep(WORKSPACE_UNREACHABLE)
+            ):
+                return None
+            raise
+
     async def keep(self, reason: str) -> bool:
-        self.kept = await self._workspaces.keep(
-            self._job_id, self._runtime, reason, tried_again=self._tried_again
-        )
+        self.kept = await self._workspaces.keep(self._job_id, self._runtime, reason)
         if self.kept:
             logger.warning(
                 "The files of finished job %s could not be saved (%s); its "
@@ -100,20 +119,9 @@ async def release_finished_job_workspace(
             else INCOMPLETE
         )
     files = KeepUnsavedWorkspace(store, job_id, runtime_incarnation)
-    try:
-        identity = await provisioner.capture_terminal_workspace_identity(owner)
-    except WorkspaceRuntimeAuthorityError:
-        # A Pod that is there and does not answer still has the files.
-        if (
-            provisioner.snapshot_store_configured
-            and await provisioner.workspace_pod_authority(
-                owner, expected_runtime_incarnation=runtime_incarnation
-            )
-            == "exact_live"
-            and await files.keep(WORKSPACE_UNREACHABLE)
-        ):
-            return KEPT
-        raise
+    identity = await files.capture_identity(provisioner)
+    if identity is None:
+        return KEPT
     released = await provisioner.release_workspace(
         owner,
         teardown_identity=identity,
@@ -224,6 +232,7 @@ def start_unsaved_workspace_retries(provisioner: Any, store: Any) -> None:
 __all__ = [
     "INCOMPLETE",
     "KEPT",
+    "KEPT_ACTION",
     "KeepUnsavedWorkspace",
     "RELEASED",
     "discard_unsaved_workspace",

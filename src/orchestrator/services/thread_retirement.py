@@ -56,6 +56,7 @@ from orchestrator.services.workspace_suspension import (
 )
 from orchestrator.services.unsaved_workspace import (
     KEPT,
+    KEPT_ACTION,
     RELEASED,
     discard_unsaved_workspace,
     release_finished_job_workspace,
@@ -3939,9 +3940,7 @@ async def archive_and_cleanup_workspace(
                     if outcome == KEPT:
                         # The job's end is done; the lifecycle tick saves the
                         # files later, or its time runs out.
-                        actions.append(
-                            "k8s workspace kept: its files could not be saved"
-                        )
+                        actions.append(KEPT_ACTION)
                         return actions
                     released = outcome == RELEASED
                 if not released:

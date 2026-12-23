@@ -11,7 +11,7 @@ Two things say so, written together under the job's row lock:
 
 * ``jobs.context`` holds a record under :data:`UNSAVED_WORKSPACE_KEY`:
   ``runtime_incarnation`` (the Pod it is about), ``since``, ``reason_code``,
-  ``attempts``, ``next_try_at`` (null: nobody tries again by itself),
+  ``attempts``, ``next_try_at`` (null: no try is left before ``kept_until``),
   ``kept_until`` (null: until the job is deleted) and ``let_go`` (true: saved
   or given up, only the deletion is left). The job API shows it as
   ``workspace_lifecycle`` (``container_lifecycle_view``) until it is let go.
@@ -87,8 +87,7 @@ def unsaved_workspace_record(context: Any) -> dict[str, Any] | None:
     workspace or a workspace that is gone: a leftover.
     """
 
-    if not isinstance(context, Mapping):
-        return None
+    context = _decoded(context)
     record = context.get(UNSAVED_WORKSPACE_KEY)
     workspace = context.get("workspace_container")
     if not isinstance(record, Mapping) or not isinstance(workspace, Mapping):
@@ -120,8 +119,6 @@ class UnsavedWorkspaces:
         job_id: str,
         runtime_incarnation: str,
         reason_code: str,
-        *,
-        tried_again: bool = True,
     ) -> bool:
         """Keep a finished job's workspace after a try that did not save it.
 
@@ -130,8 +127,7 @@ class UnsavedWorkspaces:
         workspace cannot be reached and was not ready when the job ended
         (nothing worked in it).
         The first call sets how long it is kept; later ones count the try and
-        set the next. ``tried_again=False`` leaves the next try to the caller
-        (a completion command repeats its own steps).
+        set the next.
         """
 
         job_uuid, runtime = UUID(str(job_id)), str(UUID(str(runtime_incarnation)))
@@ -186,11 +182,7 @@ class UnsavedWorkspaces:
                             "since": earlier.get("since") or now.isoformat(),
                             "reason_code": reason_code,
                             "attempts": attempts,
-                            "next_try_at": (
-                                _next_try(attempts, now, kept_until)
-                                if tried_again
-                                else None
-                            ),
+                            "next_try_at": _next_try(attempts, now, kept_until),
                             "kept_until": (
                                 kept_until.isoformat() if kept_until else None
                             ),

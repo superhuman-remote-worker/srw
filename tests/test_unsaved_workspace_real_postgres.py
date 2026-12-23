@@ -18,7 +18,6 @@ from orchestrator.database.unsaved_workspace import (
     UNSAVED_WORKSPACE_KEY,
     UnsavedWorkspaces,
     unsaved_workspace_keep_days,
-    unsaved_workspace_record,
 )
 from orchestrator.services import thread_retirement, unsaved_workspace
 from orchestrator.services.container_lifecycle_view import container_job_lifecycle_view
@@ -29,6 +28,7 @@ from orchestrator.services.container_provisioner import (
     WorkspaceRuntimeAuthorityError,
 )
 from orchestrator.services.job_end_snapshot_hold import JobEndSnapshotHold
+from orchestrator.services.unsaved_workspace import KEPT_ACTION
 from tests.test_container_idle_release_real_postgres import (
     FakeSnapshots,
     _schema_applied,  # noqa: F401
@@ -43,20 +43,16 @@ from tests.test_container_idle_release_real_postgres import (
 )
 from tests.test_container_idle_wait_real_postgres import job_row
 from tests.test_job_end_snapshot_hold_real_postgres import (
-    S36Snapshots,
     end_job,
     held_until,
     job_intent,
     sweep,
     sweep_sees_only,
     teardown_dependencies,
-    the_request,
 )
 from tests.test_job_resume_during_workspace_creation_real_postgres import _ops
 
 db = _db_fixture
-
-KEPT_ACTION = "k8s workspace kept: its files could not be saved"
 
 
 class BrokenSnapshots(FakeSnapshots):
@@ -566,41 +562,6 @@ async def test_a_job_without_a_kept_workspace_ignores_the_field(
 
     assert answer["status"] == "queued"
     assert (await context_of(db, w))["snapshot"]["status"] == "available"
-
-
-@pytest.mark.asyncio
-async def test_a_completion_command_keeps_the_workspace_between_its_own_tries(
-    db, monkeypatch
-):
-    snapshots = S36Snapshots(db)
-    w = await ended_job(db, monkeypatch, snapshots=snapshots)
-    files = unsaved_workspace.KeepUnsavedWorkspace(
-        db, str(w.job_id), w.runtime, tried_again=False
-    )
-    release = w.provisioner.release_workspace
-
-    async def as_the_command(*args, **kwargs):
-        return await release(
-            *args, **kwargs, keep_unsaved=files.keep, on_snapshot_captured=files.saved
-        )
-
-    monkeypatch.setattr(w.provisioner, "release_workspace", as_the_command)
-    snapshots.write_answer = False
-
-    assert await the_request(db, w, "s36") is False
-    await job_ended_an_hour_ago(db, w)
-    await sweep(w)
-    assert is_there(w)
-    view = await view_of(db, w)
-    assert (view["state"], view["next_retry_at"]) == ("unsaved", None)
-    # Only the command tries again; the background pass leaves it alone.
-    assert await UnsavedWorkspaces(db).try_now(str(w.job_id)) is False
-    assert await UnsavedWorkspaces(db).claim_due() is None
-
-    snapshots.write_answer = True
-    assert await the_request(db, w, "s36") is True
-    assert unsaved_workspace_record(await context_of(db, w)) is None
-    assert "pod" not in w.cluster.resources
 
 
 @pytest.mark.asyncio
