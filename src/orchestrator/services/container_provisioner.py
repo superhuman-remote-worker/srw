@@ -10047,7 +10047,8 @@ class ContainerProvisioner:
 
         ``respect_job_end_hold`` is the background clean-up's: it leaves a
         finished job's intent to the request that ended the job while that
-        request holds it for its snapshot read. The request itself, and every
+        request holds it for its snapshot read, and an ending Session's to
+        its End until that has its snapshot. The request itself, and every
         other explicit owner, reconciles without it.
         """
 
@@ -10066,19 +10067,27 @@ class ContainerProvisioner:
                 respect_job_end_hold=respect_job_end_hold,
             )
 
-    async def _job_end_snapshot_hold_blocks(
+    async def _end_snapshot_hold_blocks(
         self,
         owner: WorkspaceOwner,
         intent: Mapping[str, Any],
     ) -> bool:
-        """Whether the request that ended the job still holds its workspace.
+        """Whether the End of the job or Session still holds its workspace.
 
         Read under the mutation guard, so a clean-up that listed the intent
-        before the request took its lease still leaves it. An answer that
-        cannot be read leaves the intent for a later pass.
+        before the End took its hold still leaves it. An answer that cannot be
+        read leaves the intent for a later pass.
         """
 
-        is_held = getattr(type(self._db), "job_end_workspace_cleanup_is_held", None)
+        is_held = getattr(
+            type(self._db),
+            (
+                "session_end_workspace_cleanup_is_held"
+                if owner.kind == "session"
+                else "job_end_workspace_cleanup_is_held"
+            ),
+            None,
+        )
         if not callable(is_held):
             return False
         runtime = intent.get("runtime_incarnation")
@@ -10087,34 +10096,40 @@ class ContainerProvisioner:
             held = await is_held(self._db, str(intent.get("id")))
         except Exception:
             logger.warning(
-                "Workspace cleanup of job %s (runtime %s, generation %s) waits "
-                "for a later pass: whether the request that ended the job still "
+                "Workspace cleanup of %s %s (runtime %s, generation %s) waits "
+                "for a later pass: whether the request that ended the %s still "
                 "holds the workspace could not be read",
+                owner.kind,
                 owner.id,
                 runtime,
                 generation,
+                owner.kind,
                 exc_info=True,
             )
             return True
         if held is True:
             logger.info(
-                "Workspace cleanup of job %s (runtime %s, generation %s) is left "
-                "to the request that ended the job: it still holds the workspace "
+                "Workspace cleanup of %s %s (runtime %s, generation %s) is left "
+                "to the request that ended the %s: it still holds the workspace "
                 "for its snapshot",
+                owner.kind,
                 owner.id,
                 runtime,
                 generation,
+                owner.kind,
             )
             return True
         if held is False:
             return False
         logger.warning(
-            "Workspace cleanup of job %s (runtime %s, generation %s) waits for a "
-            "later pass: whether the request that ended the job still holds the "
+            "Workspace cleanup of %s %s (runtime %s, generation %s) waits for a "
+            "later pass: whether the request that ended the %s still holds the "
             "workspace could not be read",
+            owner.kind,
             owner.id,
             runtime,
             generation,
+            owner.kind,
         )
         return True
 
@@ -10186,11 +10201,7 @@ class ContainerProvisioner:
             )
         if str(intent.get("target_disposition") or "") == "ambiguous":
             return _WORKSPACE_CLEANUP_RETRYABLE
-        if (
-            respect_job_end_hold
-            and owner.kind == "job"
-            and await self._job_end_snapshot_hold_blocks(owner, intent)
-        ):
+        if respect_job_end_hold and await self._end_snapshot_hold_blocks(owner, intent):
             return _WORKSPACE_CLEANUP_RETRYABLE
 
         if (

@@ -73,6 +73,8 @@ PINNED_RETIREMENT_TERMINAL_PROBE_GRACE_SECONDS = max(
 
 # This additional sweep may finish several acknowledged Ends, but never
 # monopolizes the detector while an external business effect remains held.
+# An End that still has to read the home folder runs beside it, without this
+# limit (``_StatelessEndSnapshots``).
 STATELESS_END_SETTLEMENT_SWEEP_SECONDS = 5.0
 # Exact retirement handoffs need prompt remote-cleanup observation and final
 # settlement. The same tracked detector owns these retries between full scans;
@@ -179,6 +181,7 @@ _OFFLINE_RETIREMENT_AUTHORITY_REASONS = frozenset(
 _OFFLINE_RETIREMENT_TRANSIENT_REASONS = frozenset({"legacy_vm_absence_pending"})
 OFFLINE_RETIREMENT_REFUSAL_BACKOFF_SECONDS = (300.0, 3600.0)
 # (thread, runtime generation) -> (monotonic retry time, current backoff).
+# Also of stateless Ends whose snapshot failed.
 _offline_retirement_backoff: dict[tuple[str, str], tuple[float, float]] = {}
 
 
@@ -192,6 +195,15 @@ def _offline_retirement_refusal_reason(detail: Any) -> tuple[str, str]:
 def _offline_retirement_backed_off(thread_id: str, generation: str) -> bool:
     entry = _offline_retirement_backoff.get((thread_id, generation))
     return entry is not None and time.monotonic() < entry[0]
+
+
+def _back_off(key: tuple[str, str]) -> float:
+    """Put the next attempt off, twice as long each time; the seconds until it."""
+    first, ceiling = OFFLINE_RETIREMENT_REFUSAL_BACKOFF_SECONDS
+    previous = _offline_retirement_backoff.get(key)
+    delay = first if previous is None else min(previous[1] * 2, ceiling)
+    _offline_retirement_backoff[key] = (time.monotonic() + delay, delay)
+    return delay
 
 
 def _note_offline_retirement_refusal(
@@ -219,10 +231,7 @@ def _note_offline_retirement_refusal(
         return
     # Begin refused this exact runtime for a reason no later sweep can lift
     # alone (a malformed or incompatible shape). Say so, then back off.
-    first, ceiling = OFFLINE_RETIREMENT_REFUSAL_BACKOFF_SECONDS
-    previous = _offline_retirement_backoff.get(key)
-    delay = first if previous is None else min(previous[1] * 2, ceiling)
-    _offline_retirement_backoff[key] = (time.monotonic() + delay, delay)
+    delay = _back_off(key)
     logger.warning(
         "Offline-runtime retirement refused for thread %s (%s: %s); its agent "
         "Pod and workspace stay held until an operator resolves it. Next "
@@ -523,6 +532,52 @@ async def retry_stateless_end_settlement(
     return result.get("status") == ("deleted" if marker["permanent"] else "ended")
 
 
+class _StatelessEndSnapshots:
+    """Finishes stopped Ends whose snapshot is still missing, one at a time.
+
+    Until the snapshot is recorded the Pod is kept for it
+    (``session_end_snapshot_hold``), so an End that failed to read the home
+    folder, or died, is finished here or by the next End. Reading it takes as
+    long as in End itself: it runs beside the detector's sweeps, which start
+    it and never wait for it. One that fails is put off, so that it does not
+    keep the others waiting, and is never given up.
+    """
+
+    def __init__(self, dependencies: StaleAgentDetectorDependencies) -> None:
+        self._dependencies = dependencies
+        self._task: asyncio.Task[None] | None = None
+
+    def offer(self, candidate: Mapping[str, Any]) -> None:
+        key = (str(candidate["id"]), str(candidate.get("runtime_generation") or ""))
+        if (
+            self._task is not None and not self._task.done()
+        ) or _offline_retirement_backed_off(*key):
+            return
+        self._task = asyncio.create_task(self._finish(candidate, key))
+
+    async def _finish(self, candidate: Mapping[str, Any], key: tuple[str, str]) -> None:
+        try:
+            if await retry_stateless_end_settlement(
+                candidate, dependencies=self._dependencies
+            ):
+                _offline_retirement_backoff.pop(key, None)
+                return
+        except Exception:
+            logger.exception("Stateless End of thread %s failed", key[0])
+        logger.warning(
+            "The End of thread %s still has no snapshot of its home folder; its "
+            "workspace is kept until it has one or the Session is deleted. Next "
+            "attempt in %ds",
+            key[0],
+            int(_back_off(key)),
+        )
+
+    async def stop(self) -> None:
+        if self._task is not None:
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+
+
 async def _retry_pinned_retirement_batch(
     *,
     dependencies: StaleAgentDetectorDependencies,
@@ -589,6 +644,22 @@ async def _retry_pinned_retirement_batch(
 
 async def stale_agent_detector(
     shutdown_event: asyncio.Event, *, dependencies: StaleAgentDetectorDependencies
+) -> None:
+    """Run the detector, and stop with it what it started beside itself."""
+    end_snapshots = _StatelessEndSnapshots(dependencies)
+    try:
+        await _run_stale_agent_detector(
+            shutdown_event, dependencies=dependencies, end_snapshots=end_snapshots
+        )
+    finally:
+        await end_snapshots.stop()
+
+
+async def _run_stale_agent_detector(
+    shutdown_event: asyncio.Event,
+    *,
+    dependencies: StaleAgentDetectorDependencies,
+    end_snapshots: _StatelessEndSnapshots,
 ) -> None:
     """Background task that reconciles agent state every 60 seconds.
 
@@ -914,6 +985,9 @@ async def stale_agent_detector(
                                 candidate["ended_at"],
                                 str(candidate["id"]),
                             )
+                            if candidate.get("needs_snapshot") is True:
+                                end_snapshots.offer(candidate)
+                                continue
                             await _step(
                                 "retry_stateless_end_settlement",
                                 retry_stateless_end_settlement(

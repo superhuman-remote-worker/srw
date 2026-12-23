@@ -697,6 +697,29 @@ the warnings just before the line. If the orchestrator's log says
 that clone in the workspace, and the next try goes through. A Session whose
 page is open is released after the page is closed.
 
+## The workspace pod of an ended session stays
+
+**Symptom.** A session was ended, but its workspace pod is still there. End
+and Resume of the session answer 503, and the orchestrator warns
+`The End of thread … still has no snapshot of its home folder`.
+
+**Cause.** The session has no volume (`workspace.pvcEnabled: false`), so End
+saves its home folder to the snapshot store before it removes the pod. That
+failed. The pod holds the only copy of the files, so it is kept. The
+orchestrator tries again on its own, at first after five minutes and later
+once an hour; the warning names the next attempt.
+
+**Fix.** Read the warnings just before that line. Check that the snapshot
+store answers from the orchestrator and that its key may write. If the home
+folder is larger than `s3.snapshotMaxSizeGb`, raise that value. Then end the
+session again, or wait for the next attempt. If nobody needs the files, delete
+the session: that needs no snapshot.
+
+If the pod is already gone and End still answers `Required emptyDir snapshot
+was not durably captured`, the files are lost: in v0.6.1 and earlier the
+clean-up could remove the pod before the snapshot was taken. Such a session
+can only be deleted.
+
 ## A Job shows "Workspace start needs attention"
 
 **Symptom.** A Job whose workspace was asleep was resumed, or its IDE was
