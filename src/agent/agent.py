@@ -2414,7 +2414,7 @@ class UniversalAgent:
             )
             self._checkpoint_conn = conn
             self._checkpointer = AsyncPostgresSaver(conn)
-            await self._ensure_pg_checkpoint_schema()
+            await self._ensure_pg_checkpoint_schema(url)
             logger.info("Checkpointer initialized (postgres, thread_id=%s)", job_id)
         else:
             checkpoint_path = self._get_checkpoint_path(job_id)
@@ -2424,12 +2424,14 @@ class UniversalAgent:
             self._checkpointer = AsyncSqliteSaver(wrapped_conn)
             logger.info(f"Checkpointer initialized at {checkpoint_path}")
 
-    async def _ensure_pg_checkpoint_schema(self) -> None:
+    async def _ensure_pg_checkpoint_schema(self, url: str) -> None:
         """Run AsyncPostgresSaver.setup() once per process (idempotent DDL)."""
         global _PG_CHECKPOINT_SCHEMA_READY
         if _PG_CHECKPOINT_SCHEMA_READY:
             return
-        await self._checkpointer.setup()
+        from agent.core.checkpoint_schema import ensure_checkpoint_schema
+
+        await ensure_checkpoint_schema(self._checkpointer, url)
         _PG_CHECKPOINT_SCHEMA_READY = True
         logger.info("Postgres checkpoint schema ensured")
 
