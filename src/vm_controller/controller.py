@@ -701,9 +701,37 @@ def _container_mounts_volume(pod_spec: object, volume_name: str) -> bool:
 
 
 def _container_entries(value: object, camel: str, snake: str) -> list[object] | None:
-    entries = _object_value(value, camel)
-    if entries is None:
-        entries = _object_value(value, snake, [])
+    optional_spec = {
+        ("initContainers", "init_containers"),
+        ("ephemeralContainers", "ephemeral_containers"),
+    }
+    optional_status = {
+        ("initContainerStatuses", "init_container_statuses"),
+        ("ephemeralContainerStatuses", "ephemeral_container_statuses"),
+    }
+    keys = (camel, snake)
+    if isinstance(value, Mapping):
+        # Omitted optional wire fields are empty; explicit null is unproven.
+        for key in keys:
+            if key in value:
+                entries = value[key]
+                break
+        else:
+            return [] if keys in optional_spec | optional_status else None
+    else:
+        entries = _object_value(value, camel)
+        if entries is None:
+            entries = _object_value(value, snake)
+        if entries is None:
+            from kubernetes.client.models.v1_pod_spec import V1PodSpec
+            from kubernetes.client.models.v1_pod_status import V1PodStatus
+
+            # The real SDK represents absent optional lists as None. Do not
+            # infer absence from arbitrary objects or required regular lists.
+            if (type(value) is V1PodSpec and keys in optional_spec) or (
+                type(value) is V1PodStatus and keys in optional_status
+            ):
+                return []
     return list(entries) if isinstance(entries, (list, tuple)) else None
 
 

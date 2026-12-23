@@ -6570,6 +6570,41 @@ class TestWorkspaceRecoveryControllerEvidence:
         controller.k8s_client.delete_namespaced_custom_object.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_real_sdk_native_sidecar_stop_observation_is_stopped(
+        self, controller
+    ):
+        pod = self.wire(controller, terminal=True)
+        for owner in pod["metadata"]["ownerReferences"]:
+            owner.update(apiVersion="kubevirt.io/v1", name="test-vmi")
+        for container in pod["spec"]["containers"]:
+            for mount in container.get("volumeMounts", []):
+                mount["mountPath"] = "/rootdisk"
+        for status in pod["status"]["containerStatuses"]:
+            status.update(image="test-image", imageID="test-image-id", ready=False)
+            status["state"]["terminated"]["exitCode"] = 0
+        pod["spec"]["initContainers"] = [pod["spec"]["containers"].pop()]
+        pod["spec"]["initContainers"][0]["restartPolicy"] = "Always"
+        pod["status"]["initContainerStatuses"] = [
+            pod["status"]["containerStatuses"].pop()
+        ]
+        controller.core_api.list_namespaced_pod.return_value = (
+            KubernetesApiClient()._ApiClient__deserialize(  # noqa: SLF001
+                {"items": [pod]}, "V1PodList"
+            )
+        )
+
+        observed = await controller._do_observe_workspace_recovery(self.identity())
+
+        assert observed["prior_runtime"] == "stopped"
+        assert observed["stop_evidence"]["launcher_uid"] == self.OLD_POD_UID
+        assert {
+            (item["kind"], item["name"])
+            for item in observed["stop_evidence"]["containers"]
+        } == {("regular", "compute"), ("init", "guest-console-log")}
+        controller.k8s_client.create_namespaced_custom_object.assert_not_called()
+        controller.k8s_client.delete_namespaced_custom_object.assert_not_called()
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("ephemeral_status", ["running", "missing"])
     async def test_unproven_ephemeral_container_cannot_mint_launcher_stop_evidence(
         self, controller, ephemeral_status
