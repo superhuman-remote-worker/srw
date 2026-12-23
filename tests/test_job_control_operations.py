@@ -810,7 +810,12 @@ async def test_approve_phase_boundary_requeues_under_completion_claim(
     job = {
         **_frozen_job(),
         "status": "pending_review",
-        "freeze_data": {"freeze_type": "phase_boundary", "phase_number": 2},
+        "freeze_data": {
+            "freeze_type": "phase_boundary",
+            "phase_type": "tactical",
+            "phase_number": 2,
+            "timestamp": "2026-12-23T13:05:00",
+        },
     }
     store = MagicMock()
     store.queue_job_for_resume = AsyncMock(return_value=True)
@@ -833,6 +838,13 @@ async def test_approve_phase_boundary_requeues_under_completion_claim(
     assert result["status"] == "approved_continue"
     store.queue_job_for_resume.assert_awaited_once_with(
         JOB_ID,
+        {
+            "approved_phase_boundary": {
+                "phase_type": "tactical",
+                "phase_number": 2,
+                "timestamp": "2026-12-23T13:05:00",
+            }
+        },
         expected_status="pending_review",
         claim="claim-a",
     )

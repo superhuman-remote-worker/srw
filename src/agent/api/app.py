@@ -39,6 +39,10 @@ from agent.agent import UniversalAgent
 from shared.runtime.core.loader import resolve_config_path
 from agent.core.workspace import get_logs_path
 from shared.runtime.core.workspace_backend import completion_error_payload
+from shared.phase_boundary_approval import (
+    PHASE_APPROVAL_CAPABILITY,
+    PHASE_APPROVAL_KEY,
+)
 from shared.workspace_restore_notice import NOTICE_ID_KEY, NOTICE_TEXT_KEY
 from shared.workspace_contract import (
     WorkspaceContractError,
@@ -909,6 +913,7 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
             capabilities={
                 "resolved_config_resume": True,
                 "pinned_recipient_binding": True,
+                PHASE_APPROVAL_CAPABILITY: True,
                 # Harness capabilities: worker mode runs jobs with every
                 # optional control route; a custom harness declares its own.
                 "jobs": True,
@@ -1415,6 +1420,8 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
         if request.workspace_notice and request.workspace_notice_id:
             resume_metadata[NOTICE_TEXT_KEY] = request.workspace_notice
             resume_metadata[NOTICE_ID_KEY] = request.workspace_notice_id
+        if request.approved_phase_boundary:
+            resume_metadata[PHASE_APPROVAL_KEY] = request.approved_phase_boundary
         resume_metadata["workspace_runtime"] = request.workspace_runtime
         for field in (
             "workspace_provisioner",

@@ -16,6 +16,7 @@ from typing import Any, Mapping
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException
+from shared.phase_boundary_approval import phase_approval_context
 from shared.pinned_job_delivery import stamp_pinned_resume_input_ids
 from shared.pinned_session_identity import PinnedJobRecipient
 from orchestrator.services.pinned_k8s_effect import pod_containers_are_terminal
@@ -3413,7 +3414,9 @@ class VMIdleLifecycleStore:
                         updated = await self.db._queue_job_for_resume_on_conn(
                             conn,
                             owner_id,
-                            None,
+                            phase_approval_context(job["freeze_data"])
+                            if approval_intent is not None
+                            else None,
                             void_completion_decision=True,
                             expected_status=job["status"],
                             completion_commands_enabled=True,

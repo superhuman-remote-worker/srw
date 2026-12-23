@@ -68,6 +68,10 @@ from agent.graph import (
 )
 from agent.managers import TodoManager
 from shared.job_freeze_types import AUTO_CONTINUE_FREEZE_TYPES
+from shared.phase_boundary_approval import (
+    PHASE_APPROVAL_KEY,
+    phase_boundary_approval,
+)
 from shared.workspace_restore_notice import (
     NOTICE_DELIVERY_KIND,
     NOTICE_ID_KEY,
@@ -1460,7 +1464,8 @@ class UniversalAgent:
             # no progress. Pinned clears the terminal envelope here. Stateless
             # stages its clear + optional shape nudge so _arm_worker_batch can
             # commit clear + nudge + arm in ONE START update. Scoped to
-            # auto-continue freeze types so human-review stops are untouched. See
+            # auto-continue freeze types so human-review stops are untouched,
+            # except a phase boundary whose approval came with this resume. See
             # knowledge-base/knowledge/issues/version_upgrade_drain_livelock.md.
             if resume and graph_input is None and not feedback:
                 selected_node = await self._prepare_auto_continue_resume(
@@ -1615,7 +1620,13 @@ class UniversalAgent:
         stateless_worker: bool,
         deferred_updates: Optional[Dict[str, Any]] = None,
     ) -> Optional[str]:
-        """Prepare an ended machine stop for resume.
+        """Prepare an ended machine stop, or a review the person approved, for
+        resume.
+
+        A phase boundary continues here only on the pinned lane, and only with
+        an approval that names the very stop in the checkpoint: a dispatch
+        after a crash carries no feedback either, and is no approval.
+        ``_arm_worker_batch`` does this for the stateless lane.
 
         Pinned retains its historical updates. A checkpoint-backed stateless
         caller stages its terminal clear and optional shape nudge so batch
@@ -1629,8 +1640,15 @@ class UniversalAgent:
             freeze_type = (
                 frozen.get("freeze_type") if isinstance(frozen, dict) else None
             )
+            approval = (updated_metadata or {}).get(PHASE_APPROVAL_KEY)
+            approved_boundary = bool(
+                not stateless_worker
+                and approval
+                and approval == phase_boundary_approval(frozen)
+            )
             if not (
-                values.get("should_stop") and freeze_type in AUTO_CONTINUE_FREEZE_TYPES
+                values.get("should_stop")
+                and (freeze_type in AUTO_CONTINUE_FREEZE_TYPES or approved_boundary)
             ):
                 return None
 
@@ -1647,6 +1665,10 @@ class UniversalAgent:
                 "client_report_id": None,
                 "completion_report_payload": None,
             }
+            if approved_boundary and approval["phase_type"] == "tactical":
+                # A strategic boundary needs no mark: its staged todos are
+                # applied by restore_todo_state.
+                clear_updates["approved_tactical_phase"] = approval["phase_number"]
             if stateless_worker and pending_shape_nudge:
                 from langchain_core.messages import HumanMessage
 

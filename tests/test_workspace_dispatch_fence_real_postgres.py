@@ -99,18 +99,22 @@ async def test_in_process_pinned_resume_is_admitted_by_the_fence(pg):
     async with pg.acquire() as conn:
         job_id = await _parked_pinned_job(conn, await _agent(conn))
 
-    assert await PostgresDB.resume_pinned_job_in_process(_PoolDB(pg), str(job_id))
+    assert await PostgresDB.resume_pinned_job_in_process(
+        _PoolDB(pg), str(job_id), {"approved_phase_boundary": {"phase_number": 1}}
+    )
 
     async with pg.acquire() as conn:
         row = await conn.fetchrow(
             "SELECT status::text AS status, freeze_data, "
-            "context->'_workspace_dispatch_authority' AS marker "
+            "context->'_workspace_dispatch_authority' AS marker, "
+            "context #>> '{approved_phase_boundary,phase_number}' AS approved "
             "FROM jobs WHERE id=$1",
             job_id,
         )
     assert row["status"] == "processing"
     assert row["freeze_data"] is None
     assert row["marker"] is not None
+    assert row["approved"] == "1"
 
 
 @pytest.mark.asyncio

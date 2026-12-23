@@ -62,6 +62,7 @@ from shared.worker_execution_hold import (
     worker_execution_held,
     worker_execution_held_sql,
 )
+from shared.phase_boundary_approval import phase_approval_context
 from shared.pinned_job_delivery import stamp_pinned_resume_input_ids
 from shared.container_recovery import CONTAINER_CREATING_STATUSES
 from orchestrator.services.vm_workspace_recovery_store import (
@@ -1674,7 +1675,9 @@ class JobControlOperations:
 
             def _resume_context_merge() -> dict[str, Any] | None:
                 """The feedback this Resume queues, stashed in context so it
-                survives until a real agent picks it up."""
+                survives until a real agent picks it up. Without feedback it
+                approves the phase boundary the job stopped at, if any, as on
+                the stateless lane."""
                 feedback = request.feedback if request else None
                 context_merge = (
                     {
@@ -1685,6 +1688,8 @@ class JobControlOperations:
                     else None
                 )
                 if job.get("execution_lane") == "pinned":
+                    if not feedback:
+                        context_merge = phase_approval_context(job.get("freeze_data"))
                     context_merge = stamp_pinned_resume_input_ids(context_merge)
                 return context_merge
 
@@ -2177,6 +2182,9 @@ class JobControlOperations:
                 job_context["queued_feedback_reason"] = feedback_reason
                 job_context["queued_feedback_delivery_id"] = feedback_delivery_id
                 job = {**job, "context": job_context}
+            elif phase_approval := phase_approval_context(job.get("freeze_data")):
+                await self.dependencies.store.merge_job_context(job_id, phase_approval)
+                job = {**job, "context": {**job_context, **phase_approval}}
 
             # Restore S3 environment snapshot into the VM before resuming.
             # This gives true "pick up where you left off" (environment + state).
@@ -2471,6 +2479,12 @@ class JobControlOperations:
                 local_frozen = (
                     self.dependencies.workspace.base_path / "output" / "job_frozen.json"
                 )
+                # The stateless lane has its own mark (``worker_resume_id``).
+                phase_approval = (
+                    phase_approval_context(frozen_data)
+                    if job.get("execution_lane") != "stateless"
+                    else None
+                )
                 if (
                     freeze_type == "phase_boundary"
                     and job.get("execution_lane") == "pinned"
@@ -2534,7 +2548,7 @@ class JobControlOperations:
                     job_id,
                     job,
                     resume_control=False,
-                    context_merge=None,
+                    context_merge=phase_approval,
                     expected_status=str(job["status"]),
                     control_claim=control_claim,
                 )
@@ -2627,6 +2641,7 @@ class JobControlOperations:
                     # that now-stale in-process agent.
                     queued = await self.dependencies.store.queue_job_for_resume(
                         job_id,
+                        phase_approval,
                         expected_status=str(job["status"]),
                         **self.dependencies.completion_control.resume_guard_kwargs(
                             control_claim=control_claim
@@ -2643,7 +2658,9 @@ class JobControlOperations:
                     if local_frozen.exists():
                         local_frozen.unlink()
                     # Pinned agent is still parked in-process and resumes directly.
-                    await self.dependencies.store.resume_pinned_job_in_process(job_id)
+                    await self.dependencies.store.resume_pinned_job_in_process(
+                        job_id, phase_approval
+                    )
                 if (
                     wake_queue is not None
                     or job.get("execution_lane") == "stateless"

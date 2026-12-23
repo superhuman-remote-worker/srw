@@ -55,6 +55,10 @@ from shared.connectors.builtin import needs_knowledge_profile
 from shared.runtime.core.loader import canonical_config_name
 from shared.workspace_contract import WORKSPACE_RUNTIME_CONTEXT_KEY
 from shared.workspace_restore_notice import NOTICE_ID_KEY
+from shared.phase_boundary_approval import (
+    PHASE_APPROVAL_CAPABILITY,
+    PHASE_APPROVAL_KEY,
+)
 from shared.pinned_job_delivery import (
     pinned_job_delivery_proof,
     pinned_job_projection_digest,
@@ -1410,6 +1414,11 @@ async def resume_job_on_agent(
         if target is None:
             return False
         resume_payload["recipient"] = target.recipient.model_dump(mode="json")
+        # Never consumed: the agent may die before it used the approval, and
+        # it is good for the one stop it names only.
+        approval = original_context.get(PHASE_APPROVAL_KEY)
+        if approval and target.capabilities.get(PHASE_APPROVAL_CAPABILITY) is True:
+            resume_payload[PHASE_APPROVAL_KEY] = approval
         delivery_payload, delivery_intent = await _pinned_vm_delivery_intent(
             dependencies,
             job_id=job_id,
