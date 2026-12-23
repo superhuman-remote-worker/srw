@@ -2268,19 +2268,15 @@ class VMIdleLifecycleStore:
                 and (queue is not None or _release_kind(operation) != "pinned_job")
             ):
                 return None
-            already_resumed = bool(
-                operation["wake_execution_requested"]
-                or operation["post_ready_resume_requested"]
-            )
-            if expected_route_id is not None and (
-                _object(
+            if (
+                expected_route_id is not None
+                and _object(
                     await conn.fetchval(
                         "SELECT freeze_data FROM jobs WHERE id=$1",
                         owner_id,
                     )
                 ).get("route_id")
                 != expected_route_id
-                or (execution_requested and already_resumed)
             ):
                 return None
             vm = _object(_object(job["context"]).get("vm"))
@@ -2306,14 +2302,20 @@ class VMIdleLifecycleStore:
                 execution_requested=execution_requested,
             )
             merge = stamp_pinned_resume_input_ids(context_merge)
-            if merge and already_resumed:
-                # The Job is queued only after this wake closed, so nothing has
-                # read the text that is already stored: keep it, oldest first.
+            stored = context.get("queued_feedback")
+            if merge and stored:
+                # A delivery removes the text, so what is stored still waits for
+                # this wake: every text is kept, oldest first, and one sent
+                # twice is kept once.
                 text = merge.get("queued_feedback")
-                stored = context.get("queued_feedback")
-                if not text:
-                    merge = None
-                elif stored:
+                if not text or f"\n\n{stored}".endswith(f"\n\n{text}"):
+                    for key in (
+                        "queued_feedback",
+                        "queued_feedback_reason",
+                        "queued_feedback_delivery_id",
+                    ):
+                        merge.pop(key, None)
+                else:
                     merge["queued_feedback"] = f"{stored}\n\n{text}"
                     merge["queued_feedback_reason"] = (
                         QUEUED_BEHIND_THE_WAKE_FEEDBACK_REASON

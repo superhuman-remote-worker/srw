@@ -39227,17 +39227,24 @@ class PostgresDB:
                         append_queued_feedback_reason=append_queued_feedback_reason,
                     )
             else:
-                row = await self._queue_job_for_resume_on_conn(
-                    conn,
-                    job_uuid,
-                    context_merge,
-                    void_completion_decision=void_completion_decision,
-                    expected_status=expected_status,
-                    expected_route_id=expected_route_id,
-                    completion_control_claim_id=completion_control_claim_id,
-                    lift_operator_pause_hold=lift_operator_pause_hold,
-                    append_queued_feedback_reason=append_queued_feedback_reason,
-                )
+                async with conn.transaction():
+                    # The lock first, as in resume_pinned_job_in_process: a sleep
+                    # that commits while this waits is then seen by the write.
+                    await conn.fetchrow(
+                        "SELECT id FROM jobs WHERE id=$1::uuid FOR UPDATE",
+                        job_uuid,
+                    )
+                    row = await self._queue_job_for_resume_on_conn(
+                        conn,
+                        job_uuid,
+                        context_merge,
+                        void_completion_decision=void_completion_decision,
+                        expected_status=expected_status,
+                        expected_route_id=expected_route_id,
+                        completion_control_claim_id=completion_control_claim_id,
+                        lift_operator_pause_hold=lift_operator_pause_hold,
+                        append_queued_feedback_reason=append_queued_feedback_reason,
+                    )
             return row is not None
 
     async def acknowledge_lease_recovery_circuit(

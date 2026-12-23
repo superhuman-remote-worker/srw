@@ -145,28 +145,85 @@ async def test_stateless_wake_stores_one_durable_feedback_delivery():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("after_rebind", [False, True])
-async def test_second_reply_to_reserved_route_is_refused(after_rebind):
+async def test_every_reply_to_a_reserved_route_is_kept(after_rebind):
     rows = WakeRows()
     if after_rebind:
         rows.operation["access_rebind_proof"] = {"version": 1}
     idle = VMIdleLifecycleStore(rows)
+
+    async def reply(text):
+        assert await idle.request_wake(
+            str(rows.owner),
+            execution_requested=True,
+            expected_route_id=str(rows.route),
+            context_merge={"queued_feedback": text},
+        )
+        return deepcopy(rows.job["context"])
+
+    first = await reply("First answer.")
+    joined = await reply("Second answer.")
+    assert joined["queued_feedback"] == "First answer.\n\nSecond answer."
+    assert joined["queued_feedback_reason"] == QUEUED_BEHIND_THE_WAKE_FEEDBACK_REASON
+    assert UUID(joined["queued_feedback_delivery_id"])
+    assert joined["queued_feedback_delivery_id"] != first["queued_feedback_delivery_id"]
+    assert rows.job["status"] == "waiting_for_reply"
+
+
+@pytest.mark.asyncio
+async def test_a_reply_after_a_resume_without_text_is_kept():
+    rows = WakeRows()
+    idle = VMIdleLifecycleStore(rows)
+    assert await idle.request_wake(str(rows.owner), execution_requested=True)
     assert await idle.request_wake(
         str(rows.owner),
         execution_requested=True,
         expected_route_id=str(rows.route),
-        context_merge={"queued_feedback": "First answer."},
+        context_merge={"queued_feedback": "Use a comma."},
     )
-    before = deepcopy((rows.job, rows.operation))
-    assert (
-        await idle.request_wake(
+    assert rows.job["context"]["queued_feedback"] == "Use a comma."
+    assert UUID(rows.job["context"]["queued_feedback_delivery_id"])
+
+
+@pytest.mark.asyncio
+async def test_the_same_text_sent_twice_is_stored_once():
+    rows = WakeRows()
+    idle = VMIdleLifecycleStore(rows)
+
+    async def send(text):
+        assert await idle.request_wake(
             str(rows.owner),
             execution_requested=True,
-            expected_route_id=str(rows.route),
-            context_merge={"queued_feedback": "Conflicting answer."},
+            context_merge={"queued_feedback": text, "queued_feedback_reason": "R"},
         )
-        is None
+        return deepcopy(rows.job["context"])
+
+    first = await send("Use a comma.")
+    assert await send("Use a comma.") == first
+    joined = await send("And no header.")
+    assert await send("And no header.") == joined
+    assert joined["queued_feedback"] == "Use a comma.\n\nAnd no header."
+    # Only a whole paragraph is the same text, and only the last one.
+    assert (await send("header."))["queued_feedback"].endswith(
+        "And no header.\n\nheader."
     )
-    assert (rows.job, rows.operation) == before
+    assert (await send("Use a comma."))["queued_feedback"].endswith(
+        "header.\n\nUse a comma."
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_text_joins_a_stored_text_before_any_execution_request():
+    rows = WakeRows()
+    rows.job["context"]["queued_feedback"] = "Stored before the sleep."
+    assert await VMIdleLifecycleStore(rows).request_wake(
+        str(rows.owner),
+        execution_requested=True,
+        context_merge={"queued_feedback": "Use a comma."},
+    )
+    assert (
+        rows.job["context"]["queued_feedback"]
+        == "Stored before the sleep.\n\nUse a comma."
+    )
 
 
 @pytest.mark.asyncio

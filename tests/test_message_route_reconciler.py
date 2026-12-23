@@ -19,6 +19,7 @@ import pytest
 
 from orchestrator.services import message_route_reconciler as reconciler
 from orchestrator.services import message_routing as routing
+from orchestrator.services.vm_idle_lifecycle import VMIdleLifecycleStore
 
 
 NOW = datetime(2026, 8, 14, 12, 0, tzinfo=timezone.utc)
@@ -212,6 +213,66 @@ class TestTotalTimeoutLeg:
         )
         assert counts["resumed"] == 0
         resume.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "leg", ["claim_total_timeout_routes", "list_timed_out_routes_still_frozen"]
+    )
+    @pytest.mark.parametrize(
+        "marker", ["_suspend_remote_io_closed", "idle_wake_operation_id"]
+    )
+    @pytest.mark.parametrize("as_text", [False, True])
+    @pytest.mark.parametrize(
+        "requested", ["wake_execution_requested", "post_ready_resume_requested", None]
+    )
+    async def test_no_notice_behind_a_text_that_waits_for_the_wake(
+        self, monkeypatch, leg, marker, as_text, requested
+    ):
+        """A sleeping job stays frozen until its VM is awake. A text it already
+        holds, an answer or this same notice, is delivered then; every later
+        tick would put "no one has answered" behind it. A sleep nobody ended
+        gets the notice, also when a text that was read long ago is left."""
+        route = _route(state="timed_out")
+        context = {"queued_feedback": "Use a comma.", "vm": {marker: str(uuid4())}}
+        job = _frozen_job(route, context=json.dumps(context) if as_text else context)
+        db = _db(
+            **{leg: AsyncMock(return_value=[route])},
+            get_job=AsyncMock(return_value=job),
+        )
+        operation = {
+            "wake_execution_requested": False,
+            "post_ready_resume_requested": False,
+        }
+        if requested:
+            operation[requested] = True
+        monkeypatch.setattr(
+            VMIdleLifecycleStore,
+            "get_open_for_owner",
+            AsyncMock(return_value=operation),
+        )
+        resume = AsyncMock(return_value=True)
+        counts = await reconciler.reconcile_message_routes_once(
+            db, now=NOW, resume_job=resume
+        )
+        assert counts["resumed"] + counts["repair_resumed"] == (0 if requested else 1)
+        assert resume.await_count == (0 if requested else 1)
+
+    @pytest.mark.asyncio
+    async def test_a_text_left_on_a_job_that_is_awake_does_not_stop_the_notice(self):
+        route = _route()
+        job = _frozen_job(
+            route,
+            context={"queued_feedback": "Read before.", "vm": {"status": "ready"}},
+        )
+        db = _db(
+            claim_total_timeout_routes=AsyncMock(return_value=[route]),
+            get_job=AsyncMock(return_value=job),
+        )
+        resume = AsyncMock(return_value=True)
+        counts = await reconciler.reconcile_message_routes_once(
+            db, now=NOW, resume_job=resume
+        )
+        assert counts["resumed"] == 1
 
     @pytest.mark.asyncio
     async def test_lost_resume_cas_is_not_counted_resumed(self):

@@ -3715,23 +3715,37 @@ class JobControlOperations:
                 job_id, source="internal_resume"
             )
 
+        idle_store = None
         if job.get("execution_lane") in {"stateless", "pinned"}:
             from orchestrator.services.vm_idle_lifecycle import VMIdleLifecycleStore
 
             idle_store = VMIdleLifecycleStore(self.dependencies.store)
+            if not await idle_store.schema_available():
+                idle_store = None
+
+        async def _sleeping_vm_took_it() -> bool | None:
+            """Hand the text to the wake of a sleeping VM; None: none sleeps."""
             if (
-                await idle_store.schema_available()
-                and await idle_store.get_open_for_owner(job_id) is not None
+                idle_store is None
+                or await idle_store.get_open_for_owner(job_id) is None
             ):
-                return (
-                    await idle_store.request_wake(
-                        job_id,
-                        execution_requested=True,
-                        context_merge=updates,
-                        expected_route_id=expected_route_id,
-                    )
-                    is not None
-                )
+                return None
+            wake = await idle_store.request_wake(
+                job_id,
+                execution_requested=True,
+                context_merge=updates,
+                expected_route_id=expected_route_id,
+            )
+            if wake is not None:
+                return True
+            # Refused, or the wake finished between the two looks: then the VM
+            # is awake and the queue write below decides.
+            still_open = await idle_store.get_open_for_owner(job_id) is not None
+            return False if still_open else None
+
+        taken = await _sleeping_vm_took_it()
+        if taken is not None:
+            return taken
 
         # A job whose own workspace needs the wake is queued for the
         # dispatcher with its record kept, never made runnable for a worker;
@@ -3793,6 +3807,9 @@ class JobControlOperations:
                 ),
             )
         if not queued:
+            # A sleep that began after the look above fences the queue write.
+            if await _sleeping_vm_took_it():
+                return True
             self.dependencies.logger.warning(
                 "_internal_resume_job: queue CAS lost for job %s", job_id
             )
