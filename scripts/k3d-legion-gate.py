@@ -132,6 +132,20 @@ SHORT_TASK = "Reply with the single word READY. Do not use any tools."
 #: grid that is no cell of it (a second tab stop would show as this).
 IN_GRID_NO_CELL = "<in the grid, on no cell>"
 
+#: Waits until the fade-in and the router's view transition are over, as
+#: ``settle`` in cockpit/e2e/legion/harness.ts does: the rings' two breaths
+#: and what never ends are not waited for. Five seconds at most.
+SETTLE = """async () => {
+  const moving = document.getAnimations()
+    .filter(a => a.animationName !== 'legion-breathe')
+    .filter(a => a.effect && a.effect.getComputedTiming().endTime !== Infinity);
+  await Promise.race([
+    Promise.all(moving.map(a => a.finished.catch(() => undefined))),
+    new Promise(done => setTimeout(done, 5000)),
+  ]);
+  await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+}"""
+
 #: The browser sizes: (label, width, height, touch).
 SIZES = (
     ("desktop-1440", 1440, 900, False),
@@ -216,6 +230,23 @@ def refusal(args: argparse.Namespace) -> str | None:
     if not _MODEL.match(args.model):
         return "--model is not a model id"
     return None
+
+
+#: The enabled chat models, by the id a job and a session take (not the label).
+ENABLED_MODELS_SQL = (
+    "SELECT model_id FROM models WHERE enabled AND 'chat' = ANY(capabilities) "
+    "ORDER BY model_id;\n"
+)
+
+
+def model_refusal(model: str, enabled: list[str]) -> str | None:
+    """Why the run cannot use this model; every job of it would fail."""
+    if model in enabled:
+        return None
+    return (
+        f"--model {model} is not an enabled chat model of this cluster. "
+        f"Enabled: {', '.join(enabled) or 'none'}"
+    )
 
 
 def legion_units(read: Any, projects: set[str]) -> dict[str, dict[str, dict]]:
@@ -439,6 +470,11 @@ class Gate:
 
     # -- the run ----------------------------------------------------------
     def run(self) -> int:
+        enabled = self.psql(ENABLED_MODELS_SQL).splitlines()
+        problem = model_refusal(self.args.model, enabled)
+        if problem:
+            print(f"refused: {problem}", file=sys.stderr)
+            return 2
         print(f"gate {self.gate_id}; screenshots in {self.shots}")
         self.admin = self.admin_token()
         try:
@@ -1048,6 +1084,11 @@ class Gate:
         )
         return context.new_page()
 
+    def shoot(self, page: Any, name: str) -> None:
+        """A picture of the page at rest, not in the middle of a fade."""
+        page.evaluate(SETTLE)
+        page.screenshot(path=str(self.shots / f"{name}.png"))
+
     def landing(self, page: Any, label: str) -> None:
         page.goto(f"{BASE_URL}/", wait_until="domcontentloaded")
         page.locator("app-legion [role=grid]").wait_for(timeout=60_000)
@@ -1086,7 +1127,7 @@ class Gate:
             0 < layout["frames"] <= 9 and layout["stops"] == 1,
             layout,
         )
-        page.screenshot(path=str(self.shots / f"{label}.png"))
+        self.shoot(page, label)
 
     def browser(self) -> None:
         try:
@@ -1127,9 +1168,7 @@ class Gate:
                                         timeout=15_000
                                     )
                                 except Exception:  # noqa: BLE001 - a miss is the FAIL below
-                                    page.screenshot(
-                                        path=str(self.shots / f"{label}-list-miss.png")
-                                    )
+                                    self.shoot(page, f"{label}-list-miss")
                                 self.check(
                                     f"browser {label}: /legion?project=S opens S's list",
                                     frame.locator(".list-row").count() > 0,
@@ -1140,9 +1179,7 @@ class Gate:
                                         "lists": page.locator(".frame-list").count(),
                                     },
                                 )
-                                page.screenshot(
-                                    path=str(self.shots / f"{label}-full.png")
-                                )
+                                self.shoot(page, f"{label}-full")
                             except Exception as exc:  # noqa: BLE001 - one pass's trouble is a FAIL
                                 self.check(
                                     f"browser {label}: ran", False, str(exc)[:300]
@@ -1170,7 +1207,7 @@ class Gate:
             box is not None and box["y"] < height and box["y"] + box["height"] > 0,
             box,
         )
-        page.screenshot(path=str(self.shots / f"{label}-tapped.png"))
+        self.shoot(page, f"{label}-tapped")
 
     def keyboard(self, browser: Any, state: Any) -> None:
         page = self.new_page(browser, state, "travertine", SIZES[0])
@@ -1210,7 +1247,7 @@ class Gate:
                 page.url.rstrip("/") != BASE_URL,
                 page.url,
             )
-            page.screenshot(path=str(self.shots / "keyboard-opened.png"))
+            self.shoot(page, "keyboard-opened")
         except Exception as exc:  # noqa: BLE001
             self.check("keyboard: ran", False, str(exc)[:300])
         finally:
@@ -1230,7 +1267,7 @@ class Gate:
             self.check(
                 "reduced motion: nothing in the legion animates", running == 0, running
             )
-            page.screenshot(path=str(self.shots / "reduced-motion.png"))
+            self.shoot(page, "reduced-motion")
         except Exception as exc:  # noqa: BLE001
             self.check("reduced motion: ran", False, str(exc)[:300])
         finally:
