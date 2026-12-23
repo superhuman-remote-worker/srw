@@ -1239,6 +1239,7 @@
       "costPredatesLedger": "Dieser Job lief vor Beginn der Verbrauchserfassung und hat daher keine Werte.",
       "costUnknown": "Verbrauch konnte nicht geladen werden.",
       "costUnpriced": "Erfasst, aber für diese Modelle gibt es keine Preisliste — Tokens sind exakt, die Kosten unbekannt.",
+      "filesKeptUntil": "Dateien aufbewahrt bis",
       "duration": "Dauer",
       "expert": "Experte",
       "phases": "Plant in Phasen",

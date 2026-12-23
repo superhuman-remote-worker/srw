@@ -1239,6 +1239,7 @@
       "costPredatesLedger": "This job ran before usage metering started, so it has no figures.",
       "costUnknown": "Usage could not be loaded.",
       "costUnpriced": "Metered, but no rate card covers these models — tokens are exact, cost is unknown.",
+      "filesKeptUntil": "Files kept until",
       "duration": "Duration",
       "expert": "Expert",
       "phases": "Plans in phases",

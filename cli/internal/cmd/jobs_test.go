@@ -1132,6 +1132,28 @@ func TestDescribeJobSaysWhyItsWorkspaceDoesNotStart(t *testing.T) {
 	}
 }
 
+func TestDescribeJobSaysUntilWhenItsFilesAreKept(t *testing.T) {
+	for _, until := range []any{nil, "2027-03-23T10:00:00+00:00"} {
+		h := newHarness(t)
+		h.login()
+		h.record("GET /api/jobs/"+jobID, 200, map[string]any{"id": jobID, "snapshot_kept_until": until})
+		h.record("GET "+jobRoute("/progress"), 200, map[string]any{"status": "completed", "state": "completed"})
+		h.record("GET "+jobRoute("/todos"), 404, map[string]any{"detail": "none"})
+		h.record("GET "+jobRoute("/frozen"), 404, map[string]any{"detail": "none"})
+		h.record("GET "+jobRoute("/completion-report"), 404, map[string]any{"detail": "none"})
+		out, errOut, code := h.run("", "describe", "job", jobID)
+		if code != 0 {
+			t.Fatal(errOut)
+		}
+		if until == nil && strings.Contains(out, "Files kept until") {
+			t.Errorf("a date for files that are not going away:\n%s", out)
+		}
+		if until != nil {
+			want(t, out, "Files kept until:", until.(string))
+		}
+	}
+}
+
 // A finished job keeps its workspace when its files could not be saved.
 func TestDescribeJobSaysThatItsFilesAreNotSaved(t *testing.T) {
 	for _, test := range []struct {

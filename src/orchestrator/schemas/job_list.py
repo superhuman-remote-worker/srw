@@ -155,6 +155,14 @@ class PublicJobListItem(BaseModel):
     created_at: datetime
     created_by_thread_id: UUID | None
     snapshot_status: str | None
+    snapshot_kept_until: datetime | None = Field(
+        description=(
+            "Until when the saved files of a finished job are kept "
+            "(s3.snapshotRetentionDays after its end). Null for a job that is "
+            "not finished, whose files are kept, and for one without saved "
+            "files."
+        ),
+    )
     project_name: str | None
     pending_approval: bool
     pending_approval_request_id: UUID | None

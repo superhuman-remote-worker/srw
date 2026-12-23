@@ -41,6 +41,10 @@ from orchestrator.services.blocking_effect import (
 from orchestrator.services.managed_repository_process_retirement import (
     strip_checkout_tokens_command,
 )
+from orchestrator.services.snapshot_retention import (
+    snapshot_retention_days,
+    snapshot_retention_start,
+)
 from orchestrator.services.subprocess_effect import (
     SubprocessOutputLimit,
     communicate_bounded,
@@ -2881,7 +2885,8 @@ class SnapshotService:
 
         1. List all job snapshots in S3
         2. Cross-reference with job records in PostgreSQL
-        3. Apply retention rules (age, pin status)
+        3. Apply the retention (``snapshot_retention``: counted from the
+           job's end; an unfinished job's and a pinned snapshot stay)
         4. Move expired snapshots to gc/pending_delete/
         5. Purge items in pending_delete/ older than 7 days
 
@@ -2891,7 +2896,7 @@ class SnapshotService:
         if not self._available or not self._db:
             return {"soft_deleted": 0, "purged": 0, "errors": 0}
 
-        retention_days = int(os.environ.get("SNAPSHOT_RETENTION_DAYS", "90"))
+        retention_days = snapshot_retention_days()
         grace_days = 7
         now = datetime.now(timezone.utc)
         stats = {"soft_deleted": 0, "purged": 0, "errors": 0}
@@ -2942,34 +2947,20 @@ class SnapshotService:
                     job_id = parts[1]
 
                     try:
-                        # Check if pinned
                         job = await self._db.get_job(job_id)
                         if job:
-                            ctx = job.get("context") or {}
-                            if isinstance(ctx, str):
-                                ctx = json.loads(ctx)
-                            if ctx.get("snapshot", {}).get("pinned", False):
-                                continue
-                            # D5 (2026-12-01): an unfinished job's snapshot may be its
-                            # only copy. A real retention policy is a follow-up.
-                            if str(job.get("status") or "") not in (
-                                "completed",
-                                "failed",
-                                "cancelled",
-                            ):
-                                continue
-
-                        # Check age from manifest
-                        manifest = await self.get_manifest(job_id)
-                        if not manifest:
-                            continue
-
-                        created_at = manifest.get("created_at", "")
-                        if not created_at:
-                            continue
-
-                        created = datetime.fromisoformat(created_at)
-                        if created > cutoff:
+                            start = snapshot_retention_start(job)
+                        else:
+                            # The job is gone and left its snapshot behind:
+                            # its age is all there is to count from.
+                            manifest = await self.get_manifest(job_id)
+                            created_at = (manifest or {}).get("created_at")
+                            start = (
+                                datetime.fromisoformat(created_at)
+                                if created_at
+                                else None
+                            )
+                        if start is None or start > cutoff:
                             continue
 
                         # Soft-delete: move to gc/pending_delete/

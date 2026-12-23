@@ -4806,6 +4806,8 @@ class PostgresDB:
                        j.config_override AS _workspace_config_override,
                        j.context AS _workspace_context,
                        j.context->'snapshot'->>'status' AS snapshot_status,
+                       j.completed_at AS _completed_at,
+                       j.updated_at AS _updated_at,
                        -- Whether the job plans in phases (shared.job_phases),
                        -- as admission wrote it on the job; NULL when unknown.
                        CASE j.config_override->>'phases' WHEN 'true' THEN true
@@ -4922,6 +4924,7 @@ class PostgresDB:
         from orchestrator.services.job_workspace_restore_record import (
             workspace_restored_from,
         )
+        from orchestrator.services.snapshot_retention import snapshot_kept_until
 
         for row in rows:
             # Decoded once; every reader below takes the dicts.
@@ -4949,6 +4952,14 @@ class PostgresDB:
                 row["workspace_restored_from"],
                 row["workspace_restored_at"],
             ) = workspace_restored_from(workspace_context)
+            row["snapshot_kept_until"] = snapshot_kept_until(
+                {
+                    "status": row.get("status"),
+                    "context": workspace_context,
+                    "completed_at": row.pop("_completed_at", None),
+                    "updated_at": row.pop("_updated_at", None),
+                }
+            )
             if not row.get("_vm_creation"):
                 row["_vm_creation"] = preflight_creation_progress(workspace_context)
             if row.get("status") in {"created", "paused"} and not row.get(
@@ -5030,7 +5041,8 @@ class PostgresDB:
                        j.error_message, j.error_details, j.runner_kind,
                        j.execution_lane, j.network_tier,
                        j.created_by_thread_id, j.wake_on_complete,
-                       j.created_at, j.updated_at, j.description, j.title,
+                       j.created_at, j.updated_at, j.completed_at,
+                       j.description, j.title,
                        j.context,
                        (p.main_cloud_folder_handle IS NOT NULL) AS project_has_cloud_folder,
                        wr.workspace_recovery AS _workspace_recovery,

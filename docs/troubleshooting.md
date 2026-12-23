@@ -790,8 +790,9 @@ what the Job's Git repository holds:
 - The snapshot at the Job's end failed until the kept workspace was deleted
   (see [above](#a-finished-job-shows-files-not-saved)), for example because
   the home folder was larger than `s3.snapshotMaxSizeGb`.
-- The snapshot is older than `s3.snapshotRetentionDays` (90 by default) and
-  was removed.
+- The Job ended more than `s3.snapshotRetentionDays` (90 by default) ago and
+  its snapshot was removed. The Job's panel shows the date beforehand, as
+  **Files kept until**.
 - The Job's volume was deleted or lost while the Job waited, and its workspace
   got a new, empty one.
 

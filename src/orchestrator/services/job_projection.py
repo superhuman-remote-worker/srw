@@ -32,6 +32,7 @@ from orchestrator.services.job_workspace_restore_record import (
     RESTORE_KEY,
     workspace_restored_from,
 )
+from orchestrator.services.snapshot_retention import snapshot_kept_until
 from orchestrator.services.vm_creation_progress import vm_creation_projection
 from shared.workspace_contract import (
     WORKSPACE_CONTRACT_CONTEXT_KEY,
@@ -264,6 +265,9 @@ def redact_job_config_override(
         if "context" in job
         else (job.get("workspace_restored_from"), job.get("workspace_restored_at"))
     )
+    kept_until = (
+        snapshot_kept_until(job) if "context" in job else job.get("snapshot_kept_until")
+    )
     # get_job loads native idle authority for approval's route-load fence; it
     # is not part of the public Job projection.
     job.pop("workspace_idle_episode", None)
@@ -284,6 +288,7 @@ def redact_job_config_override(
     job["workspace_lifecycle"] = lifecycle
     job["workspace_restored_from"] = restored_from
     job["workspace_restored_at"] = restored_at
+    job["snapshot_kept_until"] = kept_until
     job = redact_nested_workspace_state(
         job, field="context", runtime_incarnation_key=runtime_incarnation_key
     )

@@ -1312,7 +1312,10 @@ were stopped while its files were kept.
 
 **The snapshot at the end of a Job.** SRW also saves a Job's home folder to
 the snapshot store when the Job completes, fails or is cancelled, with idle
-release on or off. The Job's IDE opens from that snapshot later. Approve of a
+release on or off. The Job's IDE opens from that snapshot later, until
+`s3.snapshotRetentionDays` (90 by default) after the Job's end; the Job's
+panel shows the date. The snapshot of a Job that is not finished, and of a
+Session, is kept as long as the Job or Session exists. Approve of a
 Job on the default lane whose workspace still runs does not take one yet: its
 Pod is removed a few minutes later without a final snapshot. A Job that was
 asleep when it was approved keeps the snapshot of its release.

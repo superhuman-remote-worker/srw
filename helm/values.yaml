@@ -4826,6 +4826,9 @@ s3:
   # orchestrator uses at most 100. The orchestrator's snapshot temp volume is
   # sized from it unless orchestrator.snapshotTmp.sizeLimit is set.
   snapshotMaxSizeGb: "10"
+  # Days the snapshot of a finished Job is kept, counted from the Job's end.
+  # The snapshot of a Job that is not finished, and of a Session, is kept as
+  # long as the Job or Session exists, whatever its age.
   snapshotRetentionDays: "90"
   # Fail-closed policy (opt-in). Default false = the orchestrator logs one loud
   # startup warning if either object-store seam is unconfigured, then runs

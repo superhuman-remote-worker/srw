@@ -42,6 +42,7 @@ from orchestrator.services.job_workspace_wake import (
     wake_job_workspace,
 )
 from orchestrator.services.snapshot_service import CAPTURE_STOPPED_ERROR
+from orchestrator.services.snapshot_retention import snapshot_kept_until
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 from orchestrator.services.workspace_suspension import WorkspaceSuspensionService
 from tests.test_container_idle_release_store_real_postgres import (
@@ -483,6 +484,32 @@ async def test_job_list_row_says_where_its_workspace_came_from(db):
     assert listed["workspace_restored_from"] == "git"
     assert listed["workspace_restored_at"] == record["restored_at"]
     assert "_workspace_context" not in listed and "context" not in listed
+
+
+@pytest.mark.asyncio
+async def test_job_list_and_job_say_until_when_the_files_are_kept(db, monkeypatch):
+    # The Job waited 100 days on its snapshot, then a person approved it.
+    monkeypatch.delenv("SNAPSHOT_RETENTION_DAYS", raising=False)
+    w = await waiting_pod_job(db)
+    saved = datetime.now(timezone.utc) - timedelta(days=100)
+    await db.merge_snapshot_context(
+        str(w.job_id), {"status": "available", "created_at": saved.isoformat()}
+    )
+
+    async def dates():
+        page = await db.query_jobs(limit=500)
+        [listed] = [job for job in page.jobs if str(job["id"]) == str(w.job_id)]
+        assert not {"_completed_at", "_updated_at"} & set(listed)
+        job = await db.get_job(str(w.job_id))
+        return listed["snapshot_kept_until"], snapshot_kept_until(job)
+
+    assert await dates() == (None, None)
+
+    assert await db.update_job_status(str(w.job_id), "completed")
+    [row] = await db.fetch("SELECT completed_at FROM jobs WHERE id=$1", w.job_id)
+
+    until = (row["completed_at"] + timedelta(days=90)).isoformat()
+    assert await dates() == (until, until)
 
 
 @pytest.mark.asyncio

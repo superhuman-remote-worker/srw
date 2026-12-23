@@ -547,6 +547,12 @@ export function failureReason(
             </span>
           </div>
         }
+        @if (job().snapshot_kept_until; as until) {
+          <div class="fact" data-testid="job-files-kept-fact">
+            <span class="fact-label">{{ 'jobs.detail.filesKeptUntil' | transloco }}</span>
+            <span class="fact-value">{{ until | date:'mediumDate' }}</span>
+          </div>
+        }
         <div class="fact">
           <span class="fact-label">{{ 'jobs.detail.duration' | transloco }}</span>
           <span class="fact-value" [class.muted]="!durationLabel()">

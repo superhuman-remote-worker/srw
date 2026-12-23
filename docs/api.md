@@ -255,6 +255,13 @@ job's Git repository; files that were never committed are missing then.
 `workspace_restored_at` is the UTC time of that. Both are `null` for a job
 whose workspace was never brought back, or was kept as it was.
 
+`snapshot_kept_until`, on the same two, is the UTC time until which the saved
+files of a finished job are kept, so that its IDE can open them: 90 days after
+the job ended (`s3.snapshotRetentionDays`). A failed or cancelled job counts
+from its last change, and files that could only be saved later count from
+then. It is `null` for a job that is not finished, whose files are kept
+whatever their age, and for a job without saved files.
+
 `GET /api/jobs/{id}/ide`, the status of a job's Web IDE, carries
 `"git_fallback": true` when the IDE was opened from the Git repository and
 not from the job's saved files. The field is absent otherwise. A personal

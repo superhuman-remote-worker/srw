@@ -1191,6 +1191,10 @@ func (a *App) describeJob(ctx context.Context, typed string) error {
 	if workspace, ok := job["workspace_lifecycle"].(map[string]any); ok && workspace["state"] == "unsaved" {
 		fmt.Fprintf(table, "Workspace:\t%s\n", unsavedWorkspaceLine(workspace))
 	}
+	// Until when the saved files of a finished job are kept.
+	if until := text(job, "snapshot_kept_until"); until != "" {
+		fmt.Fprintf(table, "Files kept until:\t%s\n", until)
+	}
 	expert, project := text(job, "expert_display_name"), text(job, "project_id")
 	if listed := a.jobListRow(ctx, client, id); listed != nil {
 		if expert == "" {

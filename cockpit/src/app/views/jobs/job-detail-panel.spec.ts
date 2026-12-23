@@ -364,6 +364,14 @@ describe('workspace rebuilt from Git', () => {
     expect(text).toContain(`Workspace rebuilt from Git on ${time}.`);
   });
 
+  it('says until when the files of a finished job are kept', () => {
+    const fact = (root: HTMLElement) => root.querySelector('[data-testid="job-files-kept-fact"]') ?? undefined;
+    const spans = fact(renderRestored({snapshot_kept_until: '2027-03-23T10:00:00Z'}))!.querySelectorAll('span');
+    expect(Array.from(spans).map(textOf)).toEqual(['Files kept until', 'Mar 23, 2027']);
+    TestBed.resetTestingModule();
+    expect(fact(renderRestored({snapshot_kept_until: null}))).toBeUndefined();
+  });
+
   it('shows nothing for a snapshot restore', () => {
     const text = textOf(renderRestored({
       workspace_restored_from: 'snapshot',
