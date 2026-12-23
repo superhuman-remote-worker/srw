@@ -38,6 +38,10 @@ from typing import Awaitable, Callable
 from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import BaseModel, Field
 
+from orchestrator.security.access import (
+    mcp_scope_project_id,
+    require_personal_scope,
+)
 from orchestrator.security.auth import require_approved_user
 from orchestrator.services.agent_pod_entrypoint import (
     InvalidConfigNameError,
@@ -81,6 +85,7 @@ from orchestrator.services.session_runtime_admission import (
 from orchestrator.services.stateless_workspace_upgrade import (
     workspace_upgrade_targets,
 )
+from orchestrator.services.thread_mount_rows import durable_project_ids
 from shared.pinned_session_identity import (
     PinnedSessionBinding,
 )
@@ -287,6 +292,26 @@ def _require_supported_protected_prepare_override(
         _check_fragment(override.get("agent"))
 
 
+async def _require_session_in_token_project(
+    request: Request, db: Any, user: dict[str, Any], thread: dict[str, Any]
+) -> None:
+    """Refuse a token restricted to one project on a session outside it.
+
+    Inside means what session creation lets such a token make: that project
+    and no other. An older session with several projects is outside.
+    """
+    project = mcp_scope_project_id(user)
+    if project is None:
+        return
+    thread_id = str(thread["id"])
+    mounts = await db.list_thread_mounts(thread_id)
+    if durable_project_ids(thread, legacy_mounts=mounts) == [str(project)]:
+        return
+    await require_personal_scope(
+        request, db, user, resource_type="thread", resource_id=thread_id
+    )
+
+
 def _schedule_prepare_task(coro: Any) -> asyncio.Task[Any]:
     return asyncio.create_task(coro)
 
@@ -321,6 +346,7 @@ async def prepare_session(
         raise HTTPException(status_code=404, detail="thread not found")
     if str(thread.get("user_id") or "") != str(user["id"]):
         raise HTTPException(status_code=403, detail="thread access denied")
+    await _require_session_in_token_project(request, db, user, thread)
     if thread.get("execution_lane") == LANE_PINNED:
         from orchestrator.services.vm_idle_lifecycle import VMIdleLifecycleStore
 
@@ -1027,6 +1053,7 @@ async def get_connection(
         raise HTTPException(status_code=404, detail="thread not found")
     if str(thread.get("user_id") or "") != str(user["id"]):
         raise HTTPException(status_code=403, detail="thread access denied")
+    await _require_session_in_token_project(request, db, user, thread)
     _require_preparable_thread(thread)
     runtime_authority = thread_runtime_authority(thread)
     if runtime_authority is None:

@@ -2338,3 +2338,125 @@ def test_connection_returns_425_when_pod_not_session_ready(monkeypatch):
     resp = client.get(f"/api/sessions/{CONNECTION_THREAD_ID}/connection")
     assert resp.status_code == 425
     assert fake_db.get_pinned_session_binding.await_count == 1
+
+
+# --------------------------------------------------------------------------- #
+# An MCP token restricted to one project
+# --------------------------------------------------------------------------- #
+
+TOKEN_PROJECT = "66666666-6666-4666-8666-666666666666"
+OTHER_PROJECT = "77777777-7777-4777-8777-777777777777"
+TOKEN_OWNER = "88888888-8888-4888-8888-888888888888"
+
+
+class TestProjectScopedToken:
+    """Both routes behind the real ``srw_`` token resolver. ``/connection``
+    hands out a socket token that writes, so it asks what ``/prepare`` asks."""
+
+    @pytest.fixture
+    def call(self, monkeypatch):
+        from orchestrator.routers import sessions as sessions_mod
+
+        def _call(route, *, scope, project_id, mounts=()):
+            started: list[str] = []
+
+            def _start(coro):
+                coro.close()
+                started.append("prepare")
+                return MagicMock()
+
+            monkeypatch.setattr(sessions_mod, "_schedule_prepare_task", _start)
+            monkeypatch.setattr(sessions_mod, "probe_ready", AsyncMock())
+
+            store = AsyncMock()
+            store.get_auth_token_by_hash.return_value = {
+                "id": "t1",
+                "kind": "mcp",
+                "user_id": TOKEN_OWNER,
+                "scope": scope,
+            }
+            store.get_user.return_value = {"id": TOKEN_OWNER, "is_approved": True}
+            store.get_thread.return_value = {
+                **_connection_thread(user_id=TOKEN_OWNER),
+                "project_id": project_id,
+            }
+            store.list_thread_mounts.return_value = [
+                {"mount_kind": "project", "source_ref": project} for project in mounts
+            ]
+            store.get_pinned_session_binding.return_value = _connection_binding()
+
+            ports = _fake_main(store)
+
+            def _mint(**_claims):
+                started.append("token")
+                return "socket-token", 1
+
+            ports.session_tokens.mint = _mint
+            ports.session_router.ensure_route = AsyncMock(return_value="/p/t1")
+            fastapi_app = FastAPI()
+            fastapi_app.state.sessions_dependencies_factory = lambda: ports.dependencies
+            fastapi_app.include_router(sessions_mod.router)
+            method, body = ("POST", {"json": {}}) if route == "prepare" else ("GET", {})
+            response = TestClient(fastapi_app).request(
+                method,
+                f"/api/sessions/{CONNECTION_THREAD_ID}/{route}",
+                headers={"Authorization": "Bearer srw_token"},
+                **body,
+            )
+            return response, started, store
+
+        # No open idle release or pending wake: straight to the routes' own work.
+        idle = "orchestrator.services.vm_idle_lifecycle.VMIdleLifecycleStore"
+        monkeypatch.setattr(f"{idle}.get_open_for_thread", AsyncMock(return_value=None))
+        monkeypatch.setattr(
+            f"{idle}.get_pending_access_continuation", AsyncMock(return_value=None)
+        )
+        return _call
+
+    @pytest.mark.parametrize("route", ["prepare", "connection"])
+    @pytest.mark.parametrize(
+        ("project_id", "mounts"),
+        [
+            (OTHER_PROJECT, ()),
+            (None, ()),
+            (TOKEN_PROJECT, (TOKEN_PROJECT, OTHER_PROJECT)),
+        ],
+        ids=["another project", "no project", "older session with two projects"],
+    )
+    def test_a_session_outside_its_project_is_refused(
+        self, call, route, project_id, mounts
+    ):
+        response, started, store = call(
+            route,
+            scope=f"project:{TOKEN_PROJECT}",
+            project_id=project_id,
+            mounts=mounts,
+        )
+        assert response.status_code == 403, response.text
+        assert response.json()["detail"] == "Access denied by MCP token scope"
+        assert started == []
+        event = store.record_security_event.await_args.kwargs
+        assert (event["resource_type"], event["resource_id"]) == (
+            "thread",
+            CONNECTION_THREAD_ID,
+        )
+
+    @pytest.mark.parametrize(
+        ("route", "status", "work"),
+        [("prepare", 202, ["prepare"]), ("connection", 200, ["token"])],
+    )
+    @pytest.mark.parametrize(
+        ("scope", "project_id"),
+        [
+            (f"project:{TOKEN_PROJECT}", TOKEN_PROJECT),
+            ("user", OTHER_PROJECT),
+            ("user", None),
+        ],
+        ids=["its own project", "user token", "user token without a project"],
+    )
+    def test_the_token_keeps_the_sessions_it_may_reach(
+        self, call, route, status, work, scope, project_id
+    ):
+        response, started, _store = call(route, scope=scope, project_id=project_id)
+        assert response.status_code == status, response.text
+        assert started == work
