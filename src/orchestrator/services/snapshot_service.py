@@ -1867,7 +1867,8 @@ class SnapshotService:
             stderr_tail = await asyncio.wait_for(stderr_task, timeout=remaining)
 
             # Honest accept gate: tar rc==1 ("file changed as we read it") is
-            # a routine warning on a live workspace, not a failure — only
+            # a routine warning on a live workspace, not a failure, though the
+            # archive may not match the files that changed — only
             # rc>=2 (fatal tar error or any zstd failure, per the PIPESTATUS
             # discrimination above) or a totally empty stream mean the
             # archive is not trustworthy.
@@ -1939,7 +1940,8 @@ class SnapshotService:
             elif process.returncode == 1:
                 logger.warning(
                     "Snapshot capture for %s %s: tar reported files changed "
-                    "during read (rc=1) — archive is complete, accepting",
+                    "during read (rc=1), accepting the archive; a changed "
+                    "file may be stored half old, half new",
                     entity_type.rstrip("s"),
                     job_id,
                 )

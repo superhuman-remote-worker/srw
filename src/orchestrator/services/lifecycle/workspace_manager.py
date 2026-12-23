@@ -397,8 +397,8 @@ class WorkspaceInstanceManager:
             if completion_commands_enabled and completion_router is not None
             else None
         )
-        # Reachability probe cache: pod_ip -> (probed_at, ok). Single
-        # orchestrator process, so a plain dict is sufficient.
+        # Reachability probe cache: pod_ip -> (probed_at, ok). Each replica
+        # keeps its own, which is enough for an answer that lives 30 seconds.
         self._reach_cache: dict[str, tuple[float, bool]] = {}
         self._reach_ttl_s: float = 30.0
         self._clock = time.monotonic

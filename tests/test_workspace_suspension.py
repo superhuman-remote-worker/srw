@@ -3550,61 +3550,6 @@ class TestSuspendRestoreRoundTrip:
 
 
 # =============================================================================
-# Test: dispatch loop status handling (replicated logic)
-# =============================================================================
-
-
-class TestDispatchStatusHandling:
-    """Test that the dispatch loop correctly routes suspended/restoring statuses.
-
-    Replicates the logic from orchestrator/main.py dispatch loop rather than
-    importing it (same pattern as test_container_provisioner.py).
-    """
-
-    @staticmethod
-    def _should_dispatch(container_ctx: dict) -> str:
-        """Replicate the dispatch loop's container status handling.
-
-        Returns: "provision", "restore", "wait", "skip", or "dispatch".
-        """
-        status = container_ctx.get("status")
-        if not status:
-            return "provision"
-        elif status == "suspended":
-            return "restore"
-        elif status in ("restoring", "suspending", "creating"):
-            return "wait"
-        elif status != "ready":
-            return "skip"
-        else:
-            return "dispatch"
-
-    def test_no_status_provisions(self):
-        assert self._should_dispatch({}) == "provision"
-
-    def test_ready_dispatches(self):
-        assert self._should_dispatch({"status": "ready"}) == "dispatch"
-
-    def test_suspended_restores(self):
-        assert self._should_dispatch({"status": "suspended"}) == "restore"
-
-    def test_restoring_waits(self):
-        assert self._should_dispatch({"status": "restoring"}) == "wait"
-
-    def test_suspending_waits(self):
-        assert self._should_dispatch({"status": "suspending"}) == "wait"
-
-    def test_creating_waits(self):
-        assert self._should_dispatch({"status": "creating"}) == "wait"
-
-    def test_failed_skips(self):
-        assert self._should_dispatch({"status": "failed"}) == "skip"
-
-    def test_deleted_skips(self):
-        assert self._should_dispatch({"status": "deleted"}) == "skip"
-
-
-# =============================================================================
 # Test: restore(owner) — owner-keyed dispatch
 # =============================================================================
 
