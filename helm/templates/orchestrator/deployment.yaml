@@ -111,7 +111,10 @@ spec:
         {{- if and .Values.databases.audit.enabled .Values.databases.audit.internal }}
         - name: wait-for-auditdb
           image: busybox:1.36
-          command: ["sh", "-c", "until nc -z -w 2 {{ include "srw.auditPostgresHost" . }} 5432; do sleep 2; done"]
+          # The audit store is optional: without it the orchestrator starts and
+          # says so in its log. So this gate gives up after five minutes. The
+          # other gates guard what the orchestrator needs, and wait.
+          command: ["sh", "-c", "end=$(($(date +%s) + 300)); until nc -z -w 2 {{ include "srw.auditPostgresHost" . }} 5432; do if [ $(date +%s) -ge $end ]; then echo 'The audit database has not answered for 5 minutes. Starting without the audit store.'; exit 0; fi; sleep 2; done"]
         {{- end }}
         {{- if and .Values.gitea.enabled .Values.gitea.internal }}
         - name: wait-for-gitea

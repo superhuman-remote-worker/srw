@@ -613,6 +613,20 @@ engine, open the cluster's primary Pod instead
 not say what went wrong, open an issue with the log before you delete the
 record.
 
+## The log says "continuing without the audit store"
+
+**Symptom.** SRW works, but the activity of Jobs and Sessions cannot be read,
+and new work shows no cost.
+
+**Cause.** The audit database did not answer when the orchestrator started. The
+orchestrator waits five minutes for the bundled one and then starts without it,
+because SRW does not need it to work.
+
+**Fix.** Look at the database Pod: `kubectl -n srw describe pod srw-auditdb-0`.
+When it answers again, SRW reads from it within a minute. Usage and cost are
+recorded again only after a restart of the orchestrator:
+`kubectl -n srw rollout restart deploy/srw-orchestrator`.
+
 ## The log says an index "could not be built now"
 
 **Symptom.** The orchestrator starts, and its log has the warning
