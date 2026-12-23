@@ -1528,9 +1528,11 @@ def llm_outage_repeat_key(fd: dict[str, Any]) -> str | None:
     multi-hour provider outage still gets to ride the pause+backoff path — which
     is the entire point of the feature. Same exclusions as the strict function:
     ``deterministic_exempt`` (provider gateway still down) and rate-limit texts
-    (they have their own cooldown handling) never count toward the streak.
+    (they have their own cooldown handling) never count toward the streak. Nor
+    does a ``cooldown`` freeze, whose text names no rate limit: the provider said
+    when the quota window reopens, and waiting is what clears it.
     """
-    if fd.get("deterministic_exempt"):
+    if fd.get("deterministic_exempt") or fd.get("classification") == "cooldown":
         return None
     src = str(fd.get("error_summary") or fd.get("reason") or "")
     if not src:

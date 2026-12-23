@@ -539,6 +539,12 @@ CODEX_503 = (
 )
 
 
+COOLDOWN_SUMMARY = (
+    "Model 'claude-opus-5' in quota cooldown (all credentials cooling down); "
+    "resets in ~0.1h"
+)
+
+
 class TestLlmOutageRepeatKey:
     def test_5xx_gets_a_repeat_key(self):
         # The strict fingerprint deliberately skips 5xx; the repeat key must
@@ -588,6 +594,16 @@ class TestLlmOutageRepeatKey:
         assert (
             llm_outage_repeat_key(
                 {"error_summary": NGINX_404_SUMMARY, "deterministic_exempt": True}
+            )
+            is None
+        )
+
+    def test_quota_cooldown_excluded(self):
+        # The agent words a cooldown without "429" or "rate limit", so only the
+        # classification tells it apart from a repeating 5xx.
+        assert (
+            llm_outage_repeat_key(
+                {"error_summary": COOLDOWN_SUMMARY, "classification": "cooldown"}
             )
             is None
         )
@@ -666,6 +682,18 @@ class TestRepeatGiveUp:
         )
         status, err = determine_job_status(job, STOP)
         assert status == "paused"
+
+    def test_quota_cooldown_streak_never_gives_up(self):
+        # Waiting is the only thing that clears a quota window; the duration and
+        # attempt ceilings still bound it.
+        job = self._job(
+            COOLDOWN_SUMMARY,
+            repeats=LLM_OUTAGE_REPEAT_CEILING + 1,
+            extra={"classification": "cooldown", "retry_after_seconds": 360},
+        )
+        status, err = determine_job_status(job, STOP)
+        assert status == "paused"
+        assert err is None
 
     def test_message_prefers_the_initial_error(self):
         # The retry storm's LAST error is a symptom; the FIRST is the cause.
