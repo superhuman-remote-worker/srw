@@ -309,6 +309,81 @@ def _live_taken(holder: dict[str, Any]) -> HTTPException:
     )
 
 
+def _live_jobs_project(
+    owner: dict[str, Any] | None, project_id: str | None
+) -> str | None:
+    """The project a live automation's jobs run in: its own, else its owner's
+    default one, where admission puts a job request that names none."""
+    project = project_id or (owner or {}).get("default_project_id")
+    return str(project) if project else None
+
+
+async def _require_available_line(
+    db: Any, connector_id: str, *, owner: dict[str, Any] | None, project_id: str | None
+) -> None:
+    """Refuse a line the automation's jobs could not attach. Every incoming
+    session is admitted as such a job, as the automation's owner, so each one
+    would be refused with nobody there to read why."""
+    from orchestrator.services.datasource_policy import (
+        GENERIC_UNAVAILABLE_DETAIL,
+        DatasourceUnavailableError,
+        classify_datasource_selection,
+    )
+
+    unavailable = HTTPException(403, GENERIC_UNAVAILABLE_DETAIL)
+    if owner is None:
+        raise unavailable
+    owner_id = str(owner["id"])
+    try:
+        verdicts, _ = await classify_datasource_selection(
+            db,
+            owner,
+            owner_id,
+            [connector_id],
+            [project_id] if project_id else [],
+            None,
+            allow_admin_explicit_override=True,
+        )
+    except DatasourceUnavailableError as exc:
+        raise unavailable from exc
+    if not verdicts[0].denied:
+        return
+    connector = await db.get_datasource(connector_id) or {}
+    # Only the owner's own connector is named: a refusal says nothing about
+    # another user's.
+    if (
+        verdicts[0].reason != "out_of_scope"
+        or str(connector.get("created_by") or "") != owner_id
+    ):
+        raise unavailable
+    if project_id is None:
+        raise HTTPException(
+            422,
+            f"The connector {connector.get('name')!r} is available in selected "
+            "projects only, and this automation has no project.",
+        )
+    project = await db.get_project(project_id) or {}
+    raise HTTPException(
+        422,
+        f"The connector {connector.get('name')!r} is not available in the project "
+        f"{project.get('name')!r}, where this automation's jobs run. Add the "
+        "project to the connector's selected projects, or choose another line.",
+    )
+
+
+async def _require_stored_line(db: Any, row: dict[str, Any]) -> None:
+    """Enabling a live automation: its line was checked when it was saved, and
+    the connector or its projects may have changed since."""
+    owner = await db.get_user(str(row["owner_id"]))
+    project_id = str(row["project_id"]) if row.get("project_id") else None
+    await _require_available_line(
+        db,
+        str(row.get("trigger_connector_id") or ""),
+        owner=owner,
+        project_id=_live_jobs_project(owner, project_id),
+    )
+
+
 async def _live_trigger_connector(
     db: Any,
     *,
@@ -318,7 +393,8 @@ async def _live_trigger_connector(
     shape: dict[str, Any],
 ) -> str:
     """The connector id a live automation listens on: its primary alias,
-    resolved in the owner's scope, a live connector (a phone line)."""
+    resolved in the owner's scope, a live connector (a phone line) the
+    automation's jobs may attach."""
     from orchestrator.schemas.execution_selection import ExecutionSelection
     from orchestrator.services.connector_refs import resolve_execution_connectors
     from shared.connectors.builtin import spec_for_type
@@ -337,9 +413,13 @@ async def _live_trigger_connector(
     selection = ExecutionSelection(
         connectors={primary_connector: connectors[primary_connector]}
     )
+    owner = await db.get_user(owner_id)
+    project_id = _live_jobs_project(owner, project_id)
     ids = await resolve_execution_connectors(
         db, selection, owner_id=owner_id, project_id=project_id
     )
+    if ids:
+        await _require_available_line(db, ids[0], owner=owner, project_id=project_id)
     connector = await db.get_datasource(ids[0]) if ids else None
     spec = spec_for_type((connector or {}).get("type"))
     if connector is None or spec is None or not spec.live:
@@ -653,6 +733,13 @@ async def update_automation(
                 shape=shape,
             )
             fields["trigger_connector_id"] = trigger_connector_id
+    if (
+        live
+        and fields.get("enabled")
+        and not row["enabled"]
+        and "trigger_connector_id" not in fields
+    ):
+        await _require_stored_line(dependencies.store, row)
     if not live and ({"job_shape", "config_override"} & set(fields)):
         await _check_job_shape(
             dependencies.store,
@@ -1085,6 +1172,7 @@ async def resume_automation(
     await _officer_row_bar(request, dependencies.store, row, caller)
     if row.get("trigger_type") == "live":
         connector_id = str(row.get("trigger_connector_id") or "")
+        await _require_stored_line(dependencies.store, row)
         await _refuse_second_live(
             dependencies.store, connector_id, exclude_id=automation_id
         )

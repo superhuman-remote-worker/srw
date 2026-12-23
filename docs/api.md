@@ -301,7 +301,7 @@ curl -sS -X POST "https://api.example.com/api/automations" \
 | Field | Meaning |
 |---|---|
 | `name` | Required. Up to 200 characters. |
-| `trigger_type` | `cron` (default): a schedule. `manual`: no schedule; the automation runs when you call `run-now`, which is how another system starts it. `live`: it answers live sessions on a connector. A `PATCH` can switch between `cron` and `manual`. |
+| `trigger_type` | `cron` (default): a schedule. `manual`: no schedule; the automation runs when you call `run-now`, which is how another system starts it. `live`: it answers live sessions on a connector, which must be available in the automation's project; saving or enabling it is refused with `422` otherwise. A `PATCH` can switch between `cron` and `manual`. |
 | `cron_expr` | Required for a schedule, refused for `manual`. A five-field cron expression, for example `0 8 * * MON`. An invalid expression returns `400`. |
 | `timezone` | IANA time zone for the schedule. Default `UTC`. |
 | `expert` | Required. A bundled expert name such as `scholar`. |
