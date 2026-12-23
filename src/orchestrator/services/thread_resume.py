@@ -717,7 +717,9 @@ async def resume_thread(
         needs_full_provision = False
         needs_share_only = False
 
-    if needs_full_provision or needs_share_only:
+    # The folder is shared with the thread's owner, never with the caller: an
+    # admin may resume it, and a recorded share is not made again.
+    if owner is not None and (needs_full_provision or needs_share_only):
 
         async def _late_cloud_setup(
             tid: str, usr: dict, existing_handle: str | None
@@ -823,7 +825,7 @@ async def resume_thread(
                 )
 
         _setup_task = create_task(
-            _late_cloud_setup(thread_id, user, existing_session_handle)
+            _late_cloud_setup(thread_id, owner, existing_session_handle)
         )
         if needs_full_provision:
             # Only a FULL provision decides whether the agent can resolve a
