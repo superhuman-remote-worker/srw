@@ -2016,21 +2016,30 @@ def on_tactical_phase_complete(
 
     logger.info(f"[{job_id}] Tactical phase complete, transitioning to strategic")
 
+    # An approved boundary was committed, tagged and reviewed before the job
+    # stopped at it.
+    approved = state.get("approved_tactical_phase") == phase_number
+
     # Use archived count from todo_manager (set during archive_phase, before todos were cleared)
     completed_todos = todo_manager._last_archived_completed
 
     # Git operations: tag completed phase, commit
-    _complete_phase_with_git(
-        workspace=workspace,
-        phase_number=phase_number,
-        phase_type="tactical",
-        todos_archived=completed_todos,
-        job_id=job_id,
-    )
+    if not approved:
+        _complete_phase_with_git(
+            workspace=workspace,
+            phase_number=phase_number,
+            phase_type="tactical",
+            todos_archived=completed_todos,
+            job_id=job_id,
+        )
 
     # Check autonomy level for phase boundary freeze (before loading new todos)
-    if config and should_freeze_at_boundary(
-        config, is_strategic=False, phase_number=phase_number
+    if (
+        config
+        and not approved
+        and should_freeze_at_boundary(
+            config, is_strategic=False, phase_number=phase_number
+        )
     ):
         logger.info(
             f"[{job_id}] Autonomy freeze at tactical phase {phase_number} boundary"
@@ -2092,6 +2101,7 @@ def on_tactical_phase_complete(
             "is_strategic_phase": True,
             "phase_number": phase_number + 1,
             "phase_complete": False,
+            "approved_tactical_phase": None,
             "todos": todo_state["todos"],
             "staged_todos": todo_state["staged_todos"],
             "todo_next_id": todo_state["next_id"],

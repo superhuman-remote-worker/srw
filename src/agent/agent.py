@@ -2118,6 +2118,16 @@ class UniversalAgent:
                     "completion_report_payload": None,
                 }
             )
+            if (
+                freeze_type == "phase_boundary"
+                and frozen.get("phase_type") == "tactical"
+                and resume_intent_pending
+                and not resume_route_pending
+            ):
+                # A resume without feedback approves the boundary the job
+                # stopped at. A strategic one needs no mark: its staged todos
+                # are applied by restore_todo_state.
+                updates["approved_tactical_phase"] = frozen.get("phase_number")
 
         if graph_input is not None:
             graph_input.update(updates)

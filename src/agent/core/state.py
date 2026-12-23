@@ -293,6 +293,12 @@ class UniversalAgentState(TypedDict):
     # Flows through the graph state → report_completion() → orchestrator.
     freeze_data: Optional[Dict[str, Any]]
 
+    # Number of the tactical phase whose boundary a person approved. Set with
+    # the resume that carries the approval, read by handle_transition so that
+    # it goes on instead of freezing for the same review again, cleared by the
+    # transition.
+    approved_tactical_phase: Optional[int]
+
     # Resume from feedback
     # Set via aupdate_state when resuming a frozen job with --feedback
     # Consumed by restore_from_feedback node, then cleared
@@ -401,6 +407,7 @@ def create_initial_state(
         todo_next_id=1,
         # Freeze/completion data
         freeze_data=None,
+        approved_tactical_phase=None,
         # Resume from feedback
         resume_feedback=None,
         resume_reason=None,

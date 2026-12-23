@@ -4916,15 +4916,21 @@ def create_restore_todo_state_node(
         # instead of re-entering strategic planning.
         if todo_manager.has_staged_todos() and not todo_manager.list_all():
             todo_manager.apply_staged_todos()
+            # The same transition on_strategic_phase_complete makes. Without
+            # the increment the next strategic phase counts as the job's
+            # first, and ``partial`` stops it for a second review.
+            phase_number = state.get("phase_number", 0) + 1
             todo_manager.is_strategic_phase = False
+            todo_manager.phase_number = phase_number
             logger.info(
                 f"[{job_id}] Applied staged todos on resume "
-                f"— continuing to tactical phase"
+                f"— continuing to tactical phase {phase_number}"
             )
 
             todo_state = todo_manager.export_state()
             updates: Dict[str, Any] = {
                 "is_strategic_phase": False,
+                "phase_number": phase_number,
                 "should_stop": False,
                 "goal_achieved": False,
                 "todos": todo_state["todos"],
@@ -4944,6 +4950,22 @@ def create_restore_todo_state_node(
         return updates
 
     return restore_todo_state
+
+
+def route_after_restore(
+    state: UniversalAgentState,
+) -> Literal["execute", "handle_transition"]:
+    """Finish the transition of an approved tactical phase, else execute.
+
+    The approved phase has no todos left, so there is nothing to execute.
+    """
+    if (
+        not state.get("is_strategic_phase", True)
+        and state.get("approved_tactical_phase") == state.get("phase_number", 0)
+        and not state.get("todos")
+    ):
+        return "handle_transition"
+    return "execute"
 
 
 def _todo_list_restatement_update(
@@ -6647,8 +6669,16 @@ def build_phase_alternation_graph(
     workflow.add_edge("init_workspace", "init_strategic_todos")
     workflow.add_edge("init_strategic_todos", "execute")
 
-    # Wire resume path: restore_todo_state -> execute
-    workflow.add_edge("restore_todo_state", "execute")
+    # Wire resume path: restore_todo_state -> execute, or straight to the
+    # transition a person approved
+    workflow.add_conditional_edges(
+        "restore_todo_state",
+        route_after_restore,
+        {
+            "execute": "execute",
+            "handle_transition": "handle_transition",
+        },
+    )
 
     # Wire feedback resume path: restore_from_feedback -> execute
     workflow.add_edge("restore_from_feedback", "execute")
