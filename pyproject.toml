@@ -36,8 +36,6 @@ orchestrator = [
   "database/migrations/*/*.sql",
   "database/queries/*.sql",
   "database/queries/**/*.sql",
-  "config/*.yaml",
-  "config/prompts/*.md",
 ]
 mcp_server = ["templates/*.html"]
 voice_gateway = ["config.example.yaml", "requirements.txt", "asterisk/addon.example.yaml"]

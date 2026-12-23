@@ -271,7 +271,7 @@ def test_related_external_uses_indexed_links_and_qualified_handles():
     context.knowledge_store.walk_related_notes.assert_awaited_once_with(
         kb_id=docs.kb_id, note_id="shared-note", max_hops=3, limit=20
     )
-    context.knowledge_graph.get_related.assert_not_called()
+    assert context.knowledge_graph.mock_calls == []
 
 
 def test_external_marker_discloses_partial_convergence_not_false_snapshot():
