@@ -135,7 +135,7 @@ def parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--gate-id", default="")
     p.add_argument(
-        "--model", default="deepseek-flash", help="a cheap enabled chat model"
+        "--model", default="DeepSeek-V4.1-Flash", help="a cheap enabled chat model"
     )
     p.add_argument(
         "--turn-timeout", type=int, default=300, help="seconds one turn may take"

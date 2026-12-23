@@ -105,7 +105,9 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--confirm", default="", help=f"must be {LOCAL_CONFIRMATION}")
     p.add_argument("--server", default="https://api.localhost")
     p.add_argument("--binary", default="", help="a built srw; built from cli/ if empty")
-    p.add_argument("--model", default="deepseek-flash", help="a cheap enabled model")
+    p.add_argument(
+        "--model", default="DeepSeek-V4.1-Flash", help="a cheap enabled model"
+    )
     p.add_argument("--user", default="kbsmoke-owner@example.invalid")
     p.add_argument("--admin", default="admin@localhost")
     p.add_argument("--gate-id", default="")
