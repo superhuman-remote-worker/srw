@@ -1519,6 +1519,8 @@ class TestReadWorkspacePod:
                 runtime_incarnation=self.RUNTIME,
                 phase=phase,
                 terminating=deleted is not None,
+                # Finished, and no node ever had it: nothing of it runs.
+                stopped=phase == "Failed",
             )
         )
         provisioner._core_api.read_namespaced_pod.assert_called_once_with(

@@ -602,7 +602,7 @@ async def test_an_end_without_a_snapshot_does_not_keep_another_waiting(monkeypat
             stopped.set()
 
     monkeypatch.setattr(detector, "_offline_retirement_backoff", {})
-    monkeypatch.setattr(detector, "retry_stateless_end_settlement", finish)
+    monkeypatch.setattr(detector, "_finish_stateless_end", finish)
     task = asyncio.create_task(
         detector.stale_agent_detector(
             shutdown, dependencies=_detector_dependencies(store)

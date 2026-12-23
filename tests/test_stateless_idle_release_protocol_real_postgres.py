@@ -1122,19 +1122,28 @@ async def test_delete_takes_over_a_soft_end_that_waits_for_an_upload(
     assert case.cluster.objects == {}
 
 
+def with_a_shell_that_does_not_answer(monkeypatch, *, times):
+    """The shell stage fails ``times`` times, then it works again: an End
+    stops between its stages."""
+    stage = protocol.retire_stateless_session_shell
+    left = [None] * times
+
+    async def shell(*args, **kwargs):
+        if left:
+            left.pop()
+            raise protocol.ShellRetirementUnavailable("the Pod does not answer")
+        return await stage(*args, **kwargs)
+
+    monkeypatch.setattr(protocol, "retire_stateless_session_shell", shell)
+
+
 @pytest.mark.asyncio
 async def test_delete_on_a_soft_end_past_its_residents_is_still_refused(
     database, actor, monkeypatch
 ):
     case = await idle_session(database, actor, monkeypatch)
-    shell = protocol.retire_stateless_session_shell
-
-    async def unavailable(*args, **kwargs):
-        raise protocol.ShellRetirementUnavailable("the Pod does not answer")
-
-    monkeypatch.setattr(protocol, "retire_stateless_session_shell", unavailable)
+    with_a_shell_that_does_not_answer(monkeypatch, times=1)
     await end_refused(database, case)
-    monkeypatch.setattr(protocol, "retire_stateless_session_shell", shell)
     assert (await marker(database, case))["residents_retired"] is True
     before = await rows(database, case)
     with_deletable_snapshots(case)

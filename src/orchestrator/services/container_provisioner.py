@@ -416,11 +416,16 @@ _WORKSPACE_CLEANUP_RETRYABLE = WorkspaceCleanupOutcome("retryable")
 
 @dataclass(frozen=True)
 class WorkspacePodObservation:
-    """One read of a workspace owner's Pod by name; grants no authority."""
+    """One read of a workspace owner's Pod by name; grants no authority.
+
+    ``stopped``: the cluster reports the Pod as finished and none of its
+    containers runs. Its emptyDir is gone then, the object may still be there.
+    """
 
     runtime_incarnation: str
     phase: str | None
     terminating: bool
+    stopped: bool = False
 
 
 @dataclass(frozen=True)
@@ -1236,6 +1241,8 @@ class ContainerProvisioner:
         self._workspace_cleanup_reconciliation_enabled: bool = _env_flag(
             "WORKSPACE_CLEANUP_RECONCILIATION_ENABLED", False
         )
+        # Where the clean-up's next look at the held Session Ends starts.
+        self._held_session_end_page: int = 0
         # rclone-backed cloud workspaces are the default container path. They
         # need FUSE inside the workspace pod because the agent shell runs there.
         self._fuse_enabled: bool = _env_flag("WORKSPACE_FUSE_ENABLED", True)
@@ -10048,8 +10055,8 @@ class ContainerProvisioner:
         ``respect_job_end_hold`` is the background clean-up's: it leaves a
         finished job's intent to the request that ended the job while that
         request holds it for its snapshot read, and an ending Session's to
-        its End until that has its snapshot. The request itself, and every
-        other explicit owner, reconciles without it.
+        its End until that has its snapshot or the Pod has stopped. The
+        request itself, and every other explicit owner, reconciles without it.
         """
 
         if self._db is None or not self._k8s_available:
@@ -10076,7 +10083,8 @@ class ContainerProvisioner:
 
         Read under the mutation guard, so a clean-up that listed the intent
         before the End took its hold still leaves it. An answer that cannot be
-        read leaves the intent for a later pass.
+        read leaves the intent for a later pass. A Session's hold ends with
+        its Pod: a stopped one has nothing left to save.
         """
 
         is_held = getattr(
@@ -10107,6 +10115,19 @@ class ContainerProvisioner:
                 exc_info=True,
             )
             return True
+        if (
+            held is True
+            and owner.kind == "session"
+            and await self._workspace_pod_has_stopped(owner, runtime)
+        ):
+            logger.info(
+                "Workspace cleanup of session %s (runtime %s, generation %s) goes "
+                "on before its End: its Pod has stopped",
+                owner.id,
+                runtime,
+                generation,
+            )
+            return False
         if held is True:
             logger.info(
                 "Workspace cleanup of %s %s (runtime %s, generation %s) is left "
@@ -10733,7 +10754,10 @@ class ContainerProvisioner:
         )
         if not callable(list_pending):
             return {"settled": 0, "superseded": 0, "retryable": 0}
-        rows = await list_pending(self._db, limit=limit)
+        rows = [
+            *await list_pending(self._db, limit=limit),
+            *await self._held_session_ends_whose_pod_has_stopped(limit=limit),
+        ]
         counts = {"settled": 0, "superseded": 0, "retryable": 0}
         for intent in rows:
             # A durable generation owns cleanup independently of the current
@@ -10773,6 +10797,32 @@ class ContainerProvisioner:
                 continue
             counts[outcome.state] += 1
         return counts
+
+    async def _held_session_ends_whose_pod_has_stopped(
+        self, *, limit: int
+    ) -> list[dict[str, Any]]:
+        """The next page of the intents that ending Sessions hold, without
+        those whose Pod still has the home folder or cannot be read."""
+
+        list_held = getattr(
+            type(self._db), "list_session_end_held_workspace_cleanup_intents", None
+        )
+        if not callable(list_held):
+            return []
+        held = await list_held(
+            self._db, limit=limit, after_generation=self._held_session_end_page
+        )
+        self._held_session_end_page = (
+            int(held[-1]["intent_generation"]) if len(held) == limit else 0
+        )
+        return [
+            intent
+            for intent in held
+            if await self._workspace_pod_has_stopped(
+                WorkspaceOwner.session(str(intent["owner_id"])),
+                intent["runtime_incarnation"],
+            )
+        ]
 
     async def _reconcile_stale_or_orphan_workspace_finalizers(
         self,
@@ -14592,10 +14642,32 @@ class ContainerProvisioner:
                 return None
             raise
         metadata = getattr(pod, "metadata", None)
+        phase = getattr(getattr(pod, "status", None), "phase", None)
         return WorkspacePodObservation(
             runtime_incarnation=str(getattr(metadata, "uid", "") or ""),
-            phase=getattr(getattr(pod, "status", None), "phase", None),
+            phase=phase,
             terminating=getattr(metadata, "deletion_timestamp", None) is not None,
+            stopped=(
+                phase in ("Failed", "Succeeded") and _pod_has_exact_process_zero(pod)
+            ),
+        )
+
+    async def _workspace_pod_has_stopped(
+        self, owner: "WorkspaceOwner", runtime_incarnation: Any
+    ) -> bool:
+        """Whether the cluster reports the Pod of exactly this runtime as
+        stopped. No answer, no Pod or another Pod is not such a report."""
+        try:
+            pod = await self.read_workspace_pod(owner)
+        except Exception:
+            logger.info(
+                "Workspace Pod of %s %s could not be read", owner.kind, owner.id
+            )
+            return False
+        return (
+            pod is not None
+            and pod.stopped
+            and pod.runtime_incarnation == str(runtime_incarnation)
         )
 
     async def wait_for_workspace_code_server(

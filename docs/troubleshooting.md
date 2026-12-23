@@ -678,7 +678,7 @@ page is open is released after the page is closed.
 ## The workspace pod of an ended session stays
 
 **Symptom.** A session was ended, but its workspace pod is still there. End
-and Resume of the session answer 503, and the orchestrator warns
+answers 503, Resume answers 409, and the orchestrator warns
 `The End of thread … still has no snapshot of its home folder`.
 
 **Cause.** The session has no volume (`workspace.pvcEnabled: false`), so End
@@ -690,13 +690,27 @@ once an hour; the warning names the next attempt.
 **Fix.** Read the warnings just before that line. Check that the snapshot
 store answers from the orchestrator and that its key may write. If the home
 folder is larger than `s3.snapshotMaxSizeGb`, raise that value. Then end the
-session again, or wait for the next attempt. If nobody needs the files, delete
-the session: that needs no snapshot.
+session again, or wait for the next attempt.
 
-If the pod is already gone and End still answers `Required emptyDir snapshot
-was not durably captured`, the files are lost: in v0.6.1 and earlier the
-clean-up could remove the pod before the snapshot was taken. Such a session
-can only be deleted.
+An End has 300 seconds to read and store the home folder
+(`STATELESS_TERMINAL_SNAPSHOT_TIMEOUT_S` and
+`STATELESS_TERMINAL_RELEASE_TIMEOUT_S`, environment variables of the
+orchestrator). A home folder that needs longer gets through on its own: each
+attempt of the orchestrator has twice the time of the one before, up to an
+hour. While such an attempt runs, End and Delete of the session answer 503 and
+can be sent again after it.
+
+If nobody needs the files, delete the session: that needs no snapshot. Delete
+removes the pod first and then the session's old snapshots. While the store is
+down it therefore answers 503 although the pod is gone; the orchestrator
+finishes it when the store answers again.
+
+A pod that has stopped (an eviction, a node drain) has lost its home folder at
+once, so it is not kept. If the pod is gone or has stopped and there is no
+snapshot, the files are lost: End and Resume answer `Required emptyDir snapshot
+was not durably captured`, and the orchestrator warns once `The files of thread
+… are lost`. In v0.6.1 and earlier the clean-up itself could remove the pod
+before the snapshot was taken. Such a session can only be deleted.
 
 ## A Job shows "Workspace start needs attention"
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextvars
 import hashlib
 import io
 import logging
@@ -21,6 +22,7 @@ from orchestrator.services.snapshot_service import (
     CAPTURE_STOPPED_ERROR,
     CHECKOUT_TOKEN_STRIP_FAILED_STATUS,
     CREDENTIAL_EXCLUDE_PATTERNS,
+    SNAPSHOT_LIMIT_FACTOR,
     SnapshotService,
     _may_record_failure,
     _read_stream_tail,
@@ -1066,6 +1068,56 @@ async def test_strict_capture_timeout_kills_and_reaps_child(monkeypatch) -> None
     process.terminate.assert_called_once_with()
     process.kill.assert_not_called()
     assert process.wait.await_count >= 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("factor", "captured"), ((1.0, False), (20.0, True)))
+async def test_a_background_end_may_read_for_longer(
+    monkeypatch, factor, captured
+) -> None:
+    chunks = [b"complete-archive", b""]
+
+    async def slow_read(_size):
+        await asyncio.sleep(0.2)
+        return chunks.pop(0)
+
+    service = SnapshotService()
+    service._available = True
+    service._db = _SnapshotRecord()
+    service.upload_snapshot = AsyncMock(return_value=True)
+    capture = _capture_process(stdout=[], returncode=0)
+    capture.stdout.read = AsyncMock(side_effect=slow_read)
+    verify = _capture_process(stdout=[], returncode=0)
+    scan, fingerprint = _host_key_scan_process()
+    monkeypatch.setenv("STATELESS_TERMINAL_SNAPSHOT_TIMEOUT_S", "0.1")
+    # The attempt sets it in its own task, whose context ends with it.
+    raised = contextvars.copy_context()
+    raised.run(SNAPSHOT_LIMIT_FACTOR.set, factor)
+
+    with (
+        patch.object(
+            SnapshotService, "_collect_environment_info", AsyncMock(return_value={})
+        ),
+        patch(
+            "orchestrator.services.snapshot_service.asyncio.create_subprocess_exec",
+            new=AsyncMock(side_effect=[scan, capture, verify]),
+        ),
+    ):
+        attempt = asyncio.get_running_loop().create_task(
+            service.capture_vm_snapshot(
+                job_id="terminal-thread",
+                ssh_host="10.0.0.5",
+                ssh_port=30022,
+                source_type="pod",
+                entity_type="threads",
+                expected_host_key_fingerprint=fingerprint,
+                strict_terminal=True,
+            ),
+            context=raised,
+        )
+        assert await attempt is captured
+
+    assert service.upload_snapshot.await_count == int(captured)
 
 
 @pytest.mark.asyncio
