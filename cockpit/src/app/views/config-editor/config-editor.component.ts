@@ -35,7 +35,7 @@ interface SchemaNode {
 
 const SKIP_KEYS = new Set([
   '$schema', 'agent_id', 'display_name', 'description', 'icon', 'color', 'tags',
-  'tools', 'instruction_files', 'connections',
+  'tools', 'instruction_files', 'connections', 'skills',
 ]);
 
 function humanize(key: string): string {
