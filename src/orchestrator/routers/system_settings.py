@@ -170,6 +170,40 @@ async def put_image_generation_settings(
     )
 
 
+@router.get("/api/admin/system-settings/snapshot_retention")
+async def get_snapshot_retention_settings(
+    request: Request,
+    *,
+    dependencies: SystemSettingsDependencies = Depends(
+        get_system_settings_dependencies
+    ),
+) -> dict[str, Any]:
+    """Return for how many days the saved workspace of an ended Job
+    (``ended_job_days``, default: the chart value) and of an ended Session
+    (``ended_session_days``, default 0) is kept. 0 = for ever. Admin-only."""
+    await dependencies.require_admin(request)
+    return await system_settings.get_snapshot_retention_settings(
+        dependencies=dependencies.operations
+    )
+
+
+@router.put("/api/admin/system-settings/snapshot_retention")
+async def put_snapshot_retention_settings(
+    body: dict[str, Any],
+    request: Request,
+    *,
+    dependencies: SystemSettingsDependencies = Depends(
+        get_system_settings_dependencies
+    ),
+) -> dict[str, Any]:
+    """Change how long saved workspaces are kept. Admin-only. A field left out
+    keeps its value, or keeps following its default."""
+    admin = await dependencies.require_admin(request)
+    return await system_settings.put_snapshot_retention_settings(
+        body=body, admin=admin, dependencies=dependencies.operations
+    )
+
+
 @router.get("/api/internal/image-generation/proxy-quota")
 async def get_proxy_image_quota(
     request: Request,
