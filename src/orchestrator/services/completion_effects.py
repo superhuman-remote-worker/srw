@@ -796,30 +796,17 @@ async def run_completion_workspace_teardown(
                     intent={"purge_workspace": True},
                 )
                 replayed = completed_cleanup_outcome(cleanup)
-                if replayed is not None and replayed.startswith(
-                    "superseded_before_issue:"
-                ):
-                    from orchestrator.services.vm_legacy_completion_cleanup import (
-                        superseded_legacy_completion_matches,
-                    )
-
-                    current_job = await postgres_db.get_job(job_id)
-                    if (
-                        effect_runner is not None
-                        or not superseded_legacy_completion_matches(
-                            cleanup,
-                            job_id=job_id,
-                            vm=_get_vm_context(current_job),
-                        )
-                    ):
-                        raise RuntimeError("legacy VM cleanup supersession changed")
-                    # Logical supersession never proves physical completion.
-                    # The ordinary exact parent still owns archive/stop/release.
+                # A command's admission, and the one a cancelled job's replay
+                # selected, belong to one end of the job. Without a command
+                # there is one admission per job: closed by an earlier end, it
+                # says nothing about the workspace the job has now. The archive
+                # releases what it finds there, and nothing the second time.
+                one_end = (
+                    effect_runner is not None or cancelled_container_replay is not None
+                )
+                if replayed in (None, KEPT) or not one_end:
                     cleanup_actions = await _archive_and_cleanup_workspace(job_id)
-                elif replayed is None or replayed == KEPT:
-                    # "kept" released nothing: the job may have been resumed
-                    # since, and this is the end of its next workspace.
-                    cleanup_actions = await _archive_and_cleanup_workspace(job_id)
+                if replayed is None:
                     await _complete_destructive_cleanup(
                         cleanup, _disposition(cleanup_actions)
                     )

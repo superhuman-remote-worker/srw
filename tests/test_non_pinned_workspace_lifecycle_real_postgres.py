@@ -2036,11 +2036,20 @@ async def test_activity_still_updates_an_authoritative_workspace(db):
 
 
 async def _create_settled_authoritative_runtime(
-    db: PostgresDB, *, owner_kind: str, scope: str, settle: bool = True
+    db: PostgresDB,
+    *,
+    owner_kind: str,
+    scope: str,
+    settle: bool = True,
+    owner_id: UUID | None = None,
 ) -> tuple[UUID, str, dict, dict]:
-    owner_id = uuid4()
+    """``owner_id``: the next runtime of an owner that is there already."""
+    known = owner_id is not None
+    owner_id = owner_id or uuid4()
     runtime_uid = str(uuid4())
-    if owner_kind == "job":
+    if known:
+        pass
+    elif owner_kind == "job":
         async with db.acquire() as conn:
             await conn.execute(
                 "INSERT INTO jobs (id, description, status) "

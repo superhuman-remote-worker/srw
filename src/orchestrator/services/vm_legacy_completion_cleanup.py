@@ -256,38 +256,3 @@ async def supersede_unissued_legacy_completion(recovery_store, *, owner_id, iden
         # prepare_vm_cleanup_resource above rechecks identity and current policy,
         # charges teardown and rejects all access/recovery/retained authority.
         return permit
-
-
-def superseded_legacy_completion_matches(permit, *, job_id, vm):
-    """Recognize the exact nonphysical audit link, never a stop outcome."""
-    from types import SimpleNamespace
-    from orchestrator.services.completion_teardown_replay import (
-        legacy_completion_cleanup_identity,
-    )
-    from orchestrator.services.vm_workspace_recovery_store import (
-        vm_cleanup_request_identity,
-    )
-
-    try:
-        owner = UUID(str(job_id))
-        old_request, old_digest = legacy_completion_cleanup_identity(owner)
-        proof = permit.parent_cleanup
-        if not isinstance(proof, dict) or (
-            proof.get("request_id") != str(old_request)
-            or proof.get("intent_digest") != old_digest
-        ):
-            return False
-        _, _, request, _, _ = vm_cleanup_request_identity(
-            owner_kind="job",
-            owner_id=owner,
-            source="job_terminal_vm_release",
-            purge_disk=True,
-            identity=SimpleNamespace(
-                provision_generation=vm["provision_generation"],
-                vm_uid=vm["vm_uid"],
-                rootdisk_pvc_uid=vm["rootdisk_pvc_uid"],
-            ),
-        )
-        return permit.completed_outcome == "superseded_before_issue:" + str(request)
-    except (AttributeError, KeyError, TypeError, ValueError):
-        return False
