@@ -223,6 +223,7 @@ describe('JobReviewComponent delivery section', () => {
   let memberships: {id: string; name?: string; user_role?: 'viewer' | 'editor' | 'owner'}[] = [];
   // What the job handed in; null is the server's 404.
   let handedIn: JobResult | null = null;
+  let heldBy: string | null = null;
   let frozen: Record<string, unknown> = {summary: 'Theme delivered'};
 
   beforeAll(async () => {
@@ -268,6 +269,7 @@ describe('JobReviewComponent delivery section', () => {
         thread_id: 'thread-review',
         status: 'created',
       })),
+      getJobProgress: vi.fn().mockReturnValue(of({held_by: heldBy})),
       getJobDatasources: vi
         .fn()
         .mockReturnValue(
@@ -869,6 +871,19 @@ describe('JobReviewComponent delivery section', () => {
 
     expect(root.querySelector('[data-testid="review-approve"]')).toBeNull();
     expect(root.querySelector('[data-testid="review-restart"]')).not.toBeNull();
+  });
+
+  it('lets a held job go on, and leaves a queued one to the dispatcher', async () => {
+    heldBy = 'operator';
+    let root = await render(undefined, OPEN_STATUS, undefined, {status: 'paused'});
+    expect(root.querySelector('[data-testid="review-restart"]')).not.toBeNull();
+    expect(root.querySelector('.byline app-badge')!.textContent).not.toContain('jobResult.queued');
+
+    TestBed.resetTestingModule();
+    heldBy = null;
+    root = await render(undefined, OPEN_STATUS, undefined, {status: 'paused'});
+    expect(root.querySelector('[data-testid="review-restart"]')).toBeNull();
+    expect(root.querySelector('.byline app-badge')!.textContent).toContain('Waiting for an agent');
   });
 
   it('offers no way on for a job that cannot be resumed', async () => {

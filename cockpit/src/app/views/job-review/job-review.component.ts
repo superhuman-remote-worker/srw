@@ -70,6 +70,8 @@ import {
 
 /** The server looks at the job's repository; the decision does not wait longer for it. */
 const RESULT_TIMEOUT_MS = 15_000;
+/** How often an open page asks whether a running job has moved on. */
+const FOLLOW_MS = 8_000;
 
 function scrollBehavior(): ScrollBehavior {
   return window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
@@ -275,9 +277,11 @@ export function selectDeliveryRepository(
                 @if (projectName(); as name) {
                   {{ ' ' }}<span>{{ 'jobResult.byline.project' | transloco: {name: name} }}</span>
                 }
-                @if (phase() !== 'waiting') {
+                @if (phase() !== 'waiting' && !holdUnknown()) {
                   <app-badge [tone]="jobStatusTone(effectiveJobStatus(job()!))" size="sm">
-                    @if (jobStatusLabelKey(effectiveJobStatus(job()!)); as statusKey) {
+                    @if (queued()) {
+                      {{ 'jobResult.queued' | transloco }}
+                    } @else if (jobStatusLabelKey(effectiveJobStatus(job()!)); as statusKey) {
                       {{ statusKey | transloco }}
                     } @else {
                       {{ effectiveJobStatus(job()!) }}
@@ -955,8 +959,16 @@ export class JobReviewComponent {
   readonly title = computed(() => jobHeading(this.job()) || this.job()?.id.slice(0, 8) || '');
   readonly reason = computed(() => statedReason(this.job()));
   readonly failed = computed(() => this.job()?.status === 'failed');
+  /**
+   * A job sent back to its agent is `paused` until an agent is free. Only a
+   * held one waits for a person. Null: not known yet.
+   */
+  private readonly held = signal<boolean | null>(null);
+  private readonly paused = computed(() => !!this.job() && effectiveJobStatus(this.job()) === 'paused');
+  readonly holdUnknown = computed(() => this.paused() && this.held() === null);
+  readonly queued = computed(() => this.paused() && this.held() === false);
   /** A job that stopped can go on, by the rules of the jobs list. */
-  readonly restartable = computed(() => canResumeFromJobsList(this.job()));
+  readonly restartable = computed(() => canResumeFromJobsList(this.job()) && !this.queued() && !this.holdUnknown());
   readonly takesFeedback = computed(() => canResumeJob(this.job()));
   readonly task = computed(() => taskText(this.job()?.description, this.title()));
   readonly expert = computed(() => this.job()?.expert_display_name?.trim() || null);
@@ -1065,8 +1077,10 @@ export class JobReviewComponent {
     effect(() => {
       if (this.offersNext()) this.focusSoon('[data-testid="review-next"] button', '.dock');
     });
+    const following = setInterval(() => this.follow(), FOLLOW_MS);
     this.destroyRef.onDestroy(() => {
       if (this.idePollingInterval) clearInterval(this.idePollingInterval);
+      clearInterval(following);
     });
     this.api.getProjects().subscribe((projects) => {
       this.projectRoles.set(projectRoles(projects));
@@ -1087,6 +1101,7 @@ export class JobReviewComponent {
     this.confirmingApprove.set(false);
     this.contents.reset(jobId);
     this.job.set(null);
+    this.held.set(null);
     this.result.set(null);
     this.resultLoaded.set(false);
     this.resultFailed.set(false);
@@ -1122,6 +1137,20 @@ export class JobReviewComponent {
     this.loadJob();
   }
 
+  /** An open page keeps up with a job that runs, up to the next result. */
+  private follow(): void {
+    const job = this.job();
+    if (!job || !this.underway() || document.hidden) return;
+    this.api.getJob(job.id).subscribe((now) => {
+      if (!now || this.job() !== job || now.status === job.status) return;
+      if (resultPhase(now.status) !== this.phase()) {
+        this.resultMessage.set(null);
+        this.decided.emit(job.id);
+      }
+      this.loadJob();
+    });
+  }
+
   /** Someone asked for the latest state: what was just done is old news. */
   refresh(): void {
     this.resultMessage.set(null);
@@ -1151,6 +1180,9 @@ export class JobReviewComponent {
       this.job.set(job);
       if (!job) return;
 
+      if (job.status === 'paused') this.loadHold(jobId);
+      else this.held.set(null);
+
       this.loadRepositoryDatasources(jobId);
       if (this.pullRequest()) this.loadPullRequestStatus(jobId);
       this.loadResult();
@@ -1160,6 +1192,14 @@ export class JobReviewComponent {
         this.frozenData.set(null);
         this.frozenLoaded.set(false);
       }
+    });
+  }
+
+  /** An answer that does not come leaves the job as paused, which offers more. */
+  private loadHold(jobId: string): void {
+    const read = this.reading;
+    this.api.getJobProgress(jobId).subscribe((progress) => {
+      if (read === this.reading) this.held.set(!progress || !!progress.held_by);
     });
   }
 

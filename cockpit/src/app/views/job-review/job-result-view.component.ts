@@ -20,8 +20,8 @@ const PDF_VIEW = '#toolbar=0&navpanes=0&view=FitH';
 /**
  * Shows one item of a job's result by its own means: a picture, a rendered
  * document, a player, or a sentence saying why there is nothing to show.
- * HTML an agent wrote keeps its own styles and is shown in the Canvas's
- * opaque frame with scripts off: no origin, no network, nothing runs.
+ * HTML an agent wrote runs as the page it is, scripts included, in the Canvas's
+ * opaque frame: no origin, no network, no way to reach the Cockpit.
  */
 @Component({
   selector: 'app-job-result-view',
@@ -82,7 +82,9 @@ const PDF_VIEW = '#toolbar=0&navpanes=0&view=FitH';
             }
             @case ('html') {
               @if (pageDocument(); as page) {
-                <iframe class="fill frame" sandbox referrerpolicy="no-referrer" [style.color-scheme]="colorScheme()" [title]="item().name" [srcdoc]="page"></iframe>
+                <iframe class="fill frame" sandbox="allow-scripts" referrerpolicy="no-referrer"
+                        allow="camera 'none'; microphone 'none'; geolocation 'none'; clipboard-read 'none'; clipboard-write 'none'"
+                        [style.color-scheme]="colorScheme()" [title]="item().name" [srcdoc]="page"></iframe>
               } @else {
                 <app-canvas-text-renderer class="fill" [content]="text()" />
               }
@@ -197,11 +199,11 @@ export class JobResultViewComponent {
   readonly frameUrl = computed<SafeResourceUrl>(() =>
     this.sanitizer.bypassSecurityTrustResourceUrl(`${this.url()}${PDF_VIEW}`),
   );
-  /** The agent's page with its own styles, two opaque frames deep. */
+  /** The agent's page with its own styles and scripts, two opaque frames deep. */
   readonly pageDocument = computed<SafeHtml | null>(() => {
     const page = renderCanvasInteractiveHtml(this.text());
     if (page.errorCode) return null;
-    const frame = buildCanvasFrameWrapper(page.html, this.item().name, false);
+    const frame = buildCanvasFrameWrapper(page.html, this.item().name, true);
     return frame.errorCode ? null : this.sanitizer.bypassSecurityTrustHtml(frame.html);
   });
   readonly colorScheme = canvasFrameColorScheme();

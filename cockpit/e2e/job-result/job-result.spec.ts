@@ -23,13 +23,16 @@ test('shows a document, a test report and a page by their own means', async ({pa
 
   await page.locator('[data-item=dl_page]').click();
   const outer = page.locator('.viewer iframe');
-  await expect(outer).toHaveAttribute('sandbox', '');
+  await expect(outer).toHaveAttribute('sandbox', 'allow-scripts');
   const inner = outer.contentFrame().locator('iframe');
-  await expect(inner).toHaveAttribute('sandbox', '');
+  await expect(inner).toHaveAttribute('sandbox', 'allow-scripts');
   const heading = inner.contentFrame().locator('h1');
   await expect(heading).toHaveText('Come back whenever the tide does.');
   // The agent's own styles survive: this is the page, not its text.
   expect(await heading.evaluate((h) => getComputedStyle(h).fontWeight)).toBe('700');
+  // Its scripts run, as nobody, and reach nothing.
+  await expect(inner.contentFrame().locator('html')).toHaveAttribute('data-ran', 'null');
+  expect(await heading.evaluate(() => fetch('http://127.0.0.1:4176/api/jobs').then(() => 'reached', () => 'blocked'))).toBe('blocked');
 });
 
 test('says why a deliverable cannot be shown', async ({page}) => {
@@ -174,6 +177,23 @@ test('a second round shows its own files, not the ones kept from the first', asy
   await expect(page.locator('.message')).toHaveCount(0);
   await page.locator('[data-item=dl_report]').click();
   await expect(page.locator('.viewer .page')).not.toContainText('phone number');
+});
+
+test('an open page keeps up with the job it sent back', async ({page}) => {
+  await openResult(page, JOB.report);
+  await page.getByTestId('review-request-changes').getByRole('button').click();
+  await page.locator('.feedback textarea').fill('Shorter, please.');
+  await page.locator('.feedback').getByRole('button', {name: 'Send to the agent'}).click();
+  // Queued is not paused: nobody has to press anything.
+  const badge = page.locator('.byline app-badge');
+  await expect(badge).toHaveText('Waiting for an agent');
+  await expect(page.getByTestId('review-restart')).toHaveCount(0);
+  await expect(badge).toHaveText('Processing', {timeout: 14_000});
+
+  await page.request.post('/__e2e/next-round', {data: {job: JOB.report, files: {dl_report: 'notes.md'}}});
+  await expect(page.getByTestId('review-approve')).toBeVisible({timeout: 14_000});
+  await expect(page.locator('.message')).toHaveCount(0);
+  await expect(page.locator('.sent')).toHaveCount(0);
 });
 
 test('a decision answered late stays off the job opened meanwhile', async ({page}) => {

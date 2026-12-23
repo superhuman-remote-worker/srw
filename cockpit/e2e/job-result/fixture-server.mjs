@@ -236,8 +236,12 @@ async function answerJob(req, res, method, entry, rest) {
     }
     if (rest === '/resume') {
       state.resumes.push((await readJson(req)) ?? {});
-      job.status = 'processing';
-      return json(res, 200, {status: 'processing', job_id: job.id});
+      // As on a real server: queued as `paused` until an agent is free.
+      job.status = 'paused';
+      setTimeout(() => {
+        if (job.status === 'paused') job.status = 'processing';
+      }, 4_000).unref();
+      return json(res, 200, {status: 'paused', job_id: job.id});
     }
     if (rest === '/export-to-shared-folder') {
       job.exported_at = '2026-12-22T13:20:00Z';
@@ -284,6 +288,7 @@ async function answerJob(req, res, method, entry, rest) {
   if (rest === '/subjobs') return json(res, 200, {job_id: job.id, count: 0, subjobs: []});
   if (rest === '/subagents') return json(res, 200, {job_id: job.id, count: 0, subagents: []});
   if (rest === '/live-sessions') return json(res, 200, {sessions: []});
+  if (rest === '/progress' && job.status === 'paused') return json(res, 200, {job_id: job.id, status: job.status, state: 'waiting', reasons: [], held_by: null});
   if (rest === '/usage' || rest === '/progress') return json(res, 404, {detail: 'Nothing recorded'});
   return false;
 }

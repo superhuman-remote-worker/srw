@@ -4662,6 +4662,7 @@
     }
   },
   "jobResult": {
+    "queued": "Waiting for an agent",
     "byline": {
       "finished": "Handed in {{date}}",
       "created": "Started {{date}}",

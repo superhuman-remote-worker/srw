@@ -4662,6 +4662,7 @@
     }
   },
   "jobResult": {
+    "queued": "Wartet auf einen Agenten",
     "byline": {
       "finished": "Abgegeben am {{date}}",
       "created": "Gestartet am {{date}}",
