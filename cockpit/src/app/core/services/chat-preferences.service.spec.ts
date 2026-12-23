@@ -9,6 +9,7 @@ const WIDTH_KEY = 'cockpit:chat:readingWidth';
 const SIZE_KEY = 'cockpit:chat:textSize';
 const CLOUD_KEY = 'cockpit:chat:cloudFoldersFolded';
 const SPLIT_KEY = 'cockpit:chat:canvasChatPercent';
+const CLOSED_CANVASES_KEY = 'cockpit:chat:closedCanvases';
 
 describe('ChatPreferencesService', () => {
   beforeEach(() => {
@@ -185,5 +186,33 @@ describe('ChatPreferencesService', () => {
     expect(svc.canvasChatPercent()).toBe(40);
     svc.setCanvasChatPercent(3);
     expect(svc.canvasChatPercent()).toBe(25);
+  });
+
+  // --- closedCanvasSource (the Canvas the user closed, per session) ---
+
+  it('remembers a closed Canvas per session until it is forgotten', () => {
+    TestBed.inject(ChatPreferencesService).setClosedCanvasSource('t1', 'workspace_file:a.md');
+    TestBed.resetTestingModule(); // new injector → new service, same localStorage
+    const svc = TestBed.inject(ChatPreferencesService);
+    expect(svc.closedCanvasSource('t1')).toBe('workspace_file:a.md');
+    expect(svc.closedCanvasSource('t2')).toBeNull();
+    svc.setClosedCanvasSource('t1', null);
+    expect(svc.closedCanvasSource('t1')).toBeNull();
+  });
+
+  it('keeps the 100 sessions closed last', () => {
+    const svc = TestBed.inject(ChatPreferencesService);
+    for (let i = 0; i <= 100; i++) svc.setClosedCanvasSource(`t${i}`, 'browser:1');
+    expect(svc.closedCanvasSource('t0')).toBeNull();
+    expect(svc.closedCanvasSource('t1')).toBe('browser:1');
+    expect(svc.closedCanvasSource('t100')).toBe('browser:1');
+  });
+
+  it.each(['{', 'null', '[]', '{"t1":3}'])('remembers nothing from a malformed store (%s)', (raw) => {
+    window.localStorage.setItem(CLOSED_CANVASES_KEY, raw);
+    const svc = TestBed.inject(ChatPreferencesService);
+    expect(svc.closedCanvasSource('t1')).toBeNull();
+    svc.setClosedCanvasSource('t1', 'browser:1');
+    expect(svc.closedCanvasSource('t1')).toBe('browser:1');
   });
 });

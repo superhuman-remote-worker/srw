@@ -410,7 +410,8 @@ export class ChatPageComponent implements OnInit, OnDestroy {
 
         // New logical sources open automatically. A same-source republish only
         // refreshes the mounted renderer, so it never steals focus or reopens a
-        // pane the user explicitly closed.
+        // pane the user explicitly closed. That close is remembered per session:
+        // a return to the page or a reload of the state is not a new source.
         effect(() => {
             const threadId = this.canvas.threadId();
             const state = this.canvas.state();
@@ -434,6 +435,7 @@ export class ChatPageComponent implements OnInit, OnDestroy {
                 }
                 const restoreFocus = this.canvasOpen() && this.shouldRestoreFocusFromCanvas();
                 this.previousCanvasSource = null;
+                if (threadId) this.chatPreferences.setClosedCanvasSource(threadId, null);
                 this.canvasOpen.set(false);
                 this.canvasFocus.set(false);
                 if (restoreFocus) queueMicrotask(() => this.focusCanvasOpener());
@@ -445,8 +447,14 @@ export class ChatPageComponent implements OnInit, OnDestroy {
                     this.canvasFocus.set(false);
                     if (restoreFocus) queueMicrotask(() => this.focusCanvasOpener());
                 }
+            } else if (
+                threadId && source !== this.previousCanvasSource &&
+                this.chatPreferences.closedCanvasSource(threadId) === source
+            ) {
+                this.previousCanvasSource = source;
             } else if (source !== this.previousCanvasSource) {
                 this.previousCanvasSource = source;
+                if (threadId) this.chatPreferences.setClosedCanvasSource(threadId, null);
                 this.canvasOpen.set(true);
                 // Desktop can reveal a sibling without disturbing the active
                 // chat control. On mobile, making Canvas full-screen would put
@@ -527,6 +535,8 @@ export class ChatPageComponent implements OnInit, OnDestroy {
         this.settingsOpen.set(false);
         this.settingsFocus.set(false);
         this.canvasPending.set(false);
+        const threadId = this.canvas.threadId();
+        if (threadId) this.chatPreferences.setClosedCanvasSource(threadId, null);
         this.canvasOpen.set(true);
         if (this.viewport.isMobile()) this.canvasFocus.set(true);
         this.configureSplitterAccessibility();
@@ -632,6 +642,9 @@ export class ChatPageComponent implements OnInit, OnDestroy {
 
     closeCanvas(): void {
         const restoreFocus = this.shouldRestoreFocusFromCanvas();
+        const threadId = this.canvas.threadId();
+        const source = canvasSourceKey(this.canvas.state());
+        if (threadId && source) this.chatPreferences.setClosedCanvasSource(threadId, source);
         this.canvasOpen.set(false);
         this.canvasFocus.set(false);
         if (restoreFocus) queueMicrotask(() => this.focusCanvasOpener());
