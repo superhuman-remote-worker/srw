@@ -1,13 +1,18 @@
 """Real PostgreSQL: a VM Job created without a lane asks the lane resolver once,
 in ``PostgresDB.create_job``, whichever route creates it."""
 
+import json
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from orchestrator.services.automations import create_job_from_automation
+from orchestrator.services.connector_drivers import builtin_connector_drivers
+from orchestrator.services.live import admission as live_admission
+from orchestrator.services.manifest_execution import ManifestExecutionService
 from orchestrator.services.manifest_experts import seed_bundled_expert_manifests
+from orchestrator.services.manifest_resources import ManifestResourceService
 from orchestrator.services.project_loops import create_loop_job
 from tests import test_manifest_native_full_schema as full_schema
 from tests import test_officer_loop_real_postgres as officer_loop
@@ -19,6 +24,15 @@ postgres_url = full_schema.postgres_url
 
 VM_IMAGE = "registry.example/dev-vm@sha256:" + "a" * 64
 CUSTOM_SRW_IMAGE = "test.invalid/custom-srw@sha256:" + "c" * 64
+VM_WORKSPACE = {
+    "template": {
+        "inline": {
+            "backend": "vm",
+            "resources": {"cpu": 2, "memory": "4Gi", "storage": "20Gi"},
+            "environment": {"image": VM_IMAGE},
+        }
+    }
+}
 
 
 @pytest.fixture
@@ -102,28 +116,20 @@ async def test_automation_and_loop_jobs_ask_the_resolver(
     assert await _lane(database, looped) == lane
 
 
-async def _explicit(database, actor):
+async def _explicit(database, actor, monkeypatch):
     return await _create(database, "vm", execution_lane="pinned")
 
 
-async def _child(database, actor):
+async def _child(database, actor, monkeypatch):
     parent = await _create(database, "vm", execution_lane="pinned")
     return await _create(database, "vm", parent_job_id=str(parent["id"]))
 
 
-async def _custom_image(database, actor):
+async def _custom_image(database, actor, monkeypatch):
     document = full_schema.assignment(adapter="srw/v1", mode="Reported")
     execution = document["spec"]["execution"]
     execution["expert"]["inline"]["runtime"]["image"] = CUSTOM_SRW_IMAGE
-    execution["workspace"] = {
-        "template": {
-            "inline": {
-                "backend": "vm",
-                "resources": {"cpu": 2, "memory": "4Gi", "storage": "20Gi"},
-                "environment": {"image": VM_IMAGE},
-            }
-        }
-    }
+    execution["workspace"] = VM_WORKSPACE
     *_, job_id, _ = await full_schema.admit(
         database,
         actor,
@@ -134,7 +140,7 @@ async def _custom_image(database, actor):
     return {"id": job_id}
 
 
-async def _generic_manifest(database, actor):
+async def _generic_manifest(database, actor, monkeypatch):
     *_, snapshot = await full_schema.admit(database, actor, full_schema.assignment())
     assert snapshot["harness_adapter"] == "generic"
     return await _create(
@@ -153,12 +159,57 @@ async def _generic_manifest(database, actor):
     )
 
 
+async def _live_session(database, actor, monkeypatch):
+    """A phone call: the end of a stateless batch would detach its voice."""
+
+    monkeypatch.setattr(live_admission, "hand_off", AsyncMock())  # the line's pod
+    line = await database.create_datasource(
+        "line",
+        "gpt_live_sip",
+        config={"model": "gpt-live-1"},
+        credentials={},
+        created_by=str(actor["id"]),
+    )
+    document = full_schema.assignment(adapter="srw/v1", mode="Reported")
+    document["spec"]["liveSession"] = True
+    execution = document["spec"]["execution"]
+    execution["expert"]["inline"]["runtime"]["config"] = {"config_name": "receptionist"}
+    execution["workspace"] = VM_WORKSPACE
+    execution["connectors"] = {
+        "phone": {
+            "inline": {
+                "driver": "srw.datasource/v1",
+                "config": {"datasourceId": str(line["id"])},
+            }
+        }
+    }
+    execution["session"] = {"connector": "phone", "id": "rtc_123"}
+    service = ManifestExecutionService(
+        database,
+        runtime=full_schema.ProcessRuntime(),
+        namespace="test",
+        srw_image=database.manifest_runtime_image,
+        authorize_datasources=AsyncMock(
+            return_value=([str(line["id"])], {str(line["id"]): line["policy_revision"]})
+        ),
+        connector_drivers=builtin_connector_drivers(),
+    )
+    applied = await ManifestResourceService(database, admit_job=service.admit).apply(
+        json.dumps(document), actor, format="json"
+    )
+    (job_id,) = applied["executions"].values()
+    assert await database.fetchval(
+        "SELECT job_id::text FROM live_sessions WHERE provider_session_id='rtc_123'"
+    ) == str(job_id)
+    return {"id": job_id}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "create", [_explicit, _child, _custom_image, _generic_manifest]
+    "create", [_explicit, _child, _custom_image, _generic_manifest, _live_session]
 )
-async def test_who_never_asks(database, actor, resolver, create):
-    job = await create(database, actor)
+async def test_who_never_asks(database, actor, resolver, monkeypatch, create):
+    job = await create(database, actor, monkeypatch)
 
     row = await database.get_job(str(job["id"]))
     assert row["execution_lane"] == "pinned"

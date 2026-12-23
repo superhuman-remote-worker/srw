@@ -5076,8 +5076,9 @@ class PostgresDB:
                 :data:`KNOWN_JOB_ORIGINS`. Every caller passes its own value;
                 the default only covers a human REST/MCP submission.
             execution_lane: Explicit execution plane, or None to inherit an
-                authoritative parent job's lane. A root VM job asks
-                ``default_job_lane``; every other root job is pinned.
+                authoritative parent job's lane. A root VM job without a live
+                session asks ``default_job_lane``; every other root job is
+                pinned.
             job_id: Optional preallocated UUID. Officer admission uses this to
                 write the durable ticket claim before the matching job INSERT
                 in the same transaction. Ordinary callers omit it.
@@ -5220,12 +5221,14 @@ class PostgresDB:
         )
         # Manifests, automations, loops and officers name no lane; they all end
         # here. A container Job stays pinned, and so does a custom or generic
-        # image: its pod is started for its Job.
+        # image: its pod is started for its Job. A live session (a phone call)
+        # needs one agent throughout: the end of a stateless batch detaches it.
         if (
             execution_lane is None
             and parent_uuid is None
             and harness_image is None
             and (execution_manifest or {}).get("harness_adapter") != "generic"
+            and "live_session" not in context
             and _workspace_contract.assigned_backend == "vm"
             and self.default_job_lane is not None
         ):
