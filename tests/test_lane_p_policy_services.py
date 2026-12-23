@@ -1162,10 +1162,10 @@ class TestWorkspaceUpgradeGate:
         calls: list = []
         store = MagicMock()
         store.get_user = AsyncMock(return_value={"id": "u", "is_admin": False})
-        store.list_member_project_ids = AsyncMock(return_value=[])
         deps = _grant_deps(store=store, calls=calls)
         await grants.enforce_workspace_upgrade_grants_for_config(
             owner_id="u",
+            project_id=None,
             config_override={"workspace": {"backend": "virtual"}, "tools": {}},
             target_tier="vm",
             dependencies=deps,
@@ -1183,6 +1183,7 @@ class TestWorkspaceUpgradeGate:
         deps = _grant_deps(store=store, calls=calls)
         await grants.enforce_workspace_upgrade_grants_for_config(
             owner_id=None,
+            project_id=None,
             config_override=None,
             target_tier="sandbox",
             dependencies=deps,
@@ -1197,11 +1198,11 @@ class TestWorkspaceUpgradeGate:
 
         store = MagicMock()
         store.get_user = AsyncMock(return_value={"id": "u", "is_admin": False})
-        store.list_member_project_ids = AsyncMock(return_value=[])
         deps = _grant_deps(store=store, dispatch=deny)
         with pytest.raises(HTTPException) as exc:
             await grants.enforce_workspace_upgrade_grants_for_config(
                 owner_id="u",
+                project_id=None,
                 config_override={},
                 target_tier="sandbox",
                 dependencies=deps,
@@ -1236,6 +1237,31 @@ class TestWorkspaceUpgradeGate:
         assert len(posts) == 2
         assert all(p["tools"] == {"shell": True} for p in posts)
         assert all(p["workspace"] == {"backend": "sandbox"} for p in posts)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("project_id", "scope"), [("P", ["P"]), (None, [])], ids=["project", "none"]
+    )
+    async def test_the_grants_are_those_of_the_runs_own_project(
+        self, project_id, scope
+    ):
+        """As at attach and dispatch: another project of the owner's, whose
+        row may restrict more, has no say in this run's upgrade."""
+        seen: list = []
+        store = MagicMock()
+        store.get_user = AsyncMock(return_value={"id": "u", "is_admin": False})
+        store.list_member_project_ids = AsyncMock(return_value=["P", "Q"])
+        deps = _grant_deps(store=store, calls=seen)
+        run = {"user_id": "u", "project_id": project_id}
+
+        await grants.enforce_workspace_upgrade_grants(
+            {**run, "metadata": {}}, target_tier="sandbox", dependencies=deps
+        )
+        await grants.enforce_job_workspace_upgrade_grants(
+            {**run, "config_override": {}}, target_tier="sandbox", dependencies=deps
+        )
+        checks = [c for c in seen if c[0] == "enforce_dispatch_grants"]
+        assert [c[2]["project_ids"] for c in checks] == [scope, scope]
 
     @pytest.mark.asyncio
     async def test_malformed_stored_json_degrades_to_an_empty_override(self):
