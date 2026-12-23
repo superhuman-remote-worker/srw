@@ -131,6 +131,8 @@ from shared.runtime.core.llm_retry import (  # noqa: F401
     _has_api_error_body,
     _infra_edge_status,
     _summarize_llm_error,
+    _unreachable_endpoint,
+    _describe_billing_refusal,
     _describe_llm_rejection,
     _TEXT_INPUT_REJECTION_STATUS,
     _api_rejection,
@@ -2844,19 +2846,14 @@ def create_execute_node(
                     }
 
                 if classification == "quota_exhausted":
-                    # An OpenAI insufficient_quota billing wall (a 429 that no
-                    # wait fixes). Fail fast with an actionable reason instead of
+                    # A billing wall (HTTP 402, an OpenAI insufficient_quota 429)
+                    # no wait fixes. Fail fast with an actionable reason instead of
                     # pausing the job for hours on the outage backoff path — a
                     # spend cap needs an operator, not a retry.
                     # llm_outage_pause_and_backoff_redispatch.md §Error taxonomy.
-                    qe_msg = (
-                        f"Model '{phase_model}' returned insufficient_quota — the "
-                        f"provider account/key is out of quota or over its spend "
-                        f"cap. Failed fast rather than retry-looping; top up "
-                        f"billing or switch to a different provider/key, then re-run."
-                    )
+                    qe_msg = _describe_billing_refusal(e, phase_model)
                     logger.error(
-                        f"[{job_id}] LLM quota exhausted (insufficient_quota) — "
+                        f"[{job_id}] LLM provider refused for billing — "
                         f"failing job without retry: {e}"
                     )
                     if auditor:
@@ -3079,6 +3076,10 @@ def create_execute_node(
                         # the job rides the outage ceilings like a 5xx outage
                         # instead of failing after two identical pause cycles.
                         outage_freeze["deterministic_exempt"] = True
+                    if _unreachable_endpoint(e) is not None:
+                        # The endpoint never saw the request, so a give-up must
+                        # blame the network, not the conversation.
+                        outage_freeze["endpoint_unreachable"] = True
                     retry_after = _extract_rate_limit_delay(e)
                     if retry_after is not None:
                         outage_freeze["retry_after_seconds"] = retry_after

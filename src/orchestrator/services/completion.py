@@ -1487,8 +1487,11 @@ def llm_outage_fingerprint(fd: dict[str, Any]) -> str | None:
     provider's gateway is still down, not that the request is deterministic,
     so the job must keep riding the outage ceilings like a 5xx outage. See
     knowledge-base/knowledge/issues/llm_infra_404_misclassified_permanent_kills_jobs.md.
+
+    ``endpoint_unreachable`` (no connection was ever made) opts out as well: the
+    digits in its text are the host's, never a status the provider answered.
     """
-    if fd.get("deterministic_exempt"):
+    if fd.get("deterministic_exempt") or fd.get("endpoint_unreachable"):
         return None
     src = str(fd.get("error_summary") or fd.get("reason") or "")
     if not src:
@@ -1982,6 +1985,15 @@ def determine_job_status(
                 # shape_nudge_attempted makes it strictly one-shot per streak.
                 if LLM_OUTAGE_SHAPE_NUDGE and not prior.get("shape_nudge_attempted"):
                     return ("paused", None)
+                if fd.get("endpoint_unreachable"):
+                    return (
+                        "failed",
+                        f"{str(fd.get('error_summary'))[:300]}. The job tried "
+                        f"again on {repeats} consecutive backoff cycles and gave "
+                        "up. Check the installation's network and DNS, and the "
+                        "endpoint's address (Admin → Providers), then resume "
+                        "the job.",
+                    )
                 summary = (
                     fd.get("initial_error_summary")
                     or fd.get("error_summary")
