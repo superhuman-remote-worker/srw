@@ -1988,16 +1988,7 @@ export class JobListComponent implements OnInit, OnDestroy {
       }
 
       if (result.status === 'available' || result.status === 'expired' || result.status === 'failed') {
-        // Start a new session
-        this.api.startIdeSession(jobId).subscribe((startResult) => {
-          if (!startResult || startResult.status === 'unavailable' || startResult.status === 'failed') {
-            this.removeIdeLoading(jobId);
-            if (startResult?.error) this.toast.warning(startResult.error);
-            return;
-          }
-          // Poll until active
-          this.pollIdeSession(jobId);
-        });
+        this.startIde(jobId);
         return;
       }
 
@@ -2011,6 +2002,18 @@ export class JobListComponent implements OnInit, OnDestroy {
       // told us; a button that silently does nothing reads as a broken page.
       this.removeIdeLoading(jobId);
       if (result.error) this.toast.warning(result.error);
+    });
+  }
+
+  private startIde(jobId: string, again = false): void {
+    this.api.startIdeSession(jobId).subscribe((startResult) => {
+      if (!startResult || startResult.status === 'unavailable' || startResult.status === 'failed') {
+        this.removeIdeLoading(jobId);
+        if (startResult?.error) this.toast.warning(startResult.error);
+        return;
+      }
+      // Poll until active
+      this.pollIdeSession(jobId, again);
     });
   }
 
@@ -2077,27 +2080,46 @@ export class JobListComponent implements OnInit, OnDestroy {
 
   readonly lifecycleReasonKey = workspaceLifecycleReasonKey;
 
-  private pollIdeSession(jobId: string): void {
+  private pollIdeSession(jobId: string, startedAgain = false): void {
     // Clear any existing poll for this job
     const existing = this.idePollingIntervals.get(jobId);
     if (existing) clearInterval(existing);
 
+    let attempts = 0;
+    const stop = () => {
+      clearInterval(interval);
+      this.idePollingIntervals.delete(jobId);
+    };
+    const giveUp = () => {
+      this.removeIdeLoading(jobId);
+      this.toast.warning(this.transloco.translate('jobs.lifecycle.wakeTimedOut'));
+    };
     const interval = setInterval(() => {
+      if (++attempts > 100) {
+        stop();
+        giveUp();
+        return;
+      }
       this.api.getIdeSession(jobId).subscribe((result) => {
-        if (!result) return;
+        // An answer that outlived its poll must not start or open anything.
+        if (!result || this.idePollingIntervals.get(jobId) !== interval) return;
 
         if (result.status === 'active' || result.status === 'idle') {
-          clearInterval(interval);
-          this.idePollingIntervals.delete(jobId);
+          stop();
           this.removeIdeLoading(jobId);
           if (result.code_server_url) {
             window.open(result.code_server_url, '_blank');
           }
         } else if (result.status === 'failed' || result.status === 'unavailable') {
-          clearInterval(interval);
-          this.idePollingIntervals.delete(jobId);
+          stop();
           this.removeIdeLoading(jobId);
           if (result.error) this.toast.warning(result.error);
+        } else if (result.status === 'available') {
+          // The workspace fell asleep after the click: nothing is being
+          // prepared any more. Start it once more, never in a loop.
+          stop();
+          if (startedAgain) giveUp();
+          else this.startIde(jobId, true);
         }
         // else 'restoring' — keep polling
       });

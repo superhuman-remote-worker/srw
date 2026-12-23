@@ -644,6 +644,33 @@ describe('JobReviewComponent delivery section', () => {
       }
     });
 
+    it('starts the IDE once more when the workspace fell asleep meanwhile, then gives up', async () => {
+      await render(undefined, OPEN_STATUS, CONTAINER, {workspace_lifecycle: null});
+      api['getIdeSession']
+        .mockReturnValueOnce(of({status: 'restoring'}))
+        .mockReturnValue(of({status: 'available'}));
+      api['startIdeSession'].mockReturnValue(of({status: 'restoring'}));
+      vi.useFakeTimers();
+      try {
+        const page = fixture.componentInstance;
+        page.openIde();
+        vi.advanceTimersByTime(3000);
+        expect(api['startIdeSession']).toHaveBeenCalledExactlyOnceWith(JOB_ID);
+        expect(page.ideLoading()).toBe(true);
+        expect(page.resultMessage()).toBeNull();
+
+        vi.advanceTimersByTime(3000);
+        expect(api['startIdeSession']).toHaveBeenCalledTimes(1);
+        expect(page.ideLoading()).toBe(false);
+        expect(page.resultMessage()).toBe(en.jobs.lifecycle.wakeTimedOut);
+        expect(page.resultIsError()).toBe(true);
+        vi.advanceTimersByTime(60_000);
+        expect(api['getIdeSession']).toHaveBeenCalledTimes(3);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it('shows the IDE action for an asleep container job exactly when it would without the state', async () => {
       // No repository and no available snapshot: before this stage a container
       // job had no lifecycle state, so nothing offered the IDE here.

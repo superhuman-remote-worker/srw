@@ -755,6 +755,50 @@ describe('JobListComponent — server-resolved tree', () => {
       },
     );
 
+    describe('while the IDE is being prepared', () => {
+      beforeEach(() => vi.useFakeTimers());
+      afterEach(() => vi.useRealTimers());
+
+      function opening(...answers: {status: string}[]) {
+        const mounted = mountIde();
+        const toast = vi.spyOn(TestBed.inject(AppToastService), 'warning');
+        for (const answer of answers) mounted.getIdeSession.mockReturnValueOnce(of(answer));
+        mounted.getIdeSession.mockReturnValue(of(answers.at(-1)));
+        mounted.component.openIde('c');
+        return {...mounted, toast};
+      }
+
+      it('stops asking after 100 polls and says so', () => {
+        const {component, getIdeSession, toast} = opening({status: 'restoring'});
+        vi.advanceTimersByTime(100 * 3000);
+        expect(getIdeSession).toHaveBeenCalledTimes(101);
+        expect(component.ideLoadingJobIds().has('c')).toBe(true);
+
+        vi.advanceTimersByTime(3000);
+        expect(component.ideLoadingJobIds().has('c')).toBe(false);
+        expect(toast).toHaveBeenCalledExactlyOnceWith(en.jobs.lifecycle.wakeTimedOut);
+        vi.advanceTimersByTime(60_000);
+        expect(getIdeSession).toHaveBeenCalledTimes(101);
+      });
+
+      it('starts the IDE once more when the workspace fell asleep meanwhile, then gives up', () => {
+        const {component, startIdeSession, getIdeSession, toast} = opening(
+          {status: 'restoring'}, {status: 'available'}, {status: 'restoring'}, {status: 'available'},
+        );
+        vi.advanceTimersByTime(3000);
+        expect(startIdeSession).toHaveBeenCalledExactlyOnceWith('c');
+        expect(component.ideLoadingJobIds().has('c')).toBe(true);
+        expect(toast).not.toHaveBeenCalled();
+
+        vi.advanceTimersByTime(6000);
+        expect(startIdeSession).toHaveBeenCalledTimes(1);
+        expect(component.ideLoadingJobIds().has('c')).toBe(false);
+        expect(toast).toHaveBeenCalledExactlyOnceWith(en.jobs.lifecycle.wakeTimedOut);
+        vi.advanceTimersByTime(60_000);
+        expect(getIdeSession).toHaveBeenCalledTimes(4);
+      });
+    });
+
     it('offers the IDE exactly when the same job without the state would', () => {
       const {component} = mountIde();
       const variants: Partial<JobSummary>[] = [

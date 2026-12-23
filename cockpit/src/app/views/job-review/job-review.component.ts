@@ -1127,23 +1127,7 @@ export class JobReviewComponent {
       }
 
       if (result.status === 'available' || result.status === 'expired' || result.status === 'failed') {
-        this.api.startIdeSession(jobId).subscribe((startResult) => {
-          if (!startResult) {
-            this.resultMessage.set('Failed to start IDE session');
-            this.resultIsError.set(true);
-            this.ideLoading.set(false);
-            return;
-          }
-          if (startResult.status === 'unavailable' || startResult.status === 'failed') {
-            this.resultMessage.set(
-              startResult.error || 'Failed to start IDE session',
-            );
-            this.resultIsError.set(true);
-            this.ideLoading.set(false);
-            return;
-          }
-          this.pollIdeSession(jobId);
-        });
+        this.startIde(jobId);
         return;
       }
 
@@ -1159,6 +1143,26 @@ export class JobReviewComponent {
         this.resultIsError.set(true);
       }
       this.ideLoading.set(false);
+    });
+  }
+
+  private startIde(jobId: string, again = false): void {
+    this.api.startIdeSession(jobId).subscribe((startResult) => {
+      if (!startResult) {
+        this.resultMessage.set('Failed to start IDE session');
+        this.resultIsError.set(true);
+        this.ideLoading.set(false);
+        return;
+      }
+      if (startResult.status === 'unavailable' || startResult.status === 'failed') {
+        this.resultMessage.set(
+          startResult.error || 'Failed to start IDE session',
+        );
+        this.resultIsError.set(true);
+        this.ideLoading.set(false);
+        return;
+      }
+      this.pollIdeSession(jobId, again);
     });
   }
 
@@ -1231,11 +1235,11 @@ export class JobReviewComponent {
     });
   }
 
-  private pollIdeSession(jobId: string): void {
+  private pollIdeSession(jobId: string, startedAgain = false): void {
     if (this.idePollingInterval) clearInterval(this.idePollingInterval);
     this.idePollAttempts = 0;
 
-    this.idePollingInterval = setInterval(() => {
+    const interval = setInterval(() => {
       this.idePollAttempts += 1;
       if (this.idePollAttempts > this.maxIdePollAttempts) {
         if (this.idePollingInterval) clearInterval(this.idePollingInterval);
@@ -1247,7 +1251,8 @@ export class JobReviewComponent {
       }
 
       this.api.getIdeSession(jobId).subscribe((result) => {
-        if (!result) return;
+        // An answer that outlived its poll must not start or open anything.
+        if (!result || this.idePollingInterval !== interval) return;
 
         if (result.status === 'active' || result.status === 'idle') {
           if (this.idePollingInterval) clearInterval(this.idePollingInterval);
@@ -1265,9 +1270,22 @@ export class JobReviewComponent {
             result.error || 'Failed to prepare IDE session',
           );
           this.resultIsError.set(true);
+        } else if (result.status === 'available') {
+          // The workspace fell asleep after the click: nothing is being
+          // prepared any more. Start it once more, never in a loop.
+          clearInterval(interval);
+          this.idePollingInterval = null;
+          if (!startedAgain) {
+            this.startIde(jobId, true);
+            return;
+          }
+          this.ideLoading.set(false);
+          this.resultMessage.set(this.transloco.translate('jobs.lifecycle.wakeTimedOut'));
+          this.resultIsError.set(true);
         }
       });
     }, 3000);
+    this.idePollingInterval = interval;
   }
 
   confirmApprove(): void {
