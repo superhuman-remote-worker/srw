@@ -658,6 +658,8 @@ The lines read `Idle release of job <id>: <result> (<reason>)` and
 | `too_large` | A Session's home folder is larger than `s3.snapshotMaxSizeGb`. A warning names both sizes. |
 | `store_unavailable` | The snapshot store is not configured, or has not answered since the orchestrator started. |
 | `store_unreachable` | The snapshot store did not answer the check before the release, or answered with an error. For a Job the warning `Snapshot store did not answer for job …` names the error. |
+| `uploads_pending` | A cloud folder of a Session has not confirmed that its files are uploaded: it still uploads, or its client does not answer. A warning says so once per wait. |
+| `uploads_unanswered` | The Session's workspace could not be asked whether its cloud folders are uploaded. A warning says so once per wait; the line before it names the error. |
 | `quiesce_…`, `capture_failed`, `verify_failed` | Stopping the processes, removing a repository token from a clone's Git configuration, the upload, or the check of the archive failed. The workspace keeps its pod and its files. |
 
 A Job whose workspace pod never got an address is not released either. The
@@ -668,12 +670,32 @@ orchestrator then warns
 store and its key: the key must be allowed to read, write and delete objects
 and to list the bucket (see **Before you turn it on** in the chart guide's
 section). For `too_large`, raise `s3.snapshotMaxSizeGb` or have the owner
-remove what the workspace does not need. For a failed upload or check, read
-the warnings just before the line. If the orchestrator's log says
+remove what the workspace does not need. For `uploads_pending`, wait for a
+large upload, or check that the cloud server answers and still accepts the
+folder's credential; the release is tried again on its own. For a failed
+upload or check, read the warnings just before the line. If the
+orchestrator's log says
 `Repository token strip failed`, one clone under `workspace/repos` has a
 `.git/config` that Git cannot read or that cannot be written: repair or remove
 that clone in the workspace, and the next try goes through. A Session whose
 page is open is released after the page is closed.
+
+## Files of a cloud folder were never uploaded
+
+**Symptom.** The orchestrator or an executor warns
+`Session …: … file(s) of the cloud folder "…" were never uploaded`.
+
+**Cause.** The folder's client in the workspace is gone, for example because
+the pod was replaced, or it was stopped after the folder was detached, and it
+had not uploaded these files yet. They are kept in the session's home folder,
+under `.cache/srw/rclone/<session>/<folder>/vfs-cache/vfs`. The session itself
+is not held up.
+
+**Fix.** Attach the same folder again under the same name and send the session
+a message: the new client uploads the files. A file that was changed in the
+cloud since is overwritten. To get at the files without the cloud, copy them
+out of that directory in the session's terminal. A permanent Delete of the
+session removes them.
 
 ## The workspace pod of an ended session stays
 

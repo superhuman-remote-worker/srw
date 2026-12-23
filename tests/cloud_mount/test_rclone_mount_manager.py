@@ -2153,16 +2153,18 @@ async def test_the_question_for_uploads_reads_and_changes_nothing(
 
 
 @pytest.mark.asyncio
-async def test_a_question_that_was_cut_off_is_not_an_answer(tmp_path):
+@pytest.mark.parametrize("output", ("", "__SRW_RCL"))
+async def test_a_question_that_was_cut_off_is_not_an_answer(tmp_path, output):
     backend = FakeRemoteBackend()
-    backend.exec_command = lambda command, timeout: ""
+    backend.exec_command = lambda command, timeout: output
     manager = RcloneMountManager(
         thread_id="thread-12345678",
         cloud_cfg=_cloud_mount_cfg(),
         workspace_backend=backend,
         workspace_root=Path("/workspace"),
     )
-    assert await manager.uploads_are_done() is False
+    with pytest.raises(RcloneMountError):
+        await manager.uploads_are_done()
     # Without a resident there is nothing to wait for.
     manager.workspace_backend = _LocalShellBackend(
         tmp_path / "home", _sweep_env(tmp_path, [])

@@ -50672,12 +50672,13 @@ class PostgresDB:
         sense the release needs. A later End or Delete takes a pending idle
         release over; a Delete makes it a permanent End.
 
-        A Delete also takes a pending soft End over while its residents are
-        not retired: that End waits, perhaps for good, for a cloud folder's
-        uploads or for a Pod that does not answer. And it takes one over that
-        has stopped everything: that End waits for its snapshot, perhaps for
-        good, or its Pod is gone without one, which settles it. Any other
-        pending End keeps its intent, and the caller refuses the Delete.
+        A Delete also takes a pending soft End over, wherever it stopped. That
+        End may wait for good: for a cloud folder's uploads, for a Pod that
+        does not answer, between its stages (nobody but a person continues it
+        there), or for its snapshot. A Pod that is gone without one settles
+        it. An End of a workspace that never started keeps its intent, and so
+        does one the clean-up works on right now: the caller refuses the
+        Delete.
         """
         if disposition not in ("ended", "suspended"):
             raise ValueError("stateless retirement disposition is unknown")
@@ -51060,10 +51061,6 @@ class PostgresDB:
                     elif (
                         permanent
                         and retirement["permanent"] is False
-                        and (
-                            retirement["residents_retired"] is False
-                            or retirement["remote_retired"] is True
-                        )
                         # An End of a workspace that never started has no
                         # cloud folder and no snapshot, and the reaper
                         # finishes it.
@@ -51754,7 +51751,7 @@ class PostgresDB:
     async def _make_stateless_end_permanent_on_conn(
         self, conn: Any, thread_id: str
     ) -> dict[str, Any] | None:
-        """A Delete takes a pending soft End over, in place.
+        """A Delete takes a pending soft End over, in place, wherever it stopped.
 
         Only the intent changes: the marker's token, the claimants it waits
         for and its acknowledgements stay, and the Delete goes on with them.
@@ -51787,10 +51784,8 @@ class PostgresDB:
                AND status = 'ended'
                AND metadata #> '{_stateless_workspace_retirement_pending}'
                    = 'true'::jsonb
-               AND (metadata #> '{_stateless_claim_retirement,residents_retired}'
-                        = 'false'::jsonb
-                    OR metadata #> '{_stateless_claim_retirement,remote_retired}'
-                        = 'true'::jsonb)
+               AND metadata #> '{_stateless_claim_retirement,permanent}'
+                   = 'false'::jsonb
             RETURNING metadata
             """,
             thread_id,

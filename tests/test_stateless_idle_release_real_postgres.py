@@ -493,9 +493,12 @@ async def test_a_store_that_does_not_answer_cancels_the_release_before_the_proce
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("answer", ("pending", "none"))
+@pytest.mark.parametrize(
+    "answer,reason",
+    [("pending", "uploads_pending"), ("none", "uploads_unanswered")],
+)
 async def test_files_still_uploading_cancel_the_release_before_the_process_stage(
-    database, actor, monkeypatch, answer
+    database, actor, monkeypatch, answer, reason
 ):
     case = await idle_case(database, actor, monkeypatch)
     await with_a_cloud_folder(database, case)
@@ -504,7 +507,7 @@ async def test_files_still_uploading_cancel_the_release_before_the_process_stage
     monkeypatch.setattr(database, "count_stateless_thread_idle_release_failure", count)
 
     assert await case.service.release_session(case.thread_id) == ReleaseOutcome(
-        "skipped", "uploads_pending"
+        "skipped", reason
     )
 
     assert len(asked) == 1
@@ -514,7 +517,7 @@ async def test_files_still_uploading_cancel_the_release_before_the_process_stage
     state = metadata(thread)
     assert_no_pending_release(state)
     record = state["last_idle_release"]
-    assert (record["outcome"], record["reason"]) == ("cancelled", "uploads_pending")
+    assert (record["outcome"], record["reason"]) == ("cancelled", reason)
     assert redact_thread_metadata(thread)["container_lifecycle"] is None
     count.assert_not_awaited()
     assert case.process_stage == []

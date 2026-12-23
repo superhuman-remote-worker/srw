@@ -104,6 +104,10 @@ from orchestrator.services.snapshot_service import (
     HomeMeasurement,
     _snapshot_archive_max_bytes,
 )
+from orchestrator.services.stateless_session_retirement import (
+    UPLOADS_PENDING,
+    UPLOADS_UNANSWERED,
+)
 from orchestrator.services.thread_retirement import (
     idle_release_stop_reason,
     reconcile_stateless_thread_retirement,
@@ -131,6 +135,18 @@ class ReleaseOutcome:
 # outcome's reasons).
 TOO_LARGE = "too_large"
 UNREADABLE = "unreadable"
+# What the log says of a release that gives itself back over uploads.
+_UPLOADS_KEEP_AWAKE = {
+    UPLOADS_PENDING: (
+        "Session %s does not go to sleep: a cloud folder of its workspace has "
+        "not confirmed that its files are uploaded. The release is tried again"
+    ),
+    UPLOADS_UNANSWERED: (
+        "Session %s does not go to sleep: its workspace could not be asked "
+        "whether the files of its cloud folders are uploaded. The release is "
+        "tried again"
+    ),
+}
 #: The most Sessions each of the in-memory records below remembers, as the
 #: sweeper's offer list (``session_attention.IDLE_RELEASE_OFFERS_CAPACITY``).
 IDLE_RELEASE_MEMORY_CAPACITY = 1024
@@ -326,6 +342,11 @@ class ContainerIdleReleaseService:
         )
         self._queued: set[tuple[str, str]] = set()
         self._fit_refusals = FitRefusalMemo()
+        # The idle periods whose release gave itself back over uploads and was
+        # warned of (:meth:`_warn_of_uploads`), for each of the two reasons.
+        self._upload_warnings = {
+            reason: FitRefusalMemo() for reason in _UPLOADS_KEEP_AWAKE
+        }
         self._past_mark = PastMarkWatch()
         # Whether the snapshot store last failed a Session's store check
         # (:meth:`_note_session_store`): an outage is logged once.
@@ -1030,12 +1051,24 @@ class ContainerIdleReleaseService:
         if state == "quiesced":
             return await self._capture_and_settle_session(thread_id, result, durations)
         if state in {"busy", "cancelled", "missing"}:
-            return self._session_outcome(
-                thread_id, "skipped", str(result.get("reason") or state), durations
+            reason = str(result.get("reason") or state)
+            self._warn_of_uploads(
+                thread_id, (thread or {}).get("awaiting_user_since"), reason
             )
+            return self._session_outcome(thread_id, "skipped", reason, durations)
         return await self._abandon_session(
             thread_id, str(result.get("reason") or "protocol_stage"), durations
         )
+
+    def _warn_of_uploads(self, thread_id: str, since: Any, reason: str) -> None:
+        """Say once per idle period why a Session's cloud folders keep its
+        workspace awake: the release is tried again and again until they do
+        not."""
+        warned = self._upload_warnings.get(reason)
+        if warned is None or warned.refused(thread_id, since) is not None:
+            return
+        warned.remember(thread_id, since, reason)
+        logger.warning(_UPLOADS_KEEP_AWAKE[reason], thread_id)
 
     async def _capture_and_settle_session(
         self, thread_id: str, quiesced: dict, durations: dict[str, int]

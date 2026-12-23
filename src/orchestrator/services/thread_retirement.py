@@ -596,7 +596,7 @@ async def reconcile_stateless_thread_retirement(
         retire_stateless_session_shell,
         retire_stateless_workspace_residents,
         verify_stateless_workspace_residents_retired,
-        workspace_uploads_are_done,
+        workspace_uploads_refusal,
     )
     from shared.runtime.services.cloud_mount import RcloneUploadsPending
     from shared.session_retirement import (
@@ -1016,8 +1016,8 @@ async def reconcile_stateless_thread_retirement(
         )
     if closure.get("retry") and closure.get("permanent") is not permanent:
         # A soft End does not take a Delete back. Begin already made a soft
-        # End the Delete's that still waits for its residents, or that has
-        # stopped everything, unless the clean-up works on its Pod right now.
+        # End the Delete's, wherever it stopped, unless its workspace never
+        # started or the clean-up works on its Pod right now.
         raise HTTPException(
             status_code=409,
             detail="A different stateless retirement intent is still pending",
@@ -1257,24 +1257,24 @@ async def reconcile_stateless_thread_retirement(
             # have uploaded their files. Otherwise the release gives itself
             # back; a refused cancel (End or Delete took the release over)
             # ends the pass too. Neither reaches the mark.
-            give_back = None
+            async def cloud_mount(thread=current):
+                return await _build_agent_cloud_mount(
+                    thread,
+                    mount_rows=await postgres_db.list_thread_mounts(thread_id),
+                    metadata=thread_metadata_object(thread),
+                    terminal_retirement_token=terminal_token,
+                )
+
             if not await store_answers():
                 give_back = "store_unreachable"
             elif not await pod_attests():
                 give_back = "pod_not_live"
-            elif not await workspace_uploads_are_done(
-                current,
-                terminal_token=terminal_token,
-                cloud_mount_cfg=await _build_agent_cloud_mount(
-                    current,
-                    mount_rows=await postgres_db.list_thread_mounts(thread_id),
-                    metadata=thread_metadata_object(current),
-                    terminal_retirement_token=terminal_token,
-                ),
-            ):
+            else:
                 # A write may still follow this answer: the strict check of
                 # the resident stage stays.
-                give_back = "uploads_pending"
+                give_back = await workspace_uploads_refusal(
+                    current, terminal_token=terminal_token, cloud_mount=cloud_mount
+                )
             if give_back is not None:
                 if await postgres_db.cancel_stateless_thread_idle_release(
                     thread_id, terminal_token=terminal_token, reason=give_back
