@@ -720,6 +720,30 @@ jobs:
             THIRD_PARTY_LICENSES.patch
 
   # ---------------------------------------------------------------------------
+  # Migration lint — hard gate for the deploy. The orchestrator applies a new
+  # migration as soon as its pod starts, and from then on the checksum guard
+  # forbids changing the file. A finding that arrives after the deploy can only
+  # be excluded, never fixed. The range is everything main does not have yet, so
+  # a migration that failed once stays refused until it is fixed.
+  # ---------------------------------------------------------------------------
+  migration-lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - name: Lint the migrations main does not have yet
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin main
+          bash scripts/lint-changed-migrations.sh \
+            "$(git merge-base FETCH_HEAD "${{ github.sha }}")" "${{ github.sha }}"
+
+  # ---------------------------------------------------------------------------
   # Detect which components changed — build jobs only run when needed
   # ---------------------------------------------------------------------------
   changes:
@@ -3337,6 +3361,7 @@ jobs:
       - architecture
       - changes
       - dependency-audit
+      - migration-lint
       - test-python
       - test-cockpit
       - build-agent
@@ -3361,6 +3386,7 @@ jobs:
       needs.architecture.result == 'success' &&
       needs.changes.result == 'success' &&
       needs.dependency-audit.result == 'success' &&
+      needs.migration-lint.result == 'success' &&
       needs.test-python.result != 'failure' && needs.test-python.result != 'cancelled' &&
       needs.test-cockpit.result != 'failure' && needs.test-cockpit.result != 'cancelled' &&
       needs.chart-test.result != 'failure' && needs.chart-test.result != 'cancelled' &&
