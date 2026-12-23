@@ -901,8 +901,10 @@ class IdeSessionService:
             and (source == "gitea" or snapshot_type != "vm")
         )
         retired_runtime = None
+        # Stop and the timeouts end an IDE as ``expired``; the end of its job
+        # while it was open ends it as ``deleted``.
         if (
-            session_ctx.get("status") == "expired"
+            session_ctx.get("status") in ("expired", "deleted")
             and session_ctx.get("restore_type") == "k8s_container"
         ):
             retired_runtime = _canonical_runtime(

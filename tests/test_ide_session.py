@@ -1298,10 +1298,15 @@ async def test_ide_maintenance_tick_runs_attempt_continuation_before_ttl():
 
 
 @pytest.mark.asyncio
-async def test_start_expired_k8s_ide_never_reactivates_runtime_a(
-    service_factory, browser_ide_transport_available
+@pytest.mark.parametrize("ended_as", ["expired", "deleted"])
+async def test_start_ended_k8s_ide_never_reactivates_runtime_a(
+    service_factory, browser_ide_transport_available, ended_as
 ):
-    """The exact expired UID is the stable restore operation, not a row update."""
+    """The exact ended UID is the stable restore operation, not a row update.
+
+    Stop and the timeouts end an IDE as ``expired``, the end of its job as
+    ``deleted``.
+    """
 
     retired = "33333333-3333-4333-8333-333333333333"
     svc = service_factory
@@ -1311,9 +1316,11 @@ async def test_start_expired_k8s_ide_never_reactivates_runtime_a(
             "repo_name": "demo/repo",
             "context": {
                 "ide_session": {
-                    "status": "expired",
+                    "status": ended_as,
                     "restore_type": "k8s_container",
                     "_runtime_incarnation": retired,
+                    "_creation_reservation_id": IDE_RESERVATION,
+                    "_creation_claim_token": str(IDE_CLAIM_TOKEN),
                 }
             },
         }

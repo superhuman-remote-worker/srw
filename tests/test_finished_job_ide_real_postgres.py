@@ -1,19 +1,23 @@
-"""Delete of a finished job whose IDE was opened, on real PostgreSQL.
+"""The IDE of a finished job on real PostgreSQL: Delete, and Open IDE again.
 
-The database decides: the row-delete guard asks for a settled terminal
-reclaim of every Pod the job ever had, its IDE's Pods included.
+The database decides both: the row-delete guard asks for a settled terminal
+reclaim of every Pod the job ever had, and a new IDE Pod needs a creation
+reservation that names the job's IDE record as closed.
 """
 
 import json
 import logging
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4
 
 import asyncpg
 import pytest
 
 from orchestrator.services import job_workspace_history_cleanup as job_history
+from orchestrator.services.container_provisioner import ContainerProvisioner
+from orchestrator.services.ide_session import IdeSessionService
 from orchestrator.services.job_workspace_history_cleanup import (
     reclaim_job_workspace_history,
 )
@@ -350,3 +354,70 @@ async def test_a_job_whose_delete_failed_later_can_open_its_ide_again(db):
 
     record = await ide_record(db, job_id)
     assert (record["status"], record["_runtime_incarnation"]) == ("active", second)
+
+
+def ide_service(db, monkeypatch):
+    """The real IDE service and creation code; only Kubernetes is replaced,
+    by a Pod that is created and serves the IDE at once."""
+
+    monkeypatch.setattr(
+        "orchestrator.services.ide_session.contained_ide_status", lambda: None
+    )
+    provisioner = ContainerProvisioner()
+    provisioner._db = db
+    provisioner._k8s_available = True
+    provisioner._ide_creation_plan = AsyncMock(return_value={"digest": DIGEST})
+
+    async def create_pod(job_id, *, _creation_reservation, **_):
+        _creation_reservation["runtime_incarnation"] = await publish_ide_pod(
+            db, job_id, _creation_reservation
+        )
+        return "10.42.0.31"
+
+    provisioner._create_ide_pod_reserved = AsyncMock(side_effect=create_pod)
+    service = IdeSessionService()
+    service.connect(db, None, None, container_provisioner=provisioner)
+    service._schedule_restore_task = MagicMock()
+    return service
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["completed", "cancelled", "failed"])
+async def test_open_ide_works_after_its_job_ended_while_the_ide_was_open(
+    db, monkeypatch, ending
+):
+    job_id = await new_job(db, "pending_review")
+    first = await open_ide(db, job_id)
+    assert await db.update_job_status(job_id, status=ending)
+    [removal] = await cleanup_rows(db, job_id)
+    assert (removal["target_disposition"], removal["resource_policy"]) == (
+        "deleted",
+        "terminal_reclaim",
+    )
+    await settle_ide_cleanup(db, job_id, removal["id"], first)
+    # Not Stop's ``expired``: the end of the job removed the IDE for good.
+    record = await ide_record(db, job_id)
+    assert (record["status"], record["_runtime_incarnation"]) == ("deleted", first)
+    service = ide_service(db, monkeypatch)
+
+    assert (await service.start_session(job_id))["status"] == "restoring"
+
+    scheduled = service._schedule_restore_task.call_args.kwargs
+    assert scheduled["restore_operation_id"] == first
+    await service._create_or_resume_k8s_ide(
+        job_id,
+        operation_id=scheduled["restore_operation_id"],
+        creation_reservation=scheduled["creation_reservation"],
+        expected_runtime=scheduled["expected_restore_runtime"],
+    )
+    service._container_provisioner._create_ide_pod_reserved.assert_awaited_once()
+    record = await ide_record(db, job_id)
+    assert record["status"] == "active"
+    second = record["_runtime_incarnation"]
+    assert second != first
+
+    # Stop and Delete work on it as on any other IDE of a finished job.
+    await stop_ide(db, job_id, second)
+    assert await complete_history(db, job_id) is True
+    assert await db.job_workspace_delete_blocker(job_id) is None
+    assert await db.delete_job(job_id) is True

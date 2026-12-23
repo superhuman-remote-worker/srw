@@ -19648,7 +19648,7 @@ class PostgresDB:
         """A terminal Job may create only its owner-requested, supported IDE."""
 
         session = state.get("ide_session")
-        statuses = {"restoring", "expired", "failed"}
+        statuses = {"restoring", "expired", "deleted", "failed"}
         if allow_live:
             statuses.update({"active", "idle"})
         if not isinstance(session, dict) or session.get("status") not in statuses:
