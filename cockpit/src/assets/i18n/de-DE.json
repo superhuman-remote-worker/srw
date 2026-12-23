@@ -298,7 +298,7 @@
     "lastSynced": "Zuletzt synchronisiert",
     "refresh": "Canvas-Status aktualisieren",
     "download": "Datei herunterladen",
-    "staticHtmlNotice": "Diese Vorschau blendet die Skripte und Styles der Seite aus Sicherheitsgründen aus. Lade die Datei herunter, um sie in deinem Browser zu öffnen.",
+    "staticHtmlNotice": "Diese Vorschau blendet die Skripte und Styles der Seite aus Sicherheitsgründen aus. Laden Sie die Datei herunter, um sie in Ihrem Browser zu öffnen.",
     "popOut": "Canvas in einem neuen Fenster öffnen",
     "close": "Canvas schließen",
     "open": "Canvas öffnen",
@@ -552,7 +552,7 @@
     "never": "Nie",
     "default": "Standard",
     "noKey": "(kein Schlüssel)",
-    "modelNotAvailable": "{{model}} — für dich nicht verfügbar"
+    "modelNotAvailable": "{{model}} — für Sie nicht verfügbar"
   },
   "externalImage": {
     "title": "Externes Bild blockiert",
@@ -596,7 +596,7 @@
     "logout": "Abmelden",
     "customize": "Anpassen",
     "backToApp": "Zurück zur App",
-    "jobsAwaitingReview": "{{count}} Aufträge warten auf deine Prüfung",
+    "jobsAwaitingReview": "{{count}} Aufträge warten auf Ihre Prüfung",
     "collapseSidebar": "Seitenleiste einklappen",
     "openSidebar": "Seitenleiste öffnen",
     "resizeSidebar": "Seitenleiste anpassen",
@@ -613,21 +613,21 @@
       "sessionFiles": "Sitzungsdateien",
       "end": "Sitzung beenden",
       "resume": "Sitzung fortsetzen",
-      "endRetryable": "Das Beenden hat begonnen, die Bereinigung ist aber noch nicht abgeschlossen. Wähle gleich noch einmal „Sitzung beenden“, um es erneut zu versuchen.",
-      "deleteRetryable": "Diese Sitzung wird noch heruntergefahren und konnte noch nicht gelöscht werden. Versuche es gleich unter „Alle Sitzungen anzeigen“ erneut.",
+      "endRetryable": "Das Beenden hat begonnen, die Bereinigung ist aber noch nicht abgeschlossen. Wählen Sie gleich noch einmal „Sitzung beenden“, um es erneut zu versuchen.",
+      "deleteRetryable": "Diese Sitzung wird noch heruntergefahren und konnte noch nicht gelöscht werden. Versuchen Sie es gleich unter „Alle Sitzungen anzeigen“ erneut.",
       "saveToMemory": "Ins Gedächtnis übernehmen",
-      "memorySaving": "Diese Sitzung wird in dein Gedächtnis übernommen …",
+      "memorySaving": "Diese Sitzung wird in Ihr Gedächtnis übernommen …",
       "memorySaved": "Ins Gedächtnis übernommen: {{added}} Zeile(n) hinzugefügt, {{removed}} entfernt.",
-      "memoryNoChange": "Geprüft: Aus dieser Sitzung musste nichts in deine Notizen.",
+      "memoryNoChange": "Geprüft: Aus dieser Sitzung musste nichts in Ihre Notizen.",
       "memoryNothingNew": "Seit der letzten Übernahme ist in dieser Sitzung nichts Neues dazugekommen.",
-      "memoryStillRunning": "Die Übernahme läuft noch. Deine Notizen ändern sich, sobald sie fertig ist.",
-      "memoryFailed": "Die Übernahme ins Gedächtnis ist fehlgeschlagen. Versuch es später noch einmal.",
+      "memoryStillRunning": "Die Übernahme läuft noch. Ihre Notizen ändern sich, sobald sie fertig ist.",
+      "memoryFailed": "Die Übernahme ins Gedächtnis ist fehlgeschlagen. Versuchen Sie es später noch einmal.",
       "memoryRefused": {
         "not_yours": "Nur die Person, der die Sitzung gehört, kann sie in ihr Gedächtnis übernehmen.",
         "not_a_session": "Threads von Officers, Konferenzen und Subagenten werden nicht ins Gedächtnis übernommen.",
         "no_grant": "Diese Sitzung nutzt kein persönliches Gedächtnis.",
         "switched_off": "Das persönliche Gedächtnis ist in diesem Projekt ausgeschaltet.",
-        "paused": "Dein Gedächtnis ist pausiert.",
+        "paused": "Ihr Gedächtnis ist pausiert.",
         "not_available": "Das persönliche Gedächtnis ist gerade nicht verfügbar."
       }
     }
@@ -640,7 +640,7 @@
       "save": "Liste speichern",
       "allowAll": "Alle Modelle erlauben",
       "unsaved": "Nicht gespeicherte Änderungen",
-      "hint": "Hier dürfen nur die angehakten Modelle genutzt werden. Speichere eine leere Liste oder wähle „Alle Modelle erlauben“, um die Liste zu entfernen."
+      "hint": "Hier dürfen nur die angehakten Modelle genutzt werden. Speichern Sie eine leere Liste oder wählen Sie „Alle Modelle erlauben“, um die Liste zu entfernen."
     },
     "lockedShort": "Erfordert eine Freigabe",
     "locked": {
@@ -729,7 +729,7 @@
     "new": "Neue Automation",
     "list": {
       "empty": "Noch keine Automationen",
-      "emptyDetail": "Mit Zeitplänen laufen deine Agenten von selbst — zum Beispiel jeden Montagmorgen Instagram-Posts entwerfen.",
+      "emptyDetail": "Mit Zeitplänen laufen Ihre Agenten von selbst — zum Beispiel jeden Montagmorgen Instagram-Posts entwerfen.",
       "enabled": "Aktiv",
       "disabled": "Pausiert",
       "expert": "Experte",
@@ -741,7 +741,7 @@
       "view": "Ansehen",
       "toggleAria": "Automation aktivieren oder pausieren",
       "confirmDelete": "Die Automation \"{{name}}\" löschen? Das kann nicht rückgängig gemacht werden.",
-      "softCap": "Du hast {{count}} Automationen. Empfohlen sind höchstens 20 — überlege, vorhandene zusammenzuführen, bevor du weitere anlegst.",
+      "softCap": "Sie haben {{count}} Automationen. Empfohlen sind höchstens 20 — überlegen Sie, vorhandene zusammenzuführen, bevor Sie weitere anlegen.",
       "projectFilter": {
         "label": "Gefiltert auf {{name}} · {{count}} Automation(en)",
         "fallbackName": "dieses Projekt",
@@ -756,7 +756,7 @@
       "titleCreate": "Neue Automation",
       "titleEdit": "Automation bearbeiten",
       "titleView": "Automation",
-      "readOnly": "Du kannst diese Automation ansehen. Ändern können sie nur ihr Eigentümer, die Bearbeiter und Eigentümer ihres Projekts und Systemadministratoren.",
+      "readOnly": "Sie können diese Automation ansehen. Ändern können sie nur ihr Eigentümer, die Bearbeiter und Eigentümer ihres Projekts und Systemadministratoren.",
       "name": "Name",
       "namePlaceholder": "z. B. Montag Instagram-Entwürfe",
       "description": "Beschreibung (optional)",
@@ -786,13 +786,13 @@
       "defaultConnectors": "Standardkonnektoren verwenden",
       "model": "Modell",
       "expertDefault": "Modell des Experten verwenden",
-      "onDemandNote": "Kein Zeitplan. Die Automation läuft, wenn du „Jetzt ausführen“ wählst oder ein anderes System sie über die API startet.",
+      "onDemandNote": "Kein Zeitplan. Die Automation läuft, wenn Sie „Jetzt ausführen“ wählen oder ein anderes System sie über die API startet.",
       "incomingLive": "Eingehende Live-Session",
       "liveConnectors": "Live-Connectors",
       "primaryConnector": "Primärer Connector",
       "additionalConnectors": "Weitere Connectors (optional)",
       "noLiveConnectors": "Keine verfügbaren Live-Connectors. Unter Connectors eine Telefonleitung hinzufügen.",
-      "noLiveConnectorsChooseProject": "Keine verfügbaren Live-Connectors. Telefonleitungen eines Projekts erscheinen, sobald du oben dieses Projekt auswählst.",
+      "noLiveConnectorsChooseProject": "Keine verfügbaren Live-Connectors. Telefonleitungen eines Projekts erscheinen, sobald Sie oben dieses Projekt auswählen.",
       "liveConnectorRequired": "Einen primären Live-Connector auswählen.",
       "project": "Projekt",
       "noProject": "Kein Projekt",
@@ -801,11 +801,11 @@
     },
     "preview": {
       "timezoneNote": "Zeiten in {{tz}}. Der Orchestrator speichert intern in UTC und beachtet Sommerzeit automatisch.",
-      "invalid": "Gib einen gültigen Cron-Ausdruck mit fünf Feldern ein."
+      "invalid": "Geben Sie einen gültigen Cron-Ausdruck mit fünf Feldern ein."
     },
     "escapeHatch": {
       "title": "Mehr als nur Zeitpläne?",
-      "body": "Rufe die SRW-API aus n8n, Zapier, eigenen Skripten oder jedem HTTP-Client auf. Webhooks, verzweigte Workflows und E-Mail-Auslöser baust du in diesen Werkzeugen und lässt sie SRW-Aufträge starten.",
+      "body": "Rufen Sie die SRW-API aus n8n, Zapier, eigenen Skripten oder jedem HTTP-Client auf. Webhooks, verzweigte Workflows und E-Mail-Auslöser bauen Sie in diesen Werkzeugen und lassen sie SRW-Aufträge starten.",
       "apiDocs": "API-Dokumentation",
       "guide": "Externer API-Leitfaden",
       "createKey": "API-Schlüssel anlegen"
@@ -813,7 +813,7 @@
     "errors": {
       "generic": "Etwas ist schiefgegangen. Bitte erneut versuchen.",
       "liveConnectorTaken": "Bereits von Automation {{name}} verwendet",
-      "linkedMissing": "Diese Automation ließ sich nicht öffnen. Vielleicht wurde sie gelöscht, oder du hast keinen Zugriff mehr darauf."
+      "linkedMissing": "Diese Automation ließ sich nicht öffnen. Vielleicht wurde sie gelöscht, oder Sie haben keinen Zugriff mehr darauf."
     }
   },
   "sessions": {
@@ -867,13 +867,13 @@
       "projectArchivedWarning": "Ein archiviertes Projekt ist weiterhin ausgewählt — eine Sitzung darauf wird abgelehnt. Wählen Sie es ab oder heben Sie die Archivierung auf.",
       "projectsHint": "Wählen Sie das Projekt, in dem diese Sitzung arbeitet.",
       "creating": "Wird erstellt...",
-      "failed": "Die Sitzung konnte nicht erstellt werden. Passe die Einstellungen unten an und versuche es erneut.",
+      "failed": "Die Sitzung konnte nicht erstellt werden. Passen Sie die Einstellungen unten an und versuchen Sie es erneut.",
       "cancel": "Abbrechen",
       "expertLabel": "Experte",
       "expertLoading": "Experten werden geladen...",
       "expertSelectedPrefix": "Ausgewählt:",
       "createSession": "Sitzung erstellen",
-      "settingsStillLoading": "Die Einstellungen werden noch geladen. Versuche es gleich noch einmal."
+      "settingsStillLoading": "Die Einstellungen werden noch geladen. Versuchen Sie es gleich noch einmal."
     },
     "configDrift": {
       "title": "Ein Teil der Einrichtung dieser Sitzung ist nicht mehr vorhanden",
@@ -1278,10 +1278,10 @@
       },
       "modelNotices": {
         "title": "Für diesen Job geänderte Modelle",
-        "usedYours": "Dein Standardmodell ({{slot}}) {{skipped}} ist für dich nicht verfügbar, deshalb nutzt dieser Job {{used}}.",
-        "used": "Das Modell ({{slot}}) {{skipped}} ist für dich nicht verfügbar, deshalb nutzt dieser Job {{used}}.",
-        "offYours": "Dein Standardmodell ({{slot}}) {{skipped}} ist für dich nicht verfügbar, deshalb ist das Modell ({{slot}}) ausgeschaltet.",
-        "off": "Das Modell ({{slot}}) {{skipped}} ist für dich nicht verfügbar, deshalb ist das Modell ({{slot}}) ausgeschaltet.",
+        "usedYours": "Ihr Standardmodell ({{slot}}) {{skipped}} ist für Sie nicht verfügbar, deshalb nutzt dieser Job {{used}}.",
+        "used": "Das Modell ({{slot}}) {{skipped}} ist für Sie nicht verfügbar, deshalb nutzt dieser Job {{used}}.",
+        "offYours": "Ihr Standardmodell ({{slot}}) {{skipped}} ist für Sie nicht verfügbar, deshalb ist das Modell ({{slot}}) ausgeschaltet.",
+        "off": "Das Modell ({{slot}}) {{skipped}} ist für Sie nicht verfügbar, deshalb ist das Modell ({{slot}}) ausgeschaltet.",
         "slot": {
           "llm": "Hauptmodell",
           "auxiliary": "Hilfsmodell",
@@ -1534,7 +1534,7 @@
       "vcpuHoursShort": "vCPU-Std.",
       "memoryGibHoursShort": "RAM-GiB-Std.",
       "memoryBreakdownUnavailable": "Arbeitsspeicher ist in dieser älteren Aufschlüsselung nicht verfügbar, da GiB-Stunden nicht nach Kategorie getrennt sind.",
-      "pageDescCloud": "LLM-Token sowie Workspace-CPU- und Arbeitsspeicher-Zuweisungen werden im Nutzungs-Ledger erfasst und auf deine Sichtbarkeit begrenzt. CPU und Arbeitsspeicher bleiben getrennte Größen. Die kanonischen Kosten verwenden die im Ledger gespeicherten Tarife; die Cloud-Karten bewerten Compute zur Planung neu, ohne den Verlauf zu verändern.",
+      "pageDescCloud": "LLM-Token sowie Workspace-CPU- und Arbeitsspeicher-Zuweisungen werden im Nutzungs-Ledger erfasst und auf Ihre Sichtbarkeit begrenzt. CPU und Arbeitsspeicher bleiben getrennte Größen. Die kanonischen Kosten verwenden die im Ledger gespeicherten Tarife; die Cloud-Karten bewerten Compute zur Planung neu, ohne den Verlauf zu verändern.",
       "cloudEstimate": {
         "title": "Cloud-Vergleichsschätzung",
         "subtitle": "Aktuelle öffentliche Listenpreise für die in diesem Zeitraum angeforderten Workspace-CPU- und RAM-Ressourcen. Diese Werte dienen der Planung und sind keine Rechnungen.",
@@ -1638,12 +1638,12 @@
           "maxPaidImagesHint": "Bilder eines Modells mit API-Key zählen hierauf; 0 heißt keine Grenze. Bilder über das Abo zählen hier nicht.",
           "threshold": "Abo-Schwelle (%)",
           "thresholdHint": "Bildaufrufe über das Abo stoppen, sobald sein 5-Stunden- oder Wochenfenster diesen Anteil erreicht, damit der Chat den Rest behält.",
-          "invalid": "Gib eine ganze Zahl im gültigen Bereich ein.",
+          "invalid": "Geben Sie eine ganze Zahl im gültigen Bereich ein.",
           "saveFailed": "Die Bildeinstellungen konnten nicht gespeichert werden."
         },
-        "autoPinned": "Automatisch gewählt, weil kein Standard gesetzt war. Wähle ein anderes Modell, um ihn zu ändern.",
+        "autoPinned": "Automatisch gewählt, weil kein Standard gesetzt war. Wählen Sie ein anderes Modell, um ihn zu ändern.",
         "saveFailed": "Der Standard konnte nicht gespeichert werden.",
-        "emptyCatalog": "Der Modellkatalog ist leer. Füge oben einen Anbieter-Key oder Endpunkt hinzu, danach einen Standard auswählen.",
+        "emptyCatalog": "Der Modellkatalog ist leer. Fügen Sie oben einen Anbieter-Key oder Endpunkt hinzu, danach einen Standard auswählen.",
         "auxiliaryGroup": "Hilfsmodelle",
         "kind": {
           "chat": "Chat (Cluster-weiter Standard)",
@@ -1664,7 +1664,7 @@
         }
       },
       "discovery": {
-        "timeout": "Die Discovery dauert länger als erwartet. Versuche es mit „Rediscover“."
+        "timeout": "Die Discovery dauert länger als erwartet. Versuchen Sie es mit „Rediscover“."
       }
     },
     "viewMode": {
@@ -1751,10 +1751,10 @@
     }
   },
   "emptyCatalog": {
-    "bannerUser": "Noch keine Modelle verfügbar — bitte eine Administratorin oder einen Administrator, unter Einstellungen → Modelle eines hinzuzufügen.",
-    "bannerNoneAllowed": "Für dich sind keine Modelle verfügbar — wende dich an eine Administratorin oder einen Administrator.",
-    "bannerAdmin": "Noch keine LLMs konfiguriert — konfiguriere unter Einstellungen → Modelle → Anbieter einen Anbieter, um die App zu nutzen.",
-    "pickerCta": "Konfiguriere einen Anbieter, um diese Auswahl zu aktivieren.",
+    "bannerUser": "Noch keine Modelle verfügbar — bitten Sie eine Administratorin oder einen Administrator, unter Einstellungen → Modelle eines hinzuzufügen.",
+    "bannerNoneAllowed": "Für Sie sind keine Modelle verfügbar — wenden Sie sich an eine Administratorin oder einen Administrator.",
+    "bannerAdmin": "Noch keine LLMs konfiguriert — konfigurieren Sie unter Einstellungen → Modelle → Anbieter einen Anbieter, um die App zu nutzen.",
+    "pickerCta": "Konfigurieren Sie einen Anbieter, um diese Auswahl zu aktivieren.",
     "dismiss": "Schließen"
   },
   "settings": {
@@ -1794,7 +1794,7 @@
       "reasoning": "Reasoning-Blöcke",
       "toolCalls": "Werkzeugaufrufe",
       "stopRingMotion": "Animation der Stopptaste",
-      "stopRingMotionHint": "Mit „Immer animieren“ dreht sich der Ring auch dann, wenn auf deinem Gerät reduzierte Bewegung aktiviert ist.",
+      "stopRingMotionHint": "Mit „Immer animieren“ dreht sich der Ring auch dann, wenn auf Ihrem Gerät reduzierte Bewegung aktiviert ist.",
       "motionSystem": "Systemeinstellung übernehmen",
       "motionAlways": "Immer animieren",
       "motionNever": "Nie animieren",
@@ -1850,8 +1850,8 @@
       "libraryAdd": "Hinzufügen",
       "libraryAdded": "Hinzugefügt",
       "libraryEmpty": "Keine Stimmen gefunden. Andere Suche versuchen.",
-      "previewCaveat": "„Hörprobe“ ist der Demo-Clip des Anbieters — nutze „Stimme testen“, um die tatsächliche Synthese zu hören, die anders klingen kann.",
-      "libraryPreviewCaveat": "Hörproben sind Demo-Clips des Anbieters und stimmen ggf. nicht mit der synthetisierten Ausgabe überein (Hintergrundrauschen, Klarheit). Füge eine Stimme hinzu und nutze dann „Stimme testen“, um das echte Ergebnis zu hören.",
+      "previewCaveat": "„Hörprobe“ ist der Demo-Clip des Anbieters — nutzen Sie „Stimme testen“, um die tatsächliche Synthese zu hören, die anders klingen kann.",
+      "libraryPreviewCaveat": "Hörproben sind Demo-Clips des Anbieters und stimmen ggf. nicht mit der synthetisierten Ausgabe überein (Hintergrundrauschen, Klarheit). Fügen Sie eine Stimme hinzu und nutzen Sie dann „Stimme testen“, um das echte Ergebnis zu hören.",
       "rewriteTitle": "Wie Nachrichten umformuliert werden",
       "rewriteReasoningLabel": "Reasoning beim Umformulieren",
       "rewriteReasoningHint": "Aus ist am schnellsten. Eingeschaltet wird die Umformulierung besser, verzögert aber das erste Audio, während das Modell nachdenkt.",
@@ -1860,7 +1860,7 @@
       "reasoningMedium": "Mittel",
       "reasoningHigh": "Hoch",
       "rewritePromptLabel": "Eigene Umformulierungs-Anweisungen (optional)",
-      "rewritePromptHint": "Deine dauerhaften Vorgaben, wie Nachrichten vorgelesen werden — z. B. „gib mir bei langen Nachrichten eine Kurzfassung“, „Tabellen überspringen“, „Code-Dateinamen weglassen“. Diese haben Vorrang vor den Standardregeln (außer: es werden nie Fakten erfunden oder Zahlen und Namen geändert).",
+      "rewritePromptHint": "Ihre dauerhaften Vorgaben, wie Nachrichten vorgelesen werden — z. B. „gib mir bei langen Nachrichten eine Kurzfassung“, „Tabellen überspringen“, „Code-Dateinamen weglassen“. Diese haben Vorrang vor den Standardregeln (außer: es werden nie Fakten erfunden oder Zahlen und Namen geändert).",
       "rewritePromptPlaceholder": "z. B. Lange Nachrichten zusammenfassen und Tabellen überspringen…",
       "rewritePromptCounter": "{{left}} Zeichen übrig.",
       "rewriteSave": "Umformulierung speichern"
@@ -1874,19 +1874,19 @@
     },
     "apiKeys": {
       "title": "Personal Access Tokens",
-      "desc": "Bearer-Tokens für Automatisierungs-Tools, die direkt mit der Orchestrator-API kommunizieren. Jedes Token hat eigene Action-Scopes und ein eigenes Ablaufdatum. Verlorene Tokens können nicht wiederhergestellt werden — erstelle einfach ein neues.",
-      "existingTitle": "Deine Tokens",
+      "desc": "Bearer-Tokens für Automatisierungs-Tools, die direkt mit der Orchestrator-API kommunizieren. Jedes Token hat eigene Action-Scopes und ein eigenes Ablaufdatum. Verlorene Tokens können nicht wiederhergestellt werden — erstellen Sie einfach ein neues.",
+      "existingTitle": "Ihre Tokens",
       "colName": "Name",
       "colScopes": "Scopes",
       "colHint": "Token",
       "colLastUsed": "Zuletzt verwendet",
       "colExpires": "Läuft ab",
-      "empty": "Noch keine Tokens. Unten kannst du eines erstellen.",
+      "empty": "Noch keine Tokens. Unten können Sie eines erstellen.",
       "rotate": "Rotieren",
       "revoke": "Widerrufen",
       "rotatedBadge": "Wird rotiert",
       "createTitle": "Neues Token erstellen",
-      "createDesc": "Wähle nur die Scopes, die die Automatisierung tatsächlich benötigt. Der Admin-Scope ist an deine Admin-Rolle gebunden und erlaubt destruktive Operationen.",
+      "createDesc": "Wählen Sie nur die Scopes, die die Automatisierung tatsächlich benötigt. Der Admin-Scope ist an Ihre Admin-Rolle gebunden und erlaubt destruktive Operationen.",
       "namePlaceholder": "Token-Name (z. B. n8n Produktion)",
       "scopesLegend": "Scopes",
       "scopes": {
@@ -1896,18 +1896,18 @@
         "chatWrite": "Sitzungen erstellen, Nachrichten senden, Slash-Befehle ausführen.",
         "knowledgeRead": "Wissen durchsuchen, Quellen und Zitate auflisten.",
         "knowledgeWrite": "Wissensnotizen und Zitate erstellen, ändern, löschen.",
-        "resourcesWrite": "Manifeste anwenden und löschen: die Konfiguration deines Kontos und der Projekte ändern, die du bearbeiten darfst. Das ändert, was spätere Jobs ausführen.",
-        "projectsWrite": "Zusammen mit dem Scope darüber: deine Projekte über Manifeste erstellen, ändern und löschen, einschließlich dessen, was der Officer eines Projekts ausgeben darf.",
-        "memoryRead": "Deine persönliche Gedächtnisnotiz und ihren Verlauf lesen.",
-        "memoryWrite": "Deine persönliche Gedächtnisnotiz ändern, wiederherstellen, pausieren und löschen.",
+        "resourcesWrite": "Manifeste anwenden und löschen: die Konfiguration Ihres Kontos und der Projekte ändern, die Sie bearbeiten dürfen. Das ändert, was spätere Jobs ausführen.",
+        "projectsWrite": "Zusammen mit dem Scope darüber: Ihre Projekte über Manifeste erstellen, ändern und löschen, einschließlich dessen, was der Officer eines Projekts ausgeben darf.",
+        "memoryRead": "Ihre persönliche Gedächtnisnotiz und ihren Verlauf lesen.",
+        "memoryWrite": "Ihre persönliche Gedächtnisnotiz ändern, wiederherstellen, pausieren und löschen.",
         "admin": "Sudo-Freigaben, Benutzer-/Projekt-Verwaltung, Konnektor-Verwaltung."
       },
       "expiryLabel": "Ablaufdatum",
       "expiryNever": "Läuft nie ab (mit Warnung)",
       "create": "Token erstellen",
       "creating": "Wird erstellt…",
-      "copyWarning": "Kopiere dieses Token jetzt — es wird nicht erneut angezeigt.",
-      "copyDetail": "Speichere es in deinem Passwort-Manager oder in deinen n8n-Credentials. Jeder mit diesem Token kann die Orchestrator-API in deinem Namen innerhalb der gewählten Scopes aufrufen.",
+      "copyWarning": "Kopieren Sie dieses Token jetzt — es wird nicht erneut angezeigt.",
+      "copyDetail": "Speichern Sie es in Ihrem Passwort-Manager oder in Ihren n8n-Credentials. Jeder mit diesem Token kann die Orchestrator-API in Ihrem Namen innerhalb der gewählten Scopes aufrufen.",
       "copyAck": "Ich habe das Token sicher kopiert.",
       "copyDone": "Fertig",
       "usageTitle": "Verwendung",
@@ -1915,21 +1915,21 @@
     },
     "sshKeys": {
       "title": "SSH-Schlüssel",
-      "desc": "Öffentliche Schlüssel, die deine SSH-Verbindungen zu Sitzungs-Workspaces authentifizieren. Ein Schlüssel bestätigt deine Identität erst, wenn du nachgewiesen hast, dass du den passenden privaten Schlüssel besitzt.",
-      "existingTitle": "Deine Schlüssel",
+      "desc": "Öffentliche Schlüssel, die Ihre SSH-Verbindungen zu Sitzungs-Workspaces authentifizieren. Ein Schlüssel bestätigt Ihre Identität erst, wenn Sie nachgewiesen haben, dass Sie den passenden privaten Schlüssel besitzen.",
+      "existingTitle": "Ihre Schlüssel",
       "colName": "Name",
       "colType": "Typ",
       "colFingerprint": "Fingerabdruck",
       "colCreated": "Hinzugefügt",
       "colLastUsed": "Zuletzt verwendet",
       "disabledBadge": "Deaktiviert",
-      "empty": "Noch keine SSH-Schlüssel. Füge unten einen hinzu, um dich per SSH zu verbinden.",
+      "empty": "Noch keine SSH-Schlüssel. Fügen Sie unten einen hinzu, um sich per SSH zu verbinden.",
       "addTitle": "Schlüssel hinzufügen",
-      "addDesc": "Die Registrierung eines Schlüssels erfolgt in zwei Schritten: Zuerst weist du nach, dass du den privaten Schlüssel besitzt, dann fügst du den öffentlichen Schlüssel und die daraus erzeugte Signatur ein.",
+      "addDesc": "Die Registrierung eines Schlüssels erfolgt in zwei Schritten: Zuerst weisen Sie nach, dass Sie den privaten Schlüssel besitzen, dann fügen Sie den öffentlichen Schlüssel und die daraus erzeugte Signatur ein.",
       "addButton": "SSH-Schlüssel hinzufügen",
       "requestingChallenge": "Challenge wird angefordert…",
-      "step1Title": "Schritt 1 — Nachweisen, dass du den privaten Schlüssel besitzt",
-      "step1Desc": "Führe diesen Befehl mit dem privaten Schlüssel aus, den du registrieren möchtest, und kopiere anschließend den öffentlichen Schlüssel sowie die erzeugte Signatur.",
+      "step1Title": "Schritt 1 — Nachweisen, dass Sie den privaten Schlüssel besitzen",
+      "step1Desc": "Führen Sie diesen Befehl mit dem privaten Schlüssel aus, den Sie registrieren möchten, und kopieren Sie anschließend den öffentlichen Schlüssel sowie die erzeugte Signatur.",
       "step2Title": "Schritt 2 — Schlüssel registrieren",
       "namePlaceholder": "Schlüsselname (z. B. Arbeitslaptop)",
       "publicKeyPlaceholder": "Öffentlichen Schlüssel einfügen (z. B. Inhalt von ~/.ssh/id_ed25519.pub)",
@@ -1939,37 +1939,37 @@
     },
     "memory": {
       "title": "Gedächtnis",
-      "loading": "Deine Notizen werden geladen…",
-      "whereLives": "Diese Notiz liegt in deinem persönlichen Vault, in memory/MEMORY.md.",
+      "loading": "Ihre Notizen werden geladen…",
+      "whereLives": "Diese Notiz liegt in Ihrem persönlichen Vault, in memory/MEMORY.md.",
       "openVault": "Vault öffnen",
-      "whoReads": "Wer sie sonst lesen kann: die Leute, die diese Installation betreiben, und Administratoren, wenn sie eine deiner Sitzungen öffnen.",
-      "removing": "Eine entfernte Zeile fehlt in künftigen Sitzungen. Frühere Fassungen bleiben im Verlauf deines Vaults.",
+      "whoReads": "Wer sie sonst lesen kann: die Leute, die diese Installation betreiben, und Administratoren, wenn sie eine Ihrer Sitzungen öffnen.",
+      "removing": "Eine entfernte Zeile fehlt in künftigen Sitzungen. Frühere Fassungen bleiben im Verlauf Ihres Vaults.",
       "unavailable": "Das Gedächtnis ist nicht verfügbar: {{reason}}.",
       "reasons": {
         "switched_off": "das persönliche Gedächtnis ist für diese Installation ausgeschaltet",
-        "no_personal_project": "du hast kein persönliches Projekt",
-        "other_members": "dein persönliches Projekt hat weitere Mitglieder",
-        "shared_default_project": "ein anderes Konto teilt dein persönliches Projekt",
-        "no_vault": "dein persönlicher Vault wird noch angelegt",
-        "legacy_vault": "dein Vault liegt in einem älteren Repository",
-        "foreign_vault": "dein Vault liegt auf einem anderen Git-Server",
-        "file_missing": "die Gedächtnisdatei fehlt in deinem Vault",
-        "file_unreadable": "die Gedächtnisdatei in deinem Vault ist nicht lesbar"
+        "no_personal_project": "Sie haben kein persönliches Projekt",
+        "other_members": "Ihr persönliches Projekt hat weitere Mitglieder",
+        "shared_default_project": "ein anderes Konto teilt Ihr persönliches Projekt",
+        "no_vault": "Ihr persönlicher Vault wird noch angelegt",
+        "legacy_vault": "Ihr Vault liegt in einem älteren Repository",
+        "foreign_vault": "Ihr Vault liegt auf einem anderen Git-Server",
+        "file_missing": "die Gedächtnisdatei fehlt in Ihrem Vault",
+        "file_unreadable": "die Gedächtnisdatei in Ihrem Vault ist nicht lesbar"
       },
       "writeBack": "Gespeicherte Kopie in den Vault zurückschreiben",
-      "writeBackConfirm": "Die Kopie, die SRW aufbewahrt, als memory/MEMORY.md in deinen Vault zurückschreiben?",
+      "writeBackConfirm": "Die Kopie, die SRW aufbewahrt, als memory/MEMORY.md in Ihren Vault zurückschreiben?",
       "pauseLabel": "Gedächtnis in meinen Sitzungen nutzen",
-      "paused": "Das Gedächtnis ist pausiert. Deine Sitzungen sehen und ändern diese Notiz nicht, bis du es wieder einschaltest.",
-      "noteTitle": "Deine Notiz",
+      "paused": "Das Gedächtnis ist pausiert. Ihre Sitzungen sehen und ändern diese Notiz nicht, bis Sie es wieder einschalten.",
+      "noteTitle": "Ihre Notiz",
       "usage": "{{used}} von {{max}} Zeilen",
       "overLimits": "Die Notiz ist länger als erlaubt. Sitzungen sehen nur den ersten Teil; neue Zeilen werden abgelehnt, bis sie kürzer ist.",
-      "conflict": "Deine Notizen haben sich geändert, während du sie bearbeitet hast. Jetzt steht hier die aktuelle Fassung; dein Text bleibt unten stehen, damit du ihn noch einmal speichern kannst.",
-      "saved": "Gespeichert. Deine Notizen haben {{used}} von {{max}} Zeilen.",
+      "conflict": "Ihre Notizen haben sich geändert, während Sie sie bearbeitet haben. Jetzt steht hier die aktuelle Fassung; Ihr Text bleibt unten stehen, damit Sie ihn noch einmal speichern können.",
+      "saved": "Gespeichert. Ihre Notizen haben {{used}} von {{max}} Zeilen.",
       "added": "Hinzugefügt:",
       "removed": "Entfernt:",
-      "empty": "Deine Notizen sind noch leer. Deine Sitzungen ergänzen Zeilen, während du arbeitest, und du kannst eigene hinzufügen.",
+      "empty": "Ihre Notizen sind noch leer. Ihre Sitzungen ergänzen Zeilen, während Sie arbeiten, und Sie können eigene hinzufügen.",
       "editLabel": "Diese Zeile ändern",
-      "addPlaceholder": "Etwas, das deine Sitzungen über dich wissen sollen",
+      "addPlaceholder": "Etwas, das Ihre Sitzungen über Sie wissen sollen",
       "add": "Hinzufügen",
       "historyTitle": "Verlauf",
       "showHistory": "Verlauf anzeigen",
@@ -1977,12 +1977,12 @@
       "older": "Ältere Änderungen",
       "view": "Ansehen",
       "restore": "Wiederherstellen",
-      "restoreConfirm": "Diese Fassung zu deiner Notiz machen? Die aktuelle Fassung bleibt im Verlauf.",
+      "restoreConfirm": "Diese Fassung zu Ihrer Notiz machen? Die aktuelle Fassung bleibt im Verlauf.",
       "session": "Sitzung",
       "writer": {
         "agent": "Eine Sitzung",
         "review": "Die Gedächtnis-Prüfung",
-        "user": "Du",
+        "user": "Sie",
         "system": "SRW"
       },
       "writerOutside": "Außerhalb von SRW geändert",
@@ -1995,9 +1995,9 @@
         "restore": "hat eine Fassung wiederhergestellt"
       },
       "deleteAllTitle": "Alles löschen",
-      "deleteAllDesc": "Entfernt die Notiz. Deine Sitzungen beginnen ohne sie; frühere Fassungen bleiben im Verlauf deines Vaults.",
+      "deleteAllDesc": "Entfernt die Notiz. Ihre Sitzungen beginnen ohne sie; frühere Fassungen bleiben im Verlauf Ihres Vaults.",
       "deleteAll": "Alles löschen",
-      "deleteAllConfirm": "Deine ganze Notiz löschen? Frühere Fassungen bleiben im Verlauf deines Vaults."
+      "deleteAllConfirm": "Ihre ganze Notiz löschen? Frühere Fassungen bleiben im Verlauf Ihres Vaults."
     },
     "preferences": {
       "title": "Voreinstellungen",
@@ -2025,24 +2025,24 @@
       "save": "Voreinstellungen speichern",
       "unavailable": "nicht verfügbar",
       "modelUnavailable": "{{model}} ist nicht mehr verfügbar. Neue Arbeit verwendet den Systemstandard, bis Sie ein anderes Modell wählen und speichern.",
-      "modelNotAllowed": "{{model}} ist für dich nicht verfügbar. Neue Arbeit verwendet das nächste Modell, das du nutzen darfst, bis du ein anderes Modell wählst und speicherst.",
+      "modelNotAllowed": "{{model}} ist für Sie nicht verfügbar. Neue Arbeit verwendet das nächste Modell, das Sie nutzen dürfen, bis Sie ein anderes Modell wählen und speichern.",
       "unsaved": "Ungespeicherte Änderungen",
       "saveFailed": "Die Voreinstellungen konnten nicht gespeichert werden."
     },
     "expertDefaults": {
       "title": "Standard-Assistenten",
-      "desc": "Wähle den Datenbank-Experten, der für neue Aufträge und Sitzungen vorausgewählt wird. Die Modell- und Verhaltensvorgaben darunter füllen nur Felder aus, die der ausgewählte Experte offenlässt.",
+      "desc": "Wählen Sie den Datenbank-Experten, der für neue Aufträge und Sitzungen vorausgewählt wird. Die Modell- und Verhaltensvorgaben darunter füllen nur Felder aus, die der ausgewählte Experte offenlässt.",
       "worker": "Neue Aufträge",
       "session": "Neue Sitzungen",
       "useApplication": "Anwendungsstandard verwenden",
       "customize": "Kopie anpassen",
       "clear": "Persönlichen Standard entfernen",
       "manage": "Meine Experten verwalten",
-      "restricted": "Dein Administrator verwaltet die Standard-Assistenten. Eine ältere persönliche Auswahl kannst du weiterhin entfernen.",
+      "restricted": "Ihr Administrator verwaltet die Standard-Assistenten. Eine ältere persönliche Auswahl können Sie weiterhin entfernen.",
       "effective": "Aktiv: {{name}} ({{source}})",
       "source": {
         "application": "Anwendungsstandard",
-        "user": "dein Standard",
+        "user": "Ihr Standard",
         "project": "Projektstandard",
         "explicit": "explizite Auswahl"
       }
@@ -2052,10 +2052,10 @@
       "modelDefault": "Modellvorgabe verwenden",
       "alwaysSteer": "Eingabe steuert immer nach",
       "alwaysQueue": "Eingabe reiht immer ein",
-      "enterHint": "Lege fest, wie die Eingabetaste Folgenachrichten sendet. Auf dem Smartphone fügt sie eine neue Zeile ein.",
-      "steerWarning": "Beim Nachsteuern können einige Modelle frühere Anweisungen aus dem Blick verlieren. Für eine separate Aufgabe kannst du weiterhin Einreihen wählen.",
+      "enterHint": "Legen Sie fest, wie die Eingabetaste Folgenachrichten sendet. Auf dem Smartphone fügt sie eine neue Zeile ein.",
+      "steerWarning": "Beim Nachsteuern können einige Modelle frühere Anweisungen aus dem Blick verlieren. Für eine separate Aufgabe können Sie weiterhin Einreihen wählen.",
       "title": "Sitzungen",
-      "desc": "Standardwerte für deine Sitzungen. Du kannst sie in jeder Sitzung überschreiben.",
+      "desc": "Standardwerte für Ihre Sitzungen. Sie können sie in jeder Sitzung überschreiben.",
       "model": "Modell",
       "modelPlaceholder": "z. B. claude-sonnet-4-6",
       "defaultPrefix": "Standard:",
@@ -2064,7 +2064,7 @@
       "permissionReadOnly": "Nur lesen",
       "permissionAutoAccept": "Auto-akzeptieren",
       "permissionAutonomous": "Autonom",
-      "workspaceMoved": "Den Arbeitsbereich für neue Sitzungen legen die Einstellungen deines persönlichen Projekts fest.",
+      "workspaceMoved": "Den Arbeitsbereich für neue Sitzungen legen die Einstellungen Ihres persönlichen Projekts fest.",
       "workspaceMovedLink": "Persönliches Projekt öffnen",
       "headlessMode": "Headless-Verhalten",
       "headlessModeDefault": "Standard (Eifrig)",
@@ -2283,15 +2283,15 @@
   "projectOfficers": {
     "memory": "Gedächtnis des Offiziers",
     "shared": "Projektmitglieder können diese Datei lesen. Keine Zugangsdaten oder privaten Angaben eintragen.",
-    "unavailable": "Das Gedächtnis ist nicht verfügbar. Prüfe das Wissens-Repository des Projekts.",
+    "unavailable": "Das Gedächtnis ist nicht verfügbar. Prüfen Sie das Wissens-Repository des Projekts.",
     "noNotes": "Noch keine Einträge.",
     "words": "Wörter einer vorhandenen Zeile (optional)",
     "newLine": "Neuer Text",
     "replace": "Zeile ersetzen",
     "add": "Zeile hinzufügen",
     "remove": "Passende Zeile entfernen",
-    "stale": "Die Datei wurde geändert. Lade sie neu und prüfe deine Änderung.",
-    "saveFailed": "Speichern fehlgeschlagen. Prüfe, ob die Wörter genau eine Zeile treffen, und versuche es erneut.",
+    "stale": "Die Datei wurde geändert. Laden Sie sie neu und prüfen Sie Ihre Änderung.",
+    "saveFailed": "Speichern fehlgeschlagen. Prüfen Sie, ob die Wörter genau eine Zeile treffen, und versuchen Sie es erneut.",
     "talk": "Gespräch starten",
     "loading": "Offiziere werden geladen…",
     "retry": "Erneut versuchen",
@@ -2300,7 +2300,7 @@
     "example": "nachtschicht",
     "setup": "Offizier einrichten",
     "taken": "Dieser Name ist bereits vergeben.",
-    "defaults": "Verwende Kleinbuchstaben, Ziffern und Bindestriche. Der Offizier prüft alle 15 Minuten und kann bis zu 48 Arbeitsaufträge pro Tag starten.",
+    "defaults": "Verwenden Sie Kleinbuchstaben, Ziffern und Bindestriche. Der Offizier prüft alle 15 Minuten und kann bis zu 48 Arbeitsaufträge pro Tag starten.",
     "empty": "In diesem Projekt gibt es noch keine Offiziere.",
     "hold": "Anhalten",
     "held": "Angehalten",
@@ -2314,7 +2314,7 @@
     "last": "Letzter Auftrag",
     "never": "Noch keine Läufe",
     "missing": "Automation fehlt",
-    "failed": "Die Aktion ist fehlgeschlagen. Versuche es erneut.",
+    "failed": "Die Aktion ist fehlgeschlagen. Versuchen Sie es erneut.",
     "loadFailed": "Die Offiziere konnten nicht geladen werden."
   },
   "projectDetail": {
@@ -2347,7 +2347,7 @@
       "edit": "Bearbeiten",
       "archivedReadOnly": "Dieses Projekt ist archiviert. Beschreibung und Ziel sind schreibgeschützt — heben Sie die Archivierung auf, um sie zu bearbeiten.",
       "openFolder": "Projektordner öffnen",
-      "openMyCloud": "Meine Cloud öffnen (nur für dich)",
+      "openMyCloud": "Meine Cloud öffnen (nur für Sie)",
       "manageAutomations": "Automationen verwalten",
       "save": "Speichern",
       "cancel": "Abbrechen"
@@ -2414,7 +2414,7 @@
       "noCandidates": "Kein Konnektor passt zu dieser Suche.",
       "link": "Verknüpfen",
       "empty": "Noch keine Konnektoren verknüpft",
-      "emptyHint": "Verknüpfe einen Konnektor, damit die Jobs und Sitzungen dieses Projekts eine Datenbank, ein Repository oder einen anderen Dienst nutzen können.",
+      "emptyHint": "Verknüpfen Sie einen Konnektor, damit die Jobs und Sitzungen dieses Projekts eine Datenbank, ein Repository oder einen anderen Dienst nutzen können.",
       "colDescription": "Hinweis für die Agenten in diesem Projekt",
       "colAccess": "Zugriff",
       "descriptionPlaceholder": "Hinweis für die Agenten in diesem Projekt hinzufügen",
@@ -2432,7 +2432,7 @@
       "picker": {
         "open": "Konnektor verknüpfen",
         "close": "Schließen",
-        "nothingLeft": "Alle Konnektoren, die du verknüpfen kannst, sind bereits verknüpft.",
+        "nothingLeft": "Alle Konnektoren, die Sie verknüpfen können, sind bereits verknüpft.",
         "notListed": "Nicht dabei?",
         "create": "Konnektor anlegen"
       },
@@ -2497,7 +2497,7 @@
       "colJoined": "Beigetreten",
       "colActions": "Aktionen",
       "remove": "Entfernen",
-      "personalNotShareable": "Ein persönliches Projekt kann nicht geteilt werden. Lege ein Projekt an, um mit anderen zusammenzuarbeiten."
+      "personalNotShareable": "Ein persönliches Projekt kann nicht geteilt werden. Legen Sie ein Projekt an, um mit anderen zusammenzuarbeiten."
     },
     "settings": {
       "general": "Allgemein",
@@ -2515,8 +2515,8 @@
       "cloudStorage": "Cloud-Speicher",
       "folder": "Ordner",
       "cloudAccessHint": "Agenten erhalten diesen Ordner über seinen Konnektor, mit der Stufe aus Konnektoren → Von SRW verwaltet (oder der für eine Session gewählten).",
-      "myCloud": "Meine Cloud (nur für dich)",
-      "myCloudHint": "Deine eigene Cloud, kein Ordner dieses Projekts. Über dieses Projekt bekommt niemand sonst Zugriff darauf.",
+      "myCloud": "Meine Cloud (nur für Sie)",
+      "myCloudHint": "Ihre eigene Cloud, kein Ordner dieses Projekts. Über dieses Projekt bekommt niemand sonst Zugriff darauf.",
       "cloudUnavailable": "Cloud-Speicher nicht verfügbar — nicht konfiguriert.",
       "cloudFolderFailed": {
         "nameTaken": "Dieses Projekt hat keinen Cloud-Ordner: In der Cloud gibt es schon Ordner mit seinem Namen und seinem Ausweichnamen. Benennen Sie das Projekt um; SRW versucht es erneut, wenn es geöffnet wird, höchstens einmal pro Stunde.",
@@ -2661,7 +2661,7 @@
     },
     "citations": {
       "title": "Quellen",
-      "empty": "Noch keine Quellen. Bitte den Agenten, zu recherchieren und eine Quelle zu zitieren.",
+      "empty": "Noch keine Quellen. Bitten Sie den Agenten, zu recherchieren und eine Quelle zu zitieren.",
       "close": "Schließen",
       "viewOriginal": "Original anzeigen",
       "checkSource": "Quelle prüfen",
@@ -2705,7 +2705,7 @@
       "tools": "Führt {{count}} Werkzeuge aus",
       "compacting": "Verdichtet Kontext",
       "approval": "Wartet auf Freigabe",
-      "question": "Wartet auf deine Antwort",
+      "question": "Wartet auf Ihre Antwort",
       "reconnecting": "Verbindung wird hergestellt",
       "stopping": "Wird gestoppt",
       "hideTimer": "Timer und Bewegung ausblenden",
@@ -2735,14 +2735,14 @@
       "notAttachedKind": {
         "session_folder": "Der Sitzungsordner wurde nicht verbunden",
         "project": "Ein Projektordner wurde nicht verbunden",
-        "project_default": "Dein Projektordner wurde nicht verbunden",
+        "project_default": "Ihr Projektordner wurde nicht verbunden",
         "user_root": "Meine Cloud wurde nicht verbunden",
         "cloud_outbox": "Die Session-Outbox wurde nicht verbunden",
         "protected_lower": "Der geschützte Ordner wurde nicht verbunden"
       },
       "protectedTitle": "Geschützte Cloud nicht verfügbar",
-      "protectedMeta": "Diese geschützte Sitzung läuft ohne Cloud-Ordner, nichts, was sie schreibt, erreicht die Cloud. Starte eine neue Sitzung, sobald die Ursache behoben ist.",
-      "agentOutdated": "Der Agent dieser Sitzung ist älter als ihr Arbeitsbereich: Die Cloud-Ordner liegen unter /cloud, werden vom Agenten aber nicht verwaltet. Starte eine neue Sitzung, um alle Cloud-Funktionen zu nutzen.",
+      "protectedMeta": "Diese geschützte Sitzung läuft ohne Cloud-Ordner, nichts, was sie schreibt, erreicht die Cloud. Starten Sie eine neue Sitzung, sobald die Ursache behoben ist.",
+      "agentOutdated": "Der Agent dieser Sitzung ist älter als ihr Arbeitsbereich: Die Cloud-Ordner liegen unter /cloud, werden vom Agenten aber nicht verwaltet. Starten Sie eine neue Sitzung, um alle Cloud-Funktionen zu nutzen.",
       "reason": {
         "credential_rejected": "die Cloud hat die Zugangsdaten abgelehnt",
         "not_found": "den Ordner gibt es in der Cloud nicht mehr",
@@ -2763,19 +2763,19 @@
         "beside_protected": "neben einem geschützten Ordner nicht eingebunden: eine geschützte Sitzung bindet nur diesen ein",
         "grant_unavailable": "sein Konto für diesen Ordner ist noch nicht bereit",
         "reader_unavailable": "sein Nur-Lese-Konto für diesen Ordner ist noch nicht bereit",
-        "cloud_not_connected": "noch kein Cloud-Konto: verbinde deine Cloud unter Anpassen → Konnektoren",
-        "cloud_grant_revoked": "die Cloud akzeptiert deine Verbindung nicht mehr: verbinde sie neu unter Anpassen → Konnektoren",
+        "cloud_not_connected": "noch kein Cloud-Konto: verbinden Sie Ihre Cloud unter Anpassen → Konnektoren",
+        "cloud_grant_revoked": "die Cloud akzeptiert Ihre Verbindung nicht mehr: verbinden Sie sie neu unter Anpassen → Konnektoren",
         "delivery_unsupported": "diese Installation synchronisiert Dateien, statt sie einzubinden; Cloud-Ordner werden hier nicht bereitgestellt",
         "mount_unsupported": "dieser Arbeitsbereich kann keine Cloud-Ordner einbinden; sie werden hier nicht bereitgestellt",
         "virtual_workspace": "ein virtueller Arbeitsbereich kann ihn auf der gewünschten Zugriffsstufe nicht bereitstellen; ein Container bekommt ihn: Upgrade dieser Session oder eine neue Session mit Container",
-        "bearer_token": "deine Cloud meldet sich mit einem Token an, das ein virtueller Arbeitsbereich noch nicht halten kann; ein Container bekommt ihn: Upgrade dieser Session oder eine neue Session mit Container"
+        "bearer_token": "Ihre Cloud meldet sich mit einem Token an, das ein virtueller Arbeitsbereich noch nicht halten kann; ein Container bekommt ihn: Upgrade dieser Session oder eine neue Session mit Container"
       }
     },
     "cloudReview": {
       "regionLabel": "Ausstehende Cloud-Prüfung",
-      "title": "{{count}} Cloud-Änderungen warten auf deine Prüfung",
-      "titleSingular": "{{count}} Cloud-Änderung wartet auf deine Prüfung",
-      "subtitle": "In deine Cloud wurde noch nichts geschrieben",
+      "title": "{{count}} Cloud-Änderungen warten auf Ihre Prüfung",
+      "titleSingular": "{{count}} Cloud-Änderung wartet auf Ihre Prüfung",
+      "subtitle": "In Ihre Cloud wurde noch nichts geschrieben",
       "staged": "bereitgestellt {{at}}",
       "action": "Änderungen prüfen",
       "unknownTitle": "Ausstehende Cloud-Änderungen konnten nicht geprüft werden",
@@ -2863,18 +2863,18 @@
       "checking": "Es wird geprüft, ob die Sitzung inaktiv ist …",
       "connectionDown": "Die Sitzungsverbindung ist unterbrochen — vor dem Zurückspulen erneut verbinden.",
       "unavailable": "Zurückspulen ist für diese Sitzung nicht verfügbar.",
-      "previewRequired": "Prüfe vor der Bestätigung die aktuelle Vorschau.",
-      "stalePreview": "Die Sitzung hat sich nach der Vorschau geändert. Prüfe sie vor dem Zurückspulen erneut.",
-      "outcomeUnknown": "Der Server hat möglicherweise zurückgespult. Aktualisiere den Beleg vor einem erneuten Versuch.",
+      "previewRequired": "Prüfen Sie vor der Bestätigung die aktuelle Vorschau.",
+      "stalePreview": "Die Sitzung hat sich nach der Vorschau geändert. Prüfen Sie sie vor dem Zurückspulen erneut.",
+      "outcomeUnknown": "Der Server hat möglicherweise zurückgespult. Aktualisieren Sie den Beleg vor einem erneuten Versuch.",
       "refreshReceipt": "Beleg aktualisieren",
       "retryExact": "Dieselbe Anfrage wiederholen",
-      "staleOutbox": "Dieser Entwurf wurde vor der Änderung der Unterhaltung eingereiht. Prüfe ihn vor dem Senden.",
+      "staleOutbox": "Dieser Entwurf wurde vor der Änderung der Unterhaltung eingereiht. Prüfen Sie ihn vor dem Senden.",
       "reviewDraft": "Entwurf prüfen",
       "unchangedState": "Dateien, Checklisten, gespeicherte Erinnerungen und externe Auswirkungen bleiben unverändert.",
       "refusal": {
         "feature_disabled": "Das Zurückspulen der Unterhaltung ist derzeit deaktiviert.",
-        "queue_not_idle": "Warte, bis die aktuelle Arbeit abgeschlossen ist.",
-        "queue_leased": "Warte, bis die aktuelle Arbeit abgeschlossen ist.",
+        "queue_not_idle": "Warten Sie, bis die aktuelle Arbeit abgeschlossen ist.",
+        "queue_leased": "Warten Sie, bis die aktuelle Arbeit abgeschlossen ist.",
         "input_pending": "Eine Nachricht wartet noch auf die Verarbeitung.",
         "control_pending": "Eine Sitzungsänderung wird noch angewendet.",
         "pending_input_delivery": "Neue Sitzungseingaben werden noch abgeschlossen.",
@@ -2903,11 +2903,11 @@
       "upgradeConfirm": {
         "sandbox": {
           "title": "Auf Container upgraden?",
-          "body": "Startet einen Workspace-Container und kopiert deine Dateien hinein. Ergänzt Shell-, Git- und Browser-Tools. Dauert etwa eine Minute."
+          "body": "Startet einen Workspace-Container und kopiert Ihre Dateien hinein. Ergänzt Shell-, Git- und Browser-Tools. Dauert etwa eine Minute."
         },
         "vm": {
           "title": "Auf VM upgraden?",
-          "body": "Stellt eine dedizierte virtuelle Maschine mit root und sudo bereit und kopiert deine Dateien darauf. Ein Kaltstart dauert 6–25 Minuten."
+          "body": "Stellt eine dedizierte virtuelle Maschine mit root und sudo bereit und kopiert Ihre Dateien darauf. Ein Kaltstart dauert 6–25 Minuten."
         },
         "vmReconnect": "Die Sitzung verbindet sich zuerst mit einem eigenen Agenten neu.",
         "irreversible": "Das lässt sich nicht rückgängig machen — die Sitzung kann nicht auf eine niedrigere Stufe zurück.",
@@ -2980,7 +2980,7 @@
     },
     "empty": {
       "title": "Was wollen wir heute erobern?",
-      "subtitle": "Der Agent ist verbunden und bereit. Stelle eine Aufgabe oder wähle unten einen Startpunkt."
+      "subtitle": "Der Agent ist verbunden und bereit. Stellen Sie eine Aufgabe oder wählen Sie unten einen Startpunkt."
     },
     "draft": {
       "title": "Was wollen wir heute erobern?",
@@ -2998,14 +2998,14 @@
       "defaultsFailed": "Sitzungsstandards konnten nicht geladen werden. Vor dem Senden erneut versuchen.",
       "defaultsLoading": "Sitzungsstandards werden geladen…",
       "defaultsRetry": "Erneut versuchen",
-      "recoveryTitle": "Dein Chat konnte nicht starten",
-      "recoveryBody": "Deine Nachrichten wurden noch nicht gesendet. Passe die Optionen unten an und versuche es erneut.",
+      "recoveryTitle": "Ihr Chat konnte nicht starten",
+      "recoveryBody": "Ihre Nachrichten wurden noch nicht gesendet. Passen Sie die Optionen unten an und versuchen Sie es erneut.",
       "retrySend": "Erneut senden"
     },
     "ended": {
       "eyebrow": "Wiederaufnehmbar",
       "title": "Sitzung fortsetzen?",
-      "body": "Diese Sitzung ist beendet. Schreibe unten und sende, um den Agenten zurückzuholen und dort weiterzumachen, wo du aufgehört hast — oder nimm sie direkt wieder auf.",
+      "body": "Diese Sitzung ist beendet. Schreiben Sie unten und senden Sie, um den Agenten zurückzuholen und dort weiterzumachen, wo Sie aufgehört haben — oder nehmen Sie sie direkt wieder auf.",
       "endedAt": "Sitzung beendet {{ date }}",
       "resume": "Fortsetzen"
     },
@@ -3103,32 +3103,32 @@
       }
     },
     "control": {
-      "backpressure": "Zu viele Änderungen an den Sitzungseinstellungen warten. Versuche es gleich erneut.",
-      "admissionFailed": "Die Sitzungseinstellung konnte nicht geändert werden. Versuche es erneut.",
-      "ownerRejected": "Der ausführende Agent hat diese Sitzungseinstellung abgelehnt. Lade die Seite neu und versuche es erneut.",
+      "backpressure": "Zu viele Änderungen an den Sitzungseinstellungen warten. Versuchen Sie es gleich erneut.",
+      "admissionFailed": "Die Sitzungseinstellung konnte nicht geändert werden. Versuchen Sie es erneut.",
+      "ownerRejected": "Der ausführende Agent hat diese Sitzungseinstellung abgelehnt. Laden Sie die Seite neu und versuchen Sie es erneut.",
       "unavailable": "Diese Steuerung ist in dieser Sitzung nicht verfügbar.",
       "applyFailed": "Die Sitzungseinstellungen konnten nicht übernommen werden.",
-      "applyTimeout": "Die Sitzung hat die Einstellungsänderung nicht bestätigt. Öffne die Einstellungen erneut, um den aktuellen Stand zu sehen.",
+      "applyTimeout": "Die Sitzung hat die Einstellungsänderung nicht bestätigt. Öffnen Sie die Einstellungen erneut, um den aktuellen Stand zu sehen.",
       "appliedNextTurn": "Sitzungseinstellungen aktualisiert: {{summary}} — gilt ab der nächsten Antwort.",
       "compactUnavailable": "Manuelles Komprimieren ist in dieser Sitzung nicht verfügbar. Der Kontext wird automatisch zusammengefasst, sobald die CTX-Anzeige 100 % erreicht.",
       "compactDeferred": "Das Komprimieren startet nach der aktuellen Antwort.",
-      "compactFailed": "Komprimieren fehlgeschlagen — die Unterhaltung bleibt unverändert. Versuche es später erneut.",
+      "compactFailed": "Komprimieren fehlgeschlagen — die Unterhaltung bleibt unverändert. Versuchen Sie es später erneut.",
       "compactBoundaryGone": "Diese Nachricht ist nicht mehr im Arbeitskontext — sie wurde vielleicht schon zusammengefasst.",
-      "compactRejected": "Der Agent konnte diese Sitzung nicht komprimieren. Lade die Seite neu und versuche es erneut.",
+      "compactRejected": "Der Agent konnte diese Sitzung nicht komprimieren. Laden Sie die Seite neu und versuchen Sie es erneut.",
       "undoNothing": "Es gibt keine Dateiänderungen zum Rückgängigmachen.",
       "undoUnsupported": "Rückgängig machen ist für den Workspace dieser Sitzung nicht verfügbar.",
       "undoRejected": "Der Agent konnte die letzten Dateiänderungen nicht rückgängig machen.",
-      "containerUpgradeUnavailable": "Container-Upgrades sind in dieser Sitzung nicht verfügbar. Verwende /upgrade-workspace vm oder starte eine neue Sitzung mit einem Container-Workspace.",
+      "containerUpgradeUnavailable": "Container-Upgrades sind in dieser Sitzung nicht verfügbar. Verwenden Sie /upgrade-workspace vm oder starten Sie eine neue Sitzung mit einem Container-Workspace.",
       "upgradeUnavailable": "Workspace-Upgrades sind in dieser Sitzung nicht verfügbar.",
       "upgradeDeferred": "Das Workspace-Upgrade startet nach der aktuellen Antwort.",
       "vmUpgradeUnavailable": "VM-Workspaces sind auf dieser Installation nicht verfügbar.",
-      "vmUpgradeRetry": "Das VM-Upgrade konnte auf dem Agenten dieser Sitzung nicht starten. Sende /upgrade-workspace vm, um es erneut zu versuchen.",
-      "upgradeBusy": "Die Sitzung erledigt noch Hintergrundarbeit (zum Beispiel eine Cloud-Synchronisierung), daher hat das Workspace-Upgrade nicht begonnen. Versuche es in einer Minute erneut."
+      "vmUpgradeRetry": "Das VM-Upgrade konnte auf dem Agenten dieser Sitzung nicht starten. Senden Sie /upgrade-workspace vm, um es erneut zu versuchen.",
+      "upgradeBusy": "Die Sitzung erledigt noch Hintergrundarbeit (zum Beispiel eine Cloud-Synchronisierung), daher hat das Workspace-Upgrade nicht begonnen. Versuchen Sie es in einer Minute erneut."
     },
     "workspaceUpgrade": {
-      "failedStartupRetry": "Workspace-Upgrade fehlgeschlagen. {{reason}} Um es erneut zu versuchen, beende diese Sitzung und setze sie dann fort; deine Dateien bleiben erhalten.",
-      "failedStartup": "Workspace-Upgrade fehlgeschlagen. {{reason}} Beende diese Sitzung und starte eine neue; deine Dateien bleiben erhalten.",
-      "notPossible": "Der Workspace dieser Sitzung lässt sich nicht direkt aufrüsten. Starte stattdessen eine neue Sitzung mit einem Container-Workspace.",
+      "failedStartupRetry": "Workspace-Upgrade fehlgeschlagen. {{reason}} Um es erneut zu versuchen, beenden Sie diese Sitzung und setzen Sie sie dann fort; Ihre Dateien bleiben erhalten.",
+      "failedStartup": "Workspace-Upgrade fehlgeschlagen. {{reason}} Beenden Sie diese Sitzung und starten Sie eine neue; Ihre Dateien bleiben erhalten.",
+      "notPossible": "Der Workspace dieser Sitzung lässt sich nicht direkt aufrüsten. Starten Sie stattdessen eine neue Sitzung mit einem Container-Workspace.",
       "movingToVm": "Diese Sitzung wird auf einen VM-Workspace verschoben (die Sitzung verbindet sich zuerst neu)…",
       "card": {
         "title": "Workspace-Upgrade",
@@ -3151,9 +3151,9 @@
       "readySeeded": "{{count}} Datei(en) übernommen.",
       "failed": {
         "upgradeCancelled": "Das VM-Upgrade wurde abgebrochen, als diese Sitzung beendet wurde.",
-        "upgradeRefused": "Das VM-Upgrade konnte nicht starten: SRW hat es beim erneuten Verbinden der Sitzung abgelehnt. Die Sitzung behält ihren aktuellen Workspace; du kannst /upgrade-workspace vm erneut versuchen.",
-        "upgradeFailed": "Das VM-Upgrade ist fehlgeschlagen. Diese Sitzung funktioniert vorerst weiter, kann aber nicht neu starten: Beende sie und starte eine neue, wenn du fertig bist. Deine Dateien bleiben erhalten.",
-        "upgradeInterrupted": "Das VM-Upgrade wurde unterbrochen, bevor deine Dateien kopiert wurden. Beende diese Sitzung und starte eine neue; deine Dateien bleiben im alten Speicher erhalten.",
+        "upgradeRefused": "Das VM-Upgrade konnte nicht starten: SRW hat es beim erneuten Verbinden der Sitzung abgelehnt. Die Sitzung behält ihren aktuellen Workspace; Sie können /upgrade-workspace vm erneut versuchen.",
+        "upgradeFailed": "Das VM-Upgrade ist fehlgeschlagen. Diese Sitzung funktioniert vorerst weiter, kann aber nicht neu starten: Beenden Sie sie und starten Sie eine neue, wenn Sie fertig sind. Ihre Dateien bleiben erhalten.",
+        "upgradeInterrupted": "Das VM-Upgrade wurde unterbrochen, bevor Ihre Dateien kopiert wurden. Beenden Sie diese Sitzung und starten Sie eine neue; Ihre Dateien bleiben im alten Speicher erhalten.",
         "upgradeAlreadyRunning": "Ein Workspace-Upgrade läuft bereits."
       }
     },
@@ -3216,7 +3216,7 @@
       "editSteer": "Nachricht zum Nachsteuern bearbeiten",
       "previous": "Frühere Eingabe",
       "addToDraft": "Zum Entwurf",
-      "enterUnavailable": "Deine Einstellung für die Eingabetaste ist nicht verfügbar. Wähle Nachsteuern oder Einreihen.",
+      "enterUnavailable": "Ihre Einstellung für die Eingabetaste ist nicht verfügbar. Wählen Sie Nachsteuern oder Einreihen.",
       "title": "Folgenachrichten",
       "waiting": "Eingereiht · {{count}}",
       "paused": "Warteschlange pausiert · {{count}}",
@@ -3225,20 +3225,20 @@
       "held": "Wartet auf den nächsten Schritt",
       "preparing": "Nächster Schritt wird vorbereitet",
       "dispatching": "Zustellung wird geprüft",
-      "review": "Nicht gesendet. Kopiere den Text vor dem Verwerfen in den Entwurf.",
-      "uncertain": "Zustellung unklar. Erneutes Senden könnte Arbeit doppelt auslösen. Verwirf diesen Eintrag, um die Warteschlange freizugeben.",
-      "pending": "Prüfe die ausstehenden Folgenachrichten, bevor du eine neue Nachricht sendest.",
+      "review": "Nicht gesendet. Kopieren Sie den Text vor dem Verwerfen in den Entwurf.",
+      "uncertain": "Zustellung unklar. Erneutes Senden könnte Arbeit doppelt auslösen. Verwerfen Sie diesen Eintrag, um die Warteschlange freizugeben.",
+      "pending": "Prüfen Sie die ausstehenden Folgenachrichten, bevor Sie eine neue Nachricht senden.",
       "toDraft": "In Entwurf kopieren",
       "promoted": "Ausführung beendet. Am Ende der Warteschlange eingereiht.",
-      "included": "Du hast bei diesem Schritt nachgesteuert",
-      "unavailable": "Diese Folgenachricht ist gerade nicht möglich. Prüfe deinen Entwurf vor dem Senden.",
-      "notAccepted": "Deine Nachricht wurde noch nicht angenommen. Versuche es erneut, sobald die Sitzung bereit ist.",
-      "unconfirmed": "Änderung nicht bestätigt. Prüfe vor einem neuen Versuch die Warteschlange.",
-      "conflict": "Dieser Eintrag wurde geändert oder bereits gestartet. Prüfe vor dem erneuten Senden die Warteschlange.",
-      "keepDraft": "Sende oder lösche zuerst deinen aktuellen Entwurf.",
+      "included": "Sie haben bei diesem Schritt nachgesteuert",
+      "unavailable": "Diese Folgenachricht ist gerade nicht möglich. Prüfen Sie Ihren Entwurf vor dem Senden.",
+      "notAccepted": "Ihre Nachricht wurde noch nicht angenommen. Versuchen Sie es erneut, sobald die Sitzung bereit ist.",
+      "unconfirmed": "Änderung nicht bestätigt. Prüfen Sie vor einem neuen Versuch die Warteschlange.",
+      "conflict": "Dieser Eintrag wurde geändert oder bereits gestartet. Prüfen Sie vor dem erneuten Senden die Warteschlange.",
+      "keepDraft": "Senden oder löschen Sie zuerst Ihren aktuellen Entwurf.",
       "queueHint": "Eine eigene Aufgabe starten, sobald frühere Aufgaben abgeschlossen sind.",
       "steerHint": "Nachsteuern wirkt ab dem nächsten Schritt. Endet die Ausführung vorher, kommt die Nachricht ans Ende der Warteschlange.",
-      "textOnly": "Nachsteuern ist nur mit Text möglich. Wähle Einreihen für Dateien."
+      "textOnly": "Nachsteuern ist nur mit Text möglich. Wählen Sie Einreihen für Dateien."
     },
     "composer": {
       "queue": "Einreihen",
@@ -3297,15 +3297,15 @@
       "retryPart": "Teil {{part}} erneut",
       "autoRetry": "Audio-Server hat nicht geantwortet — erneuter Versuch ({{attempt}} von {{max}})…",
       "hardFail": "Audioerzeugung nach {{part}} von {{total}} Teilen fehlgeschlagen. Fertige Teile bleiben erhalten.",
-      "keepReading": "Du kannst den Text oben weiterlesen.",
+      "keepReading": "Sie können den Text oben weiterlesen.",
       "pause": "Pause",
       "prevPart": "Vorheriger Abschnitt",
       "nextPart": "Nächster Abschnitt",
       "speed": "Wiedergabegeschwindigkeit",
       "err": {
-        "paymentRequired": "Diese Stimme erfordert einen kostenpflichtigen ElevenLabs-Plan oder mehr Guthaben. Wähle in den Einstellungen eine andere Stimme.",
-        "auth": "Der Sprachanbieter hat seinen API-Schlüssel abgelehnt. Bitte einen Admin, die Anbieter-Einrichtung zu prüfen.",
-        "rateLimit": "Der Sprachanbieter drosselt gerade die Anfragen. Versuche es gleich noch einmal.",
+        "paymentRequired": "Diese Stimme erfordert einen kostenpflichtigen ElevenLabs-Plan oder mehr Guthaben. Wählen Sie in den Einstellungen eine andere Stimme.",
+        "auth": "Der Sprachanbieter hat seinen API-Schlüssel abgelehnt. Bitten Sie einen Admin, die Anbieter-Einrichtung zu prüfen.",
+        "rateLimit": "Der Sprachanbieter drosselt gerade die Anfragen. Versuchen Sie es gleich noch einmal.",
         "generic": "Audioerzeugung fehlgeschlagen. Bitte erneut versuchen."
       }
     },
@@ -3551,7 +3551,7 @@
     "deleted": "Experte gelöscht",
     "duplicated": "Experte dupliziert",
     "duplicatedMissingGrants": "Experte dupliziert, aber entfernt, da folgende Berechtigungen fehlen: {{grants}}",
-    "forkedMissingGrants": "Dein neuer Standard wurde erstellt, aber entfernt, da folgende Berechtigungen fehlen: {{grants}}",
+    "forkedMissingGrants": "Ihr neuer Standard wurde erstellt, aber entfernt, da folgende Berechtigungen fehlen: {{grants}}",
     "imported": "Experte importiert",
     "inUse": "Experte wird von {{count}} Aufträgen verwendet",
     "saveFailed": "Speichern fehlgeschlagen",
@@ -3618,14 +3618,14 @@
         },
         "skills": {
           "title": "Skills",
-          "hint": "Skills sind aufgeschriebene Arbeitsweisen, die der Agent lädt, wenn eine Aufgabe danach verlangt. Hier legst du fest, welche Skills dieser Experte erhält und ob einer zu einem festen Zeitpunkt vorgelegt wird.",
+          "hint": "Skills sind aufgeschriebene Arbeitsweisen, die der Agent lädt, wenn eine Aufgabe danach verlangt. Hier legen Sie fest, welche Skills dieser Experte erhält und ob einer zu einem festen Zeitpunkt vorgelegt wird.",
           "choiceDefault": "Standard-Skills",
           "choiceDefaultHint": "Die mitgelieferten Skills sowie die eigenen und die globalen.",
           "choiceNone": "Keine Skills",
           "choiceNoneHint": "Der Agent erhält keine Skill-Liste.",
           "choiceList": "Nur diese Skills",
           "choiceListHint": "Der Agent erhält genau die hier aufgeführten Skills.",
-          "empty": "Noch keine Skills aufgeführt: Füge Skills aus SRW hinzu oder schreibe hier einen.",
+          "empty": "Noch keine Skills aufgeführt: Fügen Sie Skills aus SRW hinzu oder schreiben Sie hier einen.",
           "unnamed": "Skill ohne Namen",
           "needsAttention": "Braucht Aufmerksamkeit",
           "remove": "Skill entfernen",
@@ -3673,14 +3673,14 @@
           "pickFilter": "Skills filtern",
           "addPicked": "Auswahl hinzufügen ({{n}})",
           "writeHere": "Hier einen Skill schreiben",
-          "refRequired": "Wähle den Skill für diesen Eintrag",
+          "refRequired": "Wählen Sie den Skill für diesen Eintrag",
           "inlineNeedsSkillMd": "Ein Skill braucht eine SKILL.md-Datei",
           "inlineNameMissing": "SKILL.md braucht einen Namen im Frontmatter: Kleinbuchstaben, Ziffern, - und _, beginnend mit einem Buchstaben",
-          "toolInvalid": "Gib das Tool an: Kleinbuchstaben, Ziffern und _, beginnend mit einem Buchstaben",
+          "toolInvalid": "Geben Sie das Tool an: Kleinbuchstaben, Ziffern und _, beginnend mit einem Buchstaben",
           "extraInvalid": "Ungültiges JSON",
           "extraNotObject": "Muss ein JSON-Objekt sein",
           "extraSource": "Weitere Schlüssel dürfen keine zweite Quelle nennen ($ref, inline oder file)",
-          "bindingNeedsTrigger": "phases, read_scope und max_read_age_turns gelten nur für einen Skill, der zu einem festen Zeitpunkt lädt: Wähle einen unter „Lädt“ oder entferne sie",
+          "bindingNeedsTrigger": "phases, read_scope und max_read_age_turns gelten nur für einen Skill, der zu einem festen Zeitpunkt lädt: Wählen Sie einen unter „Lädt“ oder entfernen Sie sie",
           "duplicateName": "Ein Skill mit diesem Namen steht schon in der Liste",
           "duplicateRepeat": "Dieser Skill steht schon in der Liste. Ein zweites Mal nur, um ihn zu einem festen Zeitpunkt zu laden",
           "invalid": "Die Skill-Liste enthält Fehler — bitte vor dem Speichern beheben.",
@@ -3744,7 +3744,7 @@
       "reference": "Verwiesener Experte",
       "referenceNone": "— Experten wählen —",
       "referenceLoading": "Experten werden geladen…",
-      "referenceRequired": "Wähle den Experten, auf den dieser Eintrag verweist",
+      "referenceRequired": "Wählen Sie den Experten, auf den dieser Eintrag verweist",
       "referenceHint": "Die Einstellungen darunter überschreiben den verwiesenen Experten.",
       "description": "Beschreibung",
       "descriptionHint": "Was das Eltern-Modell neben dem subagent_type sieht.",
@@ -3891,7 +3891,7 @@
     }
   },
   "cloudRoot": {
-    "description": "Deine eigenen Dateien in der Haupt-Cloud: alles, was du in Files siehst, auch die Projektordner, zu denen du gehörst. Die Sessions deines persönlichen Projekts binden sie unter cloud/my_cloud mit vollem Zugriff ein.",
+    "description": "Ihre eigenen Dateien in der Haupt-Cloud: alles, was Sie in Files sehen, auch die Projektordner, zu denen Sie gehören. Die Sessions Ihres persönlichen Projekts binden sie unter cloud/my_cloud mit vollem Zugriff ein.",
     "state": {
       "unsupported": "Nicht verfügbar",
       "not_connected": "Nicht verbunden",
@@ -3903,29 +3903,29 @@
     "detail": {
       "connected": "Verbunden.",
       "connectedAs": "Verbunden als {{account}}.",
-      "connecting": "Melde dich im geöffneten Tab bei deiner Cloud an und erlaube SRW den Zugriff. Diese Seite aktualisiert sich von selbst.",
+      "connecting": "Melden Sie sich im geöffneten Tab bei Ihrer Cloud an und erlauben Sie SRW den Zugriff. Diese Seite aktualisiert sich von selbst.",
       "notConnected": "Noch nicht eingebunden. Einmal verbinden, dann bleibt sie verfügbar."
     },
     "failure": {
-      "wrong_account": "Die E-Mail dieses Cloud-Kontos ist nicht deine. Melde dich mit deinem eigenen Konto an und verbinde erneut.",
-      "admin_account": "Cloud-Administratorkonten können nicht verbunden werden, auch nicht die von Gruppenadministratoren. Melde dich mit deinem eigenen Konto an.",
-      "service_account": "Das ist eines der eigenen Dienstkonten von SRW. Melde dich mit deinem eigenen Konto an.",
-      "identity_mismatch": "Das ist nicht das Cloud-Konto, das SRW bereits als deines kennt. Melde dich mit diesem Konto an oder wende dich an deine Administration.",
+      "wrong_account": "Die E-Mail dieses Cloud-Kontos ist nicht Ihre. Melden Sie sich mit Ihrem eigenen Konto an und verbinden Sie erneut.",
+      "admin_account": "Cloud-Administratorkonten können nicht verbunden werden, auch nicht die von Gruppenadministratoren. Melden Sie sich mit Ihrem eigenen Konto an.",
+      "service_account": "Das ist eines der eigenen Dienstkonten von SRW. Melden Sie sich mit Ihrem eigenen Konto an.",
+      "identity_mismatch": "Das ist nicht das Cloud-Konto, das SRW bereits als Ihres kennt. Melden Sie sich mit diesem Konto an oder wenden Sie sich an Ihre Administration.",
       "account_disabled": "Dieses Cloud-Konto ist deaktiviert.",
-      "verify_failed": "Die Verbindung konnte deine Dateien nicht lesen. Verbinde erneut.",
-      "expired": "Die Anmeldung wurde nicht rechtzeitig abgeschlossen. Verbinde erneut.",
-      "provider_error": "Die Cloud war nicht erreichbar. Versuche es später erneut.",
-      "account_missing": "Dein Cloud-Konto hat noch keine Dateien: öffne einmal Files in der Cloud und verbinde dann erneut.",
-      "error": "Etwas ist schiefgegangen. Verbinde erneut."
+      "verify_failed": "Die Verbindung konnte Ihre Dateien nicht lesen. Verbinden Sie erneut.",
+      "expired": "Die Anmeldung wurde nicht rechtzeitig abgeschlossen. Verbinden Sie erneut.",
+      "provider_error": "Die Cloud war nicht erreichbar. Versuchen Sie es später erneut.",
+      "account_missing": "Ihr Cloud-Konto hat noch keine Dateien: öffnen Sie einmal Files in der Cloud und verbinden Sie dann erneut.",
+      "error": "Etwas ist schiefgegangen. Verbinden Sie erneut."
     },
     "revoked": {
-      "user": "Du hast sie getrennt. Sessions binden sie erst wieder ein, wenn du sie neu verbindest.",
-      "rejected_by_cloud": "Die Cloud akzeptiert diese Verbindung nicht mehr (sie wurde aus deinen Geräten entfernt oder das Konto deaktiviert). Verbinde sie neu."
+      "user": "Sie haben sie getrennt. Sessions binden sie erst wieder ein, wenn Sie sie neu verbinden.",
+      "rejected_by_cloud": "Die Cloud akzeptiert diese Verbindung nicht mehr (sie wurde aus Ihren Geräten entfernt oder das Konto deaktiviert). Verbinden Sie sie neu."
     },
     "unsupported": {
       "provider_unsupported": "Die Cloud dieser Installation bietet keine persönlichen Cloud-Roots an.",
       "grant_mode_off": "Persönliche Cloud-Roots sind auf dieser Installation ausgeschaltet.",
-      "no_personal_project": "Du hast noch kein persönliches Projekt, also würde keine Session sie einbinden."
+      "no_personal_project": "Sie haben noch kein persönliches Projekt, also würde keine Session sie einbinden."
     },
     "actions": {
       "connect": "Verbinden",
@@ -3935,32 +3935,32 @@
     },
     "openLogin": "Anmeldeseite der Cloud öffnen",
     "disconnectConfirm": "Meine Cloud trennen? Die Cloud wird gebeten, den Zugriff von SRW zu widerrufen, und Sessions binden sie ab ihrem nächsten Start nicht mehr ein.",
-    "revokeIncomplete": "SRW hat die Verbindung vergessen, aber die Cloud konnte nicht gebeten werden, sie zu widerrufen: entferne „{{client}}“ aus den Geräten und Sitzungen deiner Cloud.",
+    "revokeIncomplete": "SRW hat die Verbindung vergessen, aber die Cloud konnte nicht gebeten werden, sie zu widerrufen: entfernen Sie „{{client}}“ aus den Geräten und Sitzungen Ihrer Cloud.",
     "connectLink": "Cloud verbinden",
     "reconnectLink": "Cloud neu verbinden",
     "errors": {
       "unsupported": "Auf dieser Installation gibt es keinen Cloud-Root zum Verbinden.",
-      "startFailed": "Die Cloud konnte die Verbindung nicht starten. Versuche es später erneut.",
+      "startFailed": "Die Cloud konnte die Verbindung nicht starten. Versuchen Sie es später erneut.",
       "cancelFailed": "Die Verbindung konnte nicht abgebrochen werden.",
-      "disconnectFailed": "Meine Cloud konnte nicht getrennt werden. Versuche es erneut."
+      "disconnectFailed": "Meine Cloud konnte nicht getrennt werden. Versuchen Sie es erneut."
     }
   },
   "datasources": {
     "kept": {
       "title": "Von SRW verwaltet",
-      "hint": "Ordner und Knowledge Bases, die SRW für deine Projekte angelegt hat, und deine eigene Cloud. SRW verwaltet sie: Sie werden hier weder bearbeitet noch gelöscht. Die eines Projekts richtest du in dessen Tab „Konnektoren“ ein.",
-      "yoursTitle": "Deine Konnektoren",
+      "hint": "Ordner und Knowledge Bases, die SRW für Ihre Projekte angelegt hat, und Ihre eigene Cloud. SRW verwaltet sie; sie werden hier weder bearbeitet noch gelöscht. Die eines Projekts richten Sie in dessen Tab „Konnektoren“ ein.",
+      "yoursTitle": "Ihre Konnektoren",
       "show": "Von SRW verwaltete Konnektoren zeigen",
-      "showHint": "Die Ordner und Knowledge Bases, die SRW für deine Projekte verwaltet, und deine eigene Cloud. Standardmäßig ausgeblendet.",
+      "showHint": "Die Ordner und Knowledge Bases, die SRW für Ihre Projekte verwaltet, und Ihre eigene Cloud. Standardmäßig ausgeblendet.",
       "none": "Nichts von SRW Verwaltetes passt.",
-      "yours": "Deine",
+      "yours": "Ihre",
       "others": "Die anderer Personen",
       "unnamedProject": "Projekt {{id}}"
     },
     "deleteDialog": {
       "title": "{{name}} löschen?",
       "message": "Damit werden der Konnektor, seine gespeicherten Zugangsdaten und seine Verknüpfung mit jedem Projekt samt deren Einstellungen entfernt. Das lässt sich nicht rückgängig machen.",
-      "namePrompt": "Gib den Namen des Konnektors ein, um ihn zu löschen.",
+      "namePrompt": "Geben Sie den Namen des Konnektors ein, um ihn zu löschen.",
       "confirm": "Konnektor löschen",
       "cancel": "Abbrechen"
     },
@@ -4043,7 +4043,7 @@
         "cloudOutbox": "Session-Outbox"
       },
       "managedByProject": "Von SRW für dieses Projekt verwaltet",
-      "managedForYou": "Von SRW für dich verwaltet",
+      "managedForYou": "Von SRW für Sie verwaltet",
       "managedForItsUser": "Von SRW für seinen Benutzer verwaltet",
       "managedBySrw": "Von SRW verwaltet"
     },
@@ -4302,7 +4302,7 @@
       "emailUnattendedSendHint": "Erfordert die vom Admin vergebene Berechtigung email_autonomous_send — andernfalls lehnt der Server dies ab. Ist die Option aus, wird der Direktversand abgelehnt; die geplante Freigabe-Warteschlange ist noch nicht verfügbar, daher sollte ein Entwurf verwendet werden.",
       "emailNotPublishableHint": "E-Mail-Konnektoren können nicht veröffentlicht werden — Postfächer bleiben privat.",
       "optCredentials": "Zugangsdaten (Umgebungsvariablen)",
-      "credentialsEnvHint": "Für Skripte im Workspace und Browser-Anmeldungen. Variablen hinzufügen oder ersetzen; leere Werte behalten vorhandene Zugangsdaten. Nach dem Anhängen bleibt dieser Connector für die Sitzung verbunden. Agent-Ausgaben werden nicht gefiltert. Die Gültigkeitsdauer bestimmt dein Anbieter. Namen, die der Arbeitsbereich reserviert (PATH, HOME, SRW_…), und Namen, über die ein Werkzeug Code ausführt (NODE_OPTIONS, GIT_SSH_COMMAND, EDITOR…), werden abgelehnt.",
+      "credentialsEnvHint": "Für Skripte im Workspace und Browser-Anmeldungen. Variablen hinzufügen oder ersetzen; leere Werte behalten vorhandene Zugangsdaten. Nach dem Anhängen bleibt dieser Connector für die Sitzung verbunden. Agent-Ausgaben werden nicht gefiltert. Die Gültigkeitsdauer bestimmt Ihr Anbieter. Namen, die der Arbeitsbereich reserviert (PATH, HOME, SRW_…), und Namen, über die ein Werkzeug Code ausführt (NODE_OPTIONS, GIT_SSH_COMMAND, EDITOR…), werden abgelehnt.",
       "close": "Schließen"
     },
     "publishDialog": {
@@ -4425,7 +4425,7 @@
     "shipsWithSrw": "Wird mit SRW ausgeliefert",
     "register": {
       "title": "Treiber-Image registrieren",
-      "desc": "Jedes Image kann ein Treiber sein: SRW liest seine Spezifikation aus dem Image (Label io.srw.driver.spec) und führt es ohne Privilegien in einem eigenen Pod aus. Ein Treiber erhält die Zugangsdaten seiner Konnektoren; registriere nur Images, deren Autoren du vertraust.",
+      "desc": "Jedes Image kann ein Treiber sein: SRW liest seine Spezifikation aus dem Image (Label io.srw.driver.spec) und führt es ohne Privilegien in einem eigenen Pod aus. Ein Treiber erhält die Zugangsdaten seiner Konnektoren; registrieren Sie nur Images, deren Autoren Sie vertrauen.",
       "image": "Image-Referenz",
       "imagePlaceholder": "registry.example/team/driver:1.0 oder …@sha256:…",
       "scope": "Registrieren in",
@@ -4475,7 +4475,7 @@
     "title": "Kontakte",
     "new": "Neuer Kontakt",
     "search": "Kontakte durchsuchen…",
-    "empty": "Kontakte sind Personen, die deine Agenten erreichen dürfen. Lege einen an und verknüpfe ihn mit einem Projekt.",
+    "empty": "Kontakte sind Personen, die Ihre Agenten erreichen dürfen. Legen Sie einen an und verknüpfen Sie ihn mit einem Projekt.",
     "projectsShort": "Proj.",
     "primary": "primär",
     "noAddresses": "Keine Adressen",
@@ -4497,7 +4497,7 @@
       "addresses": "Adressen",
       "addAddress": "Adresse hinzufügen",
       "projects": "Projekte",
-      "channelLocked": "Der Kanal kann nach dem Speichern nicht mehr geändert werden — entferne diese Adresse und füge stattdessen eine neue hinzu.",
+      "channelLocked": "Der Kanal kann nach dem Speichern nicht mehr geändert werden — entfernen Sie diese Adresse und fügen Sie stattdessen eine neue hinzu.",
       "namePlaceholder": "Anna Weber",
       "notesLabel": "Notizen",
       "addressesHint": "Wo Agenten diese Person erreichen dürfen. Die erste Adresse eines Kanals wird zur primären.",
@@ -4505,7 +4505,7 @@
       "channelAria": "Kanal",
       "addressAria": "Adresse",
       "projectsHint": "Agenten in einem verknüpften Projekt können diesen Kontakt anschreiben.",
-      "noProjects": "Noch keine Projekte. Lege eines an, um den Kontakt zu verknüpfen."
+      "noProjects": "Noch keine Projekte. Legen Sie eines an, um den Kontakt zu verknüpfen."
     },
     "delete": {
       "title": "Kontakt löschen",
@@ -4514,10 +4514,10 @@
     },
     "saveError": "Speichern fehlgeschlagen. Einige Änderungen wurden möglicherweise nicht übernommen — Kontakt prüfen und erneut versuchen.",
     "deleteError": "Löschen fehlgeschlagen. Möglicherweise fehlt die Berechtigung, oder der Kontakt hat sich bereits geändert — aktualisieren und erneut versuchen.",
-    "subtitle": "Personen, die deine Agenten erreichen dürfen. Verknüpfe einen Kontakt mit einem Projekt, damit Agenten darin ihn anschreiben können.",
+    "subtitle": "Personen, die Ihre Agenten erreichen dürfen. Verknüpfen Sie einen Kontakt mit einem Projekt, damit Agenten darin ihn anschreiben können.",
     "emptyTitle": "Noch keine Kontakte",
-    "noAddressesHint": "Dieser Kontakt hat keine Adressen und ist daher für keinen Agenten erreichbar. Füge eine hinzu.",
-    "loadError": "Kontakte konnten nicht geladen werden. Prüfe die Verbindung und versuche es erneut."
+    "noAddressesHint": "Dieser Kontakt hat keine Adressen und ist daher für keinen Agenten erreichbar. Fügen Sie eine hinzu.",
+    "loadError": "Kontakte konnten nicht geladen werden. Prüfen Sie die Verbindung und versuchen Sie es erneut."
   },
   "inbox": {
     "title": "Aktionszentrum",
@@ -4702,14 +4702,14 @@
       "openIde": "Im Web-IDE öffnen",
       "openCloudFolder": "Cloud-Ordner öffnen"
     },
-    "cloudFolderDisclaimer": "Vorschau – die Ergebnisse werden in einen geteilten Cloud-Ordner kopiert, den du durchsuchen kannst. Nutze das Feedback-Feld unten, um Änderungen anzufordern; direkte Änderungen an diesem Ordner erreichen den Agenten nicht und werden überschrieben, wenn der Job fortgesetzt wird.",
+    "cloudFolderDisclaimer": "Vorschau – die Ergebnisse werden in einen geteilten Cloud-Ordner kopiert, den Sie durchsuchen können. Nutzen Sie das Feedback-Feld unten, um Änderungen anzufordern; direkte Änderungen an diesem Ordner erreichen den Agenten nicht und werden überschrieben, wenn der Job fortgesetzt wird.",
     "outbox": {
       "delivered": "{{count}} Datei(en) im Cloud-Ordner des Jobs.",
       "failed": "Das Kopieren in den Cloud-Ordner des Jobs ist fehlgeschlagen: {{reason}}.",
       "unshared": {
-        "no_account": "Er ist noch nicht für dich freigegeben: einmal in der Cloud anmelden, dann neu synchronisieren.",
-        "rate_limited": "Er ist noch nicht für dich freigegeben: die Cloud begrenzt gerade neue Freigaben. In ein paar Minuten neu synchronisieren.",
-        "share_failed": "Er ist noch nicht für dich freigegeben: die Freigabe ist fehlgeschlagen. Neu synchronisieren, um es erneut zu versuchen."
+        "no_account": "Er ist noch nicht für Sie freigegeben: einmal in der Cloud anmelden, dann neu synchronisieren.",
+        "rate_limited": "Er ist noch nicht für Sie freigegeben: die Cloud begrenzt gerade neue Freigaben. In ein paar Minuten neu synchronisieren.",
+        "share_failed": "Er ist noch nicht für Sie freigegeben: die Freigabe ist fehlgeschlagen. Neu synchronisieren, um es erneut zu versuchen."
       },
       "reason": {
         "backend_unavailable": "keine Haupt-Cloud war erreichbar",
@@ -4768,7 +4768,7 @@
   },
   "jobDiffReview": {
     "loading": "Änderungen werden geladen…",
-    "staleNotice": "Die bereitgestellten Änderungen haben sich geändert, seit du sie geladen hast — die neueste Version wurde nachgeladen.",
+    "staleNotice": "Die bereitgestellten Änderungen haben sich geändert, seit Sie sie geladen haben — die neueste Version wurde nachgeladen.",
     "meta": {
       "staged": "Bereitgestellt",
       "mount": "Mount",
@@ -4780,7 +4780,7 @@
       "detailsLabel": "Details"
     },
     "forbidden": {
-      "title": "Du kannst diese Änderungen nicht prüfen"
+      "title": "Sie können diese Änderungen nicht prüfen"
     },
     "loadFailed": {
       "title": "Änderungen konnten nicht geladen werden",
@@ -4796,7 +4796,7 @@
     },
     "viewer": {
       "regionLabel": "Ausgewählte Datei",
-      "selectPrompt": "Wähle eine Datei aus der Liste, um ihre Änderungen zu sehen.",
+      "selectPrompt": "Wählen Sie eine Datei aus der Liste, um ihre Änderungen zu sehen.",
       "loadingFile": "Datei wird geladen…",
       "loadFailed": "Diese Datei konnte nicht geladen werden",
       "missingTitle": "Diese Datei ist nicht mehr bereitgestellt",
@@ -4833,7 +4833,7 @@
       "overlayReset": "Arbeitskopie geleert",
       "overlayResetYes": "Ja",
       "overlayResetNo": "Nein",
-      "overlayWarning": "Die Arbeitskopie der Session konnte nicht geleert werden, weil ihr Workspace nicht mehr läuft. Wenn du diese Session fortsetzt, stellt sie dieselben Änderungen möglicherweise erneut bereit — verwirf das Duplikat, falls es auftaucht.",
+      "overlayWarning": "Die Arbeitskopie der Session konnte nicht geleert werden, weil ihr Workspace nicht mehr läuft. Wenn Sie diese Session fortsetzen, stellt sie dieselben Änderungen möglicherweise erneut bereit — verwerfen Sie das Duplikat, falls es auftaucht.",
       "localOnly": "Dieses Ergebnis ist nur in diesem Browser gespeichert. Der Server führt noch keinen dauerhaften Nachweis über Prüfentscheidungen.",
       "doneHint": "Für diesen Ordner steht nichts weiter aus."
     },
@@ -4854,13 +4854,13 @@
     },
     "session": {
       "addedNote": "Diese Datei wird beim Übernehmen im Cloud-Ordner angelegt.",
-      "applyConfirmBody": "Damit werden alle {{count}} geprüften Änderungen nach {{mount}} geschrieben. Aus dem Cockpit lässt sich das nicht rückgängig machen — nur die Versionshistorie oder der Papierkorb deines Cloud-Anbieters können den vorherigen Stand wiederherstellen.",
+      "applyConfirmBody": "Damit werden alle {{count}} geprüften Änderungen nach {{mount}} geschrieben. Aus dem Cockpit lässt sich das nicht rückgängig machen — nur die Versionshistorie oder der Papierkorb Ihres Cloud-Anbieters können den vorherigen Stand wiederherstellen.",
       "applyConfirmBodySingular": "Damit wird die eine geprüfte Änderung nach {{mount}} geschrieben. Das lässt sich in Cockpit nicht rückgängig machen — nur der Versionsverlauf oder Papierkorb Ihres Cloud-Anbieters kann den vorherigen Stand wiederherstellen.",
       "applyConfirmLabel": "Ja, in die Cloud übernehmen",
       "applyLabel": "In die Cloud übernehmen",
       "applyingLabel": "Änderungen werden in die Cloud übertragen…",
-      "binaryBody": "Die Bytes werden exakt so übernommen, wie sie bereitgestellt wurden. Es gibt keine Textvorschau — prüfe sie anhand von Pfad und Änderungsart.",
-      "conflictBody": "Dateien im geschützten Ordner wurden außerhalb dieser Session geändert, seit ihre Änderungen bereitgestellt wurden. Das Übernehmen ist blockiert, bis du sie zusammengeführt hast — eine Erzwingen-Option gibt es bewusst nicht.",
+      "binaryBody": "Die Bytes werden exakt so übernommen, wie sie bereitgestellt wurden. Es gibt keine Textvorschau — prüfen Sie sie anhand von Pfad und Änderungsart.",
+      "conflictBody": "Dateien im geschützten Ordner wurden außerhalb dieser Session geändert, seit ihre Änderungen bereitgestellt wurden. Das Übernehmen ist blockiert, bis Sie sie zusammengeführt haben — eine Erzwingen-Option gibt es bewusst nicht.",
       "decisionHint": "Übernehmen schreibt jede geprüfte Änderung in den Cloud-Ordner. Verwerfen löscht sie alle und lässt die Cloud unberührt.",
       "deletedNote": "Diese Datei wird beim Übernehmen aus dem Cloud-Ordner gelöscht.",
       "dialogLabel": "Cloud-Änderungen prüfen",
@@ -4871,22 +4871,22 @@
       "eyebrow": "Geschützte Cloud · Prüfung erforderlich",
       "eyebrowResolved": "Geschützte Cloud · erledigt",
       "forbiddenBody": "Nur die Eigentümerin oder der Eigentümer dieser Session kann ihre bereitgestellten Cloud-Änderungen prüfen.",
-      "missingBody": "Sie war beim Laden dieser Prüfung Teil der bereitgestellten Änderungen, aber die Session hat seitdem neu bereitgestellt. Lade neu, um die aktuellen Änderungen zu sehen.",
+      "missingBody": "Sie war beim Laden dieser Prüfung Teil der bereitgestellten Änderungen, aber die Session hat seitdem neu bereitgestellt. Laden Sie neu, um die aktuellen Änderungen zu sehen.",
       "missingBodyGone": "Beim Laden dieser Prüfung war sie noch bereitgestellt, jetzt nicht mehr — die Sitzung hat neu bereitgestellt, oder die Änderungen wurden anderswo entschieden. Laden Sie neu, um den aktuellen Stand zu sehen.",
       "missingBodyUnreadable": "Sie ist weiterhin bereitgestellt, aber ihre gespeicherte Kopie lässt sich nicht lesen — es gibt also nichts, was sicher angezeigt oder übernommen werden könnte. Lassen Sie die Sitzung die Änderungen erneut bereitstellen.",
-      "partialBody": "{{applied}} Änderungen und {{deleted}} Löschungen übernommen, aber {{count}} Dateien sind fehlgeschlagen. Die restlichen Änderungen sind weiterhin bereitgestellt, du kannst es also erneut versuchen.",
+      "partialBody": "{{applied}} Änderungen und {{deleted}} Löschungen übernommen, aber {{count}} Dateien sind fehlgeschlagen. Die restlichen Änderungen sind weiterhin bereitgestellt, Sie können es also erneut versuchen.",
       "partialBodySingular": "{{applied}} Änderungen und {{deleted}} Löschungen angewendet, aber eine Datei ist fehlgeschlagen. Die übrigen Änderungen bleiben bereitgestellt, Sie können es erneut versuchen.",
       "receiptAppliedBody": "{{applied}} geschrieben, {{deleted}} gelöscht im geschützten Ordner.",
-      "receiptAppliedTitle": "In deine Cloud übernommen",
-      "receiptRejectedBody": "In deine Cloud wurde nichts geschrieben und nichts daraus entfernt.",
+      "receiptAppliedTitle": "In Ihre Cloud übernommen",
+      "receiptRejectedBody": "In Ihre Cloud wurde nichts geschrieben und nichts daraus entfernt.",
       "receiptRejectedTitle": "Bereitgestellte Änderungen verworfen",
-      "rejectConfirmBody": "Damit werden alle {{count}} bereitgestellten Änderungen endgültig verworfen. In deine Cloud wird nichts geschrieben und nichts daraus entfernt — danach gibt es aber auch keine Historie, aus der sie sich wiederherstellen ließen.",
+      "rejectConfirmBody": "Damit werden alle {{count}} bereitgestellten Änderungen endgültig verworfen. In Ihre Cloud wird nichts geschrieben und nichts daraus entfernt — danach gibt es aber auch keine Historie, aus der sie sich wiederherstellen ließen.",
       "rejectConfirmBodySingular": "Damit wird die eine bereitgestellte Änderung endgültig verworfen. Es wird nichts in Ihre Cloud geschrieben oder daraus entfernt, und es gibt danach keinen Verlauf, aus dem sie wiederhergestellt werden könnte.",
       "rejectConfirmLabel": "Ja, verwerfen",
       "rejectLabel": "Änderungen verwerfen",
       "rejectingLabel": "Bereitgestellte Änderungen werden verworfen…",
-      "subtitle": "{{count}} Dateien wurden in dieser Session geändert. In deine Cloud wurde noch nichts geschrieben.",
-      "subtitleSingular": "{{count}} Datei wurde in dieser Session geändert. In deine Cloud wurde noch nichts geschrieben.",
+      "subtitle": "{{count}} Dateien wurden in dieser Session geändert. In Ihre Cloud wurde noch nichts geschrieben.",
+      "subtitleSingular": "{{count}} Datei wurde in dieser Session geändert. In Ihre Cloud wurde noch nichts geschrieben.",
       "titleFallback": "Geschützter Cloud-Ordner",
       "unavailableBody": "Diese Session läuft nicht im geschützten Cloud-Modus oder existiert nicht mehr. Nur Sessions, die mit geschützter Cloud angelegt wurden, stellen ihre Änderungen zur Prüfung bereit.",
       "unavailableTitle": "Keine geschützte Prüfung für diese Session"
@@ -4898,8 +4898,8 @@
       "applyConfirmLabel": "Ja, annehmen",
       "applyLabel": "Alle Änderungen annehmen",
       "applyingLabel": "Änderungen werden in den Cloud-Ordner geschrieben…",
-      "binaryBody": "Die Bytes werden exakt so übernommen, wie sie erzeugt wurden. Es gibt keine Textvorschau — prüfe sie anhand von Pfad und Änderungsart.",
-      "conflictBody": "Während dieses Jobs wurden Dateien im Cloud-Ordner geändert. Annehmen ist blockiert, bis du sie manuell zusammengeführt hast — extern geänderte Dateien herunterladen, zusammenführen, dann erneut versuchen.",
+      "binaryBody": "Die Bytes werden exakt so übernommen, wie sie erzeugt wurden. Es gibt keine Textvorschau — prüfen Sie sie anhand von Pfad und Änderungsart.",
+      "conflictBody": "Während dieses Jobs wurden Dateien im Cloud-Ordner geändert. Annehmen ist blockiert, bis Sie sie manuell zusammengeführt haben — extern geänderte Dateien herunterladen, zusammenführen, dann erneut versuchen.",
       "decisionHint": "Annehmen schreibt jede Änderung in den Cloud-Ordner des Projekts. Verwerfen löscht sie und schließt den Job ab.",
       "deletedNote": "Diese Datei wird beim Annehmen aus dem Cloud-Ordner gelöscht.",
       "dialogLabel": "Projekt-Cloud prüfen",
@@ -4909,8 +4909,8 @@
       "emptyTitle": "Keine Änderungen zu prüfen",
       "eyebrow": "Projekt-Cloud-Prüfung",
       "eyebrowResolved": "Projekt-Cloud-Prüfung · erledigt",
-      "forbiddenBody": "Du hast keinen Zugriff auf die Projekt-Cloud-Änderungen dieses Jobs.",
-      "missingBody": "Sie war beim Laden dieser Prüfung Teil des Diffs, aber der Diff des Jobs hat sich seitdem geändert. Lade neu, um die aktuellen Änderungen zu sehen.",
+      "forbiddenBody": "Sie haben keinen Zugriff auf die Projekt-Cloud-Änderungen dieses Jobs.",
+      "missingBody": "Sie war beim Laden dieser Prüfung Teil des Diffs, aber der Diff des Jobs hat sich seitdem geändert. Laden Sie neu, um die aktuellen Änderungen zu sehen.",
       "missingBodyGone": "Beim Laden dieser Prüfung war sie noch im Diff, jetzt nicht mehr — das Diff des Auftrags hat sich seitdem geändert. Laden Sie neu, um den aktuellen Stand zu sehen.",
       "missingBodyUnreadable": "Sie ist weiterhin im Diff, aber ihre gespeicherte Kopie lässt sich nicht lesen — es gibt also nichts, was sicher angezeigt oder übernommen werden könnte.",
       "partialBody": "{{applied}} Änderungen und {{deleted}} Löschungen übernommen, aber {{count}} Dateien sind fehlgeschlagen. Der Job bleibt zur Prüfung; Ursache beheben und erneut versuchen.",
@@ -5003,7 +5003,7 @@
         },
         "expert": {
           "title": "Expert",
-          "question": "Wer soll deine KI sein?",
+          "question": "Wer soll Ihre KI sein?",
           "unnamed": "Standard-Expert",
           "basedOn": "Basiert auf {{name}} · {{n}} geändert. Dieser Lauf bekommt eine eigene vollständige Kopie.",
           "resetToTemplate": "Auf Vorlage zurücksetzen",
@@ -5069,7 +5069,7 @@
         "countLine": "{{n}} von {{total}} verbunden",
         "noMatch": "Keine Connectors passen zu „{{query}}“.",
         "noneAttached": "Keine Connectors verbunden.",
-        "noneAvailable": "Dir stehen noch keine Connectors zur Verfügung.",
+        "noneAvailable": "Ihnen stehen noch keine Connectors zur Verfügung.",
       "group": "Konnektoren",
       "loading": "Konnektoren werden geladen…",
       "loadFailed": "Konnektoren konnten für diesen Projektkontext nicht geladen werden. Die Erstellung ist deaktiviert.",
@@ -5081,7 +5081,7 @@
       "notReady": "Noch nicht vollständig indiziert — der Agent sieht möglicherweise unvollständige Ergebnisse.",
       "lockedLive": "Wissensdatenbanken können während einer Session nicht geändert werden",
       "credentialsLocked": "Zugangsdaten bleiben für diese Sitzung verbunden",
-      "credentialsUnavailable": "Dieser Zugangsdaten-Konnektor ist nicht mehr verfügbar. Beende diese Sitzung und starte eine neue, um ihre Konnektoren zu ändern.",
+      "credentialsUnavailable": "Dieser Zugangsdaten-Konnektor ist nicht mehr verfügbar. Beenden Sie diese Sitzung und starten Sie eine neue, um ihre Konnektoren zu ändern.",
       "lockedNextStart": "Wirkt erst beim nächsten Start und lässt sich daher während einer Session nicht ändern",
       "nothingAttached": "Nichts ist verbunden, auch nicht die eigenen Konnektoren dieses Projekts.",
       "access": {
@@ -5089,17 +5089,17 @@
         "notMounted": "Hier nicht eingebunden",
         "besideProtected": "Neben einem geschützten Ordner nicht eingebunden",
         "fullAccess": "Voller Zugriff",
-        "fullAccessHint": "Meine Cloud hat nur vollen Zugriff: Das App-Token, das deine Cloud SRW gibt, lässt sich weder auf Nur-Lesen noch auf einen Ordner beschränken.",
+        "fullAccessHint": "Meine Cloud hat nur vollen Zugriff: Das App-Token, das Ihre Cloud SRW gibt, lässt sich weder auf Nur-Lesen noch auf einen Ordner beschränken.",
         "origin": {
           "projectDefault": "Projektstandard",
           "default": "Standard",
           "lowered": "abgesenkt: hier nicht erlaubt",
-          "loweredRole": "abgesenkt auf das, was deine Rolle im Projekt erlaubt",
+          "loweredRole": "abgesenkt auf das, was Ihre Rolle im Projekt erlaubt",
           "chosen": "gewählt"
         },
         "refused": {
           "notOffered": "hier nicht angeboten",
-          "aboveCeiling": "mehr, als deine Rolle erlaubt",
+          "aboveCeiling": "mehr, als Ihre Rolle erlaubt",
           "readOnlyUnavailable": "hier kein Nur-Lesen",
           "oneProtected": "nur ein Ordner kann geschützt sein"
         }
@@ -5138,10 +5138,10 @@
       "narration": "Erzählmodus",
       "tierCurrent": "aktuell",
       "tierNext": "die nächste Stufe",
-      "tierHint": "Beim Upgrade werden deine Dateien übernommen; innerhalb der Sitzung ist es nicht umkehrbar.",
+      "tierHint": "Beim Upgrade werden Ihre Dateien übernommen; innerhalb der Sitzung ist es nicht umkehrbar.",
       "tierFixed": {
-        "needsApproval": "Für ein Upgrade dieser Sitzung brauchst du die Freigabe eines Admins.",
-        "sessionUnsupported": "Diese Sitzung kann ihren Workspace nicht wechseln. Starte eine neue Sitzung, um auf einer anderen Stufe zu arbeiten.",
+        "needsApproval": "Für ein Upgrade dieser Sitzung brauchen Sie die Freigabe eines Admins.",
+        "sessionUnsupported": "Diese Sitzung kann ihren Workspace nicht wechseln. Starten Sie eine neue Sitzung, um auf einer anderen Stufe zu arbeiten.",
         "highest": "Diese Sitzung läuft bereits auf der höchsten Stufe.",
         "unsupported": "Diese Stufe lässt sich nicht upgraden."
       },
@@ -5365,7 +5365,7 @@
       "single": "Modell",
       "reasoning": "Reasoning",
       "reasoningDefaultOption": "{{label}} (Standard)",
-      "reasoningResetNotice": "Auf Standard zurückgesetzt — deine Reasoning-Auswahl wurde nicht übernommen.",
+      "reasoningResetNotice": "Auf Standard zurückgesetzt — Ihre Reasoning-Auswahl wurde nicht übernommen.",
       "inferenceResetOne": "1 Einstellung für {{model}} zurückgesetzt.",
       "inferenceReset": "{{n}} Einstellungen für {{model}} zurückgesetzt.",
       "inferenceResetUndo": "Rückgängig",
@@ -5374,7 +5374,7 @@
       "defaultResolvedNoSource": "Standard · {{model}}",
       "source": {
         "expert": "vom Experten",
-        "account_default": "dein Standard",
+        "account_default": "Ihr Standard",
         "system_default": "System-Standard",
         "project": "Projekt-Standard"
       },
@@ -5543,8 +5543,8 @@
     "unknown": "Etwas ist schiefgelaufen.",
     "http": {
       "network": "Server nicht erreichbar. Bitte Verbindung prüfen und erneut versuchen.",
-      "401": "Du bist abgemeldet. Bitte anmelden und erneut versuchen.",
-      "403": "Dafür fehlt dir die Berechtigung.",
+      "401": "Sie sind abgemeldet. Bitte anmelden und erneut versuchen.",
+      "403": "Dafür fehlt Ihnen die Berechtigung.",
       "404": "Nicht gefunden.",
       "409": "Diese Aktion steht im Konflikt mit dem aktuellen Zustand.",
       "429": "Zu viele Anfragen. Bitte kurz warten und erneut versuchen.",
@@ -5558,17 +5558,17 @@
       "agent.offline": "Der zugewiesene Agent ist offline.",
       "project.not_found": "Dieses Projekt existiert nicht mehr.",
       "project_archived": "Dieses Projekt ist archiviert. Heben Sie die Archivierung auf, bevor Sie neue Arbeit anlegen.",
-      "permission.denied": "Dafür fehlt dir die Berechtigung.",
+      "permission.denied": "Dafür fehlt Ihnen die Berechtigung.",
       "nothing_staged": "Es sind keine bereitgestellten Änderungen mehr vorhanden — sie wurden anderswo übernommen oder verworfen.",
       "no_protected_mount": "Diese Session hat keinen geschützten Cloud-Mount mehr, ihre bereitgestellten Änderungen können also nicht übernommen werden.",
-      "job_state_conflict": "Der Arbeitsbereich des Jobs hat sich während dieser Anfrage geändert. Lade den Job neu und versuche es noch einmal.",
-      "workspace_start_failed": "Der Arbeitsbereich des Jobs konnte nicht starten, und ein erneutes Fortsetzen würde genauso scheitern. Bitte eine Administratorin oder einen Administrator, Image und Einstellungen des Arbeitsbereichs zu prüfen.",
-      "workspace_retirement_refused": "Der Arbeitsbereich, der nicht gestartet ist, konnte noch nicht ersetzt werden. Versuche „Fortsetzen“ in einer Minute noch einmal.",
+      "job_state_conflict": "Der Arbeitsbereich des Jobs hat sich während dieser Anfrage geändert. Laden Sie den Job neu und versuchen Sie es noch einmal.",
+      "workspace_start_failed": "Der Arbeitsbereich des Jobs konnte nicht starten, und ein erneutes Fortsetzen würde genauso scheitern. Bitten Sie eine Administratorin oder einen Administrator, Image und Einstellungen des Arbeitsbereichs zu prüfen.",
+      "workspace_retirement_refused": "Der Arbeitsbereich, der nicht gestartet ist, konnte noch nicht ersetzt werden. Versuchen Sie „Fortsetzen“ in einer Minute noch einmal.",
       "workspace_retirement_unavailable": "Diese Installation kann den Arbeitsbereich des Jobs nicht ersetzen.",
       "job_workspace_kept": "Dieser Job hält seinen Arbeitsbereich noch. Brich den Job zuerst ab; gelöscht werden kann er, sobald sein Arbeitsbereich freigegeben ist, etwa eine Minute später.",
-      "job_workspace_releasing": "Der Arbeitsbereich des Jobs wird noch freigegeben. Versuche das Löschen in einer Minute noch einmal.",
-      "staging_missing": "Der bereitgestellte Inhalt ist im Speicher nicht mehr vorhanden und kann daher nicht übernommen werden. Stelle die Änderungen erneut bereit und prüfe sie noch einmal.",
-      "invalid_epoch": "Diese Prüfung ist veraltet. Lade sie neu und entscheide erneut.",
+      "job_workspace_releasing": "Der Arbeitsbereich des Jobs wird noch freigegeben. Versuchen Sie das Löschen in einer Minute noch einmal.",
+      "staging_missing": "Der bereitgestellte Inhalt ist im Speicher nicht mehr vorhanden und kann daher nicht übernommen werden. Stellen Sie die Änderungen erneut bereit und prüfen Sie sie noch einmal.",
+      "invalid_epoch": "Diese Prüfung ist veraltet. Laden Sie sie neu und entscheiden Sie erneut.",
       "completion_parked": "Der letzte Bericht dieses Jobs konnte nicht verarbeitet werden und wartet auf einen Administrator. Der Job lässt sich fortsetzen, sobald ein Administrator den Bericht wieder freigibt oder auflöst."
     },
     "projects": {
@@ -5589,7 +5589,7 @@
       "approveFailed": "Job konnte nicht freigegeben werden.",
       "upgradeVmFailed": "Upgrade auf VM-Workspace fehlgeschlagen.",
       "replyFailed": "Antwort konnte nicht gesendet werden.",
-      "exportFailed": "Auftrag konnte nicht in deine Cloud exportiert werden.",
+      "exportFailed": "Auftrag konnte nicht in Ihre Cloud exportiert werden.",
       "acceptFailed": "Diff konnte nicht angenommen werden.",
       "rejectFailed": "Diff konnte nicht verworfen werden.",
       "diffLoadFailed": "Die Änderungen des Jobs konnten nicht geladen werden.",
@@ -5597,7 +5597,7 @@
     },
     "runRecord": {
       "notAvailable": "Ausführungsprotokoll nicht verfügbar.",
-      "auditStoreUnreachable": "Der Audit-Speicher ist nicht erreichbar; versuch es später noch einmal.",
+      "auditStoreUnreachable": "Der Audit-Speicher ist nicht erreichbar; versuchen Sie es später noch einmal.",
       "downloadFailed": "Das Ausführungsprotokoll konnte nicht heruntergeladen werden."
     },
     "ide": {
@@ -5606,14 +5606,14 @@
     },
     "sessions": {
       "resumeFailed": "Sitzung konnte nicht fortgesetzt werden.",
-      "stillEnding": "Diese Sitzung wird noch beendet. Lass diese Seite geöffnet und versuche Fortsetzen danach erneut.",
+      "stillEnding": "Diese Sitzung wird noch beendet. Lassen Sie diese Seite geöffnet und versuchen Sie Fortsetzen danach erneut.",
       "endFailed": "Sitzung konnte nicht beendet werden.",
-      "endRetryable": "Das Beenden hat begonnen, aber das Workspace-Cleanup ist noch nicht abgeschlossen. Drücke erneut auf „Trennen“, um es noch einmal zu versuchen.",
+      "endRetryable": "Das Beenden hat begonnen, aber das Workspace-Cleanup ist noch nicht abgeschlossen. Drücken Sie erneut auf „Trennen“, um es noch einmal zu versuchen.",
       "deleteFailed": "Sitzung konnte nicht gelöscht werden.",
-      "deleteRetryable": "Diese Sitzung wird noch heruntergefahren und konnte daher noch nicht gelöscht werden. Nutze gleich „Löschen erneut versuchen“ auf ihrer Karte.",
+      "deleteRetryable": "Diese Sitzung wird noch heruntergefahren und konnte daher noch nicht gelöscht werden. Nutzen Sie gleich „Löschen erneut versuchen“ auf ihrer Karte.",
       "createFailed": "Sitzung konnte nicht erstellt werden.",
       "renameFailed": "Sitzung konnte nicht umbenannt werden.",
-      "bindingInvalid": "Diese Sitzungsverbindung ist nicht mehr autoritativ. Warte auf die Wiederherstellung der Sitzung oder wende dich an einen Administrator.",
+      "bindingInvalid": "Diese Sitzungsverbindung ist nicht mehr autoritativ. Warten Sie auf die Wiederherstellung der Sitzung oder wenden Sie sich an einen Administrator.",
       "vmFailed": "Die VM dieser Sitzung ist fehlgeschlagen: {{error}}. Um es mit einer neuen VM erneut zu versuchen, beenden Sie die Sitzung und setzen Sie sie fort."
     },
     "cloudDiff": {
@@ -5623,7 +5623,7 @@
       "loadFailed": "Die bereitgestellten Änderungen konnten nicht geladen werden.",
       "fileLoadFailed": "Diese bereitgestellte Datei konnte nicht geladen werden."
     },
-    "network": "Der Server ist nicht erreichbar. Prüfe deine Verbindung und versuche es erneut."
+    "network": "Der Server ist nicht erreichbar. Prüfen Sie Ihre Verbindung und versuchen Sie es erneut."
   },
   "toasts": {
     "admin": {
@@ -5643,9 +5643,9 @@
       "vmUpgradeStarted": "VM-Upgrade gestartet",
       "replySent": "Antwort gesendet",
       "exportedToCloud": "{{count}} Datei(en) nach {{folder}} exportiert",
-      "exportedNotShared": "{{count}} Datei(en) nach {{folder}} exportiert, aber der Ordner ist noch nicht für dich freigegeben — einmal in der Cloud anmelden, dann neu synchronisieren.",
-      "exportedRateLimited": "{{count}} Datei(en) nach {{folder}} exportiert, aber die Cloud begrenzt gerade neue Freigaben — in ein paar Minuten neu synchronisieren, um ihn für dich freizugeben.",
-      "exportedShareFailed": "{{count}} Datei(en) nach {{folder}} exportiert, aber die Freigabe für dich ist fehlgeschlagen — neu synchronisieren, um es erneut zu versuchen.",
+      "exportedNotShared": "{{count}} Datei(en) nach {{folder}} exportiert, aber der Ordner ist noch nicht für Sie freigegeben — einmal in der Cloud anmelden, dann neu synchronisieren.",
+      "exportedRateLimited": "{{count}} Datei(en) nach {{folder}} exportiert, aber die Cloud begrenzt gerade neue Freigaben — in ein paar Minuten neu synchronisieren, um ihn für Sie freizugeben.",
+      "exportedShareFailed": "{{count}} Datei(en) nach {{folder}} exportiert, aber die Freigabe für Sie ist fehlgeschlagen — neu synchronisieren, um es erneut zu versuchen.",
       "diffAccepted": "{{applied}} Änderung(en) und {{deleted}} Löschung(en) in den Cloud-Ordner geschrieben.",
       "diffRejected": "Diff verworfen; keine Änderungen in der Cloud."
     },
@@ -5677,8 +5677,8 @@
   },
   "officerCard": {
     "title": "Centurio",
-    "intro": "Ein ständiger Offizier für dieses Projekt: Er führt den Auftrag, überwacht Jobs und Flotte, entsendet Arbeiter aus seiner Ausrüstung und meldet sich nur, wenn du wirklich gebraucht wirst. In einer Konferenz sprichst du mit ihm; sein Hintergrundprotokoll ist das Sitzungsprotokoll. Der Posten überdauert ihn — Ausrüstung, Budgets und Gedächtnis bleiben zwischen Inkarnationen erhalten.",
-    "readOnly": "Du kannst diesen Offiziersposten ansehen, aber nur ein Projekteigentümer oder Systemadministrator darf ihn verwalten.",
+    "intro": "Ein ständiger Offizier für dieses Projekt: Er führt den Auftrag, überwacht Jobs und Flotte, entsendet Arbeiter aus seiner Ausrüstung und meldet sich nur, wenn Sie wirklich gebraucht werden. In einer Konferenz sprechen Sie mit ihm; sein Hintergrundprotokoll ist das Sitzungsprotokoll. Der Posten überdauert ihn — Ausrüstung, Budgets und Gedächtnis bleiben zwischen Inkarnationen erhalten.",
+    "readOnly": "Sie können diesen Offiziersposten ansehen, aber nur ein Projekteigentümer oder Systemadministrator darf ihn verwalten.",
     "runtimeAuthorization": {
       "label": "Laufzeitautorisierung",
       "unavailable": "Nicht verfügbar — die autonome Planung ist pausiert, während der Server erneut versucht und den Projekteigentümer benachrichtigt.",
@@ -5741,7 +5741,7 @@
     "brain": {
       "actionsHint": "Harte Obergrenze für Werkzeugaufrufe pro Weckruf.",
       "actionsLabel": "Aktionen pro Weckruf",
-      "modelHint": "Das Modell, auf dem sein Urteil beruht — wähle ein starkes; seine Weckrufe sind günstig, aber seine Entscheidungen lenken alles. Leer verwendet deinen Sitzungsstandard.",
+      "modelHint": "Das Modell, auf dem sein Urteil beruht — wählen Sie ein starkes; seine Weckrufe sind günstig, aber seine Entscheidungen lenken alles. Leer verwendet Ihren Sitzungsstandard.",
       "modelLabel": "Eigenes Modell des Offiziers",
       "reasoningHint": "Aufwand pro Weckruf. Wird auf die Modellfähigkeiten begrenzt.",
       "reasoningLabel": "Denkaufwand"
@@ -5827,9 +5827,9 @@
     },
     "messages": {
       "commissioned": "Eingesetzt.",
-      "commissionedWithBrief": "Eingesetzt — sein erster Weckruf enthält die Kontinuitätsnotiz. Öffne das Protokoll, um die Übernahme zu verfolgen.",
+      "commissionedWithBrief": "Eingesetzt — sein erster Weckruf enthält die Kontinuitätsnotiz. Öffnen Sie das Protokoll, um die Übernahme zu verfolgen.",
       "decommissioned": "Posten abberufen — Ausrüstung, Budgets und Fingerabdrücke bleiben für den Nachfolger erhalten.",
-      "held": "Ausgesetzt — Entsendungen pausieren und der Wächter tritt zurück; deine Anweisungen erreichen ihn weiterhin.",
+      "held": "Ausgesetzt — Entsendungen pausieren und der Wächter tritt zurück; Ihre Anweisungen erreichen ihn weiterhin.",
       "released": "Freigegeben — wartende Ereignisse werden innerhalb eines Takts verarbeitet.",
       "recycleStarted": "Neustart der Laufzeit begonnen — die Wartungsaussetzung bleibt bis zur gesunden Ablösung bestehen.",
       "updated": "Posten aktualisiert — die Kapazitätszeile des nächsten SITREP zeigt den neuen Stand."
@@ -5869,8 +5869,8 @@
       "officerAndUser": "Offizier und ich",
       "officerFirst": "Zuerst der Offizier",
       "officerFirstRecommended": "Zuerst der Offizier (empfohlen)",
-      "hint": "Zuerst der Offizier fällt auf dich zurück, wenn er nicht verfügbar ist, und eskaliert nach {{minutes}} Min. ohne Antwort an dich.",
-      "hintVacant": "Zuerst der Offizier fällt auf dich zurück, wenn er nicht verfügbar ist, und eskaliert nach {{minutes}} Min. ohne Antwort an dich. Bei vakantem Posten gehen Fragen immer direkt an dich.",
+      "hint": "Zuerst der Offizier fällt auf Sie zurück, wenn er nicht verfügbar ist, und eskaliert nach {{minutes}} Min. ohne Antwort an Sie.",
+      "hintVacant": "Zuerst der Offizier fällt auf Sie zurück, wenn er nicht verfügbar ist, und eskaliert nach {{minutes}} Min. ohne Antwort an Sie. Bei vakantem Posten gehen Fragen immer direkt an Sie.",
       "value": {
         "user_direct": "Direkt an mich",
         "officer_and_user": "Offizier und ich",
@@ -5889,7 +5889,7 @@
       "count": "Anzahl",
       "countHint": "Null sperrt neue Aufnahmen, ohne laufende Arbeit abzubrechen; zulässig sind 0 bis 20.",
       "drainHint": "{{inFlight}} laufend — wird auf {{count}} abgebaut",
-      "hint": "Ordne einen Platz einem Pool zu, damit der Offizier ihn automatisch mit bereiten Tickets dieser Art füllt; ohne Pool entsendet er die Kapazität manuell.",
+      "hint": "Ordnen Sie einen Platz einem Pool zu, damit der Offizier ihn automatisch mit bereiten Tickets dieser Art füllt; ohne Pool entsendet er die Kapazität manuell.",
       "maxWorkers": "Max. Arbeiter",
       "maxWorkersHint": "Flache Parallelitätsgrenze. Ohne Ausrüstung ist sie die einzige Schranke (Standard 3).",
       "model": "Modell",
@@ -5948,7 +5948,7 @@
     },
     "validation": {
       "blankSlot": "Jede Zeile der Aufstellung benötigt einen Platznamen.",
-      "duplicateSlot": "Der Platzname '{{name}}' kommt mehrfach vor. Benenne den doppelten Eintrag um oder entferne ihn."
+      "duplicateSlot": "Der Platzname '{{name}}' kommt mehrfach vor. Benennen Sie den doppelten Eintrag um oder entfernen Sie ihn."
     },
     "wake": {
       "dueNow": "jetzt fällig",
