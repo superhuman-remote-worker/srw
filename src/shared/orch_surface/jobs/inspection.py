@@ -68,7 +68,7 @@ async def list_jobs(
     caller: CallerCtx,
     status: Literal[
         "created",
-        "pending",
+        "waiting_for_reply",
         "processing",
         "waiting",
         "reviewing",
