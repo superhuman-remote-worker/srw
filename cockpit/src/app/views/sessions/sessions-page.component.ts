@@ -1,5 +1,4 @@
 import {Component, computed, DestroyRef, inject, linkedSignal, OnInit, signal} from '@angular/core';
-import {ProjectNamePipe} from '../../core/pipes/project-name.pipe';
 import {Router} from '@angular/router';
 import {HttpClient} from '@angular/common/http';
 import {TitleCasePipe} from '@angular/common';
@@ -9,13 +8,11 @@ import {environment} from '../../core/environment';
 import {conferenceLauncherCommands} from '../../core/officer/conference';
 import {PersistentChatService} from '../../core/services/persistent-chat.service';
 import {classifyResumeError} from '../../core/services/resume-error';
-import {chatModelLabel, ModelService} from '../../core/services/model.service';
 import {SessionListService} from '../../core/services/session-list.service';
 import {AppToastService} from '../../ui/toast';
 import {ErrorMessageService} from '../../core/services/error-message.service';
 import {UserService} from '../../core/services/user.service';
 import {Thread} from '../../core/models/api.model';
-import {DEFAULT_PERMISSION_MODE} from '../../core/models/permission-mode';
 import {VMCreationWaitComponent} from '../../core/components/vm-creation-wait.component';
 import {workspaceCreationMessageKey, workspaceCreationMessageParams} from '../../core/util/workspace-creation';
 import {workspaceLifecycleReasonKey} from '../../core/util/vm-lifecycle';
@@ -26,20 +23,8 @@ import {AppButtonComponent} from '../../ui/button';
 import {AppDialogComponent} from '../../ui/dialog';
 import {AppIconButtonComponent} from '../../ui/icon-button';
 import {AppTabBarComponent, AppTabComponent} from '../../ui/tab-bar';
-import {AppInputComponent} from '../../ui/input';
 import {AppInlineEditableTextComponent} from '../../ui/inline-editable-text';
-import {AppSelectComponent} from '../../ui/select';
-import {AppChipComponent} from '../../ui/chip';
 import {AppIconComponent} from '../../ui/icon';
-import {AppFormFieldComponent} from '../../ui/form-field';
-
-interface Project {
-    id: string;
-    name: string;
-    status: string;
-    description?: string;
-    is_default?: boolean;
-}
 
 /**
  * While any card is `ending` (a pinned retirement after End or a permanent
@@ -57,7 +42,6 @@ const ENDING_POLL_MAX_MS = 15_000;
     selector: 'app-sessions-page',
     standalone: true,
     imports: [
-        ProjectNamePipe,
         TranslocoDatePipe,
         TitleCasePipe,
         SidebarToggleComponent,
@@ -66,12 +50,8 @@ const ENDING_POLL_MAX_MS = 15_000;
         AppIconButtonComponent,
         AppTabBarComponent,
         AppTabComponent,
-        AppInputComponent,
         AppInlineEditableTextComponent,
-        AppSelectComponent,
-        AppChipComponent,
         AppIconComponent,
-        AppFormFieldComponent,
         AppDialogComponent,
         AppBadgeComponent,
         VMCreationWaitComponent,
@@ -91,69 +71,6 @@ const ENDING_POLL_MAX_MS = 15_000;
           <span class="active-dot"></span>
           <span>{{ 'sessions.activeBanner' | transloco }}</span>
           <span class="active-action">{{ 'sessions.returnToChat' | transloco }}</span>
-        </div>
-      }
-
-      <!-- Create dialog -->
-      @if (showCreate) {
-        <div class="create-dialog">
-          <h3>{{ 'sessions.create.title' | transloco }}</h3>
-          <p class="dialog-hint">{{ 'sessions.create.hint' | transloco }}</p>
-          <app-form-field [label]="'sessions.create.titleLabel' | transloco">
-            <app-input [(value)]="newTitle" [placeholder]="'sessions.create.titlePlaceholder' | transloco" />
-          </app-form-field>
-          <app-form-field [label]="'sessions.create.configLabel' | transloco">
-            <app-select [(value)]="newConfig">
-              <option value="session_base">{{ 'sessions.create.configDefault' | transloco }}</option>
-              <option value="developer">{{ 'sessions.create.configDeveloper' | transloco }}</option>
-              <option value="scholar">{{ 'sessions.create.configScholar' | transloco }}</option>
-            </app-select>
-          </app-form-field>
-          <app-form-field [label]="'sessions.create.modelLabel' | transloco">
-            <app-select [(value)]="newModel">
-              <option value="">{{ 'sessions.create.modelConfigDefault' | transloco }}</option>
-              @for (group of modelService.models(); track group.group) {
-                <optgroup [label]="group.group">
-                  @for (model of group.models; track model) {
-                    <option [value]="model">{{ modelLabel(group, model) }}</option>
-                  }
-                </optgroup>
-              }
-            </app-select>
-          </app-form-field>
-          <app-form-field [label]="'sessions.create.projectsLabel' | transloco" [hint]="'sessions.create.projectsHint' | transloco">
-            <div class="project-chips">
-              @if (projects().length === 0) {
-                <span class="chip-hint">{{ 'sessions.create.projectsEmpty' | transloco }}</span>
-              } @else {
-                @for (project of projects(); track project.id) {
-                  <app-chip
-                    [selected]="isProjectSelected(project.id)"
-                    [ariaLabel]="project.description || (project.name | projectName: project.id)"
-                    (clicked)="toggleProject(project.id)"
-                  >{{ project.name | projectName: project.id }}</app-chip>
-                }
-              }
-            </div>
-          </app-form-field>
-          <app-form-field [label]="'sessions.create.permissionLabel' | transloco">
-            <app-select [(value)]="newPermission">
-              <option value="read_only">{{ 'sessions.create.permissionReadOnly' | transloco }}</option>
-              <option value="auto_accept">{{ 'sessions.create.permissionAutoAccept' | transloco }}</option>
-              <option value="autonomous">{{ 'sessions.create.permissionAutonomous' | transloco }}</option>
-            </app-select>
-          </app-form-field>
-          @if (createError()) {
-            <div class="create-error" role="alert">{{ createError() }}</div>
-          }
-          <div class="dialog-actions">
-            <app-button variant="primary" size="sm" [loading]="creating()" (clicked)="createSession()">
-              {{ 'sessions.create.create' | transloco }}
-            </app-button>
-            <app-button variant="secondary" size="sm" (clicked)="showCreate = false">
-              {{ 'sessions.create.cancel' | transloco }}
-            </app-button>
-          </div>
         </div>
       }
 
@@ -394,60 +311,6 @@ const ENDING_POLL_MAX_MS = 15_000;
       text-decoration: underline;
     }
 
-    .dialog-hint {
-      font-size: 11px;
-      color: var(--text-muted);
-      line-height: 1.5;
-      margin-bottom: 8px;
-    }
-
-    .dialog-hint { margin-top: -4px; }
-
-    /* Create dialog */
-    .create-dialog {
-      padding: 16px;
-      background: var(--panel-bg, var(--panel-bg));
-      border: 1px solid var(--border-color, var(--surface-0));
-      border-radius: var(--radius-surface);
-      margin-bottom: 16px;
-    }
-
-    .create-dialog h3 {
-      font-size: 14px;
-      font-weight: 600;
-      color: var(--text-primary, var(--text-primary));
-      margin: 0 0 12px;
-    }
-
-
-    .project-chips {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 6px;
-      margin-bottom: 4px;
-    }
-
-    .chip-hint {
-      font-size: 10px;
-      color: var(--text-muted);
-    }
-
-    .create-error {
-      padding: 8px 12px;
-      margin-bottom: 12px;
-      border-radius: var(--radius-control);
-      background: var(--danger-tint);
-      border: 1px solid var(--danger-tint);
-      color: var(--danger);
-      font-size: 12px;
-    }
-
-    .dialog-actions {
-      display: flex;
-      gap: 8px;
-      margin-top: 12px;
-    }
-
     .filter-tabs {
       margin-bottom: 12px;
     }
@@ -651,9 +514,6 @@ export class SessionsPageComponent implements OnInit {
     private readonly toast = inject(AppToastService);
     private readonly errors = inject(ErrorMessageService);
     private readonly userService = inject(UserService);
-    readonly modelService = inject(ModelService);
-    /** Option text: the catalog label; the value stays the model id. */
-    readonly modelLabel = chatModelLabel;
     readonly chat = inject(PersistentChatService);
     private readonly transloco = inject(TranslocoService);
     private readonly sessionList = inject(SessionListService);
@@ -675,11 +535,8 @@ export class SessionsPageComponent implements OnInit {
                     : thread,
             ),
     );
-    projects = signal<Project[]>([]);
     loading = signal(true);
-    creating = signal(false);
     statusFilter = signal<string | null>(null);
-    selectedProjectIds = signal<string[]>([]);
 
     // Themed delete-confirmation dialogs (replace the native confirm()).
     confirmDeleteOpen = signal(false);
@@ -697,14 +554,6 @@ export class SessionsPageComponent implements OnInit {
     private endingPollTimer: ReturnType<typeof setTimeout> | null = null;
     private endingPollDelayMs = ENDING_POLL_INITIAL_MS;
     private destroyed = false;
-
-    showCreate = false;
-    /** In-dialog server rejection, so a bad config is correctable in place. */
-    readonly createError = signal<string | null>(null);
-    newTitle = '';
-    newConfig = 'session_base';
-    newModel = this.loadSavedSessionModel();
-    newPermission: string = DEFAULT_PERMISSION_MODE;
 
     filteredThreads = () => {
         const filter = this.statusFilter();
@@ -729,8 +578,6 @@ export class SessionsPageComponent implements OnInit {
 
     ngOnInit(): void {
         this.loadThreads();
-        this.loadProjects();
-        this.modelService.load();
     }
 
     async loadThreads(): Promise<void> {
@@ -826,76 +673,6 @@ export class SessionsPageComponent implements OnInit {
      *  server finishes it until the user retries End, Delete or Resume. */
     private isStatelessPendingRetirement(thread: Thread): boolean {
         return thread.execution_lane === 'stateless' && thread.runtime_retirement_pending === true;
-    }
-
-    async loadProjects(): Promise<void> {
-        try {
-            const userId = this.userService.currentUserId();
-            const params = userId ? `?user_id=${userId}` : '';
-            const data = await firstValueFrom(
-                this.http.get<Project[]>(`${environment.apiUrl}/projects${params}`)
-            );
-            this.projects.set(data || []);
-            const defaultProject = (data || []).find(p => p.is_default);
-            if (defaultProject) {
-                this.selectedProjectIds.set([defaultProject.id]);
-            }
-        } catch (e) {
-            // Silent — projects not available
-        }
-    }
-
-    toggleProject(id: string): void {
-        const current = this.selectedProjectIds();
-        if (current.includes(id)) {
-            this.selectedProjectIds.set(current.filter(p => p !== id));
-        } else {
-            this.selectedProjectIds.set([...current, id]);
-        }
-    }
-
-    isProjectSelected(id: string): boolean {
-        return this.selectedProjectIds().includes(id);
-    }
-
-    async createSession(): Promise<void> {
-        this.creating.set(true);
-        this.createError.set(null);
-        const body: Record<string, any> = {
-            title: this.newTitle || 'Untitled Session',
-            config_name: this.newConfig,
-            permission_mode: this.newPermission,
-            // This legacy dialog has no connector picker and is no longer
-            // reachable from the New Session button. If invoked by an older
-            // host, be explicit instead of silently applying defaults.
-            datasource_ids: [],
-        };
-        if (this.newModel) {
-            body['model'] = this.newModel;
-            this.persistSessionModel(this.newModel);
-        }
-        if (this.selectedProjectIds().length > 0) {
-            body['project_ids'] = this.selectedProjectIds();
-        }
-        // Create before dismissing the dialog: a rejected config used to close
-        // it, clear the fields and bounce back here with a toast, so there was
-        // nothing left to correct. Mirrors the full New Session form.
-        try {
-            const resp = await firstValueFrom(
-                this.http.post<{ thread_id: string }>(
-                    `${environment.apiUrl}/persistent/threads`,
-                    body,
-                ),
-            );
-            this.showCreate = false;
-            this.newTitle = '';
-            this.selectedProjectIds.set([]);
-            await this.router.navigate(['/sessions', resp.thread_id]);
-        } catch (err) {
-            this.createError.set(this.errors.translate(err, 'sessions.create.failed'));
-        } finally {
-            this.creating.set(false);
-        }
     }
 
     async onRenameThread(thread: Thread, title: string): Promise<void> {
@@ -1103,22 +880,5 @@ export class SessionsPageComponent implements OnInit {
         if (threadId) {
             this.router.navigate(['/sessions', threadId]);
         }
-    }
-
-    private loadSavedSessionModel(): string {
-        try {
-            return localStorage.getItem('default_session_model') ?? '';
-        } catch {
-            return '';
-        }
-    }
-
-    private persistSessionModel(model: string): void {
-        // UI-only preselect (localStorage). Does NOT write account preferences —
-        // a per-session control must not set a global default. See Layer 2 in
-        // loop_ran_codex_spark_not_selected_model_then_hung_on_cooldown.md.
-        try {
-            localStorage.setItem('default_session_model', model);
-        } catch { /* localStorage may be unavailable */ }
     }
 }

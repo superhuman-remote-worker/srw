@@ -57,7 +57,7 @@ first, especially on shared Fedora hosts or when volumes must use a separate dis
 Optional but recommended:
 - **External Secrets Operator** + a backing store (Vault, AWS Secrets Manager, etc.) — see `externalSecrets.*`
 - **An OIDC IdP** if you don't want the bundled Keycloak (Azure AD, Google Workspace, Okta, etc.)
-- **Managed databases** for production (any standard Postgres 14+ for app + pgvector + audit; Neo4j 5+ only if you enable the optional knowledge graph)
+- **Managed databases** for production (any standard Postgres 15+ for app + pgvector + audit; Neo4j 5+ only if you enable the optional knowledge graph)
 - **CloudNativePG 1.30+ on Kubernetes 1.29+**, only if a bundled database uses
   `databases.<name>.engine: cnpg|migrating`; add the **Barman Cloud plugin**
   only for object-store backups — see

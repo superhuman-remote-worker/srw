@@ -2009,16 +2009,6 @@ def format_models(data: dict[str, Any]) -> str:
             for model_id in models:
                 lines.append(f"    - {model_id}")
 
-    presets = data.get("presets", [])
-    if presets:
-        lines.append("\nPresets (strategic + tactical pairs):")
-        for preset in presets:
-            label = preset.get("label", "unnamed")
-            status = "ready" if preset.get("configured") else "needs API key"
-            lines.append(f"  {label} ({status}):")
-            lines.append(f"    strategic: {preset.get('strategic', '?')}")
-            lines.append(f"    tactical:  {preset.get('tactical', '?')}")
-
     if not lines:
         return "No models found in catalog."
 

@@ -61886,7 +61886,8 @@ class PostgresDB:
                 return dict(row)
 
     async def delete_system_llm_endpoint(self, endpoint_id: str) -> bool:
-        """Delete a system endpoint (cascades to model rows)."""
+        """Delete a system endpoint. The catalog rows that name it as their
+        ``provider_ref`` stay: no foreign key or trigger links them."""
         async with self.acquire() as conn:
             result = await conn.execute(
                 """
