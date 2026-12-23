@@ -2103,7 +2103,9 @@ async def update_datasource(
         datasource_id: Connector UUID
         name: New label (optional)
         description: New description (optional)
-        connection_url: New connection string (optional)
+        connection_url: New connection string (optional). An address on
+            another host (scheme, host or port) needs ``credentials`` again:
+            a stored secret is not sent to a new address.
         credentials: New auth details (optional; omit to preserve stored secrets)
         cli_hint: New CLI hint (optional)
         default_branch: New default branch (optional)
@@ -2127,23 +2129,29 @@ async def update_datasource(
         Update confirmation
     """
     client = _get_client()
-    result = await client.update_datasource(
-        datasource_id=datasource_id,
-        name=name,
-        description=description,
-        connection_url=connection_url,
-        credentials=credentials,
-        cli_hint=cli_hint,
-        default_branch=default_branch,
-        config=config,
-        is_global=is_global,
-        read_only=read_only,
-        scope_mode=scope_mode,
-        project_ids=project_ids,
-        auto_attach=auto_attach,
-        policy_revision=policy_revision,
-        tool_name=tool_name,
-    )
+    try:
+        result = await client.update_datasource(
+            datasource_id=datasource_id,
+            name=name,
+            description=description,
+            connection_url=connection_url,
+            credentials=credentials,
+            cli_hint=cli_hint,
+            default_branch=default_branch,
+            config=config,
+            is_global=is_global,
+            read_only=read_only,
+            scope_mode=scope_mode,
+            project_ids=project_ids,
+            auto_attach=auto_attach,
+            policy_revision=policy_revision,
+            tool_name=tool_name,
+        )
+    except httpx.HTTPStatusError as e:
+        # The refusal says what to send instead (a secret entered again).
+        return fmt.format_action_error(
+            "update", datasource_id, e, target_kind="connector"
+        )
     status = result.get("status") or "updated"
     lines = [f"Connector {datasource_id} updated ({status})."]
     if result.get("policy_revision") is not None:

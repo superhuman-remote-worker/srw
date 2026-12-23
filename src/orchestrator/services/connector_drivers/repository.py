@@ -69,6 +69,8 @@ _URL_REQUIRED = "Repository connectors require a repository URL"
 
 
 class RepositoryDriver(WorkspaceSshDriver):
+    never_sent = frozenset({"ssh_key"})
+
     def __init__(self) -> None:
         super().__init__(REPOSITORY_SPEC)
 

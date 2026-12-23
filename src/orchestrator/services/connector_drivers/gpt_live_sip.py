@@ -74,6 +74,10 @@ def _int_in(value: Any, low: int, high: int) -> bool:
 
 
 class GptLiveSipDriver(DatasourceDriver):
+    #: It checks what the provider sends to SRW; the engine gets the model
+    #: catalog's own key.
+    never_sent = frozenset({"webhook_secret"})
+
     def __init__(self, image_reference: str) -> None:
         super().__init__(GPT_LIVE_SIP_SPEC)
         #: The image every pod of this driver runs (tag follows, digest pins).

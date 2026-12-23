@@ -483,9 +483,9 @@ async def test_create_update_and_delete_keep_the_secret_in_step(database):
     assert replaced["values"]["password"] == "s3cret-rotated"
 
     # A URL edit reaches the secret too.
-    await _api_update(db, user, graph, connection_url="bolt://graph2.internal:7687")
+    await _api_update(db, user, graph, connection_url="bolt://graph.internal:7687/v2")
     assert (await _secret(db, graph))["values"][URL_KEY] == (
-        "bolt://graph2.internal:7687"
+        "bolt://graph.internal:7687/v2"
     )
 
     # A credentials connector merges the variables an edit names.

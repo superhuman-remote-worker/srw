@@ -4070,6 +4070,8 @@
       "mcpHeaderValuePlaceholder": "value",
       "mcpHeaderAdd": "Add header",
       "mcpCredentialsRetainHint": "Leave connection credentials blank to retain the stored MCP configuration.",
+      "secretAgain": "The address points to another host now. Enter the credential again: a saved one is not sent to a new address.",
+      "secretAgainNotice": "This address is on another host. A saved credential is not sent there: enter it again if this connector has one.",
       "defaultBranchLabel": "Default Branch",
       "defaultBranchPlaceholder": "main",
       "okfRootLabel": "OKF Root Path",

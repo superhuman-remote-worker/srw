@@ -623,7 +623,7 @@ class TestMcpTestOfTheFormAsEdited:
         assert "stale-token" not in str(result)
 
     @pytest.mark.asyncio
-    async def test_a_typed_url_is_tested_with_the_saved_token(
+    async def test_a_typed_path_is_tested_with_the_saved_token(
         self, guarded_port, monkeypatch
     ):
         """A blank token keeps the saved one, as it does on Save."""
@@ -631,13 +631,44 @@ class TestMcpTestOfTheFormAsEdited:
 
         monkeypatch.setenv("MCP_DATASOURCES_ENABLED", "true")
         saved = self._saved(
-            "http://127.0.0.1:9/mcp",
+            f"http://127.0.0.1:{guarded_port}/elsewhere",
             {"transport": "http", "auth": {"type": "bearer", "token": "typed-token"}},
         )
         typed = DatasourceTestRequest(
             connection_url=f" http://127.0.0.1:{guarded_port}/mcp "
         )
         assert (await self._test(saved, typed))["status"] == "ok"
+
+    @pytest.mark.asyncio
+    async def test_a_typed_host_never_gets_the_saved_token(
+        self, guarded_port, monkeypatch
+    ):
+        from orchestrator.schemas.datasources import DatasourceTestRequest
+
+        monkeypatch.setenv("MCP_DATASOURCES_ENABLED", "true")
+        probe = AsyncMock()
+        monkeypatch.setattr(
+            "orchestrator.services.connector_drivers.mcp_client.test_mcp_datasource",
+            probe,
+        )
+        saved = self._saved(
+            "http://127.0.0.1:9/mcp",
+            {"transport": "http", "auth": {"type": "bearer", "token": "typed-token"}},
+        )
+        url = f"http://127.0.0.1:{guarded_port}/mcp"
+        result = await self._test(saved, DatasourceTestRequest(connection_url=url))
+        assert result["status"] == "error"
+        assert "Enter the credential again" in result["message"]
+        assert result["details"]["field"] == "/credentials/auth/token"
+        assert "typed-token" not in str(result)
+        probe.assert_not_called()
+
+        # With the token entered again, Test goes there.
+        again = DatasourceTestRequest(
+            connection_url=url, credentials=saved["credentials"]
+        )
+        await self._test(saved, again)
+        probe.assert_awaited_once_with(url, saved["credentials"])
 
     @pytest.mark.asyncio
     async def test_typed_credentials_are_validated_without_echoing_the_token(

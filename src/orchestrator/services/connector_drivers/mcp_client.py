@@ -265,6 +265,13 @@ class McpDriver(DatasourceDriver):
             )
         return leaves
 
+    def saved_secrets(
+        self, credentials: Mapping[str, Any]
+    ) -> list[tuple[str | int, ...]]:
+        """The leaves alone: the rest is the transport and the auth type, so
+        a server without a credential moves to another host freely."""
+        return [path for path, _key in self.secret_leaves(credentials)]
+
 
 async def test_mcp_datasource(
     connection_url: str | None,

@@ -526,15 +526,47 @@ describe('DatasourceListComponent MCP support', () => {
     expect(update.connection_url).toBeUndefined();
   });
 
-  it('keeps a remote server\'s stored credentials when only its URL changes', () => {
+  it('keeps a remote server\'s stored credentials when only its path changes', () => {
     const {api, component} = createComponent(false, null, BUILTIN_DRIVERS);
-    component.openEditForm({...storedStdio(), connection_url: 'https://old.example.com/mcp'});
-    component.onConnectionUrlChange('https://new.example.com/mcp');
-    component.formData.connection_url = 'https://new.example.com/mcp';
+    component.openEditForm({...storedStdio(), connection_url: 'https://mcp.example.com/old'});
+    component.onConnectionUrlChange('https://mcp.example.com/new');
+    expect(component.needsSecretAgain()).toBe(false);
     component.saveForm();
     const update = api.updateDatasource.mock.calls[0][1];
-    expect(update.connection_url).toBe('https://new.example.com/mcp');
+    expect(update.connection_url).toBe('https://mcp.example.com/new');
     expect(update.credentials).toBeUndefined();
+  });
+
+  it('asks for the credential again when the address moves to another host', () => {
+    const {api, component} = createComponent(false, null, BUILTIN_DRIVERS);
+    component.openEditForm({...storedStdio(), connection_url: 'https://old.example.com/mcp'});
+    expect(component.needsSecretAgain()).toBe(false);
+    component.onConnectionUrlChange('https://new.example.com/mcp');
+    expect(component.needsSecretAgain()).toBe(true);
+
+    const code = 'connector_secret_required';
+    const refusal = {code, message: 'server text', field: '/credentials/auth/token'};
+    api.testDatasource.mockReturnValue(of({status: 'error', message: 'server text', details: {code}}));
+    component.testFromForm();
+    expect(component.formTestResult()?.message).toBe('datasources.form.secretAgain');
+    api.updateDatasource.mockReturnValue(throwError(() => ({error: {detail: refusal}})));
+    component.saveForm();
+    expect(component.errorMessage()).toBe('datasources.form.secretAgain');
+
+    component.formData.mcpToken = 'again';
+    expect(component.needsSecretAgain()).toBe(false);
+  });
+
+  it('asks for nothing when the login is in the URL or an SSH key signs', () => {
+    const {component} = createComponent(false, null, BUILTIN_DRIVERS);
+    component.openEditForm({...storedStdio(), type: 'postgresql', connection_url: 'postgresql://a.test/x'});
+    component.onConnectionUrlChange('postgresql://u:p@b.test/x');
+    expect(component.needsSecretAgain()).toBe(false);
+    component.openEditForm({...storedStdio(), type: 'kb', connection_url: 'https://github.com/a/b.git'});
+    component.onConnectionUrlChange('https://gitlab.com/a/b.git');
+    expect(component.needsSecretAgain()).toBe(true);
+    component.gitAuthMethod = 'ssh';
+    expect(component.needsSecretAgain()).toBe(false);
   });
 });
 

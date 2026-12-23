@@ -1015,12 +1015,20 @@ CASES.update(
             {
                 "connection_url": "https://gitlab.com/acme/widgets.git",
                 "config": {"forge": ""},
+                "credentials": {"auth_method": "token", "token": "glpat_new"},
             },
         ),
         "update/repository/self_hosted_config_without_forge": _update(
             _stored("repository_ssh"), {"config": {}}
         ),
         "update/repository/url_change_keeps_stored_forge": _update(
+            _stored("repository_token"),
+            {
+                "connection_url": "https://git.example.test/acme/widgets.git",
+                "credentials": {"auth_method": "token", "token": "gitea_new"},
+            },
+        ),
+        "update/repository/new_host_needs_the_token_again": _update(
             _stored("repository_token"),
             {"connection_url": "https://git.example.test/acme/widgets.git"},
         ),
