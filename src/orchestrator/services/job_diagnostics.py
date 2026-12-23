@@ -30,6 +30,7 @@ from fastapi import HTTPException
 from fastapi.responses import PlainTextResponse
 
 from shared.content_redaction import sanitize, sanitize_text
+from shared.run_queue import LANE_STATELESS
 
 #: Levels the log filter understands.
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
@@ -340,6 +341,18 @@ async def get_job_shell_state(
 
         assigned_agent_id = job.get("assigned_agent_id")
         if not assigned_agent_id:
+            if job.get("execution_lane") == LANE_STATELESS:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "shell_state_unavailable_for_shared_executor",
+                        "message": (
+                            "This job runs on the shared executors, so its live "
+                            "shell cannot be read. Its audit trail lists the "
+                            "commands it ran and the start of their output."
+                        ),
+                    },
+                )
             raise HTTPException(status_code=400, detail="Job has no assigned agent")
 
         target = await dependencies.prepare_pinned_job_mutation_target(
