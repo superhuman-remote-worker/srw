@@ -10,7 +10,8 @@ and nothing downstream of that has to learn a domain.
 ``notification_service.connect()``; re-registration replaces, so a reload is
 harmless. The handlers call request-free operations rather than re-entering
 endpoint coroutines, because ``act()`` has already proven the caller is the
-row's recipient.
+row's recipient. A token restricted to one project still needs its own check
+there: the recipient's work spans all their projects.
 
 Three registries are populated here and each has a distinct job:
 
@@ -42,6 +43,10 @@ from typing import Any, Awaitable, Callable
 
 from fastapi import HTTPException
 
+from orchestrator.security.access import (
+    mcp_scope_project_id,
+    require_personal_scope,
+)
 from orchestrator.services.notification_api import notification_jsonable
 from orchestrator.services.notification_catalog import (
     ActionContext,
@@ -54,6 +59,7 @@ from orchestrator.services.officer_post_policy import (
     OFFICER_NOTE_MAX_CHARS,
     format_legate_note,
 )
+from orchestrator.services.thread_project_authorization import session_in_project
 
 logger = logging.getLogger(__name__)
 
@@ -103,6 +109,35 @@ def register_notification_actions(
     def _navigate(path: str) -> ActionResult:
         return ActionResult(result={"navigate": path})
 
+    async def _require_token_project(
+        ctx: ActionContext,
+        *,
+        project_id: Any = None,
+        job_id: Any = None,
+        thread_id: Any = None,
+    ) -> None:
+        """Refuse a token restricted to one project on work outside it: a
+        job's project, a session's, or the one named."""
+        scope = mcp_scope_project_id(ctx.user)
+        if scope is None:
+            return
+        store = dependencies.store
+        if thread_id:
+            thread = await store.get_thread(str(thread_id))
+            inside = bool(thread) and await session_in_project(store, thread, scope)
+        else:
+            if job_id:
+                project_id = (await store.get_job(str(job_id)) or {}).get("project_id")
+            inside = str(project_id) == str(scope)
+        if not inside:
+            await require_personal_scope(
+                None,
+                store,
+                ctx.user,
+                resource_type="notification",
+                resource_id=str(ctx.notification["id"]),
+            )
+
     async def _owned_job(ctx: ActionContext) -> tuple[str, dict[str, Any]]:
         # record() addressed the row to jobs.user_id and act() verified the
         # caller is that recipient, so the caller is the job owner.
@@ -110,6 +145,7 @@ def register_notification_actions(
         job = await dependencies.store.get_job(job_id) if job_id else None
         if not job:
             raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found")
+        await _require_token_project(ctx, project_id=job.get("project_id"))
         return job_id, job
 
     async def _sudo_row(ctx: ActionContext) -> tuple[str, dict[str, Any]]:
@@ -123,7 +159,11 @@ def register_notification_actions(
             raise HTTPException(
                 status_code=404, detail=f"Sudo request '{request_id}' not found"
             )
-        return request_id, dict(row)
+        row = dict(row)
+        await _require_token_project(
+            ctx, job_id=row.get("job_id"), thread_id=row.get("thread_id")
+        )
+        return request_id, row
 
     async def _resume(ctx: ActionContext) -> ActionResult:
         job_id, job = await _owned_job(ctx)
@@ -226,6 +266,7 @@ def register_notification_actions(
                 detail=f"message must be at most {OFFICER_NOTE_MAX_CHARS} characters",
             )
         project_id = ctx.params.get("project_id")
+        await _require_token_project(ctx, project_id=project_id)
         if not project_id:
             raise HTTPException(
                 status_code=409, detail="This officer notification has no project"
@@ -368,6 +409,7 @@ def register_notification_actions(
             raise HTTPException(status_code=400, detail="message must not be empty")
         job_id = str(ctx.params.get("job_id") or "")
         thread_id = str(ctx.params.get("thread_id") or "")
+        await _require_token_project(ctx, job_id=job_id)
         try:
             strategy, sequence = await dependencies.route_inbound_reply(
                 job_id=job_id,
@@ -436,6 +478,7 @@ def register_notification_actions(
         # owner the sweeper addressed it to.
         thread_id = str(ctx.params.get("thread_id") or "")
         request_id = str(ctx.params.get("request_id") or "")
+        await _require_token_project(ctx, thread_id=thread_id)
         outcome = await dependencies.decide_permission_request(
             thread_id,
             request_id,
