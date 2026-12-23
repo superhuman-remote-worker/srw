@@ -370,8 +370,8 @@ export class NotificationService {
     this.sseProbeInFlight = probe;
     let failure: 'auth' | 'gone' | 'retry' | null = null;
     try {
-      // Unlike the SSE route, the feed read requires an approved user. A 200
-      // stream opened as anonymous after cookie loss must not claim recovery.
+      // EventSource hides the status of a refused stream. The feed read has
+      // the same gate, so its answer says whether a retry can help.
       await firstValueFrom(this.http.get(`${this.baseUrl}/notifications`, {
         params: { limit: '1' },
       }).pipe(timeout({ first: 15_000 })));

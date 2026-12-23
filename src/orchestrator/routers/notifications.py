@@ -115,14 +115,10 @@ async def notification_sse_events(request: Request) -> StreamingResponse:
     Events: new_message, reply_delivered.
     """
     dependencies = get_notification_api_dependencies(request)
-    try:
-        user = await require_approved_user(request, dependencies.store)
-        user_id = str(user["id"])
-    except Exception:
-        # Allow unauthenticated connections for development
-        user_id = "anonymous"
-
-    return await notification_api.notification_sse_events(request, user_id=user_id)
+    user = await require_approved_user(request, dependencies.store)
+    return await notification_api.notification_sse_events(
+        request, user_id=str(user["id"])
+    )
 
 
 # Registered AFTER /api/notifications/events on purpose: FastAPI matches in
