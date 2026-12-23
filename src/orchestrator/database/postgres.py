@@ -58383,6 +58383,7 @@ class PostgresDB:
 
         return [_datasource_row_to_dict(row) for row in rows]
 
+    @_writes_connector()
     async def update_project_datasource(
         self,
         project_id: str,

@@ -941,9 +941,10 @@ async def test_a_jobs_delivery_names_the_versions_it_read(database):
     credential, URL userinfo or query among them.
 
     A project link's edit moves the connector row's ``updated_at`` (its
-    policy trigger) without writing the Connector resource, so until the
-    connector's next write its delivery reads the row's own credentials:
-    the facts say so and name no version."""
+    policy trigger) and writes the Connector resource with it, so the
+    delivery still reads the secret. A row changed without its resource is
+    delivered with the row's own credentials: the facts say so and name no
+    version."""
     db = database
     world = await _shared_connectors(db)
     member_id = str(world.member["id"])
@@ -1019,6 +1020,7 @@ async def test_a_jobs_delivery_names_the_versions_it_read(database):
     rows, facts = await delivered()
     # Marking the secret changed its values: its second version.
     await assert_read_from_the_secret(rows[public_id], facts[public_id], 2)
+    await assert_read_from_the_secret(rows[linked_id], facts[linked_id], 2)
     assert facts[public_id]["description_source"] == "none"
     assert facts[public_id]["read_only_parts"] == {
         "link": None,
@@ -1030,6 +1032,14 @@ async def test_a_jobs_delivery_names_the_versions_it_read(database):
         "Use the replica",
         "project_note",
     )
+
+    # A row an older orchestrator changed is newer than its resource.
+    await db.execute(
+        "UPDATE datasources SET description='edited elsewhere' WHERE id=$1",
+        UUID(linked_id),
+    )
+    rows, facts = await delivered()
+    linked = facts[linked_id]
     assert rows[linked_id]["_credential_source"] == "row"
     assert linked["credential_source"] == "row"
     assert linked["resource_version"] is linked["secret_version"] is None
