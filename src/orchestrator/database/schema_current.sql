@@ -29536,6 +29536,34 @@ COMMENT ON VIEW public.job_completion_sweep_exclusions IS 'Single source of trut
 
 
 --
+-- Name: job_create_keys; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.job_create_keys (
+    caller_id uuid NOT NULL,
+    idempotency_key text NOT NULL,
+    request_digest text NOT NULL,
+    request_id uuid NOT NULL,
+    job_id uuid NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: COLUMN job_create_keys.caller_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.job_create_keys.caller_id IS 'The user the job belongs to; for a job without one, the session or job that started it.';
+
+
+--
+-- Name: COLUMN job_create_keys.request_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.job_create_keys.request_id IS 'The one HTTP request that created the job, told apart from its repeats.';
+
+
+--
 -- Name: job_datasources; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -29919,6 +29947,35 @@ CREATE VIEW public.job_summary AS
     j.runner_kind,
     j.completion_outcome_kind
    FROM public.jobs j;
+
+
+--
+-- Name: job_tasks; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.job_tasks (
+    job_id uuid NOT NULL,
+    task_number integer NOT NULL,
+    description text NOT NULL,
+    status text DEFAULT 'pending'::text NOT NULL,
+    priority text DEFAULT 'medium'::text NOT NULL,
+    notes text DEFAULT ''::text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    completed_at timestamp with time zone,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT job_tasks_completion_shape CHECK ((((status = 'completed'::text) AND (completed_at IS NOT NULL)) OR ((status <> 'completed'::text) AND (completed_at IS NULL)))),
+    CONSTRAINT job_tasks_description_nonempty CHECK ((btrim(description) <> ''::text)),
+    CONSTRAINT job_tasks_number_positive CHECK ((task_number > 0)),
+    CONSTRAINT job_tasks_priority_value CHECK ((priority = ANY (ARRAY['high'::text, 'medium'::text, 'low'::text]))),
+    CONSTRAINT job_tasks_status_value CHECK ((status = ANY (ARRAY['pending'::text, 'in_progress'::text, 'completed'::text])))
+);
+
+
+--
+-- Name: TABLE job_tasks; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.job_tasks IS 'The job''s own list of steps, written by the agent''s task tools and read by the job view. The runtime hydrates it whenever it sets up the job''s tools; task_number is rendered as task_<N> and is allocated while the job row is locked.';
 
 
 --
@@ -36717,6 +36774,14 @@ ALTER TABLE ONLY public.job_completion_sweep_actions
 
 
 --
+-- Name: job_create_keys job_create_keys_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.job_create_keys
+    ADD CONSTRAINT job_create_keys_pkey PRIMARY KEY (caller_id, idempotency_key);
+
+
+--
 -- Name: job_datasources job_datasources_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -36754,6 +36819,14 @@ ALTER TABLE ONLY public.job_pull_request_authorities
 
 ALTER TABLE ONLY public.job_pull_request_authorities
     ADD CONSTRAINT job_pull_request_authorities_record_id_key UNIQUE (record_id);
+
+
+--
+-- Name: job_tasks job_tasks_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.job_tasks
+    ADD CONSTRAINT job_tasks_pkey PRIMARY KEY (job_id, task_number);
 
 
 --
@@ -45317,6 +45390,14 @@ ALTER TABLE ONLY public.job_message_routes
 
 ALTER TABLE ONLY public.job_pull_request_authorities
     ADD CONSTRAINT job_pull_request_authorities_job_id_fkey FOREIGN KEY (job_id) REFERENCES public.jobs(id) ON DELETE CASCADE;
+
+
+--
+-- Name: job_tasks job_tasks_job_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.job_tasks
+    ADD CONSTRAINT job_tasks_job_id_fkey FOREIGN KEY (job_id) REFERENCES public.jobs(id) ON DELETE CASCADE;
 
 
 --
