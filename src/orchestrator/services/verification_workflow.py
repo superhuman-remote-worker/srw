@@ -53,6 +53,7 @@ from orchestrator.services.verification_ledger import (
 )
 from shared.declared_outcomes import OUTCOME_KEY
 from shared.job_phases import PHASES_KEY
+from shared.phase_boundary_approval import phase_approval_drop_sql
 from shared.run_queue import unpark_unit
 from shared.pinned_job_delivery import stamp_pinned_resume_input_ids
 from shared.worker_queue import enqueue_worker_batch_wake, reset_worker_batch_attempts
@@ -372,7 +373,8 @@ async def materialize_critic_verdict_transactional(
                     result = await conn.execute(
                         "UPDATE jobs SET "
                         "context=(COALESCE(context, '{}'::jsonb) "
-                        "- 'completion_decision') || $2::jsonb || "
+                        "- 'completion_decision'"
+                        f"{phase_approval_drop_sql(resume_values)}) || $2::jsonb || "
                         "CASE WHEN freeze_data IS NULL THEN '{}'::jsonb "
                         "ELSE jsonb_build_object('last_freeze_data', freeze_data) END, "
                         "status='paused', assigned_agent_id=NULL, freeze_data=NULL, "

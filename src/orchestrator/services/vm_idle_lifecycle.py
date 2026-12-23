@@ -16,7 +16,10 @@ from typing import Any, Mapping
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException
-from shared.phase_boundary_approval import phase_approval_context
+from shared.phase_boundary_approval import (
+    phase_approval_context,
+    phase_approval_drop_sql,
+)
 from shared.pinned_job_delivery import stamp_pinned_resume_input_ids
 from shared.pinned_session_identity import PinnedJobRecipient
 from orchestrator.services.pinned_k8s_effect import pod_containers_are_terminal
@@ -2298,14 +2301,28 @@ class VMIdleLifecycleStore:
                 operation,
                 execution_requested=execution_requested,
             )
-            if context_merge and not operation["wake_execution_requested"]:
+            feedback = (context_merge or {}).get("queued_feedback")
+            if context_merge and (
+                feedback or not operation["wake_execution_requested"]
+            ):
                 merge = (
                     stamp_pinned_resume_input_ids(context_merge)
                     if job["execution_lane"] == "pinned"
                     else dict(context_merge)
                 )
+                queued = context.get("queued_feedback")
+                if feedback and isinstance(queued, str) and queued:
+                    # Not delivered before the VM is up: joined, never replaced,
+                    # and once only when the same text comes again.
+                    merge["queued_feedback"] = (
+                        queued
+                        if feedback in queued
+                        else f"{queued}\n\n---\n\n{feedback}"
+                    )
+                    merge.pop("queued_feedback_reason", None)
                 await conn.execute(
-                    "UPDATE jobs SET context=COALESCE(context,'{}'::jsonb) || $2::jsonb "
+                    "UPDATE jobs SET context=COALESCE(context,'{}'::jsonb)"
+                    f"{phase_approval_drop_sql(merge)} || $2::jsonb "
                     "WHERE id=$1",
                     owner_id,
                     json.dumps(merge),
@@ -3416,6 +3433,7 @@ class VMIdleLifecycleStore:
                             owner_id,
                             phase_approval_context(job["freeze_data"])
                             if approval_intent is not None
+                            and not _object(job["context"]).get("queued_feedback")
                             else None,
                             void_completion_decision=True,
                             expected_status=job["status"],

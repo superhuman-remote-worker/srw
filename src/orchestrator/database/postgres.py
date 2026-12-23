@@ -174,6 +174,7 @@ from orchestrator.security.crypto import (
 from shared.db_url import build_postgres_url, postgres_database_name
 from shared.job_freeze_types import AUTO_REDISPATCH_FREEZE_TYPES
 from shared.job_steering import context_delivery_key, queued_reply_key
+from shared.phase_boundary_approval import phase_approval_drop_sql
 from shared.pinned_session_identity import PinnedJobRecipient, PinnedSessionBinding
 from shared.pinned_workspace_evidence import (
     canonical_virtual_binding,
@@ -13640,7 +13641,8 @@ class PostgresDB:
         updates = stamp_pinned_resume_input_ids(updates)
         query = (
             "UPDATE jobs "
-            "SET context = COALESCE(context, '{}'::jsonb) || $1::jsonb, "
+            "SET context = COALESCE(context, '{}'::jsonb)"
+            f"{phase_approval_drop_sql(updates)} || $1::jsonb, "
             "    updated_at = CURRENT_TIMESTAMP "
             "WHERE id = $2"
         )
@@ -38908,6 +38910,7 @@ class PostgresDB:
         context_merge.pop(WORKER_EXECUTION_HOLD_KEY, None)
         # Fixed literals chosen by trusted booleans — never caller SQL.
         drop_decision = " - 'completion_decision'" if void_completion_decision else ""
+        drop_approval = phase_approval_drop_sql(context_merge)
         # Accepted new execution closes its human-wait episode in this same
         # guarded statement, including after the feature is switched off.
         # Pure reprovisioning preserves the pending human decision and clock.
@@ -39020,7 +39023,7 @@ class PostgresDB:
         return await conn.fetchrow(
             f"""
             UPDATE jobs
-               SET context = ({context_base}{drop_decision}{control_drop})
+               SET context = ({context_base}{drop_decision}{drop_approval}{control_drop})
                              || $2::jsonb
                              || CASE
                                     WHEN freeze_data IS NULL THEN '{{}}'::jsonb
@@ -39348,7 +39351,7 @@ class PostgresDB:
                SET context = (
                        COALESCE(context, '{{}}'::jsonb)
                        - '{_LEASE_RECOVERY_CONTEXT_KEY}'
-                       - 'completion_decision'
+                       - 'completion_decision'{phase_approval_drop_sql(context_merge)}
                    )
                    || $2::jsonb
                    || CASE WHEN freeze_data IS NULL THEN '{{}}'::jsonb
@@ -39939,7 +39942,8 @@ class PostgresDB:
                         else "COALESCE(context, '{}'::jsonb)"
                     )
                     updated = await conn.fetchval(
-                        f"UPDATE jobs SET context = {base} || $2::jsonb, "
+                        "UPDATE jobs SET context = "
+                        f"{base}{phase_approval_drop_sql(merge)} || $2::jsonb, "
                         "updated_at = CURRENT_TIMESTAMP "
                         "WHERE id=$1 AND status::text=$3 RETURNING id",
                         job_uuid,

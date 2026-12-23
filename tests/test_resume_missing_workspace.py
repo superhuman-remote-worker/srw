@@ -1025,6 +1025,29 @@ class TestPhaseApproval:
         assert PHASE_APPROVAL_KEY not in merge
 
     @pytest.mark.asyncio
+    async def test_a_direct_resume_with_feedback_delivers_no_older_approval(
+        self, tmp_path
+    ):
+        job = {
+            **_job_for(
+                "approval", "pinned", workspace_container=LIVE_CONTAINER, **APPROVED
+            ),
+            "assigned_agent_id": AGENT_ID,
+        }
+        operations = _control_operations(tmp_path, job, commands=False)
+
+        await operations.resume_job_internal(
+            JOB_ID,
+            user={"id": "user-a"},
+            job=job,
+            request=JobResumeRequest(feedback="Use a shorter text."),
+        )
+
+        delivered = operations.dependencies.resume_job_on_agent.await_args.args[0]
+        assert delivered["context"]["queued_feedback"] == "Use a shorter text."
+        assert PHASE_APPROVAL_KEY not in delivered["context"]
+
+    @pytest.mark.asyncio
     @pytest.mark.usefixtures("resume_collaborators")
     @pytest.mark.parametrize("supported", [True, False])
     async def test_only_an_agent_that_knows_the_key_gets_it(

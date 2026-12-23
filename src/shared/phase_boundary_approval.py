@@ -8,7 +8,8 @@ in the statement that queues the job again, and delivers it with every resume;
 the agent compares it with the stop in the checkpoint. The time of the stop
 makes the approval good for one stop only, so it may stay in the context: a
 crash before the agent used it brings it again, and a later stop, also one of
-the same phase, needs its own.
+the same phase, needs its own. Feedback given after the approval takes it back
+(``phase_approval_drop_sql``).
 
 The stateless lane has its own mark, ``worker_resume_id``. Pure: no I/O.
 """
@@ -16,6 +17,7 @@ The stateless lane has its own mark, ``worker_resume_id``. Pure: no I/O.
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from typing import Any
 
 #: The key in ``jobs.context``, in the resume request and in the job metadata
@@ -52,3 +54,16 @@ def phase_approval_context(freeze_data: Any) -> dict[str, Any] | None:
     """The ``jobs.context`` merge that approves this stop, or None."""
     approval = phase_boundary_approval(freeze_data)
     return {PHASE_APPROVAL_KEY: approval} if approval else None
+
+
+def phase_approval_drop_sql(context_merge: Mapping[str, Any] | None) -> str:
+    """SQL after a ``jobs.context`` value that this merge is written to.
+
+    Every statement that queues feedback takes an older approval back: the
+    feedback is gone from the context once an agent accepted the resume, and
+    the approval must not be all that the next dispatch finds. A fixed literal,
+    empty for a merge without feedback.
+    """
+    if (context_merge or {}).get("queued_feedback"):
+        return f" - '{PHASE_APPROVAL_KEY}'"
+    return ""

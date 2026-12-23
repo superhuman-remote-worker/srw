@@ -62,7 +62,11 @@ from shared.worker_execution_hold import (
     worker_execution_held,
     worker_execution_held_sql,
 )
-from shared.phase_boundary_approval import phase_approval_context
+from shared.phase_boundary_approval import (
+    PHASE_APPROVAL_KEY,
+    phase_approval_context,
+    phase_approval_drop_sql,
+)
 from shared.pinned_job_delivery import stamp_pinned_resume_input_ids
 from shared.container_recovery import CONTAINER_CREATING_STATUSES
 from orchestrator.services.vm_workspace_recovery_store import (
@@ -2181,6 +2185,7 @@ class JobControlOperations:
                 job_context["queued_feedback"] = request.feedback
                 job_context["queued_feedback_reason"] = feedback_reason
                 job_context["queued_feedback_delivery_id"] = feedback_delivery_id
+                job_context.pop(PHASE_APPROVAL_KEY, None)
                 job = {**job, "context": job_context}
             elif phase_approval := phase_approval_context(job.get("freeze_data")):
                 await self.dependencies.store.merge_job_context(job_id, phase_approval)
@@ -3568,6 +3573,7 @@ class JobControlOperations:
             if local_frozen.exists():
                 local_frozen.unlink()
         else:
+            drop_approval = phase_approval_drop_sql(resume_context)
             try:
                 async with self.dependencies.store.acquire() as conn:
                     if self.dependencies.completion_commands_enabled():
@@ -3607,7 +3613,8 @@ class JobControlOperations:
                                 args += (str(control_claim.claim_id),)
                             updated = await conn.execute(
                                 "UPDATE jobs SET context = "
-                                f"(COALESCE(context, '{{}}'::jsonb){control_drop}) "
+                                "(COALESCE(context, '{}'::jsonb)"
+                                f"{drop_approval}{control_drop}) "
                                 "|| $1::jsonb, status = 'paused', freeze_data = NULL, "
                                 "assigned_agent_id = NULL, updated_at = CURRENT_TIMESTAMP "
                                 "WHERE id = $2::uuid AND status::text = $3::text"
@@ -3624,7 +3631,8 @@ class JobControlOperations:
                                 )
                     else:
                         await conn.execute(
-                            "UPDATE jobs SET context = COALESCE(context, '{}'::jsonb) || $1::jsonb, "
+                            "UPDATE jobs SET context = COALESCE(context, '{}'::jsonb)"
+                            f"{drop_approval} || $1::jsonb, "
                             "status = 'paused', freeze_data = NULL, "
                             "assigned_agent_id = NULL, updated_at = CURRENT_TIMESTAMP "
                             "WHERE id = $2::uuid",
