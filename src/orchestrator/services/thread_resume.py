@@ -52,6 +52,10 @@ from orchestrator.services.session_runtime_admission import (
 )
 from orchestrator.services.stateless_workspace_gate import thread_metadata_object
 from orchestrator.services.thread_retirement import ThreadRetirementOperations
+from orchestrator.services.vm_thread_initial import (
+    session_vm_failed_message,
+    session_vm_failure,
+)
 from shared.runtime.core.loader import canonical_config_name
 from shared.thread_rewind import UnsafeRewind
 
@@ -837,6 +841,24 @@ async def resume_thread(
             # what the agent can resolve.
             _register_late_cloud_setup(thread_id, _setup_task)
 
+    async def _vm_failure_told(current: dict[str, Any]) -> bool:
+        """A VM that failed for good gets no agent; its error is shown."""
+        vm_error = await session_vm_failure(current, store=postgres_db)
+        if vm_error is None:
+            return False
+        logger.warning(
+            "Thread %s: resume starts no agent, its VM failed: %s",
+            thread_id,
+            vm_error,
+        )
+        await _emit_session_provisioning_failure(
+            thread_id,
+            str(current.get("user_id") or "") or None,
+            resume_runtime_authority,
+            session_vm_failed_message(vm_error),
+        )
+        return True
+
     # Only the exact pinned lane receives a registered agent. Queue-served
     # sessions restore/recreate their workspace below and wait for user input
     # to create the next run_queue turn.
@@ -894,6 +916,8 @@ async def resume_thread(
                             tid,
                             cur["agent_id"],
                         )
+                        return
+                    if await _vm_failure_told(cur):
                         return
 
                     # Try idle pool agent first (instant attach, no pod boot).
@@ -1040,6 +1064,8 @@ async def resume_thread(
                         tid,
                         cur.get("execution_lane") if cur else None,
                     )
+                    return
+                if await _vm_failure_told(cur):
                     return
                 result = await persistent_provisioner.create_agent_pod(
                     tid,

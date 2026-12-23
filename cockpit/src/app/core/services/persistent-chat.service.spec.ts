@@ -7546,6 +7546,48 @@ describe('PersistentChatService — direct session WS (prepare + connection)', (
     expect(lifecycleEs).toBeUndefined();
   });
 
+  it('shows the error of a VM that failed for good and stops starting the session', async () => {
+    vi.useFakeTimers();
+    try {
+      const ctx = createService();
+      ctx.mockHttp.get.mockImplementation(
+        connectGetMock({ connectionResponses: [throwError(() => ({ status: 425 }))] }),
+      );
+      ctx.mockHttp.post.mockImplementation((url: string) =>
+        url.endsWith('/prepare')
+          ? throwError(() => ({
+              status: 409,
+              error: { detail: { code: 'session_vm_failed', message: 'x', vm_error: 'No space.' } },
+            }))
+          : of({}),
+      );
+
+      await ctx.service.connect('t-vm-failed');
+      await flushMicrotasks();
+      const prepares = () =>
+        ctx.mockHttp.post.mock.calls.filter((c: any) => String(c[0]).endsWith('/prepare')).length;
+
+      expect(ctx.service.error()).toBe('errors.sessions.vmFailed');
+      expect(ctx.service.vmFailure()).toBe('errors.sessions.vmFailed');
+      expect(ctx.service.isStartingSession()).toBe(false);
+      expect(prepares()).toBe(1);
+
+      // The event stream opens later; that must not wipe the error, and no
+      // timer asks for the session again.
+      ctx.sseInstances[0].readyState = 1;
+      ctx.sseInstances[0].onopen?.({} as Event);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(ctx.service.error()).toBe('errors.sessions.vmFailed');
+      expect(ctx.service.isStartingSession()).toBe(false);
+      expect(prepares()).toBeLessThanOrEqual(2);
+
+      ctx.service.disconnect();
+      expect(ctx.service.vmFailure()).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('a terminal SSE cancels a delayed 425 before it can POST prepare or restart control', async () => {
     vi.useFakeTimers();
     try {

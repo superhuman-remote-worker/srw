@@ -5545,7 +5545,8 @@
       "deleteRetryable": "Diese Sitzung wird noch heruntergefahren und konnte daher noch nicht gelöscht werden. Nutze gleich „Löschen erneut versuchen“ auf ihrer Karte.",
       "createFailed": "Sitzung konnte nicht erstellt werden.",
       "renameFailed": "Sitzung konnte nicht umbenannt werden.",
-      "bindingInvalid": "Diese Sitzungsverbindung ist nicht mehr autoritativ. Warte auf die Wiederherstellung der Sitzung oder wende dich an einen Administrator."
+      "bindingInvalid": "Diese Sitzungsverbindung ist nicht mehr autoritativ. Warte auf die Wiederherstellung der Sitzung oder wende dich an einen Administrator.",
+      "vmFailed": "Die VM dieser Sitzung ist fehlgeschlagen: {{error}}. Um es mit einer neuen VM erneut zu versuchen, beenden Sie die Sitzung und setzen Sie sie fort."
     },
     "cloudDiff": {
       "applyFailed": "Änderungen konnten nicht übernommen werden.",

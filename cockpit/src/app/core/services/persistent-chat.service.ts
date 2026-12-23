@@ -1012,6 +1012,8 @@ export class PersistentChatService {
           this.startupPhase.set('connecting');
           break;
         case 'failed':
+          // The refused open already says it, in the reader's language.
+          if (this.vmFailure()) break;
           this.error.set(event.reason || 'session preparation failed');
           break;
       }
@@ -1307,6 +1309,7 @@ export class PersistentChatService {
   readonly isStartingSession = computed(
     () =>
       !this.sessionReady() &&
+      !this.vmFailure() &&
       this.threadStatus() !== 'ended' &&
       this.threadStatus() !== 'ending' &&
       (this.isCreating() ||
@@ -1704,6 +1707,11 @@ export class PersistentChatService {
 
   // --- Session readiness (agent has finished init and is ready for messages) ---
   readonly sessionReady = signal(false);
+
+  /** The message for a session whose VM failed for good (409
+   *  `session_vm_failed`), else null. Its start is over: no agent comes, and
+   *  only End and Resume get it a new VM. */
+  readonly vmFailure = signal<string | null>(null);
 
   // --- Startup progress phase (sent by orchestrator while waiting for agent) ---
   readonly startupPhase = signal<string | null>(null);
@@ -2373,6 +2381,22 @@ export class PersistentChatService {
     return failure?.status === 409 && failure.error?.detail?.code === 'session_ending';
   }
 
+  private _showVmFailure(err: unknown): boolean {
+    const failure = err as {
+      status?: unknown;
+      error?: { detail?: { code?: unknown; vm_error?: unknown } };
+    };
+    const detail = failure?.error?.detail;
+    if (failure?.status !== 409 || detail?.code !== 'session_vm_failed') return false;
+    const message = this.transloco.translate('errors.sessions.vmFailed', {
+      error: String(detail.vm_error ?? '').replace(/\.$/, ''),
+    });
+    this.vmFailure.set(message);
+    this.startupPhase.set(null);
+    this.error.set(message);
+    return true;
+  }
+
   private _sessionTerminalGeneration(err: unknown): string | null {
     const failure = err as {
       status?: unknown;
@@ -2713,6 +2737,10 @@ export class PersistentChatService {
       this.containerLifecycle.set(null);
     }
     this.startupPhase.set(null);
+    if (this.vmFailure()) {
+      this.vmFailure.set(null);
+      this.error.set(null);
+    }
     this.connectionState.set('disconnected');
     // Terminal observation is also a turn boundary. Preserve every buffered
     // token before closing the visible turn so owner End, typed REST 409 and
@@ -3988,7 +4016,7 @@ export class PersistentChatService {
         if (bindingInvalid) {
           this.error.set(this.transloco.translate('errors.sessions.bindingInvalid'));
         } else if (!terminalReviewOnly && !this.sessionSnapshotFailed) {
-          this.error.set(null);
+          this.error.set(this.vmFailure());
         }
         this.reconnectAttempt.set(0);
         this.reconnectGaveUp.set(false);
@@ -4616,7 +4644,7 @@ export class PersistentChatService {
     this.zone.run(() => {
       this.connectionState.set(bindingInvalid ? 'error' : terminal ? 'disconnected' :
         bindingRecovering || successorUnverified ? 'connecting' : 'connected');
-      if (!bindingInvalid && !this.sessionSnapshotFailed) this.error.set(null);
+      if (!bindingInvalid && !this.sessionSnapshotFailed) this.error.set(this.vmFailure());
       this.reconnectAttempt.set(0);
       this.reconnectGaveUp.set(false);
       this._startSseWatchdog(threadId);
@@ -4681,7 +4709,8 @@ export class PersistentChatService {
       ) {
         this._retireFromSessionRefusal(threadId, err);
       } else if (this._controlPlaneAllowed(threadId, openingGeneration)) {
-        this._scheduleControlWsReconnect(threadId);
+        // Asking again changes nothing for a failed VM.
+        if (!this._showVmFailure(err)) this._scheduleControlWsReconnect(threadId);
       }
     } finally {
       if (openingGeneration === this.controlWsOpeningGeneration) {
@@ -5970,6 +5999,7 @@ export class PersistentChatService {
     this.isWaitingForInput.set(false);
     this.sessionReady.set(false);
     this.startupPhase.set(null);
+    this.vmFailure.set(null);
     // NOTE: the outbox is deliberately NOT cleared here. Transport teardown
     // (thread creation calls disconnect() before connect()) must never
     // destroy queued sends — that was the root of the "Creating thread"
@@ -10292,6 +10322,7 @@ export class PersistentChatService {
       // session.state — keep them on screen and the user sees a red
       // banner contradicting a healthy session.
       this.error.set(null);
+      this.vmFailure.set(null);
       this.isWaitingForInput.set(false);
     }
 

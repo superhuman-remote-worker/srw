@@ -5545,7 +5545,8 @@
       "deleteRetryable": "This session is still shutting down, so it couldn't be deleted yet. Use Retry delete on its card in a moment.",
       "createFailed": "Couldn't create the session.",
       "renameFailed": "Couldn't rename the session.",
-      "bindingInvalid": "This session connection is no longer authoritative. Wait for the session to recover or contact an administrator."
+      "bindingInvalid": "This session connection is no longer authoritative. Wait for the session to recover or contact an administrator.",
+      "vmFailed": "This session's VM failed: {{error}}. To try again with a new VM, end the session and resume it."
     },
     "cloudDiff": {
       "applyFailed": "Couldn't apply the staged changes.",

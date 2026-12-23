@@ -242,6 +242,87 @@ def test_prepare_returns_202_immediately(app):
     assert resp.json() == {"state": "provisioning"}
 
 
+def _vm_thread(vm: dict | None, *, backend: str = "vm", **row) -> dict:
+    return {
+        **_connection_thread(agent_id=None),
+        "config_name": "session_base",
+        "metadata": {
+            "config_override": {"workspace": {"backend": backend}},
+            **({"vm": vm} if vm is not None else {}),
+        },
+        **row,
+    }
+
+
+FAILED_VM = {
+    "status": "failed",
+    "error": "VM create dispatch\nwas not accepted",
+    "provision_generation": "55555555-5555-4555-8555-555555555555",
+}
+
+
+@pytest.mark.parametrize("agent_id", [None, CONNECTION_AGENT_ID])
+@pytest.mark.parametrize("status", ["failed", "retiring_process_zero"])
+def test_prepare_shows_the_error_of_a_vm_that_failed_for_good(
+    app, monkeypatch, status, agent_id
+):
+    from orchestrator.routers import sessions as sessions_mod
+
+    fastapi_app, fake_db = app
+    fake_db.get_thread.return_value = _vm_thread(
+        {**FAILED_VM, "status": status}, agent_id=agent_id
+    )
+    scheduled = MagicMock(side_effect=lambda coro: coro.close())
+    monkeypatch.setattr(sessions_mod, "_schedule_prepare_task", scheduled)
+
+    resp = TestClient(fastapi_app).post("/api/sessions/t1/prepare", json={})
+
+    if agent_id is not None:
+        # An agent that is there keeps its own path.
+        assert resp.status_code == 202
+        scheduled.assert_called_once()
+        return
+    assert resp.status_code == 409
+    assert resp.json()["detail"] == {
+        "code": "session_vm_failed",
+        "vm_error": "VM create dispatch was not accepted",
+        "message": (
+            "The VM of this session failed: VM create dispatch was not accepted. "
+            "To try again with a new VM, end the session and resume it."
+        ),
+    }
+    scheduled.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "thread",
+    [
+        _vm_thread(None),
+        _vm_thread({"status": "provisioning"}),
+        _vm_thread({"status": "ready"}),
+        _vm_thread({"status": "deleted", "rootdisk": "kept"}),
+        _vm_thread({**FAILED_VM, "rootdisk": "kept"}),
+        _vm_thread({**FAILED_VM, "idle_wake_operation_id": "op"}),
+        # A failed upgrade the session has not moved to: its container is fine.
+        _vm_thread(FAILED_VM, backend="sandbox"),
+    ],
+    ids=[
+        "none-yet",
+        "starting",
+        "ready",
+        "kept-disk",
+        "kept-disk-failed",
+        "waking",
+        "upgrade-not-taken",
+    ],
+)
+def test_prepare_still_starts_a_session_whose_vm_can_come_up(app, thread):
+    fastapi_app, fake_db = app
+    fake_db.get_thread.return_value = thread
+    resp = TestClient(fastapi_app).post("/api/sessions/t1/prepare", json={})
+    assert resp.status_code == 202
+
+
 def test_prepare_returns_404_for_missing_thread(app):
     """POST /prepare returns 404 if thread doesn't exist."""
     fastapi_app, fake_db = app
@@ -1383,6 +1464,46 @@ async def test_do_prepare_grant_denied_fails_fast_without_provisioning(monkeypat
     assert "capability grants" in failed["reason"]
     provision.assert_not_awaited()
     fake_main.ensure_session_workspace.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_do_prepare_starts_no_agent_for_a_vm_that_failed_meanwhile(monkeypatch):
+    """The VM can fail between the request and its background task."""
+    from orchestrator.routers import sessions as sessions_mod
+
+    db = AsyncMock()
+    db.get_thread.return_value = _vm_thread(FAILED_VM)
+    lock_cm = AsyncMock()
+    lock_cm.__aexit__.return_value = False
+    db.thread_advisory_lock = MagicMock(return_value=lock_cm)
+    ports = _fake_main(db)
+    provision = AsyncMock()
+    monkeypatch.setattr(sessions_mod, "_provision_agent_for_thread", provision)
+    emitted: list[tuple] = []
+    monkeypatch.setattr(
+        sessions_mod,
+        "lifecycle_emit",
+        lambda _user, _thread, state, **extra: emitted.append(
+            (state, extra.get("reason"))
+        ),
+    )
+
+    await sessions_mod._do_prepare(
+        thread_id=CONNECTION_THREAD_ID,
+        user_id="u1",
+        config_name="session_base",
+        config_override=None,
+        runtime_authority=sessions_mod.ThreadRuntimeAuthority(
+            thread_id=CONNECTION_THREAD_ID,
+            generation=CONNECTION_GENERATION,
+        ),
+        dependencies=ports.dependencies,
+    )
+
+    assert [state for state, _ in emitted] == ["provisioning", "failed"]
+    assert "VM create dispatch was not accepted" in emitted[-1][1]
+    provision.assert_not_awaited()
+    ports.ensure_session_workspace.assert_not_called()
 
 
 # --------------------------------------------------------------------------- #

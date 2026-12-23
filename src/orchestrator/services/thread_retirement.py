@@ -2500,6 +2500,10 @@ async def _end_thread_flow_owned(
                 detail={
                     "code": "pinned_retirement_conflict",
                     "reason": "legacy_vm_absence_pending",
+                    "message": (
+                        "SRW is still making sure that the failed VM of this "
+                        "session is gone. End the session again in a few minutes."
+                    ),
                 },
             )
         retirement = await _begin_pinned_thread_retirement(

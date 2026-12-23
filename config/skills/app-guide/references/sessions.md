@@ -215,3 +215,6 @@ Sessions idle out after a period of inactivity (default 30 minutes) but are
 not lost: resume any session from the Sessions list. Ended sessions show a
 resume card in the chat. Rename sessions inline from the list or chat header;
 delete them from the list.
+
+If a session says that its VM failed, opening it again does not help: end the
+session and resume it, and it starts with a new VM.
