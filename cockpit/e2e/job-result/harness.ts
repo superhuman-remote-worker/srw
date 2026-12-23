@@ -52,3 +52,38 @@ export async function openResult(page: Page, job: string | null, options: OpenOp
   await page.goto(job ? `/jobs/review?job=${job}` : '/jobs/review');
   await expect(page.locator('.title')).toBeVisible();
 }
+
+/** The two clicks of an approval, apart enough not to be a double click. */
+export async function approve(page: Page): Promise<void> {
+  const button = page.getByTestId('review-approve').getByRole('button');
+  await button.click();
+  await expect(button.locator('.labels > :not(.unused)')).toHaveText('Click again to approve');
+  await page.waitForTimeout(700);
+  await button.click();
+}
+
+/** Contrast of an element's text with what lies behind it, as WCAG counts it. */
+export const contrast = (page: Page, selector: string): Promise<number> =>
+  page.locator(selector).first().evaluate((element) => {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 1;
+    const context = canvas.getContext('2d', {willReadFrequently: true})!;
+    const layers: string[] = [];
+    for (let node: Element | null = element; node; node = node.parentElement) {
+      layers.unshift(getComputedStyle(node).backgroundColor);
+    }
+    const luminance = (colors: string[]) => {
+      context.clearRect(0, 0, 1, 1);
+      for (const color of colors) {
+        context.fillStyle = color;
+        context.fillRect(0, 0, 1, 1);
+      }
+      const [r, g, b] = [...context.getImageData(0, 0, 1, 1).data].map((value) => {
+        const part = value / 255;
+        return part <= 0.04045 ? part / 12.92 : ((part + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    const [low, high] = [luminance(layers), luminance([...layers, getComputedStyle(element).color])].sort((a, b) => a - b);
+    return (high + 0.05) / (low + 0.05);
+  });

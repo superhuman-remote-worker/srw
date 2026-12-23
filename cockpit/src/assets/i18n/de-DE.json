@@ -4650,13 +4650,13 @@
     },
     "messages": {
       "approved": "Genehmigt. Der Job ist abgeschlossen.",
-      "approveFailed": "Der Job konnte nicht genehmigt werden. Bitte versuchen Sie es erneut.",
+      "approveFailed": "Der Job konnte nicht genehmigt werden. {{reason}}",
       "upgradeInitiated": "Der Job wechselt auf eine VM und läuft dort weiter, sobald sie bereit ist.",
-      "upgradeFailed": "Der Job konnte nicht auf eine VM verschoben werden. Bitte versuchen Sie es erneut.",
+      "upgradeFailed": "Der Job konnte nicht auf eine VM verschoben werden. {{reason}}",
       "continuing": "Der Agent macht weiter.",
-      "continueFailed": "Der Job konnte nicht fortgesetzt werden. Bitte versuchen Sie es erneut.",
+      "continueFailed": "Der Job konnte nicht fortgesetzt werden. {{reason}}",
       "resumedWithFeedback": "Gesendet. Der Agent macht mit Ihrem Feedback weiter.",
-      "resumeFailed": "Ihr Feedback konnte nicht gesendet werden. Bitte versuchen Sie es erneut.",
+      "resumeFailed": "Ihr Feedback konnte nicht gesendet werden. {{reason}}",
       "openCloudFolderFailed": "Der Cloud-Ordner konnte nicht geöffnet werden. Bitte versuchen Sie es erneut.",
       "reviewSessionFailed": "Die Prüfsitzung konnte nicht erstellt werden. Bitte versuchen Sie es erneut."
     }
@@ -4710,11 +4710,15 @@
       "deliverablesAll_one": "SRW hat das Ergebnis in den Job-Dateien gefunden.",
       "deliverablesAll_other": "SRW hat alle {{count}} Ergebnisse in den Job-Dateien gefunden.",
       "deliverablesAll_two": "SRW hat beide Ergebnisse in den Job-Dateien gefunden.",
-      "elsewhereMore_one": "1 weiteres liegt an anderer Stelle und wurde nicht geprüft.",
-      "elsewhereMore_other": "{{count}} weitere liegen an anderer Stelle und wurden nicht geprüft.",
+      "elsewhereMore_one": "1 weiteres liegt woanders und ist ungeprüft.",
+      "elsewhereMore_other": "{{count}} weitere liegen woanders und sind ungeprüft.",
       "elsewhere_one": "Das Ergebnis liegt an anderer Stelle, SRW hat es daher nicht geprüft.",
       "elsewhere_other": "Die {{count}} Ergebnisse liegen an anderer Stelle, SRW hat sie daher nicht geprüft.",
       "pullRequest": "Die Arbeit liegt im Pull Request #{{number}}.",
+      "quotesMissing_one": "1 von {{total}} Zitaten wurde nicht in seiner Quelle gefunden.",
+      "quotesMissing_other": "{{count}} von {{total}} Zitaten wurden nicht in ihrer Quelle gefunden.",
+      "notChecked_one": "Einen Punkt hat der Agent nicht geprüft: {{names}}.",
+      "notChecked_other": "{{count}} Punkte hat der Agent nicht geprüft: {{names}}.",
       "noChecks": "Der Agent meldet keine Prüfungen."
     },
     "pause": {
@@ -4723,7 +4727,8 @@
     },
     "failed": {
       "title": "Das Ergebnis konnte nicht geladen werden",
-      "text": "Sie können unten trotzdem entscheiden; Dateien und Prüfungen werden nicht angezeigt.",
+      "text": "Versuchen Sie es erneut, bevor Sie entscheiden. Dateien und Prüfungen werden nicht angezeigt.",
+      "again": "Das hat wieder nicht geklappt. Versuchen Sie es gleich noch einmal oder entscheiden Sie ohne Dateien und Prüfungen.",
       "stale": "Der neueste Stand konnte nicht geladen werden. Was Sie sehen, ist möglicherweise veraltet."
     },
     "none": {
@@ -4864,7 +4869,12 @@
       "next": "Nächsten Job prüfen",
       "note": "„Genehmigen“ schließt den Job ab. „Änderungen anfordern“ schickt ihn an den Agenten zurück.",
       "noteStop": "Der Job wartet, bis Sie entscheiden.",
-      "noteEnded": "Der Job läuft nicht mehr. Mit „Fortsetzen“ startet der Agent erneut."
+      "noteEnded": "Der Job läuft nicht mehr. Mit „Fortsetzen“ startet der Agent erneut.",
+      "noteFailed": "Mit „Fortsetzen“ startet der Agent mit denselben Einstellungen erneut. Für andere Einstellungen legen Sie mit dieser Aufgabe einen neuen Job an.",
+      "startOver": "Neuer Job mit dieser Aufgabe",
+      "mergeFirst": "Führen Sie Pull Request #{{number}} zusammen, bevor Sie genehmigen.",
+      "mergeClosed": "Pull Request #{{number}} wurde geschlossen, ohne zusammengeführt zu werden. Dieser Job kann daher nicht genehmigt werden.",
+      "openPullRequest": "Öffnen"
     }
   },
   "jobDiffReview": {

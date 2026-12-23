@@ -173,6 +173,8 @@ const BROKEN: ReadonlySet<DeskItem['state']> = new Set<DeskItem['state']>(['miss
 
     .full { width: 100vw; max-width: none; height: 100dvh; max-height: none; box-sizing: border-box; padding: 0; border: 0; background: var(--panel-bg); color: var(--text-primary); }
     .full[open] { display: flex; flex-direction: column; }
+    /* At any width: the narrow page's own height for the stage is not meant here. */
+    .full .stage { flex: 1; height: auto; }
 
     @container result (max-width: 1000px) {
       .bar-title { flex: 1; flex-direction: column; gap: 0; overflow: hidden; }
@@ -198,7 +200,12 @@ const BROKEN: ReadonlySet<DeskItem['state']> = new Set<DeskItem['state']>(['miss
       .stage { flex: none; height: min(62vh, 540px); }
       .stage:has(app-job-result-view[data-flow]) { height: auto; }
       .bar { padding-left: 12px; }
-      .bar-position { display: none; }
+      .viewer .bar-position { display: none; }
+    }
+    /* On a phone the name needs the room, and takes a second line. */
+    @container result (max-width: 560px) {
+      .full .bar-facts { display: none; }
+      .full .bar-name { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-height: 1.3; white-space: normal; overflow-wrap: anywhere; }
     }
   `,
 })

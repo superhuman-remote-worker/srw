@@ -539,6 +539,10 @@ export type {JobCloudAction};
                       } @else if (canChange(row.job) && canResumeFromJobsList(row.job)) {
                         <app-menu-item (activated)="resumeJob(row.job.id)">{{ 'jobs.action.resume' | transloco }}</app-menu-item>
                       }
+                      @if (!row.job.pending_approval && isStoppedJob(row.job)) {
+                        <!-- Why it stopped, what it handed in, and the ways on. -->
+                        <app-menu-item (activated)="reviewJob(row.job.id)">{{ 'jobs.action.viewResult' | transloco }}</app-menu-item>
+                      }
                       @if (getWorkspaceUrl(row.job)) {
                         <app-menu-item (activated)="openWorkspace(row.job)">{{ 'jobs.action.workspace' | transloco }}</app-menu-item>
                       }
@@ -2170,6 +2174,11 @@ export class JobListComponent implements OnInit, OnDestroy {
   goToReview(): void {
     this.data.setCurrentJob(null);
     this.router.navigate(['/jobs/review']);
+  }
+
+  /** Ended without a result to approve: `completed` has its own button. */
+  protected isStoppedJob(job: JobSummary): boolean {
+    return job.status !== 'completed' && isTerminalJobStatus(job.status);
   }
 
   reviewJob(jobId: string): void {

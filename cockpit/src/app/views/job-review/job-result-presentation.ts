@@ -81,9 +81,11 @@ function names(values: string[], lang: string): string {
 /**
  * The verdict in sentences: first what stands against the result, by name and
  * each from the one who vouches for it, then what SRW found when it looked for
- * the files. Checks and reviews that went well are counted on their own rows
- * below the files, so they are not said here again. The agent's own estimate
- * appears only as a doubt (`agent_unsure`); a high one is never mentioned.
+ * the files, then what nobody checked or found: a result that is ready for
+ * review must not hide it in a closed row. Checks and reviews that went well
+ * are counted on their own rows below the files, so they are not said here
+ * again. The agent's own estimate appears only as a doubt (`agent_unsure`); a
+ * high one is never mentioned.
  */
 export function verdictLines(
   result: JobResult,
@@ -147,6 +149,20 @@ export function verdictLines(
     fact('platform', 'fact.pullRequest', {number: pullRequest});
   }
 
+  const quotes = result.citations;
+  if (quotes && quotes.verified < quotes.total) {
+    const missing = quotes.total - quotes.verified;
+    fact('platform', plural('fact.quotesMissing', missing), {count: missing, total: quotes.total});
+  }
+
+  const unchecked = result.checks.filter((c) => c.status === 'not_checked');
+  if (unchecked.length > 0) {
+    fact('agent', plural('fact.notChecked', unchecked.length), {
+      count: unchecked.length,
+      names: names(unchecked.map((c) => c.title), lang),
+    });
+  }
+
   if (
     result.checks.length === 0 &&
     !result.verdict.reasons.some((reason) => reason.code === 'nothing_to_check')
@@ -197,6 +213,13 @@ export function statedReason(
   job: {status: string; error_message?: string | null} | null | undefined,
 ): string | null {
   return (job && EXPLAINED.has(job.status) && job.error_message?.trim()) || null;
+}
+
+/** A server's message in parts: what stands between backticks is a name. */
+export function codeSpans(text: string): {text: string; code: boolean}[] {
+  const parts = text.split('`');
+  if (parts.length % 2 === 0) return [{text, code: false}];
+  return parts.map((part, index) => ({text: part, code: index % 2 === 1})).filter((part) => part.text);
 }
 
 const bare = (text: string): string => text.replace(/[\s.…]+$/u, '');

@@ -2,6 +2,7 @@ import {
   Component,
   DestroyRef,
   ElementRef,
+  Injectable,
   computed,
   effect,
   inject,
@@ -12,11 +13,13 @@ import {
   viewChild,
   WritableSignal,
 } from '@angular/core';
-import {Observable, timeout} from 'rxjs';
+import {Observable, tap, timeout} from 'rxjs';
 import {Router} from '@angular/router';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
 import {ApiService, IdeSessionStatus} from '../../core/services/api.service';
+import {CapabilitiesService} from '../../core/services/capabilities.service';
 import {DataService} from '../../core/services/data.service';
+import {JobArtifactService} from '../../core/services/job-artifact.service';
 import {UserService} from '../../core/services/user.service';
 import {Datasource, Job, ProjectMemberRole, PullRequestStatus, RepositoryForge} from '../../core/models/api.model';
 import type {JobResult, JobResultCheck, JobResultCheckStatus} from '../../core/models/job-result.model';
@@ -28,6 +31,7 @@ import {AppIconComponent} from '../../ui/icon';
 import {AppTextareaComponent} from '../../ui/textarea';
 import {AppSpinnerComponent} from '../../ui/spinner';
 import {AppCopyFieldComponent} from '../../ui/copy-field';
+import {AppToastService} from '../../ui/toast';
 import {JobDiffReviewComponent} from '../job-diff-review/job-diff-review.component';
 import {CanvasMarkdownRendererComponent} from '../canvas/canvas-renderers.component';
 import {JobResultContentService} from './job-result-content.service';
@@ -35,6 +39,7 @@ import {JobResultDeskComponent} from './job-result-desk.component';
 import {JobResultTaskComponent} from './job-result-task.component';
 import {
   checkCounts,
+  codeSpans,
   DeskItem,
   deskItems,
   resultPhase,
@@ -72,6 +77,12 @@ import {
 const RESULT_TIMEOUT_MS = 15_000;
 /** How often an open page asks whether a running job has moved on. */
 const FOLLOW_MS = 8_000;
+/** A second click this soon is the end of a double click, not an answer. */
+const DOUBLE_CLICK_MS = 600;
+
+/** What was being written about a job, by its ID, for as long as the app is open. */
+@Injectable({providedIn: 'root'})
+export class JobFeedbackDrafts extends Map<string, string> {}
 
 function scrollBehavior(): ScrollBehavior {
   return window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
@@ -331,8 +342,8 @@ export function selectDeliveryRepository(
                   <app-icon class="verdict-mark" size="lg">{{ verdictIcon() }}</app-icon>
                   <div>
                     <h3 class="verdict-title">{{ verdictTitle() | transloco }}</h3>
-                    @if (reason(); as why) {
-                      <p class="verdict-line reason" data-testid="result-reason">{{ why }}</p>
+                    @if (reason().length) {
+                      <p class="verdict-line reason" data-testid="result-reason">@for (part of reason(); track $index) {@if (part.code) {<code>{{ part.text }}</code>} @else {{{ part.text }}}}</p>
                     }
                     @if (phase() === 'working' && sentFeedback(); as text) {
                       <p class="verdict-line">{{ 'jobResult.decision.sent' | transloco }}</p>
@@ -353,8 +364,8 @@ export function selectDeliveryRepository(
                   <app-icon class="verdict-mark" size="lg">cloud_off</app-icon>
                   <div>
                     <h3 class="verdict-title">{{ 'jobResult.failed.title' | transloco }}</h3>
-                    <p class="verdict-line">{{ 'jobResult.failed.text' | transloco }}</p>
-                    <app-button variant="secondary" size="sm" (clicked)="loadResult()">{{ 'jobResult.viewer.retry' | transloco }}</app-button>
+                    <p class="verdict-line">{{ (retryFailed() ? 'jobResult.failed.again' : 'jobResult.failed.text') | transloco }}</p>
+                    <app-button variant="primary" size="sm" [loading]="retrying()" (clicked)="retry()" data-testid="result-retry">{{ 'jobResult.viewer.retry' | transloco }}</app-button>
                   </div>
                 </div>
               } @else if (settled()) {
@@ -362,8 +373,8 @@ export function selectDeliveryRepository(
                   <app-icon class="verdict-mark" size="lg">{{ underway() ? 'hourglass_empty' : failed() ? 'close' : 'remove' }}</app-icon>
                   <div>
                     <h3 class="verdict-title">{{ 'jobResult.none.' + (underway() ? 'title' : failed() ? 'titleFailed' : 'titleEnded') | transloco }}</h3>
-                    @if (reason(); as why) {
-                      <p class="verdict-line reason" data-testid="result-reason">{{ why }}</p>
+                    @if (reason().length) {
+                      <p class="verdict-line reason" data-testid="result-reason">@for (part of reason(); track $index) {@if (part.code) {<code>{{ part.text }}</code>} @else {{{ part.text }}}}</p>
                     } @else {
                       <p class="verdict-line">{{ (underway() ? 'jobResult.none.text' : 'jobResult.none.textEnded') | transloco }}</p>
                     }
@@ -475,7 +486,7 @@ export function selectDeliveryRepository(
                    lower edge until the reader gets here: one set of buttons,
                    always in reach. -->
               @if (phase() === 'waiting' || restartable() || resultMessage()) {
-                <div class="dock" [class.dock--open]="feedbackOpen()">
+                <div #dock class="dock" [class.dock--open]="feedbackOpen()">
                     @if (resultMessage()) {
                       <p class="message" tabindex="-1" [class.error]="resultIsError()" [attr.role]="resultIsError() ? 'alert' : 'status'">{{ resultMessage() }}</p>
                       @if (offersNext()) {
@@ -503,17 +514,28 @@ export function selectDeliveryRepository(
                           </div>
                         </div>
                       } @else {
-                        @if (!resultMessage()) {
-                          <p class="dock-note">{{ 'jobResult.decision.' + (restartable() ? 'noteEnded' : freezeType() ? 'noteStop' : 'note') | transloco }}</p>
+                        @if (resultMessage()) {
+                          <!-- What was just said comes first. -->
+                        } @else if (mergeFirst(); as state) {
+                          <p class="dock-note dock-note--must" data-testid="review-merge-first">
+                            {{ 'jobResult.decision.' + (state === 'closed' ? 'mergeClosed' : 'mergeFirst') | transloco: {number: pullRequest()!.number} }}
+                            <button type="button" class="link" (click)="openExternal(pullRequest()!.url)">{{ 'jobResult.decision.openPullRequest' | transloco }}</button>
+                          </p>
+                        } @else {
+                          <p class="dock-note" [class.dock-note--ways]="startsOver()">{{ 'jobResult.decision.' + (restartable() ? (startsOver() ? 'noteFailed' : 'noteEnded') : freezeType() ? 'noteStop' : 'note') | transloco }}</p>
                         }
                         <div class="dock-actions">
+                          @if (startsOver()) {
+                            <app-button variant="secondary" (clicked)="startOver()" data-testid="review-start-over">{{ 'jobResult.decision.startOver' | transloco }}</app-button>
+                          }
                           @if (!restartable() || takesFeedback()) {
-                            <app-button [variant]="advisesChanges() && !restartable() ? 'primary' : 'secondary'" (clicked)="openFeedback()" data-testid="review-request-changes">
+                            <app-button [variant]="advice() === 'changes' && !restartable() ? 'primary' : 'secondary'" (clicked)="openFeedback()" data-testid="review-request-changes">
                               {{ (freezeType() || restartable() ? 'jobResult.decision.giveFeedback' : 'jobResult.decision.requestChanges') | transloco }}
                             </app-button>
                           }
                           @if (restartable()) {
-                            <app-button variant="primary" [loading]="isResuming()" (clicked)="continueJob()" data-testid="review-restart">
+                            <!-- Whether the same settings do better next time is not known here. -->
+                            <app-button [variant]="startsOver() ? 'secondary' : 'primary'" [loading]="isResuming()" (clicked)="continueJob()" data-testid="review-restart">
                               {{ (isResuming() ? 'jobReview.actions.continuing' : 'jobReview.actions.continue') | transloco }}
                             </app-button>
                           } @else if (freezeType() === 'vm_upgrade_required') {
@@ -528,7 +550,7 @@ export function selectDeliveryRepository(
                               {{ (isResuming() ? 'jobReview.actions.continuing' : 'jobReview.actions.continue') | transloco }}
                             </app-button>
                           } @else {
-                            <app-button [variant]="advisesChanges() ? 'secondary' : 'primary'" [loading]="isApproving()" (clicked)="confirmingApprove() ? approveJob() : confirmApprove()" (focusout)="confirmingApprove.set(false)" data-testid="review-approve">
+                            <app-button [variant]="advice() === 'approve' ? 'primary' : 'secondary'" [loading]="isApproving()" (clicked)="onApprove()" (focusout)="confirmingApprove.set(false)" data-testid="review-approve">
                               <!-- All its labels in one place: the widest sets the width, and
                                    the second click lands where the first one did. -->
                               <span class="labels">
@@ -687,6 +709,8 @@ export function selectDeliveryRepository(
           </article>
         </div>
       }
+      <!-- For someone who does not see the page change. -->
+      <p class="announce" aria-live="polite" data-testid="review-announcement">{{ announcement() }}</p>
     </div>
   `,
   styles: [
@@ -694,8 +718,10 @@ export function selectDeliveryRepository(
       :host { display: block; height: 100%; overflow: hidden; }
 
       .review { display: flex; flex-direction: column; height: 100%; container: result / inline-size; background: var(--app-bg); color: var(--text-primary); }
-      /* What takes the focus stays clear of the decision at the lower edge. */
-      .scroll { flex: 1; min-height: 0; overflow-y: auto; scroll-padding-bottom: 88px; }
+      /* What takes the focus stays clear of the decision at the lower edge,
+         which grows with the form in it (--dock-height, measured). */
+      .scroll { flex: 1; min-height: 0; overflow-y: auto; scroll-padding-bottom: calc(var(--dock-height, 64px) + 24px); }
+      .announce { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
       .result { display: flex; flex-direction: column; gap: 28px; max-width: 1440px; box-sizing: border-box; margin: 0 auto; padding: 24px 32px 48px; }
 
       .empty { display: flex; flex: 1; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 24px; color: var(--text-muted); text-align: center; }
@@ -733,6 +759,7 @@ export function selectDeliveryRepository(
       .title:focus { outline: none; }
       .sent { max-width: 72ch; margin: 6px 0 0; padding: 8px 12px; border-radius: var(--radius-control); background: var(--surface-0); color: var(--text-primary); font-size: 0.9375rem; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
       .reason { white-space: pre-line; overflow-wrap: anywhere; }
+      .reason code { padding: 1px 4px; border-radius: var(--radius-tag); background: var(--surface-0); font-family: var(--font-mono); font-size: 0.875em; }
       .verdict app-button { margin-top: 10px; }
       .command { display: block; max-width: 72ch; box-sizing: border-box; margin: 8px 0; padding: 8px 12px; border: 1px solid var(--border-hairline); border-radius: var(--radius-tag); background: var(--surface-sunken); font-family: var(--font-mono); font-size: 0.8125rem; overflow-wrap: anywhere; }
 
@@ -790,7 +817,7 @@ export function selectDeliveryRepository(
       .review-state { color: var(--text-secondary); font-size: 0.9375rem; line-height: 1.5; }
       .findings { display: flex; flex-direction: column; gap: 8px; margin: 8px 0 0; padding: 0; list-style: none; font-size: 0.9375rem; line-height: 1.5; }
       .findings strong { font-weight: 600; }
-      .findings strong[data-blocking] { color: var(--danger); }
+      .findings strong[data-blocking] { color: color-mix(in srgb, var(--danger) 65%, var(--text-primary)); }
       .meta { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; color: var(--text-secondary); font-size: 0.8125rem; }
       .meta-id { display: flex; flex-direction: column; max-width: 100%; }
       .workspace-contract.warning { color: color-mix(in srgb, var(--warning) 55%, var(--text-primary)); }
@@ -808,12 +835,14 @@ export function selectDeliveryRepository(
       .dock-actions { display: flex; flex: none; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
       .feedback { display: flex; flex: 1; flex-direction: column; gap: 10px; min-width: 0; }
       .dock-note { flex: 1; color: var(--text-muted); font-size: 0.8125rem; }
-      .message { color: var(--success); font-size: 0.875rem; }
+      .dock-note--must { color: var(--text-primary); font-size: 0.875rem; }
+      .dock-note--must .link { margin-left: 6px; font-size: inherit; }
+      .message { color: color-mix(in srgb, var(--success) 65%, var(--text-primary)); font-size: 0.875rem; }
       /* Actions sit right; what was just done, and going on from it, left:
          the app's toasts come up over the right corner. */
       .dock > .dock-actions { margin-left: auto; }
       .message:focus { outline: none; }
-      .message.error { color: var(--danger); }
+      .message.error { color: color-mix(in srgb, var(--danger) 65%, var(--text-primary)); }
       .dock--open { flex-wrap: wrap; }
 
       /* A low window: the work still starts on the first screen. */
@@ -822,6 +851,12 @@ export function selectDeliveryRepository(
         .part:not(.part--task) { gap: 12px; }
         .part > h2 { padding-top: 16px; }
         .byline { margin-top: 4px; }
+      }
+      /* Too low for a bar over the page (a phone on its side, a large zoom):
+         it stays in its own place, below the result. */
+      @media (max-height: 480px) {
+        .scroll { scroll-padding-bottom: 0; }
+        .part--next > .dock { position: static; }
       }
       @container result (max-width: 860px) {
         /* A wide table scrolls by itself instead of breaking its words apart. */
@@ -847,7 +882,8 @@ export function selectDeliveryRepository(
         /* Here the buttons share the width; reserving the widest label would stack them. */
         .labels > .unused { display: none; }
         .dock-actions app-button ::ng-deep .app-button__btn { width: 100%; }
-        .dock-note { display: none; }
+        /* Only what the buttons do not say by themselves. */
+        .dock-note:not(.dock-note--must, .dock-note--ways) { display: none; }
       }
     `,
   ],
@@ -860,10 +896,15 @@ export class JobReviewComponent {
   private readonly router = inject(Router);
   private readonly destroyRef = inject(DestroyRef);
   private readonly host = inject(ElementRef);
+  private readonly capabilities = inject(CapabilitiesService);
+  private readonly toast = inject(AppToastService);
+  private readonly artifacts = inject(JobArtifactService);
+  private readonly drafts = inject(JobFeedbackDrafts);
 
   private readonly contents = inject(JobResultContentService);
   private readonly desk = viewChild(JobResultDeskComponent);
   private readonly scroller = viewChild<ElementRef<HTMLElement>>('scroller');
+  private readonly dock = viewChild<ElementRef<HTMLElement>>('dock');
   private readonly deskElement = viewChild(JobResultDeskComponent, {read: ElementRef});
 
   /** The decision reached the server: the queue around this panel changed. */
@@ -924,10 +965,20 @@ export class JobReviewComponent {
   readonly result = signal<JobResult | null>(null);
   readonly resultLoaded = signal(false);
   readonly resultFailed = signal(false);
+  /** Someone pressed "Try again", and what came of it. */
+  readonly retrying = signal(false);
+  readonly retryFailed = signal(false);
   readonly feedbackOpen = signal(false);
   /** What was just sent, so the page still says what was asked for. */
   readonly sentFeedback = signal<string | null>(null);
   private focusTitle = false;
+  /** Said to a screen reader when the page changes under it. */
+  readonly announcement = signal('');
+  private announceNext = false;
+  /** The read of the job whose result has answered. */
+  private resultOf = 0;
+  /** The job `feedbackText` is about. */
+  private draftFor: string | null = null;
   /** The latest read of the job: a slower earlier one must not undo it. */
   private reading = 0;
 
@@ -957,7 +1008,11 @@ export class JobReviewComponent {
   );
   /** A job nobody named is called by its task text; its first line is the title. */
   readonly title = computed(() => jobHeading(this.job()) || this.job()?.id.slice(0, 8) || '');
-  readonly reason = computed(() => statedReason(this.job()));
+  /** Why it stopped, in parts; old news once the job is on its way again. */
+  readonly reason = computed(() => {
+    const reason = this.queued() || this.holdUnknown() ? null : statedReason(this.job());
+    return reason ? codeSpans(reason) : [];
+  });
   readonly failed = computed(() => this.job()?.status === 'failed');
   /**
    * A job sent back to its agent is `paused` until an agent is free. Only a
@@ -970,6 +1025,9 @@ export class JobReviewComponent {
   /** A job that stopped can go on, by the rules of the jobs list. */
   readonly restartable = computed(() => canResumeFromJobsList(this.job()) && !this.queued() && !this.holdUnknown());
   readonly takesFeedback = computed(() => canResumeJob(this.job()));
+  /** A job keeps the settings it was created with, so a failed one that needs
+   *  others starts over as a new job. */
+  readonly startsOver = computed(() => this.failed() && !!this.job()?.description?.trim());
   readonly task = computed(() => taskText(this.job()?.description, this.title()));
   readonly expert = computed(() => this.job()?.expert_display_name?.trim() || null);
   readonly projectName = computed(() => {
@@ -994,8 +1052,27 @@ export class JobReviewComponent {
     return review ? reviewCounts(review) : [];
   });
   readonly hasBlockingFinding = computed(() => this.reviewRow().some((row) => row.tone === 'problem'));
-  /** A result with something missing or failed: sending it back is the plain next step. */
-  readonly advisesChanges = computed(() => this.handedIn()?.verdict.state === 'problem');
+  /**
+   * The pull request that stands in the way of an approval, by its live state.
+   * The server refuses to complete a job whose pull request is not merged,
+   * unless the caller holds the grant for it.
+   */
+  readonly mergeFirst = computed(() => {
+    const live = this.pullRequestStatus()?.state;
+    if (!live || live === 'merged' || this.phase() !== 'waiting' || this.freezeType()) return null;
+    return this.capabilities.mayCompleteUnmergedPr() ? null : live;
+  });
+  /** What the page recommends, as its main button: what the verdict says, and
+   *  nothing when there is too little to judge by or approving is refused. */
+  readonly advice = computed(() => {
+    const state = this.handedIn()?.verdict.state;
+    if (state === 'problem') return 'changes';
+    return state === 'ready' && !this.mergeFirst() ? 'approve' : null;
+  });
+  /** Approving against the verdict, or without having seen the result. */
+  private readonly approvesAnyway = computed(
+    () => this.advice() === 'changes' || (this.resultFailed() && !this.handedIn()),
+  );
   readonly verdictTitle = computed(() =>
     this.phase() === 'working' && this.sentFeedback()
       ? 'jobResult.verdict.sentBack'
@@ -1028,10 +1105,10 @@ export class JobReviewComponent {
   readonly approveLabel = computed(() => {
     if (this.isApproving()) return 'jobReview.actions.approving';
     if (this.confirmingApprove()) return 'jobReview.actions.confirmApprove';
-    return this.advisesChanges() ? 'jobResult.decision.approveAnyway' : 'jobReview.actions.approve';
+    return this.approvesAnyway() ? 'jobResult.decision.approveAnyway' : 'jobReview.actions.approve';
   });
   readonly approveLabels = computed(() => [
-    this.advisesChanges() ? 'jobResult.decision.approveAnyway' : 'jobReview.actions.approve',
+    this.approvesAnyway() ? 'jobResult.decision.approveAnyway' : 'jobReview.actions.approve',
     'jobReview.actions.confirmApprove',
     'jobReview.actions.approving',
   ]);
@@ -1067,6 +1144,7 @@ export class JobReviewComponent {
   private readonly maxIdePollAttempts = 100;
   private idePollAttempts = 0;
   private confirmTimeout: ReturnType<typeof setTimeout> | null = null;
+  private lastApproveClick = -Infinity;
   private idePollingInterval: ReturnType<typeof setInterval> | null = null;
 
   feedbackText = '';
@@ -1077,8 +1155,26 @@ export class JobReviewComponent {
     effect(() => {
       if (this.offersNext()) this.focusSoon('[data-testid="review-next"] button', '.dock');
     });
+    effect((onCleanup) => {
+      const dock = this.dock()?.nativeElement;
+      const scroller = this.scroller()?.nativeElement;
+      if (!dock || !scroller) return;
+      const observer = new ResizeObserver(() =>
+        scroller.style.setProperty('--dock-height', `${dock.offsetHeight}px`),
+      );
+      observer.observe(dock);
+      onCleanup(() => observer.disconnect());
+    });
     const following = setInterval(() => this.follow(), FOLLOW_MS);
+    // Merged in another tab: whoever comes back need not refresh.
+    const onReturn = () => {
+      const job = this.job();
+      if (job && !document.hidden && this.mergeFirst()) this.loadPullRequestStatus(job.id);
+    };
+    document.addEventListener('visibilitychange', onReturn);
     this.destroyRef.onDestroy(() => {
+      document.removeEventListener('visibilitychange', onReturn);
+      this.keepDraft();
       if (this.idePollingInterval) clearInterval(this.idePollingInterval);
       clearInterval(following);
     });
@@ -1094,9 +1190,21 @@ export class JobReviewComponent {
     });
   }
 
+  /** What is being written stays with its job, unless it was cancelled. */
+  private keepDraft(): void {
+    if (!this.draftFor) return;
+    if (this.feedbackOpen() && this.feedbackText.trim()) this.drafts.set(this.draftFor, this.feedbackText);
+    else this.drafts.delete(this.draftFor);
+  }
+
   private open(jobId: string | null): void {
-    this.feedbackText = '';
-    this.feedbackOpen.set(false);
+    this.keepDraft();
+    // The first job is read with the page; a title that takes the focus is read then.
+    this.announceNext = !!this.draftFor && !this.focusTitle;
+    this.announcement.set('');
+    this.draftFor = jobId;
+    this.feedbackText = (jobId && this.drafts.get(jobId)) || '';
+    this.feedbackOpen.set(!!this.feedbackText);
     this.sentFeedback.set(null);
     this.confirmingApprove.set(false);
     this.contents.reset(jobId);
@@ -1105,6 +1213,8 @@ export class JobReviewComponent {
     this.result.set(null);
     this.resultLoaded.set(false);
     this.resultFailed.set(false);
+    this.retrying.set(false);
+    this.retryFailed.set(false);
     this.opened.set(false);
     this.frozenData.set(null);
     this.frozenLoaded.set(false);
@@ -1144,8 +1254,14 @@ export class JobReviewComponent {
     this.api.getJob(job.id).subscribe((now) => {
       if (!now || this.job() !== job || now.status === job.status) return;
       if (resultPhase(now.status) !== this.phase()) {
+        // The message goes, and the way on beside it: whoever stood there is
+        // taken to the top, where the new state is.
+        if (this.dock()?.nativeElement.contains(document.activeElement)) {
+          (this.host.nativeElement as HTMLElement).querySelector<HTMLElement>('.title')?.focus({preventScroll: true});
+        }
         this.resultMessage.set(null);
         this.decided.emit(job.id);
+        this.announceNext = true;
       }
       this.loadJob();
     });
@@ -1207,7 +1323,6 @@ export class JobReviewComponent {
     const jobId = this.currentJobId();
     if (!jobId) return;
     const read = this.reading;
-    this.resultFailed.set(false);
     this.api.getJobResult(jobId).pipe(timeout(RESULT_TIMEOUT_MS)).subscribe({
       next: (result) => {
         if (read !== this.reading) return;
@@ -1219,22 +1334,43 @@ export class JobReviewComponent {
           result.recorded_at === shown.recorded_at;
         if (shown && !same) this.contents.reset(jobId);
         this.result.set(result);
-        this.resultLoaded.set(true);
-        this.reveal();
+        this.resultFailed.set(false);
+        this.loadedResult(true);
       },
       error: (error: {status?: number}) => {
         if (read !== this.reading) return;
         // 404 is an answer: the job has not handed anything in.
-        if (error?.status === 404) this.result.set(null);
-        else this.resultFailed.set(true);
-        this.resultLoaded.set(true);
-        this.reveal();
+        const none = error?.status === 404;
+        if (none) this.result.set(null);
+        this.resultFailed.set(!none);
+        this.loadedResult(none);
       },
     });
   }
 
+  private loadedResult(answered: boolean): void {
+    this.retryFailed.set(!answered && this.retrying());
+    if (this.retryFailed()) this.focusSoon('[data-testid="result-retry"] button', '.verdict');
+    this.retrying.set(false);
+    this.resultLoaded.set(true);
+    this.resultOf = this.reading;
+    this.reveal();
+  }
+
+  /** What failed stays on the page until there is an answer. */
+  retry(): void {
+    this.retrying.set(true);
+    this.loadResult();
+  }
+
   private reveal(): void {
-    if (this.opened() || !this.settled()) return;
+    if (!this.settled()) return;
+    if (this.announceNext && this.resultOf === this.reading) {
+      this.announceNext = false;
+      const verdict = this.handedIn() ? this.transloco.translate(this.verdictTitle()) : '';
+      this.announcement.set([this.title(), verdict].filter(Boolean).join('. '));
+    }
+    if (this.opened()) return;
     this.opened.set(true);
     if (this.focusTitle) {
       this.focusTitle = false;
@@ -1556,6 +1692,19 @@ export class JobReviewComponent {
     }, 3000);
   }
 
+  /**
+   * The first click asks, the second approves, and there is no way back. The
+   * second half of a double click, or a held Enter key, is no answer: each
+   * click counts from the one before.
+   */
+  onApprove(): void {
+    const now = performance.now();
+    const since = now - this.lastApproveClick;
+    this.lastApproveClick = now;
+    if (!this.confirmingApprove()) this.confirmApprove();
+    else if (since > DOUBLE_CLICK_MS) this.approveJob();
+  }
+
   confirmApprove(): void {
     this.confirmingApprove.set(true);
     if (this.confirmTimeout) clearTimeout(this.confirmTimeout);
@@ -1571,14 +1720,14 @@ export class JobReviewComponent {
     }
 
     this.decide(
-      (jobId) => this.api.approveJob(jobId, undefined, {announce: false}),
+      (jobId, refused) => this.api.approveJob(jobId, undefined, {announce: false, refused}),
       this.isApproving,
       {done: 'approved', failed: 'approveFailed'},
     );
   }
 
   upgradeToVm(): void {
-    this.decide((jobId) => this.api.upgradeJobToVm(jobId), this.isUpgrading, {
+    this.decide((jobId, refused) => this.api.upgradeJobToVm(jobId, {refused}), this.isUpgrading, {
       done: 'upgradeInitiated',
       failed: 'upgradeFailed',
     });
@@ -1586,17 +1735,32 @@ export class JobReviewComponent {
 
   continueJob(): void {
     this.decide(
-      (jobId) => this.api.resumeJob(jobId, undefined, undefined, {announce: false}),
+      (jobId, refused) => this.api.resumeJob(jobId, undefined, undefined, {announce: false, refused}),
       this.isResuming,
       {done: 'continuing', failed: 'continueFailed'},
     );
+  }
+
+  /** The same task as a new job, whose settings can still be chosen. */
+  startOver(): void {
+    const job = this.job();
+    if (!job?.description) return;
+    this.artifacts.reset();
+    this.artifacts.description.set(job.description);
+    void this.router.navigate(['/jobs/new'], {
+      queryParams: job.project_id ? {project: job.project_id} : {},
+    });
   }
 
   continueWithFeedback(): void {
     const feedback = this.feedbackText.trim();
     if (!feedback) return;
     this.decide(
-      (jobId) => this.api.resumeJob(jobId, feedback, undefined, {announce: false}),
+      (jobId, refused) =>
+        this.api.resumeJob(jobId, feedback, undefined, {announce: false, refused}).pipe(
+          // Sent, whichever job is open by now.
+          tap((answer) => answer && this.drafts.delete(jobId)),
+        ),
       this.isResuming,
       {done: 'resumedWithFeedback', failed: 'resumeFailed'},
       () => {
@@ -1609,7 +1773,7 @@ export class JobReviewComponent {
 
   /** Send a decision about the open job and say what came of it. */
   private decide(
-    request: (jobId: string) => Observable<unknown>,
+    request: (jobId: string, refused: (reason: string) => void) => Observable<unknown>,
     busy: WritableSignal<boolean>,
     messages: {done: string; failed: string},
     afterwards?: () => void,
@@ -1618,17 +1782,28 @@ export class JobReviewComponent {
     if (!jobId) return;
     busy.set(true);
     this.resultMessage.set(null);
-    request(jobId).subscribe((answer) => {
+    let reason = '';
+    // Someone may have gone on to another job, and the page is that job's now:
+    // a refusal then has a toast, and anything else is not said here.
+    const gone = () => this.currentJobId() !== jobId;
+    request(jobId, (why) => {
+      if (gone()) this.toast.danger(why);
+      else reason = why;
+    }).subscribe((answer) => {
       if (answer) this.decided.emit(jobId);
-      // Someone may have gone on to another job, and the page is that job's
-      // now. A failure has its toast in any case.
-      if (this.currentJobId() !== jobId) return;
+      if (gone()) return;
       busy.set(false);
       this.resultMessage.set(
-        this.transloco.translate(`jobReview.messages.${answer ? messages.done : messages.failed}`),
+        this.transloco
+          .translate(`jobReview.messages.${answer ? messages.done : messages.failed}`, {reason})
+          .trim(),
       );
       this.resultIsError.set(!answer);
-      if (!answer) return;
+      if (!answer) {
+        // The button was out of use while it waited, and lost the focus.
+        this.focusSoon('.message', '.dock');
+        return;
+      }
       afterwards?.();
       this.loadJob();
       // The verdict at the top now says how the job stands.

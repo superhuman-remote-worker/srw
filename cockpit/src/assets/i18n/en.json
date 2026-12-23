@@ -4650,13 +4650,13 @@
     },
     "messages": {
       "approved": "Approved. The job is complete.",
-      "approveFailed": "The job could not be approved. Please try again.",
+      "approveFailed": "The job could not be approved. {{reason}}",
       "upgradeInitiated": "The job moves to a VM and continues there once it is ready.",
-      "upgradeFailed": "The job could not be moved to a VM. Please try again.",
+      "upgradeFailed": "The job could not be moved to a VM. {{reason}}",
       "continuing": "The agent continues.",
-      "continueFailed": "The job could not be continued. Please try again.",
+      "continueFailed": "The job could not be continued. {{reason}}",
       "resumedWithFeedback": "Sent. The agent continues with your feedback.",
-      "resumeFailed": "Your feedback could not be sent. Please try again.",
+      "resumeFailed": "Your feedback could not be sent. {{reason}}",
       "openCloudFolderFailed": "The cloud folder could not be opened. Please try again.",
       "reviewSessionFailed": "The review session could not be created. Please try again."
     }
@@ -4715,6 +4715,10 @@
       "elsewhere_one": "The deliverable is stored elsewhere, so SRW did not check it.",
       "elsewhere_other": "The {{count}} deliverables are stored elsewhere, so SRW did not check them.",
       "pullRequest": "The work is in pull request #{{number}}.",
+      "quotesMissing_one": "1 of {{total}} quotes was not found in its source.",
+      "quotesMissing_other": "{{count}} of {{total}} quotes were not found in their source.",
+      "notChecked_one": "The agent left one point unchecked: {{names}}.",
+      "notChecked_other": "The agent left {{count}} points unchecked: {{names}}.",
       "noChecks": "The agent reports no checks."
     },
     "pause": {
@@ -4723,7 +4727,8 @@
     },
     "failed": {
       "title": "The result could not be loaded",
-      "text": "You can still decide below; the files and checks are not shown.",
+      "text": "Try again before you decide. The files and checks are not shown.",
+      "again": "That did not work either. Wait a moment and try again, or decide without the files and checks.",
       "stale": "The latest state could not be loaded. What you see may be out of date."
     },
     "none": {
@@ -4864,7 +4869,12 @@
       "next": "Review the next one",
       "note": "Approving completes the job. Requesting changes sends it back to the agent.",
       "noteStop": "The job waits until you decide.",
-      "noteEnded": "The job has stopped. Continuing starts the agent again."
+      "noteEnded": "The job has stopped. Continuing starts the agent again.",
+      "noteFailed": "Continuing starts the agent again with the same settings. For other settings, start a new job with this task.",
+      "startOver": "New job with this task",
+      "mergeFirst": "Merge pull request #{{number}} before you approve.",
+      "mergeClosed": "Pull request #{{number}} was closed without being merged, so this job cannot be approved.",
+      "openPullRequest": "Open it"
     }
   },
   "jobDiffReview": {

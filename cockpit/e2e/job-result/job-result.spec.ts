@@ -1,5 +1,5 @@
 import {readFileSync} from 'node:fs';
-import {JOB, expect, fixtureState, openResult, test} from './harness';
+import {approve, contrast, expect, fixtureState, JOB, openResult, test} from './harness';
 
 const viewer = '.viewer .bar-name';
 
@@ -121,12 +121,15 @@ test('the decision is in reach from the start and rests among the next steps', a
 
 test('approves in two clicks and goes on to the next job', async ({page}) => {
   await openResult(page, JOB.ready);
-  const approve = page.getByTestId('review-approve').getByRole('button');
-  await approve.click();
+  const button = page.getByTestId('review-approve').getByRole('button');
+  // A double click is one click: it only asks.
+  await button.dblclick();
+  await expect(button.locator('.labels > :not(.unused)')).toHaveText('Click again to approve');
   expect((await fixtureState(page)).calls).not.toContain(`POST /api/jobs/${JOB.ready}/approve`);
-  await approve.click();
+  await page.waitForTimeout(700);
+  await button.click();
   await expect(page.locator('.message')).toContainText('Approved');
-  await expect(approve).toHaveCount(0);
+  await expect(button).toHaveCount(0);
   // Said once, in the bar: a toast would lie over the next job's buttons.
   await expect(page.getByText('Job approved')).toHaveCount(0);
   await expect(page.getByTestId('review-next').getByRole('button')).toBeFocused();
@@ -204,17 +207,16 @@ test('a decision answered late stays off the job opened meanwhile', async ({page
     await route.continue();
   });
   await openResult(page, JOB.ready);
-  const approve = page.getByTestId('review-approve').getByRole('button');
-  await approve.click();
-  await approve.click();
+  const button = page.getByTestId('review-approve').getByRole('button');
+  await approve(page);
   await page.getByRole('button', {name: 'Next job'}).click();
   await expect(page.locator('.title')).toContainText('membership checkout');
-  await expect(approve).toBeEnabled();
+  await expect(button).toBeEnabled();
   const queue = page.waitForResponse((response) => response.url().includes('status=pending_review'));
   answer();
   await queue;
   await expect(page.locator('.message')).toHaveCount(0);
-  await expect(approve).toBeEnabled();
+  await expect(button).toBeEnabled();
 });
 
 test('opens as a whole, with the decision the job waits for', async ({page}) => {
@@ -251,8 +253,8 @@ test('after a decision the page is back at the verdict', async ({page}) => {
   await openResult(page, JOB.problem);
   await expect(page.locator('.viewer .picture img')).toBeVisible();
   await page.locator('.scroll').evaluate((element) => element.scrollTo(0, 9999));
-  const approve = page.getByTestId('review-approve').getByRole('button');
-  const before = (await approve.boundingBox())!;
+  const button = page.getByTestId('review-approve').getByRole('button');
+  const before = (await button.boundingBox())!;
   const [x, y] = [before.x + before.width / 2, before.y + before.height / 2];
   // The app's page transition covers the page at first, and `click()` would
   // scroll about to get past it.
@@ -260,16 +262,61 @@ test('after a decision the page is back at the verdict', async ({page}) => {
     .poll(() => page.evaluate(([x, y]) => !!document.elementFromPoint(x, y)?.closest('button'), [x, y]))
     .toBe(true);
   await page.mouse.click(x, y);
-  await expect(approve.locator('.labels > :not(.unused)')).toHaveText('Click again to approve');
-  expect(await approve.boundingBox()).toEqual(before);
-  await approve.click();
+  await expect(button.locator('.labels > :not(.unused)')).toHaveText('Click again to approve');
+  expect(await button.boundingBox()).toEqual(before);
+  await page.waitForTimeout(700);
+  await button.click();
   await expect(page.locator('.verdict-title')).toBeInViewport();
 });
 
-test('keeps the decision when the result cannot be loaded', async ({page}) => {
+test('keeps the decision when the result cannot be loaded, and recommends another try', async ({page}) => {
   await openResult(page, JOB.failing);
-  await expect(page.locator('.verdict')).toContainText('could not be loaded');
-  await expect(page.getByTestId('review-approve')).toBeVisible();
+  const verdict = page.locator('.verdict');
+  await expect(verdict).toContainText('could not be loaded');
+  await expect(page.getByTestId('review-approve')).toContainText('Approve anyway');
+  const retry = page.getByTestId('result-retry').getByRole('button');
+  await retry.press('Enter');
+  await expect(verdict).toContainText('That did not work either.');
+  await expect(retry).toBeFocused();
+});
+
+test('an open pull request is named before anyone approves, and so is a refusal', async ({page}) => {
+  await page.route('**/api/users/me/capabilities', (route) =>
+    route.fulfill({json: {is_admin: false, grants: {complete_unmerged_pr: false}, catalog: {}, features: {}}}),
+  );
+  let state = 'open';
+  await page.route(`**/api/jobs/${JOB.ready}/pull-request`, async (route) => {
+    const answer = await route.fetch();
+    await route.fulfill({response: answer, json: {...(await answer.json()), state}});
+  });
+  await page.route(`**/api/jobs/${JOB.ready}/approve`, (route) =>
+    route.fulfill({status: 403, json: {detail: 'This job cannot be completed yet: pull request #42 is open, not merged.'}}),
+  );
+  await openResult(page, JOB.ready);
+  const note = page.getByTestId('review-merge-first');
+  await expect(note).toContainText('Merge pull request #42 before you approve.');
+  await expect(note.getByRole('button', {name: 'Open it'})).toBeVisible();
+  await approve(page);
+  await expect(page.locator('.message')).toContainText('pull request #42 is open, not merged');
+  await expect(page.locator('app-toast-container')).not.toContainText('pull request');
+  await expect(page.locator('.message')).toBeFocused();
+
+  // Merged in another tab: coming back is enough.
+  state = 'merged';
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await expect(note).toHaveCount(0);
+});
+
+test('keeps what was being written while another job is open', async ({page}) => {
+  await openResult(page, JOB.report);
+  await page.getByTestId('review-request-changes').getByRole('button').click();
+  const field = page.locator('.feedback textarea');
+  await field.fill('Shorter, and');
+  await page.getByRole('button', {name: 'Next job'}).click();
+  await expect(page.locator('.title')).toContainText('gift option');
+  await expect(field).toHaveCount(0);
+  await page.getByRole('button', {name: 'Previous job'}).click();
+  await expect(field).toHaveValue('Shorter, and');
 });
 
 test('the stops that are not results offer their own way on', async ({page}) => {
@@ -294,10 +341,13 @@ test('a job that stopped can go on from its page', async ({page}) => {
   await openResult(page, JOB.failed);
   const dock = page.locator('.dock');
   await expect(dock.getByRole('button', {name: 'Give feedback'})).toBeVisible();
+  await expect(dock).toContainText('with the same settings');
   await expect(page.getByTestId('review-approve')).toHaveCount(0);
   await dock.getByTestId('review-restart').click();
   await expect(dock).toContainText('The agent continues.');
   await expect(page.getByTestId('review-restart')).toHaveCount(0);
+  // Why it stopped is old news once it is on its way again.
+  await expect(page.getByTestId('result-reason')).toHaveCount(0);
   await openResult(page, JOB.working);
   await expect(page.getByTestId('review-restart')).toHaveCount(0);
 });
@@ -317,3 +367,124 @@ test('a finished job keeps its result, reached from the jobs list', async ({page
   await expect(page.locator('.dock')).toHaveCount(0);
   await expect(page.locator('.viewer .picture img')).toBeVisible();
 });
+
+test('a failed job is reached from the jobs list, and its task can start over', async ({page}) => {
+  // The lists of the New Job form, which opens without them.
+  await page.route(
+    /\/api\/(resources|expert-defaults|experts\/|persistent\/tool-groups|datasources\/eligible|projects\/[^/]+\/workspace-defaults)/,
+    (route) => route.fulfill({status: 404, json: {detail: 'Not part of this test.'}}),
+  );
+  await page.goto('/jobs');
+  await page.getByRole('row', {name: /night tour/}).getByRole('button', {name: 'More actions'}).click();
+  await page.getByRole('menuitem', {name: 'View result'}).click();
+  await expect(page).toHaveURL(new RegExp(`job=${JOB.failed}`));
+  await expect(page.getByTestId('result-reason').locator('code')).toHaveText('night-owl-2');
+  await page.getByTestId('review-start-over').getByRole('button').click();
+  await expect(page).toHaveURL(/\/jobs\/new\?project=/);
+  await expect(page.locator('textarea').first()).toHaveValue(/joined each night tour/);
+});
+
+test('full screen uses the whole phone and says which file it is', async ({page}) => {
+  await page.setViewportSize({width: 360, height: 740});
+  await openResult(page, JOB.ready);
+  await page.locator('.viewer .bar').getByRole('button', {name: 'View full screen'}).click();
+  const full = page.locator('dialog.full');
+  await expect(full.locator('.bar-position')).toHaveText('4 of 9');
+  const [bar, stage] = await Promise.all([full.locator('.bar'), full.locator('.stage')].map((part) => part.boundingBox()));
+  expect(Math.round(bar!.height + stage!.height)).toBe(740);
+  // The name is there in full.
+  const cut = (element: HTMLElement) => [element.scrollWidth - element.clientWidth, element.scrollHeight - element.clientHeight];
+  expect(await full.locator('.bar-name').evaluate(cut)).toEqual([0, 0]);
+  expect(bar!.height).toBeLessThan(60);
+});
+
+test('a phone says as well that continuing keeps the settings', async ({page}) => {
+  await page.setViewportSize({width: 360, height: 740});
+  await openResult(page, JOB.failed);
+  await expect(page.locator('.dock-note')).toBeVisible();
+  await expect(page.locator('.dock-note')).toContainText('with the same settings');
+});
+
+test('nothing that takes the focus hides behind the open bar', async ({page}) => {
+  await page.setViewportSize({width: 1280, height: 720});
+  await openResult(page, JOB.ready);
+  await page.getByTestId('review-request-changes').getByRole('button').click();
+  await page.locator('.title').focus();
+  const hidden: string[] = [];
+  for (let step = 0; step < 25; step += 1) {
+    await page.keyboard.press('Tab');
+    const name = await page.evaluate(() => {
+      const [active, dock] = [document.activeElement!, document.querySelector('.dock')!];
+      if (dock.contains(active) || !document.querySelector('.result')!.contains(active)) return null;
+      const [a, b] = [active.getBoundingClientRect(), dock.getBoundingClientRect()];
+      return a.bottom > b.top + 1 && a.top < b.bottom ? active.textContent!.trim() || active.getAttribute('aria-label') : null;
+    });
+    if (name) hidden.push(name);
+  }
+  expect(hidden).toEqual([]);
+  // A window too low for both: the bar no longer lies over the page.
+  await page.setViewportSize({width: 640, height: 400});
+  await expect(page.locator('.dock')).toHaveCSS('position', 'static');
+});
+
+test('the list of waiting jobs works by keyboard', async ({page}) => {
+  await openResult(page, JOB.ready);
+  const queue = page.getByTestId('review-queue').getByRole('button');
+  await expect(queue).toHaveAttribute('aria-haspopup', 'menu');
+  await expect(queue).toHaveAttribute('aria-expanded', 'false');
+  await queue.press('Enter');
+  await expect(queue).toHaveAttribute('aria-expanded', 'true');
+  const items = page.getByRole('menuitem');
+  await expect(items.first()).toBeFocused();
+  await expect(items.first()).toHaveCSS('outline-style', 'solid');
+  await page.keyboard.press('Escape');
+  await expect(items).toHaveCount(0);
+  await expect(queue).toBeFocused();
+
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('Enter');
+  await expect(page).toHaveURL(new RegExp(`job=${JOB.report}`));
+  await expect(items).toHaveCount(0);
+  await expect(queue).toBeFocused();
+});
+
+test('says which job is open, and when an agent hands in again', async ({page}) => {
+  await openResult(page, JOB.ready);
+  await expect(page).toHaveTitle('Redesign the membership page · Cockpit');
+  const said = page.getByTestId('review-announcement');
+  await expect(said).toBeEmpty();
+  await page.getByRole('button', {name: 'Next job'}).click();
+  await expect(said).toContainText('membership checkout');
+  await expect(page).toHaveTitle(/membership checkout · Cockpit/);
+
+  await page.getByTestId('review-request-changes').getByRole('button').click();
+  await page.locator('.feedback textarea').fill('Shorter, please.');
+  await page.locator('.feedback').getByRole('button', {name: 'Send to the agent'}).click();
+  await expect(page.getByTestId('review-next').getByRole('button')).toBeFocused();
+  await page.request.post('/__e2e/next-round', {data: {job: JOB.report, files: {}}});
+  await expect(said).toContainText('Ready for review', {timeout: 14_000});
+  // The button that had the focus is gone.
+  await expect(page.locator('.title')).toBeFocused();
+  await page.goto('/jobs');
+  await expect(page).toHaveTitle('Cockpit');
+});
+
+for (const theme of ['travertine', 'senate'] as const) {
+  test(`${theme}: the states and the points to fix are readable, and the focus is seen`, async ({page}) => {
+    await openResult(page, JOB.working, {theme});
+    expect(await contrast(page, '.byline app-badge')).toBeGreaterThanOrEqual(4.5);
+    await openResult(page, JOB.failed, {theme});
+    expect(await contrast(page, '.byline app-badge')).toBeGreaterThanOrEqual(4.5);
+    await openResult(page, JOB.done, {theme});
+    expect(await contrast(page, '.byline app-badge')).toBeGreaterThanOrEqual(4.5);
+    await openResult(page, JOB.problem, {theme});
+    expect(await contrast(page, '.findings strong[data-blocking]')).toBeGreaterThanOrEqual(4.5);
+    const button = page.getByTestId('review-approve').getByRole('button');
+    await page.getByTestId('review-request-changes').getByRole('button').focus();
+    await page.keyboard.press('Tab');
+    await expect(button).toBeFocused();
+    await expect(button).toHaveCSS('outline-style', 'solid');
+    await expect(button).toHaveCSS('outline-width', '2px');
+  });
+}

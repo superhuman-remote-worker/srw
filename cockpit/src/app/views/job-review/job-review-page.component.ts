@@ -1,5 +1,6 @@
-import {Component, computed, effect, inject, OnInit, signal, untracked, viewChild} from '@angular/core';
+import {Component, computed, DestroyRef, effect, inject, OnInit, signal, untracked, viewChild} from '@angular/core';
 import {takeUntilDestroyed} from '@angular/core/rxjs-interop';
+import {Title} from '@angular/platform-browser';
 import {ActivatedRoute, Router} from '@angular/router';
 import {TranslocoPipe} from '@jsverse/transloco';
 import {ApiService} from '../../core/services/api.service';
@@ -128,6 +129,14 @@ export class JobReviewPageComponent implements OnInit {
   private readonly review = viewChild(JobReviewComponent);
 
   constructor() {
+    // The tab says which job is open, among others and to a screen reader.
+    const tab = inject(Title);
+    const app = tab.getTitle();
+    effect(() => {
+      const job = this.review()?.title();
+      tab.setTitle(job ? `${job} · ${app}` : app);
+    });
+    inject(DestroyRef).onDestroy(() => tab.setTitle(app));
     // The address names the job: a link, the back button, a reload.
     this.route.queryParamMap.pipe(takeUntilDestroyed()).subscribe((params) => {
       const linked = params.get('job');

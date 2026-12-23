@@ -9,6 +9,7 @@ import {
   DeskItem,
   ResultPhase,
   checkCounts,
+  codeSpans,
   deskItems,
   downloadName,
   formatBytes,
@@ -37,9 +38,20 @@ function text(bundle: Record<string, unknown>, key: string): unknown {
 const keys = (result: JobResult) => verdictLines(result, 'en').map((line) => line.key);
 
 describe('verdictLines', () => {
-  it('says only what SRW found for a ready result; the rest is counted on its own rows', () => {
-    expect(verdictLines(ready, 'en').map((line) => [line.source, line.key])).toEqual([
-      ['platform', 'fact.deliverablesAll_other'],
+  it('says what SRW found for a ready result, and what nobody checked', () => {
+    expect(verdictLines(ready, 'en').map((line) => [line.source, line.key, line.params['names']])).toEqual([
+      ['platform', 'fact.deliverablesAll_other', undefined],
+      ['agent', 'fact.notChecked_one', 'Safari on a real iPhone'],
+    ]);
+    const checked: JobResult = {...ready, checks: ready.checks.filter((check) => check.status === 'passed')};
+    expect(keys(checked)).toEqual(['fact.deliverablesAll_other']);
+  });
+
+  it('says how many quotes were not found in their source', () => {
+    const result: JobResult = {...ready, checks: [ready.checks[0]], citations: {total: 12, verified: 11}};
+    const line = verdictLines(result, 'en').at(-1)!;
+    expect([line.key, line.source, line.params]).toEqual([
+      'fact.quotesMissing_one', 'platform', {count: 1, total: 12},
     ]);
   });
 
@@ -51,14 +63,14 @@ describe('verdictLines', () => {
       tone: 'problem',
     });
     // With a file missing, nothing says the files are in place.
-    expect(lines.every((line) => line.tone !== 'plain')).toBe(true);
+    expect(lines.some((line) => line.key.startsWith('fact.deliverables'))).toBe(false);
   });
 
   it('gives each voice one paragraph', () => {
     const paragraphs = verdictParagraphs(verdictLines(problem, 'en'));
     expect(paragraphs.map((p) => [p.source, p.lines.map((line) => line.key)])).toEqual([
-      ['platform', ['reason.deliverable_missing_one', 'reason.evidence_unavailable_one']],
-      ['agent', ['reason.check_failed_one', 'reason.agent_unsure_one']],
+      ['platform', ['reason.deliverable_missing_one', 'reason.evidence_unavailable_one', 'fact.quotesMissing_one']],
+      ['agent', ['reason.check_failed_one', 'reason.agent_unsure_one', 'fact.notChecked_one']],
       // A remark beside a point to fix is counted on the review's row.
       ['reviewer', ['reason.review_blocking_one']],
     ]);
@@ -325,5 +337,19 @@ describe('file facts', () => {
     expect(isLongCapture(390, 6000)).toBe(true);
     expect(isLongCapture(1440, 900)).toBe(false);
     expect(isLongCapture(null, 900)).toBe(false);
+  });
+});
+
+describe('codeSpans', () => {
+  it('sets the names between backticks apart', () => {
+    expect(codeSpans('The model `night-owl-2` cannot be used.')).toEqual([
+      {text: 'The model ', code: false},
+      {text: 'night-owl-2', code: true},
+      {text: ' cannot be used.', code: false},
+    ]);
+  });
+
+  it('leaves a text with a single backtick as it is', () => {
+    expect(codeSpans('A stray ` here')).toEqual([{text: 'A stray ` here', code: false}]);
   });
 });

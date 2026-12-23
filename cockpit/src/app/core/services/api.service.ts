@@ -394,6 +394,14 @@ function toHttpParams(query: JobListParams): HttpParams {
   return params;
 }
 
+/** How a decision about a job reports back: by default in toasts. */
+export interface JobDecisionOptions {
+  /** False when the caller says itself that it worked. */
+  announce?: boolean;
+  /** Takes the reason of a refusal, which then has no toast. */
+  refused?: (reason: string) => void;
+}
+
 @Injectable({ providedIn: 'root' })
 export class ApiService {
   private readonly http = inject(HttpClient);
@@ -404,6 +412,12 @@ export class ApiService {
 
   private t(key: string, params?: Record<string, unknown>): string {
     return this.transloco.translate(key, params);
+  }
+
+  /** Say why a decision was refused: to who asked for it, else in a toast. */
+  private refuse(reason: string, options: JobDecisionOptions): void {
+    if (options.refused) options.refused(reason);
+    else this.toast.danger(reason);
   }
 
   /**
@@ -2123,7 +2137,7 @@ export class ApiService {
     jobId: string,
     feedback?: string,
     agentId?: string,
-    options: { announce?: boolean } = {},
+    options: JobDecisionOptions = {},
   ): Observable<{ status: string; job_id: string; agent_id: string } | null> {
     const body: { feedback?: string; agent_id?: string } = {};
     if (feedback) body.feedback = feedback;
@@ -2140,7 +2154,7 @@ export class ApiService {
         }),
         catchError((error) => {
           console.error(`Failed to resume job ${jobId}:`, error);
-          this.toast.danger(this.errors.translate(error, 'errors.jobs.resumeFailed'));
+          this.refuse(this.errors.translate(error, 'errors.jobs.resumeFailed'), options);
           return of(null);
         }),
       );
@@ -2460,7 +2474,7 @@ export class ApiService {
   approveJob(
     jobId: string,
     notes?: string,
-    options: { announce?: boolean } = {},
+    options: JobDecisionOptions = {},
   ): Observable<{ status: string; job_id: string; summary: string; deliverables: string[] } | null> {
     const body: { notes?: string } = {};
     if (notes) body.notes = notes;
@@ -2476,7 +2490,7 @@ export class ApiService {
         }),
         catchError((error) => {
           console.error(`Failed to approve job ${jobId}:`, error);
-          this.toast.danger(this.errors.translate(error, 'errors.jobs.approveFailed'));
+          this.refuse(this.errors.translate(error, 'errors.jobs.approveFailed'), options);
           return of(null);
         }),
       );
@@ -2488,6 +2502,7 @@ export class ApiService {
    */
   upgradeJobToVm(
     jobId: string,
+    options: JobDecisionOptions = {},
   ): Observable<{ status: string; job_id: string; vm_provisioner_mode: string } | null> {
     return this.http
       .post<{ status: string; job_id: string; vm_provisioner_mode: string }>(
@@ -2498,7 +2513,7 @@ export class ApiService {
         tap(() => this.toast.success(this.t('toasts.jobs.vmUpgradeStarted'))),
         catchError((error) => {
           console.error(`Failed to upgrade job ${jobId} to VM:`, error);
-          this.toast.danger(this.errors.translate(error, 'errors.jobs.upgradeVmFailed'));
+          this.refuse(this.errors.translate(error, 'errors.jobs.upgradeVmFailed'), options);
           return of(null);
         }),
       );
