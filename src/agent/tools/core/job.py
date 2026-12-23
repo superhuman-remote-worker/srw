@@ -295,7 +295,9 @@ def create_job_tools(context: ToolContext) -> List[Any]:
             found_paths: List[str] = []
             missing_paths: List[str] = []
 
-            # Check that listed deliverables exist and are non-empty
+            # Check that listed deliverables exist and are not empty. How much
+            # a file must hold is the task's business: a one-line file can be
+            # the whole result.
             for deliverable in deliverables:
                 resolved, found = resolve_workspace_deliverable(workspace, deliverable)
                 if resolved and resolved.startswith(KB_DELIVERABLE_PREFIX):
@@ -311,9 +313,9 @@ def create_job_tools(context: ToolContext) -> List[Any]:
                     found_paths.append(resolved)
                     try:
                         content = workspace.read_file(resolved)
-                        if len(content.strip()) < 50:
+                        if not content.strip():
                             validation_warnings.append(
-                                f"Deliverable '{deliverable}' appears empty or trivial ({len(content)} bytes)"
+                                f"Deliverable '{deliverable}' is empty"
                             )
                     except WorkspaceUnavailableError:
                         # Not a "bad deliverable" — the whole workspace is gone.
@@ -329,7 +331,7 @@ def create_job_tools(context: ToolContext) -> List[Any]:
                         # confidence or a blocking message to a human (bench
                         # run srw-claude-eff-02, M3 output/shop.db, 2026-11-04).
                         # Its byte size answers the same "exists and is not
-                        # trivial" question.
+                        # empty" question.
                         try:
                             size = workspace.get_size(resolved)
                         except WorkspaceUnavailableError:
@@ -340,9 +342,9 @@ def create_job_tools(context: ToolContext) -> List[Any]:
                             validation_warnings.append(
                                 f"Deliverable '{deliverable}' could not be read"
                             )
-                        elif size < 50:
+                        elif size == 0:
                             validation_warnings.append(
-                                f"Deliverable '{deliverable}' appears empty or trivial ({size} bytes)"
+                                f"Deliverable '{deliverable}' is empty"
                             )
 
             if todo_tool_bound:
@@ -352,11 +354,15 @@ def create_job_tools(context: ToolContext) -> List[Any]:
                     return (
                         f"ERROR: Cannot accept confidence {confidence:.0%} with deliverable issues:\n"
                         f"{warning_list}\n\n"
-                        "Either fix the deliverables, or lower confidence below 0.5 to acknowledge "
-                        "the issues. Re-call job_complete after addressing these problems."
+                        "Fix the file, or take the entry off the list: list only "
+                        "files that exist and are not empty. An empty list is valid "
+                        "when the result is not a file. Do not write a file only to "
+                        "have something to list. Re-call job_complete with the "
+                        "corrected list, or with confidence 0.5 or lower if the "
+                        "result itself is in doubt."
                     )
             elif missing_paths and context.job_id not in _missing_deliverable_refused:
-                # A job without todo_complete is not refused over a short
+                # A job without todo_complete is not refused over an empty
                 # file; its result may live elsewhere than in a file. A path
                 # that does not exist is refused once per job, so the model
                 # can correct the list; the next call is accepted and the
@@ -563,7 +569,9 @@ def create_job_tools(context: ToolContext) -> List[Any]:
 
         Args:
             summary: Brief description of what was accomplished across all phases (2-5 sentences)
-            deliverables: List of ALL output files created during the job
+            deliverables: List of ALL output files created during the job. List
+                only files that exist and are not empty; an empty list is valid
+                when the result is not a file.
             task_status: "done" (default), or "could_not_do" when the task could
                 not be done. The summary then says what stopped you.
             confidence: Overall confidence the job is truly complete (0.0-1.0, default 1.0)

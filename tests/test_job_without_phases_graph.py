@@ -158,13 +158,8 @@ class TestEndsOnOneJobComplete:
         assert len(job.requests) == 2
         _assert_ended_out_of_phase_zero(out)
         assert job.workspace.read_file("hello.txt").startswith("Hello")
-        # A short file does not refuse a job without todo_complete: the
-        # warning travels with the completion instead.
-        completion = out["freeze_data"]
-        size = len(job.workspace.read_file("hello.txt"))
-        assert completion["deliverable_warnings"] == [
-            f"Deliverable 'hello.txt' appears empty or trivial ({size} bytes)"
-        ]
+        # A one-line file is a result like any other.
+        assert "deliverable_warnings" not in out["freeze_data"]
 
 
 class TestRequestTexts:

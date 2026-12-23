@@ -89,14 +89,35 @@ async def _call(job_complete, deliverables, confidence=0.9):
 
 
 class TestShortFile:
+    """A one-line file can be the whole result; only an empty one is none."""
+
     @pytest.mark.asyncio
-    async def test_accepted_and_recorded_without_todo_complete(self, workspace):
-        workspace.write_file("output/note.md", "short")
+    @pytest.mark.parametrize("tools", [DIRECT_TASK_TOOLS, PHASED_TOOLS])
+    async def test_a_short_file_is_accepted_at_once(self, workspace, tools):
+        workspace.write_file("output/note.md", "42")
+        job_complete, mgr = _job_complete(workspace, tools)
+
+        result = await _call(job_complete, ["output/note.md"])
+
+        assert "ERROR" not in result
+        assert "output/note.md" not in result
+        assert _final_phase_data[JOB_ID]["confidence"] == 0.9
+        assert "deliverable_warnings" not in _final_phase_data[JOB_ID]
+        assert mgr.all_complete()
+
+
+class TestEmptyFile:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("content", ["", " \n\n"])
+    async def test_accepted_and_recorded_without_todo_complete(
+        self, workspace, content
+    ):
+        workspace.write_file("output/note.md", content)
         job_complete, mgr = _job_complete(workspace, DIRECT_TASK_TOOLS)
 
         result = await _call(job_complete, ["output/note.md"])
 
-        warning = "Deliverable 'output/note.md' appears empty or trivial (5 bytes)"
+        warning = "Deliverable 'output/note.md' is empty"
         assert result.startswith("Job marked as complete. It ends now.")
         assert warning in result
         assert _final_phase_data[JOB_ID]["deliverable_warnings"] == [warning]
@@ -105,18 +126,21 @@ class TestShortFile:
             assert word not in result
 
     @pytest.mark.asyncio
-    async def test_still_refused_with_todo_complete(self, workspace):
-        workspace.write_file("output/note.md", "short")
+    @pytest.mark.parametrize("content", ["", " \n\n"])
+    async def test_refused_with_todo_complete(self, workspace, content):
+        workspace.write_file("output/note.md", content)
         job_complete, mgr = _job_complete(workspace, PHASED_TOOLS)
 
         result = await _call(job_complete, ["output/note.md"])
 
         assert result == (
             "ERROR: Cannot accept confidence 90% with deliverable issues:\n"
-            "  - Deliverable 'output/note.md' appears empty or trivial (5 bytes)\n\n"
-            "Either fix the deliverables, or lower confidence below 0.5 to "
-            "acknowledge the issues. Re-call job_complete after addressing these "
-            "problems."
+            "  - Deliverable 'output/note.md' is empty\n\n"
+            "Fix the file, or take the entry off the list: list only files that "
+            "exist and are not empty. An empty list is valid when the result is "
+            "not a file. Do not write a file only to have something to list. "
+            "Re-call job_complete with the corrected list, or with confidence "
+            "0.5 or lower if the result itself is in doubt."
         )
         assert JOB_ID not in _final_phase_data
         assert len(mgr.list_pending()) == 1

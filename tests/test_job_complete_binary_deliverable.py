@@ -1,6 +1,6 @@
 """job_complete accepts a binary deliverable by its byte size.
 
-The seal's "exists and is not trivial" check read every deliverable as text.
+The seal's "exists and is not empty" check read every deliverable as text.
 A binary one (M3's ``output/shop.db``, a SQLite database) cannot be decoded,
 so a correct job was refused as "could not be read" and had to lower its
 confidence below 0.5 or park on a blocking message to a human (bench run
@@ -37,7 +37,7 @@ def _job_complete(tmp_path):
     db.execute("INSERT INTO customers (name) VALUES ('Fir Kft')")
     db.commit()
     db.close()
-    (root / "output" / "stub.bin").write_bytes(b"\xff\xfe\x00")
+    (root / "output" / "flag.bin").write_bytes(b"\xff\xfe\x00")
     (root / "output" / "report.md").write_text("# Report\n\n" + "Totals checked. " * 10)
     ws = WorkspaceManager(
         job_id=JOB_ID, base_path=root, backend=FilesystemTestBackend(root)
@@ -70,17 +70,16 @@ async def test_a_binary_database_deliverable_passes_the_seal(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_a_trivial_binary_deliverable_is_still_flagged(tmp_path):
+async def test_a_binary_deliverable_of_three_bytes_is_no_empty_file(tmp_path):
     job_complete = _job_complete(tmp_path)
 
     result = await invoke_tool(
         job_complete,
         {
-            "summary": "Wrote the stub.",
-            "deliverables": ["output/stub.bin"],
+            "summary": "Wrote the flag.",
+            "deliverables": ["output/flag.bin"],
             "confidence": 0.95,
         },
     )
 
-    assert result.startswith("ERROR: Cannot accept confidence 95%"), result
-    assert "Deliverable 'output/stub.bin' appears empty or trivial (3 bytes)" in result
+    assert result.startswith("Phase marked as final."), result
