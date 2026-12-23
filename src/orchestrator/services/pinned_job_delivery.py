@@ -243,11 +243,17 @@ async def pinned_wait_receipt_on_conn(
 ) -> dict[str, Any] | None:
     """Read one accepted source and recheck the current exact assignment.
 
+    The caller holds the Job row lock.
+
     A pinned agent takes one Job and deletes its own row when it exits, often
     before the wait is even recorded. ``agent_departed`` says that this
     happened: the Job has no agent, and no agent row is left that sent this
     report or names this Job. Then there is no agent to check. The delivery,
     the dispatch marker, the VM and its disk are checked all the same.
+
+    The row of an earlier agent that crashed names the Job for another day.
+    It does not count once it is offline and silent for as long as the sweep
+    waits. Offline alone is not enough: a late heartbeat keeps that status.
     """
 
     if source_kind not in {"route", "completion"} or _uuid(source_id) is None:
@@ -271,10 +277,15 @@ async def pinned_wait_receipt_on_conn(
     )
     if delivery is None or delivery["accepted_at"] is None:
         return None
+    from orchestrator.database.postgres import AGENT_OFFLINE_AFTER_MINUTES
+
     agent_departed = job["assigned_agent_id"] is None and not await conn.fetchval(
-        "SELECT EXISTS(SELECT 1 FROM agents WHERE id=$1 OR current_job_id=$2)",
+        "SELECT EXISTS(SELECT 1 FROM agents WHERE id=$1 OR (current_job_id=$2 "
+        "AND (status='offline' AND last_heartbeat"
+        "<clock_timestamp()-make_interval(mins=>$3)) IS NOT TRUE))",
         delivery["agent_id"],
         job_id,
+        AGENT_OFFLINE_AFTER_MINUTES,
     )
     if not agent_departed and (
         job["assigned_agent_id"] != delivery["agent_id"]

@@ -638,7 +638,7 @@ async def stale_agent_detector(
             # 1. Heartbeat-based: mark non-responsive agents offline
             offline_agents = await _step(
                 "offline_marking",
-                dependencies.store.mark_stale_agents_offline(timeout_minutes=3),
+                dependencies.store.mark_stale_agents_offline(),
             )
             if offline_agents:
                 logger.info(

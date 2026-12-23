@@ -2380,6 +2380,8 @@ JOB_LEASE_RUN_SECONDS = 90
 # updated_at + the partial index makes lease writes non-HOT). Effective
 # renewal write rate: about one per (RUN - THROTTLE) = 30s per running job.
 JOB_LEASE_RENEW_BELOW_SECONDS = 60
+# An agent without a heartbeat for this long is marked offline by the sweep.
+AGENT_OFFLINE_AFTER_MINUTES = 3
 MIGRATIONS_VECTOR_DIR = Path(__file__).parent / "migrations" / "vector"
 MIGRATIONS_AUDIT_DIR = Path(__file__).parent / "migrations" / "audit"
 
@@ -9827,6 +9829,9 @@ class PostgresDB:
 
     async def job_checkpoint_in_app_db(self, job_id: str, *, conn: Any = None) -> bool:
         """Whether this Job's conversation is proven to be in this database.
+
+        True for any row of the thread, however old. A checkpoint database
+        that is configured separately (``CHECKPOINT_*``) is not seen.
 
         Fails CLOSED, unlike :meth:`job_has_checkpoint`: the caller is about
         to stop the only other place that may hold the conversation, so what
@@ -31554,7 +31559,7 @@ class PostgresDB:
         return result == "DELETE 1"
 
     async def mark_stale_agents_offline(
-        self, timeout_minutes: int = 3
+        self, timeout_minutes: int = AGENT_OFFLINE_AFTER_MINUTES
     ) -> List[Dict[str, Any]]:
         """Mark agents as offline if no heartbeat for timeout period.
 

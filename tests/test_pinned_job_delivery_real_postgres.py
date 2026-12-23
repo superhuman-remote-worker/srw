@@ -45,7 +45,7 @@ async def _schema(db):
         await db.execute(MIGRATION.read_text())
 
 
-async def _pinned_claim(db):
+async def _pinned_claim(db, *, before_claim=None):
     owner, _, identity = await seed_wait(db)
     agent_id, process_generation, pod_uid = uuid4(), uuid4(), uuid4()
     await db.execute(
@@ -61,6 +61,8 @@ async def _pinned_claim(db):
         "WHERE id=$1",
         owner,
     )
+    if before_claim is not None:
+        await before_claim(db, owner)
     assert await db.claim_job_for_agent(str(owner), str(agent_id))
     return owner, agent_id, process_generation, pod_uid, identity
 
@@ -2061,14 +2063,17 @@ async def _route_receipt(db, owner, episode, *, change=None, read_with_episode=F
         )
 
 
-async def _other_agent(db, *, current_job_id=None):
+async def _other_agent(db, *, current_job_id=None, status="working", silent="0"):
     agent_id = uuid4()
     await db.execute(
-        "INSERT INTO agents(id,config_name,hostname,status,pod_uid,current_job_id) "
-        "VALUES($1,'worker_base','another-agent','working',$2,$3)",
+        "INSERT INTO agents(id,config_name,hostname,status,pod_uid,current_job_id,"
+        "last_heartbeat) VALUES($1,'worker_base','another-agent',$4,$2,$3,"
+        "clock_timestamp()-$5::text::interval)",
         agent_id,
         str(uuid4()),
         current_job_id,
+        status,
+        silent,
     )
     return agent_id
 
@@ -2091,21 +2096,43 @@ async def test_the_wait_receipt_outlives_the_agent(db, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "holder", ["old_row_still_there", "another_agent_on_the_job", "assigned_elsewhere"]
+    "holder",
+    [
+        "old_row_still_there",
+        "old_row_offline_and_silent",
+        "another_agent_on_the_job",
+        "another_agent_silent_and_not_offline",
+        "another_agent_offline_and_beaten_a_minute_ago",
+        "assigned_elsewhere",
+    ],
 )
 async def test_the_receipt_is_refused_while_anyone_holds_the_job(
     db, monkeypatch, holder
 ):
     owner, agent_id, _, _, episode, _ = await _due_pinned_route(db, monkeypatch)
-    if holder == "old_row_still_there":
+    if holder.startswith("old_row"):
         await db.execute("UPDATE jobs SET assigned_agent_id=NULL WHERE id=$1", owner)
         await db.execute("UPDATE agents SET current_job_id=NULL WHERE id=$1", agent_id)
+        if holder == "old_row_offline_and_silent":
+            await db.execute(
+                "UPDATE agents SET status='offline',current_job_id=$2,"
+                "last_heartbeat=clock_timestamp()-interval '4 minutes' WHERE id=$1",
+                agent_id,
+                owner,
+            )
         holding_agent = agent_id
     else:
         assert await db.delete_agent(str(agent_id))
         holding_agent = await _other_agent(
             db,
-            current_job_id=owner if holder == "another_agent_on_the_job" else None,
+            current_job_id=None if holder == "assigned_elsewhere" else owner,
+            **{
+                "another_agent_silent_and_not_offline": {"silent": "4 minutes"},
+                "another_agent_offline_and_beaten_a_minute_ago": {
+                    "status": "offline",
+                    "silent": "1 minute",
+                },
+            }.get(holder, {}),
         )
         if holder == "assigned_elsewhere":
             await db.execute(
@@ -2118,6 +2145,24 @@ async def test_the_receipt_is_refused_while_anyone_holds_the_job(
     assert await db.delete_agent(str(holding_agent))
     receipt = await _route_receipt(db, owner, episode)
     assert receipt is not None and receipt["agent_departed"] is True
+
+
+@pytest.mark.asyncio
+async def test_the_dead_row_of_an_earlier_agent_does_not_hold_the_job(db, monkeypatch):
+    """A crashed agent's row names the Job until it is removed a day later."""
+    owner, agent_id, _, _, episode, _ = await _due_pinned_route(db, monkeypatch)
+    dead = await _other_agent(
+        db, current_job_id=owner, status="offline", silent="4 minutes"
+    )
+    # It changes nothing for the agent that is still there.
+    present = await _route_receipt(db, owner, episode)
+    assert present is not None and present["agent_departed"] is False
+
+    assert await db.delete_agent(str(agent_id))
+
+    receipt = await _route_receipt(db, owner, episode)
+    assert receipt is not None and receipt["agent_departed"] is True
+    assert receipt["delivery"]["agent_id"] == agent_id != dead
 
 
 @pytest.mark.asyncio
@@ -2182,7 +2227,41 @@ async def test_a_departed_receipt_follows_the_vm_through_an_access_wake(
         assert await pinned_wait_receipt_on_conn(conn, **source) is None
 
 
-async def _accepted_pinned_completion(db, monkeypatch, freeze_type):
+async def _crashed_agent_on_the_job(db, owner):
+    """An agent takes the Job, dies, and the product recovers the Job from it."""
+    registered = await db.register_agent(
+        config_name="worker_base",
+        pod_ip="10.0.0.9",
+        hostname="crashed-agent",
+        pod_uid=str(uuid4()),
+    )
+    agent_id = registered["agent_id"]
+    assert await db.heartbeat(agent_id, "ready") is not None
+    assert await db.claim_job_for_agent(str(owner), agent_id)
+    assert await db.heartbeat(agent_id, "working", current_job_id=str(owner))
+    # Four minutes without a beat.
+    await db.execute(
+        "UPDATE agents SET last_heartbeat=clock_timestamp()-interval '4 minutes' "
+        "WHERE id=$1",
+        UUID(agent_id),
+    )
+    await db.execute(
+        "UPDATE jobs SET lease_expires_at=clock_timestamp()-interval '2 minutes' "
+        "WHERE id=$1",
+        owner,
+    )
+    marked = await db.mark_stale_agents_offline()
+    assert agent_id in {row["agent_id"] for row in marked}
+    await db.recover_expired_lease_jobs(completion_commands_enabled=True)
+    job = await db.fetchrow(
+        "SELECT status,assigned_agent_id FROM jobs WHERE id=$1", owner
+    )
+    assert job["status"] == "paused" and job["assigned_agent_id"] is None
+
+
+async def _accepted_pinned_completion(
+    db, monkeypatch, freeze_type, *, before_claim=None
+):
     """A pinned agent's report that ends in a wait, accepted and not finalized."""
     from orchestrator.services.job_completion_commands import accept_completion_command
     from shared.pinned_job_delivery import pinned_job_delivery_proof
@@ -2194,7 +2273,9 @@ async def _accepted_pinned_completion(db, monkeypatch, freeze_type):
     }.items():
         monkeypatch.setenv(key, value)
     await _schema(db)
-    owner, agent_id, process_generation, pod_uid, _ = await _pinned_claim(db)
+    owner, agent_id, process_generation, pod_uid, _ = await _pinned_claim(
+        db, before_claim=before_claim
+    )
     await db.execute("DELETE FROM run_queue WHERE unit_id=$1", owner)
     final = freeze_type == "job_complete"
     await db.execute(
@@ -2264,12 +2345,16 @@ async def _accepted_pinned_completion(db, monkeypatch, freeze_type):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("freeze_type", "wait_kind"),
-    [("job_complete", "human_review"), ("phase_boundary", "human_approval")],
-    ids=["human_review", "phase_approval"],
+    ("freeze_type", "wait_kind", "before_claim"),
+    [
+        ("job_complete", "human_review", None),
+        ("phase_boundary", "human_approval", None),
+        ("job_complete", "human_review", _crashed_agent_on_the_job),
+    ],
+    ids=["human_review", "phase_approval", "after_a_crashed_agent"],
 )
 async def test_the_wait_is_recorded_when_the_agent_left_before_the_finalizer(
-    db, monkeypatch, freeze_type, wait_kind
+    db, monkeypatch, freeze_type, wait_kind, before_claim
 ):
     from orchestrator.services import workspace_idle_completion_events as events
     from tests.test_completion_finalizer_real_postgres import _claimed_runner
@@ -2278,9 +2363,14 @@ async def test_the_wait_is_recorded_when_the_agent_left_before_the_finalizer(
     )
 
     owner, agent_id, command_id, report = await _accepted_pinned_completion(
-        db, monkeypatch, freeze_type
+        db, monkeypatch, freeze_type, before_claim=before_claim
     )
     assert await db.delete_agent(str(agent_id))
+    # The product leaves the crashed agent's row there, naming the Job.
+    dead_rows = await db.fetch(
+        "SELECT status FROM agents WHERE current_job_id=$1", owner
+    )
+    assert [row["status"] for row in dead_rows] == (["offline"] if before_claim else [])
     recorded = []
     record = events.record_completion_wait_on_conn
 
@@ -2404,14 +2494,24 @@ async def test_a_checkpoint_counts_only_when_it_is_seen(
 
 
 @pytest.mark.asyncio
-async def test_an_unreadable_checkpoint_store_is_no_checkpoint(monkeypatch):
+async def test_an_unreadable_checkpoint_store_is_no_checkpoint(db, monkeypatch):
+    import asyncpg
     from orchestrator.database.postgres import PostgresDB
 
     monkeypatch.setenv("CHECKPOINTER_BACKEND", "postgres")
     unconnected = PostgresDB("postgresql://nobody@127.0.0.1:1/none")
     assert await unconnected.job_checkpoint_in_app_db(str(uuid4())) is False
 
-    # The caller's own transaction is broken by an error; it has to see that.
-    conn = SimpleNamespace(fetchval=AsyncMock(side_effect=OSError("connection lost")))
-    with pytest.raises(OSError):
-        await unconnected.job_checkpoint_in_app_db(str(uuid4()), conn=conn)
+    class RollBack(Exception):
+        pass
+
+    with pytest.raises(RollBack):
+        async with db.transaction_scope() as conn:
+            await conn.execute("DROP TABLE IF EXISTS checkpoints")
+            await conn.execute("CREATE TABLE checkpoints (checkpoint_id text)")
+            # The error breaks the caller's own transaction; it has to see that.
+            with pytest.raises(asyncpg.UndefinedColumnError):
+                async with conn.transaction():
+                    await db.job_checkpoint_in_app_db(str(uuid4()), conn=conn)
+            assert await db.job_checkpoint_in_app_db(str(uuid4())) is False
+            raise RollBack
