@@ -2137,14 +2137,14 @@ export class JobListComponent implements OnInit, OnDestroy {
   /**
    * Open a subjob picked from a panel's roster.
    *
-   * `viewJob` is what the row's own View button does, so a roster click behaves
-   * the same way. If the subjob also happens to be on screen as a row — which
-   * it is once the reader has widened the origin filter — its panel opens too,
-   * so the click lands somewhere visible rather than only changing state the
-   * workbench can see.
+   * The reader stays on the list. If the subjob also happens to be on screen as
+   * a row — which it is once the reader has widened the origin filter — its
+   * panel opens too, so the click lands somewhere visible rather than only
+   * changing state the workbench can see.
    */
   openSubjob(jobId: string): void {
-    this.viewJob(jobId);
+    this.data.setCurrentJob(jobId);
+    this.selectJob(jobId);
     if (!this.jobs().some((job) => job.id === jobId)) return;
     if (!this.expandedJobIds().has(jobId)) this.toggleExpand(jobId);
   }
@@ -2163,10 +2163,9 @@ export class JobListComponent implements OnInit, OnDestroy {
     this.patchFilters({origin: [...current, 'subjob']});
   }
 
+  /** "Open in Workbench": the workbench takes its job from the URL. */
   viewJob(jobId: string): void {
-    // Use DataService to switch to this job for workbench panels
-    this.data.setCurrentJob(jobId);
-    this.selectedJobId.set(jobId);
+    this.router.navigate(['/workbench'], {queryParams: {job: jobId}});
   }
 
   /** Open the create form (full page, mirrors Sessions' "New Session"). */

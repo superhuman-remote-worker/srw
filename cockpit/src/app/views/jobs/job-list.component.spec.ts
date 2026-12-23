@@ -1446,17 +1446,36 @@ describe('JobListComponent — server-resolved tree', () => {
     expect(component.isExpanded('kid-a')).toBe(true);
   });
 
+  it.each(['app-button', 'app-menu-item'])('"Open in Workbench" (%s) opens the workbench at that job', async (tag) => {
+    const {fixture, navigate} = mountLogic({
+      rendered: true,
+      api: {getJobsPage: vi.fn().mockReturnValue(of(page([job('root-1')])))} as Partial<ApiService>,
+    });
+    fixture.detectChanges();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    fixture.detectChanges();
+    navigate.mockClear();
+
+    const open = [...(fixture.nativeElement as HTMLElement).querySelectorAll(tag)]
+      .find((item) => item.textContent?.includes('jobs.action.view'))!;
+    open.dispatchEvent(new CustomEvent(tag === 'app-button' ? 'clicked' : 'activated'));
+
+    expect(navigate).toHaveBeenCalledWith(['/workbench'], {queryParams: {job: 'root-1'}});
+  });
+
   it('selects a roster subjob that is not on screen without inventing a row', () => {
     // The common case: the roster lists a child the filter is hiding, so there
     // is nothing in the list to expand. Selecting it must still work rather
     // than throwing or leaving a phantom expanded id behind.
-    const {fixture, component} = mountLogic({
+    const {fixture, component, navigate} = mountLogic({
       api: {getJobsPage: vi.fn().mockReturnValue(of(page([job('root-1')])))} as Partial<ApiService>,
     });
     fixture.detectChanges();
+    navigate.mockClear();
 
     component.openSubjob('hidden-kid');
 
+    expect(navigate).not.toHaveBeenCalled();
     expect(component.selectedJobId()).toBe('hidden-kid');
     expect(component.isExpanded('hidden-kid')).toBe(false);
   });
