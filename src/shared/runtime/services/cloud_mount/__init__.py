@@ -46,6 +46,9 @@ _UPLOADS_PENDING = "__SRW_UPLOADS_PENDING__"
 #: what it holds before it is stopped: at a claim, and at End.
 _UNPLANNED_DRAIN_ROUNDS_CLAIM = 20
 _UNPLANNED_DRAIN_ROUNDS_TERMINAL = 60
+#: And how long at most for all of them together. A round lasts up to 10 s when
+#: a control address does not answer; End's script is killed after 300 s.
+_UNPLANNED_DRAIN_SECONDS = 240
 _TERMINAL_DRAIN_STATUS_PY = (
     "import json,sys; c=json.loads(sys.argv[1]); v=json.loads(sys.argv[2]); "
     'd=v.get("diskCache") if isinstance(v,dict) else None; '
@@ -853,8 +856,9 @@ echo "{_OK}"
         that directory's remote (a dead process's stale FUSE target). The
         planned directories are kept; with ``retire_changed`` (End) one
         whose resident identity has another spec digest goes too. Each
-        resident gets ``drain_rounds`` half-second rounds to report no
-        upload in flight before it is stopped. With ``require_drained`` one
+        resident gets ``drain_rounds`` half-second rounds, and all of them
+        together ``_UNPLANNED_DRAIN_SECONDS``, to report no upload in flight
+        before it is stopped. With ``require_drained`` one
         that did not report so (busy, no answer, no control address) is left
         as it is, process, mount and files, and reported as an upload that is
         pending. The directory is removed only once no process and no mount
@@ -881,6 +885,8 @@ keep_names={shlex.quote(keep_names)}
 keep_specs={shlex.quote(keep_specs)}
 retire_changed={"yes" if retire_changed else "no"}
 drain_rounds={int(drain_rounds)}
+drain_seconds={int(_UNPLANNED_DRAIN_SECONDS)}
+SECONDS=0
 require_drained={"yes" if require_drained else "no"}
 if [ ! -d "$base" ]; then echo "{_OK}"; exit 0; fi
 _srw_keep() {{
@@ -964,7 +970,7 @@ $(_srw_target_of "$_srw_args")"
     _srw_drained=
     if [ -n "$_srw_addr" ]; then
       _srw_round=0
-      while [ "$_srw_round" -lt "$drain_rounds" ]; do
+      while [ "$_srw_round" -lt "$drain_rounds" ] && [ "$SECONDS" -lt "$drain_seconds" ]; do
         if _srw_core=$(timeout 5 rclone rc --rc-addr "$_srw_addr" --rc-user "$_srw_user" --rc-pass "$_srw_pass" core/stats 2>/dev/null) &&
            _srw_vfs=$(timeout 5 rclone rc --rc-addr "$_srw_addr" --rc-user "$_srw_user" --rc-pass "$_srw_pass" vfs/stats 2>/dev/null) &&
            python3 -c {shlex.quote(_TERMINAL_DRAIN_STATUS_PY)} "$_srw_core" "$_srw_vfs" 2>/dev/null; then
@@ -2187,8 +2193,9 @@ echo "{_OK}"
             )
         # RemoteBackend answers a non-zero exit with an error that does not
         # hold the output, so the script's exit code is reported in the output.
+        exited = f"{name} exited with code"
         output = execute(
-            f"({command}) || echo {shlex.quote(name)} exited with code $?",
+            f"({command}) || echo {shlex.quote(exited)} $?",
             timeout=outer_timeout,
             operation=f"terminal rclone cleanup {name}",
         )
@@ -2196,8 +2203,10 @@ echo "{_OK}"
             raise RcloneUploadsPending(
                 f"{name}: a cloud folder did not confirm its uploads"
             )
-        if _OK not in output or _FAILED in output:
-            raise RcloneMountError(output.strip() or "terminal rclone cleanup failed")
+        if _OK not in output or _FAILED in output or exited in output:
+            raise RcloneMountError(
+                _compact_rc(output) or "terminal rclone cleanup failed"
+            )
         return output
 
     @staticmethod
