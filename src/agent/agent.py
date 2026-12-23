@@ -1775,7 +1775,10 @@ class UniversalAgent:
           (anything no router reads) gets the notice behind it too. A pause
           never leaves a batch with only some results: the one ``tools``
           node writes all of them in one step. At an END the thread stays ended until a START update
-          (the feedback's or an auto-continue's) or the next resume.
+          (the feedback's or an auto-continue's) or the next resume. When such
+          a START update was the last write (the agent stopped before the
+          node it selected ran), the notice goes through START too: applied
+          as an earlier node it would drop that node, and with it the resume.
         """
         from langchain_core.messages import HumanMessage, RemoveMessage, ToolMessage
         from langgraph.graph.message import REMOVE_ALL_MESSAGES
@@ -1829,9 +1832,14 @@ class UniversalAgent:
                         message,
                         messages[-1],
                     ]
-                # No as_node: LangGraph applies it as the node that wrote the
-                # checkpoint, whose routers see the same last message.
-                await self._graph.aupdate_state(thread_config, notice_update)
+                if {"restore_todo_state", "restore_from_feedback"} & set(snapshot.next):
+                    await self._graph.aupdate_state(
+                        thread_config, notice_update, as_node="__start__"
+                    )
+                else:
+                    # No as_node: LangGraph applies it as the node that wrote
+                    # the checkpoint, whose routers see the same last message.
+                    await self._graph.aupdate_state(thread_config, notice_update)
             except Exception:
                 logger.warning(
                     "[%s] Could not add the workspace notice; the job "

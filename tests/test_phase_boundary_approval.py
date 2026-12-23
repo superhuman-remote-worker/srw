@@ -29,6 +29,7 @@ from tests._job_without_phases_harness import (
     SYSTEM_PROMPT,
     Job,
     build_job,
+    request_text,
     tool_call,
 )
 
@@ -192,6 +193,7 @@ async def _prepare_dispatch(
     *,
     approved: Optional[Dict[str, Any]] = None,
     feedback: Optional[str] = None,
+    notice: Optional[str] = None,
 ) -> None:
     """What ``process_job`` does to the checkpoint before it runs the graph.
 
@@ -202,6 +204,15 @@ async def _prepare_dispatch(
     agent._graph = job.graph
     values = dict((await job.graph.aget_state(job.thread)).values)
     hydrate_todo_manager_from_state(job.todo, values)
+    if notice:
+        await agent._inject_workspace_notice(
+            job_id=JOB_ID,
+            graph_input=None,
+            thread_config=job.thread,
+            checkpoint_values=values,
+            notice=notice,
+            notice_id="notice-1",
+        )
     metadata = phase_approval_context(approved) or {}
     if feedback:
         await agent._inject_resume_feedback(
@@ -302,8 +313,9 @@ async def test_pinned_an_approval_counts_for_its_own_stop_only(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("notice", [None, "Your workspace was restored."])
 @pytest.mark.parametrize("boundary", ["strategic", "tactical"])
-async def test_pinned_a_crash_after_the_approval_keeps_it(tmp_path, boundary):
+async def test_pinned_a_crash_after_the_approval_keeps_it(tmp_path, boundary, notice):
     job = _job(tmp_path, "dependent")
     state = await job.start()
     script, reached = _finish_todos(), ("tactical", 1)
@@ -314,7 +326,7 @@ async def test_pinned_a_crash_after_the_approval_keeps_it(tmp_path, boundary):
 
     # The agent took the approval and died before the first node ran.
     await _prepare_dispatch(job, [], approved=approved)
-    state = await _dispatch(job, script, approved=approved)
+    state = await _dispatch(job, script, approved=approved, notice=notice)
 
     assert _boundary(state) == reached
 
@@ -332,6 +344,20 @@ async def test_pinned_feedback_is_worked_on_and_reviewed_again(tmp_path):
 
     state = await _dispatch(job, _finish_todos(), approved=second["freeze_data"])
     assert _boundary(state) == ("tactical", 1)
+
+
+@pytest.mark.asyncio
+async def test_pinned_a_crash_after_feedback_keeps_it(tmp_path):
+    job = _job(tmp_path, "dependent")
+    await job.start()
+
+    # The agent took the feedback and died before the first node ran; the
+    # workspace was restored meanwhile.
+    await _prepare_dispatch(job, [], feedback="Use a shorter text.")
+    state = await _dispatch(job, [_stage()], notice="Your workspace was restored.")
+
+    assert "Use a shorter text." in request_text(job.llm.requests[0])
+    assert _boundary(state) == ("strategic", 0)
 
 
 @pytest.mark.asyncio
