@@ -61,6 +61,7 @@ _ANSWER_FIELDS = (
     "workspace_lifecycle",
     "workspace_restored_from",
     "workspace_restored_at",
+    "snapshot_kept_until",
 )
 
 
