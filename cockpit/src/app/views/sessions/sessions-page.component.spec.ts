@@ -614,6 +614,24 @@ describe('SessionsPageComponent', () => {
             );
         });
 
+        it('names the files a Delete waits for, and deletes anyway only on confirm', async () => {
+            const folders = [{folder: 'docs', count: 1, files: ['a.txt']}];
+            component.deleteSession(makeThread({id: 't-up', execution_lane: 'stateless'}));
+            mockHttp.delete.mockReturnValueOnce(throwError(() => new HttpErrorResponse({
+                status: 409,
+                error: {detail: {code: 'cloud_uploads_pending', folders}},
+            })));
+            await component.confirmDelete();
+            expect(component.confirmForceOpen()).toBe(true);
+            expect(component.pendingUploads()).toBe('docs/a.txt');
+            expect(mockToast.danger).not.toHaveBeenCalled();
+
+            mockHttp.delete.mockReturnValueOnce(of({status: 'deleted', lost_uploads: folders}));
+            await component.confirmForceDelete();
+            expect(mockHttp.delete.mock.calls[1][0]).toContain('/persistent/threads/t-up?permanent=true&force=true');
+            expect(mockToast.warning).toHaveBeenCalledWith('sessions.uploads.lost', {duration: 0});
+        });
+
         // Guard (holds before and after): a Delete refused because the
         // session changed underneath it (e.g. a just-Resumed workspace) shows
         // the server's own reason, arms no retry and is never replayed.

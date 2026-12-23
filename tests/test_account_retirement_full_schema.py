@@ -108,7 +108,13 @@ def _deps(database, monkeypatch, forge, calls):
     outside = Outside(monkeypatch)
 
     async def end_thread_flow(
-        thread_id, thread, *, permanent, force, ahead_of_permanent_delete=False
+        thread_id,
+        thread,
+        *,
+        permanent,
+        force,
+        abandon_uploads,
+        ahead_of_permanent_delete=False,
     ):
         # The soft End is always on its way to the permanent Delete.
         assert ahead_of_permanent_delete is not permanent

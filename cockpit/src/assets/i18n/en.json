@@ -835,6 +835,14 @@
     "confirmForceDelete": "The agent is still working on a turn in this session. Delete anyway? The in-flight turn will be lost.",
     "confirmEndMidTurn": "The agent is still working on a turn. End the session anyway? The in-flight turn and any queued input will be lost.",
     "confirmEndStatelessBusy": "The agent is still finishing its current turn. End the session anyway? The unfinished turn will be stopped.",
+    "confirmEndUploads": "These files are not uploaded to your cloud yet: {{files}}. End the session anyway? Files that are not uploaded may be lost. To keep them, cancel and end the session again in a moment.",
+    "confirmDeleteUploads": "These files are not uploaded to your cloud yet: {{files}}. Delete the session anyway? Files that are not uploaded are lost. To keep them, cancel and delete the session again in a moment.",
+    "uploads": {
+      "lost": "Not uploaded to your cloud when the session stopped: {{files}}",
+      "andMore": "{{list}} and {{count}} more",
+      "files": "{{count}} file(s)",
+      "unknownIn": "an unknown number of files in {{folder}}"
+    },
     "turnsOne": "turn",
     "turnsMany": "turns",
     "filter": {
@@ -2661,6 +2669,8 @@
     },
     "cloudFolders": {
       "regionLabel": "Cloud folders",
+      "uploadsLost": "The session was ended before these files were uploaded:",
+      "moreFiles": "{{folder}}: {{count}} more file(s)",
       "title": "Some cloud folders of this session are not available",
       "notAttached": "A cloud folder was not attached",
       "kind": {

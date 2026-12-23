@@ -835,6 +835,14 @@
     "confirmForceDelete": "Der Agent arbeitet in dieser Sitzung noch an einem Zug. Trotzdem löschen? Der laufende Zug geht verloren.",
     "confirmEndMidTurn": "Der Agent arbeitet noch an einem Zug. Sitzung trotzdem beenden? Der laufende Zug und alle eingereihten Eingaben gehen verloren.",
     "confirmEndStatelessBusy": "Der Agent schließt seinen aktuellen Zug noch ab. Sitzung trotzdem beenden? Der unfertige Zug wird abgebrochen.",
+    "confirmEndUploads": "Diese Dateien sind noch nicht in Ihre Cloud hochgeladen: {{files}}. Sitzung trotzdem beenden? Dateien, die nicht hochgeladen sind, können verloren gehen. Um sie zu behalten, brechen Sie ab und beenden Sie die Sitzung gleich noch einmal.",
+    "confirmDeleteUploads": "Diese Dateien sind noch nicht in Ihre Cloud hochgeladen: {{files}}. Sitzung trotzdem löschen? Dateien, die nicht hochgeladen sind, gehen verloren. Um sie zu behalten, brechen Sie ab und löschen Sie die Sitzung gleich noch einmal.",
+    "uploads": {
+      "lost": "Beim Stoppen der Sitzung nicht in Ihre Cloud hochgeladen: {{files}}",
+      "andMore": "{{list}} und {{count}} weitere",
+      "files": "{{count}} Datei(en)",
+      "unknownIn": "eine unbekannte Zahl von Dateien in {{folder}}"
+    },
     "turnsOne": "Zug",
     "turnsMany": "Züge",
     "filter": {
@@ -2661,6 +2669,8 @@
     },
     "cloudFolders": {
       "regionLabel": "Cloud-Ordner",
+      "uploadsLost": "Die Sitzung wurde beendet, bevor diese Dateien hochgeladen waren:",
+      "moreFiles": "{{folder}}: {{count}} weitere Datei(en)",
       "title": "Einige Cloud-Ordner dieser Sitzung sind nicht verfügbar",
       "notAttached": "Ein Cloud-Ordner wurde nicht verbunden",
       "kind": {

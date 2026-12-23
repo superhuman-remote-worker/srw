@@ -272,6 +272,23 @@ describe('CloudFoldersNoticeComponent', () => {
     expect(root.querySelector('li')).toBeNull();
   });
 
+  it('names the files that were not uploaded when the session ended', async () => {
+    const root = await render({
+      problems: [],
+      lostUploads: [
+        { folder: 'docs', count: 3, files: ['a.txt', 'sub/b.txt'] },
+        { folder: 'home', count: null, files: [] },
+      ],
+    });
+    const text = root.textContent ?? '';
+    expect(text).toContain(en.chat.cloudFolders.uploadsLost);
+    expect(text).toContain('docs/a.txt');
+    expect(text).toContain('docs/sub/b.txt');
+    expect(text).toContain('docs: 1 more file(s)');
+    expect(text).toContain('an unknown number of files in home');
+    expect(root.querySelector('.cfn')?.classList.contains('cfn--ok')).toBe(false);
+  });
+
   it('says when the agent is too old to manage the folders', async () => {
     const root = await render({ problems: [], agentOutdated: true });
     expect(text(root)).toContain('older than its workspace');

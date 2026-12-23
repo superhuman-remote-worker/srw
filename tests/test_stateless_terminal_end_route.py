@@ -12,6 +12,7 @@ import pytest
 from fastapi import HTTPException
 
 import orchestrator.main as main
+from orchestrator.application import controls as controls_composition
 from orchestrator.database.postgres import SessionMemoryEffectsPending
 from orchestrator.services.container_provisioner import WorkspaceCleanupOutcome
 from orchestrator.security import access as access_module
@@ -393,6 +394,7 @@ async def test_permanent_end_retry_accepts_exact_process_zero_authority() -> Non
         force=True,
         permanent=True,
         ahead_of_permanent_delete=False,
+        abandon_uploads=True,
     )
 
 
@@ -412,6 +414,46 @@ def test_process_zero_without_pending_retirement_stays_fail_closed() -> None:
 async def test_process_zero_retry_retires_exact_live_residents_and_shell(
     monkeypatch,
 ) -> None:
+    await _process_zero_retry(monkeypatch)
+
+
+_NOT_UPLOADED = [{"folder": "docs", "count": 1, "files": ["report.md"]}]
+
+
+@pytest.mark.asyncio
+async def test_end_says_which_files_are_not_uploaded_yet(monkeypatch) -> None:
+    from orchestrator.services.stateless_session_retirement import (
+        CloudUploadsUnfinished,
+    )
+
+    with pytest.raises(HTTPException) as refused:
+        await _process_zero_retry(
+            monkeypatch,
+            retire_residents=AsyncMock(
+                side_effect=CloudUploadsUnfinished(_NOT_UPLOADED)
+            ),
+        )
+    assert refused.value.status_code == 409
+    assert refused.value.detail["code"] == "cloud_uploads_pending"
+    assert refused.value.detail["folders"] == _NOT_UPLOADED
+
+
+@pytest.mark.asyncio
+async def test_a_forced_end_records_and_answers_the_files_it_gave_up(
+    monkeypatch,
+) -> None:
+    db, result = await _process_zero_retry(
+        monkeypatch, lost_uploads=_NOT_UPLOADED, abandon_uploads=True
+    )
+    assert result["lost_uploads"] == _NOT_UPLOADED
+    (call,) = db.merge_thread_cloud_metadata.await_args_list
+    record = call.args[1]["cloud_uploads_lost"]
+    assert record["folders"] == _NOT_UPLOADED and record["terminal_token"] == 8
+
+
+async def _process_zero_retry(
+    monkeypatch, *, retire_residents=None, lost_uploads=(), abandon_uploads=False
+):
     from orchestrator.services import stateless_session_retirement as retirement_service
     from orchestrator.services.cloud import RcloneMountSpec
 
@@ -437,6 +479,12 @@ async def test_process_zero_retry_retires_exact_live_residents_and_shell(
     unacknowledged_marker["residents_retired"] = False
     unacknowledged_marker.pop("residents_retired_by")
     unacknowledged["metadata"].pop("_stateless_resident_retirement_ack")
+
+    async def record_metadata(_thread_id, patch):
+        # The later reads of the row carry it.
+        for row in (resident_settled, settled):
+            row["metadata"].update(patch)
+        return True
 
     def closure(*, residents: bool, shell: bool) -> dict:
         return {
@@ -473,6 +521,7 @@ async def test_process_zero_retry_retires_exact_live_residents_and_shell(
         record_managed_repository_workspace_process_zero=AsyncMock(return_value=True),
         acknowledge_stateless_thread_resident_retirement=AsyncMock(return_value=True),
         acknowledge_stateless_thread_shell_retirement=AsyncMock(return_value=True),
+        merge_thread_cloud_metadata=AsyncMock(side_effect=record_metadata),
     )
     teardown_identity = container_provisioner_module.WorkspaceTeardownIdentity(
         pod_uid=RUNTIME,
@@ -497,8 +546,10 @@ async def test_process_zero_retry_retires_exact_live_residents_and_shell(
         runtime_incarnation=RUNTIME,
         host_key_fingerprint=FINGERPRINT,
     )
-    proof = SimpleNamespace(authority=authority, as_dict=lambda: {})
-    retire_residents = AsyncMock(return_value=proof)
+    proof = SimpleNamespace(
+        authority=authority, as_dict=lambda: {}, lost_uploads=tuple(lost_uploads)
+    )
+    retire_residents = retire_residents or AsyncMock(return_value=proof)
     retire_shell = AsyncMock(return_value=authority)
     verify_residents = AsyncMock(return_value=authority)
 
@@ -546,14 +597,19 @@ async def test_process_zero_retry_retires_exact_live_residents_and_shell(
             verify_residents,
         ),
     ):
-        result = await control_seams.reconcile_stateless_thread_retirement(
+        result = await thread_retirement_module.reconcile_stateless_thread_retirement(
             THREAD_ID,
             force=True,
             permanent=True,
+            abandon_uploads=abandon_uploads,
+            dependencies=controls_composition.thread_retirement_operations(
+                main.app.state.resources
+            ).dependencies,
         )
 
     assert result["state"] == "settled"
     retire_residents.assert_awaited_once()
+    assert retire_residents.await_args.kwargs["abandon_uploads"] is abandon_uploads
     terminal_cloud_mount = retire_residents.await_args.kwargs["cloud_mount_cfg"]
     assert terminal_cloud_mount is not None
     assert terminal_cloud_mount["driver"] == "rclone"
@@ -579,6 +635,7 @@ async def test_process_zero_retry_retires_exact_live_residents_and_shell(
         provisioner.release_workspace.await_args.kwargs["teardown_identity"]
         == teardown_identity
     )
+    return db, result
 
 
 @pytest.mark.asyncio

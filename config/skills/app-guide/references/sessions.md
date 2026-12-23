@@ -106,7 +106,8 @@ deployment authorization.
 - **Slash commands** appear when you start a message with `/`. The menu
   offers only commands available here. Use ↑ and ↓ to choose, Tab or a tap
   to insert, then Enter on desktop or the action button on a phone to run.
-  `/done` ends the session. `/undo` reverts the last turn's file changes in
+  `/done` ends the session. If files in a cloud folder are not uploaded yet,
+  it names them and asks before it ends without them. `/undo` reverts the last turn's file changes in
   a workspace with file history. `/rewind` opens the picker for an earlier
   conversation point. `/upgrade-workspace` requests a larger workspace.
   `/auto`, `/readonly` and `/autonomous` change the permission mode.

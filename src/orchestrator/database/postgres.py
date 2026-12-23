@@ -17558,6 +17558,7 @@ class PostgresDB:
             "cloud_outbox",
             "cloud_mount_delivered",
             "cloud_mount_names",
+            "cloud_uploads_lost",
         }
     )
 
@@ -17566,8 +17567,9 @@ class PostgresDB:
     ) -> bool:
         """Set top-level ``threads.metadata`` keys of a session's cloud
         folders (main cloud slices 3 and 6.1): ``cloud_mount_rule``,
-        ``cloud_outbox``, ``cloud_mount_delivered`` and
-        ``cloud_mount_names``, each replaced whole. Any other key is
+        ``cloud_outbox``, ``cloud_mount_delivered``, ``cloud_mount_names``
+        and ``cloud_uploads_lost`` (the files a forced End gave up), each
+        replaced whole. Any other key is
         refused.
 
         Returns True if the thread was updated, False if not found.

@@ -1497,6 +1497,7 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
         [folders]="chat.cloudFolders()"
         [protectedCloud]="chat.cloudFoldersProtected()"
         [agentOutdated]="chat.cloudFoldersAgentOutdated()"
+        [lostUploads]="chat.cloudUploadsLost()"
         (showReview)="showCloudReview()"
       />
 
@@ -5301,6 +5302,11 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
             }
             this.isDisconnecting.set(false);
             return;
+        }
+        const lost = this.chat.cloudUploadsLost();
+        if (lost.length) {
+            const files = this.chat.describeUploads(lost);
+            this.toast.warning(this.transloco.translate('sessions.uploads.lost', {files}), {duration: 0});
         }
         // Leaving destroys this component, so clearing the flag is normally
         // moot — but a guard can refuse the navigation, and then the header

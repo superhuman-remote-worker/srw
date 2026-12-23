@@ -40,6 +40,7 @@ function create(
   const chat = {
     threadId: signal(opts.connectedThreadId ?? null),
     endSession: vi.fn().mockResolvedValue('done'),
+    cloudUploadsLost: signal<unknown[]>([]),
     resumeSession: vi.fn().mockResolvedValue(undefined),
   };
   const sessions = {refresh: vi.fn().mockResolvedValue(undefined), removeLocal: vi.fn()};
@@ -143,6 +144,24 @@ describe('RailSessionMenuComponent', () => {
       component.target.set(thread());
       await component.end();
       expect(component.forceMessageKey()).toBe('sessions.confirmEndStatelessBusy');
+    });
+
+    it('names the files that are not uploaded, then the ones a forced End lost', async () => {
+      const {component, http, toast} = create();
+      const folders = [{folder: 'docs', count: 1, files: ['a.txt']}];
+      http.delete.mockReturnValueOnce(
+        throwError(() => ({status: 409, error: {detail: {code: 'cloud_uploads_pending', folders}}})),
+      );
+      component.target.set(thread());
+      await component.end();
+      expect(component.forceMessageKey()).toBe('sessions.confirmEndUploads');
+      expect(component.pendingForce()?.files).toBe('docs/a.txt');
+      expect(toast.danger).not.toHaveBeenCalled();
+
+      http.delete.mockReturnValueOnce(of({status: 'ended', lost_uploads: folders}));
+      await component.confirmForce();
+      expect(http.delete).toHaveBeenLastCalledWith(`${environment.apiUrl}/persistent/threads/t1?force=true`);
+      expect(toast.warning).toHaveBeenCalledWith('sessions.uploads.lost', {duration: 0});
     });
 
     it('reports the retirement fence as retryable, not as a failure', async () => {

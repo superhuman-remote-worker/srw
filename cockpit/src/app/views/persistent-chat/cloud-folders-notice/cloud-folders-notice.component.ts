@@ -1,8 +1,9 @@
-import { ChangeDetectionStrategy, Component, inject, input, output } from '@angular/core';
+import { ChangeDetectionStrategy, Component, computed, inject, input, output } from '@angular/core';
 import { RouterLink } from '@angular/router';
 import { TranslocoPipe } from '@jsverse/transloco';
 import { AppIconComponent } from '../../../ui/icon';
 import { CloudFolderBinding, CloudFolderProblem } from '../../../core/util/cloud-mount-status';
+import { CloudUploads } from '../../../core/util/cloud-uploads';
 import { accessLevelLabelKey } from '../../../core/models/platform-connector';
 import { ChatPreferencesService } from '../../../core/services/chat-preferences.service';
 
@@ -33,17 +34,17 @@ import { ChatPreferencesService } from '../../../core/services/chat-preferences.
   changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [TranslocoPipe, AppIconComponent, RouterLink],
   template: `
-    @if (folders().length || problems().length || agentOutdated()) {
+    @if (folders().length || problems().length || agentOutdated() || lostUploads().length) {
       <div
         class="cfn"
-        [class.cfn--ok]="!problems().length && !agentOutdated()"
+        [class.cfn--ok]="!warns()"
         [class.cfn--folded]="folded()"
         role="status"
         data-testid="cloud-folders-notice"
         [attr.aria-label]="'chat.cloudFolders.regionLabel' | transloco"
       >
         <app-icon size="sm" class="cfn__icon" aria-hidden="true">{{
-          problems().length || agentOutdated() ? 'cloud_off' : 'cloud_done'
+          warns() ? 'cloud_off' : 'cloud_done'
         }}</app-icon>
         <div class="cfn__body">
           <button
@@ -140,6 +141,26 @@ import { ChatPreferencesService } from '../../../core/services/chat-preferences.
           @if (agentOutdated() && !folded()) {
             <p class="cfn__meta">{{ 'chat.cloudFolders.agentOutdated' | transloco }}</p>
           }
+          @if (lostUploads().length) {
+            <!-- Folded too: the person must learn which files did not make it. -->
+            <p class="cfn__meta" data-testid="cloud-uploads-lost">
+              {{ 'chat.cloudFolders.uploadsLost' | transloco }}
+            </p>
+            <ul class="cfn__list">
+              @for (folder of lostUploads(); track $index) {
+                @for (file of folder.files; track $index) {
+                  <li class="cfn__name">{{ folder.folder }}/{{ file }}</li>
+                }
+                @if (folder.count === null) {
+                  <li>{{ 'sessions.uploads.unknownIn' | transloco: { folder: folder.folder } }}</li>
+                } @else if (folder.count > folder.files.length) {
+                  <li>
+                    {{ 'chat.cloudFolders.moreFiles' | transloco: { folder: folder.folder, count: folder.count - folder.files.length } }}
+                  </li>
+                }
+              }
+            </ul>
+          }
         </div>
       </div>
     }
@@ -154,6 +175,11 @@ export class CloudFoldersNoticeComponent {
   /** A protected session runs without its cloud (decision 42). */
   protectedCloud = input<boolean>(false);
   agentOutdated = input<boolean>(false);
+  /** Files a forced End went on without. */
+  lostUploads = input<CloudUploads[]>([]);
+  readonly warns = computed(
+    () => !!this.problems().length || this.agentOutdated() || !!this.lostUploads().length,
+  );
   /** The protected folder's link to its review: the host points at the
    *  review banner, the one place the review opens from. */
   showReview = output<void>();

@@ -95,6 +95,13 @@ import {
   cloudFolderStateFromStatus,
 } from '../util/cloud-mount-status';
 import {
+  type CloudUploads,
+  cloudUploadsFrom,
+  cloudUploadsLost,
+  cloudUploadsPending,
+  listCloudUploads,
+} from '../util/cloud-uploads';
+import {
   advanceUpgradeProgress,
   resumeUpgradeProgress,
   startUpgradeProgress,
@@ -1562,6 +1569,8 @@ export class PersistentChatService {
   readonly cloudFoldersAgentOutdated = signal(false);
   /** A protected session runs without its cloud (decision 42). */
   readonly cloudFoldersProtected = signal(false);
+  /** Files a forced End went on without: they were not uploaded. */
+  readonly cloudUploadsLost = signal<CloudUploads[]>([]);
   readonly cloudChangesCount = signal(0);
   readonly protectedMountName = signal<string | null>(null);
   /** ISO timestamp the current staged diff was captured at (the summary's
@@ -2898,6 +2907,7 @@ export class PersistentChatService {
         this.cloudFolders.set([]);
         this.cloudFoldersAgentOutdated.set(false);
         this.cloudFoldersProtected.set(false);
+        this.cloudUploadsLost.set([]);
         this.cloudChangesCount.set(0);
         this.protectedMountName.set(null);
         this.cloudStagedAt.set(null);
@@ -3600,6 +3610,9 @@ export class PersistentChatService {
         this.cloudFolders.set(folders.folders);
         this.cloudFoldersAgentOutdated.set(folders.agentOutdated);
         this.cloudFoldersProtected.set(folders.protected);
+        this.cloudUploadsLost.set(
+          thread.status === 'ended' ? cloudUploadsLost(thread.metadata) : [],
+        );
         if (this._protectedCloud()) {
           void this.refreshCloudDiffCount();
           void this.resolveProtectedFolderLink();
@@ -6013,6 +6026,7 @@ export class PersistentChatService {
       this.cloudFolders.set([]);
       this.cloudFoldersAgentOutdated.set(false);
       this.cloudFoldersProtected.set(false);
+      this.cloudUploadsLost.set([]);
       this.cloudChangesCount.set(0);
       this.protectedMountName.set(null);
       this.cloudStagedAt.set(null);
@@ -6153,6 +6167,10 @@ export class PersistentChatService {
    * the server, or End may have committed while its response was lost. Keep
    * all planes intact until SSE/REST authoritatively observes terminal state.
    *
+   * `409 cloud_uploads_pending` (files in a cloud folder are not uploaded
+   * yet) asks too, naming them; what a forced End went on without is in
+   * `cloudUploadsLost`.
+   *
    * A stateless End has two typed refusals of its own (see
    * `EndSessionOutcome`): `409 stateless_end_busy` asks before forcing, like
    * `turn_in_flight`, and a string-detail 503 is reported as retryable after
@@ -6167,6 +6185,11 @@ export class PersistentChatService {
     } finally {
       if (this.endRequest === request) this.endRequest = null;
     }
+  }
+
+  /** Files as a dialog names them: "docs/a.txt, docs/b.txt and 3 more". */
+  describeUploads(folders: CloudUploads[]): string {
+    return listCloudUploads(folders, (key, params) => this.transloco.translate(key, params));
   }
 
   private async _endSession(force: boolean): Promise<EndSessionOutcome> {
@@ -6206,6 +6229,20 @@ export class PersistentChatService {
           confirm(this.transloco.translate('sessions.confirmEndStatelessBusy'));
         return proceed ? this.endSession(true) : 'kept';
       }
+      const waiting = cloudUploadsPending(err);
+      if (waiting && !force) {
+        // End has begun and stopped at files that are not uploaded yet.
+        // Their upload goes on, so End again later keeps them; ending
+        // anyway gives them up.
+        const proceed = confirm(
+          this.transloco.translate('sessions.confirmEndUploads', {
+            files: this.describeUploads(waiting),
+          }),
+        );
+        if (proceed) return this.endSession(true);
+        await this.loadThreadMeta(threadId, generation, { fresh: true });
+        return 'retryable';
+      }
       if (this.executionLane() === 'stateless' && this._isRetryableEndFence(err)) {
         // The End may have begun durably (the row then projects a pending
         // retirement → `ending`) or not at all; the row says which.
@@ -6219,7 +6256,12 @@ export class PersistentChatService {
     }
     if (!this._isCurrentConnect(threadId, generation)) return 'done';
     this.intentionalClose = false;
-    const body = outcome as { status?: unknown; retirement_disposition?: unknown } | null;
+    const body = outcome as {
+      status?: unknown;
+      retirement_disposition?: unknown;
+      lost_uploads?: unknown;
+    } | null;
+    this.cloudUploadsLost.set(cloudUploadsFrom(body?.lost_uploads));
     // The owner endpoint is asynchronous for a live pinned runtime: `ending`
     // proves admission is closed, not that cleanup/staging settled. Never
     // manufacture endedAt/Resume from that acknowledgement. A terminal SSE

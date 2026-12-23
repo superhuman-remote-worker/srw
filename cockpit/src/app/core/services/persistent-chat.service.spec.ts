@@ -9809,6 +9809,63 @@ describe('PersistentChatService — stateless End (busy, retryable, pending retr
     }
   });
 
+  const uploads = [{ folder: 'docs', count: 1, files: ['a.txt'] }];
+  const uploadsPending = () =>
+    throwError(() => ({
+      status: 409,
+      error: { detail: { code: 'cloud_uploads_pending', folders: uploads } },
+    }));
+
+  it('asks before giving up files that are not uploaded, and keeps their names', async () => {
+    const confirmSpy = vi.spyOn(globalThis, 'confirm').mockReturnValue(true);
+    try {
+      const ctx = createService();
+      ctx.mockHttp.get.mockImplementation(
+        sessionGetWithMeta(() => ({ execution_lane: 'stateless' })),
+      );
+      await ctx.service.connect('thread-uploads');
+      fireSseOpen(ctx.sseInstances[0]);
+      ctx.mockHttp.delete
+        .mockReturnValueOnce(uploadsPending())
+        .mockReturnValueOnce(of({ status: 'ended', lost_uploads: uploads }));
+
+      await expect(ctx.service.endSession()).resolves.toBe('done');
+
+      expect(confirmSpy).toHaveBeenCalledTimes(1);
+      expect(ctx.mockHttp.delete.mock.calls[1][0]).toContain('force=true');
+      expect(ctx.service.cloudUploadsLost()).toEqual(uploads);
+    } finally {
+      confirmSpy.mockRestore();
+    }
+  });
+
+  it('leaves the End to be retried when the person gives the uploads time', async () => {
+    const confirmSpy = vi.spyOn(globalThis, 'confirm').mockReturnValue(false);
+    try {
+      const ctx = createService();
+      let ended = false;
+      ctx.mockHttp.get.mockImplementation(
+        sessionGetWithMeta(() => ({
+          execution_lane: 'stateless',
+          ...(ended && { status: 'ended', metadata: { cloud_uploads_lost: { folders: uploads } } }),
+        })),
+      );
+      await ctx.service.connect('thread-uploads-wait');
+      fireSseOpen(ctx.sseInstances[0]);
+      ctx.mockHttp.delete.mockReturnValue(uploadsPending());
+      await expect(ctx.service.endSession()).resolves.toBe('retryable');
+      expect(ctx.mockHttp.delete).toHaveBeenCalledTimes(1);
+      expect(ctx.service.cloudUploadsLost()).toEqual([]);
+
+      // A session ended elsewhere shows them from the thread.
+      ended = true;
+      await ctx.service.endSession();
+      expect(ctx.service.cloudUploadsLost()).toEqual(uploads);
+    } finally {
+      confirmSpy.mockRestore();
+    }
+  });
+
   it('leaves a busy stateless session running, never retrying, when the user declines', async () => {
     const confirmSpy = vi.spyOn(globalThis, 'confirm').mockReturnValue(false);
     try {

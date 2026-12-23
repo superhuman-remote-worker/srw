@@ -683,7 +683,11 @@ describe('disconnectAndLeave', () => {
         const warning = vi.fn();
         const host = {
             isDisconnecting,
-            chat: {endSession: vi.fn(endSession)},
+            chat: {
+                endSession: vi.fn(endSession),
+                cloudUploadsLost: signal<unknown[]>([]),
+                describeUploads: () => 'docs/a.txt',
+            },
             router: {navigate},
             toast: {danger, warning},
             errors: {translate: (_e: unknown, fallback?: string) => fallback},
@@ -725,6 +729,14 @@ describe('disconnectAndLeave', () => {
         expect(done.danger).not.toHaveBeenCalled();
         expect(done.warning).not.toHaveBeenCalled();
 
+    });
+
+    it('names the files a forced End went on without', async () => {
+        const {host, warning, navigate} = makeHost(() => Promise.resolve('done'));
+        host.chat.cloudUploadsLost.set([{folder: 'docs', count: 1, files: ['a.txt']}]);
+        await PersistentChatComponent.prototype.disconnectAndLeave.call(host);
+        expect(warning).toHaveBeenCalledWith('sessions.uploads.lost', {duration: 0});
+        expect(navigate).toHaveBeenCalledWith(['/sessions']);
     });
 
     it.each([0, 409, 503, 500])('keeps failed End visible and retryable for HTTP %s', async (status) => {

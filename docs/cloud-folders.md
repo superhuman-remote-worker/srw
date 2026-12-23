@@ -40,6 +40,14 @@ starts. Attaching, detaching or a new level on a live Session take effect at
 its next start; switching a live Session to or from protected is refused
 (409 `protected_cloud_fixed`).
 
+When a Session ends, its workspace first uploads what the agent wrote to its
+folders, one detached during the Session included. If files are still not
+uploaded after that wait, End and Delete answer 409 `cloud_uploads_pending`
+with their names, and the workspace keeps uploading: end the Session again a
+moment later. To end it without them, confirm, or send `force=true` over the
+API. The answer's `lost_uploads` and the ended Session's **Cloud folders**
+list then name each file that was not uploaded.
+
 ## Access levels
 
 | Level | Of | What it lets through | What enforces it |

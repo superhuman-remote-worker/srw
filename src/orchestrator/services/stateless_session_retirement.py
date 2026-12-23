@@ -44,6 +44,14 @@ class ShellRetirementUnavailable(RuntimeError):
     """The exact authoritative workspace cannot acknowledge retirement."""
 
 
+class CloudUploadsUnfinished(ShellRetirementUnavailable):
+    """Files written to a cloud folder are not uploaded yet, by folder."""
+
+    def __init__(self, folders: list[dict[str, Any]]) -> None:
+        super().__init__("cloud folder uploads are not finished")
+        self.folders = folders
+
+
 @dataclass(frozen=True, slots=True)
 class ShellRetirementAuthority:
     """Exact endpoint and incarnation authorized for terminal retirement."""
@@ -68,6 +76,9 @@ class ResidentRetirementProof:
     rclone_processes: int = 0
     overlay_mounts: int = 0
     overlay_processes: int = 0
+    #: Files that were not uploaded when the folders were stopped, by folder
+    #: (``pending_uploads.folder_uploads``). No part of the zero proof.
+    lost_uploads: tuple[dict[str, Any], ...] = ()
 
     def as_dict(self) -> dict[str, int]:
         return {
@@ -401,10 +412,18 @@ async def retire_stateless_workspace_residents(
     *,
     terminal_token: int,
     cloud_mount_cfg: dict[str, Any] | None,
+    abandon_uploads: bool = False,
 ) -> ResidentRetirementProof:
-    """Drain every workspace-resident writer while the remote record is active T."""
+    """Drain every workspace-resident writer while the remote record is active T.
+
+    Files not uploaded in time raise :class:`CloudUploadsUnfinished`. With
+    ``abandon_uploads`` the folders stop anyway and the proof names the files.
+    """
 
     from shared.runtime.services.cloud_mount import RcloneMountManager
+    from shared.runtime.services.cloud_mount.pending_uploads import (
+        CloudUploadsWaiting,
+    )
     from shared.runtime.services.cloud_mount.sidecar import SidecarMountWatcher
     from shared.runtime.services.cloud_overlay import OverlayMountManager
 
@@ -413,6 +432,7 @@ async def retire_stateless_workspace_residents(
     )
     backend = _build_terminal_backend(authority)
     counters: dict[str, int] = {}
+    lost_uploads: list[dict[str, Any]] = []
     try:
         await asyncio.to_thread(
             backend.exec_terminal_claim_resource,
@@ -451,7 +471,12 @@ async def retire_stateless_workspace_residents(
                 workspace_root="/home/agent-host/workspace",
                 terminal=True,
             )
-            counters.update(await watcher.retire_existing(drain=True))
+            counters.update(
+                await watcher.retire_existing(
+                    drain=True, abandon_uploads=abandon_uploads
+                )
+            )
+            lost_uploads += watcher.lost_uploads
             cleared = await asyncio.to_thread(
                 backend.exec_terminal_claim_resource,
                 _sidecar_stale_rclone_cleanup_command(authority.thread_id),
@@ -476,7 +501,12 @@ async def retire_stateless_workspace_residents(
                 workspace_backend=backend,
                 workspace_root="/home/agent-host/workspace",
             )
-            counters.update(await mount_manager.retire_existing(drain=True))
+            counters.update(
+                await mount_manager.retire_existing(
+                    drain=True, abandon_uploads=abandon_uploads
+                )
+            )
+            lost_uploads += mount_manager.lost_uploads
         await asyncio.to_thread(
             backend.exec_terminal_claim_resource,
             _resident_zero_command(authority.thread_id)
@@ -486,6 +516,9 @@ async def retire_stateless_workspace_residents(
             operation="terminal resident zero proof",
         )
     except Exception as exc:
+        waiting = exc if isinstance(exc, CloudUploadsWaiting) else exc.__cause__
+        if isinstance(waiting, CloudUploadsWaiting):
+            raise CloudUploadsUnfinished(waiting.folders) from exc
         raise ShellRetirementUnavailable(
             "workspace resident cleanup was not acknowledged"
         ) from exc
@@ -494,7 +527,9 @@ async def retire_stateless_workspace_residents(
             await asyncio.to_thread(backend.retire)
         except Exception:
             pass
-    return ResidentRetirementProof(authority=authority, **counters)
+    return ResidentRetirementProof(
+        authority=authority, lost_uploads=tuple(lost_uploads), **counters
+    )
 
 
 async def verify_stateless_workspace_residents_retired(
@@ -586,6 +621,7 @@ async def retire_stateless_session_shell(
 
 
 __all__ = [
+    "CloudUploadsUnfinished",
     "RESIDENT_RETIREMENT_ACK_KEY",
     "SHELL_RETIREMENT_ACK_KEY",
     "ResidentRetirementProof",
