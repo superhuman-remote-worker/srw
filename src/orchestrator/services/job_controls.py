@@ -329,8 +329,7 @@ class JobControlOperations:
         host-key pin, pod and VM identities — from exactly that audience.
         """
 
-        context = job.get("context") or {}
-        vm_context = context.get("vm") if isinstance(context, dict) else None
+        vm_context = self.dependencies.get_vm_context(job)
         if not vm_context:
             raise HTTPException(
                 status_code=404,

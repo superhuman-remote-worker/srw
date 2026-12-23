@@ -20,6 +20,7 @@ from orchestrator.services.job_controls import (
     JobControlDependencies,
     JobControlOperations,
 )
+from orchestrator.services.job_workspace_runtime import get_vm_context
 from orchestrator.schemas import job_controls as job_controls_module
 
 
@@ -1237,8 +1238,9 @@ _VM_COORDINATES = (
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("encode", [dict, json.dumps], ids=["mapping", "jsonb_text"])
 async def test_vm_status_returns_the_job_apis_coordinate_free_view(
-    tmp_path: Path,
+    tmp_path: Path, encode
 ) -> None:
     """``GET /api/vms/{job_id}`` is gated by ``require_job_access`` — any
     project member — and the job API deliberately strips ``context.vm`` from
@@ -1248,7 +1250,13 @@ async def test_vm_status_returns_the_job_apis_coordinate_free_view(
     provisioner = operations.dependencies.vm_provisioner
     provisioner.lifecycle_available = True
     provisioner.query_status = AsyncMock(return_value=dict(_LIVE_STATUS))
-    job = {"id": JOB_ID, "status": "processing", "context": {"vm": _VM_CONTEXT}}
+    operations.dependencies.get_vm_context.side_effect = get_vm_context
+    # The app pool has no jsonb codec: a job row carries its context as text.
+    job = {
+        "id": JOB_ID,
+        "status": "processing",
+        "context": encode({"vm": _VM_CONTEXT}),
+    }
 
     result = await operations.get_vm_status(JOB_ID, job, live=True)
 
@@ -1274,6 +1282,7 @@ async def test_vm_status_carries_the_job_apis_attention_message(
     tmp_path: Path,
 ) -> None:
     operations = _operations(tmp_path)
+    operations.dependencies.get_vm_context.side_effect = get_vm_context
     vm = {**_VM_CONTEXT, "status": "retiring_process_zero"}
 
     result = await operations.get_vm_status(
