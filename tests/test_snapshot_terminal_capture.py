@@ -2635,3 +2635,59 @@ async def test_an_archive_opened_under_a_cancellation_is_closed_again(
             await task
 
     assert len(opened) == 1 and opened[0].closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("factor", "at_least", "at_most"), ((1.0, 120, 120), (12.0, 3500, 3600))
+)
+async def test_the_check_of_the_archive_has_what_is_left_of_the_attempt(
+    monkeypatch, factor, at_least, at_most
+) -> None:
+    """An archive that took half an hour to read is not checked in two minutes;
+    a short limit leaves the check the two minutes it always had."""
+    service = SnapshotService()
+    service._available = True
+    service._db = _SnapshotRecord()
+    service.upload_snapshot = AsyncMock(return_value=True)
+    capture = _capture_process(stdout=[b"complete-archive", b""], returncode=0)
+    verify = _capture_process(stdout=[], returncode=0)
+    scan, fingerprint = _host_key_scan_process()
+    monkeypatch.setenv(
+        "STATELESS_TERMINAL_SNAPSHOT_TIMEOUT_S", "60" if factor == 1.0 else "300"
+    )
+    raised = contextvars.copy_context()
+    raised.run(SNAPSHOT_LIMIT_FACTOR.set, factor)
+    limits = []
+    wait_for = asyncio.wait_for
+
+    async def recording(awaitable, timeout):
+        limits.append(timeout)
+        return await wait_for(awaitable, timeout)
+
+    with (
+        patch.object(
+            SnapshotService, "_collect_environment_info", AsyncMock(return_value={})
+        ),
+        patch(
+            "orchestrator.services.snapshot_service.asyncio.create_subprocess_exec",
+            new=AsyncMock(side_effect=[scan, capture, verify]),
+        ),
+        patch("orchestrator.services.snapshot_service.asyncio.wait_for", recording),
+    ):
+        attempt = asyncio.get_running_loop().create_task(
+            service.capture_vm_snapshot(
+                job_id="terminal-thread",
+                ssh_host="10.0.0.5",
+                ssh_port=30022,
+                source_type="pod",
+                entity_type="threads",
+                expected_host_key_fingerprint=fingerprint,
+                strict_terminal=True,
+            ),
+            context=raised,
+        )
+        assert await attempt is True
+
+    # The check is the last thing that is waited for with a limit.
+    assert at_least <= limits[-1] <= at_most

@@ -351,8 +351,9 @@ def idle_release_stop_reason(thread: Mapping[str, Any] | None) -> str:
 
 class SessionFilesLost(HTTPException):
     """End's refusal once the Pod of a Session without a volume is gone, or has
-    stopped, and there is no snapshot of its home folder. No later End finds
-    the files either; only a Delete gets past it."""
+    stopped, and no snapshot of its home folder is recorded or, before the
+    clean-up, in the store. No later End finds the files either; only a Delete
+    gets past it."""
 
     def __init__(self) -> None:
         super().__init__(
@@ -1595,6 +1596,100 @@ async def reconcile_stateless_thread_retirement(
             detail="Stateless snapshot proof is malformed",
         )
     snapshot_already_captured = raw_snapshot_proof is True
+
+    def _terminal_snapshot_generation() -> str:
+        """The name under which this End stores its snapshot, and finds it."""
+        ended_at = current.get("ended_at")
+        runtime = str(runtime_incarnation)
+        fingerprint = str(marker.get("host_key_fingerprint") or "")
+        workspace_generation = release_authority.get("workspace_generation")
+        namespace = workspace.get("namespace")
+        try:
+            thread_uuid = UUID(thread_id)
+            runtime_uuid = UUID(runtime)
+            generation_uuid = UUID(workspace_generation)
+        except (TypeError, ValueError, AttributeError) as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="Required snapshot identity is malformed",
+            ) from exc
+        if (
+            str(thread_uuid) != thread_id
+            or str(runtime_uuid) != runtime
+            or str(generation_uuid) != workspace_generation
+            or type(closure.get("terminal_token")) is not int
+            or terminal_token <= 0
+            or current.get("status") != "ended"
+            or not isinstance(ended_at, datetime)
+            or ended_at.tzinfo is None
+            or ended_at.utcoffset() is None
+            or not fingerprint.startswith("SHA256:")
+            or len(fingerprint) > 128
+            or any(char.isspace() for char in fingerprint)
+            or not isinstance(namespace, str)
+            or not namespace
+            or ":" in namespace
+            or backing_id != f"k8s-pod:{namespace}:{runtime}"
+        ):
+            raise HTTPException(
+                status_code=503,
+                detail="Required snapshot identity is malformed",
+            )
+        return str(
+            uuid5(
+                thread_uuid,
+                f"srw:session-end-terminal-snapshot:v1:{terminal_token}:{runtime}",
+            )
+        )
+
+    async def _snapshot_ack() -> bool:
+        return await postgres_db.mark_stateless_thread_snapshot_restore_required(
+            thread_id,
+            terminal_token=terminal_token,
+            expected_runtime_incarnation=str(runtime_incarnation),
+            expected_host_key_fingerprint=marker.get("host_key_fingerprint"),
+            expected_workspace_generation=release_authority.get("workspace_generation"),
+            expected_backing_id=backing_id,
+        )
+
+    async def _record_stored_snapshot() -> None:
+        """The Pod can give no snapshot any more. An End that was cut off may
+        have stored one: record it. Only a store that has none proves a loss."""
+        if workspace.get("_runtime_incarnation") != runtime_incarnation:
+            # The clean-up has settled this Pod: nothing can be recorded.
+            raise SessionFilesLost()
+        generation = _terminal_snapshot_generation()
+        try:
+            stored, answer = await asyncio.wait_for(
+                dependencies.snapshot_service.reconcile_terminal_snapshot_generation(
+                    thread_id,
+                    terminal_generation=generation,
+                    entity_type="threads",
+                    expected_runtime_incarnation=str(runtime_incarnation),
+                    expected_host_key_fingerprint=marker.get("host_key_fingerprint"),
+                ),
+                timeout=snapshot_limit_seconds("STATELESS_TERMINAL_RELEASE_TIMEOUT_S"),
+            )
+        except asyncio.TimeoutError:
+            stored, answer = False, "timed out"
+        if stored is not True:
+            if answer == "missing":
+                raise SessionFilesLost()
+            logger.warning(
+                "The snapshot of thread %s could not be looked up in the store: %s",
+                thread_id,
+                answer,
+            )
+            raise HTTPException(
+                status_code=503,
+                detail="Required emptyDir snapshot could not be looked up in the store",
+            )
+        if not await _snapshot_ack():
+            raise HTTPException(
+                status_code=503,
+                detail="Stateless snapshot proof could not be recorded",
+            )
+
     if runtime_authority in {"replacement", "unknown"}:
         raise HTTPException(
             status_code=503,
@@ -1602,7 +1697,7 @@ async def reconcile_stateless_thread_retirement(
         )
     if runtime_authority == "exact_absent":
         if requires_snapshot and not snapshot_already_captured:
-            raise SessionFilesLost()
+            await _record_stored_snapshot()
         if permanent:
             cleanup_intent = (
                 await container_provisioner.prepare_workspace_cleanup_intent(
@@ -1648,10 +1743,9 @@ async def reconcile_stateless_thread_retirement(
         if runtime_authority == "exact_terminal":
             if requires_snapshot and not snapshot_already_captured:
                 # An emptyDir whose runtime is already terminal cannot be
-                # archived now. Do not clear retirement authority without a
-                # previously committed snapshot proof; the clean-up has the
-                # object.
-                raise SessionFilesLost()
+                # archived now. Do not clear retirement authority without the
+                # proof of a snapshot; without one the clean-up has the object.
+                await _record_stored_snapshot()
             # Persist disposition and exact captured resource identities before
             # any Kubernetes effect. Permanent End cannot reuse preserve-only
             # authority to reclaim PVC/Service state.
@@ -1715,49 +1809,8 @@ async def reconcile_stateless_thread_retirement(
             terminal_snapshot_generation = None
             terminal_snapshot_created_at = None
             if requires_snapshot and not snapshot_already_captured:
-                ended_at = current.get("ended_at")
-                workspace_generation = release_authority.get("workspace_generation")
-                namespace = workspace.get("namespace")
-                try:
-                    thread_uuid = UUID(thread_id)
-                    runtime_uuid = UUID(expected_runtime)
-                    generation_uuid = UUID(workspace_generation)
-                except (TypeError, ValueError, AttributeError) as exc:
-                    raise HTTPException(
-                        status_code=503,
-                        detail="Required snapshot identity is malformed",
-                    ) from exc
-                if (
-                    str(thread_uuid) != thread_id
-                    or str(runtime_uuid) != expected_runtime
-                    or str(generation_uuid) != workspace_generation
-                    or type(closure.get("terminal_token")) is not int
-                    or terminal_token <= 0
-                    or current.get("status") != "ended"
-                    or not isinstance(ended_at, datetime)
-                    or ended_at.tzinfo is None
-                    or ended_at.utcoffset() is None
-                    or not expected_fingerprint
-                    or not expected_fingerprint.startswith("SHA256:")
-                    or len(expected_fingerprint) > 128
-                    or any(char.isspace() for char in expected_fingerprint)
-                    or not isinstance(namespace, str)
-                    or not namespace
-                    or ":" in namespace
-                    or backing_id != f"k8s-pod:{namespace}:{expected_runtime}"
-                ):
-                    raise HTTPException(
-                        status_code=503,
-                        detail="Required snapshot identity is malformed",
-                    )
-                terminal_snapshot_generation = str(
-                    uuid5(
-                        thread_uuid,
-                        "srw:session-end-terminal-snapshot:v1:"
-                        f"{terminal_token}:{expected_runtime}",
-                    )
-                )
-                terminal_snapshot_created_at = ended_at.isoformat()
+                terminal_snapshot_generation = _terminal_snapshot_generation()
+                terminal_snapshot_created_at = current["ended_at"].isoformat()
 
             # Capture the exact physical identity before the archive. For a
             # required emptyDir snapshot, release_workspace claims the cleanup
@@ -1803,18 +1856,6 @@ async def reconcile_stateless_thread_retirement(
                         status_code=503,
                         detail="Live workspace cleanup authority is incomplete",
                     )
-
-            async def _snapshot_ack() -> bool:
-                return (
-                    await postgres_db.mark_stateless_thread_snapshot_restore_required(
-                        thread_id,
-                        terminal_token=terminal_token,
-                        expected_runtime_incarnation=expected_runtime,
-                        expected_host_key_fingerprint=expected_fingerprint,
-                        expected_workspace_generation=workspace_generation,
-                        expected_backing_id=backing_id,
-                    )
-                )
 
             try:
                 released = await asyncio.wait_for(

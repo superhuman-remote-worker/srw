@@ -5,7 +5,8 @@ The Pod of such an End is kept for its snapshot
 then on its home folder is gone, and keeping it saves nothing. The background
 End takes up every End that has begun to stop the Session's processes and did
 not finish, gives a large home folder more time on each attempt, and says once
-which Sessions have lost their files.
+which Sessions have lost their files. An archive that End has already read
+counts, whatever became of the Pod since.
 
 Only the SSH-bearing stages, the snapshot store and the cluster objects are
 fakes; the End protocol, the clean-up and the detector run their production
@@ -67,6 +68,15 @@ async def refused_as_lost(database, case, actor):
     with pytest.raises(sessions.HTTPException) as refused:
         await initial.resume_case(database, case, actor)
     assert (refused.value.status_code, refused.value.detail) == (503, hold.NO_SNAPSHOT)
+
+
+def no_snapshot_recorded(case):
+    return (
+        f"The workspace of thread {case.thread_id} is gone and no snapshot of its "
+        "home folder is recorded. An archive that was stored and not recorded may "
+        f"be in the snapshot store under threads/{case.thread_id}/history/; "
+        "deleting the Session removes it"
+    )
 
 
 def warnings(caplog):
@@ -264,12 +274,198 @@ async def test_many_held_ends_do_not_hide_the_one_whose_pod_has_stopped(monkeypa
     assert call.kwargs["respect_job_end_hold"] is True
 
 
+# --- An archive that End has read counts -------------------------------------
+
+
+def the_pod_stops_while_the_archive_is_checked(case):
+    """The home folder is read; End verifies or uploads the archive when its
+    Pod is evicted and the clean-up comes by."""
+    seen = []
+
+    async def capture(*args, **kwargs):
+        pod_stops(case)
+        seen.append(await hold.clean_up(case))
+        return True
+
+    case.snapshots.capture_vm_snapshot = AsyncMock(side_effect=capture)
+    return seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("who", ("person", "background"))
+async def test_a_pod_that_stops_after_its_home_folder_was_read(
+    database, actor, monkeypatch, caplog, who
+):
+    if who == "person":
+        case = await sessions.idle_session(database, actor, monkeypatch)
+        seen = the_pod_stops_while_the_archive_is_checked(case)
+        assert await end_resume.end(case, database) == {"status": "ended"}
+    else:
+        case = await hold.end_without_a_snapshot(database, actor, monkeypatch)
+        seen = the_pod_stops_while_the_archive_is_checked(case)
+        with caplog.at_level(logging.WARNING, logger=detector.__name__):
+            await hold.run_the_detector(database, case, monkeypatch, sweeps=3, pause=1)
+        assert warnings(caplog) == []
+
+    assert [counts["settled"] for counts in seen] == [0]
+    await hold.assert_ended_with_its_snapshot(database, case)
+    await restored(database, case, actor)
+
+
+async def restored(database, case, actor):
+    """Resume gives the Session its files back."""
+    assert await initial.resume_case(database, case, actor)
+    passes = await end_resume.ensure_passes(case, database)
+    assert passes[-1].outcome == end_resume.EnsureOutcome.READY
+    case.suspension._extract_snapshot.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_the_cleanup_waits_when_it_cannot_ask_whether_an_end_works(
+    database, actor, monkeypatch
+):
+    case = await hold.end_without_a_snapshot(database, actor, monkeypatch)
+    pod_stops(case)
+
+    def unreachable(*args, **kwargs):
+        raise ConnectionError("no connection for the lock")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            type(database), "stateless_session_workspace_ensure_lock", unreachable
+        )
+        assert (await hold.clean_up(case))["settled"] == 0
+    assert "pod" in case.cluster.objects
+
+    assert await hold.clean_up(case) == hold.DONE
+
+
+async def end_that_did_not_record_its_snapshot(database, actor, monkeypatch, how):
+    """The archive is in the store; the orchestrator stopped before it was
+    recorded, and the Pod did too. The clean-up was not there yet."""
+    case = await sessions.idle_session(database, actor, monkeypatch)
+    hold.with_the_store_of_its_pod(case)
+
+    async def died(*args, **kwargs):
+        raise asyncio.CancelledError()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            type(database), "mark_stateless_thread_snapshot_restore_required", died
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await end_resume.end(case, database)
+    if how == "stopped":
+        pod_stops(case)
+    else:
+        releases.pod_died(case, "absent")
+    return case
+
+
+def the_store_answers(case, *answer):
+    lookup = AsyncMock(return_value=answer)
+    case.snapshots.reconcile_terminal_snapshot_generation = lookup
+    return lookup
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("who", ("person", "background"))
+async def test_an_archive_in_the_store_is_recorded_after_the_pod_stopped(
+    database, actor, monkeypatch, caplog, who
+):
+    case = await end_that_did_not_record_its_snapshot(
+        database, actor, monkeypatch, "stopped"
+    )
+    lookup = the_store_answers(case, True, "available")
+
+    if who == "person":
+        assert await end_resume.end(case, database) == {"status": "ended"}
+    else:
+        with caplog.at_level(logging.WARNING, logger=detector.__name__):
+            await hold.run_the_detector(database, case, monkeypatch, sweeps=3, pause=1)
+        assert warnings(caplog) == []
+
+    # It asked for exactly what the first End stored.
+    (stored,) = case.snapshots.capture_vm_snapshot.await_args_list
+    (asked,) = lookup.await_args_list
+    assert asked.args == (case.thread_id,)
+    assert asked.kwargs == {
+        "terminal_generation": stored.kwargs["terminal_generation"],
+        "entity_type": "threads",
+        "expected_runtime_incarnation": case.pod_uid,
+        "expected_host_key_fingerprint": stored.kwargs["expected_host_key_fingerprint"],
+    }
+    await hold.assert_ended_with_its_snapshot(database, case)
+    await restored(database, case, actor)
+
+
+@pytest.mark.asyncio
+async def test_an_archive_in_the_store_is_recorded_after_the_pod_vanished(
+    database, actor, monkeypatch
+):
+    case = await end_that_did_not_record_its_snapshot(
+        database, actor, monkeypatch, "absent"
+    )
+    the_store_answers(case, True, "available")
+
+    assert await end_resume.end(case, database) == {"status": "ended"}
+
+    await hold.assert_ended_with_its_snapshot(database, case)
+    await restored(database, case, actor)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ("stopped", "absent"))
+@pytest.mark.parametrize(
+    "answer",
+    ("probe error: no route to host", "partial", "partial: sha256 mismatch"),
+)
+async def test_a_store_that_cannot_say_it_is_no_proof_of_a_loss(
+    database, actor, monkeypatch, caplog, how, answer
+):
+    case = await end_that_did_not_record_its_snapshot(database, actor, monkeypatch, how)
+    the_store_answers(case, False, answer)
+
+    assert await sessions.end_refused(database, case) == hold.NOT_LOOKED_UP
+    with caplog.at_level(logging.WARNING, logger=detector.__name__):
+        await hold.run_the_detector(database, case, monkeypatch, sweeps=3, pause=1)
+
+    assert warnings(caplog) == [
+        f"The End of thread {case.thread_id} still has no snapshot of its home "
+        "folder; its workspace, if it still runs, is kept until it has one or the "
+        "Session is deleted. Next attempt in 300s"
+    ]
+    assert detector._stateless_ends_without_files == set()
+    if how == "stopped":
+        # The store answers again before the clean-up came by.
+        the_store_answers(case, True, "available")
+        assert await end_resume.end(case, database) == {"status": "ended"}
+        await hold.assert_ended_with_its_snapshot(database, case)
+
+
+@pytest.mark.asyncio
+async def test_a_look_into_the_store_has_the_limit_of_an_end(
+    database, actor, monkeypatch
+):
+    case = await end_that_did_not_record_its_snapshot(
+        database, actor, monkeypatch, "stopped"
+    )
+
+    async def hangs(*args, **kwargs):
+        await asyncio.sleep(60)
+
+    case.snapshots.reconcile_terminal_snapshot_generation = hangs
+    monkeypatch.setenv("STATELESS_TERMINAL_RELEASE_TIMEOUT_S", "0.2")
+
+    assert await sessions.end_refused(database, case) == hold.NOT_LOOKED_UP
+
+
 # --- What is said about a Session whose files are gone -----------------------
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("how", ("cleaned_up", "stopped", "vanished"))
-async def test_a_session_that_lost_its_files_is_named_once(
+async def test_a_session_without_a_snapshot_is_named_once(
     database, actor, monkeypatch, caplog, how
 ):
     case = await hold.end_without_a_snapshot(database, actor, monkeypatch)
@@ -286,11 +482,7 @@ async def test_a_session_that_lost_its_files_is_named_once(
             # The second detector is the same process after it lost its lease.
             await hold.run_the_detector(database, case, monkeypatch, sweeps=3, pause=1)
 
-    assert warnings(caplog) == [
-        f"The files of thread {case.thread_id} are lost: its workspace is gone, "
-        "and there is no snapshot of its home folder. The Session can only be "
-        "deleted"
-    ]
+    assert warnings(caplog) == [no_snapshot_recorded(case)]
     assert case.snapshots.capture_vm_snapshot.await_count == 0
     assert detector._offline_retirement_backoff == {}
 
@@ -400,8 +592,8 @@ async def test_an_end_whose_shell_does_not_stop_is_not_said_to_miss_a_snapshot(
         await hold.run_the_detector(database, case, monkeypatch, sweeps=3, pause=1)
 
     assert warnings(caplog) == [
-        f"The End of thread {case.thread_id} is not finished; its workspace is "
-        "kept until it is. Next attempt in 300s"
+        f"The End of thread {case.thread_id} is not finished; its workspace, if "
+        "it still runs, is kept until it is. Next attempt in 300s"
     ]
 
 

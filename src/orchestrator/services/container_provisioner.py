@@ -10084,7 +10084,9 @@ class ContainerProvisioner:
         Read under the mutation guard, so a clean-up that listed the intent
         before the End took its hold still leaves it. An answer that cannot be
         read leaves the intent for a later pass. A Session's hold ends with
-        its Pod: a stopped one has nothing left to save.
+        its Pod: a stopped one has nothing left to save. An End at work may
+        have read the home folder before that and still has to record the
+        archive, so its hold lasts as long as it does.
         """
 
         is_held = getattr(
@@ -10119,6 +10121,7 @@ class ContainerProvisioner:
             held is True
             and owner.kind == "session"
             and await self._workspace_pod_has_stopped(owner, runtime)
+            and await self._no_end_is_at_work(owner)
         ):
             logger.info(
                 "Workspace cleanup of session %s (runtime %s, generation %s) goes "
@@ -10153,6 +10156,25 @@ class ContainerProvisioner:
             owner.kind,
         )
         return True
+
+    async def _no_end_is_at_work(self, owner: WorkspaceOwner) -> bool:
+        """Whether nobody holds the Session's workspace lifecycle, as every
+        End does from its start to its finish. Never waits for it: the caller
+        holds the mutation guard, which that End takes last."""
+
+        try:
+            async with self._db.stateless_session_workspace_ensure_lock(
+                owner.id
+            ) as free:
+                return free is True
+        except Exception:
+            logger.warning(
+                "Workspace cleanup of session %s waits for a later pass: whether "
+                "its End is at work could not be read",
+                owner.id,
+                exc_info=True,
+            )
+            return False
 
     async def _reconcile_workspace_cleanup_intent_guarded(
         self,
