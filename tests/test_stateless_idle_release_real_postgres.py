@@ -195,11 +195,16 @@ def counting(monkeypatch, target, name):
     return calls
 
 
-async def idle_case(database, actor, monkeypatch, *, fail_first=False):
-    """A ready Session without a volume that has waited an hour, and its release."""
+async def idle_case(
+    database, actor, monkeypatch, *, fail_first=False, pvc_enabled: bool = False
+):
+    """A ready Session that has waited an hour, and its release. Its home is on
+    a volume claim (``pvc_enabled``) or in an emptyDir."""
     monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", "true")
     monkeypatch.delenv("CONTAINER_IDLE_RELEASE_WAIT_MINUTES", raising=False)
-    case = await idle_protocol.idle_session(database, actor, monkeypatch)
+    case = await idle_protocol.idle_session(
+        database, actor, monkeypatch, pvc_enabled=pvc_enabled
+    )
     # The fixture's models are not in this test's registry; the model check
     # is not what these tests are about.
     monkeypatch.setattr(
