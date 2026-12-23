@@ -1,7 +1,7 @@
 """The sleep contract for stateless Sessions, without and with a volume.
 
 The rules are in ``tests/sleep_contract.py``. :class:`SessionKind` drives a
-Session through the due list, the release service, the ensure, the message
+Session through the sweeper's step, the release service, the ensure, the message
 admission, the SSH gateway route, End and Delete, all production code against
 the real schema. The cluster, the snapshot store and the stages that speak SSH
 are the fakes of ``test_stateless_idle_release_real_postgres``; here they also
@@ -16,15 +16,13 @@ from uuid import uuid4
 
 import pytest_asyncio
 
+from orchestrator.services import session_attention
 from orchestrator.services import stateless_session_retirement as protocol
 from orchestrator.services.container_idle_release import ContainerIdleReleaseService
 from orchestrator.services.container_idle_settings import (
-    container_idle_release_enabled,
     container_idle_release_max_failures,
-    container_idle_wait_seconds,
 )
 from orchestrator.services.container_provisioner import ContainerProvisioner
-from orchestrator.services.session_attention import due_idle_release_sessions
 from orchestrator.services.session_provisioner import ensure_session_workspace
 from orchestrator.services.session_workspace_view import (
     projected_idle_release,
@@ -115,15 +113,22 @@ class SessionKind(SleepKind):
         self._actor = actor
         self._monkeypatch = monkeypatch
         self._cut = None
+        self._cut_reached = False
         self._killed = False
         self._sleep_is_broken = False
         self._wake_is_broken = False
-        self._wakes_asked_for = 0
         self._connection = None
+        self._begin_a_process()
         case.cluster.objects = ObjectsWithFiles(case.cluster.objects, self.storage)
         self._save_files_with_the_capture()
         self._stop_at_the_cuts()
         self._wire_the_wake()
+
+    def _begin_a_process(self):
+        """What one orchestrator has in memory."""
+        self._wakes_asked_for = 0
+        self._offers = session_attention.IdleReleaseOffers()
+        self._in_flight = session_attention._ReleasesInFlightWatch()
 
     # --- the fakes: files, cuts and failures ----------------------------------
 
@@ -215,6 +220,7 @@ class SessionKind(SleepKind):
             return
         _at, then = self._cut
         self._cut = None
+        self._cut_reached = True
         if then is None:
             raise Killed(at)
         await then()
@@ -352,24 +358,32 @@ class SessionKind(SleepKind):
         self._wakes_asked_for += len(scheduled)
 
     async def pass_(self):
-        async with self._database.acquire() as conn:
-            due = await due_idle_release_sessions(
-                conn,
-                wait_seconds=container_idle_wait_seconds(),
-                default_attention_minutes=60,
-                limit=3,
-                begin_new=container_idle_release_enabled(),
-            )
-        for thread_id, _pending in due:
+        chosen = []
+        await session_attention._submit_idle_stateless_sessions(
+            SimpleNamespace(
+                store=self._database,
+                idle_release_service=lambda: SimpleNamespace(
+                    submit_session=chosen.append
+                ),
+            ),
+            default_attention_minutes=session_attention.ATTENTION_SLEEP_MINUTES,
+            offers=self._offers,
+            in_flight=self._in_flight,
+        )
+        for thread_id in chosen:
             await self._run(self._case.service.release_session(thread_id))
 
     async def settle(self):
         # A release still open is finished first; then each wake that was asked
-        # for runs its ensure, at once, as on several orchestrators.
+        # for runs its ensure, at once, as on several orchestrators. The ensure
+        # is repeated for those wakes and for a queued turn, whose executor
+        # asks for the workspace; for nothing else.
         await self.pass_()
         asked, self._wakes_asked_for = self._wakes_asked_for, 0
         await asyncio.gather(*(self._run(self._ensure()) for _ in range(asked)))
-        await self._run(end_resume.ensure_passes(self._case, self._database))
+        turn = await idle.queue_state(self._database, self._case)
+        if asked or turn == "queued":
+            await self._run(end_resume.ensure_passes(self._case, self._database))
 
     async def _ensure(self):
         await ensure_session_workspace(
@@ -409,6 +423,10 @@ class SessionKind(SleepKind):
 
     def cut(self, at, then=None):
         self._cut = (at, then)
+        self._cut_reached = False
+
+    def cut_reached(self):
+        return self._cut_reached
 
     async def restart(self):
         case = self._case
@@ -442,6 +460,7 @@ class SessionKind(SleepKind):
             session_retirement=lambda: ThreadRetirementOperations(case.dependencies),
         )
         self._killed = False
+        self._begin_a_process()
         self._wire_the_wake()
 
     def switch(self, on):

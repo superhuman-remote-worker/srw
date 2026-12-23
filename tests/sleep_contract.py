@@ -35,8 +35,10 @@ import pytest
 State = Literal["awake", "going_to_sleep", "asleep", "waking", "needs_attention"]
 Cut = Literal["before_stop", "after_stop", "after_delete", "during_wake"]
 
-#: A file in the workspace, and a wait well past the wait setting (15 minutes).
+#: A file in the workspace, its text in an archive from long ago, and a wait
+#: well past the wait setting (15 minutes).
 FILE = "notes.txt"
+OLDER = "an older text"
 LONG = 60
 
 
@@ -112,7 +114,11 @@ class SleepKind(ABC):
 
     @abstractmethod
     async def settle(self) -> None:
-        """Background passes until nothing moves, the wake's included."""
+        """Background passes until nothing moves, the wake's included.
+
+        It runs only what the product itself would run: a wake that nobody
+        asked for, neither a person nor work that waits, does not start here.
+        """
 
     @abstractmethod
     async def state(self) -> State:
@@ -146,8 +152,15 @@ class SleepKind(ABC):
         """
 
     @abstractmethod
+    def cut_reached(self) -> bool:
+        """Whether the last :meth:`cut` interrupted something. The adapter
+        notes it where it interrupts; it does not conclude it from a state."""
+
+    @abstractmethod
     async def restart(self) -> None:
-        """New service objects, same database and cluster."""
+        """New service objects, same database and cluster. What the dead
+        orchestrator held has run out: its leases, claims and retry pauses.
+        A wake it had only scheduled is gone with it."""
 
     @abstractmethod
     def switch(self, on: bool) -> None:
@@ -167,7 +180,8 @@ class SleepKind(ABC):
 
     @abstractmethod
     def mend(self) -> None:
-        """What was broken works again."""
+        """What was broken works again, and what the failed tries left behind
+        has run out: their leases, claims and retry pauses."""
 
     @abstractmethod
     async def end(self) -> None:
@@ -211,6 +225,21 @@ async def _expect_work_starts(kind: SleepKind, expected: int, when: str) -> None
     assert found == expected, (
         f"{kind.label}: work began {found} times, not {expected}, {when}"
     )
+
+
+def _expect_the_cut(kind: SleepKind, where: str) -> None:
+    assert kind.cut_reached(), f"{kind.label} was not interrupted {where}"
+
+
+async def _write_over_an_older_one(kind: SleepKind, text: str) -> None:
+    """Write the file twice. A kind that keeps its volume then has the older
+    text in its archive, so that a rule sees which of the two it gets back."""
+    await kind.write(FILE, OLDER)
+    await kind.write(FILE, text)
+    if kind.keeps_volume:
+        assert (kind.storage.archive or {}).get(FILE) == OLDER, (
+            f"{kind.label}: no older archive to tell the files apart"
+        )
 
 
 async def _fall_asleep(kind: SleepKind) -> None:
@@ -303,7 +332,7 @@ class SleepContract:
     @pytest.mark.asyncio
     async def test_a_waiting_workspace_falls_asleep(self, kind):
         """Rules 1 and 3."""
-        await kind.write(FILE, "A")
+        await _write_over_an_older_one(kind, "A")
         volumes = set(kind.storage.volumes)
         await kind.start_waiting(minutes=14)
         await kind.pass_()
@@ -323,6 +352,7 @@ class SleepContract:
     @pytest.mark.asyncio
     async def test_unfinished_work_keeps_it_awake(self, kind):
         """Rule 4."""
+        assert kind.holds, f"{kind.label} names no unfinished work"
         await kind.start_waiting(minutes=LONG)
         for name in kind.holds:
             await kind.hold(name)
@@ -381,13 +411,14 @@ class SleepContract:
     @pytest.mark.asyncio
     async def test_a_reply_before_the_stop_wins(self, kind):
         """Rule 6."""
-        await kind.write(FILE, "A")
+        await _write_over_an_older_one(kind, "A")
         await kind.start_waiting(minutes=LONG)
         created = await kind.computes_created()
         kind.cut("before_stop", then=kind.reply)
 
         await kind.pass_()
 
+        _expect_the_cut(kind, "before the stop")
         await _expect(kind, "awake", "after a reply before the stop")
         await kind.settle()
         await _expect(kind, "awake", "after a reply before the stop, later")
@@ -398,11 +429,12 @@ class SleepContract:
     @pytest.mark.asyncio
     async def test_a_reply_after_the_stop_is_kept(self, kind):
         """Rule 6."""
-        await kind.write(FILE, "A")
+        await _write_over_an_older_one(kind, "A")
         await kind.start_waiting(minutes=LONG)
         kind.cut("after_stop", then=kind.reply)
 
         await kind.pass_()
+        _expect_the_cut(kind, "after the stop")
         await kind.settle()
 
         await _expect(kind, "awake", "after a reply during the sleep")
@@ -412,7 +444,7 @@ class SleepContract:
     @pytest.mark.asyncio
     async def test_opening_wakes_without_work(self, kind):
         """Rule 8."""
-        await kind.write(FILE, "A")
+        await _write_over_an_older_one(kind, "A")
         await _fall_asleep(kind)
 
         await kind.connect()
@@ -425,7 +457,7 @@ class SleepContract:
     @pytest.mark.asyncio
     async def test_a_reply_wakes_and_work_goes_on(self, kind):
         """Rule 8."""
-        await kind.write(FILE, "A")
+        await _write_over_an_older_one(kind, "A")
         await _fall_asleep(kind)
 
         await _wake_with(kind, "A")
@@ -446,19 +478,17 @@ class SleepContract:
     @pytest.mark.asyncio
     async def test_a_restart_during_sleep_loses_nothing(self, kind):
         """Rule 7."""
-        await kind.write(FILE, "A")
+        await _write_over_an_older_one(kind, "A")
         await kind.start_waiting(minutes=LONG)
         kind.cut("after_stop")
         await kind.pass_()
-        assert kind.storage.computes and await kind.state() != "awake", (
-            f"{kind.label} was not cut off after the stop"
-        )
+        _expect_the_cut(kind, "after the stop")
+        assert kind.storage.computes, f"{kind.label}: the stop took its compute"
         await kind.restart()
         kind.cut("after_delete")
         await kind.pass_()
-        assert not kind.storage.computes, (
-            f"{kind.label} was not cut off after the delete"
-        )
+        _expect_the_cut(kind, "after the delete")
+        assert not kind.storage.computes, f"{kind.label}: its compute is still there"
         await kind.restart()
 
         await kind.pass_()
@@ -469,14 +499,15 @@ class SleepContract:
     @pytest.mark.asyncio
     async def test_a_restart_during_wake_loses_nothing(self, kind):
         """Rule 7."""
-        await kind.write(FILE, "A")
+        await _write_over_an_older_one(kind, "A")
         await _fall_asleep(kind)
         created = await kind.computes_created()
         # Before the reply: a kind may start its wake with it.
         kind.cut("during_wake")
         await kind.reply()
         await kind.settle()
-        assert await kind.state() != "awake", f"{kind.label}: the wake was not cut off"
+        _expect_the_cut(kind, "during the wake")
+        assert await kind.state() != "awake", f"{kind.label} is awake without a compute"
         await _expect_created(kind, created + 1, "when the wake was cut off")
 
         await kind.restart()
@@ -489,7 +520,7 @@ class SleepContract:
     @pytest.mark.asyncio
     async def test_a_failed_sleep_is_visible_and_loses_nothing(self, kind, caplog):
         """Rule 10."""
-        await kind.write(FILE, "A")
+        await _write_over_an_older_one(kind, "A")
         await kind.start_waiting(minutes=LONG)
         kind.break_sleep()
 
@@ -510,7 +541,7 @@ class SleepContract:
     @pytest.mark.asyncio
     async def test_a_failed_wake_leaves_it_asleep(self, kind):
         """Rules 9 and 13."""
-        await kind.write(FILE, "A")
+        await _write_over_an_older_one(kind, "A")
         await _fall_asleep(kind)
         before = _snapshot(kind.storage)
         kind.break_wake()
@@ -532,7 +563,7 @@ class SleepContract:
         """Decision D6: stop and say so."""
         if not kind.keeps_volume:
             pytest.skip(f"{kind.label}: it has no volume to lose")
-        await kind.write(FILE, "A")
+        await _write_over_an_older_one(kind, "A")
         await _fall_asleep(kind)
         created = await kind.computes_created()
         kind.lose_volume()
@@ -550,11 +581,13 @@ class SleepContract:
         assert len(warnings) == 1, f"{kind.label} said {warnings}"
         with _not_refused(kind, "Delete without its volume"):
             await kind.delete()
+        left = await kind.left_behind()
+        assert left == set(), f"{kind.label} left {left} after Delete"
 
     @pytest.mark.asyncio
     async def test_end_while_asleep(self, kind):
         """The files stay for a resume or an administrator."""
-        await kind.write(FILE, "A")
+        await _write_over_an_older_one(kind, "A")
         await _fall_asleep(kind)
 
         with _not_refused(kind, "End while asleep"):
@@ -566,7 +599,7 @@ class SleepContract:
 
     @pytest.mark.asyncio
     async def test_delete_while_asleep(self, kind):
-        await kind.write(FILE, "A")
+        await _write_over_an_older_one(kind, "A")
         await _fall_asleep(kind)
 
         with _not_refused(kind, "Delete while asleep"):
@@ -578,7 +611,7 @@ class SleepContract:
     @pytest.mark.asyncio
     async def test_switched_off_it_still_wakes(self, kind):
         """Rule 12."""
-        await kind.write(FILE, "A")
+        await _write_over_an_older_one(kind, "A")
         await kind.start_waiting(minutes=LONG)
         kind.switch(False)
         await kind.pass_()
