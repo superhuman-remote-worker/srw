@@ -275,6 +275,34 @@ def test_job_projection_preserves_shape_extensions_and_input(as_text):
     }
 
 
+@pytest.mark.parametrize("config", [None, {"llm": {"model": "m"}}])
+@pytest.mark.parametrize("as_text", [False, True])
+def test_a_legacy_git_remote_comes_back_without_its_password(as_text, config):
+    context = {
+        "git_remote_url": "http://srw:synthetic-pw@srw-gitea:3000/srw/job.git",
+        "ordinary": {"urls": ["https://u:synthetic-pw@h/p?q=1", "ssh://alias/r.git"]},
+    }
+    source = {
+        "context": json.dumps(context) if as_text else context,
+        "config_override": config,
+    }
+    before = deepcopy(source)
+
+    result = redact(source)
+
+    assert source == before
+    assert isinstance(result["context"], str if as_text else dict)
+    assert (json.loads(result["context"]) if as_text else result["context"]) == {
+        "git_remote_url": "http://srw-gitea:3000/srw/job.git",
+        "ordinary": {"urls": ["https://h/p?q=1", "ssh://alias/r.git"]},
+    }
+
+
+def test_a_model_address_in_the_override_comes_back_without_its_password():
+    result = redact({"config_override": {"llm": {"base_url": "https://u:pw@llm/v1"}}})
+    assert result["config_override"] == {"llm": {"base_url": "https://llm/v1"}}
+
+
 RELEASED_POD_UID = "3f0c9a52-7d4e-4b1a-9c55-0a6f2e8d1b77"
 RELEASED_HOST_KEY = "SHA256:release-record-host-key"
 SUSPENDED_AT = "2026-12-02T01:02:00.512301+00:00"

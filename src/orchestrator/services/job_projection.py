@@ -13,6 +13,7 @@ import time
 from typing import Any, Callable, Mapping, Protocol
 from uuid import UUID
 
+from orchestrator.security.config_redaction import strip_url_userinfo
 from orchestrator.services.cloud.handles import SessionFolderHandle
 from orchestrator.services.container_idle_release_store import (
     IDLE_RELEASE_KEY,
@@ -320,6 +321,9 @@ def redact_job_config_override(
             public_context["snapshot"] = public_snapshot_record(
                 public_context["snapshot"]
             )
+        # A row from before managed repositories had credential-free URLs
+        # holds the Git server's password in ``git_remote_url``.
+        public_context = strip_url_userinfo(public_context)
         job["context"] = (
             json.dumps(public_context) if context_was_str else public_context
         )
@@ -343,7 +347,7 @@ def redact_job_config_override(
             job["config_override"] = None
             return job
     job = dict(job)
-    cleaned = redact_config_override(co)
+    cleaned = strip_url_userinfo(redact_config_override(co))
     if isinstance(cleaned, dict) and isinstance(cleaned.get("workspace"), dict):
         workspace = dict(cleaned["workspace"])
         workspace.pop("remote", None)

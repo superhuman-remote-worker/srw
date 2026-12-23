@@ -99,6 +99,32 @@ def redact_config_override(co: Any) -> Any:
     return co
 
 
+_URL_AUTHORITY = re.compile(r"^(\s*([A-Za-z][A-Za-z0-9+.\-]*)://)([^/?#]*)")
+
+
+def strip_url_userinfo(value: Any) -> Any:
+    """Return a copy of ``value`` with the ``user:password@`` part taken out of
+    every string, at any depth, that is a URL.
+
+    For a stored document on its way to a person: rows from before managed
+    repositories had credential-free URLs still hold their Gitea remote with
+    the server's own login in it. Host, port, path and query stay. A lone name
+    in an SSH URL (``ssh://git@host``) is a login name and stays too; anywhere
+    else a lone name may be a token.
+    """
+    if isinstance(value, dict):
+        return {k: strip_url_userinfo(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [strip_url_userinfo(v) for v in value]
+    if not isinstance(value, str) or (match := _URL_AUTHORITY.match(value)) is None:
+        return value
+    prefix, scheme, authority = match.groups()
+    userinfo, at, host = authority.rpartition("@")
+    if not at or (scheme.lower().endswith("ssh") and ":" not in userinfo):
+        return value
+    return f"{prefix}{host}{value[match.end() :]}"
+
+
 def _hidden_config_key(path: tuple[str, ...], key: str) -> bool:
     """A key :func:`redact_public_config_override` removes at ``path``.
 
