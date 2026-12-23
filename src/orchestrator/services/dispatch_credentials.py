@@ -1432,38 +1432,40 @@ async def inject_thread_dispatch_credentials(
             capability="rerank",
             dependencies=dependencies,
         )
-    # Speech-to-text for read_file on audio (WHISPER_MODEL / _BASE_URL /
-    # _API_KEY), resolved like the job dispatch: the persisted block, then the
-    # user's pin, then the admin default for the ``whisper`` capability.
-    whisper_model = env_keys_block.get("WHISPER_MODEL") or user_settings.get(
-        "default_whisper_model"
-    )
-    if whisper_model and not model_allowed(str(whisper_model), grants):
-        notices.append(
-            fallback_notice(
-                slot="whisper",
-                skipped=str(whisper_model),
-                used=None,
-                source="dispatch",
-                reason=REASON_NOT_ALLOWED,
+    # What read_file needs beyond the chat model: speech-to-text for audio
+    # (WHISPER_*) and, for a text-only chat model, a describer for images and
+    # pages (VISION_*). Resolved like the job dispatch: the persisted block, then
+    # the user's pin, then the admin default for the capability.
+    for kind, prefix in (("whisper", "WHISPER"), ("vision", "VISION")):
+        helper_model = env_keys_block.get(f"{prefix}_MODEL") or user_settings.get(
+            f"default_{kind}_model"
+        )
+        if helper_model and not model_allowed(str(helper_model), grants):
+            notices.append(
+                fallback_notice(
+                    slot=kind,
+                    skipped=str(helper_model),
+                    used=None,
+                    source="dispatch",
+                    reason=REASON_NOT_ALLOWED,
+                )
             )
-        )
-        clear_env_route(env_keys_block, "WHISPER")
-        whisper_model = None
-    if not whisper_model:
-        whisper_model = await allowed_default(
-            dependencies.store, "whisper", grants, notices=notices
-        )
-    if whisper_model:
-        await inject_env_key_credentials(
-            env_keys=env_keys_block,
-            prefix="WHISPER",
-            model_id=whisper_model,
-            user_id=user_id,
-            resolved_keys=resolved_keys,
-            capability="whisper",
-            dependencies=dependencies,
-        )
+            clear_env_route(env_keys_block, prefix)
+            helper_model = None
+        if not helper_model:
+            helper_model = await allowed_default(
+                dependencies.store, kind, grants, notices=notices
+            )
+        if helper_model:
+            await inject_env_key_credentials(
+                env_keys=env_keys_block,
+                prefix=prefix,
+                model_id=helper_model,
+                user_id=user_id,
+                resolved_keys=resolved_keys,
+                capability=kind,
+                dependencies=dependencies,
+            )
     if include_kb_profile:
         await inject_system_kb_embedding_profile(
             env_keys_block, dependencies=dependencies

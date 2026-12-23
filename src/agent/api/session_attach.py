@@ -279,22 +279,33 @@ def apply_session_whisper_env(env_keys: Optional[Dict[str, Any]]) -> None:
     rule as the embedding profile: a pod serves one tenant after another, so
     every ``WHISPER_*`` name is popped before this attach's block is applied.
     """
+    _replace_session_env("WHISPER", env_keys)
+
+
+def apply_session_vision_env(env_keys: Optional[Dict[str, Any]]) -> None:
+    """The same for ``VISION_*``: the model that describes images and pages to a
+    text-only chat model (``agent.services.vision_helper``)."""
+    _replace_session_env("VISION", env_keys)
+
+
+def _replace_session_env(prefix: str, env_keys: Optional[Dict[str, Any]]) -> None:
     from shared.runtime.core.transport_resolution import (
         DISPATCH_ENV_KEY_NAMES,
         exportable_env_keys,
     )
 
     for name in DISPATCH_ENV_KEY_NAMES:
-        if name.startswith("WHISPER_"):
+        if name.startswith(f"{prefix}_"):
             os.environ.pop(name, None)
     exportable, _dropped = exportable_env_keys(env_keys)
-    applied = sorted(name for name in exportable if name.startswith("WHISPER_"))
+    applied = sorted(name for name in exportable if name.startswith(f"{prefix}_"))
     for name in applied:
         os.environ[name] = exportable[name]
     if applied:
         logger.info(
-            "Speech-to-text override applied: model=%s",
-            os.environ.get("WHISPER_MODEL"),
+            "%s override applied: model=%s",
+            prefix,
+            os.environ.get(f"{prefix}_MODEL"),
         )
 
 
@@ -1715,6 +1726,7 @@ class SessionAttachCoordinator:
         )
         apply_session_embedding_env(_env_keys_src)
         apply_session_whisper_env(_env_keys_src)
+        apply_session_vision_env(_env_keys_src)
 
         knowledge_bindings = connector_registry().knowledge_bindings(
             connector_deliveries,
