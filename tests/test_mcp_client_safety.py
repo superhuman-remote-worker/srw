@@ -198,6 +198,35 @@ async def test_session_end_waits_past_the_servers_end_budget(permanent) -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_job_cancel_waits_for_the_workspace_teardown() -> None:
+    """The server releases the job's workspace before it answers a cancel,
+    which has taken over 30 s: the client default reported an unknown outcome
+    for a cancel that went through."""
+    seen: list[dict] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(dict(request.extensions["timeout"]))
+        return httpx.Response(200, json={"status": "cancelled"})
+
+    client = AsyncCockpitClient(
+        base_url="http://orchestrator.test",
+        transport=httpx.MockTransport(handler),
+    )
+    try:
+        result = await client.cancel_job("job-1")
+        await client.pause_job("job-1")
+    finally:
+        await client.close()
+
+    assert result == {"status": "cancelled"}
+    cancel_timeout, ordinary_timeout = seen
+    # What `srw cancel` waits (cli/internal/api TeardownTimeout).
+    assert cancel_timeout["read"] == 180.0
+    assert cancel_timeout["connect"] == 30.0
+    assert ordinary_timeout["read"] == 30.0
+
+
+@pytest.mark.asyncio
 async def test_ambiguous_mutation_timeout_is_not_retried_or_reported_failed() -> None:
     attempts = 0
 

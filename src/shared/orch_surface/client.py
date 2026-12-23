@@ -32,6 +32,11 @@ from shared.runtime_actor import (
 # for an End that went on to succeed, and the caller ended it again.
 SESSION_END_TIMEOUT = httpx.Timeout(240.0, connect=30.0)
 
+# A job cancel answers only after the job's workspace is released, which has
+# taken over a minute on a busy cluster. As long as the srw CLI waits
+# (``TeardownTimeout``).
+JOB_CANCEL_TIMEOUT = httpx.Timeout(180.0, connect=30.0)
+
 FilterCategory = Literal["all", "messages", "tools", "errors"]
 DatasourceScopeMode = Literal["all", "projects"]
 DatasourceVisibility = Literal["public", "private"]
@@ -1259,7 +1264,9 @@ class AsyncCockpitClient:
         Returns:
             Cancellation result with status
         """
-        resp = await self._mutation_request("PUT", f"/api/jobs/{job_id}/cancel")
+        resp = await self._mutation_request(
+            "PUT", f"/api/jobs/{job_id}/cancel", timeout=JOB_CANCEL_TIMEOUT
+        )
         resp.raise_for_status()
         return resp.json()
 
