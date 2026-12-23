@@ -10,7 +10,7 @@ import {ApiService, RunRecordKind} from '../../core/services/api.service';
 import {AppToastService} from '../../ui/toast';
 import {RunRecordDownloadService} from '../../core/services/run-record-download.service';
 import {CapabilitiesService} from '../../core/services/capabilities.service';
-import {ModelService} from '../../core/services/model.service';
+import {ModelService, ReasoningCapability} from '../../core/services/model.service';
 import {PersistentChatService} from '../../core/services/persistent-chat.service';
 import type {
   SessionToolCategory,
@@ -108,6 +108,8 @@ function createPane(options: {
   network?: Record<string, unknown>;
   /** Replaces API stub methods. */
   api?: Record<string, unknown>;
+  /** The reasoning capability of each model. */
+  reasoning?: Record<string, ReasoningCapability>;
   /** Added last, so they replace a default (a toast stub, the HTTP testing backend). */
   providers?: Array<Provider | EnvironmentProviders>;
 } = {}) {
@@ -152,6 +154,7 @@ function createPane(options: {
       .mockReturnValue(options.toolGroups$ ?? of(options.toolGroups ?? null)),
     // Locked-row facts: display only, never part of the diff.
     getExperts: vi.fn().mockReturnValue(of([])),
+    getExpertDetail: vi.fn().mockReturnValue(of(null)),
     getProject: vi.fn().mockReturnValue(of(null)),
     getThreadResolvedConfig: vi.fn().mockReturnValue(of(null)),
     ...options.api,
@@ -160,7 +163,7 @@ function createPane(options: {
     grants: signal(options.grants ?? null),
     datasourceScopeAutoAttachAvailable: () => true,
   };
-  const modelService = {load: vi.fn()};
+  const modelService = {load: vi.fn(), reasoningByModel: signal(options.reasoning ?? {})};
   const connectorDrivers = driversStub(options.drivers ?? null);
 
   TestBed.configureTestingModule({
@@ -190,6 +193,7 @@ function createPane(options: {
     getSelectedDatasourceIds: vi.fn(() => options.attachedIds ?? []),
     resetDatasourceSelection: vi.fn(),
     getToolAdditions: vi.fn().mockReturnValue({} as Record<string, string[]>),
+    standingInference: vi.fn().mockReturnValue({} as Record<string, unknown>),
   };
   Object.defineProperty(component, 'settings', {value: () => fakeSettings});
   TestBed.tick(); // fire the load effect
@@ -273,6 +277,7 @@ function createPaneWithRealToolsGroup(toolGroups: SessionToolGroupsResponse) {
     getEligibleDatasources: vi.fn().mockReturnValue(of([])),
     getSessionToolGroups: vi.fn().mockReturnValue(of(toolGroups)),
     getExperts: vi.fn().mockReturnValue(of([])),
+    getExpertDetail: vi.fn().mockReturnValue(of(null)),
     getProject: vi.fn().mockReturnValue(of(null)),
     getThreadResolvedConfig: vi.fn().mockReturnValue(of(null)),
   };
@@ -280,7 +285,7 @@ function createPaneWithRealToolsGroup(toolGroups: SessionToolGroupsResponse) {
     grants: signal(null),
     datasourceScopeAutoAttachAvailable: () => true,
   };
-  const modelService = {load: vi.fn()};
+  const modelService = {load: vi.fn(), reasoningByModel: signal({})};
 
   TestBed.configureTestingModule({
     providers: [
@@ -456,6 +461,7 @@ describe('SettingsPaneComponent locked-on categories, from the DOM', () => {
       getEligibleDatasources: vi.fn().mockReturnValue(of([])),
       getSessionToolGroups: vi.fn().mockReturnValue(of(toolGroups)),
       getExperts: vi.fn().mockReturnValue(of([])),
+    getExpertDetail: vi.fn().mockReturnValue(of(null)),
       getProject: vi.fn().mockReturnValue(of(null)),
       getThreadResolvedConfig: vi.fn().mockReturnValue(of(null)),
     };
@@ -835,6 +841,71 @@ describe('SettingsPaneComponent apply diff', () => {
     component.onSettingsChange();
     vi.runAllTimers();
     expect(chat.updateConfig).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('SettingsPaneComponent model change', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => {
+    vi.useRealTimers();
+    TestBed.resetTestingModule();
+  });
+
+  /** A session on gpt-5.4 whose temperature and level somebody set. */
+  function pinnedSession() {
+    return createPane({
+      override: {llm: {reasoning_level: 'low'}},
+      api: {
+        getThreadResolvedConfig: vi.fn(() => of({llm: {model: 'gpt-5.4', temperature: 1.2, reasoning_level: 'high'}})),
+        getExpertDetail: vi.fn(() => of({settings_matrix: {default: {temperature: 0}, 'gpt-5': {temperature: 1}}})),
+      },
+      reasoning: {'gpt-5.4': {method: 'effort_enum', default: 'high', options: ['low', 'high']}},
+    });
+  }
+
+  it("tells a pinned value from the model family's own", () => {
+    const {component} = pinnedSession();
+    expect(component.startingInference()).toEqual({model: 'gpt-5.4', llm: {temperature: 1.2, reasoning_level: 'low'}});
+  });
+
+  it('counts nothing as pinned while the families are unknown', () => {
+    const {component} = createPane({
+      api: {getThreadResolvedConfig: vi.fn(() => of({llm: {model: 'gpt-5.4', temperature: 1.2, reasoning_level: 'low'}}))},
+    });
+    expect(component.startingInference()).toEqual({model: 'gpt-5.4', llm: {}});
+  });
+
+  it('sends the pins that stay with the new model, for the server resets the rest', () => {
+    const {component, chat, fakeSettings} = pinnedSession();
+    fakeSettings.standingInference.mockReturnValue({reasoning_level: 'low'});
+    fakeSettings.getOverrides.mockReturnValue({llm: {model: 'claude-opus-5'}});
+    component.onSettingsChange();
+    vi.runAllTimers();
+    expect(chat.updateConfig).toHaveBeenCalledExactlyOnceWith({llm: {model: 'claude-opus-5', reasoning_level: 'low'}});
+  });
+
+  it('Undo sends the value again, though the session had it before the change', () => {
+    const {component, chat, fakeSettings} = pinnedSession();
+    chat.temperature.set(1.2);
+    fakeSettings.getOverrides.mockReturnValue({llm: {temperature: 1.2}});
+    component.onSettingsChange();
+    vi.runAllTimers();
+    chat.updateConfig.mockClear();
+
+    fakeSettings.getOverrides.mockReturnValue({llm: {model: 'claude-opus-5'}});
+    component.onSettingsChange();
+    vi.runAllTimers();
+    expect(chat.updateConfig).toHaveBeenLastCalledWith({llm: {model: 'claude-opus-5'}});
+
+    fakeSettings.getOverrides.mockReturnValue({llm: {model: 'claude-opus-5', temperature: 1.2}});
+    component.onSettingsChange();
+    vi.runAllTimers();
+    expect(chat.updateConfig).toHaveBeenLastCalledWith({llm: {temperature: 1.2}});
+    // A value that moved by itself is never sent.
+    chat.temperature.set(0.9);
+    component.onSettingsChange();
+    vi.runAllTimers();
+    expect(chat.updateConfig).toHaveBeenCalledTimes(2);
   });
 });
 

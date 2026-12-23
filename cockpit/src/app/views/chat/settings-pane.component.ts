@@ -15,7 +15,8 @@ import {injectProjectName} from '../../core/pipes/project-name.pipe';
 import {TranslocoPipe} from '@jsverse/transloco';
 import {forkJoin} from 'rxjs';
 import {AgentSettingsComponent} from '../agent-settings/agent-settings.component';
-import {readConfigPath, TierReachability} from '../agent-settings/agent-settings.types';
+import {readConfigPath, resolveMatrixForModel, TierReachability} from '../agent-settings/agent-settings.types';
+import {StartingInference} from '../agent-settings/inference-reset';
 import {
     enabledCategoryKeys,
     toolsFragment,
@@ -143,6 +144,7 @@ const LIVE_ATTACH_REFUSED_TYPES: ReadonlySet<string> = new Set([
             [projectName]="projectLabel()"
             [network]="networkFact()"
             [lockedConfig]="lockedConfig()"
+            [startingInference]="startingInference()"
             (settingsChange)="onSettingsChange()"
             (retryDatasources)="retryDatasourceLoad()"
             (tierChangeRequested)="onTierPicked($event)"
@@ -372,6 +374,28 @@ export class SettingsPaneComponent {
      *  that directly and answers it better — it sees the runtime injection
      *  layer, the backend capability gate and the grants, none of which any
      *  config layer can express. */
+    /** The session's settings as last read. Not the live ones: they move with
+     *  a model change, and what the change resets is what was set before it. */
+    private readonly startSource = signal<Record<string, unknown> | null>(null);
+    private readonly settingsMatrix = signal<Record<string, Record<string, unknown>>>({});
+    /** The inference values this pane edits that somebody pinned: the ones
+     *  that differ from the model family's own. */
+    readonly startingInference = computed<StartingInference | null>(() => {
+        const llm = this.startSource()?.['llm'] as Record<string, unknown> | undefined;
+        const model = (llm?.['model'] as string | undefined) ?? null;
+        if (!llm || !model) return null;
+        const pinned: Record<string, unknown> = {};
+        const family = resolveMatrixForModel(this.settingsMatrix(), model);
+        const temperature = llm['temperature'];
+        if (temperature != null && family['temperature'] != null && temperature !== family['temperature']) {
+            pinned['temperature'] = temperature;
+        }
+        const level = llm['reasoning_level'];
+        const reasoning = this.modelService.reasoningByModel()[model];
+        if (level != null && reasoning && level !== reasoning.default) pinned['reasoning_level'] = level;
+        return {model, llm: pinned};
+    });
+
     readonly liveConfig = computed(() => {
         const live: Record<string, unknown> = {
             llm: {
@@ -566,6 +590,7 @@ export class SettingsPaneComponent {
         this.projectLabel.set('');
         this.projectPersonalMemoryOff.set(false);
         this.lockedConfig.set(null);
+        this.startSource.set(null);
         this.networkFact.set(null);
         // Honest "unknown" while loading: the tools surface degrades to its
         // static list until the server answers, so nothing is shown as
@@ -722,7 +747,17 @@ export class SettingsPaneComponent {
         }
         this.api.getThreadResolvedConfig(threadId).subscribe((config) => {
             if (current() && (config || !again)) this.lockedConfig.set(config);
+            if (current()) {
+                this.startSource.set(deepMergeConfig(
+                    config ?? {}, (metadata['config_override'] ?? {}) as Record<string, unknown>,
+                ));
+            }
         });
+        // The families' own values, which tell a pinned value from a default.
+        if (!Object.keys(this.settingsMatrix()).length) {
+            this.api.getExpertDetail('session_base').subscribe((base) =>
+                this.settingsMatrix.set(base?.settings_matrix ?? {}));
+        }
     }
 
     retryDatasourceLoad(): void {
@@ -863,15 +898,28 @@ export class SettingsPaneComponent {
             this.onSettingsChange();
             return;
         }
-        const desired = this.currentDesiredState();
+        const overrides = this.settings()?.getOverrides() ?? {};
+        const desired = this.desiredState(overrides);
 
         const fragment: Record<string, unknown> = {};
         const llm: Record<string, unknown> = {};
         const tools: Record<string, unknown> = {};
 
+        // Only a pick is sent, never a value that moved by itself. With a new
+        // model the server applies that model's own settings, except for what
+        // the same update names, so the pins that stay go along with it.
+        const modelPick = readConfigPath(overrides, 'llm.model');
+        const modelChanges = modelPick != null && modelPick !== previous['llm.model'];
+        if (modelChanges) Object.assign(llm, this.settings()?.standingInference());
         for (const path of TRACKED_LLM_PATHS) {
-            if (desired[path] !== previous[path] && desired[path] != null) {
-                llm[path.split('.')[1]] = desired[path];
+            const pick = readConfigPath(overrides, path);
+            if (pick != null && (modelChanges || pick !== previous[path])) llm[path.split('.')[1]] = pick;
+        }
+        if (modelChanges) {
+            // What was not named is the new model's now: setting the old value
+            // again (Undo) is a change.
+            for (const path of TRACKED_LLM_PATHS) {
+                if (!(path.split('.')[1] in llm)) desired[path] = null;
             }
         }
         const categories = this.resolvedCategories();

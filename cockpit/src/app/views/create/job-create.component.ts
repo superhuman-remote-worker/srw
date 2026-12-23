@@ -20,7 +20,7 @@ import {FilePreview, UploadStatus} from '../../core/models/file.model';
 import {hasGrant} from '../agent-settings/capability-gates';
 import {AgentSettingsComponent} from '../agent-settings/agent-settings.component';
 import {ExpertPickerComponent} from '../agent-settings/expert-picker.component';
-import {executionManifest, inlineExpertSelection, toYaml} from '../agent-settings/execution-request';
+import {executionManifest, inlineExpertSelection, templateInference, toYaml} from '../agent-settings/execution-request';
 import {LatestLoad, PendingLoad, settleBeforeCreate} from '../agent-settings/settle-before-create';
 import {PRIORITY_LEVELS, resolveEffectiveModels} from '../agent-settings/agent-settings.types';
 import {ModelService} from '../../core/services/model.service';
@@ -87,6 +87,7 @@ import {ViewportService} from '../../core/services/viewport.service';
             [showProjectMemory]="projectHasSharedMemory()"
             [enumerateOnly]="expertDetail()?.enumerate_only ?? frameworkEnumerateOnly()"
             [settingsMatrix]="expertDetail()?.settings_matrix ?? frameworkSettingsMatrix()"
+            [startingInference]="startingInference()"
             [effectiveModels]="resolvedEffectiveModels()"
             [datasources]="availableDatasources()"
             [loadingDatasources]="isLoadingDatasources()"
@@ -1249,6 +1250,7 @@ export class JobCreateComponent implements OnInit, AfterViewInit {
    *  inline copy is built from. Null while loading, or when it cannot be read
    *  (the form then sends selector + overrides, as before). */
   readonly expertTemplate = signal<ExpertTemplateSource | null>(null);
+  readonly startingInference = computed(() => templateInference(this.expertTemplate()));
   readonly manifestOpen = signal(false);
   readonly manifestText = signal('');
   readonly isLoadingExpertDetail = signal(false);

@@ -192,7 +192,9 @@ deployment authorization.
 2. In its **Settings** tab, change **Workspace**, permission mode, narration,
    model, temperature, or the model's supported reasoning level. The **Tools**
    and **Connectors** sections are in the same tab. The live pane has no
-   Advanced tab.
+   Advanced tab. A model of another family starts with its own defaults: a
+   line under the model says how many settings were reset, and **Undo** brings
+   them back. New Job, New Session and the Expert editor do the same.
 3. Enable the tool category the task needs, such as **Browser**, **Shell**,
    **Canvas**, or **Job Control**. The panel shows the session's resolved
    categories and a reason for unavailable or locked choices. Browser and

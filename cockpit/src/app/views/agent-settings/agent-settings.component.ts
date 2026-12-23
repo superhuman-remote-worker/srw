@@ -9,6 +9,7 @@ import type {
 import {liveUpgradeState, readConfigPath, SettingsMode, TierReachability, WORKSPACE_BACKENDS} from './agent-settings.types';
 import {deepMergeConfig} from './config-merge';
 import {ExecutionGroupComponent} from './execution-group.component';
+import {StartingInference} from './inference-reset';
 import {ModelGroupComponent} from './model-group.component';
 import {delegationCapScopeForMode, ToolsGroupComponent} from './tools-group.component';
 import {DatasourceAccessMode, DatasourcesGroupComponent} from './datasources-group.component';
@@ -144,6 +145,8 @@ import type {BadgeTone} from '../../ui/badge';
             [effectiveModels]="effectiveModels()"
             [showSubagent]="delegationEnabled()"
             [rememberLastModel]="false"
+            [startingInference]="startingInference()"
+            [otherPicks]="advancedPicks()"
             (settingsChange)="onChange()"
           />
 
@@ -205,7 +208,9 @@ import type {BadgeTone} from '../../ui/badge';
                   [mode]="mode()"
                   [disabled]="disabled() || mode() === 'live'"
                   [settingsMatrix]="settingsMatrix()"
-                  [modelOverride]="modelGroup?.model() ?? null"
+                  [modelOverride]="mode() === 'live' ? null : modelInEffect()"
+                  [standingInference]="mode() === 'live' ? {} : standingInference()"
+                  [droppedInference]="droppedInference()"
                   [backendOverride]="workspacePicker() ? pickerBackend() : (liveTier() ?? null)"
                   [vmSizing]="false"
                   (settingsChange)="onChange()"
@@ -481,6 +486,9 @@ export class AgentSettingsComponent {
   /** Server-resolved effective model + provenance per slot (forwarded to the
    *  model picker so the unset "Default" option names what will actually run). */
   effectiveModels = input<EffectiveModels | null>(null);
+  /** The inference values the form starts from: the Expert's own on a create
+   *  form, the running session's in the live pane. Null while unknown. */
+  startingInference = input<StartingInference | null>(null);
   /** Available datasources. */
   datasources = input<Datasource[]>([]);
   loadingDatasources = input(false);
@@ -595,6 +603,17 @@ export class AgentSettingsComponent {
   readonly connectorsOpen = signal(false);
   readonly expertMoreOpen = signal(false);
   readonly taskMoreOpen = signal(false);
+
+  // ===== Model change =====
+
+  protected readonly modelInEffect = computed(() => this.modelQuery()?.modelInEffect() ?? null);
+  /** Live mode shows the advanced fields locked: no pick of theirs counts. */
+  protected readonly advancedPicks = computed(() =>
+    this.mode() === 'live' ? {} : (this.advancedQuery()?.familyPicks() ?? {}));
+  protected readonly droppedInference = computed(() =>
+    this.mode() === 'live' ? [] : (this.modelQuery()?.inferenceReset.dropped() ?? []));
+  /** The starting inference values that hold for the model in effect. */
+  readonly standingInference = computed(() => this.modelQuery()?.inferenceReset.standing() ?? {});
 
   // ===== Expert section =====
 
@@ -754,7 +773,6 @@ export class AgentSettingsComponent {
     this.modelGroup?.resetAll();
     this.toolsGroup?.resetAll();
     this.advancedAccordion?.resetAll();
-    this.advancedAccordion?.prefillFromConfig(this.config());
     this.executionExpertGroup?.resetAll();
     this.instructionsTab?.resetToExpert();
     this.executionGroup?.workspaceBackend.set(workspace);
@@ -796,7 +814,8 @@ export class AgentSettingsComponent {
   }
 
   /** The form's Expert content: model, tools, delegation and Expert → More.
-   *  What a changed template's inline copy is built from. */
+   *  What a changed template's inline copy is built from. An `llm` key that
+   *  is `null` leaves the template's own value out. */
   getExpertOverrides(): Record<string, unknown> {
     const advanced = {...(this.advancedAccordion?.getOverrides() ?? {})};
     const interactive = advanced['interactive'] as Record<string, unknown> | undefined;
@@ -811,6 +830,7 @@ export class AgentSettingsComponent {
       this.modelGroup?.getOverrides() ?? {},
       this.toolsGroup?.getOverrides() ?? {},
       advanced,
+      this.modelGroup?.inferenceReset?.cleared() ?? {},
     ]);
   }
 
@@ -905,7 +925,7 @@ export class AgentSettingsComponent {
   prefillFromConfig(config: Record<string, unknown>, options: {quiet?: boolean} = {}): void {
     this.modelGroup?.prefillFromConfig(config, options);
     this.toolsGroup?.prefillFromConfig(config);
-    this.advancedAccordion?.prefillFromConfig(config);
+    this.advancedAccordion?.prefillFromConfig({});
     this.executionExpertGroup?.resetAll();
 
     // The task block reads from the config input directly (via computed

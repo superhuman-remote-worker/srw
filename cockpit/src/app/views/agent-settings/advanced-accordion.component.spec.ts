@@ -370,3 +370,37 @@ describe('AdvancedAccordionComponent — a reasoning pick lost to a prefill', ()
     expect(notice()).toBeNull();
   });
 });
+
+describe('AdvancedAccordionComponent — what an untouched inference field shows', () => {
+  function build(inputs: Record<string, unknown>) {
+    TestBed.resetTestingModule();
+    TestBed.configureTestingModule({
+      providers: [{provide: ModelService, useValue: {reasoningByModel: signal({
+        'claude-opus-5': {method: 'effort_enum', default: 'xhigh', options: ['low', 'high', 'xhigh']},
+        'minimax-m2': {method: 'none', default: null, options: []},
+      })}}],
+    });
+    const component = TestBed.runInInjectionContext(() => new AdvancedAccordionComponent());
+    for (const [name, value] of Object.entries({
+      settingsMatrix: {default: {temperature: 0}, 'claude-opus-5': {temperature: 1}},
+      config: {llm: {model: 'gpt-5.4', temperature: 0.2, top_k: 7, reasoning_level: 'high'}},
+      modelOverride: 'claude-opus-5',
+      ...inputs,
+    })) Object.defineProperty(component, name, {value: () => value});
+    return component;
+  }
+
+  it("the Expert's own values while they stand", () => {
+    const component = build({standingInference: {temperature: 0.2, top_k: 7, reasoning_level: 'high'}});
+    expect([component.resolvedTemp(), component.resolvedTopK(), component.resolvedReasoning()]).toEqual([0.2, 7, 'high']);
+  });
+
+  it("the model's own once a model change replaced them", () => {
+    const component = build({droppedInference: ['temperature', 'top_k']});
+    expect([component.resolvedTemp(), component.resolvedTopK(), component.resolvedReasoning()]).toEqual([1, null, 'xhigh']);
+  });
+
+  it('no level for a model without one', () => {
+    expect(build({modelOverride: 'minimax-m2'}).resolvedReasoning()).toBeNull();
+  });
+});

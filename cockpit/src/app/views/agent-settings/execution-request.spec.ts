@@ -1,6 +1,6 @@
 import {describe, expect, it} from 'vitest';
 import {load} from 'js-yaml';
-import {executionManifest, inlineExpertSelection, toYaml} from './execution-request';
+import {executionManifest, inlineExpertSelection, templateInference, toYaml} from './execution-request';
 
 describe('inlineExpertSelection', () => {
   const template = {
@@ -25,6 +25,19 @@ describe('inlineExpertSelection', () => {
       layers: [],
     });
     expect(sel.inline.workspacePreference).toEqual({backend: 'sandbox'});
+  });
+
+  it('takes out an llm key the form cleared, and only that', () => {
+    const own = {runtimeConfig: {config: {llm: {temperature: 0.1, base_url: null}, tools: null}}};
+    const sel = inlineExpertSelection(own, {llm: {model: 'm2', temperature: null}}, null);
+    expect(sel.inline.runtime.config.config).toEqual({llm: {model: 'm2', base_url: null}, tools: null});
+  });
+
+  it('reads the inference values the template authored, a legacy tier included', () => {
+    expect(templateInference(null)).toBeNull();
+    expect(templateInference(template)).toEqual({model: 'm1', llm: {model: 'm1', reasoning_level: 'high'}});
+    expect(templateInference({runtimeConfig: {config: {llm: {strategic: {temperature: 0.3}}}}}))
+      .toEqual({model: null, llm: {temperature: 0.3}});
   });
 
   it('never mutates the template', () => {

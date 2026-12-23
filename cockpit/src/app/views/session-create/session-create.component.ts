@@ -14,7 +14,7 @@ import {SessionListService} from '../../core/services/session-list.service';
 import {UserService} from '../../core/services/user.service';
 import {AgentSettingsComponent} from '../../views/agent-settings/agent-settings.component';
 import {ExpertPickerComponent} from '../../views/agent-settings/expert-picker.component';
-import {executionManifest, inlineExpertSelection, toYaml} from '../../views/agent-settings/execution-request';
+import {executionManifest, inlineExpertSelection, templateInference, toYaml} from '../../views/agent-settings/execution-request';
 import {LatestLoad, PendingLoad, settleBeforeCreate} from '../../views/agent-settings/settle-before-create';
 import {ApiService, SessionToolGroupsResponse} from '../../core/services/api.service';
 import {resolveEffectiveModels} from '../../views/agent-settings/agent-settings.types';
@@ -154,6 +154,7 @@ interface ExpertDetail extends Expert {
           [readsResolvedToolset]="true"
           [disabled]="creating()"
           [settingsMatrix]="expertDetail()?.settings_matrix ?? frameworkSettingsMatrix()"
+          [startingInference]="startingInference()"
           [effectiveModels]="resolvedEffectiveModels()"
           [datasources]="datasources()"
           [loadingDatasources]="loadingDatasources()"
@@ -490,6 +491,7 @@ export class SessionCreateComponent implements OnInit {
    *  inline copy is built from. Null while loading, or when it cannot be read
    *  (the form then sends selector + overrides, as before). */
   readonly expertTemplate = signal<ExpertTemplateSource | null>(null);
+  readonly startingInference = computed(() => templateInference(this.expertTemplate()));
   readonly manifestOpen = signal(false);
   readonly manifestText = signal('');
   readonly effectiveDefaultExpertId = signal<string | null>(null);

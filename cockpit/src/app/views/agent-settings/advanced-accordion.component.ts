@@ -5,7 +5,8 @@ import {AppIconComponent} from '../../ui/icon';
 import {AppTooltipDirective} from '../../ui/tooltip';
 import {pinResolvedValue, readConfigPath, resolveMatrixForModel, SettingsMode} from './agent-settings.types';
 import {PinOnInteractDirective} from './pin-on-interact.directive';
-import {reasoningOptionsForModel} from './reasoning-options';
+import {FamilySetting, InferencePicks} from './inference-reset';
+import {defaultSelectableReasoning, getSelectableReasoningOptions, reasoningOptionsForModel} from './reasoning-options';
 import {ModelService} from '../../core/services/model.service';
 import {liftLegacyTiers} from '../experts/expert-config';
 
@@ -853,6 +854,10 @@ export class AdvancedAccordionComponent {
    *  config default) — the ONE model since U1; drives the family-aware
    *  defaults and the reasoning options. */
   modelOverride = input<string | null>(null);
+  /** The Expert's own inference values that hold for the model in effect, and
+   *  the ones its family's defaults replace. */
+  standingInference = input<Record<string, unknown>>({});
+  droppedInference = input<readonly string[]>([]);
   /** The workspace backend chosen in the Settings tab's EXECUTION group, or
    *  null when it is unset there. The selector is a level-1 control and lives
    *  in ExecutionGroupComponent; this section reads it to grey the tools a lite
@@ -948,18 +953,29 @@ export class AdvancedAccordionComponent {
   private readonly effectiveModel = computed(() =>
     this.modelOverride() ?? (this.r('llm.model') as string) ?? null);
 
-  readonly resolvedReasoning = computed(() => this.r('llm.reasoning_level') as string | null);
-  readonly resolvedTemp = computed(() =>
-    (this.mv(this.effectiveModel(), 'temperature') ?? this.r('llm.temperature') ?? 0) as number);
-  readonly resolvedMultimodal = computed(() =>
-    (this.mv(this.effectiveModel(), 'multimodal') ?? this.r('llm.multimodal') ?? false) as boolean);
-  readonly resolvedTopP = computed(() =>
-    (this.mv(this.effectiveModel(), 'top_p') ?? this.r('llm.top_p')) as number | null);
-  readonly resolvedTopK = computed(() =>
-    (this.mv(this.effectiveModel(), 'top_k') ?? this.r('llm.top_k')) as number | null);
-  readonly resolvedMaxOutputTokens = computed(() => this.r('llm.max_output_tokens') as number | null);
-  readonly resolvedParallelToolCalls = computed(() =>
-    (this.mv(this.effectiveModel(), 'parallel_tool_calls') ?? this.r('llm.parallel_tool_calls') ?? false) as boolean);
+  /** An inference value as the server resolves it: the Expert's own, else the
+   *  model family's, else the base's. */
+  private inferred(key: FamilySetting): unknown {
+    return this.standingInference()[key]
+      ?? this.mv(this.effectiveModel(), key)
+      ?? (this.droppedInference().includes(key) ? null : this.r(`llm.${key}`));
+  }
+
+  /** Always a level the model offers, or a native select shows blank. */
+  readonly resolvedReasoning = computed(() => {
+    const capability = this.modelService.reasoningByModel()[this.effectiveModel() ?? ''];
+    const level = this.inferred('reasoning_level') as string | null;
+    if (!capability) return level;
+    const standing = this.standingInference()['reasoning_level'];
+    return getSelectableReasoningOptions(capability).some((option) => option.value === standing)
+      ? standing as string : defaultSelectableReasoning(capability);
+  });
+  readonly resolvedTemp = computed(() => (this.inferred('temperature') ?? 0) as number);
+  readonly resolvedMultimodal = computed(() => (this.inferred('multimodal') ?? false) as boolean);
+  readonly resolvedTopP = computed(() => this.inferred('top_p') as number | null);
+  readonly resolvedTopK = computed(() => this.inferred('top_k') as number | null);
+  readonly resolvedMaxOutputTokens = computed(() => this.inferred('max_output_tokens') as number | null);
+  readonly resolvedParallelToolCalls = computed(() => (this.inferred('parallel_tool_calls') ?? false) as boolean);
 
   readonly resolvedMessageCountThreshold = computed(() => (this.r('limits.message_count_threshold') ?? 300) as number);
   readonly resolvedToolRetryCount = computed(() => (this.r('limits.tool_retry_count') ?? 3) as number);
@@ -1039,6 +1055,19 @@ export class AdvancedAccordionComponent {
     if (this.parallelToolCalls() !== null) c++;
     return c;
   });
+
+  /** The picks a model change may take back. */
+  familyPicks(): InferencePicks {
+    return {
+      temperature: this.temperature,
+      top_p: this.topP,
+      top_k: this.topK,
+      max_output_tokens: this.maxOutputTokens,
+      multimodal: this.multimodal,
+      parallel_tool_calls: this.parallelToolCalls,
+      ...(this.mode() === 'job' ? {reasoning_level: this.reasoning} : {}),
+    };
+  }
 
   // ===== Event handlers =====
   isOpen(section: string): boolean {
@@ -1187,8 +1216,10 @@ export class AdvancedAccordionComponent {
     return o;
   }
 
-  /** Prefill from expert config. Job mode pins the config's inference values
-   *  (as it always has); session mode's inference fields stay inherited. A
+  /** Pin the Expert's own inference values: the Expert editor passes the
+   *  stored fragment. A creation form passes `{}`, because the Expert's values
+   *  are inherited there and a merged config holds the base's too. Job mode
+   *  only, as before; session mode's inference fields stay inherited. A
    *  pre-U1 fragment's `llm.strategic` block is read through the compat
    *  mapping — its params ride into `llm.*`, never into a phase tier. */
   prefillFromConfig(config: Record<string, unknown>): void {

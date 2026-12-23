@@ -7,6 +7,8 @@ import {EffectiveModels, EffectiveModelSlot, SUBAGENT_INHERIT_MODEL} from '../..
 import {pinResolvedValue, readConfigPath, SettingsMode} from './agent-settings.types';
 import {PinOnInteractDirective} from './pin-on-interact.directive';
 import {defaultSelectableReasoning, getSelectableReasoningOptions} from './reasoning-options';
+import {InferencePicks, InferenceReset, StartingInference} from './inference-reset';
+import {InferenceResetNoticeComponent} from './inference-reset-notice.component';
 import {liftLegacyTiers} from '../experts/expert-config';
 
 // UI-only "last selected model" preselect keys (localStorage). Deliberately NOT
@@ -33,7 +35,7 @@ type StorageKey = keyof typeof STORAGE_KEYS;
 @Component({
   selector: 'app-model-group',
   standalone: true,
-  imports: [FormsModule, TranslocoPipe, AppIconComponent, PinOnInteractDirective],
+  imports: [FormsModule, TranslocoPipe, AppIconComponent, PinOnInteractDirective, InferenceResetNoticeComponent],
   template: `
     <div class="settings-group">
       <div class="group-label">{{ 'agentSettings.model.group' | transloco }}</div>
@@ -69,6 +71,7 @@ type StorageKey = keyof typeof STORAGE_KEYS;
             <button type="button" class="reset-btn" (click)="onModelChange(null)" [title]="'agentSettings.common.resetToDefault' | transloco"><app-icon size="xs">close</app-icon></button>
           }
         </div>
+        <app-inference-reset-notice [reset]="inferenceReset" [disabled]="disabled()" (undone)="settingsChange.emit()" />
       </div>
 
       @if (mode() === 'job' && showSubagent()) {
@@ -157,8 +160,8 @@ type StorageKey = keyof typeof STORAGE_KEYS;
               <button type="button" class="reset-btn" (click)="onSessionReasoningChange(null)" [title]="'agentSettings.common.resetToDefault' | transloco"><app-icon size="xs">close</app-icon></button>
             }
           </div>
-          <!-- task-3: the reset stays (per-family vocabularies don't
-               translate) but must no longer be silent — the select alone
+          <!-- An Expert change takes the pick away (per-family vocabularies
+               don't translate). That must not be silent — the select alone
                looks identical to "never touched", and gpt-5.6-sol's default
                (High) reads a lot like a forgotten Max at a glance. -->
           @if (reasoningResetNotice()) {
@@ -224,6 +227,8 @@ type StorageKey = keyof typeof STORAGE_KEYS;
     }
     .form-input {
       flex: 1;
+      /* A long model id must not push the select out of a phone's card. */
+      min-width: 0;
       padding: 7px 10px;
       border: 1px solid var(--border-color);
       border-radius: var(--radius-control);
@@ -297,6 +302,13 @@ export class ModelGroupComponent {
    *  default instead of a pick carried over from an earlier job. */
   rememberLastModel = input(true);
 
+  /** The inference values the form started from (the Expert's own, or the
+   *  running session's) and the model they were set for; null model = the
+   *  default one. */
+  startingInference = input<StartingInference | null>(null);
+  /** The inference picks held by the host's other controls. */
+  otherPicks = input<InferencePicks>({});
+
   settingsChange = output<void>();
 
   readonly availableModels = this.modelService.models;
@@ -356,12 +368,12 @@ export class ModelGroupComponent {
 
   // Session mode: reasoning-level override for the model in effect. Owned here
   // (not in the Advanced accordion) so session mode has exactly one writer of
-  // llm.reasoning_level; cleared on every model change so a level picked for
-  // one model can't silently ride into another family's option set.
+  // llm.reasoning_level; taken back on a change to a model that does not offer
+  // it (see `inferenceReset`).
   readonly sessionReasoning = signal<string | null>(null);
 
-  // True after a model change or a config prefill has cleared an existing
-  // reasoning pick out from under the user — task-3 fix. The reset itself is
+  // True after a config prefill has cleared an existing reasoning pick out
+  // from under the user — task-3 fix. The reset itself is
   // correct and stays (reasoning vocabularies are per-family and don't
   // translate), but until now it was silent: the select just snapped back to
   // the family default, indistinguishable from never having picked at all.
@@ -402,7 +414,9 @@ export class ModelGroupComponent {
   readonly resolvedSessionReasoning = computed(() => {
     const options = this.sessionReasoningOptions();
     if (!options.length) return null;
-    const pin = (readConfigPath(this.normalizedConfig(), 'llm.reasoning_level') as string) ?? null;
+    const pin = (this.startingInference()
+      ? this.inferenceReset.standing()['reasoning_level'] as string | undefined
+      : readConfigPath(this.normalizedConfig(), 'llm.reasoning_level') as string) ?? null;
     if (pin && options.some((o) => o.value === pin)) return pin;
     return defaultSelectableReasoning(this.sessionReasoningCap());
   });
@@ -423,6 +437,25 @@ export class ModelGroupComponent {
   readonly modelInEffect = computed(() =>
     this.model() ?? this.effectiveModel()?.model ?? this.resolvedModel(),
   );
+
+  /** What a model change does to the pinned inference settings, in every
+   *  control of the host. */
+  readonly inferenceReset = new InferenceReset({
+    model: () => this.modelInEffect(),
+    start: () => {
+      const start = this.startingInference();
+      return {
+        model: start?.model ?? this.effectiveModel()?.model ?? this.resolvedModel(),
+        llm: start?.llm ?? {},
+      };
+    },
+    picks: () => ({
+      ...this.otherPicks(),
+      ...(this.mode() === 'live' ? {temperature: this.temperature} : {}),
+      ...(this.mode() !== 'job' ? {reasoning_level: this.sessionReasoning} : {}),
+    }),
+    reasoning: () => this.modelService.reasoningByModel(),
+  });
 
   /** Reasoning capability of the model in effect (null when unknown). */
   private readonly sessionReasoningCap = computed(() => {
@@ -475,12 +508,9 @@ export class ModelGroupComponent {
 
   onModelChange(value: string | null): void {
     this.modelRemembered = false;
+    const before = this.modelInEffect();
     this.model.set(value);
-    // A reasoning pick is model-specific intent — drop it with the model so a
-    // stale level never leaks into another family's option set. Only raise
-    // the notice if there was actually a pick to lose (task-3 fix).
-    if (this.sessionReasoning() !== null) this.reasoningResetNotice.set(true);
-    this.sessionReasoning.set(null);
+    this.inferenceReset.modelChanged(before);
     this.persistModel(this.modelStorageKey(), value);
     this.settingsChange.emit();
   }
@@ -542,6 +572,7 @@ export class ModelGroupComponent {
     this.modelRemembered = false;
     this.subagentRemembered = false;
     this.model.set(null);
+    this.inferenceReset.clear();
     this.subagentModel.set(null);
     this.sessionReasoning.set(null);
     this.reasoningResetNotice.set(false);
@@ -566,6 +597,7 @@ export class ModelGroupComponent {
     // `model` drops it later should a list arriving after this leave it out.
     this.modelRemembered = true;
     this.model.set(baseModel || !remember ? null : this.usableSavedModel(this.modelStorageKey()));
+    this.inferenceReset.clear();
     // Subagents inherit the model, so a pinned model is also "already
     // resolved" for them — don't preselect a saved subagent model then.
     this.subagentRemembered = true;
@@ -577,8 +609,7 @@ export class ModelGroupComponent {
     // fires on more than a deliberate expert switch: SessionCreateComponent
     // also calls it from applyEffectiveDefault()'s automatic resolution of
     // the effective default expert, which nothing in this component's own
-    // controls gates — so surface it the same as the model-change clearer
-    // above (task-3 fix), only when there was a pick to lose.
+    // controls gates — so say it, only when there was a pick to lose.
     if (this.sessionReasoning() !== null && !options.quiet) this.reasoningResetNotice.set(true);
     this.sessionReasoning.set(null);
   }
