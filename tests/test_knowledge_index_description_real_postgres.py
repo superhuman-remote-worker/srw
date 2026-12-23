@@ -114,3 +114,23 @@ async def test_a_reindex_replaces_it_and_a_file_without_one_clears_it(store):
     # The file is the only source: no line means no description, not "keep".
     await _upsert(store, kb_id, None)
     assert (await store.get_note_by_slug(kb_id, "chose-jwt"))["description"] is None
+
+
+@pytest.mark.asyncio
+async def test_the_note_that_replaced_it_is_read_back(store):
+    kb_id = uuid.uuid4()
+    await store.upsert_kb_note(
+        kb_id=kb_id,
+        note_id="chose-jwt",
+        path="knowledge/chose-jwt.md",
+        title="Chose JWT",
+        note_type="decision",
+        content="# Chose JWT\n",
+        blob_sha=None,
+        embedding_version=None,
+        status="superseded",
+        superseded_by="chose-paseto",
+    )
+
+    note = await store.get_note_by_slug(kb_id, "chose-jwt")
+    assert note["superseded_by"] == "chose-paseto"

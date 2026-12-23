@@ -537,6 +537,15 @@ class TestKbRead:
         assert "Found" in result
         assert kg.read_note.call_count == 2
 
+    def test_a_superseded_note_names_its_successor(self):
+        ctx = _make_context_no_kg()
+        ctx.knowledge_store.get_note_by_slug.return_value = _existing_note(
+            status="superseded", superseded_by="new-note"
+        )
+        tools, _ = _make_tools(ctx)
+        result = _invoke(_get_tool(tools, "kb_read"), {"note": "n1"})
+        assert "**Superseded by:** project:new-note" in result
+
     def test_returns_formatted_markdown(self):
         tools, ctx = _make_tools()
         ctx.knowledge_graph.read_note.return_value = {
@@ -3565,6 +3574,28 @@ class TestKbWriteVerdictGate:
         assert retire_kwargs.get("status") == "superseded"
         assert retire_kwargs.get("note_id") == "stale-note"
 
+    def test_supersede_names_the_new_note_in_the_retired_one(self):
+        ks = _GateStore(neighbours=[_kb_neighbour("stale-note", "different old text")])
+        ks.get_note_by_slug = AsyncMock(
+            side_effect=lambda _kb, nid: (
+                _existing_note(note_id=nid) if nid == "stale-note" else None
+            )
+        )
+        tools, _ = _gated_tools(
+            None,
+            ks,
+            KnowledgeVerdict(action="SUPERSEDE", target_indices=[1], reason="replaced"),
+        )
+        patcher, calls = _capture_materialize()
+        with patcher:
+            result = self._write(tools, content="fresh content")
+        assert "superseded" in result, result
+        winner, loser = calls[0]["slug"], calls[-1]
+        assert loser["slug"] == "stale-note"
+        fields = _canonical_note_fields(calls)
+        assert fields["status"] == "superseded"
+        assert fields["superseded_by"] == winner
+
     def test_no_service_writes_ungated(self):
         # Sanity: the default (no verdict service) path is unchanged.
         kg = MagicMock()
@@ -4373,6 +4404,7 @@ def _stored_row(note, **over):
         type=fields["note_type"],
         content=body,
         description=fields.get("description"),
+        superseded_by=fields.get("superseded_by"),
         **over,
     )
 
@@ -4641,6 +4673,76 @@ class TestKbUpdateKeepsTheDescriptionWithNeo4j:
             )
         assert result.startswith("Updated **")
         assert _canonical_note_fields(calls)["description"] == "Why JWT beat OAuth."
+
+
+@pytest.fixture(params=["graph", "no-graph"])
+def _supersede_ctx(request):
+    """A context of either tier, over one stored note."""
+
+    def make(**stored):
+        note = {
+            "id": "old-note",
+            "type": "decision",
+            "title": "Old",
+            "content": "We use JWT.",
+            **stored,
+        }
+        if request.param == "graph":
+            ctx = _make_context()
+            ctx.knowledge_graph.read_note.return_value = _graph_existing(
+                content=note["content"], status=note.get("status", "active")
+            )
+            ctx.knowledge_graph.update_note.return_value = True
+        else:
+            ctx = _make_context_no_kg()
+        ctx.knowledge_store.get_note_by_slug.return_value = _stored_row(
+            note, status=note.get("status", "active")
+        )
+        return ctx
+
+    return make
+
+
+class TestSupersededByIsRecorded:
+    """The file names the note that replaced it, on both tiers."""
+
+    def _update(self, ctx, **kw):
+        tools, _ = _make_tools(ctx)
+        patcher, calls = _capture_materialize()
+        with patcher:
+            result = _invoke(_get_tool(tools, "kb_update"), {"note": "old-note", **kw})
+        return result, calls
+
+    def test_kb_update_writes_it(self, _supersede_ctx):
+        result, calls = self._update(
+            _supersede_ctx(), status="superseded", superseded_by="new-note"
+        )
+        assert result.startswith("Updated **"), result
+        assert "superseded by new-note" in result
+        fields = _canonical_note_fields(calls)
+        assert fields["status"] == "superseded"
+        assert fields["superseded_by"] == "new-note"
+
+    def test_a_handle_is_stored_as_its_slug(self, _supersede_ctx):
+        _, calls = self._update(_supersede_ctx(), superseded_by="project:new-note")
+        assert _canonical_note_fields(calls)["superseded_by"] == "new-note"
+
+    def test_a_later_update_keeps_it(self, _supersede_ctx):
+        ctx = _supersede_ctx(status="superseded", superseded_by="new-note")
+        _, calls = self._update(ctx, append="Kept for the record.")
+        assert _canonical_note_fields(calls)["superseded_by"] == "new-note"
+
+    def test_an_empty_string_removes_it(self, _supersede_ctx):
+        ctx = _supersede_ctx(status="superseded", superseded_by="new-note")
+        _, calls = self._update(ctx, status="active", superseded_by="")
+        assert _canonical_note_fields(calls)["superseded_by"] is None
+
+    def test_text_that_is_no_slug_is_refused(self, _supersede_ctx):
+        result, calls = self._update(
+            _supersede_ctx(), superseded_by="new note: the better one"
+        )
+        assert result.startswith("Error: superseded_by")
+        assert calls == []
 
 
 class TestKbUpdateKeepsTheFilesLinksWithNeo4j:

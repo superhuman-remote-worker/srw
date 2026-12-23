@@ -1093,6 +1093,18 @@ class TestGetNoteBySlug:
         assert await store.get_note_by_slug(uuid.uuid4(), "nope") is None
 
     @pytest.mark.asyncio
+    async def test_returns_the_note_that_replaced_it(self):
+        store, mock_db, _ = _make_store()
+        mock_db.fetchrow.return_value = {
+            "note_id": "n1",
+            "status": "superseded",
+            "superseded_by": "n2",
+        }
+        out = await store.get_note_by_slug(uuid.uuid4(), "n1")
+        assert "superseded_by" in mock_db.fetchrow.call_args[0][0]
+        assert out["superseded_by"] == "n2"
+
+    @pytest.mark.asyncio
     async def test_returns_the_files_description(self):
         # kb_update re-renders the file from this dict; without the field an
         # explicit description became the body's first sentence.

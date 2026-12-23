@@ -584,6 +584,7 @@ def _describe_update(
     confidence: Optional[str],
     add_links: Optional[List[dict]],
     tag_change: _TagResolution,
+    superseded_by: Optional[str] = None,
 ) -> List[str]:
     """The human-readable change list both kb_update paths report.
 
@@ -599,6 +600,10 @@ def _describe_update(
         changes.append("content appended")
     if status:
         changes.append(f"status → {status}")
+    if superseded_by:
+        changes.append(f"superseded by {superseded_by}")
+    elif superseded_by is not None:
+        changes.append("superseded_by removed")
     if confidence:
         changes.append(f"confidence → {confidence}")
     if tag_change.changed:
@@ -1030,6 +1035,7 @@ _REL_LINKS_RE = re.compile(
 )
 _REL_TARGET_RE = re.compile(r"\[[^\]\n]*\]\(([^)\n]+?)\.md\)")
 _TITLE_LINE_RE = re.compile(r"#\s+(.+)")
+_SLUG_RE = re.compile(r"[\w.-]+")
 
 
 def _relationship_line(line: str) -> Optional[List[Dict[str, str]]]:
@@ -1933,6 +1939,7 @@ def create_kb_tools(
         remove_tags: Optional[List[str]] = None,
         set_tags: Optional[List[str]] = None,
         project_id: Optional[str] = None,
+        superseded_by: Optional[str] = None,
     ) -> str:
         """Neo4j-less update: read the row from the store, apply the mutation in
         Python (the graph does this in Cypher), write the OKF file back.
@@ -2037,6 +2044,11 @@ def create_kb_tools(
                 "keywords": existing.get("keywords", []),
                 "confidence": new_confidence,
                 "status": new_status,
+                "superseded_by": (
+                    superseded_by
+                    if superseded_by is not None
+                    else existing.get("superseded_by")
+                ),
                 "relationships": _merge_relationships(
                     stored_links, inline_links, add_links
                 ),
@@ -2084,6 +2096,7 @@ def create_kb_tools(
                 confidence=confidence,
                 add_links=add_links,
                 tag_change=tag_change,
+                superseded_by=superseded_by,
             )
             return (
                 f"Updated **{_updated_handle(project_id, note)}**: "
@@ -2107,6 +2120,7 @@ def create_kb_tools(
         remove_tags: Optional[List[str]] = None,
         set_tags: Optional[List[str]] = None,
         project_id: Optional[str] = None,
+        superseded_by: Optional[str] = None,
     ) -> str:
         """Update canonical git first, then the optional Neo4j projection.
 
@@ -2135,6 +2149,7 @@ def create_kb_tools(
                 remove_tags=remove_tags,
                 set_tags=set_tags,
                 project_id=project_id,
+                superseded_by=superseded_by,
             )
 
         project_id = project_id or _get_project_id(context)
@@ -2172,6 +2187,7 @@ def create_kb_tools(
                     remove_tags=remove_tags,
                     set_tags=set_tags,
                     project_id=project_id,
+                    superseded_by=superseded_by,
                 )
             refusal = _marker_refusal(existing, content, append, note)
             if refusal:
@@ -2267,7 +2283,12 @@ def create_kb_tools(
                 "keywords": existing.get("keywords") or [],
                 "confidence": new_confidence,
                 "status": new_status,
-                "superseded_by": existing.get("superseded_by"),
+                # Like the description, only the file and its row hold it.
+                "superseded_by": (
+                    superseded_by
+                    if superseded_by is not None
+                    else prior_fields.get("superseded_by")
+                ),
                 "relationships": relationships,
             }
             if new_type in _TICKET_TYPES:
@@ -2361,6 +2382,7 @@ def create_kb_tools(
                 confidence=confidence,
                 add_links=add_links,
                 tag_change=tag_change,
+                superseded_by=superseded_by,
             )
 
             return (
@@ -2720,7 +2742,9 @@ def create_kb_tools(
                 )
 
             # Verdict SUPERSEDE: retire the stale note(s) the candidate replaces,
-            # pointing them at the new note (status=superseded + SUPERSEDED_BY).
+            # pointing them at the new note. The pointer goes into the retired
+            # note only: a link from the new, active note would keep the old
+            # one from ever being purged.
             if supersede_targets:
                 retired = []
                 retire_failures = []
@@ -2729,6 +2753,7 @@ def create_kb_tools(
                         retire_result = _update_existing(
                             t.note_id,
                             status="superseded",
+                            superseded_by=slug,
                             add_links=[{"target": slug, "type": "SUPERSEDED_BY"}],
                             # The stale note lives in the knowledge base the
                             # candidate was written to; retiring the default's
@@ -2787,6 +2812,7 @@ def create_kb_tools(
         add_links: Optional[List[dict]] = None,
         remove_tags: Optional[List[str]] = None,
         set_tags: Optional[List[str]] = None,
+        superseded_by: Optional[str] = None,
     ) -> str:
         """Update an existing knowledge note.
 
@@ -2816,6 +2842,8 @@ def create_kb_tools(
                 one removed, or it matches two work pools at once.
             set_tags: Replace the tag list entirely (wins over add_tags /
                 remove_tags when given).
+            superseded_by: Slug of the note that replaces this one; give it
+                together with status="superseded". An empty string removes it.
 
         Returns:
             Confirmation or error message
@@ -2825,6 +2853,13 @@ def create_kb_tools(
                 "Error: set_tags replaces the whole tag list — do not combine "
                 "it with add_tags/remove_tags in one call."
             )
+        if superseded_by:
+            _, superseded_by = split_note_handle(superseded_by)
+            if not _SLUG_RE.fullmatch(superseded_by):
+                return (
+                    "Error: superseded_by takes one note slug, e.g. "
+                    f"'chose-paseto'; got '{superseded_by}'."
+                )
         # A qualified handle picks the knowledge base this edit lands in.
         # `writable` marks the DEFAULT native, not the only writable one (B5):
         # gating on it here meant a session with two native knowledge bases
@@ -2866,6 +2901,7 @@ def create_kb_tools(
             add_links=add_links,
             remove_tags=remove_tags,
             set_tags=set_tags,
+            superseded_by=superseded_by,
         )
 
     @tool
@@ -3044,6 +3080,9 @@ def create_kb_tools(
                 if snapshot_marker:
                     lines.append(snapshot_marker)
 
+            if data.get("superseded_by"):
+                successor = _qualified(binding, data["superseded_by"])
+                lines.append(f"**Superseded by:** {successor}")
             if data.get("confidence"):
                 lines.append(f"**Confidence:** {data['confidence']}")
             if data.get("tags"):

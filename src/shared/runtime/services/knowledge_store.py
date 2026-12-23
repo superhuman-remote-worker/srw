@@ -2078,7 +2078,7 @@ class KnowledgeStore:
             """
             SELECT note_id, title, note_type, status, content, confidence,
                    tags, keywords, job_id, phase, created_at, modified_at,
-                   priority, ready_at, blob_sha, description
+                   priority, ready_at, blob_sha, description, superseded_by
             FROM knowledge_index
             WHERE kb_id = $1 AND note_id = $2 AND path IS NOT NULL
             LIMIT 1
@@ -2119,6 +2119,8 @@ class KnowledgeStore:
             # kb_update re-renders the file from this dict, and without it an
             # explicit description became the body's first sentence.
             "description": r.get("description"),
+            # The note that replaced this one, carried the same way.
+            "superseded_by": r.get("superseded_by"),
         }
 
     async def note_is_indexed(self, kb_id: uuid.UUID, note_id: str) -> bool:
