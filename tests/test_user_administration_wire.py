@@ -397,6 +397,59 @@ def test_list_users_is_authenticated_not_admin():
     assert wire.client.get("/api/users").status_code == 200
 
 
+_FULL_ROW = {
+    "id": USER_ID,
+    "display_name": "Ada",
+    "avatar_color": "#89b4fa",
+    "email": "ada@test",
+    "default_project_id": PROJECT_ID,
+    "is_admin": True,
+    "can_use_vm": True,
+    "is_approved": True,
+    "approved_at": "2026-01-01T00:00:00Z",
+    "approved_by": "00000000-0000-0000-0000-0000000000ad",
+    "keycloak_sub": "kc-1",
+    "created_at": "2026-01-01T00:00:00Z",
+}
+_ADMIN_ONLY = {
+    "is_admin",
+    "can_use_vm",
+    "is_approved",
+    "approved_at",
+    "approved_by",
+    "keycloak_sub",
+}
+
+
+def _directory(caller):
+    """The list and the single record, as ``caller`` reads them."""
+    store = _store(
+        list_users=AsyncMock(return_value=[dict(_FULL_ROW)]),
+        get_user=AsyncMock(return_value=dict(_FULL_ROW)),
+    )
+    client = _wire(store=store, user=caller).client
+    return [
+        client.get("/api/users").json()[0],
+        client.get(f"/api/users/{USER_ID}").json(),
+    ]
+
+
+@pytest.mark.parametrize(
+    "caller",
+    [USER, {**ADMIN, "is_admin": False, "real_is_admin": True}],
+    ids=["user", "admin viewing as a user"],
+)
+def test_a_user_reads_the_directory_without_the_admin_fields(caller):
+    """Who a person is, so they can be found and added to a project; not who
+    the admins are, who may use VMs or who waits for approval."""
+    short = {key: value for key, value in _FULL_ROW.items() if key not in _ADMIN_ONLY}
+    assert _directory(caller) == [short, short]
+
+
+def test_an_admin_reads_the_full_user_records():
+    assert _directory({**ADMIN, "is_admin": True}) == [_FULL_ROW, _FULL_ROW]
+
+
 def test_get_missing_user_is_404():
     wire = _wire(store=_store(get_user=AsyncMock(return_value=None)))
     resp = wire.client.get(f"/api/users/{USER_ID}")

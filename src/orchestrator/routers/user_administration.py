@@ -178,9 +178,12 @@ async def list_users(
         get_user_administration_dependencies
     ),
 ) -> list[dict[str, Any]]:
-    """List all users (requires authentication)."""
-    await dependencies.require_approved_user(request, dependencies.store)
-    return await user_administration.list_users(dependencies=dependencies.operations)
+    """List all users (requires authentication). Only an admin's list carries
+    the admin, VM and approval fields."""
+    viewer = await dependencies.require_approved_user(request, dependencies.store)
+    return await user_administration.list_users(
+        viewer=viewer, dependencies=dependencies.operations
+    )
 
 
 @router.get("/api/users/{user_id}")
@@ -192,10 +195,11 @@ async def get_user(
         get_user_administration_dependencies
     ),
 ) -> dict[str, Any]:
-    """Get a single user by ID (requires authentication)."""
-    await dependencies.require_approved_user(request, dependencies.store)
+    """Get a single user by ID (requires authentication). Only an admin reads
+    the admin, VM and approval fields."""
+    viewer = await dependencies.require_approved_user(request, dependencies.store)
     return await user_administration.get_user(
-        user_id=user_id, dependencies=dependencies.operations
+        viewer=viewer, user_id=user_id, dependencies=dependencies.operations
     )
 
 
