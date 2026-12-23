@@ -35,6 +35,7 @@ _SAFE_REASONS = {
     "workspace_start_failed",
     "restore_failed",
     "disk_missing",
+    "disk_goes_with_vm",
     "execution_manifest_changed",
     "job_admission_expired",
 }

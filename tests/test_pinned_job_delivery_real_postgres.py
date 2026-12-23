@@ -1744,6 +1744,39 @@ async def test_other_unresolved_claim_wins_before_nomination(db, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer,reason", [(True, "disk_goes_with_vm"), (None, "disk_unconfirmed")]
+)
+async def test_pinned_release_stops_no_agent_while_the_vm_may_take_its_disk(
+    db, monkeypatch, answer, reason
+):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from orchestrator.services import vm_idle_lifecycle as module
+
+    owner, _, _, revision, episode, identity = await _due_pinned_route(db, monkeypatch)
+    store = module.VMIdleLifecycleStore(db)
+    admitted = await store.admit_release(
+        str(owner),
+        episode_id=episode["episode_id"],
+        revision=revision,
+        identity=identity,
+    )
+    service = module.VMIdleLifecycleService(
+        db,
+        SimpleNamespace(vm_takes_its_disk=AsyncMock(return_value=answer)),
+        object(),
+    )
+    service._stop_pinned_agent = AsyncMock(return_value=False)
+    operation = await store.claim(str(admitted["id"]), claimant=service.claimant)
+
+    assert not await service._release(operation, current=lambda: True)
+
+    service._stop_pinned_agent.assert_not_awaited()
+    assert (await store.get_operation(str(admitted["id"])))["reason"] == reason
+
+
+@pytest.mark.asyncio
 async def test_pinned_release_never_acquires_vm_permit_without_exact_agent_stop(
     db,
     monkeypatch,
@@ -1771,6 +1804,9 @@ async def test_pinned_release_never_acquires_vm_permit_without_exact_agent_stop(
                 identity["vm_uid"],
                 identity["pvc_uid"],
             )
+
+        async def vm_takes_its_disk(self, job_id, captured):
+            return False
 
     async def forbidden_permit(*args, **kwargs):
         pytest.fail("VM permit acquired before pinned agent stop proof")
@@ -1811,6 +1847,9 @@ async def test_pinned_release_records_terminal_then_absence_before_vm_permit(
                 identity["vm_uid"],
                 identity["pvc_uid"],
             )
+
+        async def vm_takes_its_disk(self, job_id, captured):
+            return False
 
     class AgentPods:
         is_available = True

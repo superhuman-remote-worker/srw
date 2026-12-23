@@ -71,6 +71,9 @@ START_TIMED_OUT = "start_timed_out"
 START_FAILED = "workspace_start_failed"
 RESTORE_FAILED = "restore_failed"
 DISK_MISSING = "disk_missing"
+# Why a VM is not stopped: its disk would go with it, or nobody says it stays.
+DISK_GOES_WITH_VM = "disk_goes_with_vm"
+DISK_UNCONFIRMED = "disk_unconfirmed"
 # Refusals of a start that asking again cannot change, and their public names.
 _FINAL_REFUSALS = {
     RETAINED_DISK_GONE: DISK_MISSING,
@@ -156,9 +159,9 @@ def _refused(owner_kind: str, owner_id: Any, reason: str) -> None:
         _logged_refusals.clear()
     _logged_refusals.add(key)
     logger.log(
-        # This one does not go away by waiting.
+        # These do not go away by waiting.
         logging.WARNING
-        if reason == "retained_network_profile_unproven"
+        if reason in {"retained_network_profile_unproven", DISK_GOES_WITH_VM}
         else logging.INFO,
         "VM idle release held for %s %s: %s",
         *key,
@@ -4517,6 +4520,38 @@ class VMIdleLifecycleService:
             )
         return False
 
+    async def _disk_risk(
+        self, owner_id: str, identity: VMTeardownIdentity
+    ) -> str | None:
+        """Why stopping exactly this VM could cost its disk, or None.
+
+        The setting says nothing about one VM: an older one owns its disk, and
+        Kubernetes deletes that with the VM, also when it is to be kept.
+        """
+        takes = await self.provisioner.vm_takes_its_disk(owner_id, identity)
+        if takes is False:
+            return None
+        return DISK_UNCONFIRMED if takes is None else DISK_GOES_WITH_VM
+
+    async def _release_risk(self, operation: Mapping[str, Any]) -> str | None:
+        """The same for an admitted release, asked before each of its stops."""
+        return await self._disk_risk(
+            str(operation["owner_id"]),
+            VMTeardownIdentity(
+                provision_generation=str(operation["provision_generation"]),
+                vm_uid=str(operation["vm_uid"]),
+                rootdisk_pvc_uid=str(operation["pvc_uid"]),
+            ),
+        )
+
+    async def _held_for_disk(self, operation: Mapping[str, Any], risk: str) -> bool:
+        return await self._held(
+            operation,
+            risk,
+            attention=risk == DISK_GOES_WITH_VM,
+            waits_since=operation["admitted_at"],
+        )
+
     async def nominate(self, *, limit: int = 16) -> int:
         if os.getenv("WORKSPACE_IDLE_RELEASE_ENABLED", "false").lower() != "true":
             return 0
@@ -4575,6 +4610,9 @@ class VMIdleLifecycleService:
                 ):
                     _refused("job", job_id, "capture_identity_changed")
                     continue
+                if risk := await self._disk_risk(job_id, identity):
+                    _refused("job", job_id, risk)
+                    continue
                 if await self.store.admit_release(
                     job_id,
                     episode_id=episode.episode_id,
@@ -4628,6 +4666,9 @@ class VMIdleLifecycleService:
                         or not all(exact.values())
                     ):
                         _refused("thread", thread_id, "capture_identity_changed")
+                        continue
+                    if risk := await self._disk_risk(thread_id, identity):
+                        _refused("thread", thread_id, risk)
                         continue
                     if await self.thread_retirement.thread_turn_in_flight(thread):
                         _refused("thread", thread_id, "turn_in_flight")
@@ -4931,6 +4972,8 @@ class VMIdleLifecycleService:
         if _release_kind(operation) == "pinned_thread":
             return await self._release_thread(operation, current=current)
         if _release_kind(operation) == "pinned_job":
+            if risk := await self._release_risk(operation):
+                return await self._held_for_disk(operation, risk)
             if not await self._stop_pinned_agent(operation, current=current):
                 await self.store.hold(
                     str(operation["id"]),
@@ -4966,6 +5009,9 @@ class VMIdleLifecycleService:
                 reason="capture_identity_changed",
             )
             return False
+        # The next step stops the guest's processes and deletes the VM.
+        if risk := await self._release_risk(operation):
+            return await self._held_for_disk(operation, risk)
         permit = await acquire_vm_cleanup_permit(
             self.recovery_store,
             owner_kind="job",
@@ -5049,6 +5095,9 @@ class VMIdleLifecycleService:
                 or thread.get("runtime_retirement_authorized_at") is None
             ):
                 return await self._held(operation, "owner_changed")
+            # Before the first stop. The actuator asks again before the VM's.
+            if risk := await self._release_risk(operation):
+                return await self._held_for_disk(operation, risk)
             context = _object(thread.get("runtime_retirement_context"))
 
             async def _settle(current_thread: dict[str, Any]) -> bool:

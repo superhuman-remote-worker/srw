@@ -1102,6 +1102,7 @@ class WakingSession:
                 mode="off",
                 lifecycle_available=False,
                 attest_workspace_runtime=self._attest,
+                vm_takes_its_disk=answers(False),
             ),
             None,
             thread_workspace_suspension=SimpleNamespace(
@@ -2356,6 +2357,9 @@ async def test_every_refusal_has_a_reason_while_a_session_falls_asleep(
     def flow(*states):
         return (service, "thread_retirement", funnel(*states))
 
+    def disk(answer):
+        return (service.provisioner, "vm_takes_its_disk", answers(answer))
+
     async def attest_nothing(_operation):
         return None
 
@@ -2373,6 +2377,24 @@ async def test_every_refusal_has_a_reason_while_a_session_falls_asleep(
         "another end": (
             "owner_changed",
             {"patch": [flow(), reads({**row, "runtime_retirement_token": None})]},
+        ),
+        # Asked before the first stop: the agent goes on too.
+        "the disk goes with the VM": (
+            "disk_goes_with_vm",
+            {"patch": [flow(), disk(True)]},
+        ),
+        "nobody says where the disk stays": (
+            "disk_unconfirmed",
+            {"patch": [flow(), disk(None)]},
+        ),
+        "nobody says it for long": (
+            "disk_unconfirmed",
+            {
+                "patch": [flow(), disk(None)],
+                "operation": {
+                    "admitted_at": datetime.now(timezone.utc) - timedelta(minutes=11)
+                },
+            },
         ),
         "lost after the first try": (
             lost,
@@ -2475,7 +2497,10 @@ async def test_every_refusal_has_a_reason_while_a_session_falls_asleep(
         ),
     }
     for name, (reason, case) in cases.items():
-        goes_on = reason == lost or name == "no proof of the stop"
+        goes_on = reason == lost or name in {
+            "no proof of the stop",
+            "nobody says where the disk stays",
+        }
         case["phase"] = "releasing" if goes_on else "release_held"
     await held_steps(db, monkeypatch, caplog, session, "_release_thread", cases)
 
@@ -2797,6 +2822,26 @@ async def test_every_refusal_has_a_reason_when_owners_are_looked_for(
             {"thread": thread, "attested": {"launcher_pod_uid": None}},
         ),
         "a session in a turn": ("turn_in_flight", "thread", {"thread": thread}),
+        "a job whose disk goes with the VM": (
+            "disk_goes_with_vm",
+            "job",
+            {"jobs": [owner], "provisioner": {"vm_takes_its_disk": answers(True)}},
+        ),
+        "a job of whose disk nobody says it": (
+            "disk_unconfirmed",
+            "job",
+            {"jobs": [owner], "provisioner": {"vm_takes_its_disk": answers(None)}},
+        ),
+        "a session whose disk goes with the VM": (
+            "disk_goes_with_vm",
+            "thread",
+            {"thread": thread, "provisioner": {"vm_takes_its_disk": answers(True)}},
+        ),
+        "a session of whose disk nobody says it": (
+            "disk_unconfirmed",
+            "thread",
+            {"thread": thread, "provisioner": {"vm_takes_its_disk": answers(None)}},
+        ),
     }
     for name, (reason, kind, case) in cases.items():
         async with undone(db, monkeypatch, case.get("sql", ())) as patch:
@@ -2814,6 +2859,7 @@ async def test_every_refusal_has_a_reason_when_owners_are_looked_for(
                                 **{**vars(attested), **case.get("attested", {})}
                             )
                         ),
+                        "vm_takes_its_disk": answers(False),
                         **case.get("provisioner", {}),
                     }
                 ),
@@ -2838,8 +2884,10 @@ async def test_every_refusal_has_a_reason_when_owners_are_looked_for(
                 "job": f"job {(case.get('jobs') or [''])[0]}",
                 "thread": f"thread {stranger}",
             }[kind]
+            # Waiting does not help a VM that owns its disk.
+            level = logging.WARNING if reason == "disk_goes_with_vm" else logging.INFO
             assert said == (
-                [(logging.INFO, f"VM idle release held for {about}: {reason}")]
+                [(level, f"VM idle release held for {about}: {reason}")]
                 if reason
                 else []
             ), name

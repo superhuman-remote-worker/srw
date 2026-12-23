@@ -1668,6 +1668,59 @@ async def test_retained_exact_disk_reuses_same_permit_without_dv_write(
 
 
 @pytest.mark.asyncio
+async def test_a_vm_made_on_a_kept_disk_does_not_take_it_along(setup):
+    """A wake that failed gives its VM back and asks to keep the disk."""
+    ctrl, api, authority, payload = setup
+    job, name = payload["job_id"], "agent-vm-" + payload["job_id"]
+    disk = {
+        "name": name + "-rootdisk",
+        "namespace": settings.VM_NAMESPACE,
+        "labels": {"srw.io/owner-kind": "job", "srw.io/owner-id": job},
+    }
+    dv_uid, pvc_uid = str(uuid4()), str(uuid4())
+    api.objects["DataVolume", disk["name"]] = {
+        "apiVersion": "cdi.kubevirt.io/v1beta1",
+        "kind": "DataVolume",
+        "metadata": {**disk, "uid": dv_uid},
+        "status": {"phase": "Succeeded"},
+    }
+    api.objects["PersistentVolumeClaim", disk["name"]] = {
+        "apiVersion": "v1",
+        "kind": "PersistentVolumeClaim",
+        "metadata": {
+            **disk,
+            "uid": pvc_uid,
+            "ownerReferences": [
+                {"kind": "DataVolume", "uid": dv_uid, "controller": True}
+            ],
+        },
+    }
+    authority.row["expected_pvc_uid"] = pvc_uid
+    result = await poll_until_terminal(ctrl._do_create_serialized, payload)
+    assert result["status"] == "created"
+
+    # What the controller then answers about exactly this VM.
+    kinds = {
+        "datavolumes": "DataVolume",
+        "virtualmachines": "VirtualMachine",
+        "virtualmachineinstances": "VirtualMachineInstance",
+    }
+    ctrl.k8s_client.get_namespaced_custom_object = lambda **kw: api.read(
+        kinds[kw["plural"]], kw["name"]
+    )
+    ctrl.core_api.list_namespaced_pod = lambda **kw: SimpleNamespace(items=[])
+    status = await ctrl._do_status(
+        job, payload["provision_generation"], exact_absence=True
+    )
+    assert status["vm_uid"] == result["vm_uid"]
+    assert status["rootdisk_pvc_uid"] == pvc_uid
+    assert status["rootdisk_outlives_vm"] is True
+    # Nor does the disk name the VM as its owner.
+    assert api.objects["DataVolume", disk["name"]]["metadata"]["uid"] == dv_uid
+    assert "ownerReferences" not in api.objects["DataVolume", disk["name"]]["metadata"]
+
+
+@pytest.mark.asyncio
 async def test_periodic_carrier_observer_adopts_after_lost_vm_reply_without_post(
     setup, caplog
 ):

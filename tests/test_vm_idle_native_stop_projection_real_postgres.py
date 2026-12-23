@@ -325,6 +325,7 @@ async def test_reconstructed_release_reuses_completed_permit_without_second_dele
         side_effect=AssertionError("must not repeat completed physical delete")
     )
     provisioner.attest_vm_idle_stop = AsyncMock(return_value=evidence)
+    provisioner.vm_takes_its_disk = AsyncMock(return_value=False)
     service = VMIdleLifecycleService(db, provisioner, VMWorkspaceRecoveryStore(db))
     claimed = await service.store.claim(str(operation["id"]), claimant=service.claimant)
     assert claimed is not None

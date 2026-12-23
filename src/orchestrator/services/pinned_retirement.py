@@ -122,6 +122,18 @@ class PinnedRetirementOperations:
         if not purge_disk and await self._idle_release_owns_vm_stop(
             thread_id, retirement
         ):
+            # Sleep keeps the disk, so a VM that may take it along is not stopped.
+            if (
+                await self.dependencies.vm_provisioner.vm_takes_its_disk(
+                    thread_id, identity
+                )
+                is not False
+            ):
+                self.dependencies.logger.warning(
+                    "Idle VM stop of thread %s refused: its disk may go with it",
+                    thread_id,
+                )
+                return None
             idle_permit = await acquire_vm_cleanup_permit(
                 self.dependencies.recovery_store,
                 owner_kind="thread",

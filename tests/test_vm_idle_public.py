@@ -109,6 +109,23 @@ def test_a_held_wake_names_why_the_vm_did_not_start(reason, shown):
 @pytest.mark.parametrize(
     "reason,shown",
     [
+        ("disk_goes_with_vm", "disk_goes_with_vm"),
+        # Nobody answered: the general words are the true ones.
+        ("disk_unconfirmed", "workspace_attention"),
+    ],
+)
+def test_a_held_release_says_when_the_disk_would_go_with_the_vm(reason, shown):
+    row = _owner()
+    row["idle_phase"], row["idle_reason"] = "release_held", reason
+    assert project_vm_idle_state(row) == {
+        "state": "release_held",
+        "reason_code": shown,
+    }
+
+
+@pytest.mark.parametrize(
+    "reason,shown",
+    [
         ("resource_reservation_unavailable", "resource_reservation_unavailable"),
         ("start_timed_out", "start_timed_out"),
         # A start that is on its way needs no words, and no private ones.

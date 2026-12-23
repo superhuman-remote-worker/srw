@@ -1188,6 +1188,7 @@
         "startTimedOut": "Der Arbeitsbereich ist nicht rechtzeitig gestartet; SRW versucht es selbst erneut.",
         "startOverdue": "Der Arbeitsbereich ist nicht rechtzeitig gestartet. SRW übernimmt ihn, sobald er läuft. Wenn es dabei bleibt, brechen Sie den Job ab oder beenden Sie die Sitzung.",
         "diskMissing": "Die Festplatte des Arbeitsbereichs ist nicht auffindbar, deshalb kann er nicht starten. Brechen Sie den Job ab oder beenden Sie die Sitzung.",
+        "diskGoesWithVm": "SRW lässt diesen Arbeitsbereich laufen, weil seine Festplatte sonst mit gelöscht werden könnte. Bitte wenden Sie sich an Ihre Systemadministration.",
         "settingsChanged": "Die Einstellungen dieses Jobs wurden nach seinem Start geändert, deshalb kann sein Arbeitsbereich nicht wieder starten. Brechen Sie den Job ab und erstellen Sie einen neuen.",
         "timeLimitPassed": "Das Zeitlimit dieses Jobs ist abgelaufen, deshalb kann sein Arbeitsbereich nicht wieder starten. Brechen Sie den Job ab und erstellen Sie einen neuen."
       },

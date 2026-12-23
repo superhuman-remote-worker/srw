@@ -591,6 +591,9 @@ async def test_nomination_pages_past_blocked_head_and_wraps(db, monkeypatch):
                 rootdisk_pvc_uid=vm["rootdisk_pvc_uid"],
             )
 
+        async def vm_takes_its_disk(self, job_id, captured):
+            return False
+
     module = import_module("orchestrator.services.vm_idle_lifecycle")
     service = module.VMIdleLifecycleService(db, Provisioner(), object())
     assert await service.nominate(limit=16) == 0
@@ -880,6 +883,10 @@ async def test_reconcile_replays_ambiguous_stop_without_publishing_early(
                 ssh_host="10.42.0.91",
                 ssh_port=22,
             )
+
+        async def vm_takes_its_disk(self, job_id, captured):
+            assert captured.vm_uid == identity["vm_uid"]
+            return False
 
         async def release_vm_captured(self, job_id, captured, **kwargs):
             self.calls += 1
@@ -1687,3 +1694,110 @@ async def test_an_unreachable_stateless_vm_falls_asleep_on_the_second_try(
     assert (await one_pass())[0] == "suspended"
     assert controller.deletes == [{"purge_disk": False}]
     assert controller.disk_present
+
+
+@pytest.mark.asyncio
+async def test_a_vm_that_takes_its_disk_is_never_put_to_sleep(db, monkeypatch, caplog):
+    """A VM from before the setting owns its disk: it goes with the VM."""
+    from unittest.mock import AsyncMock
+
+    from orchestrator.services import vm_provisioner
+    from orchestrator.services.vm_workspace_recovery_store import (
+        VMWorkspaceRecoveryStore,
+    )
+    from tests.test_vm_lifecycle_cleanup_real_postgres import ControllerFake
+
+    for key, value in {
+        "WORKSPACE_IDLE_RELEASE_ENABLED": "true",
+        "VM_CREATION_RETRY_ENABLED": "true",
+        "VM_REMOTE_OPERATION_PROTOCOL_ENABLED": "true",
+        "VM_MODE": "same-cluster",
+        "VM_CONTROLLER_URL": "http://controller.invalid",
+        "VM_PERSISTENT_ROOTDISK": "true",
+        "VM_LIFECYCLE_HMAC_SECRET": "x" * 64,
+    }.items():
+        monkeypatch.setenv(key, value)
+    stop_in_the_guest = AsyncMock(return_value=True)
+    monkeypatch.setattr(
+        vm_provisioner, "retire_managed_repository_processes", stop_in_the_guest
+    )
+    await _schema(db)
+    owner, _, identity = await seed_wait(db)
+    module = import_module("orchestrator.services.vm_idle_lifecycle")
+    monkeypatch.setattr(module, "_logged_refusals", set())
+    controller = ControllerFake(identity)
+    controller.connect(db)
+    controller.attest_workspace_runtime = AsyncMock(
+        return_value=SimpleNamespace(
+            workspace_generation=identity["generation"],
+            vm_uid=identity["vm_uid"],
+            vmi_uid=identity["vmi_uid"],
+            launcher_pod_uid=identity["launcher_uid"],
+            rootdisk_pvc_uid=identity["pvc_uid"],
+        )
+    )
+    service = module.VMIdleLifecycleService(
+        db, controller, VMWorkspaceRecoveryStore(db)
+    )
+    ask = controller._query_http
+
+    def owned():
+        controller.owns_disk = True
+
+    def an_old_controller():
+        controller.hides = {"rootdisk_outlives_vm"}
+
+    def no_answer():
+        controller._query_http = AsyncMock(return_value=None)
+
+    def clear():
+        controller.owns_disk, controller.hides = False, set()
+        controller._query_http = ask
+
+    async def vm_status():
+        return await db.fetchval(
+            "SELECT context->'vm'->>'status' FROM jobs WHERE id=$1", owner
+        )
+
+    async def operation():
+        return tuple(
+            await db.fetchrow("SELECT phase,reason FROM vm_idle_operations") or ()
+        )
+
+    doubts = {
+        owned: "disk_goes_with_vm",
+        an_old_controller: "disk_goes_with_vm",
+        no_answer: "disk_unconfirmed",
+    }
+    for doubt, reason in doubts.items():
+        module._logged_refusals.clear()
+        caplog.clear()
+        doubt()
+        service._nomination_cursor = None
+        assert await service.nominate() == 0, doubt.__name__
+        assert f"held for job {owner}: {reason}" in caplog.text
+        assert await operation() == () and await vm_status() == "ready"
+        clear()
+
+    # Clear when the VM was chosen, and not any more when it is to be stopped.
+    service._nomination_cursor = None
+    assert await service.nominate() == 1
+    for doubt, reason in doubts.items():
+        doubt()
+        await db.execute("UPDATE vm_idle_operations SET retry_after=clock_timestamp()")
+        assert await service.reconcile_once() == 0
+        assert (await operation())[1] == reason, doubt.__name__
+        assert controller.vm_present and controller.disk_present
+        assert controller.deletes == []
+        # Nothing was begun: neither in the guest nor as a clean-up.
+        stop_in_the_guest.assert_not_awaited()
+        assert not await db.fetchval(
+            "SELECT count(*) FROM vm_workspace_cleanup_admissions "
+            "WHERE completed_at IS NULL"
+        )
+        clear()
+
+    await db.execute("UPDATE vm_idle_operations SET retry_after=clock_timestamp()")
+    assert await service.reconcile_once() == 1
+    assert (await operation())[0] == "suspended"
+    assert controller.deletes == [{"purge_disk": False}] and controller.disk_present
