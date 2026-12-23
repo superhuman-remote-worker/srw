@@ -14,6 +14,15 @@ import json
 import re
 from typing import Any
 
+from shared.hidden_credentials import (
+    HIDDEN_VALUE,
+    URL_AUTHORITY,
+    hide_transport_credentials,
+    is_credential_header,
+    is_header_map,
+    is_hidden_url,
+)
+
 
 # Key names (case-insensitive) whose VALUE is always a credential. The suffix
 # match covers the ``env_keys`` block (EMBEDDING_API_KEY, OPENROUTER_API_KEY,
@@ -99,9 +108,6 @@ def redact_config_override(co: Any) -> Any:
     return co
 
 
-_URL_AUTHORITY = re.compile(r"^(\s*([A-Za-z][A-Za-z0-9+.\-]*)://)([^/?#]*)")
-
-
 def strip_url_userinfo(value: Any) -> Any:
     """Return a copy of ``value`` with the ``user:password@`` part taken out of
     every string, at any depth, that is a URL.
@@ -116,7 +122,7 @@ def strip_url_userinfo(value: Any) -> Any:
         return {k: strip_url_userinfo(v) for k, v in value.items()}
     if isinstance(value, list):
         return [strip_url_userinfo(v) for v in value]
-    if not isinstance(value, str) or (match := _URL_AUTHORITY.match(value)) is None:
+    if not isinstance(value, str) or (match := URL_AUTHORITY.match(value)) is None:
         return value
     prefix, scheme, authority = match.groups()
     userinfo, at, host = authority.rpartition("@")
@@ -147,12 +153,18 @@ def _public_config_view(value: Any, path: tuple[str, ...] = ()) -> Any:
     return value
 
 
+def _reader_view(value: Any, path: tuple[str, ...] = ()) -> Any:
+    """What a reader of ``value`` at ``path`` sees."""
+    return hide_transport_credentials(_public_config_view(value, path))
+
+
 def redact_public_config_override(co: Any) -> Any:
     """The browser-facing view of a stored config override.
 
     The job API's policy (``job_projection.redact_job_config_override``):
     :func:`redact_config_override` plus the ``workspace.remote`` transport block
-    (SSH coordinates injected at dispatch). JSONB arrives from asyncpg as text,
+    (SSH coordinates injected at dispatch), and :func:`hide_transport_credentials`
+    for what a header or a URL carries. JSONB arrives from asyncpg as text,
     so a string is parsed and returned as an object; one that does not parse is
     dropped rather than risk returning a raw secret.
 
@@ -166,7 +178,7 @@ def redact_public_config_override(co: Any) -> Any:
             co = json.loads(co)
         except (json.JSONDecodeError, TypeError):
             return None
-    return _public_config_view(co)
+    return _reader_view(co)
 
 
 # Name parts that say WHERE a request goes (``base_url``, ``EMBEDDING_BASE_URL``,
@@ -242,6 +254,11 @@ def restore_hidden_config_values(incoming: Any, stored: Any) -> Any:
       unchanged, or a list element equal to a stored element's public view.
     * A hidden key the write sends itself, in any letter case and ``null``
       included, is never overwritten.
+    * A :data:`HIDDEN_VALUE` mark in a header or a URL comes back as the stored
+      value under the same two rules, a header only while the ``model`` of the
+      section it belongs to is the same. A mark that is not put back stays in
+      the result; the caller refuses it or takes it out
+      (:func:`take_out_hidden_values`).
 
     It does not make a restored key safe against every edit: a change that is
     not an endpoint (a model, a tool list) keeps the keys of sections it did not
@@ -254,18 +271,36 @@ def restore_hidden_config_values(incoming: Any, stored: Any) -> Any:
             stored = json.loads(stored)
         except (json.JSONDecodeError, TypeError):
             return incoming
-    if _endpoint_values(incoming) != _endpoint_values(_public_config_view(stored)):
+    if _endpoint_values(hide_transport_credentials(incoming)) != _endpoint_values(
+        _reader_view(stored)
+    ):
         return incoming
     return _restore_hidden(incoming, stored, ())
 
 
+def _restore_headers(incoming: dict, stored: dict) -> dict:
+    return {
+        name: stored[name]
+        if held == HIDDEN_VALUE
+        and is_credential_header(name)
+        and stored.get(name) is not None
+        else held
+        for name, held in incoming.items()
+    }
+
+
 def _restore_hidden(incoming: Any, stored: Any, path: tuple[str, ...]) -> Any:
     if isinstance(incoming, dict) and isinstance(stored, dict):
-        out = {
-            k: _restore_hidden(v, stored[k], (*path, k)) if k in stored else v
-            for k, v in incoming.items()
-        }
-        if _public_config_view(incoming, path) == _public_config_view(stored, path):
+        same_model = incoming.get("model") == stored.get("model")
+        out = {}
+        for k, v in incoming.items():
+            if k not in stored:
+                out[k] = v
+            elif is_header_map(k, v) and is_header_map(k, stored[k]):
+                out[k] = _restore_headers(v, stored[k]) if same_model else v
+            else:
+                out[k] = _restore_hidden(v, stored[k], (*path, k))
+        if _reader_view(incoming, path) == _reader_view(stored, path):
             sent = {k.lower() for k in incoming}
             for k, v in stored.items():
                 if k.lower() not in sent and _hidden_config_key(path, k):
@@ -280,7 +315,7 @@ def _restore_hidden(incoming: Any, stored: Any, path: tuple[str, ...]) -> Any:
                 (
                     i
                     for i, candidate in enumerate(unmatched)
-                    if _public_config_view(candidate, element_path) == item
+                    if _reader_view(candidate, element_path) == item
                 ),
                 None,
             )
@@ -288,6 +323,12 @@ def _restore_hidden(incoming: Any, stored: Any, path: tuple[str, ...]) -> Any:
                 item if match is None else copy.deepcopy(unmatched.pop(match))
             )
         return out_list
+    if (
+        isinstance(stored, str)
+        and is_hidden_url(incoming)
+        and incoming == hide_transport_credentials(stored)
+    ):
+        return stored
     return incoming
 
 

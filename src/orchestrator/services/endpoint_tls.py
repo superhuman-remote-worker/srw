@@ -24,6 +24,7 @@ from orchestrator.services.provider_catalog import (
     _endpoint_is_subscription_proxy,
     _service_adapter,
 )
+from shared.hidden_credentials import hide_transport_credentials
 from shared.tls_pinning import (
     CertificateChangedError,
     TlsInspection,
@@ -242,8 +243,8 @@ async def preflight(
 
 
 def models_url(endpoint: Mapping[str, Any]) -> str:
-    """The URL the model-list probe would call."""
-    return str(endpoint["base_url"]).rstrip("/") + "/models"
+    """The URL the model-list probe would call, as an admin is shown it."""
+    return hide_transport_credentials(str(endpoint["base_url"]).rstrip("/") + "/models")
 
 
 def blocked_error(tls: Mapping[str, Any]) -> str:

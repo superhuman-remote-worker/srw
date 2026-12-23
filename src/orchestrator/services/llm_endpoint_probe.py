@@ -30,6 +30,7 @@ from typing import Any
 import re
 import httpx
 
+from shared.hidden_credentials import hide_transport_credentials
 from shared.runtime.core.model_registry import family_of
 from shared.runtime.core.transport_resolution import wire_model_id
 from shared.tls_pinning import TlsPin, httpx_client_kwargs
@@ -176,6 +177,7 @@ async def probe_endpoint_models(
     no request.
     """
     probe_url = base_url.rstrip("/") + "/models"
+    shown_url = hide_transport_credentials(probe_url)
     headers: dict[str, str] = {}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -190,7 +192,7 @@ async def probe_endpoint_models(
             ok=False,
             status=None,
             error=f"{type(e).__name__}: {e}",
-            probe_url=probe_url,
+            probe_url=shown_url,
         )
 
     if not (200 <= resp.status_code < 300):
@@ -200,11 +202,11 @@ async def probe_endpoint_models(
             # JSON error bodies (a bad key, an unknown route) are what LLM
             # servers send and stay verbatim.
             error=(
-                _web_page_error(resp, probe_url)
+                _web_page_error(resp, shown_url)
                 if _is_web_page(resp)
                 else (resp.text[:500] if resp.text else None)
             ),
-            probe_url=probe_url,
+            probe_url=shown_url,
         )
 
     try:
@@ -214,11 +216,11 @@ async def probe_endpoint_models(
             ok=False,
             status=resp.status_code,
             error=(
-                _web_page_error(resp, probe_url)
+                _web_page_error(resp, shown_url)
                 if _is_web_page(resp)
                 else f"Response body is not JSON: {e}"
             ),
-            probe_url=probe_url,
+            probe_url=shown_url,
         )
 
     raw = payload.get("data") if isinstance(payload, dict) else payload
@@ -227,7 +229,7 @@ async def probe_endpoint_models(
             ok=True,
             status=resp.status_code,
             error=None,
-            probe_url=probe_url,
+            probe_url=shown_url,
             models=[],
         )
 
@@ -280,7 +282,7 @@ async def probe_endpoint_models(
         ok=True,
         status=resp.status_code,
         error=None,
-        probe_url=probe_url,
+        probe_url=shown_url,
         models=models,
     )
 
@@ -341,6 +343,7 @@ async def probe_endpoint_capability(
         capability, wire_model_id(model, base_url)
     )
     probe_url = base_url.rstrip("/") + path
+    shown_url = hide_transport_credentials(probe_url)
     headers: dict[str, str] = {}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -351,31 +354,31 @@ async def probe_endpoint_capability(
         ) as client:
             resp = await client.post(probe_url, headers=headers, json=body)
     except httpx.HTTPError as e:
-        return ProbeResult(False, None, f"{type(e).__name__}: {e}", probe_url)
+        return ProbeResult(False, None, f"{type(e).__name__}: {e}", shown_url)
 
     status = resp.status_code
     if _is_web_page(resp):
         return ProbeResult(
             False,
             status,
-            f"HTTP {status}: {probe_url} answered with a web page, not a "
+            f"HTTP {status}: {shown_url} answered with a web page, not a "
             f"{capability} response.",
-            probe_url,
+            shown_url,
         )
     if not (200 <= status < 300):
-        return ProbeResult(False, status, resp.text[:500] or None, probe_url)
+        return ProbeResult(False, status, resp.text[:500] or None, shown_url)
     try:
         payload = resp.json()
     except ValueError as e:
-        return ProbeResult(False, status, f"Response body is not JSON: {e}", probe_url)
+        return ProbeResult(False, status, f"Response body is not JSON: {e}", shown_url)
     if not (isinstance(payload, dict) and payload.get(result_field)):
         return ProbeResult(
             False,
             status,
-            f"HTTP {status}: {probe_url} answered without a {capability} result.",
-            probe_url,
+            f"HTTP {status}: {shown_url} answered without a {capability} result.",
+            shown_url,
         )
-    return ProbeResult(True, status, None, probe_url)
+    return ProbeResult(True, status, None, shown_url)
 
 
 # Health routes of the services the chart can deploy (the chart's own probes
@@ -405,20 +408,21 @@ async def probe_service_health(
         )
     path, operation = route
     probe_url = base_url.rstrip("/").removesuffix(operation) + path
+    shown_url = hide_transport_credentials(probe_url)
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
             resp = await client.get(probe_url)
     except httpx.HTTPError as e:
-        return ProbeResult(False, None, f"{type(e).__name__}: {e}", probe_url)
+        return ProbeResult(False, None, f"{type(e).__name__}: {e}", shown_url)
     status = resp.status_code
     if _is_web_page(resp):
         return ProbeResult(
             False,
             status,
-            f"HTTP {status}: {probe_url} answered with a web page, not a health "
+            f"HTTP {status}: {shown_url} answered with a web page, not a health "
             "status.",
-            probe_url,
+            shown_url,
         )
     if not (200 <= status < 300):
-        return ProbeResult(False, status, resp.text[:500] or None, probe_url)
-    return ProbeResult(True, status, None, probe_url)
+        return ProbeResult(False, status, resp.text[:500] or None, shown_url)
+    return ProbeResult(True, status, None, shown_url)

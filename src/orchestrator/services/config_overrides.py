@@ -22,6 +22,7 @@ from orchestrator.services.agent_pod_entrypoint import (
     InvalidConfigNameError,
     validate_config_name,
 )
+from shared.hidden_credentials import HIDDEN_VALUE, take_out_hidden_values
 from shared.orch_surface.jobs._utils import transport_key_paths
 
 
@@ -48,6 +49,25 @@ def refuse_caller_transport_keys(config_override: Any) -> None:
                 + "). Routing is resolved server-side from the model ID — pass "
                 '{"llm": {"model": "<id>"}} and pin any custom endpoint in the '
                 "model catalog (Settings -> Models)."
+            ),
+        )
+
+
+def refuse_hidden_values(config: Any, *, field: str = "config_override") -> None:
+    """422 if ``config`` holds the mark a read shows in place of a credential.
+
+    A request header's value and the credential part of a URL are hidden on
+    every read (``config_redaction.hide_transport_credentials``). A document
+    that was read and is sent back must not store the mark as the credential.
+    """
+    _, hidden = take_out_hidden_values(config)
+    if hidden:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"{field} holds {HIDDEN_VALUE!r} where a hidden value belongs ("
+                + ", ".join(sorted(hidden))
+                + "). Enter the value again, or leave the setting out."
             ),
         )
 

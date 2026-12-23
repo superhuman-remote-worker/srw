@@ -49,6 +49,7 @@ from typing import (
 import asyncpg
 
 from shared.db_url import build_postgres_url
+from orchestrator.security.config_redaction import redact_public_config_override
 from shared.runtime_actor import audit_metadata_payload
 
 if TYPE_CHECKING:
@@ -269,6 +270,21 @@ SELECT f.id, f.job_id, f.agent_type, f.iteration, f.step_type, f.node_name,
 {_STITCH_FROM}"""
 
 
+def _public_metadata(metadata: Any) -> Optional[Dict[str, Any]]:
+    """A row's metadata as a reader sees it. Rows written before the archiver
+    left the job's configuration out carry a copy of it; that copy goes by the
+    job API's policy."""
+    metadata = audit_metadata_payload(metadata)
+    if not metadata:
+        return metadata
+    return {
+        key: redact_public_config_override(value)
+        if key in ("config_override", "resolved_config")
+        else value
+        for key, value in metadata.items()
+    }
+
+
 def _audit_row_to_doc(r: asyncpg.Record) -> Dict[str, Any]:
     """Stitched agent_audit row -> wire doc.
 
@@ -309,7 +325,7 @@ def _audit_row_to_doc(r: asyncpg.Record) -> Dict[str, Any]:
             doc.setdefault("memory_id", payload["id"])
     # Keep payload-shadow precedence, then redact the final metadata projection.
     if "metadata" in doc:
-        doc["metadata"] = audit_metadata_payload(doc["metadata"])
+        doc["metadata"] = _public_metadata(doc["metadata"])
     return doc
 
 
@@ -1434,7 +1450,7 @@ class AuditStore:
             if r["iteration"] is not None:
                 doc["iteration"] = r["iteration"]
             if r["metadata"] is not None:
-                doc["metadata"] = audit_metadata_payload(r["metadata"])
+                doc["metadata"] = _public_metadata(r["metadata"])
             if r["auxiliary_metadata"] is not None:
                 doc["auxiliary_metadata"] = audit_metadata_payload(
                     r["auxiliary_metadata"]

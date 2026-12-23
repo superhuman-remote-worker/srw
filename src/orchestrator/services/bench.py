@@ -26,6 +26,7 @@ from uuid import UUID
 from orchestrator.services.config_overrides import (
     refuse_caller_network_key,
     refuse_caller_transport_keys,
+    refuse_hidden_values,
     refuse_execution_owned_workspace_keys,
 )
 from orchestrator.services.deliverable_gate import parse_required_deliverables
@@ -282,6 +283,7 @@ def freeze_spec(spec: Mapping[str, Any]) -> dict[str, Any]:
         # ``_create_bench_job``), never through the POST /api/jobs adapter, so
         # the transport fence runs here at the run-creation write boundary.
         refuse_caller_transport_keys(task.get("config_override"))
+        refuse_hidden_values(task.get("config_override"))
         refuse_execution_owned_workspace_keys(task.get("config_override"))
         refuse_caller_network_key(task.get("config_override"))
         frozen_task: dict[str, Any] = {
@@ -304,6 +306,7 @@ def freeze_spec(spec: Mapping[str, Any]) -> dict[str, Any]:
     for raw in spec.get("arms") or []:
         arm = dict(raw)
         refuse_caller_transport_keys(arm.get("config_override"))
+        refuse_hidden_values(arm.get("config_override"))
         refuse_execution_owned_workspace_keys(arm.get("config_override"))
         refuse_caller_network_key(arm.get("config_override"))
         frozen_arm: dict[str, Any] = {

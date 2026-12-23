@@ -550,6 +550,32 @@ class TestResourceReadRedaction:
             assert secret not in echoed
 
     @pytest.mark.asyncio
+    async def test_a_header_value_is_hidden_below_owner_and_never_applied(self):
+        """A mark in an exported document is refused, not stored as the value."""
+        app, _project, child_row = self._app(self.VIEWER_ID, "viewer")
+        config = child_row["document"]["spec"]["runtime"]["config"]
+        config["layers"].append(
+            {"llm": {"extra_headers": {"Authorization": "Bearer mine"}}}
+        )
+        response = await self._get(app, f"/api/resources/{child_row['id']}")
+        assert "Bearer mine" not in response.text
+        assert response.json()["redacted"] is True
+        exported = response.json()["resource"]
+        assert exported["spec"]["runtime"]["config"]["layers"][-1] == {
+            "llm": {"extra_headers": {"Authorization": "***"}}
+        }
+
+        service = app.state.manifest_dependencies_factory().resources
+        with pytest.raises(HTTPException) as caught:
+            await service.preview(
+                json.dumps(exported),
+                {"id": self.VIEWER_ID, "is_admin": False},
+                format="json",
+            )
+        assert caught.value.status_code == 422
+        assert "extra_headers.Authorization" in caught.value.detail
+
+    @pytest.mark.asyncio
     async def test_the_owner_keeps_full_fidelity_for_export(self):
         app, project_row, child_row = self._app(self.OWNER_ID, "owner")
         for row in (project_row, child_row):

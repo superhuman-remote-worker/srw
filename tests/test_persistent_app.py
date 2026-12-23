@@ -8559,6 +8559,24 @@ class TestHandleConfigUpdateAckProtocol:
         # Original untouched (caller-owned payload stays immutable).
         assert fragment["llm"]["api_key"] == "sk-secret"
 
+    def test_scrub_secret_values_hides_credentials_in_headers_and_urls(self):
+        """The ack goes to every open window and into the event journal."""
+        from agent.api.persistent_app import _scrub_secret_values
+
+        fragment = {
+            "llm": {
+                "base_url": "https://bob:hunter2@llm.example/v1",
+                "extra_headers": {"Authorization": "Bearer mine", "X-Title": "t"},
+            }
+        }
+        assert _scrub_secret_values(fragment) == {
+            "llm": {
+                "base_url": "https://***@llm.example/v1",
+                "extra_headers": {"Authorization": "***", "X-Title": "t"},
+            }
+        }
+        assert fragment["llm"]["extra_headers"]["Authorization"] == "Bearer mine"
+
 
 class TestHandleConfigUpdateDatasources:
     """Slice B of live_session_settings.md: the datasource_ids sibling key

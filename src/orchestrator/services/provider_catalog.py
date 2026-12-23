@@ -34,6 +34,12 @@ from orchestrator.schemas.provider_catalog import (
     VALID_SYSTEM_API_KEY_PROVIDERS,
 )
 from shared.subscription_routing import is_subscription_endpoint
+from shared.hidden_credentials import (
+    HIDDEN_VALUE,
+    hide_transport_credentials,
+    take_out_hidden_values,
+)
+from orchestrator.security.config_redaction import restore_hidden_config_values
 from orchestrator.services.readiness import try_auto_pin_required_defaults
 
 if TYPE_CHECKING:
@@ -261,7 +267,7 @@ def _serialize_endpoint(
     out = {
         "id": str(row["id"]),
         "label": row["label"],
-        "base_url": row["base_url"],
+        "base_url": hide_transport_credentials(row["base_url"]),
         "key_prefix": row.get("key_prefix"),
         # Stable routing marker. The cockpit branches on this, never on the
         # label — renaming an endpoint must not change how it is treated.
@@ -533,12 +539,35 @@ class ProviderCatalogService:
         row["models"] = []
         return _serialize_endpoint(row, manifest=await self._reconcile_manifest())
 
+    async def _with_hidden_url_parts(self, endpoint_id: str, base_url: str) -> str:
+        """``base_url`` as it is to be stored. The edit form sends back what the
+        read showed, which hides a login or a key in the URL: the unchanged URL
+        is the stored one, and any other one needs them entered again."""
+        sent = {"base_url": base_url.strip()}
+        if take_out_hidden_values(sent)[1]:
+            row = await self.store.get_system_llm_endpoint(endpoint_id)
+            if row is not None:
+                stored = {"base_url": row["base_url"]}
+                sent = restore_hidden_config_values(sent, stored)
+            if take_out_hidden_values(sent)[1]:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"base_url holds {HIDDEN_VALUE!r} where its login or key "
+                        "belongs. Enter it again for the new URL."
+                    ),
+                )
+        return sent["base_url"]
+
     async def update_provider_endpoint(
         self, endpoint_id: str, body: LlmEndpointUpdate
     ) -> dict[str, Any]:
         base_url = None
         if body.base_url is not None:
-            base_url = _validate_llm_endpoint_url(body.base_url, body.allow_insecure)
+            base_url = _validate_llm_endpoint_url(
+                await self._with_hidden_url_parts(endpoint_id, body.base_url),
+                body.allow_insecure,
+            )
         key_prefix = body.api_key[:8] if body.api_key else None
 
         row = await self.store.update_system_llm_endpoint(

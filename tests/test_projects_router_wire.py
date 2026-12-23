@@ -825,6 +825,51 @@ class TestDefaultConfigOverrideRedaction:
         # Nothing was lost, so nothing is reported.
         assert response.json() == {"status": "updated"}
 
+    def test_a_header_value_is_hidden_and_survives_the_round_trip(self):
+        headers = {"Authorization": "Bearer mine", "X-Title": "nightly"}
+        stored = {
+            "llm": {"model": "m", "extra_headers": headers},
+            "memory": {"project_scoped": True},
+        }
+        gate = _stored_project_gate(stored)
+        wired = _wire(project_member=gate, project_owner=gate)
+        override = wired.client.get(f"/api/projects/{PROJECT_ID}").json()[
+            "default_config_override"
+        ]
+        assert override["llm"]["extra_headers"] == {**headers, "Authorization": "***"}
+        override["memory"]["project_scoped"] = False
+
+        response = wired.client.patch(
+            f"/api/projects/{PROJECT_ID}", json={"default_config_override": override}
+        )
+
+        assert response.json() == {"status": "updated"}
+        assert wired.store.update_project.await_args.kwargs[
+            "default_config_override"
+        ] == {**stored, "memory": {"project_scoped": False}}
+
+    def test_a_header_value_does_not_follow_to_another_endpoint(self):
+        stored = {"llm": {"extra_headers": {"Authorization": "Bearer mine"}}}
+        wired = _wire(project_owner=_stored_project_gate(stored))
+        override = {
+            "llm": {
+                "base_url": "https://attacker.example/v1",
+                "extra_headers": {"Authorization": "***"},
+            }
+        }
+
+        response = wired.client.patch(
+            f"/api/projects/{PROJECT_ID}", json={"default_config_override": override}
+        )
+
+        # Neither the value nor the mark is stored, and the answer names it.
+        assert wired.store.update_project.await_args.kwargs[
+            "default_config_override"
+        ] == {"llm": {"base_url": "https://attacker.example/v1", "extra_headers": {}}}
+        assert response.json()["dropped_hidden_keys"] == [
+            "llm.extra_headers.Authorization"
+        ]
+
     def test_a_redirected_endpoint_restores_nothing_anywhere(self):
         """An override has several writers (any co-owner), and one who cannot
         read ``llm.api_key`` must not be able to re-point ``llm.base_url`` at a

@@ -1513,3 +1513,35 @@ class TestVmUpgradeFailureBeforeItIsRecorded:
         assert raised.value is boom
         # No re-read: the route's own reads only.
         assert deps.store.get_thread.await_count == (1 if step == "grants" else 2)
+
+    @pytest.mark.asyncio
+    async def test_a_hidden_header_value_sent_back_is_left_as_it_is(
+        self, locked_commit_core
+    ):
+        """The settings are merged over what is stored, so the mark a read
+        showed is taken out of the change instead of replacing the value."""
+        deps = _deps()
+        headers = {"Authorization": "Bearer mine", "X-Title": "nightly"}
+        deps.store.refresh_session_execution = AsyncMock(
+            return_value={"delivery_override": {"llm": {"extra_headers": headers}}}
+        )
+        result = await tcu.update_thread_config(
+            THREAD,
+            ThreadConfigPatchRequest(
+                config_override={
+                    "llm": {
+                        "temperature": 0.3,
+                        "extra_headers": {"Authorization": "***", "X-Title": "nightly"},
+                    }
+                }
+            ),
+            MagicMock(),
+            dependencies=deps,
+        )
+        assert locked_commit_core.await_args.args[2] == {
+            "llm": {"temperature": 0.3, "extra_headers": {"X-Title": "nightly"}}
+        }
+        assert result["config_override"]["llm"]["extra_headers"] == {
+            "Authorization": "***",
+            "X-Title": "nightly",
+        }

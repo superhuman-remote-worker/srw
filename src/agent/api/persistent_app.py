@@ -125,6 +125,7 @@ from agent.api.lease_context import LeaseLostError
 from agent.api.lease_context import current_lease as _current_lease_var
 from agent.api.pinned_write_fence import PROCESS_PINNED_WRITE_FENCE
 from shared import event_journal as _event_journal
+from shared.hidden_credentials import hide_transport_credentials
 from shared.pinned_session_identity import PINNED_SESSION_READY_IDENTITY_CONTRACT
 from shared.permission_modes import (
     AUTONOMOUS,
@@ -11199,12 +11200,13 @@ def _scrub_secret_values(fragment: Any) -> Any:
     The ``config.changed`` ack echoes the applied fragment to every
     subscriber and into the persistent event journal — an api-key-bearing
     key (``llm.api_key``, ``env_keys.EMBEDDING_API_KEY``) must never ride
-    along, mirroring the orchestrator's redact-at-rest rule.
+    along, mirroring the orchestrator's redact-at-rest rule. A credential in a
+    header or a URL is shown as ``***``, as on every REST read.
     """
     if isinstance(fragment, dict):
         return {
             k: _scrub_secret_values(v)
-            for k, v in fragment.items()
+            for k, v in hide_transport_credentials(fragment).items()
             if "api_key" not in k.lower()
         }
     if isinstance(fragment, list):

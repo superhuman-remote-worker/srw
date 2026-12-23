@@ -34,6 +34,7 @@ from orchestrator.services.job_workspace_restore_record import (
 )
 from orchestrator.services.snapshot_retention import snapshot_kept_until
 from orchestrator.services.vm_creation_progress import vm_creation_projection
+from shared.hidden_credentials import hide_transport_credentials
 from shared.workspace_contract import (
     WORKSPACE_CONTRACT_CONTEXT_KEY,
     WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY,
@@ -380,7 +381,7 @@ def redact_job_config_override(
             job["config_override"] = None
             return job
     job = dict(job)
-    cleaned = strip_url_userinfo(redact_config_override(co))
+    cleaned = hide_transport_credentials(strip_url_userinfo(redact_config_override(co)))
     if isinstance(cleaned, dict) and isinstance(cleaned.get("workspace"), dict):
         workspace = dict(cleaned["workspace"])
         workspace.pop("remote", None)

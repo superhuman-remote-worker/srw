@@ -23,6 +23,8 @@ from orchestrator.schemas.expert_catalog import (
     ExpertDefaultForkRequest,
     validate_expert_prompt_source_or_422,
 )
+from orchestrator.security.config_redaction import restore_hidden_config_values
+from orchestrator.services.config_overrides import refuse_hidden_values
 from orchestrator.services.config_resolver import resolve_config
 from orchestrator.services.default_experts import (
     BASE_CONFIG_NAMES,
@@ -45,6 +47,7 @@ from orchestrator.services.expert_catalog_contracts import (
     DefaultModels,
     PrefetchRosterRefs,
 )
+from shared.hidden_credentials import hide_transport_credentials
 
 logger = logging.getLogger(__name__)
 
@@ -162,6 +165,17 @@ def _refuse_empty_todo_templates(config: Any, source: dict[str, Any]) -> None:
         asset_name=source.get("harness_asset_name"),
         layers=source.get("harness_config_layers") or [],
     )
+
+
+def expert_for_reader(expert: dict[str, Any]) -> dict[str, Any]:
+    """An expert row or bundle as it may leave the orchestrator: what a header
+    or a URL of its configuration carries is hidden, its texts stay."""
+    return {
+        key: hide_transport_credentials(value)
+        if key in ("config", "manifest", "harness_config_layers")
+        else value
+        for key, value in expert.items()
+    }
 
 
 def default_expert_summary(row: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -298,6 +312,7 @@ class ExpertAuthoringService:
         from shared.runtime.core.expert_resolution import with_role_tag
 
         if body.config:
+            refuse_hidden_values(body.config, field="config")
             body.config = self.catalog.validate_expert_fragment(body.config)
             _refuse_contradicting_extends(body.config, {}, expert_type=body.expert_type)
             await self.catalog.require_visible_roster_refs(body.config, user=user)
@@ -347,6 +362,12 @@ class ExpertAuthoringService:
                 status_code=403, detail="Only the owner may edit this expert"
             )
         if body.config is not None:
+            # The editor loads the source, which hides what a header or a URL
+            # carries, and saves the whole fragment.
+            body.config = restore_hidden_config_values(
+                body.config, existing.get("config")
+            )
+            refuse_hidden_values(body.config, field="config")
             body.config = self.catalog.validate_expert_fragment(body.config)
             # Only the authored fragment is checked: the row keeps its base and
             # private layers, and a metadata-only edit never reaches here.
@@ -482,7 +503,7 @@ class ExpertAuthoringService:
                 409,
                 "Export this Expert through its manifest to retain private layers and installed asset selections.",
             )
-        return to_export_bundle(src)
+        return expert_for_reader(to_export_bundle(src))
 
     async def expert_source(
         self, expert_id: str, *, user: dict[str, Any]
@@ -497,7 +518,9 @@ class ExpertAuthoringService:
         """
         from shared.runtime.core.expert_resolution import to_export_bundle
 
-        return to_export_bundle(await self._visible_expert_source(expert_id, user=user))
+        return expert_for_reader(
+            to_export_bundle(await self._visible_expert_source(expert_id, user=user))
+        )
 
     async def import_expert(
         self,
@@ -511,6 +534,7 @@ class ExpertAuthoringService:
         from shared.runtime.core.expert_resolution import with_role_tag
 
         if body.config:
+            refuse_hidden_values(body.config, field="config")
             body.config = self.catalog.validate_expert_fragment(body.config)
             _refuse_contradicting_extends(body.config, {}, expert_type=body.expert_type)
             await self.catalog.require_visible_roster_refs(body.config, user=user)

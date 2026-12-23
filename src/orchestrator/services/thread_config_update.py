@@ -97,6 +97,10 @@ from orchestrator.services.workspace_tier_policy import thread_workspace_backend
 from orchestrator.services.vm_upgrade_abort_cleanup import release_aborted_upgrade_vm
 from shared.backend_kinds import LITE_BACKENDS, VM_BACKENDS
 from shared.connectors.builtin import IMAGE_DRIVER_SPEC, spec_for_row
+from shared.hidden_credentials import (
+    hide_transport_credentials,
+    take_out_hidden_values,
+)
 from shared.run_queue import LANE_PINNED, LANE_STATELESS
 from shared.runtime.core.loader import canonical_config_name
 from shared.workspace_upgrade import (
@@ -373,6 +377,10 @@ async def apply_thread_config_update(
     # in it must come from an endpoint row (the model-swap enrichment below):
     # drop any the fragment brought before anything reads it.
     strip_in_flight_only_keys(config_override)
+    # A client that read the settings sends the marks its read showed. The
+    # fragment is merged over what is stored, so without them the stored
+    # header or URL stays as it is.
+    config_override, _ = take_out_hidden_values(config_override)
     if thread_row is not None:
         require_srw_runtime(thread_row)
     from shared.runtime.core.session_config_patch import validate_session_settings_patch
@@ -1734,7 +1742,9 @@ async def update_thread_config(
     )
     return {
         "status": "updated",
-        "config_override": redact_config_override(config_override),
+        "config_override": hide_transport_credentials(
+            redact_config_override(config_override)
+        ),
         "datasource_ids": selected_ds_ids,
         "effective": (
             "next_turn"

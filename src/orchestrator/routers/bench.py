@@ -29,6 +29,7 @@ from orchestrator.services.bench import (
 )
 from orchestrator.services.default_experts import ExpertSelectionError
 from orchestrator.services.job_audit import AUDIT_READ_FAILED
+from shared.hidden_credentials import hide_transport_credentials
 
 
 class BenchTaskSpec(BaseModel):
@@ -293,11 +294,13 @@ async def create_run(request: Request, body: BenchRunCreate) -> dict[str, Any]:
             except ExpertSelectionError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    return await create_bench_run(
-        dependencies.store,
-        name=body.name,
-        created_by=str(caller["id"]),
-        spec=payload,
+    return hide_transport_credentials(
+        await create_bench_run(
+            dependencies.store,
+            name=body.name,
+            created_by=str(caller["id"]),
+            spec=payload,
+        )
     )
 
 
@@ -310,9 +313,11 @@ async def list_runs(
 
     dependencies = _request_dependencies(request)
     caller = await require_approved_user(request, dependencies.store.db)
-    return await dependencies.store.list_runs(
-        created_by=None if caller.get("is_admin") else str(caller["id"]),
-        limit=limit,
+    return hide_transport_credentials(
+        await dependencies.store.list_runs(
+            created_by=None if caller.get("is_admin") else str(caller["id"]),
+            limit=limit,
+        )
     )
 
 
@@ -322,7 +327,9 @@ async def get_run(request: Request, run_id: str) -> dict[str, Any]:
 
     dependencies = _request_dependencies(request)
     caller = await require_approved_user(request, dependencies.store.db)
-    return await _visible_run_or_404(dependencies.store, run_id, caller)
+    return hide_transport_credentials(
+        await _visible_run_or_404(dependencies.store, run_id, caller)
+    )
 
 
 @router.get("/runs/{run_id}/report")

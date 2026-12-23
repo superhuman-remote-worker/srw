@@ -40,6 +40,7 @@ from orchestrator.services.session_workspace_view import (
     projected_idle_release,
     session_container_lifecycle,
 )
+from shared.hidden_credentials import hide_transport_credentials
 from shared.session_retirement import (
     ACTIVE_CLAIM_KEY,
     CLAIM_LOSS_HOLD_KEY,
@@ -145,7 +146,9 @@ def redact_thread_metadata(thread: dict[str, Any]) -> dict[str, Any]:
         thread["session_runtime_generation"] = None
     md = dict(md)
     if "config_override" in md:
-        md["config_override"] = redact_config_override(md["config_override"])
+        md["config_override"] = hide_transport_credentials(
+            redact_config_override(md["config_override"])
+        )
     md.pop("_workspace_binding", None)
     md.pop("_stateless_workspace_process_zero_observation", None)
     # The agent's pending memory set (append-only context injection WP4):
