@@ -16,11 +16,12 @@ load-bearing translations:
   under a filter (a set of ``AuditKind``, or one ``FilterCategory``), so
   numbering the filtered subset would be wrong.
 
-Degraded behavior: ``is_available`` is startup-latched (connect/disconnect
-only), and an unavailable store reads as empty. A query that fails on an
-available store raises ``AuditReadError`` (503 at the routes), except in the
-reads that only decorate another answer: the counts, the time range, the claim
-timings, the graph tool calls and the cache version.
+Degraded behavior: ``is_available`` changes on connect/disconnect only (at
+startup, or later through ``connect_when_reachable``), and an unavailable store
+reads as empty. A query that fails on an available store raises
+``AuditReadError`` (503 at the routes), except in the reads that only decorate
+another answer: the counts, the time range, the claim timings, the graph tool
+calls and the cache version.
 """
 
 from __future__ import annotations
@@ -33,6 +34,7 @@ import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import (
+    TYPE_CHECKING,
     Any,
     AsyncIterator,
     Dict,
@@ -48,6 +50,9 @@ import asyncpg
 
 from shared.db_url import build_postgres_url
 from shared.runtime_actor import audit_metadata_payload
+
+if TYPE_CHECKING:
+    from orchestrator.database.postgres import PostgresDB
 
 logger = logging.getLogger(__name__)
 
@@ -868,7 +873,7 @@ class AuditStore:
 
     @property
     def is_available(self) -> bool:
-        """Startup-latched (connect/disconnect only)."""
+        """Changes on connect/disconnect only, never on a failed read."""
         return self._available
 
     @property
@@ -1741,6 +1746,39 @@ class AuditStore:
         }
 
 
+async def connect_when_reachable(
+    shutdown_event: asyncio.Event,
+    *,
+    store: AuditStore,
+    audit_db: PostgresDB,
+    interval_seconds: float = 30.0,
+) -> None:
+    """Connect a store whose database did not answer at startup.
+
+    Ends once the store is connected: from then on its pool reconnects by
+    itself. The migrations startup had to skip run first, because the reader
+    would otherwise meet a database without its tables or columns; like at
+    startup, a failed migration does not keep the reads away.
+    """
+    while not store.is_available:
+        try:
+            await asyncio.wait_for(shutdown_event.wait(), timeout=interval_seconds)
+            return
+        except asyncio.TimeoutError:
+            pass
+        try:
+            # Bounded, so that shutdown never waits for a host that is gone.
+            await asyncio.wait_for(audit_db.connect(), timeout=10)
+        except Exception as exc:
+            logger.debug("Audit database still unreachable: %s", exc)
+            continue
+        try:
+            await audit_db.apply_migrations()
+        except Exception:
+            logger.exception("Audit DB migrations failed on a late connect")
+        await store.connect()
+
+
 __all__ = [
     "AUDIT_KINDS",
     "AUDIT_READ_MARGIN",
@@ -1753,5 +1791,6 @@ __all__ = [
     "FILTER_MAPPINGS",
     "FilterCategory",
     "audit_read_since",
+    "connect_when_reachable",
     "mask_current_date",
 ]

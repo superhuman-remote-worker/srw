@@ -20,12 +20,17 @@ import pytest
 
 pytest.importorskip("testcontainers.postgres")
 
+from orchestrator.application import background_tasks  # noqa: E402
 from orchestrator.database.audit_store import (  # noqa: E402
     AuditReadError,
     AuditStore,
+    connect_when_reachable,
 )
 from orchestrator.database.migrate import run_migrations  # noqa: E402
-from orchestrator.database.postgres import MIGRATIONS_AUDIT_DIR  # noqa: E402
+from orchestrator.database.postgres import (  # noqa: E402
+    MIGRATIONS_AUDIT_DIR,
+    PostgresDB,
+)
 from agent.database.audit_writer import SyncAuditWriter  # noqa: E402
 
 pytestmark = pytest.mark.asyncio
@@ -918,3 +923,51 @@ async def test_chat_keyset_pages_and_turn_numbers(seeded):
     finally:
         w.close()
         await s.disconnect()
+
+
+async def test_a_database_that_comes_up_after_the_start_is_read_without_a_restart(
+    pg_dsn,
+):
+    dbname = f"audit_late_{uuid4().hex[:12]}"
+    dsn = _swap_db(pg_dsn, dbname)
+    store = AuditStore(dsn)
+    audit_db = PostgresDB(dsn, migrations_dir=MIGRATIONS_AUDIT_DIR)
+    admin = await asyncpg.connect(pg_dsn)
+    stop = asyncio.Event()
+    # The start: the database is not there.
+    await store.connect()
+    assert not store.is_available
+    task = asyncio.create_task(
+        connect_when_reachable(
+            stop, store=store, audit_db=audit_db, interval_seconds=0.05
+        )
+    )
+    try:
+        await asyncio.sleep(0.2)
+        assert not store.is_available and not task.done()
+
+        await admin.execute(f'CREATE DATABASE "{dbname}"')
+        await asyncio.wait_for(task, 30)
+
+        assert store.is_available
+        job = _seed(dsn)["job"]
+        assert (await store.get_job_audit(job))["total"] > 0
+    finally:
+        stop.set()
+        await task
+        await store.disconnect()
+        await audit_db.disconnect()
+        await admin.execute(f'DROP DATABASE IF EXISTS "{dbname}" WITH (FORCE)')
+        await admin.close()
+
+
+async def test_shutdown_ends_the_wait_for_the_audit_database():
+    store = AuditStore("postgresql://nobody@127.0.0.1:1/audit")
+    stop = asyncio.Event()
+    stop.set()
+    await asyncio.wait_for(
+        connect_when_reachable(stop, store=store, audit_db=None, interval_seconds=60),
+        1,
+    )
+    assert not store.is_available
+    assert "audit_store_connect" in background_tasks.BACKGROUND_TASK_SHUTDOWN_ORDER

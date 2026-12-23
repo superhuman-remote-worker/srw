@@ -754,6 +754,38 @@ async def test_provider_minting_off_starts_no_minted_credential_sweeper(monkeypa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("answers", [False, True])
+async def test_an_audit_store_that_did_not_answer_is_connected_later(
+    monkeypatch, answers
+):
+    real_environment = _lifespan_environment
+
+    async def refused():
+        raise OSError("audit database is down")
+
+    @contextlib.contextmanager
+    def environment(*args, **kwargs):
+        with real_environment(*args, **kwargs) as world:
+            resources = world.app.state.resources
+            audit_db = _FakeStore([], "audit_db")
+            audit_db.connect = refused
+            monkeypatch.setattr(resources, "audit_db", audit_db)
+            resources.audit_store.is_available = answers
+            yield world
+
+    monkeypatch.setattr(sys.modules[__name__], "_lifespan_environment", environment)
+    recorder = _Recorder()
+    await _run_lifespan(monkeypatch, recorder)
+
+    created = {e["label"]: e for e in recorder.created}
+    assert ("connect_when_reachable" in created) is not answers
+    if not answers:
+        # Each replica serves its own reads.
+        assert created["connect_when_reachable"]["leader"] is False
+    assert sorted(recorder.awaited) == sorted(created)
+
+
+@pytest.mark.asyncio
 async def test_completion_commands_start_the_sweep_router(monkeypatch):
     recorder = _Recorder()
     await _run_lifespan(
