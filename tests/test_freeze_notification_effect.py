@@ -18,6 +18,7 @@ import pytest
 
 from tests import b08_completion_helpers as b08_helpers
 
+from orchestrator.services.job_freeze_notifications import format_freeze_notification
 from orchestrator.services.notification_service import RecordResult
 from orchestrator.services import completion_effects as completion_effects_module
 from orchestrator.services import notification_service as notification_service_module
@@ -67,6 +68,25 @@ class TestNotifyOperatorFreeze:
         assert kwargs["payload"]["freeze_type"] == "job_complete"
         assert kwargs["payload"]["phase_number"] == 3
         assert "awaiting review" in kwargs["body"]
+
+    @pytest.mark.parametrize("held", [False, True])
+    @pytest.mark.parametrize(
+        ("estimate", "unsure"),
+        [(0.95, False), (0.51, False), (0.5, True), (0.0, True), (None, False)],
+    )
+    def test_only_the_agents_doubt_is_told_and_never_as_a_number(
+        self, estimate, unsure, held
+    ):
+        freeze = {"summary": "done", "confidence": estimate}
+        if held:
+            freeze["delivery_hold"] = "the push failed"
+
+        _, body = format_freeze_notification(
+            "job_complete", freeze, JOB_ID, "worker_base", "x"
+        )
+
+        assert ("The agent itself is unsure about this result." in body) is unsure
+        assert "onfidence" not in body and "%" not in body
 
     @pytest.mark.asyncio
     async def test_a_held_seal_says_why_before_anyone_reads_the_branch(self, record):

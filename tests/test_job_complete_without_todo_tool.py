@@ -1,18 +1,15 @@
-"""``job_complete`` for a job whose loaded tools do not include ``todo_complete``.
+"""``job_complete``'s file check, and its texts for a job without ``todo_complete``.
 
-Such a job closes its one task with ``job_complete``. The tool reads the
-loaded tool list (``ToolContext._resolved_tool_names``) at call time and the
-agent rewrites its description at bind time, so:
+The file check is one rule for every job: a listed file that is missing or
+empty refuses the call once per job, whatever the confidence, and the next
+call is accepted with the problem recorded (in the result and the decision
+record). A file under the 50-character floor is accepted with a warning.
 
-* its description and results never speak of a strategic phase, remaining
-  todos or ``todo_complete``;
-* its file check is relaxed: a listed file under the 50-character floor is
-  accepted and recorded as a warning (in the result and the decision record);
-  a listed path that does not exist gets one corrective refusal per job, and
-  the next call is accepted with the warning recorded.
-
-Jobs that bind ``todo_complete`` keep today's description, results and
-refusals exactly.
+A job without ``todo_complete`` closes its one task with ``job_complete``. The
+tool reads the loaded tool list (``ToolContext._resolved_tool_names``) at call
+time and the agent rewrites its description at bind time, so its description
+and results never speak of a strategic phase, remaining todos or
+``todo_complete``.
 """
 
 from __future__ import annotations
@@ -27,7 +24,7 @@ from agent.managers.todo import TodoManager
 from agent.tools.core.job import (
     JOB_COMPLETE_DESCRIPTION_WITHOUT_TODO_TOOL,
     _final_phase_data,
-    _missing_deliverable_refused,
+    _deliverable_problem_refused,
     create_job_tools,
 )
 from agent.tools.description_manager import apply_job_complete_description
@@ -44,10 +41,10 @@ PHASE_WORDS = ("strategic phase", "remaining todo", "todo_complete")
 @pytest.fixture(autouse=True)
 def _clean_caches():
     _final_phase_data.clear()
-    _missing_deliverable_refused.clear()
+    _deliverable_problem_refused.clear()
     yield
     _final_phase_data.clear()
-    _missing_deliverable_refused.clear()
+    _deliverable_problem_refused.clear()
 
 
 @pytest.fixture
@@ -105,56 +102,133 @@ class TestShortFile:
             assert word not in result
 
     @pytest.mark.asyncio
-    async def test_still_refused_with_todo_complete(self, workspace):
+    async def test_accepted_and_recorded_with_todo_complete(self, workspace):
         workspace.write_file("output/note.md", "short")
         job_complete, mgr = _job_complete(workspace, PHASED_TOOLS)
 
         result = await _call(job_complete, ["output/note.md"])
 
-        assert result == (
-            "ERROR: Cannot accept confidence 90% with deliverable issues:\n"
-            "  - Deliverable 'output/note.md' appears empty or trivial (5 bytes)\n\n"
-            "Either fix the deliverables, or lower confidence below 0.5 to "
-            "acknowledge the issues. Re-call job_complete after addressing these "
-            "problems."
-        )
-        assert JOB_ID not in _final_phase_data
-        assert len(mgr.list_pending()) == 1
-
-
-class TestMissingPath:
-    @pytest.mark.asyncio
-    async def test_one_corrective_refusal_then_accepted(self, workspace):
-        job_complete, mgr = _job_complete(workspace, DIRECT_TASK_TOOLS)
-
-        first = await _call(job_complete, ["output/never_written.md"])
-
-        assert first == (
-            "ERROR: These listed deliverables do not exist in the workspace:\n"
-            "  - output/never_written.md\n\n"
-            "List only files that exist; an empty list is valid. "
-            "Re-call job_complete with the corrected list."
-        )
-        assert JOB_ID not in _final_phase_data
-        assert len(mgr.list_pending()) == 1
-
-        second = await _call(job_complete, ["output/never_written.md"])
-
-        warning = "Deliverable 'output/never_written.md' does not exist"
-        assert second.startswith("Job marked as complete. It ends now.")
-        assert warning in second
+        warning = "Deliverable 'output/note.md' appears empty or trivial (5 bytes)"
+        assert result.startswith("Phase marked as final. Completed the last todo")
+        assert warning in result
         assert _final_phase_data[JOB_ID]["deliverable_warnings"] == [warning]
         assert mgr.all_complete()
 
+
+#: How an accepted call starts, for a job without and with ``todo_complete``.
+ACCEPTED = [
+    pytest.param(DIRECT_TASK_TOOLS, "Job marked as complete.", id="direct"),
+    pytest.param(PHASED_TOOLS, "Phase marked as final.", id="phased"),
+]
+
+
+class TestMissingOrEmptyFile:
     @pytest.mark.asyncio
-    async def test_low_confidence_gets_the_same_one_refusal(self, workspace):
-        job_complete, _ = _job_complete(workspace, DIRECT_TASK_TOOLS)
+    @pytest.mark.parametrize("tools,accepted", ACCEPTED)
+    @pytest.mark.parametrize("confidence", [0.0, 0.3, 0.9])
+    async def test_one_corrective_refusal_then_accepted(
+        self, workspace, tools, accepted, confidence
+    ):
+        job_complete, mgr = _job_complete(workspace, tools)
 
-        first = await _call(job_complete, ["output/gone.md"], confidence=0.3)
-        second = await _call(job_complete, ["output/gone.md"], confidence=0.3)
+        first = await _call(job_complete, ["output/never_written.md"], confidence)
 
-        assert first.startswith("ERROR: These listed deliverables do not exist")
-        assert second.startswith("Job marked as complete.")
+        warning = "Deliverable 'output/never_written.md' does not exist"
+        assert first == (
+            "ERROR: The job is NOT marked as complete, because of these listed "
+            f"deliverables:\n  - {warning}\n\n"
+            "Write the file, or correct the list: list only files that exist; an "
+            "empty list is valid. If a file could not be produced, leave it out "
+            "and say so in the summary. Then call job_complete again."
+        )
+        # The number buys nothing, so the refusal must not mention it.
+        assert "confidence" not in first
+        assert JOB_ID not in _final_phase_data
+        assert len(mgr.list_pending()) == 1
+
+        second = await _call(job_complete, ["output/never_written.md"], confidence)
+
+        assert second.startswith(accepted)
+        assert warning in second
+        assert _final_phase_data[JOB_ID]["deliverable_warnings"] == [warning]
+        assert _final_phase_data[JOB_ID]["confidence"] == confidence
+        assert mgr.all_complete()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("tools,accepted", ACCEPTED)
+    @pytest.mark.parametrize("content", ["", " \n\t\n"])
+    async def test_an_empty_file_is_refused_once_too(
+        self, workspace, tools, accepted, content
+    ):
+        workspace.write_file("output/empty.md", content)
+        job_complete, _ = _job_complete(workspace, tools)
+
+        first = await _call(job_complete, ["output/empty.md"])
+        second = await _call(job_complete, ["output/empty.md"])
+
+        assert first.startswith("ERROR: The job is NOT marked as complete")
+        assert "Deliverable 'output/empty.md' is empty" in first
+        assert second.startswith(accepted)
+        assert _final_phase_data[JOB_ID]["deliverable_warnings"] == [
+            "Deliverable 'output/empty.md' is empty"
+        ]
+
+    @pytest.mark.asyncio
+    async def test_one_refusal_per_job_not_per_file(self, workspace):
+        job_complete, _ = _job_complete(workspace, PHASED_TOOLS)
+
+        first = await _call(job_complete, ["output/a.md"])
+        second = await _call(job_complete, ["output/b.md"])
+
+        assert first.startswith("ERROR:")
+        assert second.startswith("Phase marked as final.")
+
+    @pytest.mark.asyncio
+    async def test_a_corrected_list_is_accepted_without_a_warning(self, workspace):
+        workspace.write_file("output/report.md", "All totals were checked. " * 5)
+        job_complete, _ = _job_complete(workspace, PHASED_TOOLS)
+
+        await _call(job_complete, ["output/report.md", "output/gone.md"])
+        result = await _call(job_complete, ["output/report.md"])
+
+        assert "warnings" not in result
+        assert "deliverable_warnings" not in _final_phase_data[JOB_ID]
+
+    @pytest.mark.asyncio
+    async def test_a_lost_refusal_memory_costs_one_more_refusal(self, workspace):
+        # A restart between the two calls: the new process refuses once more
+        # and then accepts, so the completion is delayed and never lost.
+        job_complete, _ = _job_complete(workspace, PHASED_TOOLS)
+        await _call(job_complete, ["output/gone.md"])
+        _deliverable_problem_refused.clear()
+
+        again = await _call(job_complete, ["output/gone.md"])
+        accepted = await _call(job_complete, ["output/gone.md"])
+
+        assert again.startswith("ERROR:")
+        assert accepted.startswith("Phase marked as final.")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("tools,accepted", ACCEPTED)
+    async def test_could_not_do_it_is_accepted_at_once(
+        self, workspace, tools, accepted
+    ):
+        # The documented way out: confidence 0 and nothing to hand in.
+        job_complete, _ = _job_complete(workspace, tools)
+
+        result = await _call(job_complete, [], confidence=0)
+
+        assert result.startswith(accepted)
+        assert _final_phase_data[JOB_ID]["confidence"] == 0
+
+    @pytest.mark.asyncio
+    async def test_a_note_and_a_pull_request_are_not_files(self, workspace):
+        job_complete, _ = _job_complete(workspace, PHASED_TOOLS)
+
+        result = await _call(job_complete, ["kb:findings", "pr:acme/widget"])
+
+        assert result.startswith("Phase marked as final.")
+        assert "deliverable_warnings" not in _final_phase_data[JOB_ID]
 
     @pytest.mark.asyncio
     async def test_an_empty_list_is_accepted_at_once(self, workspace):
@@ -170,27 +244,6 @@ class TestMissingPath:
         )
         assert "deliverable_warnings" not in _final_phase_data[JOB_ID]
         assert mgr.all_complete()
-
-    @pytest.mark.asyncio
-    async def test_still_refused_every_time_with_todo_complete(self, workspace):
-        job_complete, _ = _job_complete(workspace, PHASED_TOOLS)
-
-        for _ in range(2):
-            result = await _call(job_complete, ["output/never_written.md"])
-            assert result.startswith("ERROR: Cannot accept confidence 90%")
-            assert "does not exist" in result
-
-    @pytest.mark.asyncio
-    async def test_low_confidence_is_still_accepted_with_todo_complete(self, workspace):
-        job_complete, _ = _job_complete(workspace, PHASED_TOOLS)
-
-        result = await _call(job_complete, ["output/gone.md"], confidence=0.3)
-
-        assert result.startswith(
-            "Phase marked as final. Completed the last todo (Do the task in the "
-            "brief.) - job will complete now."
-        )
-        assert "deliverable_warnings" not in _final_phase_data[JOB_ID]
 
 
 class TestDescription:
@@ -213,6 +266,16 @@ class TestDescription:
         assert "an empty list is valid" in text
         for word in ("strategic", "remaining", "todo_complete"):
             assert word not in text
+
+    def test_both_texts_explain_the_shared_arguments_alike(self):
+        for text in (
+            self._tool().description,
+            JOB_COMPLETE_DESCRIPTION_WITHOUT_TODO_TOOL,
+        ):
+            assert "A high value has no effect" in text
+            assert "`evidence/` are collected automatically" in text
+            assert "not exported to the user's cloud" in text
+            assert "not_checked" in text
 
     def test_kept_with_todo_complete(self):
         job_complete = self._tool()

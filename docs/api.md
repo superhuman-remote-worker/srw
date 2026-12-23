@@ -145,6 +145,8 @@ then moves to `processing` and ends as `completed`, `failed`, `cancelled`, or
 | `GET /api/jobs/{id}` | Returns one job, including its `status`, its network (`network_tier`) and where that came from (`network_tier_source`, see [Network](#network)). |
 | `GET /api/jobs/{id}/run-record` | Downloads the job's run record: its configuration, each start's software and connectors, and what the model received, as one JSON document with a digest. See [Reproducing a job](reproducing-a-job.md). |
 | `GET /api/jobs/{id}/progress` | Returns the job's progress and `status`. `held_by` is `null` unless the job waits for an explicit resume (for example after a pause); a `paused` job without it is picked up again by itself. |
+| `GET /api/jobs/{id}/result` | Returns what the job handed in and what the server found (see [Read the result](#read-the-result)). `404` until the agent has reported a result. |
+| `GET /api/jobs/{id}/result/items/{item_id}/content` | Downloads one deliverable or evidence file by its `id` in that answer. |
 | `PATCH /api/jobs/{id}` | Renames the job. Body: `{"title": "…"}`, at most 200 characters; `{"title": null}` removes the name. The task text (`description`) does not change. |
 | `PUT /api/jobs/{id}/pause` | Pauses the job. It stays paused until you resume it. |
 | `POST /api/jobs/{id}/resume` | Resumes a paused or failed job. Optional body: `{"feedback": "…"}`. A job that has not started yet (`created`) while its workspace is still starting is left as it is (`200`, the message says it has not started), and with `feedback` the answer is `409` `job_not_started`. If that workspace ran out of time starting, the call replaces it and the job starts on the same storage. |
@@ -197,6 +199,37 @@ for every other session; a VM session reports `workspace_lifecycle` instead.
 
 SRW does not send webhooks yet. To act when a job finishes, poll
 `GET /api/jobs/{id}` until its status is one of the end states above.
+
+### Read the result
+
+`GET /api/jobs/{id}/result` answers for a job that waits for review and for a
+finished one. The server looks every deliverable up in the job's repository at
+the commit the job ended on; it does not take the agent's word for it.
+
+| Field | Meaning |
+|---|---|
+| `job_status` | The job's status now. The answer is always the last result the agent handed in. It is current while the status is `pending_review`, `reviewing` or `completed`; with any other status the job has gone back to work, failed or been cancelled since. |
+| `verdict` | `state` is `ready`, `look` (needs a closer look) or `problem` (something is missing or failed). `reasons` lists why, strongest first, as `{"code": …, "count": …}`. |
+| `summary`, `notes`, `outcome` | What the agent wrote, or `null`. |
+| `checks` | What the agent says it checked: `title`, `status` (`passed`, `failed`, `not_checked`), `detail`, and the `evidence_ids` of the files that show it. |
+| `deliverables` | Each named deliverable with its `status`: `found`, `empty`, `missing` or `not_checked`. For the last one `reason` says why: the file is in an attached repository (`in_repository`), it is a knowledge note or a pull request, or the job's repository could not be read (`storage_unavailable`). A `found` file over 25 MB has the reason `too_large`: it is there, but the content request answers `413`. A symbolic link does not count as a file. |
+| `evidence` | Screenshots, reports, recordings and other files that show the result. `origin` is `declared` when the agent listed the file and `collected` when it only left it in the workspace's `evidence/` folder. When the agent listed evidence, copies of a listed file and files unchanged since an earlier round are not collected. |
+| `review` | The reviewing agent's last word (`approved` or `returned`), the number of rounds and its open findings, or `null`. |
+| `citations` | How many citations the job has and how many are verified, or `null`. |
+
+The answer lists up to 200 deliverables and 40 checks. When there are more, the
+missing and empty files, the required ones and the failed checks are listed
+before the rest, and `verdict` counts every deliverable the job named.
+
+A job can hand in up to 40 evidence files: 8 MB for an image, 25 MB for any
+other file, 100 MB together. A file above a limit is listed as `unavailable`
+with the reason.
+
+`preview` says how a file can be shown, or is `null`. The server decides the
+type from the file's bytes. The content request sends every text, HTML
+included, as `text/plain`; a file without a preview is sent as an attachment.
+Values that look like secrets are removed from evidence text, and
+`X-Redacted-Count` says how many. A deliverable is sent unchanged.
 
 ## Network
 

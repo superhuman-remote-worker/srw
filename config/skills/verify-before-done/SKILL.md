@@ -127,6 +127,17 @@ source return the claimed text, or a 404? Is every required section present?
   bounded fallback above once, and decide. Do not retry an unavailable capability
   or repeat an unchanged evidence bundle.
 
+{% if has_tool("job_complete") %}
+## Hand in what you saw
+
+`job_complete` takes `checks`: what you checked, each `passed`, `failed` or
+`not_checked`. A check you could not run goes in as `not_checked` with the
+reason; do not leave it out. When a result can be seen (a screen, a chart, test
+output), save it in `evidence/` at the workspace root and name the file in its
+check. Look at a screenshot first: a spinner or an error page is not evidence
+that something works. Research or writing needs no such files.
+
+{% endif %}
 ## What counts as evidence
 
 Acceptable: an unmodified quote of a tool's output run in the current state. One

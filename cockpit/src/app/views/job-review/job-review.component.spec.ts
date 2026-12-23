@@ -2,14 +2,21 @@ import { CUSTOM_ELEMENTS_SCHEMA, signal, ɵresolveComponentResources } from '@an
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { Router } from '@angular/router';
 import { TranslocoPipe, TranslocoTestingModule } from '@jsverse/transloco';
-import { of } from 'rxjs';
+import { of, Subject, throwError } from 'rxjs';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import en from '../../../assets/i18n/en.json';
+import readyFixture from '../../core/models/fixtures/job-result.json';
+import problemFixture from '../../core/models/fixtures/job-result-problem.json';
+import type { JobResult } from '../../core/models/job-result.model';
 import { Datasource, Job, PullRequestStatus } from '../../core/models/api.model';
 import { ApiService } from '../../core/services/api.service';
+import { CapabilitiesService } from '../../core/services/capabilities.service';
 import { DataService } from '../../core/services/data.service';
+import { JobArtifactService } from '../../core/services/job-artifact.service';
 import { UserService } from '../../core/services/user.service';
+import { AppToastService } from '../../ui/toast';
+import { JobResultContentService } from './job-result-content.service';
 import {
   JobReviewComponent,
   pullRequestFromJob,
@@ -216,7 +223,15 @@ describe('JobReviewComponent delivery section', () => {
   // Who looks at the review and what their projects are; a test that cares
   // sets these before it renders.
   let viewer: {id: string; is_admin?: boolean} | null = {id: 'user-1'};
-  let memberships: {id: string; user_role?: 'viewer' | 'editor' | 'owner'}[] = [];
+  let memberships: {id: string; name?: string; user_role?: 'viewer' | 'editor' | 'owner'}[] = [];
+  // What the job handed in; null is the server's 404.
+  let handedIn: JobResult | null = null;
+  let heldBy: string | null = null;
+  let frozen: Record<string, unknown> = {summary: 'Theme delivered'};
+  // Whether the caller may complete a job whose pull request is not merged.
+  let mayCompleteUnmergedPr = true;
+  let toast: {danger: ReturnType<typeof vi.fn>};
+  let artifacts: {reset: ReturnType<typeof vi.fn>; description: ReturnType<typeof signal<string | null>>};
 
   beforeAll(async () => {
     await ɵresolveComponentResources(() => Promise.resolve(''));
@@ -226,6 +241,10 @@ describe('JobReviewComponent delivery section', () => {
     TestBed.resetTestingModule();
     viewer = {id: 'user-1'};
     memberships = [];
+    handedIn = null;
+    heldBy = null;
+    frozen = {summary: 'Theme delivered'};
+    mayCompleteUnmergedPr = true;
   });
 
   async function render(
@@ -247,13 +266,19 @@ describe('JobReviewComponent delivery section', () => {
     job.workspace_contract = workspaceContract;
     api = {
       getJob: vi.fn().mockReturnValue(of(job)),
-      getFrozenJobData: vi.fn().mockReturnValue(of({ summary: 'Theme delivered' })),
+      getFrozenJobData: vi.fn().mockReturnValue(of(frozen)),
+      getJobResult: vi.fn().mockReturnValue(
+        handedIn ? of(handedIn) : throwError(() => ({ status: 404 })),
+      ),
+      approveJob: vi.fn().mockReturnValue(of({ status: 'completed' })),
+      resumeJob: vi.fn().mockReturnValue(of({ status: 'processing' })),
       getJobPullRequestStatus: vi.fn().mockReturnValue(of(liveStatus)),
       createJobReviewSession: vi.fn().mockReturnValue(of({
         job_id: JOB_ID,
         thread_id: 'thread-review',
         status: 'created',
       })),
+      getJobProgress: vi.fn().mockReturnValue(of({held_by: heldBy})),
       getJobDatasources: vi
         .fn()
         .mockReturnValue(
@@ -269,6 +294,8 @@ describe('JobReviewComponent delivery section', () => {
       getProjects: vi.fn().mockReturnValue(of(memberships)),
     };
     router = {navigate: vi.fn().mockResolvedValue(true)};
+    toast = {danger: vi.fn()};
+    artifacts = {reset: vi.fn(), description: signal<string | null>(null)};
 
     TestBed.configureTestingModule({
       imports: [
@@ -283,6 +310,9 @@ describe('JobReviewComponent delivery section', () => {
         { provide: DataService, useValue: { currentJobId: signal(JOB_ID) } },
         { provide: UserService, useValue: { currentUser: signal(viewer) } },
         { provide: Router, useValue: router },
+        { provide: CapabilitiesService, useValue: { mayCompleteUnmergedPr: signal(mayCompleteUnmergedPr) } },
+        { provide: AppToastService, useValue: toast },
+        { provide: JobArtifactService, useValue: artifacts },
       ],
     });
     // Signal-input metadata on the design-system children is unavailable in
@@ -309,13 +339,13 @@ describe('JobReviewComponent delivery section', () => {
     const root = await render();
     const text = (root.textContent ?? '').replace(/\s+/g, ' ').trim();
 
-    expect(text).toContain('Delivery');
+    expect(text).toContain(en.jobResult.next.code);
     expect(text).toContain('Source repository');
     expect(text).toContain('Branch design/hotel-rheinland-theme');
-    expect(text).toContain('Pull request #1 · Open');
+    expect(text).toContain('Pull request #1 Open');
     expect(text).toContain('Review in session');
-    expect(text).toContain('fresh sandbox');
-    expect(text).toContain('read-only session');
+    // What a review session is and is not, on the button that starts one.
+    expect(root.querySelector('[title*="read-only session"][title*="fresh sandbox"]')).not.toBeNull();
     expect(text).toContain('Job workspace');
     expect(text).not.toContain('Browse workspace in Gitea');
 
@@ -362,7 +392,7 @@ describe('JobReviewComponent delivery section', () => {
     const root = await render(undefined, null);
     const text = (root.textContent ?? '').replace(/\s+/g, ' ').trim();
 
-    expect(text).toContain('Pull request #1 · Status unavailable');
+    expect(text).toContain('Pull request #1 Status unavailable');
     expect(fixture.componentInstance.pullRequest()?.url).toBe(PR_URL);
   });
 
@@ -377,7 +407,7 @@ describe('JobReviewComponent delivery section', () => {
       "Only the job's owner and project editors",
     );
     const text = (root.textContent ?? '').replace(/\s+/g, ' ');
-    expect(text).not.toContain('or continue with feedback');
+    expect(root.querySelector('[data-testid="review-request-changes"]')).toBeNull();
     expect(text).not.toContain('Approve');
   });
 
@@ -413,7 +443,8 @@ describe('JobReviewComponent delivery section', () => {
     });
 
     expect(root.querySelector('[data-testid="review-viewer-hint"]')).toBeNull();
-    expect((root.textContent ?? '').replace(/\s+/g, ' ')).toContain('or continue with feedback');
+    expect(root.querySelector('[data-testid="review-approve"]')).not.toBeNull();
+    expect(root.querySelector('[data-testid="review-request-changes"]')).not.toBeNull();
   });
 
   it('renders blocked/undelivered as distinct from completed or failed', async () => {
@@ -473,9 +504,9 @@ describe('JobReviewComponent delivery section', () => {
         exported_folder_url: 'https://cloud.example/f/1',
       },
     );
-    const section = root.querySelector('.cloud-folder') as HTMLElement;
+    const section = root.querySelector('[data-testid="review-export"]')!.closest('section') as HTMLElement;
     const text = (section.textContent ?? '').replace(/\s+/g, ' ').trim();
-    expect(text).toContain("3 file(s) in the job's cloud folder.");
+    expect(text).toContain("3 files in the job's cloud folder.");
     expect(section.querySelector('[data-outbox-unshared]')?.textContent?.trim()).toBe(
       en.jobReview.outbox.unshared.rate_limited,
     );
@@ -512,15 +543,568 @@ describe('JobReviewComponent delivery section', () => {
     expect(root.querySelector('[data-no-project-folder-changes]')).toBeNull();
   });
 
-  it('keeps a cancelled VM on the non-review screen without a workspace tooltip', async () => {
+  describe('the result', () => {
+    const lines = (root: HTMLElement) =>
+      Array.from(root.querySelectorAll('[data-testid="result-verdict"] .verdict-line')).map((line) =>
+        (line.textContent ?? '').replace(/\s+/g, ' ').trim(),
+      );
+
+    it('opens on the verdict, never on the number the agent typed', async () => {
+      handedIn = readyFixture as JobResult;
+      frozen = {summary: 'x', confidence: 0.92};
+      const root = await render();
+
+      expect(root.querySelector('.verdict-title')?.textContent?.trim()).toBe(
+        en.jobResult.verdict.waiting.ready,
+      );
+      expect(root.querySelector('[data-testid="result-verdict"]')?.getAttribute('data-state')).toBe('ready');
+      expect(root.textContent).not.toMatch(/92|confidence/i);
+    });
+
+    it('names what is missing and what failed before anything good', async () => {
+      handedIn = problemFixture as JobResult;
+      const root = await render();
+      const [first, second] = lines(root);
+      expect(first).toContain('handoff.md');
+      expect(second).toContain('failed');
+      expect(root.querySelector('.verdict-title')?.textContent?.trim()).toBe(
+        en.jobResult.verdict.waiting.problem,
+      );
+    });
+
+    it('reads from the task over the result to what to do now', async () => {
+      handedIn = readyFixture as JobResult;
+      const root = await render(undefined, OPEN_STATUS, undefined, {
+        title: 'Translate the guide',
+        description: 'Into Dutch and Danish.',
+      });
+      expect(Array.from(root.querySelectorAll('h2')).map((h) => h.textContent?.trim())).toEqual([
+        en.jobResult.part.task,
+        en.jobResult.part.result,
+        en.jobResult.part.next,
+      ]);
+      expect(fixture.componentInstance.task()).toBe('Into Dutch and Danish.');
+      // Every action is in the last part.
+      const next = root.querySelector('.part--next')!;
+      for (const action of ['review-approve', 'review-request-changes']) {
+        expect(next.querySelector(`[data-testid="${action}"]`)).not.toBeNull();
+      }
+    });
+
+    it('opens a row by itself only when it holds what stands against the result', async () => {
+      const open = (root: HTMLElement) =>
+        ['result-checks', 'result-review'].map(
+          (id) => root.querySelector<HTMLDetailsElement>(`[data-testid="${id}"]`)?.open,
+        );
+      handedIn = readyFixture as JobResult;
+      expect(open(await render())).toEqual([false, false]);
+      TestBed.resetTestingModule();
+      handedIn = problemFixture as JobResult;
+      expect(open(await render())).toEqual([true, true]);
+    });
+
+    it('makes sending back the plain next step when something is missing', async () => {
+      const label = (root: HTMLElement) =>
+        root.querySelector('[data-testid="review-approve"] .labels > :not(.unused)')?.textContent?.trim();
+      handedIn = problemFixture as JobResult;
+      expect(label(await render())).toBe(en.jobResult.decision.approveAnyway);
+      TestBed.resetTestingModule();
+      handedIn = readyFixture as JobResult;
+      expect(label(await render())).toBe(en.jobReview.actions.approve);
+    });
+
+    it('keeps a finished job readable, without the decision', async () => {
+      handedIn = readyFixture as JobResult;
+      const root = await render(undefined, OPEN_STATUS, undefined, {status: 'completed'});
+      expect(root.querySelector('.verdict-title')?.textContent?.trim()).toBe(
+        en.jobResult.verdict.done.ready,
+      );
+      expect(root.querySelector('app-job-result-desk')).not.toBeNull();
+      expect(root.querySelector('.dock')).toBeNull();
+      expect(api['getFrozenJobData']).not.toHaveBeenCalled();
+    });
+
+    it('tells a job that handed in nothing from one whose result failed to load', async () => {
+      let root = await render(undefined, OPEN_STATUS, undefined, {status: 'processing'});
+      expect(root.textContent).toContain(en.jobResult.none.title);
+
+      TestBed.resetTestingModule();
+      root = await render();
+      api['getJobResult'].mockReturnValue(throwError(() => ({status: 503})));
+      fixture.componentInstance.loadResult();
+      fixture.detectChanges();
+      expect(root.textContent).toContain(en.jobResult.failed.title);
+      // The decision does not depend on the page's own read.
+      expect(root.querySelector('[data-testid="review-approve"]')).not.toBeNull();
+    });
+
+    it.each(['phase_boundary', 'vm_upgrade_required'])(
+      'a %s stop is not a result: no approve, no files',
+      async (freezeType) => {
+        handedIn = readyFixture as JobResult;
+        frozen = {freeze_type: freezeType, command: 'sudo true'};
+        const root = await render();
+        expect(root.querySelector('[data-testid="review-approve"]')).toBeNull();
+        expect(root.querySelector('app-job-result-desk')).toBeNull();
+        expect(root.querySelector('[data-testid="result-verdict"]')).toBeNull();
+      },
+    );
+
+    it('a pause in a later round shows what that phase says, not the round before', async () => {
+      handedIn = readyFixture as JobResult;
+      frozen = {freeze_type: 'phase_boundary', summary: 'Phase two is planned.'};
+      const root = await render();
+      expect(root.querySelector('[data-testid="result-summary"]')).not.toBeNull();
+      expect(fixture.componentInstance.summary()).toBe('Phase two is planned.');
+      expect(root.querySelector('[data-testid="result-checks"]')).toBeNull();
+      expect(root.querySelector('[data-testid="result-review"]')).toBeNull();
+    });
+
+    it('opens as a whole: no approve before it is known what the job waits for', async () => {
+      handedIn = readyFixture as JobResult;
+      const root = await render();
+      const page = fixture.componentInstance;
+      const answer = new Subject<Record<string, unknown>>();
+      api['getFrozenJobData'].mockReturnValue(answer);
+      await openAnother();
+      expect(page.opening()).toBe(true);
+      expect(root.querySelector('.dock')).toBeNull();
+      answer.next({freeze_type: 'phase_boundary'});
+      fixture.detectChanges();
+      expect(page.opening()).toBe(false);
+      expect(root.querySelector('[data-testid="review-approve"]')).toBeNull();
+      expect(root.querySelector('[data-testid="review-phase-boundary"]')).not.toBeNull();
+    });
+
+    it('says what happened after an approval, and keeps saying it over the reload', async () => {
+      handedIn = readyFixture as JobResult;
+      const root = await render();
+      const decided = vi.fn();
+      fixture.componentInstance.decided.subscribe(decided);
+      api['getJob'].mockReturnValue(of(reviewJob({}, {status: 'completed'})));
+
+      fixture.componentInstance.approveJob();
+      fixture.detectChanges();
+
+      // The page says it itself; a toast would cover the next job's buttons.
+      expect(api['approveJob']).toHaveBeenCalledWith(JOB_ID, undefined, expect.objectContaining({announce: false}));
+      expect(decided).toHaveBeenCalledWith(JOB_ID);
+      expect(root.querySelector('.message')?.textContent).toContain(en.jobReview.messages.approved);
+      expect(root.querySelector('.message')?.getAttribute('role')).toBe('status');
+    });
+
+    it('sends the feedback and keeps the text when sending fails', async () => {
+      await render();
+      const page = fixture.componentInstance;
+      page.openFeedback();
+      page.feedbackText = '  Use the new logo.  ';
+      api['resumeJob'].mockReturnValue(of(null));
+      page.continueWithFeedback();
+      expect(page.feedbackOpen()).toBe(true);
+      expect(page.feedbackText).toBe('  Use the new logo.  ');
+      expect(page.resultIsError()).toBe(true);
+
+      api['resumeJob'].mockReturnValue(of({status: 'processing'}));
+      page.continueWithFeedback();
+      expect(api['resumeJob']).toHaveBeenLastCalledWith(JOB_ID, 'Use the new logo.', undefined, expect.objectContaining({announce: false}));
+      expect(page.sentFeedback()).toBe('Use the new logo.');
+      expect(page.feedbackOpen()).toBe(false);
+      expect(page.feedbackText).toBe('');
+    });
+
+    const OTHER_ID = '7b1f0c52-55e7-4f0e-9c57-0c3a4c1a2b3d';
+
+    /** Another job is opened while a request for the first one is still out. */
+    async function openAnother(): Promise<void> {
+      const answer = api['getJob'].getMockImplementation() ?? (() => of(reviewJob({})));
+      api['getJob'].mockImplementation((id: string) =>
+        id === OTHER_ID ? of(reviewJob({}, {id: OTHER_ID})) : answer(id),
+      );
+      fixture.componentInstance.currentJobId.set(OTHER_ID);
+      await fixture.whenStable();
+      fixture.detectChanges();
+    }
+
+    it("a decision's late answer stays off the job opened meanwhile", async () => {
+      handedIn = readyFixture as JobResult;
+      const root = await render();
+      const page = fixture.componentInstance;
+      const decided = vi.fn();
+      page.decided.subscribe(decided);
+      const approval = new Subject<unknown>();
+      api['approveJob'].mockReturnValue(approval);
+      page.approveJob();
+      await openAnother();
+      expect(page.isApproving()).toBe(false);
+
+      approval.next({status: 'completed'});
+      fixture.detectChanges();
+      expect(decided).toHaveBeenCalledWith(JOB_ID);
+      expect(page.resultMessage()).toBeNull();
+      expect(root.querySelector('[data-testid="review-approve"]')).not.toBeNull();
+    });
+
+    it('feedback sent for one job never clears what is being written for the next', async () => {
+      await render();
+      const page = fixture.componentInstance;
+      const sent = new Subject<unknown>();
+      api['resumeJob'].mockReturnValue(sent);
+      page.openFeedback();
+      page.feedbackText = 'For the first job';
+      page.continueWithFeedback();
+      await openAnother();
+      page.openFeedback();
+      page.feedbackText = 'For the second job';
+
+      sent.next({status: 'processing'});
+      expect(page.feedbackText).toBe('For the second job');
+      expect(page.feedbackOpen()).toBe(true);
+      expect(page.sentFeedback()).toBeNull();
+    });
+
+    it('fetches the files again for a new round, which has the same IDs', async () => {
+      handedIn = readyFixture as JobResult;
+      await render();
+      const page = fixture.componentInstance;
+      const contents = fixture.debugElement.injector.get(JobResultContentService);
+      const reset = vi.spyOn(contents, 'reset');
+      page.refresh();
+      expect(reset).not.toHaveBeenCalled();
+      api['getJobResult'].mockReturnValue(of({...handedIn, revision: 'b'.repeat(40)}));
+      page.refresh();
+      expect(reset).toHaveBeenCalledWith(JOB_ID);
+    });
+
+    it('shows what was asked for only until the agent hands in again', async () => {
+      handedIn = readyFixture as JobResult;
+      const root = await render();
+      const page = fixture.componentInstance;
+      page.feedbackText = 'Use the new logo.';
+      api['getJob'].mockReturnValue(of(reviewJob({}, {status: 'processing'})));
+      page.continueWithFeedback();
+      fixture.detectChanges();
+      expect(root.querySelector('.sent')?.textContent).toBe('Use the new logo.');
+
+      api['getJob'].mockReturnValue(of(reviewJob({})));
+      page.refresh();
+      fixture.detectChanges();
+      expect(root.querySelector('.sent')).toBeNull();
+      expect(root.querySelector('.message')).toBeNull();
+      expect(lines(root).length).toBeGreaterThan(0);
+    });
+
+    it('says when the latest state could not be read, and drops a result that is gone', async () => {
+      handedIn = readyFixture as JobResult;
+      const root = await render();
+      const page = fixture.componentInstance;
+      api['getJobResult'].mockReturnValue(throwError(() => ({status: 503})));
+      page.refresh();
+      fixture.detectChanges();
+      expect(root.querySelector('.stale')?.textContent).toContain(en.jobResult.failed.stale);
+      expect(root.querySelector('[data-testid="result-verdict"]')).not.toBeNull();
+
+      api['getJobResult'].mockReturnValue(throwError(() => ({status: 404})));
+      page.refresh();
+      fixture.detectChanges();
+      expect(root.querySelector('.stale')).toBeNull();
+      expect(root.textContent).toContain(en.jobResult.none.titleEnded);
+    });
+
+    it('keeps the page when only the re-read of the job fails', async () => {
+      handedIn = readyFixture as JobResult;
+      const root = await render();
+      api['getJob'].mockReturnValue(of(null));
+      fixture.componentInstance.refresh();
+      fixture.detectChanges();
+      expect(root.querySelector('.title')).not.toBeNull();
+      expect(root.querySelector('.stale')).not.toBeNull();
+    });
+
+    it('a slow earlier read never undoes a newer one', async () => {
+      handedIn = readyFixture as JobResult;
+      await render();
+      const page = fixture.componentInstance;
+      const slow = new Subject<Job>();
+      api['getJob'].mockReturnValueOnce(slow).mockReturnValue(of(reviewJob({}, {status: 'completed'})));
+      page.refresh();
+      page.approveJob();
+      expect(page.phase()).toBe('done');
+      slow.next(reviewJob({}));
+      expect(page.phase()).toBe('done');
+    });
+
+    it('leaves the focus with someone who types elsewhere', async () => {
+      handedIn = readyFixture as JobResult;
+      const root = await render();
+      document.body.append(root);
+      const search = document.body.appendChild(document.createElement('input'));
+      const later = () => new Promise((resolve) => setTimeout(resolve));
+      try {
+        search.focus();
+        fixture.componentInstance.approveJob();
+        fixture.detectChanges();
+        await later();
+        expect(document.activeElement).toBe(search);
+
+        search.blur();
+        fixture.componentInstance.approveJob();
+        fixture.detectChanges();
+        await later();
+        expect(document.activeElement?.classList.contains('message')).toBe(true);
+      } finally {
+        search.remove();
+        root.remove();
+      }
+    });
+
+    it.each([
+      ['accepted', en.jobReview.messages.approved],
+      ['rejected', en.toasts.jobs.diffRejected],
+    ] as const)('a diff that was %s is a decision like any other', async (decision, message) => {
+      await render();
+      const page = fixture.componentInstance;
+      const decided = vi.fn();
+      page.decided.subscribe(decided);
+      page.onDiffResolved(decision);
+      expect(decided).toHaveBeenCalledWith(JOB_ID);
+      expect(page.resultMessage()).toBe(message);
+    });
+
+    /** The variant of a button in the bar: `primary` is what the page recommends. */
+    const variant = (root: HTMLElement, id: string) => {
+      const button = root.querySelector(`[data-testid="${id}"]`);
+      // Bound as a property, or written into the template.
+      return (button as {variant?: string} | null)?.variant ?? button?.getAttribute('variant');
+    };
+
+    it('takes a double click on Approve for one click', async () => {
+      handedIn = readyFixture as JobResult;
+      await render();
+      const page = fixture.componentInstance;
+      const clock = vi.spyOn(performance, 'now');
+      const clickAt = (ms: number) => {
+        clock.mockReturnValue(ms);
+        page.onApprove();
+      };
+      try {
+        clickAt(10_000);
+        clickAt(10_150);
+        // A held Enter key clicks on and on; each click counts from the last.
+        clickAt(10_600);
+        clickAt(11_050);
+        expect(page.confirmingApprove()).toBe(true);
+        expect(api['approveJob']).not.toHaveBeenCalled();
+        clickAt(12_000);
+        expect(api['approveJob']).toHaveBeenCalledTimes(1);
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
+    it('recommends what the verdict says, and nothing when there is nothing to judge by', async () => {
+      handedIn = readyFixture as JobResult;
+      let root = await render();
+      expect([variant(root, 'review-request-changes'), variant(root, 'review-approve')]).toEqual(['secondary', 'primary']);
+
+      TestBed.resetTestingModule();
+      handedIn = problemFixture as JobResult;
+      root = await render();
+      expect([variant(root, 'review-request-changes'), variant(root, 'review-approve')]).toEqual(['primary', 'secondary']);
+
+      TestBed.resetTestingModule();
+      handedIn = {...(readyFixture as JobResult), verdict: {state: 'look', reasons: [{code: 'nothing_to_check', count: 1}]}};
+      root = await render();
+      expect([variant(root, 'review-request-changes'), variant(root, 'review-approve')]).toEqual(['secondary', 'secondary']);
+    });
+
+    it('recommends another try when the result did not load, and says when that failed too', async () => {
+      const root = await render();
+      const page = fixture.componentInstance;
+      api['getJobResult'].mockReturnValue(throwError(() => ({status: 503})));
+      page.refresh();
+      fixture.detectChanges();
+      expect(variant(root, 'result-retry')).toBe('primary');
+      expect(variant(root, 'review-approve')).toBe('secondary');
+      expect(root.querySelector('[data-testid="review-approve"] .labels > :not(.unused)')?.textContent?.trim()).toBe(
+        en.jobResult.decision.approveAnyway,
+      );
+      expect(root.textContent).not.toContain(en.jobResult.failed.again);
+
+      const answer = new Subject<JobResult>();
+      api['getJobResult'].mockReturnValue(answer);
+      page.retry();
+      fixture.detectChanges();
+      // What failed stays on the page until there is an answer.
+      expect(page.retrying()).toBe(true);
+      expect(root.textContent).toContain(en.jobResult.failed.title);
+      answer.error({status: 503});
+      fixture.detectChanges();
+      expect(page.retrying()).toBe(false);
+      expect(root.textContent).toContain(en.jobResult.failed.again);
+    });
+
+    it('says beforehand that an open pull request stands in the way', async () => {
+      handedIn = readyFixture as JobResult;
+      mayCompleteUnmergedPr = false;
+      let root = await render();
+      const note = () => root.querySelector('[data-testid="review-merge-first"]');
+      expect(note()?.textContent).toContain('Merge pull request #1 before you approve.');
+      expect(variant(root, 'review-approve')).toBe('secondary');
+
+      TestBed.resetTestingModule();
+      root = await render(undefined, {...OPEN_STATUS, state: 'closed'});
+      expect(note()?.textContent).toContain('closed without being merged');
+
+      TestBed.resetTestingModule();
+      root = await render(undefined, {...OPEN_STATUS, state: 'merged'});
+      expect(note()).toBeNull();
+      expect(variant(root, 'review-approve')).toBe('primary');
+
+      TestBed.resetTestingModule();
+      mayCompleteUnmergedPr = true;
+      root = await render();
+      expect(note()).toBeNull();
+    });
+
+    it('says in the bar why the server refused, or in a toast once another job is open', async () => {
+      handedIn = readyFixture as JobResult;
+      const root = await render();
+      const page = fixture.componentInstance;
+      const answer = new Subject<null>();
+      let refuse = (_reason: string) => {};
+      api['approveJob'].mockImplementation((_id: string, _notes: unknown, options: {refused: typeof refuse}) => {
+        refuse = options.refused;
+        return answer;
+      });
+      const reason = 'Pull request #1 is open, not merged.';
+      page.approveJob();
+      refuse(reason);
+      answer.next(null);
+      fixture.detectChanges();
+      expect(root.querySelector('.message')?.textContent).toContain(`The job could not be approved. ${reason}`);
+      expect(root.querySelector('.message')?.getAttribute('role')).toBe('alert');
+      expect(toast.danger).not.toHaveBeenCalled();
+
+      page.approveJob();
+      await openAnother();
+      refuse(reason);
+      answer.next(null);
+      expect(toast.danger).toHaveBeenCalledWith(reason);
+      expect(page.resultMessage()).toBeNull();
+    });
+
+    it('keeps what was being written for a job until it is sent', async () => {
+      handedIn = readyFixture as JobResult;
+      await render();
+      const page = fixture.componentInstance;
+      page.openFeedback();
+      page.feedbackText = 'Use the new';
+      await openAnother();
+      expect([page.feedbackText, page.feedbackOpen()]).toEqual(['', false]);
+      page.currentJobId.set(JOB_ID);
+      await fixture.whenStable();
+      fixture.detectChanges();
+      expect([page.feedbackText, page.feedbackOpen()]).toEqual(['Use the new', true]);
+
+      // Sent, but answered only after another job was opened.
+      const answer = new Subject<unknown>();
+      api['resumeJob'].mockReturnValue(answer);
+      page.continueWithFeedback();
+      page.currentJobId.set(OTHER_ID);
+      await fixture.whenStable();
+      answer.next({status: 'processing'});
+      page.currentJobId.set(JOB_ID);
+      await fixture.whenStable();
+      expect([page.feedbackText, page.feedbackOpen()]).toEqual(['', false]);
+    });
+
+    it('drops the draft of someone who cancelled', async () => {
+      handedIn = readyFixture as JobResult;
+      await render();
+      const page = fixture.componentInstance;
+      page.openFeedback();
+      page.feedbackText = 'Never mind';
+      page.closeFeedback();
+      await openAnother();
+      page.currentJobId.set(JOB_ID);
+      await fixture.whenStable();
+      expect([page.feedbackText, page.feedbackOpen()]).toEqual(['', false]);
+    });
+
+    it('tells someone who cannot see it that the next job, or a new result, is there', async () => {
+      handedIn = readyFixture as JobResult;
+      const root = await render();
+      const page = fixture.componentInstance;
+      const said = () => root.querySelector('[data-testid="review-announcement"]')?.textContent?.trim();
+      // The first job is read with the page.
+      expect(said()).toBe('');
+      await openAnother();
+      expect(said()).toContain(page.title());
+      expect(said()).toContain(en.jobResult.verdict.waiting.ready);
+    });
+
+    it('reads a job once per selection', async () => {
+      // `loadJob` reads the job it replaces; tracked, every load would start another.
+      await render();
+      expect(api['getJob']).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('asks for no verdict on a cancelled job, but lets it go on', async () => {
     const root = await render(undefined, OPEN_STATUS, {
       requested_backend: 'vm', assigned_backend: 'vm', effective_backend: null,
       state: 'waiting', failure: 'vm_runtime_not_ready',
     }, {status: 'cancelled'});
 
-    expect(root.querySelector('.not-review-state')).not.toBeNull();
-    expect(root.querySelector('.review-content')).toBeNull();
-    expect(root.querySelector('.workspace-contract')).toBeNull();
+    expect(root.querySelector('[data-testid="review-approve"]')).toBeNull();
+    expect(root.querySelector('[data-testid="review-restart"]')).not.toBeNull();
+  });
+
+  it('lets a held job go on, and leaves a queued one to the dispatcher', async () => {
+    heldBy = 'operator';
+    let root = await render(undefined, OPEN_STATUS, undefined, {status: 'paused'});
+    expect(root.querySelector('[data-testid="review-restart"]')).not.toBeNull();
+    expect(root.querySelector('.byline app-badge')!.textContent).not.toContain('jobResult.queued');
+
+    TestBed.resetTestingModule();
+    heldBy = null;
+    root = await render(undefined, OPEN_STATUS, undefined, {status: 'paused'});
+    expect(root.querySelector('[data-testid="review-restart"]')).toBeNull();
+    expect(root.querySelector('.byline app-badge')!.textContent).toContain('Waiting for an agent');
+  });
+
+  it('lets a failed job start over with other settings, and recommends no guess', async () => {
+    const root = await render(undefined, OPEN_STATUS, undefined, {
+      status: 'failed', project_id: 'project-1', error_message: 'The model `night-owl-2` cannot be used.',
+    });
+    // A name between backticks is code, not punctuation.
+    expect(root.querySelector('[data-testid="result-reason"] code')?.textContent).toBe('night-owl-2');
+    expect(root.querySelector('[data-testid="result-reason"]')?.textContent).not.toContain('`');
+    expect((root.querySelector('[data-testid="review-restart"]') as unknown as {variant: string}).variant).toBe('secondary');
+    expect(root.querySelector('[data-testid="review-start-over"]')).not.toBeNull();
+    fixture.componentInstance.startOver();
+    expect(artifacts.reset).toHaveBeenCalled();
+    expect(artifacts.description()).toBe('Design the Hotel Rheinland theme');
+    expect(router.navigate).toHaveBeenCalledWith(['/jobs/new'], {queryParams: {project: 'project-1'}});
+  });
+
+  it('drops the old reason once the job waits for an agent again', async () => {
+    const stopped = {status: 'paused', error_message: 'The model cannot be used.'} as const;
+    heldBy = 'operator';
+    let root = await render(undefined, OPEN_STATUS, undefined, stopped);
+    expect(root.querySelector('[data-testid="result-reason"]')).not.toBeNull();
+    TestBed.resetTestingModule();
+    heldBy = null;
+    root = await render(undefined, OPEN_STATUS, undefined, stopped);
+    expect(root.querySelector('[data-testid="result-reason"]')).toBeNull();
+  });
+
+  it('offers no way on for a job that cannot be resumed', async () => {
+    const root = await render(undefined, OPEN_STATUS, undefined, {
+      status: 'failed', completion_outcome_kind: 'blocked_undelivered',
+    });
+
+    expect(root.querySelector('.dock')).toBeNull();
   });
 
   describe('Open IDE takes the path of the tier the contract assigns', () => {

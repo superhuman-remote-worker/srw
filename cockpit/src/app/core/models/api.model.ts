@@ -3334,6 +3334,8 @@ export interface JobProgress {
   state: JobLivenessState;
   /** Human-readable reasons behind `state` (may be empty, never invented). */
   reasons: string[];
+  /** Who or what holds a paused job; null when the dispatcher will resume it. */
+  held_by?: string | null;
   /** Last observed real activity (audit/heartbeat), or null when unknown. */
   last_activity_at: string | null;
   /** When the server computed this verdict. */

@@ -1695,3 +1695,36 @@ class TestDocumentTitle:
         start = time.monotonic()
         assert self._run(s) == "example.com"
         assert time.monotonic() - start < 1.0
+
+
+class TestScreenshotAction:
+    """The screenshot action passes ``full_page`` on and says so in its answer."""
+
+    @pytest.mark.parametrize("args,full", [({}, False), ({"full_page": True}, True)])
+    def test_full_page(self, args, full):
+        asked = []
+
+        class Session:
+            async def take_screenshot(self, full_page=False):
+                asked.append(full_page)
+                return b"png"
+
+            async def get_current_page_url(self):
+                return "https://e.com"
+
+            async def get_current_page_title(self):
+                return "E"
+
+        async def run():
+            daemon = BE.BrowserDaemon()
+
+            async def get_session():
+                return Session()
+
+            daemon._get_session = get_session
+            return await daemon.handle({"action": "screenshot", "args": args})
+
+        answer = asyncio.run(run())
+        assert asked == [full]
+        assert answer["screenshot"] == "cG5n"
+        assert answer.get("full_page", False) is full

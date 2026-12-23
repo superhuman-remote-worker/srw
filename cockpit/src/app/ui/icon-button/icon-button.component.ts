@@ -1,14 +1,11 @@
 import {
   ChangeDetectionStrategy,
   Component,
-  ElementRef,
   HostListener,
   computed,
-  inject,
   input,
   output,
 } from '@angular/core';
-import { FocusMonitor } from '@angular/cdk/a11y';
 import { AppTooltipDirective } from '../tooltip';
 
 export type IconButtonVariant = 'ghost' | 'primary' | 'danger';
@@ -53,17 +50,6 @@ export class AppIconButtonComponent {
   clicked = output<MouseEvent>();
 
   protected isDisabled = computed(() => this.disabled() || this.loading());
-
-  private focusMonitor = inject(FocusMonitor);
-  private host = inject(ElementRef<HTMLElement>);
-
-  constructor() {
-    this.focusMonitor.monitor(this.host.nativeElement, true);
-  }
-
-  ngOnDestroy() {
-    this.focusMonitor.stopMonitoring(this.host.nativeElement);
-  }
 
   @HostListener('click', ['$event'])
   protected onHostClick(event: MouseEvent) {

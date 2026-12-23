@@ -30,6 +30,15 @@ from shared.repo_path_safety import REPO_NAME_RE, check_repo_path_shape
 
 logger = logging.getLogger(__name__)
 
+#: The largest file ``get_file_bytes`` holds in memory unless its caller asks for
+#: more. Above it the read fails, which every caller reports, instead of taking
+#: the orchestrator down. An answer built from the bytes (base64 in JSON) costs
+#: about four times the file.
+MAX_FILE_READ_BYTES = 25 * 1024 * 1024
+#: For a copy that holds one file at a time and passes the bytes straight on,
+#: where a smaller bound would leave a deliverable behind.
+MAX_FILE_COPY_BYTES = 128 * 1024 * 1024
+
 
 class GiteaPathError(ValueError):
     """A caller-shaped repository path, git ref, or name refused at the sink.
@@ -1502,6 +1511,7 @@ class GiteaClient:
         ref: str | None = None,
         *,
         redact_coordinates: bool = False,
+        max_bytes: int = MAX_FILE_READ_BYTES,
     ) -> bytes | None:
         """Read raw file content as bytes from a repository.
 
@@ -1511,7 +1521,7 @@ class GiteaClient:
         base64-encoded inside JSON; we decode that and return the result.
 
         Returns:
-            File bytes, or ``None`` if not found / failed.
+            File bytes, or ``None`` if not found / failed / over ``max_bytes``.
         """
         if not self._initialized:
             return None
@@ -1541,7 +1551,26 @@ class GiteaClient:
             data = resp.json()
             content_b64 = data.get("content", "")
             if not content_b64:
-                return b""
+                size = data.get("size") or 0
+                if data.get("type") != "file" or not size:
+                    return b""
+                # Gitea leaves the content out of a file above its API limit
+                # (DEFAULT_MAX_BLOB_SIZE, 10 MB) and still answers 200. Taken
+                # at its word, a 12 MB recording read as an empty file.
+                if size > max_bytes:
+                    logger.warning(
+                        "Refused to read a %d byte repository file into memory", size
+                    )
+                    return None
+                url = self._repo_api_url(repo_name, "raw", encode_repo_path(file_path))
+                raw = await client.get(url, params=params)
+                if raw.status_code != 200 or len(raw.content) != size:
+                    logger.warning(
+                        "Failed to read a large repository file (status %s)",
+                        raw.status_code,
+                    )
+                    return None
+                return raw.content
             return base64.b64decode(content_b64)
         except Exception as e:
             if redact_coordinates:
@@ -1970,11 +1999,12 @@ class GiteaClient:
                 logger.warning(f"Failed to read branch '{branch}' on {repo_name}: {e}")
             return None
 
-    async def list_tree(self, repo_name: str, ref: str) -> list[dict[str, str]] | None:
+    async def list_tree(self, repo_name: str, ref: str) -> list[dict[str, Any]] | None:
         """Recursive tree listing at a specific ref.
 
         Returns one entry per blob/tree under the ref's root, each as
-        ``{path, type, sha}``. Used by Mode A diff capture as a
+        ``{path, mode, type, size, sha}`` (``size`` in bytes, for blobs).
+        Used by Mode A diff capture as a
         replacement for Gitea 1.22's ``compare/{base}...{head}.diff``
         which returns 404 ``BaseNotExist`` for raw SHAs (only branches
         and tags work there, per gitea#19797 et al.). Tree comparison
@@ -1987,7 +2017,7 @@ class GiteaClient:
             ref: Commit SHA, branch, or tag
 
         Returns:
-            List of ``{path, type, sha}`` for every descendant, or
+            List of ``{path, mode, type, size, sha}`` for every descendant, or
             ``None`` on failure. Trees and blobs are both included;
             callers typically filter ``type == 'blob'``.
         """
@@ -1995,7 +2025,7 @@ class GiteaClient:
             return None
         client = self._get_client()
         url = self._repo_api_url(repo_name, "git", "trees", encode_repo_ref(ref))
-        out: list[dict[str, str]] = []
+        out: list[dict[str, Any]] = []
         page = 1
         per_page = 1000
         try:

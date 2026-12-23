@@ -379,7 +379,12 @@ npm run build
 npm run test:e2e:canvas:no-build
 npm run test:e2e:cloud-review:no-build
 npm run test:e2e:legion:no-build
+npm run test:e2e:job-result:no-build
 ```
+
+`npm run demo:job-result` serves the built Cockpit with sample jobs at
+`http://127.0.0.1:4176/jobs/review`, without an orchestrator: every state of the
+job result page, for design work and recordings.
 
 CI runs unit tests alongside a single production build, then runs the browser
 gates concurrently against that build artifact. Every gate must pass before

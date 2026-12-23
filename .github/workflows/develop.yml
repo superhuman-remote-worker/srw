@@ -1491,6 +1491,7 @@ jobs:
           - canvas
           - cloud-review
           - legion
+          - job-result
     steps:
       - uses: actions/checkout@v4
         with:

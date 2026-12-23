@@ -54,6 +54,13 @@ def truncate_text(value: Any, *, limit: int = 140) -> str:
     return text[: limit - 3].rstrip() + "..."
 
 
+def _one_line(value: Any) -> str:
+    """Agent-written text for the inside of a line. A line break or a terminal
+    code in it could forge a line of the report."""
+    text = "".join(c if c.isprintable() else " " for c in str(value or ""))
+    return " ".join(text.split())
+
+
 def _compact_dict_value(data: dict[str, Any], *keys: str) -> Any:
     for key in keys:
         value = data.get(key)
@@ -1622,7 +1629,7 @@ def format_workspace_error(operation: str, job_id: str, error: Exception) -> str
 def _evidence_entry_lines(entry: dict[str, Any]) -> list[str]:
     lines = [
         f"  {entry.get('id', '?')} · {entry.get('kind', 'unknown')} · "
-        f"{truncate_text(entry.get('label'), limit=80)}"
+        f"{truncate_text(_one_line(entry.get('label')), limit=80)}"
     ]
     meta: list[str] = []
     if entry.get("media_type"):
@@ -1641,6 +1648,8 @@ def _evidence_entry_lines(entry: dict[str, Any]) -> list[str]:
         provenance.append(f"producer {entry['producer']}")
     if entry.get("captured_at"):
         provenance.append(f"captured {entry['captured_at']}")
+    if entry.get("origin") == "collected":
+        provenance.append("collected from evidence/")
     if provenance:
         lines.append(f"    {' · '.join(provenance)}")
     availability = entry.get("availability")
@@ -1668,6 +1677,11 @@ def format_evidence_list(job_id: str, data: dict[str, Any]) -> str:
     for entry in entries:
         lines.extend(_evidence_entry_lines(entry))
         lines.append("")
+    if data.get("omitted_count"):
+        lines.append(
+            f"[{data['omitted_count']} more file(s) were handed in but not "
+            "recorded: the manifest is full]"
+        )
     lines.append("Read one with read_job_evidence(job_id, evidence_id).")
     return "\n".join(lines)
 
@@ -1721,8 +1735,156 @@ def format_evidence_read(job_id: str, evidence_id: str, data: dict[str, Any]) ->
     return "\n".join(lines)
 
 
-def format_completion_report(job_id: str, data: dict[str, Any]) -> str:
-    """Format the server-recorded completion report entry."""
+_VERDICT_WORDS = {
+    "ready": "ready. Nothing is missing and nothing failed.",
+    "look": "needs a closer look.",
+    "problem": "something is missing or failed.",
+}
+
+#: One line per reason code of ``GET /api/jobs/{id}/result``.
+_VERDICT_REASONS = {
+    "deliverable_missing": "{n} deliverable(s) missing from the job's repository",
+    "deliverable_empty": "{n} deliverable(s) empty",
+    "check_failed": "{n} of the worker's own checks failed",
+    "review_blocking": "{n} blocking review finding(s) still open",
+    "deliverable_unchecked": (
+        "{n} deliverable(s) not checked: the job's repository was out of reach"
+    ),
+    "evidence_unavailable": "{n} evidence file(s) cannot be read",
+    "review_findings": "{n} smaller review finding(s) still open",
+    "agent_unsure": "the worker itself is unsure about this result",
+    "nothing_to_check": "the worker named no files, no evidence and no checks",
+}
+
+_DELIVERABLE_WORDS = {
+    "in_repository": "not checked, it is in an attached repository",
+    "knowledge_note": "not checked, it is a knowledge note",
+    "pull_request": "not checked, it is a pull request",
+    "storage_unavailable": "not checked, the job's repository was out of reach",
+}
+
+
+#: While a job is in one of these its last result still stands.
+_CURRENT_RESULT_STATUSES = frozenset({"pending_review", "reviewing", "completed"})
+
+
+def _verdict_lines(verdict: dict[str, Any], status: Any) -> list[str]:
+    state = str(verdict.get("state"))
+    if not status or status in _CURRENT_RESULT_STATUSES:
+        lines = [f"Verdict: {_VERDICT_WORDS.get(state, state)}"]
+    else:
+        since = {"failed": "has failed", "cancelled": "was cancelled"}.get(
+            status, "went back to work"
+        )
+        words = "ready." if state == "ready" else _VERDICT_WORDS.get(state, state)
+        lines = [
+            f"NOT CURRENT: the job {since} after it handed this in (status: {status}).",
+            f"Verdict on that earlier result: {words}",
+        ]
+    for reason in verdict.get("reasons") or []:
+        code, count = str(reason.get("code")), reason.get("count")
+        if code == "review_findings" and not count:
+            text = "the reviewer sent it back without leaving a finding open"
+        else:
+            text = _VERDICT_REASONS.get(code, code).format(n=count)
+        lines.append(f"  - {text}")
+    return lines
+
+
+def _deliverable_line(item: dict[str, Any]) -> str:
+    status = item.get("status")
+    if status == "not_checked":
+        words = _DELIVERABLE_WORDS.get(str(item.get("reason")), "not checked")
+    elif status == "found":
+        facts = [
+            f"{item['file_count']} files" if item.get("file_count") else None,
+            f"{item['byte_size']} B" if item.get("byte_size") else None,
+        ]
+        facts = [fact for fact in facts if fact]
+        words = "found" + (f" ({', '.join(facts)})" if facts else "")
+    else:
+        words = str(status).upper()
+    required = " (required)" if item.get("required") else ""
+    return f"  - {_one_line(item.get('path'))}: {words}{required}"
+
+
+def _check_line(check: dict[str, Any]) -> str:
+    status = str(check.get("status") or "not_checked").replace("_", " ")
+    line = f"  - [{status}] {_one_line(check.get('title'))}"
+    if check.get("detail"):
+        line += f" — {truncate_text(_one_line(check['detail']), limit=300)}"
+    if check.get("evidence_ids"):
+        line += f" (evidence: {', '.join(map(str, check['evidence_ids']))})"
+    return line
+
+
+def format_job_result(job_id: str, result: dict[str, Any]) -> str:
+    """What a job handed in: the server's verdict first, the claims after it."""
+    lines = [f"Completion report for job {job_id}:"]
+    lines.extend(_verdict_lines(result.get("verdict") or {}, result.get("job_status")))
+    if result.get("job_status"):
+        lines.append(f"Job status: {result['job_status']}")
+    if result.get("recorded_at"):
+        lines.append(f"Recorded at: {result['recorded_at']}")
+    if result.get("revision"):
+        lines.append(f"Completion revision: {str(result['revision'])[:12]}")
+    lines.append("")
+    if result.get("summary"):
+        lines.append(f"Summary:\n{result['summary']}\n")
+    if result.get("outcome"):
+        lines.append(f"Outcome: {_one_line(result['outcome'])}")
+    deliverables = result.get("deliverables") or []
+    if deliverables:
+        lines.append(f"Deliverables ({len(deliverables)}), as the server found them:")
+        lines.extend(_deliverable_line(item) for item in deliverables)
+    checks = result.get("checks") or []
+    if checks:
+        lines.append(f"Checks the worker reports ({len(checks)}):")
+        lines.extend(_check_line(check) for check in checks)
+    evidence = result.get("evidence") or []
+    if evidence:
+        lines.append(
+            f"Evidence: {len(evidence)} file(s), see list_job_evidence(job_id)."
+        )
+    review = result.get("review")
+    if review:
+        rounds = review.get("rounds")
+        lines.append(f"Review: {review.get('state')} after round {rounds}.")
+        for finding in review.get("open_findings") or []:
+            weight = "blocking" if finding.get("blocking") else "not blocking"
+            lines.append(
+                f"  - {_one_line(finding.get('id'))} "
+                f"({_one_line(finding.get('severity'))}, {weight}): "
+                f"{truncate_text(_one_line(finding.get('text')), limit=300)}"
+            )
+    citations = result.get("citations")
+    if citations:
+        lines.append(
+            f"Citations: {citations.get('verified')} of {citations.get('total')} "
+            "verified."
+        )
+    if result.get("notes"):
+        lines.append(f"Notes:\n{result['notes']}")
+    return "\n".join(lines)
+
+
+def format_completion_report(
+    job_id: str, data: dict[str, Any], result: dict[str, Any] | None = None
+) -> str:
+    """Format the completion report.
+
+    With ``result`` (``GET /api/jobs/{id}/result``) the server's verdict and
+    findings lead and the worker's estimate is said in words, if at all.
+    Without it, the entry recorded at completion is all there is.
+    """
+    if result is not None:
+        text = format_job_result(job_id, result)
+        if data.get("redacted"):
+            text += (
+                f"\n[{data.get('redacted_count')} secret-shaped value(s) redacted "
+                "from this report]"
+            )
+        return text
     report = data.get("report") or {}
     lines = [f"Completion report for job {job_id}:"]
     if data.get("recorded_at"):
@@ -1738,7 +1900,7 @@ def format_completion_report(job_id: str, data: dict[str, Any]) -> str:
     if deliverables:
         lines.append(f"Deliverables ({len(deliverables)}):")
         for item in deliverables:
-            lines.append(f"  - {item}")
+            lines.append(f"  - {_one_line(item)}")
     if report.get("notes"):
         lines.append(f"Notes:\n{report['notes']}")
     if not (report.get("summary") or deliverables):

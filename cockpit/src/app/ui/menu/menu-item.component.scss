@@ -23,6 +23,12 @@
     background: var(--hover, var(--surface-1));
   }
 
+  // The tone step alone is too faint to find one's place by.
+  &:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: -2px;
+  }
+
   &[data-tone='danger'] {
     color: var(--danger);
 

@@ -772,11 +772,16 @@ class _GraftFakeGitea:
         self.commits: dict[str, list[dict[str, str]]] = {}
         self.commit_probe_available = True
         self.change_calls: list[dict[str, object]] = []
+        self.reads: list[str] = []
 
     async def list_tree(self, repo, ref):
-        return [{"path": p, "type": "blob"} for p in self.trees.get(ref, {})]
+        return [
+            {"path": p, "type": "blob", "size": len(data)}
+            for p, data in self.trees.get(ref, {}).items()
+        ]
 
-    async def get_file_bytes(self, repo, file_path, ref=None):
+    async def get_file_bytes(self, repo, file_path, ref=None, *, max_bytes=None):
+        self.reads.append(file_path)
         return self.trees.get(ref, {}).get(file_path)
 
     async def list_contents(self, repo, path="", ref=None):
@@ -1065,6 +1070,55 @@ class TestGraftSubjobOutput:
         db.merge_job_context.assert_awaited_once_with(
             "sub-uuid-1234abcd", {"graft_output_path": output_path}
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("command_id", [None, COMMAND_ID])
+    async def test_what_does_not_fit_is_left_out_by_name(self, monkeypatch, command_id):
+        """Never silently, and never as a failure: a file that is too large
+        stays too large, and the durable lane would retry it forever."""
+        from orchestrator.services import subjob_output
+
+        monkeypatch.setattr(subjob_output, "GRAFT_LIMIT_BYTES", 10)
+        branch = "subjob/1234abcd/scholar"
+        fake = _GraftFakeGitea(
+            {
+                "main": {},
+                branch: {
+                    "output/a.md": b"12345",
+                    "output/video.webm": b"x" * 11,
+                    "output/b.md": b"123456",
+                    "output/c.md": b"12345",
+                },
+            }
+        )
+        with (
+            _patch_resource("postgres_db") as db,
+            _patch_resource("gitea_client", fake),
+        ):
+            db.get_job = AsyncMock(
+                side_effect=lambda job_id: {
+                    "sub-uuid-1234abcd": _subjob(),
+                    "parent-uuid": {"branch_name": None},
+                }.get(job_id)
+            )
+            db.update_job_merge_status = AsyncMock()
+            db.merge_job_context = AsyncMock()
+
+            result = await b08_helpers.graft_subjob_output(
+                "sub-uuid-1234abcd", completion_command_id=command_id
+            )
+
+        dest = "outputs/001-scholar-sub-uuid"
+        note = f"{dest}/NOT_COPIED-sub-uuid.md"
+        assert result["status"] == "grafted"
+        assert result["files"] == 2
+        assert result["left_out"] == ["output/video.webm", "output/b.md"]
+        assert fake.reads == ["output/a.md", "output/c.md"]
+        assert set(fake.trees["main"]) == {f"{dest}/a.md", f"{dest}/c.md", note}
+        text = fake.trees["main"][note].decode()
+        assert f"`{branch}`" in text
+        assert "- output/video.webm (11 bytes)" in text
+        assert "- output/b.md (6 bytes)" in text
 
     @pytest.mark.asyncio
     async def test_ambiguous_command_probe_refuses_to_repeat_graft(self):

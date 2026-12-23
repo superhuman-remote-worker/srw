@@ -68,6 +68,38 @@ describe('ApiService.createJob public wire contract', () => {
   });
 });
 
+describe('ApiService job decisions', () => {
+  it.each([
+    ['approveJob', 'approve', (api: ApiService, options: object) => api.approveJob('job-1', undefined, options)],
+    ['resumeJob', 'resume', (api: ApiService, options: object) => api.resumeJob('job-1', undefined, undefined, options)],
+    ['upgradeJobToVm', 'upgrade-to-vm', (api: ApiService, options: object) => api.upgradeJobToVm('job-1', options)],
+  ] as const)('%s hands the refusal to who asked for it, else says it in a toast', async (_name, path, send) => {
+    const toast = {success: vi.fn(), danger: vi.fn()};
+    TestBed.resetTestingModule();
+    TestBed.configureTestingModule({providers: [
+      ApiService, provideHttpClient(), provideHttpClientTesting(),
+      {provide: AppToastService, useValue: toast},
+      {provide: TranslocoService, useValue: {translate: (key: string) => key}},
+      {provide: ErrorMessageService, useValue: {translate: (error: HttpErrorResponse) => error.error.detail}},
+    ]});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const http = TestBed.inject(HttpTestingController);
+    const answer = (options: object) => {
+      const pending = firstValueFrom(send(TestBed.inject(ApiService), options));
+      http.expectOne((item) => item.url.endsWith(`/jobs/job-1/${path}`))
+        .flush({detail: 'Merge it first.'}, {status: 403, statusText: 'Forbidden'});
+      return pending;
+    };
+    const refused = vi.fn();
+    await expect(answer({refused})).resolves.toBeNull();
+    expect(refused).toHaveBeenCalledWith('Merge it first.');
+    expect(toast.danger).not.toHaveBeenCalled();
+
+    await expect(answer({})).resolves.toBeNull();
+    expect(toast.danger).toHaveBeenCalledWith('Merge it first.');
+  });
+});
+
 describe('ApiService.testDatasource', () => {
   let api: ApiService;
   let httpMock: HttpTestingController;

@@ -21,6 +21,11 @@ export interface MenuPoint {
   y: number;
 }
 
+/** What takes the focus at a trigger: `app-button` and its like wrap the button. */
+export function menuFocusTarget(anchor: HTMLElement): HTMLElement {
+  return anchor.tabIndex >= 0 ? anchor : (anchor.querySelector<HTMLElement>('button, a[href]') ?? anchor);
+}
+
 @Component({
   selector: 'app-menu',
   standalone: true,
@@ -32,6 +37,8 @@ export interface MenuPoint {
       role="menu"
       [attr.data-open]="isOpen() || null"
       (click)="onItemClick($event)"
+      (keydown.enter)="onItemKey($event)"
+      (keydown.space)="onItemKey($event)"
     >
       <ng-content select="app-menu-item"></ng-content>
     </div>
@@ -98,7 +105,11 @@ export class AppMenuComponent {
   close(): void {
     if (!this.isOpen()) return;
     this.isOpen.set(false);
-    const restoreTo = this.anchor;
+    // Only what is lost with the menu is given back: an item may have moved the
+    // focus on, to a field or a dialog it opened.
+    const active = this.doc.activeElement;
+    const lost = !active || active === this.doc.body || this.panelRef().nativeElement.contains(active);
+    const restoreTo = lost && this.anchor ? menuFocusTarget(this.anchor) : null;
     this.anchor = null;
     this.doc.removeEventListener('mousedown', this.onDocClick, true);
     this.doc.removeEventListener('scroll', this.onScroll, true);
@@ -126,6 +137,12 @@ export class AppMenuComponent {
   protected onItemClick(_event: MouseEvent): void {
     // Close on item activation. Items emit (activated) before this bubbles up.
     this.close();
+  }
+
+  /** The same by keyboard: the item has emitted (activated) by now. */
+  protected onItemKey(event: Event): void {
+    const item = (event.target as HTMLElement).closest('app-menu-item');
+    if (item && !item.hasAttribute('data-disabled')) this.close();
   }
 
   @HostListener('document:keydown.escape', ['$event'])

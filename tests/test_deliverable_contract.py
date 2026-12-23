@@ -30,7 +30,11 @@ from shared.deliverable_contract import (  # noqa: E402
     parse_required_deliverables as parse_contract,
 )
 from agent.core.workspace import WorkspaceManager  # noqa: E402
-from agent.tools.core.job import _final_phase_data, create_job_tools  # noqa: E402
+from agent.tools.core.job import (  # noqa: E402
+    _deliverable_problem_refused,
+    _final_phase_data,
+    create_job_tools,
+)
 from tests._fs_backend import FilesystemTestBackend  # noqa: E402
 
 
@@ -42,8 +46,10 @@ from tests._fs_backend import FilesystemTestBackend  # noqa: E402
 @pytest.fixture(autouse=True)
 def _clear_final_phase_data():
     _final_phase_data.clear()
+    _deliverable_problem_refused.clear()
     yield
     _final_phase_data.clear()
+    _deliverable_problem_refused.clear()
 
 
 @pytest.fixture

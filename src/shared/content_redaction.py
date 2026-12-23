@@ -417,9 +417,18 @@ def sanitize_tool_output(text: str | None, *, secrets: Sequence[str] = ()) -> Re
     return _redact(text, secrets, presentation=False)
 
 
-def sanitize_text(text: str | None, *, secrets: Sequence[str] = ()) -> str:
-    """:func:`sanitize` when the caller has nowhere to report the count."""
-    return sanitize(text, secrets=secrets).text
+def sanitize_text(
+    text: str | None, *, secrets: Sequence[str] = (), limit: int | None = None
+) -> str:
+    """:func:`sanitize` when the caller has nowhere to report the count.
+
+    ``limit`` cuts the result to that many characters. Always redact before a
+    cut: half a credential, or a key without its end marker, matches nothing.
+    """
+    clean = sanitize(text, secrets=secrets).text
+    if limit is None or len(clean) <= limit:
+        return clean
+    return clean[: limit - 1].rstrip() + "…"
 
 
 @dataclass(frozen=True, slots=True)

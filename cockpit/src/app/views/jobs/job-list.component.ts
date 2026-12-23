@@ -487,6 +487,14 @@ export type {JobCloudAction};
                         >
                           {{ 'jobs.action.review' | transloco }}
                         </app-button>
+                      } @else if (row.job.status === 'completed') {
+                        <app-button
+                          variant="ghost"
+                          size="sm"
+                          (clicked)="reviewJob(row.job.id); $event.stopPropagation()"
+                        >
+                          {{ 'jobs.action.viewResult' | transloco }}
+                        </app-button>
                       } @else if (row.job.workspace_recovery?.retryable && canChange(row.job)) {
                         <app-button
                           variant="success"
@@ -522,12 +530,18 @@ export type {JobCloudAction};
                         <app-menu-item (activated)="goToApproveRequest(row.job)">{{ 'jobs.action.approveRequest' | transloco }}</app-menu-item>
                       } @else if (row.job.status === 'pending_review') {
                         <app-menu-item (activated)="reviewJob(row.job.id)">{{ 'jobs.action.review' | transloco }}</app-menu-item>
+                      } @else if (row.job.status === 'completed') {
+                        <app-menu-item (activated)="reviewJob(row.job.id)">{{ 'jobs.action.viewResult' | transloco }}</app-menu-item>
                       } @else if (row.job.workspace_recovery?.retryable && canChange(row.job)) {
                         <app-menu-item (activated)="retryWorkspaceRecovery(row.job)">{{ 'jobs.action.retryRecovery' | transloco }}</app-menu-item>
                       } @else if (row.job.status === 'processing' && canChange(row.job)) {
                         <app-menu-item (activated)="pauseJob(row.job.id)">{{ 'jobs.action.pause' | transloco }}</app-menu-item>
                       } @else if (canChange(row.job) && canResumeFromJobsList(row.job)) {
                         <app-menu-item (activated)="resumeJob(row.job.id)">{{ 'jobs.action.resume' | transloco }}</app-menu-item>
+                      }
+                      @if (!row.job.pending_approval && isStoppedJob(row.job)) {
+                        <!-- Why it stopped, what it handed in, and the ways on. -->
+                        <app-menu-item (activated)="reviewJob(row.job.id)">{{ 'jobs.action.viewResult' | transloco }}</app-menu-item>
                       }
                       @if (getWorkspaceUrl(row.job)) {
                         <app-menu-item (activated)="openWorkspace(row.job)">{{ 'jobs.action.workspace' | transloco }}</app-menu-item>
@@ -2162,10 +2176,15 @@ export class JobListComponent implements OnInit, OnDestroy {
     this.router.navigate(['/jobs/review']);
   }
 
+  /** Ended without a result to approve: `completed` has its own button. */
+  protected isStoppedJob(job: JobSummary): boolean {
+    return job.status !== 'completed' && isTerminalJobStatus(job.status);
+  }
+
   reviewJob(jobId: string): void {
     this.data.setCurrentJob(jobId);
     this.selectedJobId.set(jobId);
-    this.router.navigate(['/jobs/review']);
+    this.router.navigate(['/jobs/review'], {queryParams: {job: jobId}});
   }
 
   /**

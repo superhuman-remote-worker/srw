@@ -39,6 +39,13 @@ export function jobDisplayName(job: Nameable | null | undefined): string {
   return job?.title?.trim() || job?.description || '';
 }
 
+function firstTaskLine(job: Nameable | null | undefined): string {
+  return (job?.description ?? '')
+    .split('\n')
+    .map((line) => line.replace(/\s+/g, ' ').trim())
+    .find((line) => line.length > 0) ?? '';
+}
+
 /**
  * What the rename editor starts from. A named job starts from its name. An
  * unnamed one starts from the first line of its task text, cut at a word
@@ -48,12 +55,15 @@ export function jobDisplayName(job: Nameable | null | undefined): string {
 export function jobNameSuggestion(job: Nameable | null | undefined): string {
   const title = job?.title?.trim();
   if (title) return title;
-  const firstLine = (job?.description ?? '')
-    .split('\n')
-    .map((line) => line.replace(/\s+/g, ' ').trim())
-    .find((line) => line.length > 0) ?? '';
-  if (firstLine.length <= SUGGESTION_LENGTH) return firstLine;
-  const cut = firstLine.slice(0, SUGGESTION_LENGTH);
+  const line = firstTaskLine(job);
+  if (line.length <= SUGGESTION_LENGTH) return line;
+  const cut = line.slice(0, SUGGESTION_LENGTH);
   const lastSpace = cut.lastIndexOf(' ');
   return (lastSpace > SUGGESTION_LENGTH / 2 ? cut.slice(0, lastSpace) : cut).trimEnd();
+}
+
+/** The same name as a heading: a task text that was cut says so. */
+export function jobHeading(job: Nameable | null | undefined): string {
+  const name = jobNameSuggestion(job);
+  return !job?.title?.trim() && name.length < firstTaskLine(job).length ? `${name}…` : name;
 }

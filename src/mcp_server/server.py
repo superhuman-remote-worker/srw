@@ -273,7 +273,10 @@ def _format_action_error(
 # "21": named project officers built from two automations and ordinary
 # Centurion sessions.
 # "22": remove commission_officer. Existing posts can still be stood down.
-MCP_TOOL_SCHEMA_REVISION = "22"
+# "23": get_job_completion_report leads with the server's verdict and says what
+# became of each deliverable; the evidence tools name the kinds document,
+# recording and file.
+MCP_TOOL_SCHEMA_REVISION = "23"
 _tool_schema_cache: tuple[list[dict[str, Any]], str] | None = None
 
 

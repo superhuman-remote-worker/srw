@@ -40,6 +40,8 @@ PATHS = (
     "/api/jobs/{job_id}/evidence",
     "/api/jobs/{job_id}/completion-report",
     "/api/jobs/{job_id}/evidence/{evidence_id}",
+    "/api/jobs/{job_id}/result",
+    "/api/jobs/{job_id}/result/items/{item_id}/content",
     "/api/jobs/{job_id}/subjobs",
     "/api/jobs/{job_id}/subagents",
     "/api/persistent/threads/{thread_id}/subagents",
@@ -65,7 +67,7 @@ def inspection_wire(tmp_path):
 
 
 def _inspection_wire(tmp_path):
-    from orchestrator.services import job_evidence
+    from orchestrator.services import job_evidence, job_result
 
     tmp_path.mkdir(exist_ok=True)
     wire = SimpleNamespace(
@@ -183,6 +185,7 @@ def _inspection_wire(tmp_path):
                 forge=wire.forge,
                 resolve_job_repo=wire.resolve_repo,
                 evidence=wire.evidence,
+                results=job_result,
             ),
             require_job_access=wire.guards.job_access,
         ),
@@ -218,6 +221,8 @@ async def get(wire, path, **kwargs):
         "evidence",
         "completion-report",
         "evidence/opaque",
+        "result",
+        "result/items/opaque/content",
         "subjobs",
         "subagents",
         "audit",

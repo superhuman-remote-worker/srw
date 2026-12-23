@@ -1514,7 +1514,11 @@ class UniversalAgent:
                     if decision:
                         from agent.tools.core.job import seed_final_phase_data
 
-                        seed_final_phase_data(job_id, decision)
+                        seed_final_phase_data(
+                            job_id,
+                            decision,
+                            checkpoint_values.get("completion_decision"),
+                        )
                 except Exception as e:
                     logger.warning(
                         f"[{job_id}] Completion-decision hydration failed "

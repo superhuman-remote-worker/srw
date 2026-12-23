@@ -241,7 +241,13 @@ answer. Do not call `complete`; the cancellation is the outcome.
 - `freeze_data`, which the Review page reads: `status: "job_completed"`,
   `freeze_type: "job_complete"`, `summary`, `deliverables` (a list of
   paths relative to the workspace root, such as `hello.txt`) and `confidence` (a number; the Claude Code image sends `1.0`) for a reviewable
-  result.
+  result. At `0.5` or lower the page says that the agent itself is unsure; a
+  higher number is not shown.
+  Optional: `notes` (text), `evidence` (a list of `{"source": path, "label":
+  text}`; the server reads the kind of file from its bytes, and also picks up
+  what lies in the workspace's `evidence/` folder) and `checks` (a list of
+  `{"title", "status", "detail", "evidence"}` with the status `passed`,
+  `failed` or `not_checked` and a list of paths as evidence).
 
 Report a failure as `error: {"message": ..., "type": ..., "recoverable": ...}`.
 The message is shown to the user, so keep it plain and keep secrets out of it.

@@ -109,6 +109,7 @@ import {
     VoiceCapabilities,
     WorkspaceTemplateList,
 } from '../models/api.model';
+import type {JobResult} from '../models/job-result.model';
 import type {
   AdminCapacity,
   CloudRootConnectStart,
@@ -393,6 +394,14 @@ function toHttpParams(query: JobListParams): HttpParams {
   return params;
 }
 
+/** How a decision about a job reports back: by default in toasts. */
+export interface JobDecisionOptions {
+  /** False when the caller says itself that it worked. */
+  announce?: boolean;
+  /** Takes the reason of a refusal, which then has no toast. */
+  refused?: (reason: string) => void;
+}
+
 @Injectable({ providedIn: 'root' })
 export class ApiService {
   private readonly http = inject(HttpClient);
@@ -403,6 +412,12 @@ export class ApiService {
 
   private t(key: string, params?: Record<string, unknown>): string {
     return this.transloco.translate(key, params);
+  }
+
+  /** Say why a decision was refused: to who asked for it, else in a toast. */
+  private refuse(reason: string, options: JobDecisionOptions): void {
+    if (options.refused) options.refused(reason);
+    else this.toast.danger(reason);
   }
 
   /**
@@ -2122,6 +2137,7 @@ export class ApiService {
     jobId: string,
     feedback?: string,
     agentId?: string,
+    options: JobDecisionOptions = {},
   ): Observable<{ status: string; job_id: string; agent_id: string } | null> {
     const body: { feedback?: string; agent_id?: string } = {};
     if (feedback) body.feedback = feedback;
@@ -2133,10 +2149,12 @@ export class ApiService {
         body,
       )
       .pipe(
-        tap(() => this.toast.success(this.t('toasts.jobs.resumed'))),
+        tap(() => {
+          if (options.announce !== false) this.toast.success(this.t('toasts.jobs.resumed'));
+        }),
         catchError((error) => {
           console.error(`Failed to resume job ${jobId}:`, error);
-          this.toast.danger(this.errors.translate(error, 'errors.jobs.resumeFailed'));
+          this.refuse(this.errors.translate(error, 'errors.jobs.resumeFailed'), options);
           return of(null);
         }),
       );
@@ -2451,10 +2469,12 @@ export class ApiService {
    * Approve a frozen job (pending_review → completed).
    * @param jobId The job ID to approve
    * @param notes Optional reviewer notes
+   * @param options `announce: false` for a page that says so itself
    */
   approveJob(
     jobId: string,
     notes?: string,
+    options: JobDecisionOptions = {},
   ): Observable<{ status: string; job_id: string; summary: string; deliverables: string[] } | null> {
     const body: { notes?: string } = {};
     if (notes) body.notes = notes;
@@ -2465,10 +2485,12 @@ export class ApiService {
         body,
       )
       .pipe(
-        tap(() => this.toast.success(this.t('toasts.jobs.approved'))),
+        tap(() => {
+          if (options.announce !== false) this.toast.success(this.t('toasts.jobs.approved'));
+        }),
         catchError((error) => {
           console.error(`Failed to approve job ${jobId}:`, error);
-          this.toast.danger(this.errors.translate(error, 'errors.jobs.approveFailed'));
+          this.refuse(this.errors.translate(error, 'errors.jobs.approveFailed'), options);
           return of(null);
         }),
       );
@@ -2480,6 +2502,7 @@ export class ApiService {
    */
   upgradeJobToVm(
     jobId: string,
+    options: JobDecisionOptions = {},
   ): Observable<{ status: string; job_id: string; vm_provisioner_mode: string } | null> {
     return this.http
       .post<{ status: string; job_id: string; vm_provisioner_mode: string }>(
@@ -2490,9 +2513,38 @@ export class ApiService {
         tap(() => this.toast.success(this.t('toasts.jobs.vmUpgradeStarted'))),
         catchError((error) => {
           console.error(`Failed to upgrade job ${jobId} to VM:`, error);
-          this.toast.danger(this.errors.translate(error, 'errors.jobs.upgradeVmFailed'));
+          this.refuse(this.errors.translate(error, 'errors.jobs.upgradeVmFailed'), options);
           return of(null);
         }),
+      );
+  }
+
+  /**
+   * What the job handed in, checked by the server. Errors reach the caller:
+   * 404 means the job never reported a result, anything else is a failure
+   * the page offers to retry.
+   */
+  getJobResult(jobId: string): Observable<JobResult> {
+    return this.http.get<JobResult>(`${this.baseUrl}/jobs/${jobId}/result`);
+  }
+
+  /** The bytes of one deliverable or piece of evidence, by its result ID, and
+   *  the encoding the server found in a text (a blob's own type drops it). */
+  getJobResultItem(
+    jobId: string,
+    itemId: string,
+  ): Observable<{ blob: Blob; charset: string | null }> {
+    return this.http
+      .get(`${this.baseUrl}/jobs/${jobId}/result/items/${encodeURIComponent(itemId)}/content`, {
+        params: { 'ngsw-bypass': 'true' },
+        responseType: 'blob',
+        observe: 'response',
+      })
+      .pipe(
+        map((response) => ({
+          blob: response.body ?? new Blob(),
+          charset: /charset=([\w.:-]+)/i.exec(response.headers.get('Content-Type') ?? '')?.[1] ?? null,
+        })),
       );
   }
 
