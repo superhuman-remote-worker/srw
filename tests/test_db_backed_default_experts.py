@@ -1,5 +1,7 @@
 """Managed seed and authoritative root-expert selection contracts."""
 
+import hashlib
+import json
 from copy import deepcopy
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -7,6 +9,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from orchestrator.services.default_experts import (
+    MANAGED_SEEDS,
     load_seed_bundle,
     resolve_root_expert,
     seed_managed_default_experts,
@@ -190,6 +193,60 @@ class SeedDB:
     async def ensure_application_expert_default(self, *, expert_type, expert_id):
         self.defaults.setdefault(expert_type, expert_id)
         return {"expert_type": expert_type, "expert_id": self.defaults[expert_type]}
+
+
+def _seed_digests(config_dir: Path) -> dict:
+    """The texts of each managed seed, as a seeded row stores them."""
+    digests = {}
+    for spec in MANAGED_SEEDS:
+        bundle = load_seed_bundle(
+            config_dir, directory=spec["directory"], expert_type=spec["expert_type"]
+        )
+        texts = {"description": bundle["description"], **bundle["prompts"]}
+        digests[spec["managed_key"]] = {
+            "seed_version": spec["seed_version"],
+            **{
+                name: hashlib.sha256(text.strip().encode()).hexdigest()
+                for name, text in texts.items()
+            },
+        }
+    return digests
+
+
+def _assert_seed_texts_are_recorded(digests: dict) -> None:
+    recorded = json.loads((FIXTURES / "managed_seed_digests.json").read_text())
+    for key, current in digests.items():
+        assert current == recorded.get(key), (
+            f"The bundled texts of {key} are not the ones recorded for seed "
+            f"{recorded.get(key, {}).get('seed_version')}. An installed row only "
+            "gets a new text through a higher seed: bump seed_version in "
+            "MANAGED_SEEDS, add the old text to the ones upgrade_managed_seed "
+            "replaces, then record this in tests/fixtures/managed_seed_digests.json: "
+            f"{json.dumps(current)}"
+        )
+    assert set(recorded) == set(digests)
+
+
+def test_a_managed_text_changes_only_with_its_seed_version():
+    _assert_seed_texts_are_recorded(_seed_digests(ROOT / "config"))
+
+
+@pytest.mark.parametrize("changed", ["persona.txt", "config.yaml"])
+def test_a_changed_managed_text_under_the_same_seed_is_refused(tmp_path, changed):
+    for spec in MANAGED_SEEDS:
+        source = ROOT / "config" / "experts" / spec["directory"]
+        target = tmp_path / "experts" / spec["directory"]
+        target.mkdir(parents=True)
+        for name in ("config.yaml", "persona.txt"):
+            text = (source / name).read_text(encoding="utf-8")
+            if name == changed and spec["directory"] == "general-worker":
+                old = "General-purpose worker" if name == "config.yaml" else "<role>"
+                assert old in text
+                text = text.replace(old, old + " (edited)")
+            (target / name).write_text(text, encoding="utf-8")
+
+    with pytest.raises(AssertionError, match="bump seed_version in MANAGED_SEEDS"):
+        _assert_seed_texts_are_recorded(_seed_digests(tmp_path))
 
 
 @pytest.mark.asyncio
