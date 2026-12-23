@@ -73,6 +73,7 @@ from shared.phase_boundary_approval import (
     PHASE_APPROVAL_KEY,
     phase_boundary_approval,
 )
+from shared.tool_catalog.definitions import TASK_LIST_TOOL_NAMES
 from shared.workspace_restore_notice import (
     NOTICE_DELIVERY_KIND,
     NOTICE_ID_KEY,
@@ -5078,6 +5079,9 @@ class UniversalAgent:
                 name for name in PERSONAL_MEMORY_TOOL_NAMES if name not in tool_names
             )
 
+        if any(name in TASK_LIST_TOOL_NAMES for name in tool_names):
+            await self._setup_job_task_list(context)
+
         try:
             self._tools = load_tools(tool_names, context)
         except ValueError as e:
@@ -5356,6 +5360,42 @@ class UniversalAgent:
             f"{len(tactical_names - strategic_names)} tactical-only, "
             f"{len(strategic_names & tactical_names)} both)"
         )
+
+    async def _setup_job_task_list(self, context: ToolContext) -> None:
+        """Give the task list tools the job's stored list.
+
+        Both lanes hold the app database here; a stateless claim's lease is
+        checked inside every read and write. A list that cannot be reached
+        costs the job its three tools, never the job.
+        """
+        from agent.api.lease_context import LeaseLostError
+        from agent.managers.session_tasks import JobTaskManager
+
+        try:
+            if self.postgres_conn is None:
+                raise RuntimeError("App database connection is unavailable")
+            manager = JobTaskManager(
+                job_id=self._current_job_id, postgres=self.postgres_conn
+            )
+            await manager.hydrate()
+            context.session_task_manager = manager
+        except LeaseLostError:
+            raise
+        except Exception as e:
+            from agent.core.archiver import audit_unavailable
+
+            audit_unavailable(
+                job_id=self._current_job_id,
+                agent_type=self.config.agent_id,
+                step_type="task_list_unavailable",
+                component="JobTaskManager",
+                error=e,
+                node_name="setup_job_tools",
+            )
+            logger.warning(
+                f"[{self._current_job_id}] The job's task list is unavailable, "
+                f"its tools are left out: {e}"
+            )
 
     def _setup_job_knowledge(
         self, context: ToolContext, project_id: Optional[str]

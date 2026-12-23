@@ -56,6 +56,10 @@ tools:
     - send_message
   # Dynamic Canvas is persistent-session-only. Worker agents never receive it.
   canvas: [ ]
+  # tasks (the agent's own list of steps) is not named here on purpose: a job
+  # without phases gets it at admission unless its expert, project or request
+  # names the group (`tasks: []` or `false` = off), and a job with phases has
+  # its to-dos instead and gets it only when a config lists it.
 
 # Instruction files — config-driven, bounded activation of guidance documents.
 # before_tool + enforce=true rejects that action until the agent has read the file.

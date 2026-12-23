@@ -320,7 +320,7 @@ class ToolContext:
         # and push per turn (src/persistent_graph.py:949).
     )
     session_task_manager: Optional[Any] = (
-        None  # SessionTaskManager (persistent session todos)
+        None  # SessionTaskManager or JobTaskManager (the agent's own task list)
     )
     knowledge_graph: Optional[Any] = (
         None  # KnowledgeGraphDB (system Neo4j for knowledge base)

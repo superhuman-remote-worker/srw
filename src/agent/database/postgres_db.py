@@ -2269,6 +2269,105 @@ class PostgresDB:
                 )
         return dict(row) if row is not None else None
 
+    async def list_job_tasks(self, job_id: str) -> List[Dict[str, Any]]:
+        """Load the list of steps a job keeps for itself (``job_tasks``)."""
+
+        sql = """
+            SELECT task_number, description, status, priority, notes,
+                   created_at, completed_at
+            FROM job_tasks
+            WHERE job_id = $1
+            ORDER BY task_number
+        """
+        lease = _active_run_queue_lease_for_thread(job_id)
+        if lease is None:
+            rows = await self.fetch(sql, job_id)
+        else:
+            async with self.acquire() as conn:
+                async with conn.transaction():
+                    await _require_run_queue_fence(conn, lease)
+                    rows = await conn.fetch(sql, job_id)
+        return [dict(row) for row in rows]
+
+    async def _write_job_task(
+        self, job_id: str, sql: str, *args: Any
+    ) -> Optional[Dict[str, Any]]:
+        """Run one ``job_tasks`` write under the job's lease and row lock.
+
+        A job's order is ``run_queue -> jobs`` (a session's is the reverse).
+        The row lock makes the numbering of parallel ``task_add`` calls safe.
+        """
+
+        lease = _active_run_queue_lease_for_thread(job_id)
+        async with self.acquire() as conn:
+            async with conn.transaction():
+                if lease is not None:
+                    await _require_run_queue_fence(conn, lease)
+                exists = await conn.fetchval(
+                    "SELECT 1 FROM jobs WHERE id = $1 FOR NO KEY UPDATE", job_id
+                )
+                if exists is None:
+                    raise ValueError("job no longer exists")
+                row = await conn.fetchrow(sql, job_id, *args)
+        return dict(row) if row is not None else None
+
+    async def create_job_task(
+        self, job_id: str, description: str, priority: str
+    ) -> Dict[str, Any]:
+        """Number and insert one task of a job's list."""
+
+        return await self._write_job_task(
+            job_id,
+            """
+            INSERT INTO job_tasks (job_id, task_number, description, priority)
+            SELECT $1, COALESCE(MAX(task_number), 0) + 1, $2, $3
+            FROM job_tasks
+            WHERE job_id = $1
+            RETURNING task_number, description, status, priority,
+                      notes, created_at, completed_at
+            """,
+            description,
+            priority,
+        )
+
+    async def start_job_task(
+        self, job_id: str, task_number: int
+    ) -> Optional[Dict[str, Any]]:
+        """Move one pending task of a job's list to ``in_progress``."""
+
+        return await self._write_job_task(
+            job_id,
+            """
+            UPDATE job_tasks
+            SET status = 'in_progress', updated_at = now()
+            WHERE job_id = $1 AND task_number = $2 AND status = 'pending'
+            RETURNING task_number, description, status, priority,
+                      notes, created_at, completed_at
+            """,
+            task_number,
+        )
+
+    async def complete_job_task(
+        self, job_id: str, task_number: int, notes: str = ""
+    ) -> Optional[Dict[str, Any]]:
+        """Complete one task of a job's list before its tool result returns."""
+
+        return await self._write_job_task(
+            job_id,
+            """
+            UPDATE job_tasks
+            SET status = 'completed',
+                completed_at = now(),
+                notes = CASE WHEN $3 = '' THEN notes ELSE $3 END,
+                updated_at = now()
+            WHERE job_id = $1 AND task_number = $2 AND status <> 'completed'
+            RETURNING task_number, description, status, priority,
+                      notes, created_at, completed_at
+            """,
+            task_number,
+            notes,
+        )
+
     async def claim_memory_extraction_interval(
         self,
         thread_id: str,

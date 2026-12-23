@@ -194,9 +194,10 @@ class TestPopulation:
         # 243 with the officer's wake check (2026-12-14): two groups it reads
         # with and ten it empties.
         # Centurion adds ten explicit groups, including the empty shell.
-        # 254 with the session overlay's task list (2026-12-23).
-        assert len(_DECLARATIONS) == 254, (
-            f"expected 254 raw declarations, got {len(_DECLARATIONS)}"
+        # 254 with the session overlay's task list, 255 with the wake check's
+        # empty one (both 2026-12-23).
+        assert len(_DECLARATIONS) == 255, (
+            f"expected 255 raw declarations, got {len(_DECLARATIONS)}"
         )
 
     def test_every_shipped_declaration_is_already_a_list(self):

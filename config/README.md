@@ -545,7 +545,11 @@ Without phases the framework replaces, for any expert:
 - the four procedure skills (`strategic-phase`, `tactical-phase`,
   `todo-guide`, `verify-before-done`) with the `direct-task` skill;
 - the five phase tools (`next_phase_todos`, `todo_complete`, `todo_list`,
-  `request_replan`, `mark_complete`); `job_complete` ends the job;
+  `request_replan`, `mark_complete`); `job_complete` ends the job. The agent
+  gets a list of its own instead, the `tasks` group (`task_add`,
+  `task_complete`, `task_list`), which it may use or leave alone. An expert,
+  project or request that names the group decides instead: `tasks: []` or
+  `false` keeps it off;
 - the framework's default instructions (`templates/instructions.md`) with the
   short `templates/direct_task_instructions.md`.
 
@@ -684,7 +688,7 @@ tools:
 | `workspace` | Workspace file operations | `read_file`, `write_file`, `edit_file`, `list_files`, `delete_file`, `search_files`, `file_exists`, `move_file`, `rename_file`, `copy_file`, `get_document_info`, `create_directory`, `delete_directory` |
 | `skills` | Load a skill (see [Skills](#skills)) | `use_skill` |
 | `core` | Worker todos and job completion (the phase loop) | `next_phase_todos`, `todo_complete`, `todo_list`, `request_replan`, `mark_complete`, `job_complete`, `request_workspace_upgrade`, `sleep`, `notify_user` |
-| `tasks` | The agent's own list of steps. The session overlay grants it; `tasks: []` or `false` switches it off (called `session_task` before; the old key is still read, with a warning) | `task_add`, `task_complete`, `task_list` |
+| `tasks` | The agent's own list of steps. A session has it, and so does a job without [phases](#phases); a job with phases gets it only when a config lists it. `tasks: []` or `false` switches it off (called `session_task` before; the old key is still read, with a warning) | `task_add`, `task_complete`, `task_list` |
 | `research` | Web search, page extraction, papers | `web_search`, `extract_webpage`, `crawl_website`, `map_website`, `search_papers`, `download_paper`, `get_paper_info`, `research_topic` |
 | `browser_direct` | Step-by-step control of a browser on the workspace | `browser_navigate`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_select`, `browser_scroll`, `browser_screenshot`, `browser_back`, `browser_close` |
 | `citation` | Citations and the source library | `cite_document`, `cite_web`, `list_sources`, `get_citation`, `list_citations`, `edit_citation`, `withdraw_citation`, `annotate_source`, `get_annotations`, `tag_source`, `search_library`, `generate_bibliography` |

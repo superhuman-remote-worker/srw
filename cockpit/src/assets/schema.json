@@ -1589,7 +1589,7 @@
           ]
         },
         "tasks": {
-          "description": "The agent's own task list (src/agent/tools/core/session_task_tools.py). Every session has it unless a config switches it off (false or []). The old name session_task is still read as tasks, with a deprecation warning. Policy, not membership: true / false / {only: [...]} / {except: [...]}, or a bare list.",
+          "description": "The agent's own task list (src/agent/tools/core/session_task_tools.py). A session and a job without phases have it unless a config switches it off (false or []); a job with phases has it only when a config lists it. The old name session_task is still read as tasks, with a deprecation warning. Policy, not membership: true / false / {only: [...]} / {except: [...]}, or a bare list.",
           "oneOf": [
             {
               "type": "boolean"

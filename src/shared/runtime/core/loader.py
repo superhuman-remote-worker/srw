@@ -6336,6 +6336,8 @@ def apply_no_phases(data: Dict[str, Any]) -> Dict[str, Any]:
 
     * ``tools.core`` loses the phase-procedure tools and gains ``job_complete``
       when it is missing; the order of the remaining names is kept.
+    * ``tools.tasks`` (the agent's own task list) gets its three tools when no
+      layer names the group. ``false`` or an empty list keeps it off.
     * ``instruction_files`` loses every binding of a phase-procedure skill
       (whatever its trigger) and every ``before_tool`` gate on a removed tool.
       The remaining ``phase_start:tactical`` entries move to
@@ -6354,6 +6356,7 @@ def apply_no_phases(data: Dict[str, Any]) -> Dict[str, Any]:
         PHASE_PROCEDURE_SKILLS,
         PHASE_PROCEDURE_TOOLS,
     )
+    from shared.tool_catalog.definitions import TASK_LIST_TOOL_NAMES
 
     job_complete = "job_complete"
     result = dict(data)
@@ -6376,6 +6379,7 @@ def apply_no_phases(data: Dict[str, Any]) -> Dict[str, Any]:
     if job_complete not in kept_tools:
         kept_tools.append(job_complete)
     tools["core"] = kept_tools
+    tools.setdefault("tasks", list(TASK_LIST_TOOL_NAMES))
     result["tools"] = tools
 
     bindings: List[Any] = [
