@@ -1,5 +1,7 @@
+import {Component} from '@angular/core';
+import {TestBed} from '@angular/core/testing';
 import {describe, expect, it} from 'vitest';
-import {Route} from '@angular/router';
+import {provideRouter, Route, Router} from '@angular/router';
 import {routes} from './app.routes';
 import {ChatPageComponent} from './views/chat/chat-page.component';
 import {authGuard} from './core/guards/auth.guard';
@@ -179,6 +181,44 @@ describe('app.routes — the legion full view', () => {
 
   it('sends /legion, its first address, to /settings/legion', () => {
     expect(routes.find((r) => r.path === 'legion')?.redirectTo).toBe('settings/legion');
+  });
+});
+
+describe('app.routes — a link to one job', () => {
+  const id = '0f8fad5b-d9cb-469f-a165-70867728950e';
+
+  @Component({template: ''})
+  class StubPage {}
+
+  // The real paths, order and redirects, with every page and guard stubbed.
+  const landsOn = async (url: string): Promise<{url: string; path: string | undefined}> => {
+    TestBed.configureTestingModule({
+      providers: [
+        provideRouter(routes.map((r) => (r.redirectTo !== undefined ? r : {path: r.path, component: StubPage}))),
+      ],
+    });
+    const router = TestBed.inject(Router);
+    await router.navigateByUrl(url);
+    return {url: router.url, path: router.routerState.snapshot.root.firstChild?.routeConfig?.path};
+  };
+
+  it("opens the job's panel in the Jobs list", async () => {
+    expect(await landsOn(`/jobs/${id}`)).toEqual({
+      url: `/jobs?search=${id}&origin=all&job=${id}`,
+      path: 'jobs',
+    });
+  });
+
+  it('opens the plain list for something that is not a job id', async () => {
+    expect((await landsOn('/jobs/None')).url).toBe('/jobs');
+  });
+
+  it.each([
+    ['/jobs/new', 'jobs/new'],
+    ['/jobs/review', 'jobs/review'],
+    [`/jobs/${id}/messages/t1`, 'jobs/:jobId/messages/:threadId'],
+  ])('leaves %s on its own page', async (url, path) => {
+    expect(await landsOn(url)).toEqual({url, path});
   });
 });
 
