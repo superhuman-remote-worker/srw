@@ -1656,6 +1656,13 @@ async def test_an_ended_owner_with_a_switched_off_vm_is_purged_after_the_proof(
     assert controller.disk_present
 
     await _time_passes(db, owner, STOP_WITHOUT_GUEST_SETTLE_S)
+    delete = controller._delete_http
+    monkeypatch.setattr(controller, "_delete_http", AsyncMock(side_effect=OSError))
+    with pytest.raises(OSError):
+        await _release(controller, owner, purge_disk=True, **person)
+    # Proven, but the disk is still there: the next clean-up must see it.
+    assert (await _vm(db, owner))["status"] != "deleted"
+    monkeypatch.setattr(controller, "_delete_http", delete)
     controller.disk_lingers = 1
     outcome = await _release(controller, owner, purge_disk=True, **person)
     assert outcome == VMTeardownResult("retry_pending", False)
