@@ -26,10 +26,10 @@ Scope discipline:
 - Failure semantics split by cause (mirrors the main-LLM retry
   classifier; knowledge-base/knowledge/issues/reranker_transient_fault_hard_fails_job.md):
   *transient* transport faults — timeouts, connection errors/resets,
-  5xx/429 — get a bounded in-call retry with backoff, and if they
+  5xx/429, a proxy's own 404 page — get a bounded in-call retry with backoff, and if they
   persist the scorer raises ``TransientScorerError`` so the manager can
   degrade to the pre-scorer (hybrid) order for that one turn.
-  *Structural* failures — 4xx, bad URL, malformed response shape —
+  *Structural* failures — other 4xx, bad URL, malformed response shape —
   raise immediately and the manager escalates them to
   ``MemoryPipelineError`` (a configured reranker is required; never
   silently serve legacy order behind a broken config). The scorer never
@@ -54,11 +54,21 @@ from shared.tls_pinning import (
 logger = logging.getLogger(__name__)
 
 
+def _has_json_object(response: Any) -> bool:
+    try:
+        return isinstance(response.json(), dict)
+    except ValueError:
+        return False
+
+
 def _is_transient(exc: Exception) -> bool:
     """True for faults where retrying is not futile (network blips, 5xx).
 
     4xx (except 429) means the request itself is wrong — auth, route,
     payload — and will fail identically on retry; those stay structural.
+    A 404 without a JSON object is the exception: the proxy in front of the
+    endpoint answered, as it does while the backend restarts. The main LLM's
+    classifier draws the same line (``llm_retry._has_api_error_body``).
     Everything raised outside httpx (shape/parse errors) is structural too.
     """
     import httpx
@@ -68,6 +78,8 @@ def _is_transient(exc: Exception) -> bool:
         return False
     if isinstance(exc, httpx.HTTPStatusError):
         code = exc.response.status_code
+        if code == 404:
+            return not _has_json_object(exc.response)
         return code >= 500 or code == 429
     # TimeoutException covers Connect/Read/Write/PoolTimeout; NetworkError
     # covers ConnectError/ReadError/WriteError/CloseError; RemoteProtocolError
