@@ -902,9 +902,10 @@ jobs:
             echo "cockpit=false" >> "$GITHUB_OUTPUT"
           fi
 
-          # The development MCP test server (D5a) is tested on its own: it
-          # is never built or published, so it never moves the front's image.
-          if git diff --name-only "$BASE" HEAD -- 'drivers/mcp-test/' \
+          # The development MCP test server (D5a) and the echo driver are
+          # tested on their own: they are never built or published, so they
+          # never move the front's image.
+          if git diff --name-only "$BASE" HEAD -- 'drivers/mcp-test/' 'drivers/echo/' \
             '.github/workflows/develop.yml' | grep -q .; then
             echo "mcp-test=true" >> "$GITHUB_OUTPUT"
           else
@@ -1980,7 +1981,13 @@ jobs:
           ref: ${{ github.sha }}
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.22'
+          go-version: '1.26.12'
+      - name: Vet, test and audit sudo-gated
+        working-directory: vm/sudo-daemon
+        run: |
+          go vet ./...
+          go test -count=1 -race ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
       - name: Build sudo-gated (Go daemon)
         working-directory: vm/sudo-daemon
         run: |
@@ -2492,7 +2499,8 @@ jobs:
         working-directory: drivers/shim
         run: |
           go vet ./...
-          go test -count=1 ./...
+          go test -count=1 -race ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
       - uses: docker/setup-buildx-action@v3
         with:
           buildkitd-config-inline: |
@@ -2653,8 +2661,9 @@ jobs:
           cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ env.REPO_LOWER }}-harness-claude-code:buildcache-develop,mode=max,image-manifest=true,oci-mediatypes=true,compression=zstd,ignore-error=true
 
   # The development MCP server (D5a) the front's integration tests and the
-  # k3d gate run behind it: vetted and tested when it changes, never built or
-  # published, so a change to it alone republishes nothing.
+  # k3d gate run behind it, and the echo driver: vetted and tested when one
+  # changes, never built or published, so a change to them alone republishes
+  # nothing.
   test-mcp-test-server:
     needs: [changes]
     if: needs.changes.outputs.mcp-test-changed == 'true' || github.event_name == 'workflow_dispatch'
@@ -2675,6 +2684,14 @@ jobs:
         run: |
           go vet ./...
           go test -count=1 -race ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
+      # The echo driver a k3d gate hosts: also development only.
+      - name: Vet and test the echo driver
+        working-directory: drivers/echo
+        run: |
+          go vet ./...
+          go test -count=1 -race ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
 
   # srw, the command-line client (cli/): the same checks as on main, when the
   # client or one of its inputs changed. develop publishes no client; the
@@ -2766,6 +2783,7 @@ jobs:
         run: |
           go vet ./...
           go test -count=1 -race ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
       # The stdio bridge the same image carries (D5b): its modules are
       # checked against go.sum, then it is vetted and tested.
       - name: Vet and test the stdio bridge
@@ -2774,6 +2792,7 @@ jobs:
           go mod verify
           go vet ./...
           go test -count=1 -race ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
       # Its isolation tests need root (each binding's process runs as a
       # user of its own); as anyone else they are skipped.
       - name: Test the stdio bridge's isolation as root
@@ -2865,6 +2884,7 @@ jobs:
         run: |
           go vet ./...
           go test -count=1 -race ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
       - uses: docker/setup-buildx-action@v3
         with:
           buildkitd-config-inline: |
@@ -2949,6 +2969,7 @@ jobs:
         run: |
           go vet ./...
           go test -count=1 -race ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
       - uses: docker/setup-buildx-action@v3
         with:
           buildkitd-config-inline: |
@@ -3218,11 +3239,13 @@ jobs:
         run: |
           go vet ./...
           go test -count=1 -race ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
       - name: Vet and test the cloud mount supervisor
         working-directory: drivers/cloud-mount
         run: |
           go vet ./...
           go test -count=1 -race ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
       - uses: docker/setup-buildx-action@v3
         with:
           buildkitd-config-inline: |
