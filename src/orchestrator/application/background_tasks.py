@@ -74,6 +74,7 @@ from orchestrator.services import (
     stale_agent_detector as stale_agent_detector_service,
     stale_verification_sweeper,
     sudo_gate as sudo_gate_module,
+    upload_retention,
     usage_rollup,
     vm_provisioner as vm_provisioner_module,
     vm_readiness,
@@ -145,6 +146,7 @@ BACKGROUND_TASK_SHUTDOWN_ORDER: tuple[str, ...] = (
     "ws_sweeper",
     "ide_settings_sweeper",
     "gc_sweeper",
+    "upload_retention",
     "pinned_create_intent_reconciler",
     "pinned_create_fence_gc",
     "imap",
@@ -768,6 +770,13 @@ async def start_background_tasks(
         "gc_sweeper",
         snapshot_service_module.snapshot_gc_sweeper(
             resources.shutdown_event, snapshots=snapshot_service_module.snapshot_service
+        ),
+    )
+    # Leader-gated: one replica deletes from the volume they share.
+    tasks.start_leader_gated(
+        "upload_retention",
+        functools.partial(
+            upload_retention.upload_retention_loop, store=resources.postgres_db
         ),
     )
     tasks.start_leader_gated(

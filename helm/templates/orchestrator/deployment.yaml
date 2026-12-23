@@ -2309,6 +2309,8 @@ spec:
               value: {{ .Values.orchestrator.kbExternalReindexConcurrency | quote }}
             - name: KB_REINDEX_SWEEP_SECONDS
               value: {{ .Values.orchestrator.kbReindexSweepSeconds | quote }}
+            - name: UPLOAD_RETENTION_DAYS
+              value: {{ .Values.orchestrator.uploadRetentionDays | quote }}
             # Agent pool sizing (AgentProvisioner)
             - name: MAX_AGENTS
               valueFrom:

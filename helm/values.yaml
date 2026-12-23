@@ -843,6 +843,11 @@ orchestrator:
   kbExternalReindexConcurrency: 2
   # -- Seconds between leader-gated native/external OKF freshness sweeps.
   kbReindexSweepSeconds: 900
+  # -- Days the files uploaded for a job are kept when no job uses them, for
+  # example because the job was never created or was deleted. A daily sweep
+  # deletes older ones. The files of a job that still exists are never deleted.
+  # 0 keeps every upload.
+  uploadRetentionDays: 7
   # -- Per-store asyncpg connection pool sizing for the orchestrator's own
   # pools (control-plane app DB, pgvector, audit trail). The orchestrator does
   # NOT envFrom the shared ConfigMap, so these are wired as explicit env in
