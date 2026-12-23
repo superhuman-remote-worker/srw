@@ -303,6 +303,51 @@ def test_a_model_address_in_the_override_comes_back_without_its_password():
     assert result["config_override"] == {"llm": {"base_url": "https://llm/v1"}}
 
 
+@pytest.mark.parametrize("override", [None, {"llm": {"model": "m"}}])
+@pytest.mark.parametrize("as_text", [False, True])
+def test_the_frozen_configuration_comes_back_without_credentials(as_text, override):
+    """An agent that froze its own configuration left the delivered keys in it."""
+    public_agent = {
+        "phases": True,
+        "llm": {"model": "test-model", "base_url": "https://llm/v1"},
+        "auxiliary": {"model": "aux-model"},
+        "memory": {"reranker": {"model": "rerank-model"}},
+        "env_keys": {"EMBEDDING_MODEL": "embed-model"},
+        "workspace": {"backend": "remote"},
+        "_model_notices": [{"slot": "llm", "skipped": "other"}],
+    }
+    frozen = {"agent": deepcopy(public_agent), "prompts": {"persona": "You are kind."}}
+    agent = frozen["agent"]
+    agent["llm"]["base_url"] = "https://u:synthetic-private@llm/v1"
+    agent["llm"]["tls_pinned_cert"] = "synthetic-private"
+    agent["auxiliary"]["api_key"] = "synthetic-private"
+    agent["memory"]["reranker"]["api_key"] = "synthetic-private"
+    agent["env_keys"]["EMBEDDING_API_KEY"] = "synthetic-private"
+    agent["workspace"]["remote"] = {"host": "synthetic-private"}
+    source = {
+        "config_override": override,
+        "resolved_config": json.dumps(frozen) if as_text else frozen,
+    }
+    before = deepcopy(source)
+
+    result = redact(source)
+
+    assert source == before
+    assert isinstance(result["resolved_config"], str if as_text else dict)
+    public = result["resolved_config"]
+    assert (json.loads(public) if as_text else public) == {
+        "agent": public_agent,
+        "prompts": {"persona": "You are kind."},
+    }
+    assert "synthetic-private" not in repr(result)
+
+
+def test_a_job_without_a_readable_frozen_configuration():
+    assert redact({"resolved_config": "{invalid"})["resolved_config"] is None
+    assert redact({"resolved_config": None})["resolved_config"] is None
+    assert "resolved_config" not in redact({})
+
+
 RELEASED_POD_UID = "3f0c9a52-7d4e-4b1a-9c55-0a6f2e8d1b77"
 RELEASED_HOST_KEY = "SHA256:release-record-host-key"
 SUSPENDED_AT = "2026-12-02T01:02:00.512301+00:00"

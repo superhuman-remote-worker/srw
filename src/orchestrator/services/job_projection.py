@@ -13,7 +13,10 @@ import time
 from typing import Any, Callable, Mapping, Protocol
 from uuid import UUID
 
-from orchestrator.security.config_redaction import strip_url_userinfo
+from orchestrator.security.config_redaction import (
+    redact_public_config_override,
+    strip_url_userinfo,
+)
 from orchestrator.services.cloud.handles import SessionFolderHandle
 from orchestrator.services.container_idle_release_store import (
     IDLE_RELEASE_KEY,
@@ -334,6 +337,15 @@ def redact_job_config_override(
         and recovery is None
     ):
         job["error_message"] = creation["message"]
+    # A configuration the agent froze itself holds the keys the dispatch
+    # delivered. The agent reads the stored row, never this projection.
+    frozen = job.get("resolved_config")
+    if frozen is not None:
+        cleaned = redact_public_config_override(frozen)
+        cleaned = strip_url_userinfo(redact_config_override(cleaned))
+        if isinstance(frozen, str) and cleaned is not None:
+            cleaned = json.dumps(cleaned)
+        job["resolved_config"] = cleaned
     co = job.get("config_override")
     if co is None:
         return job
