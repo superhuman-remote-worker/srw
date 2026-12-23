@@ -20,7 +20,9 @@ from shared.runtime.services.cloud_mount import (
     RcloneMountCleanFailure,
     RcloneMountError,
     RcloneMountManager,
+    RcloneUploadsPending,
 )
+from shared.runtime.core.backends.remote import RemoteBackend
 from shared.runtime.services.keycloak_token import BearerToken
 
 
@@ -1861,3 +1863,279 @@ def test_the_delivered_record_rebuilds_the_residents_identity_without_secrets():
             original.rc_addr,
             original.remote_name,
         )
+
+
+# --------------------------------------------------------------------------- #
+# End waits for the uploads of a folder that left the set
+# --------------------------------------------------------------------------- #
+
+_UPLOADS_PENDING = "__SRW_UPLOADS_PENDING__"
+
+
+def _unplanned_resident(tmp_path: Path, rc_result: str):
+    """A running resident of a folder the set does not name, with a file it
+    has not uploaded. Its remote control answers ``rc_result``."""
+    home = tmp_path / "home"
+    manager = RcloneMountManager(
+        thread_id="thread-12345678",
+        cloud_cfg={"driver": "rclone", "mounts": []},
+        workspace_backend=_TmpHomeBackend(home),
+        workspace_root=tmp_path / "workspace",
+    )
+    base = home / ".cache/srw/rclone/thread-12345678/docs"
+    base.mkdir(parents=True)
+    (base / "rclone.conf").write_text("[x]\n")
+    (base / "pending-upload").write_text("preserve these bytes")
+    target = str(tmp_path / "cloud-docs")
+    env = _sweep_env(tmp_path, [("srw-thread-1-docs:", target)])
+    with Path(env["BASH_ENV"]).open("a") as bash_env:
+        bash_env.write(
+            """
+rclone() {
+  case "${@: -1}" in
+    core/stats)
+      if [ "$SRW_TEST_RC" = busy ]; then printf '{"transferring":[{"name":"pending"}]}';
+      elif [ "$SRW_TEST_RC" = idle ]; then printf '%s' "$SRW_TEST_CORE";
+      else return 1; fi ;;
+    vfs/stats) printf '%s' "$SRW_TEST_VFS" ;;
+    core/quit) printf quit >> "$SRW_TEST_QUIT" ;;
+  esac
+}
+export -f rclone
+"""
+        )
+    env.update(
+        {
+            "SRW_TEST_RC": rc_result,
+            "SRW_TEST_CORE": json.dumps(_IDLE_CORE_STATS),
+            "SRW_TEST_VFS": json.dumps(_IDLE_VFS_STATS),
+            "SRW_TEST_QUIT": str(tmp_path / "quit-called"),
+        }
+    )
+    resident = _fake_rclone(
+        str(base / "rclone.conf"),
+        target,
+        "" if rc_result == "missing_rc" else "127.0.0.1:1",
+    )
+    return manager, base, target, env, resident
+
+
+def _stop(resident: subprocess.Popen) -> None:
+    if resident.poll() is None:
+        os.killpg(resident.pid, signal.SIGKILL)
+    resident.wait(timeout=3)
+
+
+@pytest.mark.parametrize(
+    "rc_result,want",
+    [("busy", 85), ("unreachable", 85), ("missing_rc", 85), ("idle", 0)],
+)
+def test_terminal_unplanned_drain_retains_cache_until_flush_confirmed(
+    tmp_path, rc_result, want
+):
+    manager, base, target, env, resident = _unplanned_resident(tmp_path, rc_result)
+    try:
+        result = _run_script(
+            tmp_path,
+            "terminal-sweep.sh",
+            manager._unplanned_retirement_script(
+                [], drain_rounds=2, retire_changed=True, require_drained=True
+            ),
+            env,
+        )
+        assert result.returncode == want, result.stderr
+        if want == 0:
+            resident.wait(timeout=5)
+            assert _UPLOADS_PENDING not in result.stdout + result.stderr
+            assert not base.exists()
+            assert (tmp_path / "mounts").read_text() == ""
+            return
+        assert _UPLOADS_PENDING in result.stdout + result.stderr
+        assert resident.poll() is None
+        assert not (tmp_path / "quit-called").exists()
+        assert (base / "pending-upload").read_text() == "preserve these bytes"
+        assert (base / "rclone.conf").exists()
+        assert (tmp_path / "mounts").read_text() == f"srw-thread-1-docs: {target}\n"
+    finally:
+        _stop(resident)
+
+
+def test_a_claims_sweep_still_stops_a_busy_resident(tmp_path):
+    manager, base, _target, env, resident = _unplanned_resident(tmp_path, "busy")
+    try:
+        result = _run_script(
+            tmp_path,
+            "sweep.sh",
+            manager._unplanned_retirement_script(
+                [], drain_rounds=2, retire_changed=False
+            ),
+            env,
+        )
+        assert result.returncode == 0, result.stderr
+        assert _UPLOADS_PENDING not in result.stdout + result.stderr
+        resident.wait(timeout=5)
+        assert not base.exists()
+    finally:
+        _stop(resident)
+
+
+@pytest.mark.asyncio
+async def test_retire_existing_names_pending_uploads():
+    backend = FakeFencedRemoteBackend()
+    backend.exec_terminal_claim_resource = lambda command, timeout, operation: (
+        f"{_UPLOADS_PENDING}\n"
+    )
+    manager = RcloneMountManager(
+        thread_id="thread-12345678",
+        cloud_cfg=_cloud_mount_cfg(),
+        workspace_backend=backend,
+        workspace_root=Path("/workspace"),
+    )
+    with pytest.raises(RcloneUploadsPending):
+        await manager.retire_existing(require_uploads=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "options,rule",
+    [
+        ({"require_uploads": True}, "yes"),
+        ({"require_uploads": False}, "no"),
+        ({}, "no"),
+    ],
+)
+async def test_retire_existing_passes_the_drain_rule_on(options, rule):
+    backend = FakeFencedRemoteBackend()
+    backend.exec_terminal_claim_resource = lambda command, timeout, operation: (
+        "__SRW_RCLONE_MOUNT_OK__\n"
+    )
+    manager = RcloneMountManager(
+        thread_id="thread-12345678",
+        cloud_cfg=_cloud_mount_cfg(),
+        workspace_backend=backend,
+        workspace_root=Path("/workspace"),
+    )
+    await manager.retire_existing(**options)
+    sweep = next(
+        body
+        for path, body in backend.files.items()
+        if path.endswith("terminal_retire_unplanned_rclone.sh")
+    )
+    assert f"\nrequire_drained={rule}\n" in sweep
+
+
+def _terminal_backend(tmp_path: Path, env: dict[str, str], monkeypatch):
+    """The real RemoteBackend, its SSH replaced by a local shell. It answers a
+    script that exits non-zero with an error that does not hold its output."""
+    home = tmp_path / "home"
+    with patch(
+        "shared.runtime.core.backends.remote._validate_private_key",
+        return_value="SHA256:test-fingerprint",
+    ):
+        backend = RemoteBackend(
+            host="workspace.test",
+            workspace_path=str(tmp_path / "workspace"),
+            job_id="thread-12345678",
+            workspace_generation="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            runtime_incarnation="bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        )
+    backend.set_shell_owner_token(8)
+    # GNU timeout's options, which the stub of the sweep tests does not know.
+    with Path(env["BASH_ENV"]).open("a") as bash_env:
+        bash_env.write(
+            """
+timeout() { while [[ "$1" == --* ]]; do shift; done; shift; "$@"; }
+export -f timeout
+"""
+        )
+
+    def run(command, timeout, retain_tail):
+        done = subprocess.run(
+            ["bash", "-c", command],
+            env={**env, "HOME": str(home)},
+            text=True,
+            capture_output=True,
+            timeout=60,
+        )
+        return done.stdout, done.returncode
+
+    def write(relative_path, content):
+        path = home / relative_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+
+    monkeypatch.setattr(backend, "_exec_with_status", run)
+    monkeypatch.setattr(backend, "_stateless_terminal_resource_adoption_shell", str)
+    monkeypatch.setattr(backend, "write_home_file", write)
+    monkeypatch.setattr(backend, "resolve_home_path", lambda path: str(home / path))
+    return backend
+
+
+@pytest.mark.asyncio
+async def test_the_real_backend_does_not_lose_the_pending_uploads(
+    tmp_path, monkeypatch
+):
+    manager, base, _target, env, resident = _unplanned_resident(tmp_path, "busy")
+    monkeypatch.setattr(cloud_mount_module, "_UNPLANNED_DRAIN_ROUNDS_TERMINAL", 2)
+    manager.workspace_backend = _terminal_backend(tmp_path, env, monkeypatch)
+    try:
+        with pytest.raises(RcloneUploadsPending):
+            await manager.retire_existing(require_uploads=True)
+        assert resident.poll() is None
+        assert (base / "pending-upload").exists()
+    finally:
+        _stop(resident)
+
+
+@pytest.mark.asyncio
+async def test_a_failure_that_is_not_about_uploads_keeps_its_exit_code(
+    tmp_path, monkeypatch
+):
+    manager, _base, _target, env, resident = _unplanned_resident(tmp_path, "idle")
+    env["SRW_TEST_STUCK"] = "1"
+    monkeypatch.setattr(cloud_mount_module, "_UNPLANNED_DRAIN_ROUNDS_TERMINAL", 2)
+    manager.workspace_backend = _terminal_backend(tmp_path, env, monkeypatch)
+    try:
+        with pytest.raises(RcloneMountError, match="85") as raised:
+            await manager.retire_existing(require_uploads=True)
+        assert not isinstance(raised.value, RcloneUploadsPending)
+    finally:
+        _stop(resident)
+
+
+def test_a_planned_folder_that_still_uploads_says_so(tmp_path, monkeypatch):
+    """The refusal a folder of the set always had carries the marker too."""
+    home = tmp_path / "home"
+    cfg = _cloud_mount_cfg()
+    target = tmp_path / "cloud-home"
+    manager = RcloneMountManager(
+        thread_id="thread-12345678",
+        cloud_cfg=cfg,
+        workspace_backend=_TmpHomeBackend(home),
+        workspace_root=tmp_path / "workspace",
+    )
+    state = replace(
+        manager._state_for_mount(cfg["mounts"][0], 0), target_path=str(target)
+    )
+    Path(state.state_dir).mkdir(parents=True)
+    resident = _fake_rclone(state.config_path, state.target_path, state.rc_addr)
+    try:
+        Path(state.identity_file).write_text(
+            f"1|{state.resident_spec_digest}|active|{'c' * 32}|{resident.pid}|"
+            "residentPass_123456789012345\n"
+        )
+        env = _sweep_env(tmp_path, [])
+        with Path(env["BASH_ENV"]).open("a") as bash_env:
+            bash_env.write("\nrclone() { return 1; }\nexport -f rclone\n")
+        result = _run_script(
+            tmp_path,
+            "unmount.sh",
+            manager._terminal_unmount_script(state, drain=True),
+            env,
+        )
+        assert result.returncode == 89, result.stderr
+        assert _UPLOADS_PENDING in result.stdout
+        assert resident.poll() is None
+        assert Path(state.identity_file).exists()
+    finally:
+        _stop(resident)

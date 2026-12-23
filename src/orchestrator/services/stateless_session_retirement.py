@@ -401,8 +401,13 @@ async def retire_stateless_workspace_residents(
     *,
     terminal_token: int,
     cloud_mount_cfg: dict[str, Any] | None,
+    require_uploads: bool = False,
 ) -> ResidentRetirementProof:
-    """Drain every workspace-resident writer while the remote record is active T."""
+    """Drain every workspace-resident writer while the remote record is active T.
+
+    With ``require_uploads`` a cloud folder that left the set or changed must
+    have uploaded its files too, or this refuses with ``RcloneUploadsPending``
+    as the cause."""
 
     from shared.runtime.services.cloud_mount import RcloneMountManager
     from shared.runtime.services.cloud_mount.sidecar import SidecarMountWatcher
@@ -476,7 +481,11 @@ async def retire_stateless_workspace_residents(
                 workspace_backend=backend,
                 workspace_root="/home/agent-host/workspace",
             )
-            counters.update(await mount_manager.retire_existing(drain=True))
+            counters.update(
+                await mount_manager.retire_existing(
+                    drain=True, require_uploads=require_uploads
+                )
+            )
         await asyncio.to_thread(
             backend.exec_terminal_claim_resource,
             _resident_zero_command(authority.thread_id)
