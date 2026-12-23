@@ -593,7 +593,10 @@ async def close_backlog_ticket(
             result = await conn.execute(
                 """
                 UPDATE knowledge_index
-                   SET status = $3, modified_at = NOW()
+                   SET status = $3, modified_at = NOW(),
+                       -- Same blob move as a status change in the Cockpit.
+                       blob_sha = CASE WHEN blob_sha = $5::text
+                                       THEN $6::text ELSE blob_sha END
                  WHERE project_id = $1::uuid
                    AND note_id = $2
                    AND note_type = ANY($4::text[])
@@ -602,6 +605,8 @@ async def close_backlog_ticket(
                 note_id,
                 str(canonical_status),
                 list(BACKLOG_NOTE_TYPES),
+                materialization.get("replaced_blob_sha"),
+                materialization.get("blob_sha"),
             )
             await _permit()
             if _rowcount(result) == 0:

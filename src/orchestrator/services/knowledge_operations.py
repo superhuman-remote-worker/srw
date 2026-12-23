@@ -556,6 +556,21 @@ async def update_knowledge_note(
                 updates.append(f"status = ${idx}")
                 params.append(str(canonical_status))
                 idx += 1
+                if materialization.get("blob_sha"):
+                    # The next kb_update sends the row's blob as its
+                    # precondition. A row indexed from another blob keeps it,
+                    # so the reindexer still sees the outside edit.
+                    updates.append(
+                        f"blob_sha = CASE WHEN blob_sha = ${idx} "
+                        f"THEN ${idx + 1} ELSE blob_sha END"
+                    )
+                    params.extend(
+                        (
+                            materialization.get("replaced_blob_sha"),
+                            materialization["blob_sha"],
+                        )
+                    )
+                    idx += 2
 
             if body.add_tags or body.remove_tags:
                 canonical_tags = materialization["canonical_tags"]
