@@ -44,6 +44,13 @@ retains compatible versions; scheduled dependency maintenance must use explicit
 `--upgrade` or `--upgrade-package` so fixes are reviewed rather than frozen out.
 This follows pip-tools' [update and environment-specific resolution workflow](https://pip-tools.readthedocs.io/en/stable/).
 
+The dependency-audit job runs `scripts/audit_dependency_locks.py`, which audits
+every lock and fails on an advisory a pin has not moved past; the job's other
+Python audit only sees freshly resolved versions. If `--upgrade-package` leaves a
+package where it is, another pin is holding it: name that one too (aiohttp 3.14.5
+needed `yarl` as well). A pin that cannot move yet goes into the script's
+`HELD_BACK` table with the pin that holds it, and is audited again once that moves.
+
 Review direct/transitive version changes, removals and hashes. Run focused tests
 for changed libraries and the combined Python suite. Build all affected image
 variants, check their installed versions/imports/resources and SDK authentication,

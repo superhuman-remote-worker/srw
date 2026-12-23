@@ -1494,7 +1494,17 @@
         "labelPlaceholder": "Label (optional)",
         "keyPlaceholder": "API key (e.g. sk-...)",
         "saveButton": "Save Key",
-        "confirmDelete": "Remove this system-wide key? Users without their own key for this provider will lose access."
+        "confirmDelete": "Remove this system-wide key? Users without their own key for this provider will lose access.",
+        "providerDesc": {
+          "openai": "Leading AI lab behind GPT. A key from platform.openai.com runs OpenAI's own models.",
+          "anthropic": "Leading AI lab behind Claude. A key from console.anthropic.com runs Claude models directly.",
+          "google": "Google's Gemini and Gemma models, with a key from Google AI Studio.",
+          "groq": "Fast inference of open-weight models (Llama, Qwen, GPT-OSS and others) on Groq's own chips. Not xAI's Grok.",
+          "openrouter": "An AI router: one key reaches hundreds of models from many labs, each served by the companies that host it. One key can cover every model role SRW needs.",
+          "mistral": "European AI lab from France. A key from console.mistral.ai runs Mistral's own models (Mistral, Codestral, Pixtral and others).",
+          "cortecs": "The European alternative to OpenRouter, from Vienna: one key reaches many labs' models through GDPR-compliant providers that keep data in Europe. Billed in euros.",
+          "vision": "Legacy: a key for a separate image-reading service. Only needed when the vision model runs on none of the providers above; most installations leave it empty."
+        }
       },
       "endpoints": {
         "title": "System Endpoints",

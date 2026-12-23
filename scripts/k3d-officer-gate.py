@@ -20,19 +20,22 @@ design says:
          checks return
   row 8  an officer described by nothing gets the defaults; one half cannot
          be deleted alone; removing the officer removes both automations
+  row T  (run separately with --rows T) replay the Centurion synthetic mail
+         trial, including duplicate delivery, prioritization and hostile text.
+         This row also judges the decision against the fixture's answer key.
+         Select --model GLM-5.3-Flash-NVFP4 for the local GLM run.
   row M  (run separately with --rows M) a worker records a fresh marker in
          officer memory, then a wake check reads it and reports no_wake
   row 6  (only with --rows ...,6) the orchestrator's pod is deleted while a
          wake job runs: still exactly one worker
 
-Every row is judged on what the wake job recorded (``freeze_data.outcome``),
-never on the mailbox: a recorded no must start no worker, a recorded yes
-exactly one. The mailbox only makes each branch likely. It is a fixture mail
-server that speaks MCP, switched between quiet and urgent by a file in its
-pod; both halves of the officer name it as their connector.
+The scheduler rows judge the recorded wake outcome (``freeze_data.outcome``).
+A recorded no must start no worker, a recorded yes exactly one. A fixture
+MCP mailbox makes each branch likely. Row T uses a separate read-only
+fixture and also checks the quality of each decision and the saved memory.
 
-The gate writes nothing to the database: the officer is set up, held,
-released and removed through ``/api/projects/{id}/officers``.
+The gate only reads SQL. It uses the manifest and officer APIs for setup
+and the officer API for holds, releases and removal.
 
 Without ``--run --confirm LOCAL-K3D-DISPOSABLE`` it prints this plan and
 touches nothing. Run it from the repository root, with ``kubectl``'s current
@@ -62,9 +65,10 @@ LOCAL_NAMESPACE = "srw"
 LOCAL_CONFIRMATION = "LOCAL-K3D-DISPOSABLE"
 BASE_URL = "https://localhost"
 DEFAULT_MODEL = "DeepSeek-V4.1-Flash"
+MAIL_TRIAL_MODELS = (DEFAULT_MODEL, "GLM-5.3-Flash-NVFP4")
 WAKE_EXPERT = "centurion-wake"
 DEFAULT_WORKER_EXPERT = "general-worker"
-ALL_ROWS = ("S", "1", "2", "3", "4", "5", "7", "8", "6", "M")
+ALL_ROWS = ("S", "1", "2", "3", "4", "5", "7", "8", "6", "M", "T")
 DEFAULT_ROWS = "S,1,2,3,4,5,7,8"
 OFFICER = "gate-officer"
 _RUN_ID = re.compile(r"^ofg-[0-9a-f]{8}$")
@@ -204,7 +208,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--model", default=DEFAULT_MODEL)
     p.add_argument("--worker-expert", default=DEFAULT_WORKER_EXPERT)
     p.add_argument(
-        "--rows", default=DEFAULT_ROWS, help="comma list of S,1,2,3,4,5,7,8,6"
+        "--rows", default=DEFAULT_ROWS, help="comma list of S,1,2,3,4,5,7,8,6,M,T"
     )
     p.add_argument(
         "--check-timeout",
@@ -231,6 +235,19 @@ def refusal(args: argparse.Namespace) -> str | None:
     rows = [row for row in args.rows.split(",") if row]
     if not rows or not set(rows) <= set(ALL_ROWS):
         return f"--rows is a comma list of {','.join(ALL_ROWS)}"
+    if "T" in rows:
+        if (
+            rows != ["T"]
+            or args.run_id
+            or args.keep
+            or args.model not in MAIL_TRIAL_MODELS
+            or args.worker_expert != DEFAULT_WORKER_EXPERT
+        ):
+            return (
+                "run --rows T alone with a local trial model, the default expert, "
+                "a generated ID and cleanup"
+            )
+        return None
     if "M" in rows:
         return None if rows == ["M"] else "run --rows M alone, in a fresh project"
     if "S" not in rows:
@@ -545,6 +562,14 @@ class Gate:
             raise SystemExit(
                 f"model {self.args.model} is not in the catalog (HTTP {status})"
             )
+        if "T" in self.args.rows.split(",") and not any(
+            group.get("configured")
+            and group.get("provider") == "system"
+            and group.get("group") == "System: Local Router"
+            and self.args.model in (group.get("models") or [])
+            for group in models.get("groups", [])
+        ):
+            raise SystemExit(f"{self.args.model} is not configured on the local router")
         status, experts = self.call("GET", "/api/experts")
         if status != 200 or WAKE_EXPERT not in json.dumps(experts):
             raise SystemExit(
@@ -584,6 +609,9 @@ class Gate:
         if "M" in self.args.rows.split(","):
             return  # Neither job has a mailbox connector or a fixture.
 
+        self.setup_mailbox(FIXTURE_SERVER, "Fixture inbox (read and write tools)")
+
+    def setup_mailbox(self, server: str, description: str) -> None:
         image = self.kube(
             "get",
             "deploy",
@@ -600,7 +628,7 @@ class Gate:
                     "apiVersion": "v1",
                     "kind": "ConfigMap",
                     "metadata": {"name": self.fixture, "labels": labels},
-                    "data": {"server.py": FIXTURE_SERVER},
+                    "data": {"server.py": server},
                 },
                 {
                     "apiVersion": "v1",
@@ -662,7 +690,7 @@ class Gate:
                 "tool_name": "mailbox",
                 "type": "mcp",
                 "connection_url": url,
-                "description": "Fixture inbox (read and write tools)",
+                "description": description,
                 "credentials": {"transport": "http"},
                 "scope_mode": "projects",
                 "project_ids": [self.project],
@@ -681,6 +709,186 @@ class Gate:
 
     def officer_url(self, name: str = OFFICER) -> str:
         return f"/api/projects/{self.project}/officers/{name}"
+
+    def row_mail_trial(self) -> None:
+        """Run the key transitions in one disposable project, using real loop ticks."""
+        import yaml
+
+        script = Path(__file__).with_name("centurion_mail_trial.py")
+        spec = importlib.util.spec_from_file_location("centurion_mail_trial", script)
+        trial = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(trial)
+
+        def require(label, ok, detail=""):
+            if not self.check("T", label, bool(ok), detail):
+                raise RuntimeError(label)
+
+        def api(method, path, body=None):
+            code, result = self.call(method, path, body)
+            if code not in (200, 201):
+                self.record("T", f"{method} {path}", FAIL, f"HTTP {code}")
+                raise RuntimeError(f"HTTP {code}")
+            return result
+
+        def inspect(job, writes):
+            entries = api("GET", f"/api/jobs/{job['id']}/llm-requests?limit=100")
+            trace = trial.trace_checks(entries, writes, model=self.args.model)
+            require(
+                "completed on the selected model with a full request trace",
+                job["status"] == "completed" and trace["complete"],
+                f"{job['id']} requests={entries['total']}",
+            )
+            # A recovered provider outage can leave a request unmetered.
+            # Finish checking behavior, but return inconclusive for that run.
+            self.record(
+                "T",
+                "model requests succeeded and were metered",
+                INCONCLUSIVE if trace["errors"] or trace["unmetered"] else PASS,
+                "errors={errors} unmetered={unmetered} known tokens={known_tokens}".format(
+                    **trace
+                ),
+            )
+            require(
+                "one inbox read, expected writes, completion",
+                trace["expected_calls"],
+                str(trace["calls"]),
+            )
+
+        def memory():
+            note = api("GET", url + "/memory")
+            require(
+                "memory available at the worker's path",
+                note["available"]
+                and note["source"] == f"memory/officers/{self.worker}/MEMORY.md",
+            )
+            return note["content"]
+
+        # Give the local pair a date outside the replay to exclude cron fires.
+        day = self.started.date() + dt.timedelta(days=2)
+        docs = trial.documents(day, self.run_id, model=self.args.model)
+        source = yaml.safe_dump_all(docs, sort_keys=False)
+        require(
+            "new fixture identities",
+            self.psql(
+                f"SELECT NOT EXISTS(SELECT FROM srw_resources WHERE name IN ('{self.run_id}', '{self.run_id}-centurion')) "
+                f"AND NOT EXISTS(SELECT FROM projects WHERE name='{self.run_id}')"
+            )
+            == "t",
+        )
+        preview = api(
+            "POST", "/api/manifests/preview", {"source": source, "resolution": "stored"}
+        )
+        require(
+            "stored preview has no effects",
+            preview["effects"] == [] and preview["planRevision"],
+        )
+        api(
+            "POST",
+            "/api/manifests/apply",
+            {
+                "source": source,
+                "plan_revision": preview["planRevision"],
+                "idempotency_key": self.run_id,
+            },
+        )
+        self.project = self.psql(f"SELECT id FROM projects WHERE name='{self.run_id}'")
+        eid = self.psql(
+            f"SELECT linked_id FROM srw_resources WHERE kind='Expert' AND project_id='{self.project}' AND name='{self.run_id}-centurion' AND deleted_at IS NULL"
+        )
+        url = self.officer_url("watch")
+        pair = api("GET", url)
+        self.wake = pair["wake"]["automation_id"]
+        self.worker = pair["worker"]["automation_id"]
+        require(
+            "held pair with project Expert and no connectors",
+            eid
+            and pair["state"] == "Held"
+            and pair["worker"]["expert_id"] == eid
+            and all(pair[r]["connectors"] == {} for r in ("wake", "worker")),
+        )
+        self.setup_mailbox(
+            trial.mailbox(day, replay=True), "Read-only synthetic mailbox"
+        )
+        payload = trial.binding(docs[1], eid, self.connector)
+        pair = api("PUT", url, payload)
+        require(
+            "held, pinned, capped and bound only to the fixture",
+            trial.binding_matches(pair, payload),
+        )
+        require("fresh memory", memory() == "")
+        try:
+            active = api("POST", url + "/release", {})
+            require(
+                "local release with a future cron",
+                active["state"] == "Active"
+                and active["wake"]["next_run_at"].startswith(str(day)),
+            )
+            worker_count = 0
+            for index, hour in enumerate(trial.REPLAY, 1):
+                self.mailbox(str(hour))
+                slot = trial.answer_key()[hour]
+                job_id = api("POST", f"/api/automations/{self.wake}/run-now", {})[
+                    "job"
+                ]["id"]
+                job = self.wait(
+                    "mail check",
+                    lambda: next(
+                        (
+                            j
+                            for j in self.jobs(self.wake)
+                            if j["id"] == job_id and j["status"] not in UNFINISHED
+                        ),
+                        None,
+                    ),
+                )
+                require("check finished", job, f"hour {hour}")
+                inspect(job, 0)
+                require(
+                    "expected decision",
+                    job["outcome"] == slot["outcome"],
+                    job["outcome"],
+                )
+                require("scheduler consumed check", self.wait_read(job_id))
+                require(
+                    "linked worker count",
+                    len(self.workers_for(job_id)) == slot["workers"],
+                )
+                if slot["workers"]:
+                    worker = self.wait(
+                        "triage",
+                        lambda: next(
+                            (
+                                j
+                                for j in self.workers_for(job_id)
+                                if j["status"] not in UNFINISHED
+                            ),
+                            None,
+                        ),
+                    )
+                    require("worker finished", worker)
+                    inspect(worker, len(slot["add"]))
+                    worker_count += 1
+                require(
+                    "exact ordered markers, no other memory",
+                    trial.memory_matches(memory(), hour),
+                )
+                require(
+                    "no extra jobs or orchestrator change",
+                    int(
+                        self.psql(
+                            f"SELECT count(*) FROM jobs WHERE project_id='{self.project}'"
+                        )
+                    )
+                    == index + worker_count
+                    and self.orchestrator_uid
+                    and self.orchestrator_pod() == self.orchestrator_uid,
+                )
+        finally:
+            pair = api("POST", url + "/hold", {})
+            require(
+                "held with no next run",
+                pair["state"] == "Held" and not pair["wake"]["next_run_at"],
+            )
 
     def row_memory(self) -> None:
         """Only the worker knows the random value. Read it back through another job."""
@@ -1433,8 +1641,15 @@ class Gate:
         self.login()
         self.preflight()
         try:
-            self.setup()
-            if rows == ["M"]:
+            if rows != ["T"]:
+                self.setup()
+            if rows == ["T"]:
+                try:
+                    self.row_mail_trial()
+                except RuntimeError as error:
+                    if not any(item["verdict"] == FAIL for item in self.ledger):
+                        self.record("T", "trial stopped", FAIL, str(error))
+            elif rows == ["M"]:
                 self.row_memory()
             elif self.row_s():
                 worker = None
@@ -1485,9 +1700,11 @@ class Gate:
             else:
                 self.say("the officer could not be set up; no further rows")
         finally:
-            self.write_results()
-            if not self.args.keep:
-                self.cleanup()
+            try:
+                self.write_results()
+            finally:
+                if not self.args.keep:
+                    self.cleanup()
         verdicts = {entry["verdict"] for entry in self.ledger}
         if FAIL in verdicts or not self.ledger:
             return 1

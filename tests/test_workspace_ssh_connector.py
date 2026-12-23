@@ -915,6 +915,62 @@ class TestProbe:
         assert fetched == " ".join(expected)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("pinned_type", ["ssh-rsa", "ssh-ed25519"])
+    async def test_a_host_with_several_keys_is_asked_for_the_pinned_one(
+        self, monkeypatch, pinned_type
+    ):
+        """A server presents the key type the client prefers. Test must meet the
+        pinned key whichever type it is, as OpenSSH does in the workspace, and
+        still report a pinned key the host no longer has."""
+        import asyncssh
+
+        from orchestrator.services import workspace_ssh_connector
+
+        def public(key):
+            return " ".join(key.export_public_key("openssh").decode().split()[:2])
+
+        keys = {
+            "ssh-rsa": asyncssh.generate_private_key("ssh-rsa", key_size=2048),
+            "ssh-ed25519": asyncssh.generate_private_key("ssh-ed25519"),
+        }
+        gone = {
+            "ssh-rsa": asyncssh.generate_private_key("ssh-rsa", key_size=2048),
+            "ssh-ed25519": asyncssh.generate_private_key("ssh-ed25519"),
+        }[pinned_type]
+        server = await asyncssh.create_server(
+            asyncssh.SSHServer, "127.0.0.1", 0, server_host_keys=list(keys.values())
+        )
+        try:
+            port = server.sockets[0].getsockname()[1]
+            probe = asyncssh.get_server_host_key
+            # A probe never dials loopback, so the last step is redirected.
+            monkeypatch.setattr(
+                asyncssh,
+                "get_server_host_key",
+                lambda _host, port, **options: probe("127.0.0.1", port, **options),
+            )
+            results = [
+                await workspace_ssh_connector.probe_workspace_ssh_connector(
+                    _ssh_key_row(
+                        {
+                            "host": "bastion.example.com",
+                            "port": port,
+                            "known_hosts": public(pin),
+                        }
+                    )
+                )
+                for pin in (keys[pinned_type], gone)
+            ]
+        finally:
+            server.close()
+            await server.wait_closed()
+
+        assert results[0]["status"] == "ok", results[0]["message"]
+        assert results[0]["details"]["host_key"].endswith(public(keys[pinned_type]))
+        assert results[1]["status"] == "error"
+        assert "not the pinned key" in results[1]["message"]
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("pin", [None, "match", "other"])
     async def test_pin_outcomes(self, monkeypatch, pin):
         from orchestrator.services import workspace_ssh_connector
@@ -991,7 +1047,7 @@ class TestProbe:
 
         reached = []
 
-        async def fetch(host, port):
+        async def fetch(host, port, pinned=()):
             reached.append((host, port))
             return _host_key()
 
@@ -1049,7 +1105,7 @@ class TestProbeEgress:
 
         reached: list = []
 
-        async def fetch(host, port):
+        async def fetch(host, port, pinned=()):
             reached.append((host, port))
             return _host_key()
 
@@ -1114,7 +1170,7 @@ class TestProbeEgress:
         _ssh_network(monkeypatch, {"git.example.com": ("203.0.113.40", "203.0.113.41")})
         presented = _host_key()
 
-        async def fetch(host, port):
+        async def fetch(host, port, pinned=()):
             reached.append((host, port))
             if host == "203.0.113.40":
                 raise ConnectionRefusedError("refused")
@@ -1141,7 +1197,7 @@ class TestProbeEgress:
         monkeypatch.setattr(provider_http, "ADDRESS_CONNECT_SECONDS", 0.2)
         presented = _host_key()
 
-        async def fetch(host, port):
+        async def fetch(host, port, pinned=()):
             reached.append((host, port))
             if host == "203.0.113.40":
                 await asyncio.sleep(3600)

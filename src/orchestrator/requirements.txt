@@ -43,13 +43,14 @@ paramiko>=3.4.0
 # Dynamic Canvas workspace-file gateway. AsyncSSH provides the bounded,
 # host-key-pinned SFTP client; python-magic + libmagic and Pillow validate the
 # bytes before the Cockpit is allowed to select a renderer.
-# Floor is CVE-2026-62949 (GHSA-rw4j-r22c-9gc3): asyncssh <=2.23.1 can be wedged
-# by a channel-open carrying maximum packet size 0 — an infinite synchronous
-# loop that freezes the whole asyncio event loop. Fixed in 2.24.0. This binds
-# canvas-gateway and ssh-gateway, both of which face untrusted peers.
-asyncssh>=2.24.0
+# canvas-gateway and ssh-gateway face untrusted peers. asyncssh <=2.24.0 can be
+# wedged by a channel-open with packet size 0 (CVE-2026-62949) and lets a peer
+# exhaust its memory before it logs in (GHSA-gv85-2g9p-9j8x); 2.24.1, 2.24.2 and
+# 2.25.0 fix dozens of advisories. 2.25.0 is also the first release with the
+# options ssh_gateway_config and ssh_public_keys pass.
+asyncssh>=2.25.0
 python-magic>=0.4.27
-Pillow>=10.4.0
+Pillow>=13.0.0  # fixes 42 advisories against 12.x
 # Remote-image fetch pipeline (services/remote_image.py) — needs aiohttp's
 # AbstractResolver to pin DNS and block SSRF into link-local/private ranges,
 # which httpx doesn't expose. This is a top-level import in a module main.py

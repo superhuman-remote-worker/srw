@@ -40,6 +40,8 @@ _FAMILY_RULES: list[tuple[re.Pattern, str | Callable[[re.Match], FamilyDetection
         re.compile(r"^openrouter/(.+)$"),
         lambda m: detect_family(m.group(1)),
     ),
+    # Cortecs serves bare ids behind its routing prefix (`cortecs/glm-5.4`).
+    (re.compile(r"^cortecs/(.+)$"), lambda m: detect_family(m.group(1))),
     # The codex/ transport prefix does not make a model a Codex variant.
     (re.compile(r"^codex/(.+)$", re.IGNORECASE), lambda m: detect_family(m.group(1))),
     # Anthropic. claude-opus-5-5 must beat claude-opus-5, which must beat the

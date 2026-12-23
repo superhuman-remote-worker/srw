@@ -807,7 +807,8 @@
           "203.0.113.21",
           2222,
           {
-            "config": null
+            "config": null,
+            "server_host_key_algs": "^ssh-ed25519"
           }
         ]
       },
@@ -836,7 +837,8 @@
           "203.0.113.21",
           2222,
           {
-            "config": null
+            "config": null,
+            "server_host_key_algs": "^ssh-ed25519"
           }
         ]
       },

@@ -218,9 +218,11 @@ def _first_int(*vals: Any) -> int:
 
 # The routing prefixes the agent's chat factories strip from a catalog id
 # before sending it: ``loader._create_openrouter_llm`` drops ``openrouter/``,
-# and the groq, mistral and codex factories drop their own. Each factory strips
-# only its own prefix, so a row's prefix must name the row's own provider.
-_FACTORY_STRIPPED_PREFIXES = frozenset({"openrouter", "groq", "mistral", "codex"})
+# and the groq, mistral, cortecs and codex factories drop their own. Each factory
+# strips only its own prefix, so a row's prefix must name the row's own provider.
+_FACTORY_STRIPPED_PREFIXES = frozenset(
+    {"openrouter", "groq", "mistral", "cortecs", "codex"}
+)
 
 _CATALOG_SQL = (
     "SELECT model_id, served_model_id, provider_kind, provider_ref FROM models"

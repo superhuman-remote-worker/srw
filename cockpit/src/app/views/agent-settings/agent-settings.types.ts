@@ -210,7 +210,7 @@ export function detectModelFamily(model: string): string {
   let name = model.toLowerCase();
 
   // Strip provider prefixes
-  for (const prefix of ['openrouter/', 'groq/', 'codex/']) {
+  for (const prefix of ['openrouter/', 'groq/', 'cortecs/', 'codex/']) {
     if (name.startsWith(prefix)) {
       name = name.slice(prefix.length);
       const slash = name.indexOf('/');

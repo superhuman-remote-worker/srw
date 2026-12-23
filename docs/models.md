@@ -321,8 +321,16 @@ the legion.
 | OpenAI key | Yes | No. Its largest embedding model returns 3072 dimensions. | No `/rerank` route |
 | Anthropic key | Yes | No embedding API | No |
 | Groq key | Yes | No | No |
+| Cortecs key | Yes | Not checked. Cortecs lists embedding models, but none has been confirmed to return 4096 dimensions. | No `/rerank` route |
 | AI subscriptions (the subscription proxy) | Yes | No. SRW imports only chat models from it. | No |
 | Self-hosted OpenAI-compatible server | Whatever it serves | If it serves a 4096-dim model | If it serves a Cohere-shaped `/rerank` |
+
+[Cortecs](https://cortecs.ai) is a European router in the OpenRouter mould,
+based in Vienna: one key reaches many labs' models through GDPR-compliant
+providers, billed in euros. Saving a Cortecs key in Admin → Providers lists the
+models that key can reach. SRW imports them with a `cortecs/` routing prefix,
+for example `cortecs/glm-5.4`, and removes the prefix before it calls
+`https://api.cortecs.ai/v1`.
 
 Providers can be mixed. For example, chat can come from an Anthropic key or an
 AI subscription while embedding and rerank come from OpenRouter or a

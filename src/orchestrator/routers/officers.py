@@ -1,24 +1,14 @@
 """``/api/officers`` and ``/api/projects/{project_id}/officer`` — the Post.
 
-Extracted from ``orchestrator.main`` (R1.B07 lane O). Nine route declarations,
-moved with their handler names, paths, methods, parameter order and docstrings
-intact — the docstring is the published OpenAPI description, so it is part of
-the route's identity and not editorial text.
-
-None of the nine carried ``tags``, ``response_model``, ``status_code`` or a
-``dependencies`` list, and none acquires one here. Each gate is called in the
-declaration body exactly where it ran before: ``scripts/check_endpoint_auth.py``
-reads the audited gate from the route it is declared on and does not follow a
-call into a service module. The resolved principal (and, for commission, the
-resolved project) is handed down so this is the same single membership read it
-always was.
+Commission returns migration guidance after the existing access checks.
+Keep the other routes available to stand down existing posts.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 
 from orchestrator.schemas.officer_post import (
     OfficerDecommissionRequest,
@@ -110,46 +100,22 @@ async def commission_project_officer(
     project_id: str,
     body: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Raise an officer onto the project's post.
-
-    Auth: project admin (owner or platform admin) — the kit belongs to the
-    century, not to whoever clicked provision. Optional body: the same partial
-    kit as PATCH; validated and merged into the row FIRST, so the thread is
-    created from the durable record. A stale ended/disabled link completes the
-    authoritative handoff before provisioning; the new thread then goes through
-    the one create funnel, whose registration claim links it and 409s rivals.
-    The continuity brief is his first wake: vacant-since/until, a pointer at
-    his restored state + charter, and the while-vacant ledger.
-
-    Project-binding invariant: a commissioned background officer has exactly
-    one project — the sole native writable KB — and no override may replace
-    that write target. This endpoint satisfies most of it by construction: the
-    project comes from the URL, ``ThreadCreateRequest`` carries a single
-    ``project_id``, and the kit patch vocabulary
-    (``_SESSION_OFFICER_OVERRIDE_KEYS`` + workspace/tools/llm/interactive
-    passthrough) has no project or datasource channel. The guard below rejects
-    an unparseable project id (fail-closed 422 instead of a DB-layer 500); the
-    agent-side attach re-checks the resolved bindings and refuses to boot a
-    mis-bound officer.
-    """
-    # Design: knowledge-base/knowledge/features/officer_post.md §5 (auth:
-    # §11 Q1, decided); project-binding invariant:
-    # knowledge-base/knowledge/features/officer_knowledge_plane.md §3.1, K1.
+    """Tell authorized older clients where to set up a named officer."""
     dependencies = get_officer_post_lifecycle_dependencies(request)
-    # The project-id shape guard runs BEFORE the membership read, exactly as it
-    # did in the moved handler: an unparseable id is a 422 here, not a 500 from
-    # the gate's own UUID cast.
     officer_post_lifecycle.require_officer_commission_project_id(project_id)
-    user, project = await require_project_owner(
+    user, _ = await require_project_owner(
         request, dependencies.store, project_id, allow_archived=False
     )
-    return await officer_post_lifecycle.commission_project_officer(
-        request,
-        project_id,
-        body,
-        dependencies=dependencies,
-        user=user,
-        project=project,
+    if not await dependencies.store.user_can_run_unattended_operations(
+        user, project_id
+    ):
+        raise HTTPException(
+            403, "Setting up an officer requires the unattended_operations grant."
+        )
+    raise HTTPException(
+        410,
+        "Standing Centurion sessions have been retired. Use the project's Officers tab "
+        "or PUT /api/projects/{project_id}/officers/{name}.",
     )
 
 

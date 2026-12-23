@@ -3197,7 +3197,7 @@ def format_projects(
     """Format project list for display.
 
     Archived projects are hidden unless ``include_archived``. They are a
-    read-only historical record: dispatching work, commissioning an officer
+    read-only historical record: dispatching work, setting up an officer
     or filing tickets against one is almost always a mistake, and the old
     rendering — one parenthesised ``(archived)`` among many rows — was easy
     to read straight past. A project that is split leaves its archive behind
@@ -3299,7 +3299,7 @@ def format_project_detail(
     if str(project.get("status") or "").lower() == "archived":
         lines.append(
             "[ARCHIVED] This project is a historical record. Do not dispatch "
-            "work, commission an officer, or file tickets against it — find "
+            "work, set up an officer, or file tickets against it — find "
             "the active project that succeeded it."
         )
         lines.append("")
@@ -3772,8 +3772,8 @@ def format_officer_roster(data: dict[str, Any]) -> str:
     officers = data.get("officers") or []
     if not officers:
         return (
-            "No officer posts on any project you can see. Commission one from "
-            "the project's Centurion tab in the cockpit."
+            "No officer posts in the legacy roster for your projects. "
+            "Open the project's Officers tab to see or set up named officers."
         )
 
     lines = [f"Officers — {data.get('total', len(officers))} post(s):\n"]
@@ -3833,7 +3833,9 @@ def format_officer_post(
                 f"  {len(while_vacant['entries'])} item(s) waiting in the "
                 "while-vacant ledger."
             )
-        lines.append("  Commission one from the project's Centurion tab.")
+        lines.append(
+            "  Open the project's Officers tab to see or set up named officers."
+        )
         return "\n".join(lines)
 
     held = _officer_held_label(data.get("held") or officer.get("hold"))
@@ -3939,26 +3941,6 @@ def _officer_recent_lines(recent: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def format_officer_commission_result(data: dict[str, Any]) -> str:
-    """Say who now holds the post and what he starts from."""
-    thread_id = data.get("thread_id")
-    lines = [
-        f"Officer commissioned (thread {_short_id(thread_id)}"
-        + (f', "{data["title"]}"' if data.get("title") else "")
-        + ")."
-    ]
-    if data.get("state_restored"):
-        lines.append("His state from the previous incarnation was restored.")
-    vacant = int(data.get("while_vacant") or 0)
-    if vacant:
-        lines.append(f"{vacant} event(s) recorded while the post was vacant reach him.")
-    lines.append(
-        "His first wake is the continuity brief. He has no order yet: give him "
-        "one with send_officer_note, and watch him with get_project_officer."
-    )
-    return "\n".join(lines)
-
-
 def format_officer_decommission_result(data: dict[str, Any]) -> str:
     """A warning is not a decommission: say which one happened."""
     jobs = list(data.get("in_flight_jobs") or [])
@@ -3982,8 +3964,7 @@ def format_officer_decommission_result(data: dict[str, Any]) -> str:
     )
     return (
         f"Officer decommissioned (thread {_short_id(data.get('thread_id'))}). "
-        "His state is kept on the post; commission_officer brings him back with "
-        "it." + tail
+        "The post retains its history. Set up a replacement on the Officers tab." + tail
     )
 
 

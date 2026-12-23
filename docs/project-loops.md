@@ -61,9 +61,10 @@ deadline, stop request, or failure condition is reached.
 
 ### Officer
 
-Officer scheduling belongs to the legacy commissioned session. It lets that
-officer choose the next job without an iteration budget or deadline. Review
-the officer's limits before using this mode.
+Officer scheduling is retired. Starting, converting or resuming a loop in
+this mode returns 410. You can still inspect, pause or stop an existing
+loop. To continue with a loop, stop it and start a Standard or Campaign loop
+with an iteration limit or deadline.
 
 A named [project officer](concepts.md#officers) uses two automations. It can
 run without a loop. Holding those automations leaves any existing project
@@ -82,5 +83,4 @@ loop unchanged. Pause the loop separately if you want to stop new stages.
 
 Use a concrete project goal and definition of done. Attach only required
 connectors, prefer review-gated jobs while tuning a cycle, inspect the git diff
-and evidence rather than trusting summaries, and treat any move to Officer
-scheduling as a separate autonomy decision.
+and evidence, and check the budget before resuming a loop.

@@ -1,45 +1,13 @@
-"""The Officer Post's lifecycle: commission, decommission, hold, release, edit.
+"""Hold, release, edit and stand down existing commissioned sessions.
 
-Extracted verbatim from ``orchestrator.main`` (R1.B07 lane O, census group
-``S_OFFICER``; officer_post.md §5/§7, O3/O4).
-
-:func:`decommission_officer_post` is the authoritative commissioned → vacant
-transition and the rest of this module funnels through it. PostgreSQL reads the
-thread state again under post → thread row locks; the caller's ``thread`` is
-identity only. Harvest, wake folding, durable route fallback, one incarnation
-append, unlink and the server-owned disable/end are **one transaction**, and
-route notification delivery happens only after that commit — a failed notifier
-leaves ``user_delivery_at`` null for the reconciler.
-
-Orderings preserved literally:
-
-* **Commission parses the money-spending authority first.** A closed release
-  fence is a no-write refusal, not a half-completed commission; the capability
-  gate then runs before anything mutates, so a missing
-  ``unattended_operations`` grant leaves the kit untouched.
-* **A stale ended/disabled link completes its handoff atomically** before a
-  successor is prepared — registration never performs a partial fold.
-* **The final locked confirmation linearizes the response** against an
-  immediately racing decommission: whichever holds the post first defines the
-  truthful result.
-* **Hold stamps no ``thread_id`` key**, and that absence is what keeps the
-  watchdog's stale-conference-hold self-heal from ever releasing a maintenance
-  hold.
-* **Release refuses while the runtime recycle owns the hold.**
-* **Patch writes the durable row always**, merges into thread metadata only
-  when commissioned, and never lets ``communication_policy`` touch the thread.
-
-Other batches' authorities arrive as constructed ports and are never
-re-implemented here: ``create_thread`` is B06's one session funnel (commission
-is a caller of it, not a second create path), ``end_thread_flow`` is B09's
-stand-down, and ``deliver_officer_note`` is the wake service's. The release
-fence arrives as a nested :class:`OfficerPostPolicyDependencies` so the flag is
-read live.
+Commissioning is closed. Keep the existing retirement path while old posts
+still exist. PostgreSQL harvests the thread state under post and thread
+locks, folds pending wakes, records the incarnation and unlinks the post in
+one transaction. Route notifications follow commit.
 """
 
 from __future__ import annotations
 
-import copy
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -57,25 +25,18 @@ from orchestrator.schemas.officer_post import (
     OfficerHoldRequest,
     OfficerNoteRequest,
 )
-from orchestrator.schemas.thread_admission import ThreadCreateRequest
 from orchestrator.services import officer_notices
 from orchestrator.services.agent_pod_entrypoint import InvalidConfigNameError
 from orchestrator.services.officer_metadata import thread_officer_meta
 from orchestrator.services.officer_notices import OfficerNoticeDependencies
 from orchestrator.services.officer_post_policy import (
-    OFFICER_CONFIG_NAME,
     OFFICER_NOTE_MAX_CHARS,
-    OFFICER_PERMISSION_MODE,
     OFFICER_POST_EFFECTS,
     OfficerPostPolicyDependencies,
     check_officer_sleep_bounds,
     enforce_officer_auto_pull_release,
     format_legate_note,
     validated_officer_post_patch,
-)
-from orchestrator.services.session_create_overrides import (
-    OFFICER_POST_OWNED_CREATE_KEYS,
-    SESSION_OFFICER_OVERRIDE_KEYS,
 )
 
 logger = logging.getLogger(__name__)
@@ -91,7 +52,6 @@ class OfficerPostLifecycleDependencies:
     policy: OfficerPostPolicyDependencies
     kick_officer_event_drain: Callable[[Any], None]
     deliver_officer_note: Callable[..., Awaitable[str]]
-    create_thread: Callable[..., Awaitable[dict[str, Any]]]
     end_thread_flow: Callable[..., Awaitable[dict[str, Any]]]
 
     def notice_dependencies(self) -> OfficerNoticeDependencies:
@@ -239,7 +199,7 @@ async def recycle_project_officer(
             status_code=422,
             detail=(
                 f"This Officer's stored session config cannot be booted: {exc} "
-                "Decommission and re-commission the post to reset it."
+                "End the old post and set up a named officer in the Officers tab."
             ),
         ) from exc
     if result.state in {"blocked", "cancelled"}:
@@ -251,15 +211,7 @@ async def recycle_project_officer(
 
 
 def require_officer_commission_project_id(project_id: str) -> None:
-    """Fail closed on an unparseable project id, before anything is read.
-
-    It ran in exactly this position before the extraction — the first
-    statement of ``commission_project_officer``, ahead of the ownership gate —
-    because the gate's own UUID cast would answer a DB-layer 500 instead of
-    this 422. The route declaration calls it first so that order survives the
-    gate moving into the router; the operation calls it again so the fence
-    holds for any other caller. Parsing a UUID twice costs nothing.
-    """
+    """Reject malformed IDs before the ownership check casts them to UUID."""
     # Binding invariant: knowledge-base/knowledge/features/
     # officer_knowledge_plane.md §3.1.
     try:
@@ -273,251 +225,6 @@ def require_officer_commission_project_id(project_id: str) -> None:
                 "project knowledge base."
             ),
         )
-
-
-async def commission_project_officer(
-    request: Request,
-    project_id: str,
-    body: dict[str, Any] | None = None,
-    *,
-    dependencies: OfficerPostLifecycleDependencies,
-    user: dict[str, Any],
-    project: dict[str, Any],
-) -> dict[str, Any]:
-    """Raise an officer onto the project's post (officer_post.md §5).
-
-    Auth: project admin (owner or platform admin) — the kit belongs to the
-    century, not to whoever clicked provision (§11 Q1, decided). Optional
-    body: the same partial kit as PATCH; validated and merged into the row
-    FIRST, so the thread is created from the durable record. A stale
-    ended/disabled link completes the authoritative handoff before provisioning;
-    the new thread then goes through the one create funnel, whose registration
-    claim links it and 409s rivals. The continuity brief is his first wake:
-    vacant-since/until, a pointer at his restored state + charter, and the
-    while-vacant ledger.
-
-    Project-binding invariant (officer_knowledge_plane.md §3.1, K1): a
-    commissioned background officer has exactly one project — the sole native
-    writable KB — and no override may replace that write target. This
-    endpoint satisfies most of it by construction: the project comes from the
-    URL, ``ThreadCreateRequest`` carries a single ``project_id``, and the kit
-    patch vocabulary (``SESSION_OFFICER_OVERRIDE_KEYS`` + workspace/tools/
-    llm/interactive passthrough) has no project or datasource channel. The
-    guard below rejects an unparseable project id (fail-closed 422 instead of
-    a DB-layer 500); the agent-side attach re-checks the resolved bindings
-    and refuses to boot a mis-bound officer.
-    """
-    require_officer_commission_project_id(project_id)
-
-    # Parse the money-spending authority before stale-link handoff or any
-    # other lifecycle mutation. A closed release fence must be a no-write
-    # refusal, not a half-completed commission.
-    fragment, comm_patch, _effects = validated_officer_post_patch(body)
-    requested_officer_patch = fragment.get("officer") or {}
-    if requested_officer_patch.get("auto_pull") is True:
-        enforce_officer_auto_pull_release(True, dependencies=dependencies.policy)
-
-    # Capability gate, BEFORE anything mutates. The config PDP would also catch
-    # this downstream (``evaluate`` refuses ``officer.enabled`` without the
-    # grant, which is what covers a hand-rolled thread create), but only after
-    # ``update_project_officer_post`` below has already written the kit — a 422
-    # on a half-applied commission. Fail here, loudly, with nothing touched.
-    if not await dependencies.store.user_can_run_unattended_operations(
-        user, project_id
-    ):
-        raise HTTPException(
-            status_code=403,
-            detail=(
-                "Commissioning an officer requires the unattended_operations "
-                "capability grant. Ask an administrator to grant it "
-                "(Admin → Grants) for your user or for this project."
-            ),
-        )
-
-    standing = await dependencies.store.get_officer_thread_for_project(project_id)
-    if standing:
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                "already commissioned: this project's post is held by thread "
-                f"{standing['id']} — decommission him before raising another "
-                "officer."
-            ),
-        )
-
-    post = await dependencies.store.get_or_create_project_officer(project_id)
-    if post is None:
-        raise HTTPException(status_code=404, detail="Project post not found")
-
-    row_officer_before = (post.get("config_override") or {}).get("officer") or {}
-    effective_auto_pull = (
-        requested_officer_patch.get("auto_pull")
-        if "auto_pull" in requested_officer_patch
-        else row_officer_before.get("auto_pull")
-    )
-    enforce_officer_auto_pull_release(
-        effective_auto_pull, dependencies=dependencies.policy
-    )
-
-    # A stale ended/disabled link is not a live commission, but it still owns
-    # an unfinished handoff. Complete that handoff atomically before preparing
-    # a successor; registration itself never performs a partial fold.
-    stale_link = post.get("thread_id")
-    if stale_link:
-        stale_thread = await dependencies.store.get_thread(str(stale_link)) or {
-            "id": str(stale_link),
-            "project_id": project_id,
-        }
-        try:
-            await decommission_officer_post(
-                stale_thread,
-                reason="retired",
-                force=True,
-                dependencies=dependencies,
-            )
-        except OfficerPostLifecycleConflict as exc:
-            raise HTTPException(status_code=409, detail=exc.detail) from exc
-        post = await dependencies.store.get_project_officer(project_id) or post
-
-    check_officer_sleep_bounds(
-        (post.get("config_override") or {}).get("officer") or {},
-        fragment.get("officer") or {},
-    )
-    try:
-        post_generation = post.get("updated_at")
-        if post_generation is None:
-            raise OfficerPostLifecycleConflict(
-                "commission_generation_missing",
-                "Officer Post has no lifecycle generation; retry commission.",
-            )
-        updated = await dependencies.store.update_project_officer_post(
-            project_id,
-            config_updates=fragment or None,
-            communication_policy_patch=comm_patch,
-            expected_vacant_updated_at=post_generation,
-        )
-    except OfficerPostLifecycleConflict as exc:
-        status = 400 if exc.code == "invalid_config" else 409
-        raise HTTPException(status_code=status, detail=exc.detail) from exc
-    if updated is None:
-        raise HTTPException(status_code=404, detail="Project post not found")
-    post = updated["post"] or post
-
-    # Build the funnel request from the row. llm/interactive ride the
-    # request's own bridges (the funnel rebuilds config_override from
-    # validated fragments only); the officer block is sanitized to the
-    # create-time vocabulary with enabled forced on — commission is the one
-    # legitimate writer of a live officer class.
-    row_cfg = post.get("config_override") or {}
-    row_officer = row_cfg.get("officer") or {}
-    officer_fragment = {
-        k: v
-        for k, v in row_officer.items()
-        # Nulls are cleared fields (PATCH null-as-clear) — an omitted key is
-        # how the funnel spells "default", so they must not travel.
-        # Auto-pull, the century spend ceiling, and the complete roster travel
-        # only through the private durable-snapshot seam. Keeping them out of
-        # this public-shaped payload makes an accidental future direct call to
-        # the generic validator fail closed instead of acquiring Post authority.
-        if k in SESSION_OFFICER_OVERRIDE_KEYS
-        and k not in OFFICER_POST_OWNED_CREATE_KEYS
-        and k != "conference"
-        and v is not None
-    }
-    officer_fragment["enabled"] = True
-    create_override: dict[str, Any] = {"officer": officer_fragment}
-    for passthrough in ("workspace", "tools"):
-        sub = row_cfg.get(passthrough)
-        if isinstance(sub, dict) and sub:
-            create_override[passthrough] = sub
-    # The commissioning request owns infrastructure, independently of Centurion.
-    create_override.setdefault("workspace", {}).setdefault("backend", "none")
-    row_llm = row_cfg.get("llm") or {}
-    row_interactive = row_cfg.get("interactive") or {}
-    create_request = ThreadCreateRequest(
-        project_id=project_id,
-        title=f"Centurion — {project.get('name') or project_id[:8]}",
-        # The expert IS the officer's job surface. Without this the request
-        # falls to ThreadCreateRequest's ``session_base`` default, and a
-        # commissioned officer boots with research/citation tools and NO
-        # job_control plane — he cannot dispatch, steer, approve or read
-        # evidence, which is the whole of his charge. Found live on the
-        # Resavio change of command (2026-08-15): the endpoint-commissioned
-        # officer had 34 tools and not one could create a job, while the
-        # July officer — provisioned by hand with config_name=centurion —
-        # had the full 49. Commissioning selects no workspace above; Centurion
-        # supplies the reviewed knowledge grant and behavioral settings; ``officer.enabled`` stays false there and is flipped by
-        # the thread override above, which is the documented split.
-        config_name=OFFICER_CONFIG_NAME,
-        config_override=create_override,
-        model=row_llm.get("model"),
-        reasoning_level=row_llm.get("reasoning_level"),
-        temperature=row_llm.get("temperature"),
-        # A background officer is HEADLESS: there is no session for a human to
-        # answer a permission prompt in. Falling to the create default
-        # (``read_only``) gates every write on an approval that can never
-        # arrive — the officer issues his calls, the first one parks the turn
-        # ("Permission gate unanswered … parking turn; N call(s) left
-        # ungated"), and the rest are stripped as orphans on the next pass. He
-        # cycles turns forever executing NOTHING: no reads, no dispatches, no
-        # sleep filed, empty assistant text, and not one tool result persisted.
-        # Observed live 2026-08-15 alongside the config_name defect above, and
-        # far harder to see, because every symptom looks like a model problem.
-        # The row may still pin a stricter mode deliberately; only the absent
-        # case is defaulted.
-        permission_mode=row_interactive.get("permission_mode")
-        or OFFICER_PERMISSION_MODE,
-        # Third field of this shape, after config_name and permission_mode:
-        # the endpoint hand-builds the funnel request and omits what the UI
-        # supplies (buildConferenceThreadCreateBody sends exactly this for the
-        # conference thread). Without it the post gets only the project's own
-        # connectors (``native_default``), which is then inherited by
-        # anything that legitimately reads the officer's own selection. His
-        # tier is lite, so default_datasource_selection correctly withholds
-        # clone-based repositories here — dispatch resolves defaults again
-        # against the *worker's* backend, which is where the repo attaches.
-        use_datasource_defaults=True,
-    )
-    create_request._officer_post_config_snapshot = copy.deepcopy(row_cfg)
-    created = await dependencies.create_thread(create_request, request)
-    thread_id = str(created["thread_id"])
-
-    # Registration, state restore, while-vacant drain, and brief INSERT were
-    # one post-locked transaction inside the create funnel. This final locked
-    # confirmation linearizes the response against an immediately racing
-    # decommission: whichever holds the post first defines the truthful result.
-    continuity = create_request._officer_commission_result
-    if (
-        continuity is None
-        or not await dependencies.store.confirm_project_officer_incarnation(
-            project_id, thread_id
-        )
-    ):
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                "Officer commission was superseded by a concurrent lifecycle "
-                "transition; re-read the post before retrying."
-            ),
-        )
-    brief_enqueued = bool(continuity.get("brief_enqueued"))
-    if brief_enqueued:
-        dependencies.kick_officer_event_drain(dependencies.store)
-    else:
-        logger.warning(
-            "officer commission: brief wake did not enqueue for thread %s",
-            thread_id[:8],
-        )
-
-    return {
-        "status": "commissioned",
-        "thread_id": thread_id,
-        "title": create_request.title,
-        "brief_enqueued": brief_enqueued,
-        "while_vacant": len(continuity.get("while_vacant") or []),
-        "while_vacant_dropped": int(continuity.get("while_vacant_dropped") or 0),
-        "state_restored": bool(continuity.get("state_restored")),
-    }
 
 
 async def decommission_project_officer(
@@ -788,7 +495,7 @@ async def send_project_officer_note(
         raise HTTPException(
             status_code=409,
             detail=(
-                "The post is vacant — commission an officer before sending him orders"
+                "The post is vacant. Use the project's Officers tab to contact a named officer."
             ),
         )
     officer_tid = str(officer["id"])
@@ -890,7 +597,6 @@ async def patch_project_officer(
 
 __all__ = [
     "OfficerPostLifecycleDependencies",
-    "commission_project_officer",
     "decommission_officer_post",
     "decommission_project_officer",
     "hold_project_officer",

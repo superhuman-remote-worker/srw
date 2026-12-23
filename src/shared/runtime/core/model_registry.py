@@ -93,6 +93,7 @@ _FACTORY_PROVIDERS = {
     "groq",
     "openrouter",
     "mistral",
+    "cortecs",
     "codex",
 }
 
@@ -298,7 +299,7 @@ def family_of(model_id: str, default: str = "default") -> str:
     formatting, etc.).
 
     The heuristic strips common provider prefixes (``openrouter/``,
-    ``groq/``, ``codex/``, ``openai/``) and pattern-matches against the
+    ``groq/``, ``cortecs/``, ``codex/``, ``openai/``) and pattern-matches against the
     known family names. Deliberately minimal and explicit-loss: returns
     ``default`` on any miss rather than inventing new families.
     """
@@ -308,7 +309,7 @@ def family_of(model_id: str, default: str = "default") -> str:
     if not isinstance(model_id, str):
         return default
     name = model_id.lower()
-    for prefix in ("openrouter/", "groq/", "codex/"):
+    for prefix in ("openrouter/", "groq/", "cortecs/", "codex/"):
         if name.startswith(prefix):
             name = name[len(prefix) :]
             if "/" in name:
@@ -467,7 +468,7 @@ def family_of(model_id: str, default: str = "default") -> str:
 
 # Routing prefixes a catalog id may carry ahead of the provider's own name;
 # the agent's LLM factories strip them before sending.
-_ROUTING_PREFIXES = ("openrouter/", "groq/", "mistral/", "codex/")
+_ROUTING_PREFIXES = ("openrouter/", "groq/", "mistral/", "cortecs/", "codex/")
 
 
 def _without_routing_prefix(model_id: str) -> str:
@@ -605,6 +606,7 @@ _PROVIDER_CLIENT_PROTOCOL = {
     "codex": "openai-responses",
     "openai": "openai-chat",
     "openrouter": "openai-chat",
+    "cortecs": "openai-chat",
     "local": "openai-chat",
 }
 

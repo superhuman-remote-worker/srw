@@ -149,6 +149,7 @@ function createComponent(
           datasourceScopeAutoAttachAvailable: () => policyAvailable,
           datasourceScopeAutoAttachAvailability$: of(policyAvailable),
           personalMemoryAvailable: () => true,
+          canRunUnattendedOperations: () => true,
         },
       },
       {provide: PersonalMemoryService, useValue: personalMemory},
@@ -170,6 +171,16 @@ function createComponent(
   (component as unknown as {projectId: string}).projectId = 'project-a';
   return {api, component, currentUser, connectorDrivers};
 }
+
+describe('Project officer navigation', () => {
+  it('only offers the named Officers tab even when the owner can run unattended work', () => {
+    const {component} = createComponent();
+    const tabs = component.tabList().map(tab => tab.id);
+    expect(tabs).toContain('officers');
+    expect(tabs).toContain('loop');
+    expect(tabs).not.toContain('centurion');
+  });
+});
 
 describe('ProjectDetailPageComponent connector candidates', () => {
   afterEach(() => vi.useRealTimers());

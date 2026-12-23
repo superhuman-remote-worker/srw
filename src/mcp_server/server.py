@@ -272,10 +272,11 @@ def _format_action_error(
 # with image digests and connectors, model-input hashes, not_recorded).
 # "21": named project officers built from two automations and ordinary
 # Centurion sessions.
-# "22": get_job_completion_report leads with the server's verdict and says what
+# "22": remove commission_officer. Existing posts can still be stood down.
+# "23": get_job_completion_report leads with the server's verdict and says what
 # became of each deliverable; the evidence tools name the kinds document,
 # recording and file.
-MCP_TOOL_SCHEMA_REVISION = "22"
+MCP_TOOL_SCHEMA_REVISION = "23"
 _tool_schema_cache: tuple[list[dict[str, Any]], str] | None = None
 
 
@@ -1547,7 +1548,7 @@ async def list_projects(
 
     Shows project name, status, goal, and last update time. Archived
     projects are excluded by default — they are a historical record, and
-    dispatching work or commissioning an officer against one is almost
+    dispatching work or setting up an officer there is almost
     always a mistake. The count of hidden archives is reported in the
     footer, so nothing disappears silently.
 
@@ -2605,7 +2606,7 @@ async def get_officer(project_id: str, name: str) -> str:
 
 @mcp_tool
 async def get_project_officer(project_id: str, recent: int = 10) -> str:
-    """Get one project's officer: his post, his capacity, and his recent log.
+    """Read the legacy standing post. Use get_officer for a named officer.
 
     Reads the post card (commission state, hold, kit utilization with pool
     depth, next wake, page budget, digest ring, open conference) and, when the
@@ -2677,85 +2678,14 @@ async def send_officer_note(project_id: str, message: str) -> str:
 
 
 @mcp_tool
-async def commission_officer(
-    project_id: str,
-    model: str | None = None,
-    reasoning_level: str | None = None,
-    slots: dict[str, dict[str, Any]] | None = None,
-    auto_pull: bool | None = None,
-    sleep_min_minutes: int | None = None,
-    sleep_max_minutes: int | None = None,
-    daily_token_ceiling: int | None = None,
-    worker_spend_ceiling_daily: float | None = None,
-) -> str:
-    """Commission the project's officer (Centurion): a standing agent that runs the project.
-
-    MUTATION: starts a long-running agent with its own pod that wakes on a
-    timer and on project events, dispatches worker jobs into his slots,
-    reviews them, and reports to the project owner. It spends model tokens
-    until decommissioned. This is the only way to start a Centurion; a
-    session created with the centurion config is a plain chat without any of
-    that. Needs project ownership and the unattended_operations grant.
-
-    A post that held an officer before restores his state. Every field you
-    omit keeps the post's saved value. Give him his order afterwards with
-    send_officer_note; stand him down with decommission_officer.
-
-    Args:
-        project_id: Project UUID whose post to fill
-        model: His own model (list_models shows the choices)
-        reasoning_level: His reasoning effort, e.g. "low", "medium", "high"
-        slots: Worker capacity by slot name, e.g.
-            {"build": {"count": 1, "model": "gpt-6.1-sol"}}. Each slot takes
-            count (required), model, backend, category (researcher | tester |
-            executor, makes it an auto-pull pool) and spend_ceiling_daily.
-        auto_pull: Let the post fill categorized slots from ready tickets
-        sleep_min_minutes: Shortest sleep he may choose
-        sleep_max_minutes: Longest sleep he may choose
-        daily_token_ceiling: His own daily token budget
-        worker_spend_ceiling_daily: Daily USD ceiling on his workers' spend
-
-    Returns:
-        The commissioned thread, and whether earlier state was restored.
-    """
-    kit: dict[str, Any] = {}
-    brain = {
-        key: value
-        for key, value in (("model", model), ("reasoning_level", reasoning_level))
-        if value
-    }
-    if brain:
-        kit["brain"] = brain
-    for key, value in (
-        ("slots", slots),
-        ("auto_pull", auto_pull),
-        ("sleep_min_minutes", sleep_min_minutes),
-        ("sleep_max_minutes", sleep_max_minutes),
-        ("daily_token_ceiling", daily_token_ceiling),
-        ("worker_spend_ceiling_daily", worker_spend_ceiling_daily),
-    ):
-        if value is not None:
-            kit[key] = value
-    client = _get_client()
-    try:
-        result = await client.commission_officer(project_id, kit)
-    except Exception as e:
-        return _format_action_error(
-            "commission_officer", project_id, e, target_kind="project"
-        )
-    return fmt.format_officer_commission_result(result)
-
-
-@mcp_tool
 async def decommission_officer(
     project_id: str, force: bool = False, reason: str | None = None
 ) -> str:
-    """Decommission the project's officer: end his session and leave the post vacant.
+    """End the legacy officer's session and leave the post vacant.
 
-    MUTATION: his session ends; his state stays on the post, so
-    commission_officer later brings him back with it. Jobs he dispatched keep
-    running either way. Without force, a post with jobs in flight answers with
-    a warning listing them and does NOT decommission.
+    The post keeps its history. Use the Officers tab for a replacement.
+    Without force, a post with jobs in flight returns a warning and stays
+    active. Dispatched jobs keep running either way.
 
     Args:
         project_id: Project UUID whose officer to stand down

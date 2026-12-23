@@ -25,13 +25,17 @@ import {AppBadgeComponent} from '../../../ui/badge';
 import {HelmManagedBadgeComponent} from '../../../ui/helm-managed-badge/helm-managed-badge.component';
 import {AppFormFieldComponent} from '../../../ui/form-field';
 
-/** Providers the admin can seed/rotate — matches VALID_SYSTEM_API_KEY_PROVIDERS. */
+/**
+ * Providers the admin can seed/rotate — matches VALID_SYSTEM_API_KEY_PROVIDERS.
+ * Each has a one-line description at `admin.providers.keys.providerDesc.<value>`.
+ */
 const SYSTEM_PROVIDERS: {value: Exclude<ApiKeyProvider, 'codex'>; label: string}[] = [
   {value: 'openai', label: 'OpenAI'},
   {value: 'anthropic', label: 'Anthropic'},
   {value: 'google', label: 'Google'},
   {value: 'groq', label: 'Groq'},
   {value: 'openrouter', label: 'OpenRouter'},
+  {value: 'cortecs', label: 'Cortecs'},
   {value: 'mistral', label: 'Mistral'},
   {value: 'vision', label: 'Vision'},
 ];
@@ -46,6 +50,7 @@ const DISCOVERABLE_PROVIDERS: ReadonlySet<string> = new Set([
   'groq',
   'openrouter',
   'mistral',
+  'cortecs',
 ]);
 
 @Component({
@@ -82,7 +87,10 @@ const DISCOVERABLE_PROVIDERS: ReadonlySet<string> = new Set([
               </div>
               @for (key of admin.systemApiKeys(); track key.id) {
                 <div class="key-row">
-                  <span class="col-provider">{{ providerLabel(key.provider) }}</span>
+                  @let descKey = providerDescKey(key.provider);
+                  <span class="col-provider" [attr.title]="descKey ? (descKey | transloco) : null">
+                    {{ providerLabel(key.provider) }}
+                  </span>
                   <span class="col-prefix mono">{{ key.key_prefix }}...</span>
                   <span class="col-label">{{ key.label || '-' }}</span>
                   <span class="col-source">
@@ -123,6 +131,7 @@ const DISCOVERABLE_PROVIDERS: ReadonlySet<string> = new Set([
                 <app-select
                   [value]="keyProvider()"
                   [disabled]="savingKey()"
+                  [ariaLabel]="'admin.providers.keys.colProvider' | transloco"
                   (changed)="onKeyProviderChange($event)"
                 >
                   @for (p of providers; track p.value) {
@@ -139,6 +148,9 @@ const DISCOVERABLE_PROVIDERS: ReadonlySet<string> = new Set([
                 />
               </app-form-field>
             </div>
+            @if (providerDescKey(keyProvider()); as descKey) {
+              <p class="provider-desc" aria-live="polite">{{ descKey | transloco }}</p>
+            }
             <div class="form-row">
               <app-form-field>
                 <app-input
@@ -813,6 +825,12 @@ const DISCOVERABLE_PROVIDERS: ReadonlySet<string> = new Set([
       margin-bottom: 8px;
     }
     .form-row.two-col > * { flex: 1; }
+    .provider-desc {
+      margin: 0 0 8px 0;
+      font-size: 12px;
+      line-height: 1.45;
+      color: var(--text-secondary);
+    }
     .form-title {
       font-size: 14px;
       font-weight: 600;
@@ -1049,6 +1067,11 @@ export class AdminProvidersComponent implements OnInit {
 
   providerLabel(p: string): string {
     return SYSTEM_PROVIDERS.find((x) => x.value === p)?.label ?? p;
+  }
+
+  /** The i18n key of what the provider is for; null for one the Cockpit does not list. */
+  providerDescKey(p: string): string | null {
+    return SYSTEM_PROVIDERS.some((x) => x.value === p) ? `admin.providers.keys.providerDesc.${p}` : null;
   }
 
   isCodexEndpoint(label: string | null | undefined): boolean {

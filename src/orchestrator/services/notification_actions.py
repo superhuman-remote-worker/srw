@@ -247,7 +247,7 @@ def register_notification_actions(
         if not officer:
             raise HTTPException(
                 status_code=409,
-                detail="The post is vacant — commission an officer before replying",
+                detail="The post is vacant. Use the project's Officers tab to contact a named officer.",
             )
         text = format_legate_note(ctx.user, message)
         delivered = await dependencies.deliver_officer_note(

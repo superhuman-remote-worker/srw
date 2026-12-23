@@ -97,18 +97,16 @@ campaign stages and acceptance list; disposed campaigns remain in its history.
 Questions filed by loop agents and campaign dispositions can also appear in
 the Inbox.
 
-Campaign versus Standard is fixed when the loop starts. To change between
-those two, stop the current loop and start another; converting a live loop to
-Officer scheduling is the one exception (below).
+Choose Campaign or Standard when you start the loop. To switch modes,
+stop the current loop and start another.
 
 ## Officer scheduling
 
-**Officer** scheduling requires a legacy commissioned session. A named
-officer on the **Officers** tab runs two automations independently of project
-loops. The legacy scheduler asks the old officer to choose work after each
-turn. It uses that officer's limits and requires no iteration or deadline
-budget. To leave this mode, stop the loop and start a fresh Standard or
-Campaign loop with a budget.
+Officer scheduling is retired. Existing officer-scheduled loops can be
+inspected, paused or stopped. To continue, start a new Standard or Campaign
+loop with a budget after stopping the old loop. For recurring work, set up
+a named officer on the **Officers** tab. Its two automations operate
+independently of loops.
 
 ## Monitor, pause, resume, and stop
 

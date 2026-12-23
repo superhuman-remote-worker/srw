@@ -10,6 +10,7 @@ VALID_API_KEY_PROVIDERS = {
     "groq",
     "openrouter",
     "mistral",
+    "cortecs",
     "codex",
     "vision",
 }
@@ -122,13 +123,16 @@ DEFAULT_PIN_CAPABILITY_BY_KIND: dict[str, str] = {
 
 
 # System-scoped API keys only cover shared providers. Codex auth is
-# user-bound through the proxy and isn't appropriate for a system key.
+# user-bound through the proxy and isn't appropriate for a system key. Same set
+# as the ``valid_system_api_key_provider`` CHECK on ``system_api_keys``.
 VALID_SYSTEM_API_KEY_PROVIDERS = {
     "openai",
     "anthropic",
     "google",
     "groq",
     "openrouter",
+    "mistral",
+    "cortecs",
     "vision",
 }
 

@@ -157,7 +157,7 @@ def provider_of_model(model: str) -> str | None:
     if not model:
         return None
     name = model.lower()
-    for prefix in ("openrouter/", "groq/"):
+    for prefix in ("openrouter/", "groq/", "cortecs/"):
         if name.startswith(prefix):
             return prefix.rstrip("/")
     if name.startswith("codex/"):

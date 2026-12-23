@@ -1494,7 +1494,17 @@
         "labelPlaceholder": "Label (optional)",
         "keyPlaceholder": "API-Key (z.B. sk-...)",
         "saveButton": "Key speichern",
-        "confirmDelete": "Systemweiten Key entfernen? Nutzer ohne eigenen Key für diesen Anbieter verlieren den Zugriff."
+        "confirmDelete": "Systemweiten Key entfernen? Nutzer ohne eigenen Key für diesen Anbieter verlieren den Zugriff.",
+        "providerDesc": {
+          "openai": "Führendes KI-Labor hinter GPT. Ein Key von platform.openai.com nutzt OpenAIs eigene Modelle.",
+          "anthropic": "Führendes KI-Labor hinter Claude. Ein Key von console.anthropic.com nutzt Claude-Modelle direkt.",
+          "google": "Googles Gemini- und Gemma-Modelle, mit einem Key aus Google AI Studio.",
+          "groq": "Schnelle Inferenz offener Modelle (Llama, Qwen, GPT-OSS und weitere) auf Groqs eigenen Chips. Nicht Grok von xAI.",
+          "openrouter": "Ein KI-Router: Ein Key erreicht Hunderte Modelle vieler Labore, jeweils betrieben von den Firmen, die sie hosten. Ein Key kann jede Modellrolle abdecken, die SRW braucht.",
+          "mistral": "Europäisches KI-Labor aus Frankreich. Ein Key von console.mistral.ai nutzt Mistrals eigene Modelle (Mistral, Codestral, Pixtral und weitere).",
+          "cortecs": "Die europäische Alternative zu OpenRouter, aus Wien: Ein Key erreicht Modelle vieler Labore über DSGVO-konforme Anbieter, die Daten in Europa halten. Abrechnung in Euro.",
+          "vision": "Veraltet: ein Key für einen separaten Bildlese-Dienst. Nur nötig, wenn das Vision-Modell bei keinem der Anbieter oben läuft; die meisten Installationen lassen ihn leer."
+        }
       },
       "endpoints": {
         "title": "System-Endpunkte",

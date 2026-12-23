@@ -378,6 +378,10 @@ jobs:
         #   langgraph-checkpoint-postgres imports it only in its PostgresStore, which
         #   we do not use (the checkpointer does not touch it). Drop these four once
         #   orjson ships a fix.
+        # CVE-2026-137940 (pillow): published 2026-12-22 for every release up to 13.0.0,
+        #   the newest, so no pin clears it. An ImageMath integer division or modulo by
+        #   -1 can crash the process; nothing of ours calls ImageMath. Drop this once
+        #   Pillow ships a fix.
         run: >-
           python scripts/retry_pip_audit.py -- pip-audit --desc
           --ignore-vuln CVE-2026-4539
@@ -417,6 +421,18 @@ jobs:
           --ignore-vuln PYSEC-2026-4404
           --ignore-vuln PYSEC-2026-4405
           --ignore-vuln PYSEC-2026-4406
+          --ignore-vuln CVE-2026-137940
+      - name: Audit the dependency locks the images install
+        # The step above resolves the requirement files anew, so it only ever sees
+        # the newest releases; the orchestrator, VM controller and voice gateway
+        # images install requirements/locks/. The ignores are explained above.
+        run: >-
+          python scripts/audit_dependency_locks.py
+          --ignore-vuln PYSEC-2026-4403
+          --ignore-vuln PYSEC-2026-4404
+          --ignore-vuln PYSEC-2026-4405
+          --ignore-vuln PYSEC-2026-4406
+          --ignore-vuln CVE-2026-137940
       - name: Audit npm dependencies
         working-directory: cockpit
         # lodash-es 4.17.23 is the latest release; no fix available.

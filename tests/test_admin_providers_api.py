@@ -13,6 +13,8 @@ heavy module-level init (Keycloak, DBs, etc.). Instead, we:
 from __future__ import annotations
 
 import os
+import re
+from pathlib import Path
 
 import pytest
 
@@ -23,6 +25,8 @@ from orchestrator.schemas.provider_catalog import (  # noqa: E402
     VALID_SYSTEM_API_KEY_PROVIDERS,
     AdminDefaultModelSet,
 )
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 # ---------------------------------------------------------------------------
@@ -69,15 +73,25 @@ class TestAdminRoutesRegistered:
 
 class TestProviderWhitelist:
     def test_system_api_key_providers_matches_db_check_constraint(self):
-        # schema.sql: CHECK (provider IN (...))
-        db_allowed = {
-            "openai",
-            "anthropic",
-            "google",
-            "groq",
-            "openrouter",
-            "vision",
-        }
+        """The API takes exactly the providers the table's CHECK takes, read
+        from the newest migration that (re)defines it. A hand-kept copy here
+        drifted once: the API refused Mistral keys the database accepted."""
+        migrations = sorted(
+            (REPO_ROOT / "src/orchestrator/database/migrations/app").glob("*.sql")
+        )
+        defining = [
+            path
+            for path in migrations
+            if "ADD CONSTRAINT valid_system_api_key_provider" in path.read_text()
+        ]
+        assert defining, "no migration defines valid_system_api_key_provider"
+        match = re.search(
+            r"ADD CONSTRAINT valid_system_api_key_provider\s+"
+            r"CHECK \(provider IN \(([^)]*)\)\)",
+            defining[-1].read_text(),
+        )
+        assert match, f"unreadable CHECK in {defining[-1].name}"
+        db_allowed = set(re.findall(r"'([^']+)'", match.group(1)))
         assert VALID_SYSTEM_API_KEY_PROVIDERS == db_allowed
 
     def test_codex_is_not_a_system_provider(self):

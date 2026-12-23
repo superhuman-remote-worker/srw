@@ -160,6 +160,7 @@ def test_the_roster_shows_commissioned_vacant_and_held_at_a_glance():
 def test_the_roster_says_so_when_no_project_has_an_officer():
     text = format_officer_roster({"officers": [], "total": 0})
     assert "no officer" in text.lower()
+    assert "Officers tab" in text
 
 
 def test_the_roster_distinguishes_configured_auto_pull_from_released_dispatch():
@@ -226,6 +227,7 @@ def test_the_post_renders_the_kit_with_its_floor_warning():
 def test_the_post_renders_a_vacant_post_without_pretending_otherwise():
     text = format_officer_post({"commissioned": False, "officer": {}}, project_name="X")
     assert "vacant" in text.lower()
+    assert "Officers tab" in text
 
 
 def test_the_post_surfaces_runtime_authorization_without_private_detail():
@@ -348,7 +350,6 @@ async def test_the_lifecycle_clients_post_to_the_officer_routes():
 
     client = _client(handler)
     try:
-        await client.commission_officer(PROJECT_ID, {"brain": {"model": "m"}})
         await client.decommission_officer(PROJECT_ID, force=True, reason="done")
         await client.hold_officer(PROJECT_ID, "window")
         await client.release_officer(PROJECT_ID)
@@ -357,7 +358,6 @@ async def test_the_lifecycle_clients_post_to_the_officer_routes():
 
     base = f"/api/projects/{PROJECT_ID}/officer"
     assert seen == [
-        ("POST", f"{base}/commission", {"brain": {"model": "m"}}),
         ("POST", f"{base}/decommission", {"force": True, "reason": "done"}),
         ("POST", f"{base}/hold", {"note": "window"}),
         ("POST", f"{base}/release", {}),

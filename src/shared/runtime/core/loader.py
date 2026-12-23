@@ -4632,6 +4632,8 @@ def create_llm(
     - Google (Gemini models)
     - Groq (fast inference for open models)
     - OpenRouter (300+ models via unified API)
+    - Mistral (native api.mistral.ai)
+    - Cortecs (Europe's LLM router, OpenAI-compatible)
 
     Provider is auto-detected from model name or can be explicitly set via config.provider.
 
@@ -4674,6 +4676,8 @@ def create_llm(
         llm = _create_openrouter_llm(config, limits)
     elif provider == "mistral":
         llm = _create_mistral_llm(config, limits)
+    elif provider == "cortecs":
+        llm = _create_cortecs_llm(config, limits)
     elif provider == "codex":
         llm = _create_codex_llm(config, limits)
     else:
@@ -5969,6 +5973,53 @@ def _create_mistral_llm(
     )
 
     return llm
+
+
+CORTECS_BASE_URL = "https://api.cortecs.ai/v1"
+
+
+def _create_cortecs_llm(
+    config: LLMConfig,
+    limits: Optional[LimitsConfig] = None,
+) -> BaseChatModel:
+    """Create a Cortecs LLM (api.cortecs.ai, Europe's LLM router).
+
+    Cortecs routes one key to many labs' models over an OpenAI-compatible API,
+    so the client is the generic OpenAI-compatible one (:func:`_create_openai_llm`)
+    with Cortecs's own base URL and key: every family setting (reasoning
+    delivery, Responses-only families, system-turn folding, reasoning replay)
+    applies as it does on any OpenAI-compatible endpoint. Requires
+    CORTECS_API_KEY (env) or config.api_key.
+
+    Catalog ids carry the ``cortecs/`` routing prefix (``cortecs/glm-5.4``), as
+    Cortecs's bare ids (``gpt-5.4``) would otherwise collide with the labs' own
+    rows. The prefix is stripped before sending; the API expects the bare id.
+    """
+    # A pin travels with the base URL it was trusted for: check it against the
+    # caller's config before Cortecs's own URL fills an absent one.
+    _endpoint_tls_pin(config)
+    api_key = config.api_key or _env_fallback_key(
+        config, "CORTECS_API_KEY", canonical_base_url=CORTECS_BASE_URL
+    )
+    if not api_key:
+        raise ValueError(
+            "CORTECS_API_KEY environment variable required for Cortecs provider. "
+            "Set it in your environment or provide api_key in config."
+        )
+
+    model = wire_model_name(config)
+    if model.lower().startswith("cortecs/"):
+        model = model[len("cortecs/") :]
+
+    return _create_openai_llm(
+        dataclass_replace(
+            config,
+            api_key=api_key,
+            base_url=config.base_url or CORTECS_BASE_URL,
+            served_model=model,
+        ),
+        limits,
+    )
 
 
 def _create_codex_llm(

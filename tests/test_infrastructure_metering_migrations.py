@@ -376,7 +376,7 @@ APP_INPUT_DELIVERY_CONSTRAINTS_NOT_VALID = (
     / "src/orchestrator/database/migrations/app/0213_input_delivery_constraints_not_valid.sql"
 )
 APP_CURRENT_MIGRATION_HEAD = (
-    ROOT / "src/orchestrator/database/migrations/app/0612_session_submissions.sql"
+    ROOT / "src/orchestrator/database/migrations/app/0614_validate_cortecs_provider.sql"
 )
 AUDIT_EXPANSION = (
     ROOT

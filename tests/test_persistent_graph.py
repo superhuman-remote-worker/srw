@@ -3459,6 +3459,55 @@ class TestLLMTimeout:
 
 class TestToolExecutionLoop:
     @pytest.mark.asyncio
+    async def test_officer_talk_keeps_the_turn_start_file_before_its_edit(
+        self, monkeypatch
+    ):
+        source = "memory/officers/worker/MEMORY.md"
+        read = AsyncMock(
+            return_value=dict(granted=True, source=source, content="Original")
+        )
+        monkeypatch.setattr("agent.tools.officer_memory.read_memory_body", read)
+        requests = []
+
+        async def stream(messages, **kwargs):
+            requests.append(list(messages))
+            if len(requests) == 1:
+                yield AIMessage(
+                    content="",
+                    tool_calls=[
+                        dict(name="memory_add", args={"text": "New"}, id="save")
+                    ],
+                )
+            else:
+                yield AIMessage(content="Done.")
+
+        llm = MagicMock(reasoning=None, astream=stream)
+        ctx = MagicMock(officer_memory="write")
+        ctx.consume_freeze_request.return_value = None
+        history = [SystemMessage(content="sys"), HumanMessage(content="Save a note.")]
+        await _execute_turn(
+            llm_with_tools=llm,
+            tool_map={"memory_add": _make_tool("memory_add", "Saved.")},
+            context_manager=MagicMock(
+                ensure_within_limits=AsyncMock(side_effect=lambda m, *a, **kw: m)
+            ),
+            messages=history,
+            callbacks=_make_callbacks(),
+            llm_timeout=30,
+            auxiliary_llm=None,
+            config=_make_config(),
+            tool_context=ctx,
+        )
+
+        read.assert_awaited_once()
+        assert len(requests) == 2
+        assert source in requests[0][-1].content
+        assert requests[1][-3] == requests[0][-1]
+        assert requests[1][-1].tool_call_id == "save"
+        assert requests[1][-1].content == "Saved."
+        assert source not in str(history)
+
+    @pytest.mark.asyncio
     async def test_successful_tool_execution(self):
         """Tool is invoked, result appended as ToolMessage."""
         response_with_tool = AIMessage(

@@ -78,6 +78,46 @@ def deps(db):
     )
 
 
+class TestRetiredOfficerScheduling:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("operation", ["start", "resume", "convert"])
+    async def test_retired_scheduling_cannot_restart_work(
+        self, router_auth, db, deps, operation
+    ):
+        from orchestrator.routers import project_loops as loops
+
+        db.user_can_run_unattended_operations.return_value = True
+        db.get_active_project_loop.return_value = dict(
+            _loop_row(), scheduling="officer", status="paused"
+        )
+        db.get_officer_thread_for_project.return_value = {"id": "still-linked"}
+        with pytest.raises(HTTPException) as exc:
+            if operation == "start":
+                await loops.start_project_loop(
+                    MagicMock(),
+                    PROJECT_ID,
+                    loops.ProjectLoopStart(scheduling="officer"),
+                    dependencies=deps,
+                )
+            elif operation == "resume":
+                await loops.resume_project_loop(
+                    MagicMock(), PROJECT_ID, dependencies=deps
+                )
+            else:
+                await loops.convert_project_loop_scheduling(
+                    MagicMock(),
+                    PROJECT_ID,
+                    loops.ProjectLoopScheduling(scheduling="officer"),
+                    dependencies=deps,
+                )
+        assert exc.value.status_code == 410
+        assert "Officers" in str(exc.value.detail)
+        db.get_officer_thread_for_project.assert_not_awaited()
+        db.update_project_loop.assert_not_awaited()
+        deps.spawn_loop_stage.assert_not_awaited()
+        deps.resume_project_loop.assert_not_awaited()
+
+
 class TestGatedVerbs:
     """Start, resume and convert-to-officer put unattended work in motion."""
 

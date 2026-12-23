@@ -3282,7 +3282,7 @@ async def _execute_turn(
             provider_attempt_history = provider_messages
             # Typed context entries ride their carriers (D27).
             provider_messages = with_officer_memory(
-                fold_context_entries(provider_messages), officer_notes
+                fold_context_entries(provider_messages), officer_notes, turn_start=True
             )
             provider_attempt_input = provider_messages
             provider_attempt_started_at = time.monotonic()

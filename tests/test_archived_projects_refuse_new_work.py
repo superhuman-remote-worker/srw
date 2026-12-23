@@ -74,7 +74,6 @@ def _officer_post_request(request, db):
             ),
             kick_officer_event_drain=MagicMock(),
             deliver_officer_note=AsyncMock(),
-            create_thread=AsyncMock(),
             end_thread_flow=AsyncMock(),
         )
     )
@@ -134,7 +133,7 @@ class TestOfficerCannotBeCommissionedOntoAnArchive:
         fake_db.update_project_officer_post.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_commission_still_works_on_a_live_project(
+    async def test_legacy_commission_still_checks_grants_on_a_live_project(
         self, user_a, project_a, fake_db, fake_request
     ):
         """The refusal must be about the archive, not about the endpoint."""
