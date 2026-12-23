@@ -256,10 +256,12 @@ requests and saves the message IDs it has processed. A quiet check ends
 without starting a worker. Checks wait while a worker has unfinished work.
 
 Open **Officers** in the project to see both automations, hold or release
-them, run the worker with a request or open **Talk**. An editor can give the
-worker a one-off prompt. Everyone in the project can read the jobs and the
-shared memory file. For a private mailbox, use a project with only that
-person as a member. Review the connectors before enabling either automation.
+them, run the worker as it is set up (**Run now**) or open **Talk**. A one-off
+prompt for a single run goes through the API: a project editor sends it with
+[`POST /api/automations/{id}/run-now`](api.md#automations). Everyone in the
+project can read the jobs and the shared memory file. For a private mailbox,
+use a project with only that person as a member. Review the connectors before
+enabling either automation.
 
 An expert with knowledge access can consult the project's active charter.
 The [charter template](../config/experts/centurion/charter_template.md)

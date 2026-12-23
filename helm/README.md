@@ -1363,6 +1363,32 @@ and
 
 ---
 
+## Queue and Steer in Sessions
+
+A person can send a message while a Session's turn is still running.
+`orchestrator.sessionComposer` decides what they can do with it:
+
+```yaml
+orchestrator:
+  sessionComposer: "queue"
+```
+
+| Value | What people get |
+|---|---|
+| `"off"` (shipped) | A message sent during a turn waits until the turn ends, as before 0.6.2 |
+| `"queue"` | **Queue**: follow-ups wait as editable text and start one after the other once the Session is idle. Until one starts, it can be edited or removed |
+| `"steer"` | Queue, and **Steer**: text that the agent reads during the running turn, after its current tool calls |
+
+- **On an upgrade, set `"queue"` first**, and `"steer"` once every executor
+  Pod runs the new release (0.6.2 or later). An older executor cannot take a
+  steer, and can leave a Session's queue paused until someone chooses
+  **Resume queue**.
+- **Setting it back to `"off"` loses nothing.** No new follow-ups are
+  accepted, and the ones already queued are still delivered.
+- Changing the value restarts the orchestrator Pods.
+
+---
+
 ## VM workspaces on your cluster
 
 Agent workspaces run as containers by default. Enabling the VM tier gives an agent a full
