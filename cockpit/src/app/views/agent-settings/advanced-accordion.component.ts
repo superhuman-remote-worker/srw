@@ -64,7 +64,7 @@ function validVmSizeGiB(value: number | null): value is number {
                 <div class="field-control">
                   <select class="form-input"
                     [ngModel]="reasoning() ?? resolvedReasoning()"
-                    appPinOnInteract (pin)="pinValue(reasoning, resolvedReasoning())"
+                    appPinOnInteract (pin)="pinReasoning()"
                     (ngModelChange)="onReasoningChange($event)"
                     [disabled]="disabled()">
                     @for (opt of reasoningOptions(); track opt.value) {
@@ -76,9 +76,15 @@ function validVmSizeGiB(value: number | null): value is number {
                     }
                   </select>
                   @if (reasoning() !== null) {
-                    <button type="button" class="reset-btn" (click)="reasoning.set(null); emitChange()"><app-icon size="xs">close</app-icon></button>
+                    <button type="button" class="reset-btn" (click)="onReasoningChange(null)"><app-icon size="xs">close</app-icon></button>
                   }
                 </div>
+                @if (reasoningResetNotice()) {
+                  <div class="reasoning-reset-notice">
+                    <app-icon size="xs">info</app-icon>
+                    <span>{{ 'agentSettings.model.reasoningResetNotice' | transloco }}</span>
+                  </div>
+                }
               </div>
             }
             <div class="field-row" [class.modified]="temperature() !== null">
@@ -737,6 +743,18 @@ function validVmSizeGiB(value: number | null): value is number {
       color: var(--text-muted);
       margin-top: 2px;
     }
+    .reasoning-reset-notice {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      margin-top: 5px;
+      color: var(--text-muted);
+      font-size: 11px;
+      line-height: 1.4;
+    }
+    .reasoning-reset-notice app-icon {
+      flex-shrink: 0;
+    }
     .size-error { color: var(--danger); }
     .info-icon {
       color: var(--text-muted);
@@ -857,6 +875,10 @@ export class AdvancedAccordionComponent {
   // --- Inference params (one model, one section) ---
   /** Job mode only — session mode's reasoning is owned by ModelGroupComponent. */
   readonly reasoning = signal<string | null>(null);
+  /** The level is the user's pick, not one an expert's config brought. */
+  private reasoningPicked = false;
+  /** A prefill dropped the user's pick. Stays until they touch the field. */
+  readonly reasoningResetNotice = signal(false);
   readonly temperature = signal<number | null>(null);
   readonly multimodal = signal<boolean | null>(null);
   readonly topP = signal<number | null>(null);
@@ -1047,7 +1069,18 @@ export class AdvancedAccordionComponent {
     return Math.round(Math.min(2, Math.max(0, value)) * 10) / 10;
   }
 
-  onReasoningChange(v: string | null): void { this.reasoning.set(v); this.emitChange(); }
+  onReasoningChange(v: string | null): void {
+    this.reasoningPicked = v !== null;
+    this.reasoningResetNotice.set(false);
+    this.reasoning.set(v);
+    this.emitChange();
+  }
+  pinReasoning(): void {
+    this.reasoningResetNotice.set(false);
+    if (this.reasoning() !== null) return;
+    this.pinValue(this.reasoning, this.resolvedReasoning());
+    this.reasoningPicked = this.reasoning() !== null;
+  }
   onTempChange(v: number): void { this.temperature.set(this.clampTemp(v)); this.emitChange(); }
   onMultimodalChange(e: Event): void { this.multimodal.set((e.target as HTMLInputElement).checked); this.emitChange(); }
   onTopPChange(v: number | null): void { this.topP.set(v); this.emitChange(); }
@@ -1163,13 +1196,22 @@ export class AdvancedAccordionComponent {
     const lifted = liftLegacyTiers(config, {merged: true});
     const llm = lifted['llm'] as Record<string, unknown> | undefined;
 
-    this.reasoning.set((llm?.['reasoning_level'] as string) ?? null);
+    // A pick does not survive a prefill: levels do not carry over between
+    // model families. Only say so when the user loses one.
+    const reasoning = (llm?.['reasoning_level'] as string) ?? null;
+    if (this.reasoningPicked && this.reasoning() !== reasoning) {
+      this.reasoningPicked = false;
+      this.reasoningResetNotice.set(true);
+    }
+    this.reasoning.set(reasoning);
     this.temperature.set((llm?.['temperature'] as number) ?? null);
     this.multimodal.set((llm?.['multimodal'] as boolean) ?? null);
   }
 
   resetAll(): void {
     this.reasoning.set(null);
+    this.reasoningPicked = false;
+    this.reasoningResetNotice.set(false);
     this.temperature.set(null);
     this.multimodal.set(null);
     this.topP.set(null);
