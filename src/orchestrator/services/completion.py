@@ -1192,6 +1192,37 @@ def should_merge_job_contribution(
     return True, "file contract"
 
 
+async def _mark_skipped_review(job: dict[str, Any], *, db: Any) -> None:
+    """Record and log that a completed job never got its configured review.
+
+    A job can reach ``completed`` past its critic: approved after a repair by
+    hand, after an escalation, on a workspace the critic cannot read. Nobody
+    may take such a job for a reviewed one. Subjobs are never reviewed.
+    """
+    if (
+        db is None
+        or job.get("parent_job_id") is not None
+        or not is_verification_enabled(job)
+    ):
+        return
+    job_id = str(job.get("id"))
+    try:
+        marked = await db.mark_verification_skipped(job_id)
+    except Exception:
+        logger.warning(
+            "Job %s: could not check whether its configured review ran (non-fatal)",
+            job_id,
+            exc_info=True,
+        )
+        return
+    if marked:
+        logger.warning(
+            "Job %s is completed without the review its configuration asks for: "
+            "no critic ran",
+            job_id,
+        )
+
+
 async def apply_terminal_job_side_effects(
     job: dict[str, Any],
     new_status: str,
@@ -1215,7 +1246,8 @@ async def apply_terminal_job_side_effects(
     transition (the human gate stays where it was asked for), while ``full``
     autonomy transitions unattended and the merge rides along.
 
-    Two side effects, in order:
+    First a completed job whose configured review never ran is marked
+    (:func:`_mark_skipped_review`). Then two side effects, in order:
 
     1. **Legacy merge compatibility**, only for a pre-migration job already
        attached to a shared project repo. New roots are isolated and always
@@ -1246,6 +1278,9 @@ async def apply_terminal_job_side_effects(
     blocked = new_status == "cancelled" and outcome_kind == "blocked_undelivered"
     if new_status not in ("completed", "failed") and not blocked:
         return outcome
+
+    if new_status == "completed":
+        await _mark_skipped_review(job, db=db)
 
     job_id = str(job.get("id"))
     should_merge, reason = should_merge_job_contribution(job, new_status)

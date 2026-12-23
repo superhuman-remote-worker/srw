@@ -25,6 +25,7 @@ from orchestrator.services.job_projection import (
     is_expert_id,
     job_expert_display_name,
     job_model,
+    review_skipped,
 )
 from orchestrator.services.workspace_defaults_resolution import network_source
 
@@ -139,6 +140,7 @@ async def read_job(
         # the job plans in phases, the value admission wrote is the fallback.
         phases = effective_phases(job)
         outcome = job_outcome(job)
+        skipped_review = review_skipped(job)
         # Likewise what the job runs as: its Expert's name and its model.
         expert_name = await read_job_expert_name(job, dependencies)
         model, model_source = job_model(job)
@@ -156,6 +158,7 @@ async def read_job(
         # (shared.declared_outcomes). Every other job's read has no such key.
         if outcome is not None:
             result["outcome"] = outcome
+        result["review_skipped"] = skipped_review
         result["expert_display_name"] = expert_name
         result["model"] = model
         result["model_source"] = model_source

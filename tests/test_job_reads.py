@@ -118,6 +118,7 @@ async def test_detail_reads_exact_authorized_row_and_preserves_optional_audit(
         "cloud_review_mode": "open_folder",
         # A row that states no ``phases`` (a job from before the setting).
         "phases": None,
+        "review_skipped": False,
         # Nor does it name an Expert or a model.
         "expert_display_name": None,
         "model": None,
@@ -661,6 +662,16 @@ async def test_detail_shows_the_outcome_of_a_job_whose_expert_declares_outcomes(
     result = await read_job(job_id=JOB, authorized_job=row, dependencies=reads.deps)
 
     assert result["outcome"] == "no_wake"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("context", [{}, {"verification_skipped": {"at": "now"}}])
+async def test_detail_says_whether_the_configured_review_was_skipped(reads, context):
+    row = {"id": JOB, "status": "completed", "context": context}
+
+    result = await read_job(job_id=JOB, authorized_job=row, dependencies=reads.deps)
+
+    assert result["review_skipped"] is bool(context)
 
 
 @pytest.mark.asyncio

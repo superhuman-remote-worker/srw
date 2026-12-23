@@ -568,6 +568,21 @@ def effective_phases(job: Mapping[str, Any]) -> bool | None:
     return None
 
 
+def review_skipped(job: Mapping[str, Any]) -> bool:
+    """Whether a completed job never got the review its configuration asks for.
+
+    The mark is written when the job completes
+    (``PostgresDB.mark_verification_skipped``). A job that went back to work
+    and was reviewed then has a recorded round, which counts for more.
+    """
+    context = _json_mapping(job.get("context")) or {}
+    return bool(
+        job.get("status") == "completed"
+        and context.get("verification_skipped")
+        and not context.get("verification_rounds")
+    )
+
+
 # What a job runs as: its Expert's name and its model. Both are read from
 # what the job already stores (its row, its frozen configuration); neither is
 # resolved again, so a later change to an Expert or a default cannot rewrite

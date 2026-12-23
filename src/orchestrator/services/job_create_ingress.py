@@ -167,6 +167,7 @@ PUBLIC_JOB_CONTEXT_RESERVED_KEYS = {
     # the first critic's brief and can trip the cap/no-progress escalation on
     # round one, so it is stripped alongside its `verification_target` pair.
     "verification_rounds",
+    "verification_skipped",
     "verification_target",
     "vm",
     "workspace_container",

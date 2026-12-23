@@ -2754,6 +2754,9 @@ export interface Job {
   /** Default models the job's creation skipped, frozen with its configuration.
    *  What a dispatch skipped later is in `context.model_notices`. */
   admission_model_notices?: unknown[];
+  /** True for a completed job whose configured review (critic) never ran.
+   *  Absent from older responses. */
+  review_skipped?: boolean;
   /** JSONB can arrive as JSON text; normalize before reading its fields. */
   config_override?: Record<string, unknown> | string | null;
   assigned_agent_id?: string | null;

@@ -490,6 +490,16 @@ export function failureReason(
             <span class="fact-value">{{ key | transloco }}</span>
           </div>
         }
+        @if (reviewSkipped()) {
+          <div class="fact" data-testid="job-review-fact">
+            <span class="fact-label">{{ 'jobs.detail.review' | transloco }}</span>
+            <span class="fact-value">
+              <app-badge tone="warning" size="xs" [attr.title]="'jobs.detail.reviewSkippedHint' | transloco">
+                {{ 'jobs.detail.reviewSkipped' | transloco }}
+              </app-badge>
+            </span>
+          </div>
+        }
         <div class="fact" data-testid="job-model-fact">
           <span class="fact-label">{{ 'jobs.detail.model' | transloco }}</span>
           @if (modelLabel(); as model) {
@@ -1387,6 +1397,8 @@ export class JobDetailPanelComponent {
   });
   readonly expertLabel = computed(() => jobExpertLabel(this.job(), this.data()?.detail ?? null));
   readonly phasesKey = computed(() => jobPhasesFactKey(this.job(), this.data()?.detail ?? null));
+  /** The job finished without the critic review it was set to get. */
+  readonly reviewSkipped = computed(() => this.data()?.detail?.review_skipped === true);
   readonly networkKeys = computed(() => jobNetworkFactKeys(this.data()?.detail ?? null));
 
   readonly durationLabel = computed(() =>

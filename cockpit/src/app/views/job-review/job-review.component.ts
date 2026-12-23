@@ -234,6 +234,12 @@ export function deliverableFilePath(deliverable: string): string | null {
               }
             </app-badge>
           </div>
+          @if (job()!.review_skipped) {
+            <app-badge tone="warning" size="sm" data-testid="review-skipped">
+              {{ 'jobs.detail.reviewSkippedLabel' | transloco }}
+            </app-badge>
+            <span class="status-message">{{ 'jobs.detail.reviewSkippedHint' | transloco }}</span>
+          }
           <span class="status-message">
             {{ 'jobReview.empty.notPending' | transloco }}
           </span>

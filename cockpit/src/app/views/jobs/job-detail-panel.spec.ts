@@ -1134,6 +1134,48 @@ describe('jobPhasesFactKey', () => {
   });
 });
 
+describe('the REVIEW fact', () => {
+  beforeAll(async () => {
+    await ɵresolveComponentResources(() => Promise.resolve(''));
+  });
+  afterEach(() => TestBed.resetTestingModule());
+
+  function reviewFact(detail: Partial<Job> | null): HTMLElement | null {
+    TestBed.configureTestingModule({
+      imports: [JobDetailPanelComponent, TranslocoTestingModule.forRoot({
+        langs: {en}, translocoConfig: {availableLangs: ['en'], defaultLang: 'en'},
+      })],
+      providers: [provideRouter([])],
+    });
+    const transloco = TestBed.inject(TranslocoService);
+    transloco.setTranslation(en, 'en');
+    transloco.setActiveLang('en');
+    const fixture = TestBed.createComponent(JobDetailPanelComponent);
+    Object.defineProperty(fixture.componentInstance, 'job', {value: signal({
+      id: 'job-5', description: 'Draft the heritage page', status: 'completed',
+      created_at: '2026-11-16T08:00:00Z', config_name: 'designer',
+    } as JobSummary)});
+    Object.defineProperty(fixture.componentInstance, 'data', {value: signal(detail && {detail})});
+    fixture.detectChanges();
+    return (fixture.nativeElement as HTMLElement).querySelector('[data-testid="job-review-fact"]');
+  }
+
+  it('says that the configured review was skipped', () => {
+    const fact = reviewFact({review_skipped: true});
+    expect(fact?.textContent?.replace(/\s+/g, ' ').trim()).toBe('Review Skipped');
+    expect(fact?.querySelector('app-badge')?.getAttribute('title')).toBe(
+      en.jobs.detail.reviewSkippedHint,
+    );
+  });
+
+  it('is absent for a reviewed job, an older server and while details load', () => {
+    for (const detail of [{review_skipped: false}, {}, null]) {
+      expect(reviewFact(detail)).toBeNull();
+      TestBed.resetTestingModule();
+    }
+  });
+});
+
 describe('jobNetworkFactKeys', () => {
   it('names the network and where it came from, from the loaded detail', () => {
     expect(jobNetworkFactKeys({network_tier: 'no-internet', network_tier_source: 'project'}))

@@ -32759,6 +32759,46 @@ class PostgresDB:
             )
             return True
 
+    async def mark_verification_skipped(self, job_id: str) -> bool:
+        """Record that a finished job never got its configured review.
+
+        One statement, so the check and the ``context`` merge see the same row:
+        no recorded round, no critic that started (one still ``created`` has
+        not), and no earlier mark. The caller has established that the job's
+        configuration asks for a review. True when the mark was written.
+        """
+        try:
+            uuid_val = UUID(job_id)
+        except (ValueError, TypeError, AttributeError):
+            return False
+
+        async with self.acquire() as conn:
+            result = await conn.execute(
+                """
+                UPDATE jobs AS p
+                   SET context = COALESCE(p.context, '{}'::jsonb)
+                                 || jsonb_build_object(
+                                        'verification_skipped',
+                                        jsonb_build_object('at', CURRENT_TIMESTAMP)
+                                    ),
+                       updated_at = CURRENT_TIMESTAMP
+                 WHERE p.id = $1
+                   AND p.context->'verification_skipped' IS NULL
+                   AND NOT (
+                         jsonb_typeof(p.context->'verification_rounds') = 'array'
+                         AND p.context->'verification_rounds' <> '[]'::jsonb
+                       ) IS TRUE
+                   AND NOT EXISTS (
+                         SELECT 1 FROM jobs c
+                          WHERE c.parent_job_id = p.id
+                            AND c.context->>'verification_target' IS NOT NULL
+                            AND c.status <> 'created'
+                       )
+                """,
+                uuid_val,
+            )
+        return result == "UPDATE 1"
+
     async def get_verification_critic_for_round(
         self, target_job_id: str, verification_round: int
     ) -> Optional[Dict[str, Any]]:

@@ -578,6 +578,18 @@ describe('JobReviewComponent delivery section', () => {
     expect(text).not.toContain('Completed');
   });
 
+  it('says that a completed job never got its configured review', async () => {
+    const skipped = await render({}, null, undefined, {status: 'completed', review_skipped: true});
+    expect(skipped.querySelector('[data-testid="review-skipped"]')?.textContent?.trim()).toBe(
+      'Review skipped',
+    );
+    expect(skipped.textContent).toContain('That review never ran.');
+
+    TestBed.resetTestingModule();
+    const reviewed = await render({}, null, undefined, {status: 'completed', review_skipped: false});
+    expect(reviewed.querySelector('[data-testid="review-skipped"]')).toBeNull();
+  });
+
   it('does not mislabel the connector default as the historical job delivery branch', async () => {
     const root = await render({ cloud_baseline: { status: 'captured' } });
     const text = (root.textContent ?? '').replace(/\s+/g, ' ').trim();

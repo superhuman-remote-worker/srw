@@ -288,6 +288,8 @@ def format_job_detail(job: dict[str, Any]) -> str:
     # A job whose expert declares outcomes says which one it ended with.
     if isinstance(job.get("outcome"), str) and job["outcome"]:
         lines.append(f"Outcome: {job['outcome']}")
+    if job.get("review_skipped") is True:
+        lines.append("Review: skipped (configured, but no critic ran)")
     network = network_line(job.get("network_tier"), job.get("network_tier_source"))
     if network:
         lines.append(network)
