@@ -663,6 +663,22 @@ def job_expert_display_name(
     return frozen if frozen and frozen not in base_names else None
 
 
+def admission_model_notices(job: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Which default models the job's creation skipped, and what it used.
+
+    Admission freezes them with the configuration
+    (``manifest_execution_snapshot.MODEL_NOTICES_KEY``). What a dispatch
+    skipped later is in the job's ``context.model_notices``.
+    """
+    from orchestrator.services.manifest_execution_snapshot import MODEL_NOTICES_KEY
+
+    agent = _frozen_agent(job)
+    notices = agent.get(MODEL_NOTICES_KEY) if agent is not None else None
+    if not isinstance(notices, list):
+        return []
+    return [dict(notice) for notice in notices if isinstance(notice, Mapping)]
+
+
 def job_model(job: Mapping[str, Any]) -> tuple[str | None, str | None]:
     """``(model, source)``: the model a job runs on and where it came from.
 

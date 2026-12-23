@@ -2751,6 +2751,9 @@ export interface Job {
   /** Null for a job admitted before the source was recorded, unless its own
    *  settings name the model. Absent from older responses. */
   model_source?: JobModelSource | null;
+  /** Default models the job's creation skipped, frozen with its configuration.
+   *  What a dispatch skipped later is in `context.model_notices`. */
+  admission_model_notices?: unknown[];
   /** JSONB can arrive as JSON text; normalize before reading its fields. */
   config_override?: Record<string, unknown> | string | null;
   assigned_agent_id?: string | null;

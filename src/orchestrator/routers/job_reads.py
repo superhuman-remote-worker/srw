@@ -7,7 +7,7 @@ startup. Main retains forwarding functions only for existing direct callers.
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Awaitable, Callable
+from typing import Annotated, Any, Awaitable, Callable, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -169,12 +169,25 @@ async def get_job(
     request: Request,
     job_id: str,
     *,
+    include: Annotated[
+        list[Literal["resolved_config"]] | None,
+        Query(
+            description=(
+                "Large fields to add (repeatable). `resolved_config` is the "
+                "complete configuration the job was admitted with, without "
+                "credentials; it can be several hundred kilobytes."
+            ),
+        ),
+    ] = None,
     dependencies: JobReadsDependencies = Depends(get_job_reads_dependencies),
 ) -> dict[str, Any]:
     """Get a single job by ID."""
     _, job = await dependencies.require_job_access(request, dependencies.store, job_id)
     result = await job_reads.read_job(
-        job_id=job_id, authorized_job=job, dependencies=dependencies.reads
+        job_id=job_id,
+        authorized_job=job,
+        dependencies=dependencies.reads,
+        include_resolved_config="resolved_config" in (include or ()),
     )
     if job.get("status") not in {"completed", "failed", "cancelled"}:
         states = await read_vm_idle_states(

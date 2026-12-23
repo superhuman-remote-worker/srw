@@ -905,9 +905,9 @@ describe('jobModelNotices', () => {
   const restricted = {slot: 'llm', skipped: 'gpt-restricted', reason: 'not_allowed', used: 'gpt-open', source: 'account.default_model'};
   const auxOff = {slot: 'auxiliary', skipped: 'aux-restricted', reason: 'not_allowed', used: null, source: 'dispatch'};
 
-  it('reads admission notices from the frozen config and dispatch notices from the context', () => {
+  it('reads admission notices from their own field and dispatch notices from the context', () => {
     const detail = {
-      resolved_config: JSON.stringify({agent: {_model_notices: [restricted]}}),
+      admission_model_notices: [restricted],
       context: {model_notices: [auxOff]},
     } as unknown as Job;
     expect(jobModelNotices(detail)).toEqual([restricted, auxOff]);
@@ -915,7 +915,7 @@ describe('jobModelNotices', () => {
 
   it('shows one skip recorded by both once, and ignores malformed entries', () => {
     const detail = {
-      resolved_config: {agent: {_model_notices: [restricted, {slot: 'x'}, 'junk']}},
+      admission_model_notices: [restricted, {slot: 'x'}, 'junk'],
       context: JSON.stringify({model_notices: [restricted]}),
     } as unknown as Job;
     expect(jobModelNotices(detail)).toEqual([restricted]);
@@ -933,7 +933,7 @@ describe('jobModelNotices', () => {
       const root = mountPanel({}, {
         detail: {
           model: 'gpt-open',
-          resolved_config: {agent: {_model_notices: [restricted]}},
+          admission_model_notices: [restricted],
           context: {model_notices: [auxOff]},
         } as unknown as Job,
       });

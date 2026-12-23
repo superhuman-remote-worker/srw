@@ -163,15 +163,13 @@ function noticeList(raw: unknown): JobModelNotice[] {
 }
 
 /**
- * What the default order skipped for this job: admission's notices (frozen
- * with the configuration, `resolved_config.agent._model_notices`) then
- * dispatch's (`context.model_notices`). The same skip recorded by both shows
- * once.
+ * What the default order skipped for this job: admission's notices
+ * (`admission_model_notices`) then dispatch's (`context.model_notices`). The
+ * same skip recorded by both shows once.
  */
 export function jobModelNotices(detail: Job | null): JobModelNotice[] {
   if (!detail) return [];
-  const resolved = asRecord((detail as {resolved_config?: unknown}).resolved_config);
-  const admission = noticeList(asRecord(resolved?.['agent'])?.['_model_notices']);
+  const admission = noticeList(detail.admission_model_notices);
   const dispatch = noticeList(asRecord(detail.context)?.['model_notices']);
   const seen = new Set<string>();
   return [...admission, ...dispatch].filter((n) => {

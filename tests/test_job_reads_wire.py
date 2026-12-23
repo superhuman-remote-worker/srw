@@ -295,6 +295,51 @@ async def test_project_array_publishes_no_workspace_binding_or_ide_session(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("as_text", [False, True])
+async def test_detail_leaves_the_frozen_configuration_out_unless_asked(
+    reads_wire, as_text
+):
+    """It is most of the row. What a reader needs from it are own fields, and
+    they are the same with and without it."""
+    notice = {"slot": "llm", "skipped": "restricted", "used": "frozen-model"}
+    frozen = {
+        "agent": {
+            "display_name": "Graph builder",
+            "phases": True,
+            "llm": {"model": "frozen-model", "api_key": "synthetic-private"},
+            "_model_notices": [notice, "junk"],
+        }
+    }
+    reads_wire.state.job.update(
+        config_name="worker_base",
+        config_override={},
+        context={"expert_selection": {"source": "inline"}},
+        resolved_config=json.dumps(frozen) if as_text else frozen,
+    )
+
+    lean = await get(reads_wire, DETAIL)
+    full = await get(reads_wire, DETAIL, {"include": "resolved_config"})
+
+    assert lean.status_code == full.status_code == 200, lean.text + full.text
+    assert "synthetic-private" not in lean.text + full.text
+    complete = full.json()
+    sent = complete.pop("resolved_config")
+    sent = json.loads(sent) if as_text else sent
+    assert sent["agent"]["llm"] == {"model": "frozen-model"}
+    assert lean.json() == complete
+    assert complete["phases"] is True
+    assert complete["expert_display_name"] == "Graph builder"
+    assert complete["model"] == "frozen-model"
+    assert complete["admission_model_notices"] == [notice]
+
+
+@pytest.mark.asyncio
+async def test_detail_refuses_an_unknown_include(reads_wire):
+    response = await get(reads_wire, DETAIL, {"include": "everything"})
+    assert response.status_code == 422
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("available,count", [(False, None), (True, 0), (True, 9)])
 @pytest.mark.parametrize("as_text", [False, True])
 async def test_detail_audit_and_private_projection_preserve_jsonb_and_extensions(
