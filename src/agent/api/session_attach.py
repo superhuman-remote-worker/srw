@@ -65,6 +65,7 @@ from agent.api.session_workspace import (
     protected_workspace_identity,
     protected_workspace_marker,
     protected_mount_payload,
+    read_workspace_when_reachable,
     remote_cloud_mounts,
 )
 from shared.runtime.core.loader import (
@@ -616,10 +617,23 @@ class SessionAttachCoordinator:
         )
         return ending
 
-    async def _read_workspace(self, thread_id: str) -> Any:
-        """One workspace read of this attach, fenced by the ending refusal."""
+    async def _read_workspace(
+        self, thread_id: str, *, unreachable_timeout: float | None = None
+    ) -> Any:
+        """One workspace read of this attach, fenced by the ending refusal.
+
+        With ``unreachable_timeout`` it waits that long for an orchestrator
+        that does not answer instead of reading nothing.
+        """
 
         try:
+            if unreachable_timeout is not None:
+                return await read_workspace_when_reachable(
+                    self._client,
+                    thread_id,
+                    deadline=time.monotonic() + unreachable_timeout,
+                    **self._ending_fence(),
+                )
             return await self._client.get_thread_workspace(
                 thread_id, **self._ending_fence()
             )
@@ -774,6 +788,7 @@ class SessionAttachCoordinator:
                 self._client,
                 thread_id,
                 session_runtime_generation=self._identity.session_generation,
+                raise_on_unreachable=True,
                 **kwargs,
                 **self._ending_fence(),
             )
@@ -1233,7 +1248,11 @@ class SessionAttachCoordinator:
         subagent_workspace_responses: List[Any] = []
         if _rc is None and _co is None and self._client and self._identity.thread_id:
             try:
-                _peek = await self._read_workspace(self._identity.thread_id)
+                # This answer names the tier: without it a VM or a lite session
+                # would go on as a sandbox one that has no workspace.
+                _peek = await self._read_workspace(
+                    self._identity.thread_id, unreachable_timeout=120
+                )
                 if isinstance(_peek, dict):
                     peek_delivery = protected_workspace_delivery(_peek)
                     # A valid engaging response is intentionally coordinate- and

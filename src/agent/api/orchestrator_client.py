@@ -182,6 +182,15 @@ class WorkspaceSnapshotChanged(Exception):
         self.code = code
 
 
+class WorkspaceReadUnavailable(Exception):
+    """The orchestrator gave no answer to a workspace read.
+
+    A connection that failed or a 5xx, for example while the orchestrator
+    restarts. Raised only to callers that opt in: this says nothing about the
+    workspace, unlike the ``None`` other callers get.
+    """
+
+
 # The 409s the workspace endpoint answers when the workspace changed under one
 # read; the next read starts from a single snapshot. Dict details carry a code,
 # the attestation refusals a plain detail string.
@@ -2113,6 +2122,7 @@ class OrchestratorClient:
         raise_on_denied: bool = False,
         raise_on_ending: bool = False,
         raise_on_snapshot_change: bool = False,
+        raise_on_unreachable: bool = False,
     ) -> dict | None:
         """Poll workspace container status for a thread.
 
@@ -2132,7 +2142,9 @@ class OrchestratorClient:
         retirement has begun) raises :class:`SessionEnding` instead of
         collapsing to ``None``. With ``raise_on_snapshot_change=True``, a 409
         saying the workspace changed during this read raises
-        :class:`WorkspaceSnapshotChanged`, so the caller reads again.
+        :class:`WorkspaceSnapshotChanged`, so the caller reads again. With
+        ``raise_on_unreachable=True``, a failed connection or a 5xx raises
+        :class:`WorkspaceReadUnavailable`: no answer is not "no workspace".
         """
         if not self._client:
             await self.connect()
@@ -2211,11 +2223,20 @@ class OrchestratorClient:
                     thread_id,
                     code if isinstance(code, str) else "(no code)",
                 )
+            if raise_on_unreachable and response.status_code >= 500:
+                raise WorkspaceReadUnavailable(f"HTTP {response.status_code}")
             return None
-        except (SessionGrantDenied, SessionEnded, WorkspaceSnapshotChanged):
+        except (
+            SessionGrantDenied,
+            SessionEnded,
+            WorkspaceSnapshotChanged,
+            WorkspaceReadUnavailable,
+        ):
             raise
         except Exception as e:
             logger.debug(f"Failed to get thread workspace: {e}")
+            if raise_on_unreachable and isinstance(e, httpx.TransportError):
+                raise WorkspaceReadUnavailable(type(e).__name__) from e
             return None
 
     async def get_claim_bundle(self, unit_id: str, lease_token: int) -> dict:
