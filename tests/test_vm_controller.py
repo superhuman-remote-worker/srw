@@ -125,6 +125,7 @@ from vm_controller.controller import (  # noqa: E402
     KUBEVIRT_GROUP,
     KUBEVIRT_PLURAL,
     KUBEVIRT_VERSION,
+    KUBEVIRT_VMI_PLURAL,
     LIFECYCLE_NONCE_GC_PAGE_LIMIT,
     VM_NAMESPACE,
     VMController,
@@ -6722,6 +6723,168 @@ class TestWorkspaceRecoveryControllerEvidence:
 
         assert observed["prior_runtime"] != "stopped"
         assert observed["stop_evidence"] == "unknown"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "runtime_shape",
+        ["absent", "old_launcher", "terminal_old_launcher", "vmi_without_launcher"],
+    )
+    @pytest.mark.parametrize("trusted_receipt", [False, True])
+    async def test_missing_runtime_preserves_identity_without_proving_stop(
+        self, controller, runtime_shape, trusted_receipt
+    ):
+        from datetime import datetime, timedelta, timezone
+        from uuid import uuid4
+
+        from orchestrator.services.vm_workspace_recovery import (
+            VMWorkspaceRecoveryService,
+        )
+        from orchestrator.services.vm_workspace_recovery_store import RecoveryClaim
+        from shared.workspace_recovery import WorkspaceRecoveryCode
+
+        self.wire(controller, terminal=runtime_shape == "terminal_old_launcher")
+        get_object = controller.k8s_client.get_namespaced_custom_object.side_effect
+
+        def read_object(**kwargs):
+            if (
+                kwargs["plural"] == KUBEVIRT_VMI_PLURAL
+                and runtime_shape != "vmi_without_launcher"
+            ):
+                raise KubernetesApiException(status=404)
+            return get_object(**kwargs)
+
+        controller.k8s_client.get_namespaced_custom_object.side_effect = read_object
+        if runtime_shape in {"absent", "vmi_without_launcher"}:
+            controller.core_api.list_namespaced_pod.return_value = (
+                types.SimpleNamespace(items=[])
+            )
+
+        observed = await controller._do_observe_workspace_recovery(self.identity())
+
+        assert observed["ambiguous"] is False
+        assert observed["prior_runtime"] == "unknown"
+        assert observed["stop_evidence"] == "unknown"
+        assert observed["successor"] == {}
+        assert observed["ready"] is False
+        assert observed["authenticated"] is False
+        claim = RecoveryClaim(
+            operation_id=uuid4(),
+            version=2,
+            claim_token=7,
+            deadline_at=datetime.now(timezone.utc) + timedelta(seconds=900),
+            remaining_seconds=900,
+            captured_identity=self.identity(),
+        )
+        store = types.SimpleNamespace(
+            worker_id="missing-runtime-test",
+            trusted_stop_receipt=AsyncMock(
+                return_value="sha256:" + "a" * 64 if trusted_receipt else None
+            ),
+            accept_stop_evidence=AsyncMock(),
+            pause_for_attention=AsyncMock(return_value=True),
+            defer_claim=AsyncMock(return_value=True),
+            release_recovered=AsyncMock(),
+        )
+        service = VMWorkspaceRecoveryService(
+            store, observer=None, telemetry=MagicMock()
+        )
+        attached = await service._attach_stop_receipt(claim, observed)
+        rejected = await service._reject_unsafe_observation(
+            claim, {**attached, "continuation": "safe", "remote_operations": "settled"}
+        )
+
+        assert rejected is True
+        store.accept_stop_evidence.assert_not_awaited()
+        store.release_recovered.assert_not_awaited()
+        if trusted_receipt:
+            store.pause_for_attention.assert_not_awaited()
+            assert store.defer_claim.await_args.kwargs["phase"] == "waiting_runtime"
+        else:
+            store.defer_claim.assert_not_awaited()
+            assert store.pause_for_attention.await_args.kwargs["code"] == (
+                WorkspaceRecoveryCode.PRIOR_RUNTIME_UNFENCED
+            )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "unsafe",
+        [
+            "vm_owner",
+            "pvc_owner",
+            "dv_owner",
+            "foreign_launcher",
+            "extra_launcher",
+            "non_controller_owner",
+            "wrong_launcher_uid",
+            "wrong_disk",
+            "no_mount",
+            "pod_read_failure",
+            "malformed_pod_list",
+            "malformed_vmi_response",
+            "migration_without_launcher",
+        ],
+    )
+    async def test_missing_runtime_does_not_clear_identity_or_writer_ambiguity(
+        self, controller, unsafe
+    ):
+        pod = self.wire(controller, migration=unsafe == "migration_without_launcher")
+        get_object = controller.k8s_client.get_namespaced_custom_object.side_effect
+        if unsafe in {"vm_owner", "dv_owner"}:
+            plural = KUBEVIRT_PLURAL if unsafe == "vm_owner" else CDI_PLURAL
+            get_object(plural=plural)["metadata"]["labels"]["srw.io/owner-id"] = (
+                "foreign"
+            )
+        elif unsafe == "pvc_owner":
+            controller.core_api.list_namespaced_persistent_volume_claim.return_value.items[
+                0
+            ].metadata.owner_references[0].uid = self.OLD_VMI_UID
+        elif unsafe == "foreign_launcher":
+            pod["metadata"]["ownerReferences"][0]["uid"] = self.VM_UID
+        elif unsafe == "non_controller_owner":
+            pod["metadata"]["ownerReferences"][0]["controller"] = False
+        elif unsafe == "wrong_launcher_uid":
+            pod["metadata"]["uid"] = self.VM_UID
+        elif unsafe == "extra_launcher":
+            controller.core_api.list_namespaced_pod.return_value.items.append(
+                copy.deepcopy(pod)
+            )
+        elif unsafe == "wrong_disk":
+            pod["spec"]["volumes"][0]["persistentVolumeClaim"]["claimName"] = "foreign"
+        elif unsafe == "no_mount":
+            pod["spec"]["containers"][0]["volumeMounts"] = []
+        elif unsafe == "pod_read_failure":
+            controller.core_api.list_namespaced_pod.side_effect = (
+                KubernetesApiException(status=503)
+            )
+        elif unsafe == "malformed_pod_list":
+            controller.core_api.list_namespaced_pod.return_value = (
+                types.SimpleNamespace(items=None)
+            )
+        else:
+            controller.core_api.list_namespaced_pod.return_value = (
+                types.SimpleNamespace(items=[])
+            )
+
+        def read_object(**kwargs):
+            if (
+                kwargs["plural"] == KUBEVIRT_VMI_PLURAL
+                and unsafe == "malformed_vmi_response"
+            ):
+                return None
+            if (
+                kwargs["plural"] == KUBEVIRT_VMI_PLURAL
+                and unsafe != "migration_without_launcher"
+            ):
+                raise KubernetesApiException(status=404)
+            return get_object(**kwargs)
+
+        controller.k8s_client.get_namespaced_custom_object.side_effect = read_object
+        observed = await controller._do_observe_workspace_recovery(self.identity())
+
+        assert observed["ambiguous"] is True
+        assert observed["stop_evidence"] == "unknown"
+        assert observed["successor"] == {}
+        assert observed["ready"] is False
 
     @pytest.mark.asyncio
     async def test_missing_old_launcher_is_not_stop_proof(self, controller):

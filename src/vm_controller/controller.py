@@ -3927,18 +3927,22 @@ class VMController:
                 plural=KUBEVIRT_VMI_PLURAL,
                 name=vm_name,
             )
-        except ApiException as exc:
-            if exc.status == 404:
+            if vmi is None:
                 return base
-            raise
-        current_vmi_uid = _safe_uid(_metadata_value(vmi, "uid"))
-        if current_vmi_uid is None or not _owned_by(
-            vmi, kind="VirtualMachine", uid=vm_uid
-        ):
-            return base
-        vmi_spec = _object_value(vmi, "spec", {})
-        if _storage_volume_name(vmi_spec, rootdisk_name) is None:
-            return base
+        except ApiException as exc:
+            if exc.status != 404:
+                raise
+            vmi = None
+        current_vmi_uid = old_vmi_uid
+        if vmi is not None:
+            current_vmi_uid = _safe_uid(_metadata_value(vmi, "uid"))
+            if current_vmi_uid is None or not _owned_by(
+                vmi, kind="VirtualMachine", uid=vm_uid
+            ):
+                return base
+            vmi_spec = _object_value(vmi, "spec", {})
+            if _storage_volume_name(vmi_spec, rootdisk_name) is None:
+                return base
         vmi_status = _object_value(vmi, "status", {})
         migration_state = _object_value(vmi_status, "migrationState")
         if migration_state is None:
@@ -3955,6 +3959,10 @@ class VMController:
         pods = _object_value(pod_response, "items")
         if not isinstance(pods, list):
             return base
+        if not pods and not migration_ambiguous:
+            # Workspace identity is verified; absent runtime is not conflicting
+            # identity or proof that the previous execution stopped.
+            return {**base, "ambiguous": False}
         launchers = [
             pod
             for pod in pods
@@ -3971,7 +3979,7 @@ class VMController:
             }
         launcher = launchers[0]
         launcher_uid = _safe_uid(_metadata_value(launcher, "uid"))
-        if launcher_uid is None:
+        if launcher_uid is None or (vmi is None and launcher_uid != old_launcher_uid):
             return base
         pod_status = _object_value(launcher, "status", {})
         pod_spec = _object_value(launcher, "spec", {})
@@ -3980,6 +3988,10 @@ class VMController:
             pod_spec, launcher_volume
         ):
             return base
+        if vmi is None:
+            # Even a terminal captured launcher cannot mint stop evidence without
+            # the VMI ownership chain. Keep the runtime and successor unknown.
+            return {**base, "ambiguous": False}
         status_reason = _object_value(pod_status, "reason")
         status_message = str(_object_value(pod_status, "message") or "")
         if status_reason in {"NodeLost", "ContainerStatusUnknown"} or (
