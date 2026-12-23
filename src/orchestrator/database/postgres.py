@@ -3346,6 +3346,10 @@ class PostgresDB:
     supports_vm_phase_observations = True
     supports_vm_creation_retry = True
 
+    #: The lane of a root VM Job that names none, by assigned backend. The
+    #: application binds it; unbound, or answering None, is ``pinned``.
+    default_job_lane: Callable[[str], str | None] | None = None
+
     async def activate_vm_remote_operation_protocol(
         self,
         *,
@@ -5072,7 +5076,8 @@ class PostgresDB:
                 :data:`KNOWN_JOB_ORIGINS`. Every caller passes its own value;
                 the default only covers a human REST/MCP submission.
             execution_lane: Explicit execution plane, or None to inherit an
-                authoritative parent job's lane. Root jobs default to pinned.
+                authoritative parent job's lane. A root VM job asks
+                ``default_job_lane``; every other root job is pinned.
             job_id: Optional preallocated UUID. Officer admission uses this to
                 write the durable ticket claim before the matching job INSERT
                 in the same transaction. Ordinary callers omit it.
@@ -5213,6 +5218,18 @@ class PostgresDB:
                 assignment_source=workspace_assignment_source,
             )
         )
+        # Manifests, automations, loops and officers name no lane; they all end
+        # here. A container Job stays pinned, and so does a custom or generic
+        # image: its pod is started for its Job.
+        if (
+            execution_lane is None
+            and parent_uuid is None
+            and harness_image is None
+            and (execution_manifest or {}).get("harness_adapter") != "generic"
+            and _workspace_contract.assigned_backend == "vm"
+            and self.default_job_lane is not None
+        ):
+            execution_lane = self.default_job_lane(_workspace_contract.assigned_backend)
         safe_provenance = dict(datasource_selection_provenance or {})
         safe_provenance["datasource_ids"] = [
             str(datasource_id) for datasource_id in datasource_uuids

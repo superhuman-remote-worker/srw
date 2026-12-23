@@ -235,6 +235,30 @@ async def test_second_job_reuses_only_a_released_instance_and_its_frozen_recipe(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lane", ["pinned", "stateless"])
+async def test_a_manifest_job_on_a_kept_vm_disk_runs_in_either_lane(
+    database, actor, lane
+):
+    from orchestrator.services.retained_vm_workspaces import provision_authority
+
+    database.default_job_lane = lambda _backend: lane
+    first_job, _, binding = await first(database, actor)
+    pvc_uid = await finished(database, first_job, binding)
+    ref = {"instanceRef": {"uid": binding["uid"]}}
+    *_, next_job, _ = await full_schema.admit(database, actor, assignment(ref))
+
+    authority = await provision_authority(database, next_job)
+    assert authority["storage"] == {**binding, "generation": 2, "pvc_uid": pvc_uid}
+    lanes = {
+        "pinned": await database.get_dispatchable_jobs(),
+        "stateless": await database.get_admittable_stateless_jobs(),
+    }
+    assert {
+        name for name, jobs in lanes.items() if next_job in {str(j["id"]) for j in jobs}
+    } == {lane}
+
+
+@pytest.mark.asyncio
 async def test_job_completion_without_fenced_teardown_keeps_ownership(database, actor):
     job_id, snapshot, binding = await first(database, actor)
     await record_created(database, job_id, binding, str(uuid4()))

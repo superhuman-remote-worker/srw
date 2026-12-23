@@ -25,6 +25,7 @@ from orchestrator.application import (
     background_tasks as background_tasks_composition,
     catalogue as catalogue_composition,
     jobs as jobs_composition,
+    preparation as preparation_composition,
     workflows as workflows_composition,
     workspace as workspace_composition,
 )
@@ -43,6 +44,7 @@ from orchestrator.services import (
     imap_poller as imap_poller_module,
     inbound_reply as inbound_reply_service,
     job_dispatcher,
+    job_workspace_runtime,
     nats_bridge as nats_bridge_module,
     notification_actions as notification_action_service,
     notification_service as notification_service_module,
@@ -84,6 +86,24 @@ def bind_officer_wake_metering(resources: ApplicationResources) -> None:
     session_wake.bind_officer_wake_metering(
         resources.postgres_db, lambda: resources.usage_ledger
     )
+
+
+def bind_default_job_lane(resources: ApplicationResources) -> None:
+    """Bind the lane resolver of job admission to the store, for the Jobs that
+    reach ``create_job`` without a lane."""
+
+    def default_job_lane(backend: str) -> str | None:
+        return job_workspace_runtime.resolve_requested_job_execution_lane(
+            None,
+            default_stateless=resources.settings.stateless_worker_default_enabled,
+            needs_vm=backend == "vm",
+            needs_sandbox=backend == "sandbox",
+            dependencies=preparation_composition.job_workspace_runtime_dependencies(
+                resources
+            ),
+        )
+
+    resources.postgres_db.default_job_lane = default_job_lane
 
 
 async def open_stores(resources: ApplicationResources) -> tuple[bool, Any]:
@@ -169,6 +189,7 @@ async def open_stores(resources: ApplicationResources) -> tuple[bool, Any]:
     # The datasource write-through describes a row's Connector with the
     # application's own drivers (manifest_connectors).
     resources.postgres_db.connector_drivers = resources.connector_drivers
+    bind_default_job_lane(resources)
     resources.postgres_db.manifest_skills_provider = (
         lambda *args, **kwargs: catalogue_composition.expert_catalog_service(
             resources
