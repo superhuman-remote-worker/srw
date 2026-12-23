@@ -2030,7 +2030,8 @@ def determine_job_status(
             freeze_type,
         )
         return ("completed", None)
-    if freeze_type is not None:
+    # phase_boundary and budget_exceeded stop the job for a person to look at.
+    if freeze_type not in (None, "phase_boundary", "budget_exceeded"):
         # Fail visibly on version skew or a misspelled/new freeze type. Mapping
         # an unknown declared boundary to completed is data corruption for loop
         # jobs: the RSI loop merges partial work as if the unit had finished.
