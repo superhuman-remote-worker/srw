@@ -41,7 +41,9 @@ def test_legacy_compaction_fixture_isolates_and_restores_prior_life(name, state)
                 "-p",
                 "tests._compaction_lifecycle_inherited_state_plugin",
                 "tests/test_rewind_handler.py::" + name,
-                "-q",
+                # Prints the test's name when it starts, so that a timeout's
+                # output tells a wait inside the test from a slow start.
+                "-v",
                 "--tb=short",
                 "--maxfail=0",
                 "-p",
@@ -50,10 +52,16 @@ def test_legacy_compaction_fixture_isolates_and_restores_prior_life(name, state)
             cwd=Path(__file__).resolve().parents[1],
             env=env,
             capture_output=True,
-            timeout=15,
+            # The whole child pytest, imports included: over 10 s on a loaded
+            # CI runner. Only a real wait may reach the limit.
+            timeout=60,
         )
-    except subprocess.TimeoutExpired:
-        pytest.fail("compaction fixture waited behind another file's life")
+    except subprocess.TimeoutExpired as exc:
+        output = (exc.stdout or b"") + (exc.stderr or b"")
+        pytest.fail(
+            "compaction fixture waited behind another file's life; the child's "
+            "output:\n" + output.decode(errors="replace")
+        )
     assert result.returncode == 0, (result.stdout + result.stderr).decode(
         errors="replace"
     )
