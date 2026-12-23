@@ -2103,6 +2103,66 @@ async def test_a_failure_that_is_not_about_uploads_keeps_its_exit_code(
         _stop(resident)
 
 
+@pytest.mark.asyncio
+async def test_a_failed_script_is_not_done_because_its_output_says_ok():
+    backend = FakeFencedRemoteBackend()
+    backend.exec_terminal_claim_resource = lambda command, timeout, operation: (
+        f"__SRW_RCLONE_MOUNT_OK__\n{operation.split()[-1]} exited with code 124\n"
+        + "x" * 5000
+    )
+    manager = RcloneMountManager(
+        thread_id="thread-12345678",
+        cloud_cfg=_cloud_mount_cfg(),
+        workspace_backend=backend,
+        workspace_root=Path("/workspace"),
+    )
+    with pytest.raises(RcloneMountError, match="exited with code 124") as raised:
+        await manager.retire_existing(require_uploads=True)
+    assert len(str(raised.value)) <= 240
+
+
+@pytest.mark.parametrize("require_drained", [True, False])
+def test_a_control_address_that_never_answers_ends_the_wait(
+    tmp_path, monkeypatch, require_drained
+):
+    """The wait ends by the clock, before the script's own limit kills it: End
+    learns why it is refused, and a Delete goes on."""
+    monkeypatch.setattr(cloud_mount_module, "_UNPLANNED_DRAIN_SECONDS", 1)
+    manager, base, _target, env, resident = _unplanned_resident(tmp_path, "hangs")
+    asked = tmp_path / "asked"
+    with Path(env["BASH_ENV"]).open("a") as bash_env:
+        bash_env.write(
+            f"""
+rclone() {{ printf x >> {asked}; command sleep 0.4; return 1; }}
+export -f rclone
+"""
+        )
+    try:
+        result = _run_script(
+            tmp_path,
+            "sweep.sh",
+            manager._unplanned_retirement_script(
+                [],
+                drain_rounds=20,
+                retire_changed=True,
+                require_drained=require_drained,
+            ),
+            env,
+        )
+        # Twenty rounds would take eight seconds.
+        assert 0 < len(asked.read_text()) < 10
+        if require_drained:
+            assert result.returncode == 85
+            assert _UPLOADS_PENDING in result.stdout
+            assert resident.poll() is None
+            assert (base / "pending-upload").exists()
+        else:
+            assert result.returncode == 0, result.stderr
+            assert not base.exists()
+    finally:
+        _stop(resident)
+
+
 def test_a_planned_folder_that_still_uploads_says_so(tmp_path, monkeypatch):
     """The refusal a folder of the set always had carries the marker too."""
     home = tmp_path / "home"
