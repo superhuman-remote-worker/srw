@@ -1125,7 +1125,7 @@ async def test_delete_takes_over_a_soft_end_that_waits_for_an_upload(
 
 def with_a_shell_that_does_not_answer(monkeypatch, *, times):
     """The shell stage fails ``times`` times, then it works again: an End
-    stops between its stages, and nothing finishes that End by itself."""
+    stops between its stages."""
     stage = protocol.retire_stateless_session_shell
     left = [None] * times
 
@@ -1146,8 +1146,9 @@ async def end_that_stopped_between_its_stages(
     await end_refused(database, case)
     pending = await marker(database, case)
     assert (pending["residents_retired"], pending["remote_retired"]) == (True, False)
-    # The reaper finishes only an End that has stopped everything.
-    assert await database.list_retryable_stateless_end_settlements() == []
+    # The reaper takes it from there, with time for the shell.
+    (candidate,) = await database.list_retryable_stateless_end_settlements()
+    assert candidate["needs_shell"] is True
     return case
 
 
