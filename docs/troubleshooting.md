@@ -697,6 +697,21 @@ the warnings just before the line. If the orchestrator's log says
 that clone in the workspace, and the next try goes through. A Session whose
 page is open is released after the page is closed.
 
+## An approved Job does not start its next phase
+
+**Symptom.** A Job at the autonomy level `partial`, `guided` or `dependent` was
+approved after a phase while an older release ran. The next phase doesn't
+start: the Job pauses with `redispatch_livelock: three unchanged lease
+recoveries`, or it stops at the same review again.
+
+**Cause.** Older releases did not hand the approval of a phase to an agent that
+runs one job at a time, the default for jobs. An upgrade fixes this for every
+approval given after it, but an earlier approval was not recorded.
+
+**Fix.** Choose **Continue with feedback** once and write, for example, "The
+plan is approved, go on with the next phase." The Job works on that and stops
+for its review again; approving it then starts the next phase.
+
 ## A Job shows "Workspace start needs attention"
 
 **Symptom.** A Job whose workspace was asleep was resumed, or its IDE was
