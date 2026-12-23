@@ -2,16 +2,22 @@ import { CUSTOM_ELEMENTS_SCHEMA, signal, ɵresolveComponentResources } from '@an
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { Router } from '@angular/router';
 import { TranslocoPipe, TranslocoTestingModule } from '@jsverse/transloco';
+import { MARKED_EXTENSIONS, MarkdownComponent, SANITIZE, provideMarkdown } from 'ngx-markdown';
 import { of } from 'rxjs';
-import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import en from '../../../assets/i18n/en.json';
+import { markdownLinkExtension } from '../../core/markdown/link-extension';
+import { sanitizeMarkdownHtml } from '../../core/markdown/markdown-sanitizer';
+import { WorkspaceFileLinkDirective } from '../../core/markdown/workspace-file-link.directive';
 import { Datasource, Job, PullRequestStatus } from '../../core/models/api.model';
 import { ApiService } from '../../core/services/api.service';
 import { DataService } from '../../core/services/data.service';
 import { UserService } from '../../core/services/user.service';
+import { AppToastService } from '../../ui/toast';
 import {
   JobReviewComponent,
+  deliverableFilePath,
   pullRequestFromJob,
   repositoryBranchUrl,
   repositoryWebUrl,
@@ -209,10 +215,45 @@ describe('job-review delivery URL helpers', () => {
   });
 });
 
+/** jsdom's Blob has no `arrayBuffer()`. */
+function bytesOf(blob: Blob): Promise<number[]> {
+  return new Promise((resolve) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve([...new Uint8Array(reader.result as ArrayBuffer)]);
+    reader.readAsArrayBuffer(blob);
+  });
+}
+
+describe('deliverableFilePath', () => {
+  it.each([
+    ['output/report.docx', 'output/report.docx'],
+    ['./output/report.docx', 'output/report.docx'],
+    ['/output/report.docx', 'output/report.docx'],
+    ['repo/output/report.docx', 'output/report.docx'],
+    ['  output/Bericht für Köln.xlsx ', 'output/Bericht für Köln.xlsx'],
+  ])('reads %s as a file of the job repository', (deliverable, path) => {
+    expect(deliverableFilePath(deliverable)).toBe(path);
+  });
+
+  it.each([
+    'kb:decision-log',
+    'pr:Acme/WidgetShop',
+    'https://example.org/report',
+    'repos/WidgetShop/README.md',
+    'output/',
+    '../secrets.txt',
+    '',
+  ])('leaves %s as text', (deliverable) => {
+    expect(deliverableFilePath(deliverable)).toBeNull();
+  });
+});
+
 describe('JobReviewComponent delivery section', () => {
   let fixture: ComponentFixture<JobReviewComponent>;
   let api: Record<string, ReturnType<typeof vi.fn>>;
   let router: {navigate: ReturnType<typeof vi.fn>};
+  let toast: {danger: ReturnType<typeof vi.fn>};
+  let frozen: Record<string, unknown> = {summary: 'Theme delivered'};
   // Who looks at the review and what their projects are; a test that cares
   // sets these before it renders.
   let viewer: {id: string; is_admin?: boolean} | null = {id: 'user-1'};
@@ -226,6 +267,7 @@ describe('JobReviewComponent delivery section', () => {
     TestBed.resetTestingModule();
     viewer = {id: 'user-1'};
     memberships = [];
+    frozen = {summary: 'Theme delivered'};
   });
 
   async function render(
@@ -247,7 +289,8 @@ describe('JobReviewComponent delivery section', () => {
     job.workspace_contract = workspaceContract;
     api = {
       getJob: vi.fn().mockReturnValue(of(job)),
-      getFrozenJobData: vi.fn().mockReturnValue(of({ summary: 'Theme delivered' })),
+      getFrozenJobData: vi.fn().mockReturnValue(of(frozen)),
+      getRepoFile: vi.fn().mockReturnValue(of(null)),
       getJobPullRequestStatus: vi.fn().mockReturnValue(of(liveStatus)),
       createJobReviewSession: vi.fn().mockReturnValue(of({
         job_id: JOB_ID,
@@ -269,6 +312,7 @@ describe('JobReviewComponent delivery section', () => {
       getProjects: vi.fn().mockReturnValue(of(memberships)),
     };
     router = {navigate: vi.fn().mockResolvedValue(true)};
+    toast = {danger: vi.fn()};
 
     TestBed.configureTestingModule({
       imports: [
@@ -283,13 +327,23 @@ describe('JobReviewComponent delivery section', () => {
         { provide: DataService, useValue: { currentJobId: signal(JOB_ID) } },
         { provide: UserService, useValue: { currentUser: signal(viewer) } },
         { provide: Router, useValue: router },
+        { provide: AppToastService, useValue: toast },
+        provideMarkdown({
+          markedExtensions: [
+            { provide: MARKED_EXTENSIONS, multi: true, useValue: markdownLinkExtension() },
+          ],
+          sanitize: { provide: SANITIZE, useValue: sanitizeMarkdownHtml },
+        }),
       ],
     });
     // Signal-input metadata on the design-system children is unavailable in
     // this Vitest JIT pipeline. Keep the real host template and translation
     // pipe, while treating its child elements as inert render containers.
     TestBed.overrideComponent(JobReviewComponent, {
-      set: { imports: [TranslocoPipe], schemas: [CUSTOM_ELEMENTS_SCHEMA] },
+      set: {
+        imports: [TranslocoPipe, MarkdownComponent, WorkspaceFileLinkDirective],
+        schemas: [CUSTOM_ELEMENTS_SCHEMA],
+      },
     });
     await TestBed.compileComponents();
     fixture = TestBed.createComponent(JobReviewComponent);
@@ -346,6 +400,100 @@ describe('JobReviewComponent delivery section', () => {
     const giteaUrl = 'https://srw.example.org/git/srw-admin/job-29c28492';
     await render(undefined, OPEN_STATUS, undefined, {gitea_url: giteaUrl});
     expect(fixture.componentInstance.getJobWorkspaceUrl()).toBe(giteaUrl);
+  });
+
+  describe('the result', () => {
+    let saved: {download: string; blob: Blob}[];
+
+    beforeEach(() => {
+      saved = [];
+      let blob: Blob;
+      vi.spyOn(URL, 'createObjectURL').mockImplementation((value) => {
+        blob = value as Blob;
+        return 'blob:file';
+      });
+      vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (
+        this: HTMLAnchorElement,
+      ) {
+        saved.push({download: this.download, blob});
+      });
+    });
+
+    afterEach(() => vi.restoreAllMocks());
+
+    const files = (root: HTMLElement) =>
+      Array.from(root.querySelectorAll<HTMLButtonElement>('.deliverables-list button'));
+
+    it('shows the summary and the notes as Markdown, without active content', async () => {
+      frozen = {
+        summary: '| City | Rooms |\n| --- | --- |\n| Bonn | 42 |\n\n<img src=x onerror=alert(1)>',
+        notes: 'Prices are **net**.',
+      };
+      const root = await render();
+
+      expect(root.querySelector('.summary-text table td')?.textContent).toBe('Bonn');
+      expect(root.querySelector('.summary-text')?.textContent).not.toContain('|');
+      expect(root.querySelector('.summary-text [onerror]')).toBeNull();
+      expect(root.querySelector('.notes-text strong')?.textContent).toBe('net');
+    });
+
+    it('saves a binary deliverable with its own name and bytes', async () => {
+      frozen = {summary: 'Done', deliverables: ['repo/output/offer.docx']};
+      const root = await render();
+      const bytes = [0x50, 0x4b, 0x03, 0x04, 0xff, 0x00];
+      api['getRepoFile'].mockReturnValue(of({
+        path: 'output/offer.docx',
+        content: btoa(String.fromCharCode(...bytes)),
+        encoding: 'base64',
+        size: bytes.length,
+      }));
+
+      expect(files(root)[0].textContent?.trim()).toBe('repo/output/offer.docx');
+      files(root)[0].click();
+      await fixture.whenStable();
+
+      expect(api['getRepoFile']).toHaveBeenCalledWith(JOB_ID, 'output/offer.docx');
+      expect(saved.map((file) => file.download)).toEqual(['offer.docx']);
+      expect(await bytesOf(saved[0].blob)).toEqual(bytes);
+      expect(toast.danger).not.toHaveBeenCalled();
+    });
+
+    it('saves a file the summary links to', async () => {
+      frozen = {summary: 'See [the report](output/report.md).'};
+      const root = await render();
+      api['getRepoFile'].mockReturnValue(
+        of({path: 'output/report.md', content: '# Zimmer für Köln', encoding: 'utf-8', size: 17}),
+      );
+
+      root.querySelector<HTMLButtonElement>('.summary-text button')!.click();
+      await fixture.whenStable();
+
+      expect(saved.map((file) => file.download)).toEqual(['report.md']);
+      expect(await bytesOf(saved[0].blob)).toEqual([...new TextEncoder().encode('# Zimmer für Köln')]);
+    });
+
+    it.each([
+      ['a missing file', null],
+      ['a file the Git server sends without content', {path: 'output/big.zip', content: '', encoding: 'utf-8', size: 0}],
+    ])('says that %s could not be downloaded', async (_what, answer) => {
+      frozen = {summary: 'Done', deliverables: ['output/big.zip']};
+      const root = await render();
+      api['getRepoFile'].mockReturnValue(of(answer));
+
+      files(root)[0].click();
+      await fixture.whenStable();
+
+      expect(saved).toEqual([]);
+      expect(toast.danger).toHaveBeenCalledWith("output/big.zip couldn't be downloaded.");
+    });
+
+    it('lists a knowledge note or a pull request as text', async () => {
+      frozen = {summary: 'Done', deliverables: ['kb:decision-log', 'pr:Acme/WidgetShop']};
+      const root = await render();
+
+      expect(files(root)).toEqual([]);
+      expect(root.querySelector('.deliverables-list')?.textContent).toContain('kb:decision-log');
+    });
   });
 
   it('creates the server-derived session and navigates to it', async () => {

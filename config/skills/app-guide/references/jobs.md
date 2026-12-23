@@ -183,8 +183,8 @@ workspace.
 ## Find and reuse the result
 
 - The review records the agent summary, confidence, and declared
-  deliverables. File deliverables live under `output/` only when the job had a
-  file-capable workspace.
+  deliverables; clicking a file there downloads it. File deliverables live
+  under `output/` only when the job had a file-capable workspace.
 - Citations are available when the agent used the citation system.
 - Project knowledge notes may be written when knowledge curation and its
   backing services are enabled; this is not guaranteed for every job.

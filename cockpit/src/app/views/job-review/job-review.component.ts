@@ -1,9 +1,12 @@
 import {Component, DestroyRef, computed, effect, inject, signal} from '@angular/core';
 import {Router} from '@angular/router';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
+import {MarkdownComponent} from 'ngx-markdown';
 import {ApiService, IdeSessionStatus} from '../../core/services/api.service';
 import {DataService} from '../../core/services/data.service';
 import {UserService} from '../../core/services/user.service';
+import {WorkspaceFileDownloadService} from '../../core/services/workspace-file-download.service';
+import {WorkspaceFileLinkDirective} from '../../core/markdown/workspace-file-link.directive';
 import {Datasource, Job, ProjectMemberRole, PullRequestStatus, RepositoryForge} from '../../core/models/api.model';
 import {mayChangeJob, projectRoles} from '../../core/util/job-control';
 import {environment} from '../../core/environment';
@@ -172,6 +175,18 @@ export function selectDeliveryRepository(
 }
 
 /**
+ * The file a declared deliverable names in the job's repository, spelled as
+ * the server spells it (`normalize_deliverable`). Null for what is no file
+ * there: a knowledge note (`kb:`), a pull request (`pr:`), a web address, a
+ * folder, or a file of an attached clone (`repos/`).
+ */
+export function deliverableFilePath(deliverable: string): string | null {
+  const path = deliverable.trim().replace(/^(\.\/)+/, '').replace(/^\//, '').replace(/^repo\//, '');
+  if (/^[a-z]+:/i.test(path) || path.startsWith('repos/')) return null;
+  return path.split('/').some((part) => ['', '.', '..'].includes(part)) ? null : path;
+}
+
+/**
  * Job Review component for approving or continuing frozen jobs.
  *
  * Displayed as a panel in the cockpit layout. When a job in `pending_review`
@@ -190,6 +205,8 @@ export function selectDeliveryRepository(
     AppSpinnerComponent,
     AppCopyFieldComponent,
     JobDiffReviewComponent,
+    MarkdownComponent,
+    WorkspaceFileLinkDirective,
   ],
   template: `
     <div class="review-container">
@@ -263,7 +280,16 @@ export function selectDeliveryRepository(
           @if (frozenData()) {
             <div class="section">
               <div class="section-header">{{ 'jobReview.sections.summary' | transloco }}</div>
-              <div class="summary-text">{{ frozenData()!.summary || ('jobReview.summaryEmpty' | transloco) }}</div>
+              @if (frozenData()!.summary; as summary) {
+                <markdown
+                  class="summary-text"
+                  appWorkspaceFileLink
+                  (workspaceFileOpen)="downloadFile($event)"
+                  [data]="summary"
+                ></markdown>
+              } @else {
+                <div class="summary-text">{{ 'jobReview.summaryEmpty' | transloco }}</div>
+              }
             </div>
 
             <!-- Confidence -->
@@ -289,17 +315,33 @@ export function selectDeliveryRepository(
                 <div class="section-header">{{ 'jobReview.sections.deliverables' | transloco }}</div>
                 <ul class="deliverables-list">
                   @for (d of frozenData()!.deliverables!; track d) {
-                    <li class="deliverable-item">{{ d }}</li>
+                    <li class="deliverable-item">
+                      @if (filePath(d); as path) {
+                        <button
+                          type="button"
+                          class="workspace-file-link"
+                          [title]="'canvas.download' | transloco"
+                          (click)="downloadFile(path)"
+                        >{{ d }}</button>
+                      } @else {
+                        {{ d }}
+                      }
+                    </li>
                   }
                 </ul>
               </div>
             }
 
             <!-- Agent Notes -->
-            @if (frozenData()!.notes) {
+            @if (frozenData()!.notes; as notes) {
               <div class="section">
                 <div class="section-header">{{ 'jobReview.sections.agentNotes' | transloco }}</div>
-                <div class="notes-text">{{ frozenData()!.notes }}</div>
+                <markdown
+                  class="notes-text"
+                  appWorkspaceFileLink
+                  (workspaceFileOpen)="downloadFile($event)"
+                  [data]="notes"
+                ></markdown>
               </div>
             }
           } @else {
@@ -627,6 +669,7 @@ export function selectDeliveryRepository(
         display: flex;
         flex-direction: column;
         gap: 16px;
+        overflow-wrap: anywhere;
       }
 
       .section {
@@ -665,7 +708,6 @@ export function selectDeliveryRepository(
         font-size: 12px;
         color: var(--text-primary, var(--text-primary));
         line-height: 1.5;
-        white-space: pre-wrap;
       }
 
       .summary-text.muted {
@@ -711,13 +753,65 @@ export function selectDeliveryRepository(
         font-size: 11px;
       }
 
+      /* Keeps the bullet beside the first line of a path that wraps. */
+      .deliverable-item .workspace-file-link { vertical-align: top; }
+
       /* Notes */
       .notes-text {
         font-size: 12px;
         color: var(--text-secondary, var(--text-secondary));
         line-height: 1.4;
-        white-space: pre-wrap;
         font-style: italic;
+      }
+
+      /* The agent's Markdown (summary and notes); its elements are created
+         outside this template. A wide table or code block scrolls in itself. */
+      markdown ::ng-deep > :first-child { margin-top: 0; }
+      markdown ::ng-deep > :last-child { margin-bottom: 0; }
+      markdown ::ng-deep p { margin: 8px 0; }
+      markdown ::ng-deep :is(h1, h2, h3, h4, h5, h6) {
+        margin: 14px 0 6px;
+        font-size: 13px;
+        font-weight: 700;
+        line-height: 1.3;
+      }
+      markdown ::ng-deep h1 { font-size: 16px; }
+      markdown ::ng-deep h2 { font-size: 14px; }
+      markdown ::ng-deep :is(ul, ol) { margin: 6px 0; padding-left: 20px; }
+      markdown ::ng-deep a { color: var(--info); }
+      markdown ::ng-deep blockquote {
+        margin: 8px 0;
+        padding: 4px 12px;
+        border-left: 3px solid var(--accent-color);
+      }
+      markdown ::ng-deep code {
+        padding: 1px 4px;
+        border-radius: var(--radius-tag);
+        background: var(--surface-0);
+        font-family: 'JetBrains Mono', monospace;
+        font-size: 0.9em;
+      }
+      markdown ::ng-deep pre {
+        margin: 8px 0;
+        padding: 10px 12px;
+        overflow-x: auto;
+        border-radius: var(--radius-control);
+        background: var(--surface-0);
+      }
+      markdown ::ng-deep pre code { padding: 0; }
+      markdown ::ng-deep table {
+        display: block;
+        width: max-content;
+        max-width: 100%;
+        margin: 8px 0;
+        overflow-x: auto;
+        border-collapse: collapse;
+      }
+      markdown ::ng-deep :is(th, td) {
+        padding: 5px 10px;
+        border-bottom: 1px solid var(--border-color);
+        text-align: left;
+        overflow-wrap: break-word;
       }
 
       .delivery-section {
@@ -863,7 +957,9 @@ export class JobReviewComponent {
   private readonly transloco = inject(TranslocoService);
   private readonly router = inject(Router);
   private readonly destroyRef = inject(DestroyRef);
+  private readonly fileDownload = inject(WorkspaceFileDownloadService);
 
+  readonly filePath = deliverableFilePath;
   readonly currentJobId = this.data.currentJobId;
   readonly job = signal<Job | null>(null);
   /** The caller's role in each of their projects, for `canChange`. */
@@ -1043,6 +1139,12 @@ export class JobReviewComponent {
     this.api.ensureWorkspaceAccess(currentJob.id).subscribe(() => {
       window.open(url, '_blank');
     });
+  }
+
+  /** Save one of the job's files: a deliverable, or a file its text links to. */
+  downloadFile(path: string): void {
+    const jobId = this.job()?.id;
+    if (jobId) void this.fileDownload.downloadFromJob(jobId, deliverableFilePath(path) ?? path);
   }
 
   openExternal(url: string): void {
