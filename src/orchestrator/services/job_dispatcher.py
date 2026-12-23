@@ -1604,7 +1604,8 @@ async def _match_jobs(
         claimed_job_ids.add(job_id)
         if resume_lane_applies(
             job,
-            has_checkpoint=await dependencies.store.job_has_checkpoint(job_id),
+            has_checkpoint=job["status"] == "paused"
+            and await dependencies.store.job_has_checkpoint(job_id),
         ):
             success = await dependencies.job_delivery_operations().resume(job, agent)
         else:

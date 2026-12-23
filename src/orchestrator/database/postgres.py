@@ -9799,7 +9799,8 @@ class PostgresDB:
         "no checkpoint" verdict may flip the lane. sqlite-backed deployments
         keep checkpoints on the agent where this DB cannot see them, and a
         transient probe error must not turn a mid-flight job into a fresh
-        start — the agent-side brief hydration + tripwire cover those.
+        start — the agent-side brief hydration + tripwire cover those. A
+        missing table is no such error: it proves that no job here ever ran.
         """
         if os.getenv("CHECKPOINTER_BACKEND", "sqlite").strip().lower() != "postgres":
             return True
@@ -9813,6 +9814,12 @@ class PostgresDB:
                     )
                 )
         except Exception as e:
+            if getattr(e, "sqlstate", None) == "42P01" and not (
+                os.getenv("CHECKPOINT_DB_URL") or build_postgres_url("CHECKPOINT")
+            ):
+                # Agents create the table with their first job: no job on this
+                # database ran yet. A dedicated store is not visible from here.
+                return False
             logger.warning(
                 "job_has_checkpoint: probe failed for %s (%s: %s) — assuming a "
                 "checkpoint exists (resume lane)",

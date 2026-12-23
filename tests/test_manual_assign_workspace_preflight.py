@@ -347,6 +347,22 @@ class TestAssignLaneChoice:
         collaborators.dispatch.assert_awaited_once()
         collaborators.resume.assert_not_awaited()
 
+    @pytest.mark.asyncio
+    async def test_a_job_that_was_never_paused_is_not_probed(
+        self, collaborators, monkeypatch
+    ):
+        probe = AsyncMock(return_value=True)
+        db = main.app.state.resources.postgres_db
+        monkeypatch.setattr(db, "job_has_checkpoint", probe)
+        db.get_job.return_value = _job("created", workspace_status="ready")
+        db.get_agent.return_value = _agent()
+
+        result = await control_seams.assign_job_to_agent(MagicMock(), JOB_ID, AGENT_ID)
+
+        assert result["status"] == "assigned"
+        collaborators.dispatch.assert_awaited_once()
+        probe.assert_not_awaited()
+
 
 class TestPinnedDispatchDefenseInDepth:
     @pytest.mark.asyncio

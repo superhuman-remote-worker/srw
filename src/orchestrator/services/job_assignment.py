@@ -255,7 +255,9 @@ class JobAssignmentOperations:
                 )
 
             if resume_lane_applies(
-                job, has_checkpoint=await store.job_has_checkpoint(job_id)
+                job,
+                has_checkpoint=job["status"] == "paused"
+                and await store.job_has_checkpoint(job_id),
             ):
                 success = await dependencies.resume_job_on_agent(job, agent)
             else:
