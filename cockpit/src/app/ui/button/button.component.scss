@@ -46,8 +46,15 @@
     box-shadow 0.15s ease,
     opacity 0.15s ease;
 
-  // Focus ring (driven by CDK FocusMonitor on the host)
+  // Focus ring: a line one can see on any surface. `:focus-visible` rather
+  // than the CDK class, so a button that is given the focus after a key press
+  // (the way on after a decision) shows it too; mouse clicks stay clean.
   &:focus { outline: none; }
+
+  &:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 2px;
+  }
 
   // Disabled
   &:disabled {
@@ -159,13 +166,6 @@
       }
     }
   }
-}
-
-// CDK FocusMonitor adds .cdk-keyboard-focused on the host when focused via
-// keyboard. Show the focus ring only then; mouse clicks stay clean.
-:host.cdk-keyboard-focused .app-button__btn {
-  outline: none;
-  box-shadow: 0 0 0 3px var(--ring);
 }
 
 // --- Loading state ---

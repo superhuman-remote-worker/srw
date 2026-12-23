@@ -63,6 +63,15 @@ describe('I18nService', () => {
     vi.clearAllMocks();
   });
 
+  it('tells the browser, and with it a screen reader, which language the page is in', () => {
+    const mocks = buildMocks();
+    configure(mocks);
+    TestBed.inject(I18nService).setLanguage('de-DE');
+    expect(document.documentElement.lang).toBe('de-DE');
+    TestBed.inject(I18nService).setLanguage('en');
+    expect(document.documentElement.lang).toBe('en');
+  });
+
   describe('applyInitialLanguage', () => {
     it('resolves de-DE from browser language', () => {
       setNavigatorLanguages(['de-DE', 'de', 'en']);
