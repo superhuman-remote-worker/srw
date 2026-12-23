@@ -3554,12 +3554,16 @@ class TestKbWriteVerdictGate:
         kg = MagicMock()
         kg.create_note.return_value = "new-slug"
         kg.update_note.return_value = True
-        kg.read_note.return_value = {
-            "type": "decision",
-            "title": "Old",
-            "content": "old",
-            "status": "superseded",
-        }
+        kg.read_note.side_effect = lambda _pid, nid: (
+            {
+                "type": "decision",
+                "title": "Old",
+                "content": "old",
+                "status": "superseded",
+            }
+            if nid == "stale-note"
+            else None
+        )
         ks = _GateStore(neighbours=[_kb_neighbour("stale-note", "different old text")])
         tools, _ = _gated_tools(
             kg,
@@ -3595,6 +3599,49 @@ class TestKbWriteVerdictGate:
         fields = _canonical_note_fields(calls)
         assert fields["status"] == "superseded"
         assert fields["superseded_by"] == winner
+
+    @staticmethod
+    def _over_a_taken_title(verdict):
+        """The curator writes "New Note" while `new-note` holds other text."""
+        ks = _GateStore(neighbours=[_kb_neighbour("new-note", "different old text")])
+        ks.get_note_by_slug = AsyncMock(
+            side_effect=lambda _kb, nid: (
+                _existing_note(note_id=nid, title="New Note", content="old text")
+                if nid == "new-note"
+                else None
+            )
+        )
+        tools, _ = _gated_tools(None, ks, verdict)
+        patcher, calls = _capture_materialize()
+        with patcher:
+            result = _invoke(
+                _get_tool(tools, "kb_write"),
+                {"title": "New Note", "type": "decision", "content": "fresh"},
+            )
+        return result, calls
+
+    def test_an_update_verdict_edits_the_note_that_holds_the_title(self):
+        result, calls = self._over_a_taken_title(
+            KnowledgeVerdict(action="UPDATE", target_indices=[1], reason="fix")
+        )
+        assert result.startswith("Updated **"), result
+        assert [c["slug"] for c in calls] == ["new-note"]
+
+    def test_a_supersede_verdict_may_replace_the_note_that_holds_the_title(self):
+        result, calls = self._over_a_taken_title(
+            KnowledgeVerdict(action="SUPERSEDE", target_indices=[1], reason="new")
+        )
+        assert result.startswith("Created knowledge note:"), result
+        assert calls[0]["slug"].startswith("new-note-")
+        assert calls[-1]["slug"] == "new-note"
+        assert "status: superseded" in calls[-1]["content"]
+
+    def test_an_add_verdict_does_not_add_a_twin(self):
+        result, calls = self._over_a_taken_title(
+            KnowledgeVerdict(action="ADD", reason="new")
+        )
+        assert calls == []
+        assert "'project:new-note'" in result and "kb_update" in result
 
     def test_no_service_writes_ungated(self):
         # Sanity: the default (no verdict service) path is unchanged.
@@ -3652,12 +3699,16 @@ class TestKbWriteErrorPathsDoNotOverclaim:
         kg = MagicMock()
         kg.create_note.return_value = "new-slug"
         kg.update_note.side_effect = RuntimeError("retire failed")
-        kg.read_note.return_value = {
-            "type": "decision",
-            "title": "Old",
-            "content": "old",
-            "status": "active",
-        }
+        kg.read_note.side_effect = lambda _pid, nid: (
+            {
+                "type": "decision",
+                "title": "Old",
+                "content": "old",
+                "status": "active",
+            }
+            if nid == "stale-note"
+            else None
+        )
         ks = _GateStore(neighbours=[_kb_neighbour("stale-note", "different old text")])
         tools, _ = _gated_tools(
             kg,
@@ -3739,7 +3790,8 @@ class TestKbWriteSlugDedup:
             or "no change" in result.lower()
         )
 
-    def test_different_content_same_title_still_creates(self):
+    def test_different_content_same_title_writes_nothing(self):
+        """A note only the graph knows yet (its index is still deferred)."""
         tools, ctx = _make_tools()
         kg = ctx.knowledge_graph
         kg.read_note.return_value = {
@@ -3747,14 +3799,16 @@ class TestKbWriteSlugDedup:
             "type": "decision",
             "title": "Test",
         }
-        kg.create_note.return_value = "test-abc123"
-        ctx.knowledge_store.upsert_note = AsyncMock(return_value=uuid.uuid4())
-        with patch("agent.tools.knowledge.knowledge_tools.asyncio"):
-            _invoke(
+        patcher, calls = _capture_materialize()
+        with patcher, patch("agent.tools.knowledge.knowledge_tools.asyncio"):
+            result = _invoke(
                 _get_tool(tools, "kb_write"),
                 {"title": "Test", "type": "decision", "content": "NEW body"},
             )
-        kg.create_note.assert_called_once()
+        assert calls == []
+        kg.create_note.assert_not_called()
+        assert "'project:test'" in result
+        assert "kb_update" in result
 
     def test_no_collision_creates_normally(self):
         tools, ctx = _make_tools()
@@ -4187,23 +4241,80 @@ class TestKbWriteWithoutNeo4j:
         assert "identical content" in result
         assert calls == []
 
-    def test_no_kg_collision_appends_content_hash(self):
-        import hashlib
-
+    @staticmethod
+    def _write_over(existing, *, twin=None, content="fresh body"):
+        """``kb_write("New Title")`` against a KB where the title is taken."""
         ctx = _make_context_no_kg()
-        # Base slug taken by DIFFERENT content -> deterministic hash-suffixed fork.
-        ctx.knowledge_store.get_note_by_slug.return_value = _existing_note(
-            note_id="new-title", content="other body"
-        )
+        ctx.knowledge_store.get_note_by_slug.return_value = existing
+        ctx.knowledge_store.find_note_in_force_by_title.return_value = twin
         tools, _ = _make_tools(ctx)
         patcher, calls = _capture_materialize()
         with patcher:
-            _invoke(
+            result = _invoke(
                 _get_tool(tools, "kb_write"),
-                {"title": "New Title", "type": "decision", "content": "fresh body"},
+                {"title": "New Title", "type": "decision", "content": content},
             )
+        return result, calls
+
+    @pytest.mark.parametrize("status", ["active", "resolved"])
+    def test_a_taken_title_with_other_content_writes_nothing(self, status):
+        """One title names one note: the author is told which one, and how to
+        go on. A twin under a suffixed id would compete with it in search."""
+        result, calls = self._write_over(
+            _existing_note(
+                note_id="new-title",
+                title="New Title",
+                content="other body",
+                status=status,
+            )
+        )
+        assert calls == []
+        assert result.startswith("Error: nothing was written.")
+        assert f"'project:new-title' (decision, {status})" in result
+        assert 'kb_update(note="project:new-title"' in result
+        assert "another title" in result
+
+    @pytest.mark.parametrize("status", ["archived", "superseded"])
+    def test_a_retired_note_does_not_block_its_title(self, status):
+        import hashlib
+
+        result, calls = self._write_over(
+            _existing_note(note_id="new-title", content="other body", status=status)
+        )
         digest = hashlib.sha256(b"fresh body").hexdigest()[:6]
         assert [c["slug"] for c in calls] == [f"new-title-{digest}"]
+        assert f"Created knowledge note: **project:new-title-{digest}**" in result
+
+    def test_the_note_that_followed_a_retired_one_holds_the_title(self):
+        """Archived `new-title`, then `new-title-abc123` written under the same
+        title: a third write must not add a second active note."""
+        retired = _existing_note(
+            note_id="new-title", content="first body", status="archived"
+        )
+        twin = _existing_note(note_id="new-title-abc123", content="second body")
+        result, calls = self._write_over(retired, twin=twin)
+        assert calls == []
+        assert "'project:new-title-abc123'" in result
+        assert "kb_update" in result
+
+        result, calls = self._write_over(retired, twin=twin, content="second body")
+        assert calls == []
+        assert "new-title-abc123' already exists with identical content" in result
+
+    def test_identical_to_a_retired_note_says_that_it_is_retired(self):
+        result, calls = self._write_over(
+            _existing_note(note_id="new-title", content="fresh body", status="archived")
+        )
+        assert calls == []
+        assert "identical content" in result
+        assert "archived" in result
+        assert 'status="active"' in result
+
+    def test_the_description_states_the_rule(self):
+        tools, _ = _make_tools(_make_context_no_kg())
+        description = _get_tool(tools, "kb_write").description
+        assert "One title names one note" in description
+        assert "kb_update" in description
 
     def test_no_kg_invalid_type_errors(self):
         # Parity with kg.create_note: an invalid note_type is a clean up-front
@@ -4854,14 +4965,13 @@ class TestKbWriteRewriteIsNotATwinWithoutNeo4j:
         assert "identical content" in result
         assert calls == []
 
-    def test_different_content_under_the_same_title_still_forks(self):
-        # Unchanged by design: a same-title write with NEW content is not
-        # treated as an edit of the existing note.
+    def test_different_content_under_the_same_title_is_refused(self):
+        # Not an edit of the existing note, and not a second note either.
         existing = _stored_row(
             {"id": "auth", "type": "decision", "title": "Auth", "content": "Old."}
         )
         result, calls = self._write(
             existing, {"title": "Auth", "type": "decision", "content": "New."}
         )
-        assert result.startswith("Created knowledge note:")
-        assert calls[0]["slug"].startswith("auth-")
+        assert result.startswith("Error: nothing was written.")
+        assert calls == []

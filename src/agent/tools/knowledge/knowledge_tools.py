@@ -1199,6 +1199,28 @@ _MATERIALIZE_TIMEOUT_SECONDS = 30.0
 _MATERIALIZE_LOG = "kb-materialize:"
 
 
+#: A note with one of these statuses is history: no search shows it.
+_RETIRED_STATUSES = frozenset({"archived", "superseded"})
+
+
+def _is_retired(note: Dict[str, Any]) -> bool:
+    return str(note.get("status") or "").lower() in _RETIRED_STATUSES
+
+
+def _title_taken(handle: str, existing: Dict[str, Any], *, fallback_title: str) -> str:
+    """``kb_write``'s answer when its title already names another note."""
+    details = ", ".join(
+        str(part) for part in (existing.get("type"), existing.get("status")) if part
+    )
+    details = f" ({details})" if details else ""
+    return (
+        f"Error: nothing was written. The note '{handle}'{details} already has "
+        f'this title ("{existing.get("title") or fallback_title}") and other '
+        f'content. To change it, use kb_update(note="{handle}", append=... or '
+        f"content=...). For a separate note, choose another title."
+    )
+
+
 def _post_vault_file(
     project_id: str,
     slug: str,
@@ -2423,8 +2445,14 @@ def create_kb_tools(
         is rebuilding, reports ``indexed=deferred:<reason>`` and becomes
         searchable on the next sweep.
 
+        One title names one note. If a note with this title already exists and
+        its content differs, nothing is written and the answer names that note:
+        change it with kb_update, or give a separate note a title of its own.
+        An archived or superseded note does not block its title.
+
         Args:
-            title: Note title (generates the slug ID, e.g. "chose-jwt-over-oauth")
+            title: Note title (generates the slug ID, e.g. "chose-jwt-over-oauth").
+                Must differ from the titles of the notes that already exist
             type: Note type — one of: goal, plan, decision, learning, code,
                 source, question, state, retrospective, datasource, feature,
                 issue, idea, charter, report. 'charter' is the project's
@@ -2481,8 +2509,8 @@ def create_kb_tools(
                 return denied
             # One ACTIVE charter per project (centurion.md §5) — enforced here,
             # not by a DB constraint, so a duplicate charter file can never
-            # wedge the reindexer. A same-title rewrite would otherwise fork a
-            # content-hashed twin slug below, silently splitting the charter.
+            # wedge the reindexer. The title check below would not catch a
+            # second charter under another title.
             try:
                 _existing_charter = _run_async(
                     ks.get_charter_note(uuid.UUID(project_id))
@@ -2504,43 +2532,50 @@ def create_kb_tools(
 
         # Exact-duplicate short-circuit (Step 1 hardening, docs §11.1): a
         # same-slug write with identical content is a pure no-op for every
-        # writer — skip the gate and the create. This kills the run-8 twin-file
-        # duplication for bare loop agents the verdict gate never reaches.
-        # `read_note` returns the note dict (or None); a non-dict means no match.
+        # writer — skip the gate and the create.
         #
         # "Identical" is compared on the authored body. Without Neo4j the
         # existing note comes from the row, whose content is the whole file
         # body — the `# Title` line and links block the renderer added
-        # included — so a raw compare never matched there, and every rewrite
-        # of the same note forked a hash-suffixed twin.
+        # included — so a raw compare never matched there.
+        #
+        # The index is asked first: it follows the files, so it knows the
+        # notes a human wrote through git and the status a server-side lane
+        # set. The graph knows neither, but it has a note whose first index
+        # was deferred.
         candidate_slug = slugify(title)
         existing = None
-        if kg is not None:
+        try:
+            existing = _run_async(
+                ks.get_note_by_slug(uuid.UUID(project_id), candidate_slug)
+            )
+        except Exception as exc:
+            if kg is None:
+                raise
+            # The graph can still answer, and the create below cannot
+            # overwrite (the endpoint refuses mode="create" on an existing
+            # note).
+            logger.warning(
+                "kb_write: index lookup of %r failed (%s) — relying on the "
+                "graph and the endpoint's create check",
+                candidate_slug,
+                exc,
+            )
+        if not isinstance(existing, dict) and kg is not None:
             existing = kg.read_note(project_id, candidate_slug)
-        if not isinstance(existing, dict):
-            # Graph-less tier, or a note Neo4j never saw: every hand-written
-            # note reaches the vault by git, and the reindexer never writes
-            # the graph. Treating a graph miss as "no such note" made this
-            # create overwrite the human's file (G15).
-            try:
-                existing = _run_async(
-                    ks.get_note_by_slug(uuid.UUID(project_id), candidate_slug)
-                )
-            except Exception as exc:
-                if kg is None:
-                    raise
-                # The graph answered; the create below still cannot overwrite
-                # (the endpoint refuses mode="create" on an existing note).
-                logger.warning(
-                    "kb_write: index lookup of %r failed (%s) — relying on the "
-                    "endpoint's create check",
-                    candidate_slug,
-                    exc,
-                )
-                existing = None
+        existing_slug = candidate_slug
+        if isinstance(existing, dict) and _is_retired(existing):
+            # The title's own id belongs to a retired note, so an earlier
+            # rewrite of this title lives under a suffixed id. That one is the
+            # note this title names now.
+            twin = _run_async(
+                ks.find_note_in_force_by_title(uuid.UUID(project_id), candidate_slug)
+            )
+            if isinstance(twin, dict):
+                existing, existing_slug = twin, str(twin["id"])
         prior_content = existing.get("content") if isinstance(existing, dict) else ""
         if adds_redaction_marker(prior_content, content):
-            return redaction_marker_refusal(f"note '{candidate_slug}'", "kb_write")
+            return redaction_marker_refusal(f"note '{existing_slug}'", "kb_write")
         same_body_titles = (
             title,
             existing.get("title") if isinstance(existing, dict) else None,
@@ -2548,6 +2583,16 @@ def create_kb_tools(
         if isinstance(existing, dict) and _authored_body(
             content, same_body_titles
         ) == _authored_body(existing.get("content"), same_body_titles):
+            if _is_retired(existing):
+                # Nothing to write, but "already exists" alone would hide that
+                # no search shows this note.
+                return (
+                    f"Note '{_qualified(target, existing_slug)}' already exists "
+                    f"with identical content, but it is {existing['status']} — "
+                    f"no change written. If it holds again, bring it back with "
+                    f'kb_update(note="{_qualified(target, existing_slug)}", '
+                    f'status="active").'
+                )
             # "Nothing to write" is not "nothing to do". A note whose first
             # write deferred its index (oversized, KB lock held, embedding
             # provider down) sits here canonical-but-unsearchable, and
@@ -2560,9 +2605,7 @@ def create_kb_tools(
             # truth or run the repair.
             try:
                 already_indexed = bool(
-                    _run_async(
-                        ks.note_is_indexed(uuid.UUID(project_id), candidate_slug)
-                    )
+                    _run_async(ks.note_is_indexed(uuid.UUID(project_id), existing_slug))
                 )
             except Exception as e:
                 # A probe must never turn a no-op into a write. Assume healthy
@@ -2570,13 +2613,13 @@ def create_kb_tools(
                 logger.warning(
                     "kb_write: index-state probe failed for %r (%s) — assuming "
                     "indexed and short-circuiting as before",
-                    candidate_slug,
+                    existing_slug,
                     e,
                 )
                 already_indexed = True
             if already_indexed:
                 return (
-                    f"Note '{_qualified(target, candidate_slug)}' already exists "
+                    f"Note '{_qualified(target, existing_slug)}' already exists "
                     f"with identical content — no change written. "
                     f"{_index_state_suffix({'indexed': True})}"
                 )
@@ -2590,7 +2633,7 @@ def create_kb_tools(
             # scope, and under a non-default `kb=` it would read and overwrite
             # a same-slug note in the wrong knowledge base and report success.
             return _update_existing(
-                candidate_slug, content=content, project_id=project_id
+                existing_slug, content=content, project_id=project_id
             )
 
         # Ingestion verdict gate (slice 2 PR2) — only when the curator wired a
@@ -2638,6 +2681,19 @@ def create_kb_tools(
                     f"knowledge verdict gate failed (non-fatal, writing ungated): {e}"
                 )
 
+        # One title, one note in force. A second one under a suffixed id would
+        # compete with the first in every search and nothing would link them,
+        # so the author decides: change that note, or use another title. Only a
+        # SUPERSEDE verdict that retires the note itself goes on.
+        if (
+            isinstance(existing, dict)
+            and not _is_retired(existing)
+            and existing_slug not in {t.note_id for t in supersede_targets}
+        ):
+            return _title_taken(
+                _qualified(target, existing_slug), existing, fallback_title=title
+            )
+
         try:
             if type not in NOTE_TYPES:
                 raise ValueError(
@@ -2651,6 +2707,7 @@ def create_kb_tools(
             if not candidate_slug:
                 slug = f"note-{_content_hash(content)[:8]}"
             elif isinstance(existing, dict):
+                # Retired, or about to be: its file keeps the plain id.
                 slug = f"{candidate_slug}-{_content_hash(content)[:6]}"
             else:
                 slug = candidate_slug

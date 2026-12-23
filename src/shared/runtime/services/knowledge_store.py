@@ -50,6 +50,7 @@ from shared.runtime.core.context_entries import (
     UPDATED_ITEM_MARKER,
     knowledge_item_key,
 )
+from shared.runtime.services.knowledge_graph import slugify
 from shared.runtime.services.knowledge_related import RelatedNotes, walk_related
 
 logger = logging.getLogger(__name__)
@@ -2122,6 +2123,35 @@ class KnowledgeStore:
             # The note that replaced this one, carried the same way.
             "superseded_by": r.get("superseded_by"),
         }
+
+    async def find_note_in_force_by_title(
+        self, kb_id: uuid.UUID, title_slug: str
+    ) -> Optional[Dict[str, Any]]:
+        """The note under a suffixed id that carries this title today, if any.
+
+        A title whose plain id belongs to an archived or superseded note is
+        written as ``<slug>-<six hex digits>``. Without this lookup a third
+        write of the title would see only the retired note and add another
+        active twin. The title is compared too: ``foo-facade`` can be a note of
+        its own. Same shape as :meth:`get_note_by_slug`.
+        """
+        rows = await self.db.fetch(
+            """
+            SELECT note_id, title
+            FROM knowledge_index
+            WHERE kb_id = $1
+              AND path IS NOT NULL
+              AND status NOT IN ('archived', 'superseded')
+              AND note_id ~ ('^' || $2::text || '-[0-9a-f]{6}$')
+            ORDER BY modified_at DESC NULLS LAST, note_id
+            """,
+            kb_id,
+            title_slug,
+        )
+        for row in rows:
+            if slugify(row["title"] or "") == title_slug:
+                return await self.get_note_by_slug(kb_id, row["note_id"])
+        return None
 
     async def note_is_indexed(self, kb_id: uuid.UUID, note_id: str) -> bool:
         """Whether this note's chunks are durable — i.e. it is searchable.

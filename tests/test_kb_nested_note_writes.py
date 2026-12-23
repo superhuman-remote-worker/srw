@@ -354,7 +354,7 @@ class TestAgentUpdatesANestedNote:
 @pytest.mark.usefixtures("orchestrator_seams")
 class TestGraphTierCreateNeverOverwrites:
     def test_kb_write_of_a_hand_written_title_does_not_clobber_it(self):
-        """The graph misses the note; the index has it -> fork, not overwrite."""
+        """The graph misses the note; the index has it -> refused by name."""
         out, forge, _ = _run_tool(
             "kb_write",
             {"title": "Foo", "type": "learning", "content": "Brand new text."},
@@ -364,9 +364,9 @@ class TestGraphTierCreateNeverOverwrites:
             kg=True,
         )
 
-        assert forge.files[FLAT] == NESTED_TEXT, out  # the human's note is intact
-        assert [c[0] for c in forge.commits] == ["create"]
-        assert forge.commits[0][1].startswith("knowledge/foo-")
+        assert forge.files == {FLAT: NESTED_TEXT}, out  # the human's note is intact
+        assert forge.commits == []
+        assert "'project:foo'" in out and "kb_update" in out
 
     def test_create_is_refused_when_the_index_has_not_seen_the_note(self):
         """Backstop: graph and index both miss (fresh push), the endpoint refuses."""
