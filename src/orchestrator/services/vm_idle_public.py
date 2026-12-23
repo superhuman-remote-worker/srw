@@ -31,7 +31,12 @@ _SAFE_REASONS = {
     "effect_unavailable",
     "phase_approval_source_changed",
     "active_workspace_access",
+    "start_timed_out",
+    "workspace_start_failed",
+    "restore_failed",
 }
+# Asleep, but not by the ordinary way: the last wake was given up.
+_FAILED_WAKE = {"workspace_start_failed", "restore_failed"}
 
 
 def _object(value: Any) -> dict[str, Any]:
@@ -87,9 +92,14 @@ def project_vm_idle_state(
         and episode
         and str(row.get("idle_episode_id")) == episode.episode_id
     ):
+        reason = row.get("idle_reason")
+        if phase == "suspended" and reason in _FAILED_WAKE:
+            phase = "wake_held"
         result: dict[str, Any] = {"state": phase}
+        if phase == "waking" and reason in _SAFE_REASONS:
+            # A wait that ends by itself, for example for a free machine.
+            result["reason_code"] = reason
         if phase in {"release_held", "wake_held"}:
-            reason = row.get("idle_reason")
             result["reason_code"] = (
                 reason if reason in _SAFE_REASONS else "workspace_attention"
             )

@@ -33,6 +33,10 @@ async def handle_provisioning_wait(
     if decision in {VM_WAIT, VM_ATTENTION}:
         return True
     if decision == VM_RECYCLE:
+        if vm.get("idle_wake_operation_id"):
+            # The VM of an open wake. The wake has its own deadline, counts its
+            # starts and puts the Job back to sleep (vm_idle_lifecycle).
+            return True
         await recycle_provisioning_vm(
             job_id,
             vm,

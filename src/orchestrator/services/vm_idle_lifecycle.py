@@ -8,16 +8,24 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from functools import partial
 import json
 import logging
 import os
+import time
 import httpx
-from typing import Any, Mapping
+from typing import Any, Literal, Mapping
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException
 from shared.pinned_job_delivery import stamp_pinned_resume_input_ids
 from shared.pinned_session_identity import PinnedJobRecipient
+from orchestrator.services.container_idle_settings import (
+    container_restore_max_attempts,
+    container_restore_start_deadline_seconds,
+)
 from orchestrator.services.job_workspace_wake import (
     QUEUED_BEHIND_THE_WAKE_FEEDBACK_REASON,
 )
@@ -27,6 +35,7 @@ from orchestrator.services.vm_provisioner import (
     VMTeardownIdentity,
     vm_persistent_rootdisk_enabled,
 )
+from orchestrator.services.vm_provisioning_cleanup import recycle_provisioning_vm
 from orchestrator.services.vm_remote_operation import (
     VMRemoteOperationUnavailable,
     _identity_from_row,
@@ -48,6 +57,93 @@ from shared.workspace_idle_policy import (
 from shared.vm_resource_admission import ResourceAdmissionError
 
 logger = logging.getLogger(__name__)
+
+# Why a wake has no ready VM. The last three are shown to the owner.
+VM_START_PENDING = "vm_start_pending"
+NO_FREE_MACHINE = "resource_reservation_unavailable"
+START_TIMED_OUT = "start_timed_out"
+START_FAILED = "workspace_start_failed"
+RESTORE_FAILED = "restore_failed"
+# Nobody should wait in front of a wake that is held for one of these.
+_GIVEN_UP = [START_TIMED_OUT, START_FAILED, RESTORE_FAILED]
+_CREATION_WAITS_FOR_A_MACHINE = {
+    "capacity_wait",
+    "controller_count_wait",
+    "resource_unavailable",
+    "resource_wait",
+}
+# No VM can come from a creation in one of these states any more.
+_WITHDRAWN = {None, "settled"}
+_TERMINAL_JOB = {"completed", "failed", "cancelled"}
+# The pause between two looks at a VM that nobody may give back.
+_FIRST_PAUSE_SECONDS = 60
+_LONGEST_PAUSE_SECONDS = 900
+
+
+@dataclass(frozen=True, slots=True)
+class WakeProgress:
+    """How far the VM of an open wake is, in the database's time.
+
+    ``reason`` is why it is not ready; ``no_vm`` without one means that the VM
+    has not been asked for.
+    """
+
+    state: Literal[
+        "no_vm", "waiting_for_machine", "blocked", "starting", "overdue", "ready"
+    ]
+    reason: str | None = None
+    vm_made_at: datetime | None = None
+
+
+# Owner and reason of every refusal this process has logged. A refusal before
+# the admission has no row that could remember it.
+_logged_refusals: set[tuple[str, str, str]] = set()
+
+
+def _refused(owner_kind: str, owner_id: Any, reason: str) -> None:
+    """Say once per process why this owner's VM is not put to sleep."""
+    key = (owner_kind, str(owner_id), reason)
+    if key in _logged_refusals:
+        return
+    if len(_logged_refusals) >= 10_000:
+        _logged_refusals.clear()
+    _logged_refusals.add(key)
+    logger.log(
+        # This one does not go away by waiting.
+        logging.WARNING
+        if reason == "retained_network_profile_unproven"
+        else logging.INFO,
+        "VM idle release held for %s %s: %s",
+        *key,
+    )
+
+
+def _log_held(
+    phase: str, owner_kind: str, owner_id: Any, reason: str, *, stored: str | None
+) -> None:
+    """One WARNING per reason, also after a restart: the row remembers it."""
+    logger.log(
+        logging.DEBUG if reason == stored else logging.WARNING,
+        "VM idle release held for %s %s: %s"
+        if phase in {"releasing", "release_held"}
+        else "VM wake held for %s %s: %s",
+        owner_kind,
+        owner_id,
+        reason,
+    )
+
+
+def _next_pause(operation: Mapping[str, Any]) -> int:
+    """Twice the pause before the last look at this VM."""
+    last, since = operation["retry_after"], operation["last_progress_at"]
+    if (
+        operation["reason"] not in {VM_START_PENDING, START_TIMED_OUT}
+        or last is None
+        or since is None
+    ):
+        return _FIRST_PAUSE_SECONDS
+    doubled = 2 * round((last - since).total_seconds())
+    return min(max(doubled, _FIRST_PAUSE_SECONDS), _LONGEST_PAUSE_SECONDS)
 
 
 def _object(value: Any) -> dict[str, Any]:
@@ -262,6 +358,7 @@ class VMIdleLifecycleStore:
         )
         from shared.workspace_contract import vm_mode_from_env
 
+        refused = partial(_refused, "thread", thread_id)
         owner_id, source_id = _uuid(thread_id), _uuid(episode_id)
         expected = {
             key: _uuid(identity.get(key)) if isinstance(identity, Mapping) else None
@@ -274,15 +371,17 @@ class VMIdleLifecycleStore:
             or revision < 1
             or None in expected.values()
         ):
-            return None
+            return refused("runtime_identity_incomplete")
         try:
             async with self.db.acquire() as conn, conn.transaction():
                 thread = await conn.fetchrow(
                     "SELECT * FROM threads WHERE id=$1 FOR UPDATE",
                     owner_id,
                 )
-                if thread is None or thread["execution_lane"] != "pinned":
-                    return None
+                if thread is None:
+                    return refused("owner_missing")
+                if thread["execution_lane"] != "pinned":
+                    return refused("unsupported_lane")
                 open_operation = await conn.fetchrow(
                     "SELECT * FROM vm_idle_operations WHERE owner_kind='thread' "
                     "AND owner_id=$1 AND closed_at IS NULL FOR UPDATE",
@@ -306,22 +405,26 @@ class VMIdleLifecycleStore:
                                 )
                             )
                         )
-                        else None
+                        else refused("other_idle_operation_open")
                     )
                 if (
-                    not turn_quiescent
-                    or thread["status"] != "awaiting_user"
-                    or thread["agent_id"] is None
-                    or thread["runtime_attach_token"] is None
-                    or thread["runtime_retirement_token"] is not None
-                    or thread["workspace_idle_revision"] != revision
-                    or os.getenv("WORKSPACE_IDLE_RELEASE_ENABLED", "").lower()
+                    os.getenv("WORKSPACE_IDLE_RELEASE_ENABLED", "").lower()
                     not in {"1", "true", "yes", "on"}
                     or not vm_remote_operation_protocol_enabled()
                     or not vm_persistent_rootdisk_enabled()
                     or vm_mode_from_env() != "same-cluster"
                 ):
-                    return None
+                    return refused("idle_release_disabled")
+                if not turn_quiescent:
+                    return refused("turn_in_flight")
+                if (
+                    thread["status"] != "awaiting_user"
+                    or thread["agent_id"] is None
+                    or thread["runtime_attach_token"] is None
+                    or thread["runtime_retirement_token"] is not None
+                    or thread["workspace_idle_revision"] != revision
+                ):
+                    return refused("owner_changed")
                 episode = read_episode(
                     _episode_document(thread["workspace_idle_episode"]),
                     revision=revision,
@@ -347,7 +450,9 @@ class VMIdleLifecycleStore:
                     supported=True,
                 )
                 if decision.state != "eligible":
-                    return None
+                    if decision.state == "warm":  # Not due yet.
+                        return None
+                    return refused(decision.reason)
                 metadata = _object(thread["metadata"])
                 vm = _object(metadata.get("vm"))
                 try:
@@ -358,7 +463,7 @@ class VMIdleLifecycleStore:
                         operation_kind="idle_policy",
                     )
                 except VMRemoteOperationUnavailable:
-                    return None
+                    return refused("identity_unverified")
                 if (
                     attested.workspace_generation != str(expected["generation"])
                     or attested.vm_uid != str(expected["vm_uid"])
@@ -366,10 +471,14 @@ class VMIdleLifecycleStore:
                     or _uuid(vm.get("vmi_uid")) != expected["vmi_uid"]
                     or _uuid(vm.get("rootdisk_pvc_uid")) != expected["pvc_uid"]
                     or _uuid(vm.get("vm_uid")) != expected["vm_uid"]
-                    or _object(metadata.get("ide_session")).get("status")
-                    in {"active", "idle", "restoring"}
                 ):
-                    return None
+                    return refused("capture_identity_changed")
+                if _object(metadata.get("ide_session")).get("status") in {
+                    "active",
+                    "idle",
+                    "restoring",
+                }:
+                    return refused("active_workspace_access")
                 agent = await conn.fetchrow(
                     "SELECT id,thread_id,pod_uid,hostname,status,metadata "
                     "FROM agents WHERE id=$1 FOR SHARE",
@@ -383,29 +492,35 @@ class VMIdleLifecycleStore:
                     or agent["hostname"] != pod.get("pod_name")
                     or agent["status"] not in {"session", "working", "ready"}
                 ):
-                    return None
+                    return refused("session_agent_changed")
                 held = await conn.fetchval(
-                    "SELECT EXISTS(SELECT 1 FROM thread_input_deliveries "
+                    "SELECT CASE WHEN EXISTS(SELECT 1 FROM thread_input_deliveries "
                     "WHERE thread_id=$1 AND state NOT IN ('settled','cancelled')) "
-                    "OR EXISTS(SELECT 1 FROM thread_control_requests "
-                    "WHERE thread_id=$1 AND outcome IS NULL) "
-                    "OR EXISTS(SELECT 1 FROM thread_permission_requests "
+                    "THEN 'input_pending' "
+                    "WHEN EXISTS(SELECT 1 FROM thread_control_requests "
+                    "WHERE thread_id=$1 AND outcome IS NULL) THEN 'control_pending' "
+                    "WHEN EXISTS(SELECT 1 FROM thread_permission_requests "
                     "WHERE thread_id=$1 AND status='pending') "
-                    "OR EXISTS(SELECT 1 FROM threads WHERE parent_thread_id=$1 "
-                    "AND status NOT IN ('ended','deleted')) "
-                    "OR EXISTS(SELECT 1 FROM vm_idle_access_leases "
+                    "THEN 'permission_pending' "
+                    "WHEN EXISTS(SELECT 1 FROM threads WHERE parent_thread_id=$1 "
+                    "AND status NOT IN ('ended','deleted')) THEN 'child_active' "
+                    "WHEN EXISTS(SELECT 1 FROM vm_idle_access_leases "
                     "WHERE owner_kind='thread' AND owner_id=$1 AND closed_at IS NULL "
                     "AND expires_at>clock_timestamp()) "
-                    "OR EXISTS(SELECT 1 FROM vm_remote_operation_leases "
+                    "THEN 'active_workspace_access' "
+                    "WHEN EXISTS(SELECT 1 FROM vm_remote_operation_leases "
                     "WHERE owner_kind='thread' AND owner_id=$1 AND settled_at IS NULL) "
-                    "OR EXISTS(SELECT 1 FROM vm_workspace_recoveries "
+                    "THEN 'remote_operation_active' "
+                    "WHEN EXISTS(SELECT 1 FROM vm_workspace_recoveries "
                     "WHERE owner_kind='thread' AND owner_id=$1 AND resolved_at IS NULL) "
-                    "OR EXISTS(SELECT 1 FROM vm_workspace_cleanup_admissions "
-                    "WHERE owner_kind='thread' AND owner_id=$1 AND completed_at IS NULL)",
+                    "THEN 'recovery_hold' "
+                    "WHEN EXISTS(SELECT 1 FROM vm_workspace_cleanup_admissions "
+                    "WHERE owner_kind='thread' AND owner_id=$1 AND completed_at IS NULL) "
+                    "THEN 'cleanup_hold' END",
                     owner_id,
                 )
                 if held:
-                    return None
+                    return refused(held)
                 selected_resource = configured_enforcement_policy()
                 retry = await conn.fetchrow(
                     "SELECT * FROM vm_creation_retries WHERE owner_kind='thread' "
@@ -415,7 +530,7 @@ class VMIdleLifecycleStore:
                 )
                 if retry is None:
                     if selected_resource is not None:
-                        return None
+                        return refused("resource_idle_charge_unproven")
                 elif (
                     retry["state"] != "succeeded"
                     or retry["observed_vm_uid"] != expected["vm_uid"]
@@ -423,7 +538,7 @@ class VMIdleLifecycleStore:
                     or selected_resource is not None
                     and _object(retry["controller_configuration"]).get("version") != 3
                 ):
-                    return None
+                    return refused("vm_creation_unproven")
                 retirement = await self.db.begin_pinned_thread_retirement(
                     str(owner_id),
                     permanent=False,
@@ -435,7 +550,7 @@ class VMIdleLifecycleStore:
                     _connection=conn,
                 )
                 if retirement.get("state") != "pending" or retirement.get("reused"):
-                    return None
+                    return refused("retirement_refused")
                 if not await self.db.authorize_pinned_thread_retirement(
                     str(owner_id),
                     token=retirement["token"],
@@ -443,7 +558,7 @@ class VMIdleLifecycleStore:
                     settle_status="suspended",
                     _connection=conn,
                 ):
-                    raise _ThreadIdleAdmissionLost
+                    raise _ThreadIdleAdmissionLost("retirement_refused")
                 captured_pod = _object(
                     _object(retirement.get("context")).get("agent_pod")
                 )
@@ -455,7 +570,7 @@ class VMIdleLifecycleStore:
                         "namespace",
                     )
                 ):
-                    raise _ThreadIdleAdmissionLost
+                    raise _ThreadIdleAdmissionLost("agent_pod_unprotected")
                 operation = await conn.fetchrow(
                     "INSERT INTO vm_idle_operations "
                     "(owner_kind,owner_id,release_kind,phase,episode_id,"
@@ -488,7 +603,7 @@ class VMIdleLifecycleStore:
                     UUID(retirement["token"]),
                 )
                 if changed is None:
-                    raise _ThreadIdleAdmissionLost
+                    raise _ThreadIdleAdmissionLost("owner_changed")
                 if retry is not None:
                     resource = await _idle_resource_binding_on_conn(
                         conn,
@@ -506,8 +621,8 @@ class VMIdleLifecycleStore:
                     ):
                         raise ResourceAdmissionError("resource_idle_charge_changed")
                 return dict(operation)
-        except _ThreadIdleAdmissionLost:
-            return None
+        except _ThreadIdleAdmissionLost as lost:
+            return refused(str(lost))
 
     async def approve_terminal_review_on_conn(
         self,
@@ -896,24 +1011,28 @@ class VMIdleLifecycleStore:
     ) -> dict[str, Any] | None:
         """Reserve one exact Job release after a fresh, locked source recheck."""
 
+        refused = partial(_refused, "job", job_id)
         if (
             os.getenv("WORKSPACE_IDLE_RELEASE_ENABLED", "false").lower() != "true"
             or os.getenv("VM_CREATION_RETRY_ENABLED", "false").lower() != "true"
             or not vm_remote_operation_protocol_enabled()
             or not vm_persistent_rootdisk_enabled()
             or getattr(self.db, "supports_vm_creation_retry", False) is not True
-            or _uuid(job_id) is None
+        ):
+            return refused("idle_release_disabled")
+        if (
+            _uuid(job_id) is None
             or _uuid(episode_id) is None
             or type(revision) is not int
             or revision < 1
         ):
-            return None
+            return refused("invalid_idle_request")
         expected = {
             key: _uuid(identity.get(key))
             for key in ("generation", "vm_uid", "vmi_uid", "launcher_uid", "pvc_uid")
         }
         if any(value is None for value in expected.values()):
-            return None
+            return refused("runtime_identity_incomplete")
         owner_id = UUID(job_id)
         # Candidate nomination is advisory. A pinned agent is always locked
         # before queue/Job, then rechecked under the Job lock, matching the
@@ -923,24 +1042,23 @@ class VMIdleLifecycleStore:
                 "SELECT execution_lane,assigned_agent_id FROM jobs WHERE id=$1",
                 owner_id,
             )
-        if candidate is None or candidate["execution_lane"] not in {
-            "stateless",
-            "pinned",
-        }:
-            return None
+        if candidate is None:
+            return refused("owner_missing")
+        if candidate["execution_lane"] not in {"stateless", "pinned"}:
+            return refused("unsupported_lane")
         if candidate["execution_lane"] == "pinned":
             async with self.db.acquire() as probe:
                 if not await probe.fetchval(
                     "SELECT to_regclass('public.pinned_job_deliveries') IS NOT NULL"
                 ):
-                    return None
+                    return refused("pinned_delivery_unavailable")
         candidate_agent_id = (
             candidate["assigned_agent_id"]
             if candidate["execution_lane"] == "pinned"
             else None
         )
         if candidate["execution_lane"] == "pinned" and candidate_agent_id is None:
-            return None
+            return refused("pinned_agent_unassigned")
         async with self.db.acquire() as conn, conn.transaction():
             pinned_agent = None
             if candidate_agent_id is not None:
@@ -949,7 +1067,7 @@ class VMIdleLifecycleStore:
                     candidate_agent_id,
                 )
                 if pinned_agent is None:
-                    return None
+                    return refused("pinned_agent_missing")
             queue = await conn.fetchrow(
                 "SELECT state,unit_kind,lease_token,leased_until FROM run_queue "
                 "WHERE unit_id=$1 FOR UPDATE",
@@ -958,7 +1076,7 @@ class VMIdleLifecycleStore:
             if candidate_agent_id is None and (
                 queue is None or queue["unit_kind"] != "worker_batch"
             ):
-                return None
+                return refused("work_queue_unproven")
             row = await conn.fetchrow(
                 "SELECT * FROM jobs WHERE id=$1 FOR UPDATE", owner_id
             )
@@ -968,7 +1086,7 @@ class VMIdleLifecycleStore:
                 or row["assigned_agent_id"] != candidate_agent_id
                 or (candidate_agent_id is not None and queue is not None)
             ):
-                return None
+                return refused("owner_changed")
             operation = await conn.fetchrow(
                 "SELECT * FROM vm_idle_operations WHERE owner_kind='job' "
                 "AND owner_id=$1 AND closed_at IS NULL FOR UPDATE",
@@ -990,12 +1108,12 @@ class VMIdleLifecycleStore:
                     )
                 ):
                     return dict(operation)
-                return None
+                return refused("other_idle_operation_open")
             if (
                 row["execution_lane"] == "stateless"
                 and row["assigned_agent_id"] is not None
             ):
-                return None
+                return refused("agent_still_assigned")
             # A parked VM is only safe to stop when its successor can enter
             # the already deployed creation protocol within the original
             # execution deadline. Do not strand an active human wait.
@@ -1013,7 +1131,7 @@ class VMIdleLifecycleStore:
                 owner_id,
             )
             if execution is None:
-                return None
+                return refused("execution_manifest_missing")
             context = _object(row["context"])
             vm = _object(context.get("vm"))
             freeze = _object(row["freeze_data"])
@@ -1033,10 +1151,10 @@ class VMIdleLifecycleStore:
                     and queue["state"] not in {"done", "parked"}
                 )
             ):
-                return None
+                return refused("wait_changed")
             owner, ambiguous = _job_workspace_owner(owner_id, dict(row))
             if ambiguous or owner != owner_id:
-                return None
+                return refused("workspace_owner_ambiguous")
             try:
                 current = _identity_from_row(
                     dict(row),
@@ -1045,7 +1163,7 @@ class VMIdleLifecycleStore:
                     operation_kind="idle_policy",
                 )
             except VMRemoteOperationUnavailable:
-                return None
+                return refused("identity_unverified")
             if (
                 current.workspace_generation != str(expected["generation"])
                 or current.vm_uid != str(expected["vm_uid"])
@@ -1053,7 +1171,7 @@ class VMIdleLifecycleStore:
                 or _uuid(vm.get("vmi_uid")) != expected["vmi_uid"]
                 or _uuid(vm.get("rootdisk_pvc_uid")) != expected["pvc_uid"]
             ):
-                return None
+                return refused("capture_identity_changed")
             phase_source = None
             review_source = None
             if episode.wait_kind == "human_approval":
@@ -1072,7 +1190,7 @@ class VMIdleLifecycleStore:
                     pvc_uid=expected["pvc_uid"],
                 )
                 if phase_source is None:
-                    return None
+                    return refused("phase_source_unproven")
             if episode.wait_kind == "human_review":
                 from orchestrator.services.vm_idle_phase_approval import (
                     finalized_review_source,
@@ -1089,7 +1207,7 @@ class VMIdleLifecycleStore:
                     vmi_uid=expected["vmi_uid"],
                 )
                 if review_source is None:
-                    return None
+                    return refused("review_source_unproven")
             pinned_source = None
             if candidate_agent_id is not None:
                 from orchestrator.services.pinned_job_delivery import (
@@ -1099,7 +1217,7 @@ class VMIdleLifecycleStore:
                 try:
                     source_id = UUID(episode.wait_key)
                 except (TypeError, ValueError):
-                    return None
+                    return refused("wait_changed")
                 source_kind = (
                     "route" if episode.wait_kind == "human_message" else "completion"
                 )
@@ -1122,7 +1240,7 @@ class VMIdleLifecycleStore:
                         }
                         or freeze.get("route_id") != episode.wait_key
                     ):
-                        return None
+                        return refused("reply_route_changed")
                 pinned_source = await pinned_wait_receipt_on_conn(
                     conn,
                     job=row,
@@ -1131,7 +1249,7 @@ class VMIdleLifecycleStore:
                     episode=episode,
                 )
                 if pinned_source is None or pinned_source["agent_departed"]:
-                    return None
+                    return refused("pinned_wait_receipt_unproven")
             from orchestrator.services.vm_creation_preflight import (
                 _execution_binding,
                 idle_wake_predecessor,
@@ -1294,19 +1412,14 @@ class VMIdleLifecycleStore:
                 HTTPException,
                 VMCreationRetryConflict,
             ) as exc:
-                logger.info("VM idle release held for job %s: %s", job_id, exc)
-                return None
+                return refused(str(exc))
             if (
                 execution["id"] != binding["execution_id"]
                 or execution["revision"] != binding["execution_revision"]
                 or execution["generation"] != binding["execution_generation"]
                 or execution["deadline"] != binding["admission_deadline"]
             ):
-                logger.info(
-                    "VM idle release held for job %s: execution_manifest_changed",
-                    job_id,
-                )
-                return None
+                return refused("execution_manifest_changed")
             human_wait_current = bool(
                 (
                     row["status"] == "waiting_for_reply"
@@ -1321,12 +1434,9 @@ class VMIdleLifecycleStore:
             )
 
             if completion_control_claim_active(context, now_epoch=now.timestamp()):
-                return None
+                return refused("completion_control_active")
             if execution["deadline"] is not None and execution["deadline"] <= now:
-                logger.info(
-                    "VM idle release held for job %s: job_admission_expired", job_id
-                )
-                return None
+                return refused("job_admission_expired")
             decision = evaluate_idle(
                 episode,
                 now=now,
@@ -1339,41 +1449,45 @@ class VMIdleLifecycleStore:
                 warm_seconds=warm_seconds,
             )
             if decision.state != "eligible":
-                return None
-            holds = await conn.fetchval(
+                if decision.state == "warm":  # Not due yet.
+                    return None
+                return refused(decision.reason)
+            held = await conn.fetchval(
                 """
-                SELECT EXISTS(
+                SELECT CASE WHEN EXISTS(
                     SELECT 1 FROM vm_idle_access_leases a
                     WHERE a.owner_kind='job' AND a.owner_id=$1
                       AND a.closed_at IS NULL AND a.expires_at>clock_timestamp()
-                ) OR EXISTS(
+                ) THEN 'active_workspace_access' WHEN EXISTS(
                     SELECT 1 FROM vm_remote_operation_leases r
                     WHERE r.owner_kind='job' AND r.owner_id=$1 AND r.settled_at IS NULL
-                ) OR EXISTS(
+                ) THEN 'remote_operation_active' WHEN EXISTS(
                     SELECT 1 FROM vm_workspace_recoveries r
                     WHERE r.owner_kind='job' AND r.owner_id=$1 AND r.resolved_at IS NULL
                 ) OR EXISTS(
                     SELECT 1 FROM vm_workspace_recovery_jobs r
                     WHERE r.job_id=$1 AND r.resolved_at IS NULL
-                ) OR EXISTS(
+                ) THEN 'recovery_hold' WHEN EXISTS(
                     SELECT 1 FROM vm_workspace_cleanup_admissions a
                     WHERE a.owner_kind='job' AND a.owner_id=$1 AND a.completed_at IS NULL
-                ) OR EXISTS(
+                ) THEN 'cleanup_hold' WHEN EXISTS(
                     SELECT 1 FROM jobs child WHERE child.parent_job_id=$1
                       AND child.status NOT IN ('completed','failed','cancelled')
                       AND child.context->>'inherits_parent_workspace'='true'
-                ) OR EXISTS(
+                ) THEN 'child_active' WHEN EXISTS(
                     SELECT 1 FROM job_completion_commands c WHERE c.job_id=$1
                       AND c.state IN ('pending','finalizing','parked')
                 ) OR EXISTS(
                     SELECT 1 FROM job_completion_sweep_exclusions c WHERE c.job_id=$1
-                )
+                ) THEN 'completion_pending' END
                 """,
                 owner_id,
             )
+            if held:
+                return refused(held)
             ide = _object(context.get("ide_session"))
-            if holds or ide.get("status") in {"active", "idle", "restoring"}:
-                return None
+            if ide.get("status") in {"active", "idle", "restoring"}:
+                return refused("active_workspace_access")
             if pinned_source is not None:
                 delivery = pinned_source["delivery"]
                 receipt = pinned_source["receipt"]
@@ -1408,7 +1522,7 @@ class VMIdleLifecycleStore:
                         or prior_evidence.get("final_absence")
                         not in {"exact_absent", "replacement"}
                     ):
-                        return None
+                        return refused("pinned_prior_stop_unproven")
                     prior_stop = prior
                 namespace = os.getenv(
                     "AGENT_NAMESPACE",
@@ -1434,7 +1548,7 @@ class VMIdleLifecycleStore:
                     or _object(context.get("_workspace_dispatch_authority"))
                     != _object(delivery["original_dispatch_marker"])
                 ):
-                    return None
+                    return refused("pinned_agent_changed")
                 if await conn.fetchval(
                     "SELECT EXISTS(SELECT 1 FROM jobs WHERE assigned_agent_id=$1 "
                     "AND id<>$2 AND execution_lane='pinned' "
@@ -1445,7 +1559,7 @@ class VMIdleLifecycleStore:
                     candidate_agent_id,
                     owner_id,
                 ):
-                    return None
+                    return refused("pinned_agent_shared")
                 new_operation_id = uuid4()
                 reuse_evidence = None
                 if prior_stop is not None:
@@ -1803,7 +1917,7 @@ class VMIdleLifecycleStore:
                 )
             )
             suspended = await conn.fetchrow(
-                "UPDATE vm_idle_operations SET phase='suspended',"
+                "UPDATE vm_idle_operations SET phase='suspended',reason=NULL,"
                 "stop_evidence=$2::jsonb,stop_verified_at=clock_timestamp(),"
                 "wake_requested=wake_requested OR $3,"
                 "wake_execution_requested=wake_execution_requested OR $3,"
@@ -2006,7 +2120,7 @@ class VMIdleLifecycleStore:
             or episode.revision != operation["episode_revision"]
         )
         updated_operation = await conn.fetchrow(
-            "UPDATE vm_idle_operations SET phase='suspended',"
+            "UPDATE vm_idle_operations SET phase='suspended',reason=NULL,"
             "stop_evidence=$2::jsonb,stop_verified_at=clock_timestamp(),"
             "wake_requested=wake_requested OR $3,"
             "wake_execution_requested=wake_execution_requested OR $3,"
@@ -2044,10 +2158,15 @@ class VMIdleLifecycleStore:
                 "RETURNING *",
                 operation["id"],
             )
+        # A wake that was given up holds no start any more: the next wish of a
+        # person is a new one, with all its attempts.
         return await conn.fetchrow(
             """
             UPDATE vm_idle_operations SET
               phase=CASE WHEN phase='suspended' THEN 'waking' ELSE phase END,
+              reason=CASE WHEN phase='suspended' THEN NULL ELSE reason END,
+              wake_attempt=CASE WHEN phase='suspended' AND NOT wake_requested
+                                THEN 0 ELSE wake_attempt END,
               wake_requested=true,
               wake_execution_requested=wake_execution_requested OR $2,
               wake_id=COALESCE(wake_id,$3),
@@ -2870,6 +2989,7 @@ class VMIdleLifecycleStore:
                 )
             await conn.execute(
                 "UPDATE vm_idle_operations SET wake_ready_at=clock_timestamp(),"
+                "phase='waking',reason=NULL,"
                 "thread_wake_ready_identity=$2::jsonb,"
                 "last_progress_at=clock_timestamp(),retry_after=NULL "
                 "WHERE id=$1 AND wake_ready_at IS NULL",
@@ -3206,6 +3326,7 @@ class VMIdleLifecycleStore:
                     )
             ready = await conn.fetchrow(
                 "UPDATE vm_idle_operations SET wake_ready_at=clock_timestamp(),"
+                "phase='waking',reason=NULL,"
                 "wake_execution_requested=wake_execution_requested OR $2,"
                 "retry_after=NULL,last_progress_at=clock_timestamp() WHERE id=$1 "
                 "RETURNING wake_ready_at",
@@ -3386,6 +3507,13 @@ class VMIdleLifecycleStore:
                             "retry_after=clock_timestamp()+interval '1 minute' "
                             "WHERE id=$1",
                             operation["id"],
+                        )
+                        _log_held(
+                            "waking",
+                            "job",
+                            owner_id,
+                            "phase_approval_source_changed",
+                            stored=operation["reason"],
                         )
                         return False
                 execute = bool(
@@ -3715,9 +3843,20 @@ class VMIdleLifecycleStore:
         if not 1 <= limit <= 64:
             raise ValueError("Invalid idle scan limit")
         async with self.db.acquire() as conn:
+            # The pause of a wake is for a VM that is not up: a Ready one is
+            # taken at once.
             query = """
                 SELECT * FROM vm_idle_operations
-                WHERE closed_at IS NULL AND (retry_after IS NULL OR retry_after<=clock_timestamp())
+                WHERE closed_at IS NULL AND (
+                    retry_after IS NULL OR retry_after<=clock_timestamp()
+                    OR (phase IN ('waking','wake_held') AND wake_ready_at IS NULL
+                        AND COALESCE(
+                          (SELECT j.context->'vm' FROM jobs j
+                           WHERE owner_kind='job' AND j.id=owner_id),
+                          (SELECT t.metadata->'vm' FROM threads t
+                           WHERE owner_kind='thread' AND t.id=owner_id)
+                        ) @> jsonb_build_object(
+                          'status','ready','provision_generation',wake_generation)))
                   AND (claim_expires_at IS NULL OR claim_expires_at<=clock_timestamp())
                   AND (phase<>'suspended' OR wake_requested OR
                        to_jsonb(vm_idle_operations)->>'thread_terminal_intent_at'
@@ -3918,28 +4057,219 @@ class VMIdleLifecycleStore:
         claimant: str,
         reason: str,
         seconds: int = 60,
+        attention: bool = True,
     ) -> bool:
+        """Keep one claimed operation where it is, and say why.
+
+        ``attention=False`` is a wait that ends by itself: a wake stays
+        ``waking``. Otherwise the owner sees the reason as something to look at.
+        """
         if _uuid(operation_id) is None or not 5 <= seconds <= 3600:
             return False
+        reason = reason[:200]
         async with self.db.acquire() as conn:
-            return bool(
-                await conn.fetchval(
-                    """
-                UPDATE vm_idle_operations SET
-                  phase=CASE WHEN phase='releasing' THEN 'release_held'
-                             WHEN phase='waking' THEN 'wake_held' ELSE phase END,
+            # ``wake_requested`` is what an open IDE tab waits for. A wake that
+            # goes on keeps it. One that is given up drops it at once, any
+            # other held wake when it is still held at the next look, so one
+            # lost answer does not end the tab. A decided End froze it.
+            row = await conn.fetchrow(
+                """
+                UPDATE vm_idle_operations o SET
+                  phase=CASE WHEN $6 AND old.phase='releasing' THEN 'release_held'
+                             WHEN $6 AND old.phase='waking' THEN 'wake_held'
+                             WHEN NOT $6 AND old.phase='wake_held' AND NOT old.ending
+                             THEN 'waking' ELSE old.phase END,
+                  wake_requested=CASE
+                    WHEN old.phase NOT IN ('waking','wake_held') OR old.ending
+                    THEN o.wake_requested
+                    WHEN NOT $6 THEN true
+                    WHEN old.phase='wake_held' OR $4=ANY($7::text[]) THEN false
+                    ELSE o.wake_requested END,
                   reason=$4,retry_after=clock_timestamp()+$5::int*interval '1 second',
                   claimed_by=NULL,claim_expires_at=NULL,last_progress_at=clock_timestamp()
-                WHERE id=$1 AND claim_token=$2 AND claimed_by=$3 AND closed_at IS NULL
-                RETURNING true
+                FROM (
+                  SELECT id,phase,reason,
+                         to_jsonb(vm_idle_operations)->>'thread_terminal_intent_at'
+                         IS NOT NULL AS ending
+                  FROM vm_idle_operations
+                  WHERE id=$1 AND claim_token=$2 AND claimed_by=$3
+                    AND closed_at IS NULL
+                  FOR UPDATE
+                ) old
+                WHERE o.id=old.id
+                RETURNING old.phase,old.reason,o.owner_kind,o.owner_id
                 """,
-                    UUID(operation_id),
-                    token,
-                    claimant,
-                    reason[:200],
-                    seconds,
-                )
+                UUID(operation_id),
+                token,
+                claimant,
+                reason,
+                seconds,
+                attention,
+                _GIVEN_UP,
             )
+        if row is None:
+            return False
+        _log_held(
+            row["phase"],
+            row["owner_kind"],
+            row["owner_id"],
+            reason,
+            stored=row["reason"],
+        )
+        return True
+
+    async def wake_progress(self, operation: Mapping[str, Any]) -> WakeProgress:
+        """How far the VM of this wake is, read in one snapshot.
+
+        The clock starts when the VM is made, so a wait for a machine never
+        counts. A Session's VM without a durable creation has no such time and
+        is never overdue.
+        """
+        async with self.db.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT o.wake_generation,o.wake_attempt,
+                  COALESCE(j.context,t.metadata)->'vm' AS vm,
+                  r.state AS creation_state,r.reason AS creation_reason,r.resolved_at,
+                  clock_timestamp() AS now
+                FROM vm_idle_operations o
+                LEFT JOIN jobs j ON o.owner_kind='job' AND j.id=o.owner_id
+                LEFT JOIN threads t ON o.owner_kind='thread' AND t.id=o.owner_id
+                LEFT JOIN vm_creation_retries r ON r.request_id=o.wake_request_id
+                WHERE o.id=$1
+                """,
+                operation["id"],
+            )
+        # A start after one that was too slow is still that same trouble.
+        pending = START_TIMED_OUT if row and row["wake_attempt"] else VM_START_PENDING
+        vm = _object(row["vm"]) if row else {}
+        if (
+            row is None
+            or row["wake_generation"] is None
+            or vm.get("provision_generation") != str(row["wake_generation"])
+        ):
+            return WakeProgress("no_vm")
+        creation = row["creation_state"]
+        made_at = row["resolved_at"] if creation == "succeeded" else None
+        if (
+            vm.get("status") == "ready"
+            and vm.get("retirement_cleanup_pending") is not True
+        ):
+            return WakeProgress("ready", None, made_at)
+        if made_at is not None:
+            deadline = timedelta(seconds=container_restore_start_deadline_seconds())
+            if row["now"] >= made_at + deadline:
+                return WakeProgress("overdue", START_TIMED_OUT, made_at)
+            return WakeProgress("starting", pending, made_at)
+        if creation in {"attention", "cancel_requested", "settled"} or (
+            creation is None
+            and _object(vm.get("creation_preflight")).get("state")
+            in {"attention", "settled"}
+        ):
+            return WakeProgress("blocked", RESTORE_FAILED)
+        if (
+            row["creation_reason"] in _CREATION_WAITS_FOR_A_MACHINE
+            or vm.get("status") == "waiting_capacity"
+        ):
+            return WakeProgress("waiting_for_machine", NO_FREE_MACHINE)
+        return WakeProgress("starting" if vm.get("vm_uid") else "no_vm", pending)
+
+    async def return_to_sleep_on_conn(
+        self,
+        conn: Any,
+        operation: Mapping[str, Any],
+        *,
+        try_again: bool,
+        reason: str | None,
+    ) -> bool:
+        """Put a Job whose wake has no VM any more back on its sleeping disk.
+
+        The caller owns the transaction. The VM of this wake was given back, or
+        its creation was withdrawn before a VM was made. Only a VM that was
+        made counts as an attempt. With ``try_again`` a new start is asked for
+        in the same transaction; without it the Job stays asleep, and its wish
+        to run (``wake_execution_requested``) waits for the next wake together
+        with its stored text.
+        """
+        if operation["owner_kind"] != "job":
+            return False
+        owner_id = operation["owner_id"]
+        await conn.fetchrow(
+            "SELECT unit_id FROM run_queue WHERE unit_id=$1 FOR UPDATE", owner_id
+        )
+        job = await conn.fetchrow(
+            "SELECT status,context FROM jobs WHERE id=$1 FOR UPDATE", owner_id
+        )
+        row = await conn.fetchrow(
+            "SELECT * FROM vm_idle_operations WHERE id=$1 AND closed_at IS NULL "
+            "FOR UPDATE",
+            operation["id"],
+        )
+        if (
+            job is None
+            or row is None
+            or row["phase"] not in {"waking", "wake_held"}
+            or row["wake_ready_at"] is not None
+            or row["stop_verified_at"] is None
+            or row["wake_generation"] is None
+            # Another pass has done this already: one start counts once.
+            or row["wake_generation"] != operation["wake_generation"]
+        ):
+            return False
+        creation = await conn.fetchval(
+            "SELECT state FROM vm_creation_retries WHERE request_id=$1 FOR UPDATE",
+            row["wake_request_id"],
+        )
+        context = _object(job["context"])
+        vm, asleep = _object(context.get("vm")), _object(context.get("last_vm"))
+        made = vm.get("vm_uid") is not None
+        if (
+            vm.get("provision_generation") != str(row["wake_generation"])
+            or vm.get("idle_wake_operation_id") != str(row["id"])
+            or vm.get("retirement_cleanup_pending") is True
+            or (vm.get("status") != "deleted" if made else creation not in _WITHDRAWN)
+            or asleep.get("provision_generation") != str(row["provision_generation"])
+            or asleep.get("vm_uid") != str(row["vm_uid"])
+            or asleep.get("rootdisk_pvc_uid") != str(row["pvc_uid"])
+        ):
+            return False
+        asleep.update(
+            status="suspended",
+            rootdisk="kept",
+            _suspend_remote_io_closed=str(row["id"]),
+        )
+        context["vm"] = asleep
+        for key in ("last_vm", "_vm_creation_pending"):
+            context.pop(key, None)
+        await conn.execute(
+            "UPDATE jobs SET context=$2::jsonb WHERE id=$1",
+            owner_id,
+            json.dumps(context),
+        )
+        again = try_again and job["status"] not in _TERMINAL_JOB
+        # The people who wait hold leases of this wake id, so a new start of
+        # the same wake keeps it.
+        await conn.execute(
+            """
+            UPDATE vm_idle_operations SET
+              phase=CASE WHEN $2 THEN 'waking' ELSE 'suspended' END,
+              wake_requested=$2,
+              wake_id=CASE WHEN $2 THEN wake_id END,
+              wake_generation=$3,wake_request_id=$4,
+              wake_attempt=wake_attempt+$5::int,
+              reason=$6,retry_after=NULL,last_progress_at=clock_timestamp()
+            WHERE id=$1
+            """,
+            row["id"],
+            again,
+            uuid4() if again else None,
+            uuid4() if again else None,
+            int(made),
+            reason,
+        )
+        if reason is not None:
+            _log_held("waking", "job", owner_id, reason, stored=row["reason"])
+        return True
 
 
 @asynccontextmanager
@@ -4011,14 +4341,36 @@ class VMIdleLifecycleService:
         self._operation_cursor: UUID | None = None
         self._continuation_cursor: UUID | None = None
 
+    async def _held(
+        self,
+        operation: Mapping[str, Any],
+        reason: str,
+        *,
+        seconds: int = 60,
+        attention: bool = True,
+    ) -> bool:
+        """Say why this pass does not go on. Always False, like the pass."""
+        if operation.get("claim_token") is not None:
+            await self.store.hold(
+                str(operation["id"]),
+                token=operation["claim_token"],
+                claimant=self.claimant,
+                reason=reason,
+                seconds=seconds,
+                attention=attention,
+            )
+        return False
+
     async def nominate(self, *, limit: int = 16) -> int:
+        if os.getenv("WORKSPACE_IDLE_RELEASE_ENABLED", "false").lower() != "true":
+            return 0
         if (
-            os.getenv("WORKSPACE_IDLE_RELEASE_ENABLED", "false").lower() != "true"
-            or not vm_remote_operation_protocol_enabled()
+            not vm_remote_operation_protocol_enabled()
             or not vm_persistent_rootdisk_enabled()
             or self.provisioner.mode != "same-cluster"
             or not self.provisioner.lifecycle_available
         ):
+            _refused("all", "VMs", "idle_release_unavailable")
             return 0
         admitted = 0
         due = (
@@ -4041,12 +4393,14 @@ class VMIdleLifecycleService:
                     UUID(job_id),
                 )
                 if job is None:
+                    _refused("job", job_id, "owner_missing")
                     continue
                 episode = read_episode(
                     _episode_document(job["workspace_idle_episode"]),
                     revision=job["workspace_idle_revision"],
                 )
                 if episode is None:
+                    _refused("job", job_id, "not_human_wait")
                     continue
                 identity = await self.provisioner.capture_vm_teardown_identity(job_id)
                 attestation = await self.provisioner.attest_workspace_runtime(job_id)
@@ -4063,6 +4417,7 @@ class VMIdleLifecycleService:
                     or identity.rootdisk_pvc_uid != attestation.rootdisk_pvc_uid
                     or not all(exact.values())
                 ):
+                    _refused("job", job_id, "capture_identity_changed")
                     continue
                 if await self.store.admit_release(
                     job_id,
@@ -4085,12 +4440,14 @@ class VMIdleLifecycleService:
                 try:
                     thread = await self.db.get_thread(thread_id)
                     if not isinstance(thread, dict):
+                        _refused("thread", thread_id, "owner_missing")
                         continue
                     episode = read_episode(
                         _episode_document(thread.get("workspace_idle_episode")),
                         revision=thread.get("workspace_idle_revision"),
                     )
                     if episode is None or episode.wait_kind != "natural_pause":
+                        _refused("thread", thread_id, "not_human_wait")
                         continue
                     identity = await self.provisioner.capture_vm_teardown_identity(
                         thread_id,
@@ -4113,8 +4470,11 @@ class VMIdleLifecycleService:
                         or identity.vm_uid != attestation.vm_uid
                         or identity.rootdisk_pvc_uid != attestation.rootdisk_pvc_uid
                         or not all(exact.values())
-                        or await self.thread_retirement.thread_turn_in_flight(thread)
                     ):
+                        _refused("thread", thread_id, "capture_identity_changed")
+                        continue
+                    if await self.thread_retirement.thread_turn_in_flight(thread):
+                        _refused("thread", thread_id, "turn_in_flight")
                         continue
                     if await self.store.admit_thread_release(
                         thread_id,
@@ -4503,9 +4863,9 @@ class VMIdleLifecycleService:
                 reason="physical_stop_unproven",
             )
             return False
-        return await self.store.complete_release(
-            str(operation["id"]), evidence=evidence
-        )
+        if await self.store.complete_release(str(operation["id"]), evidence=evidence):
+            return True
+        return await self._held(operation, "release_not_accepted")
 
     async def _release_thread(
         self,
@@ -4514,12 +4874,14 @@ class VMIdleLifecycleService:
         current: Any,
     ) -> bool:
         """Replay the exact existing soft-retirement funnel before VM stop proof."""
-        if self.thread_retirement is None or not current():
-            return False
+        if self.thread_retirement is None:
+            return await self._held(operation, "session_retirement_unavailable")
+        if not current():
+            return await self._held(operation, "claim_lost", attention=False)
         owner_id = str(operation["owner_id"])
         thread = await self.db.get_thread(owner_id)
         if not isinstance(thread, dict):
-            return False
+            return await self._held(operation, "owner_missing")
         if thread.get("status") != "suspended":
             if (
                 str(thread.get("runtime_generation"))
@@ -4528,7 +4890,7 @@ class VMIdleLifecycleService:
                 != str(operation["thread_retirement_token"])
                 or thread.get("runtime_retirement_authorized_at") is None
             ):
-                return False
+                return await self._held(operation, "owner_changed")
             context = _object(thread.get("runtime_retirement_context"))
 
             async def _settle(current_thread: dict[str, Any]) -> bool:
@@ -4558,7 +4920,7 @@ class VMIdleLifecycleService:
                 # agent Pod, stop the VM on its kept disk under the idle
                 # cleanup permit, and record the orchestrator's zero proof.
                 if not current():
-                    return False
+                    return await self._held(operation, "claim_lost", attention=False)
                 pinned = self.thread_retirement.dependencies.pinned_retirement
                 if not await pinned.recover_captured_process_zero(
                     {
@@ -4568,16 +4930,16 @@ class VMIdleLifecycleService:
                         "context": context,
                     }
                 ):
-                    return False
+                    return await self._held(operation, "process_zero_unproven")
                 if not current():
-                    return False
+                    return await self._held(operation, "claim_lost", attention=False)
                 thread = await self.db.get_thread(owner_id)
                 if not isinstance(thread, dict):
-                    return False
+                    return await self._held(operation, "owner_missing")
                 if thread.get("status") != "suspended" and not await _settle(thread):
-                    return False
+                    return await self._held(operation, "retirement_unsettled")
         if not current():
-            return False
+            return await self._held(operation, "claim_lost", attention=False)
         if operation["thread_agent_stop_verified_at"] is None:
             pod = _object(operation["thread_agent_pod_identity"])
             if (
@@ -4591,7 +4953,7 @@ class VMIdleLifecycleService:
                 )
                 or pod.get("protection_protocol") != "finalizer_v1"
             ):
-                return False
+                return await self._held(operation, "agent_pod_unprotected")
             # A crash after the retirement funnel settled but before this
             # receipt may be replayed from the immutable captured Pod tuple.
             # The exact-UID helper is idempotent and refuses a live unknown.
@@ -4600,7 +4962,7 @@ class VMIdleLifecycleService:
                 {"context": {"agent_pod": pod}},
             )
             if not current():
-                return False
+                return await self._held(operation, "claim_lost", attention=False)
             observed = await pinned.wait_for_captured_agent_pod_retired(
                 pod["pod_name"],
                 pod["pod_uid"],
@@ -4608,7 +4970,7 @@ class VMIdleLifecycleService:
                 allowed={"exact_absent", "replacement"},
             )
             if observed not in {"exact_absent", "replacement"}:
-                return False
+                return await self._held(operation, "pinned_agent_stop_unproven")
             if not await self.store.record_thread_agent_stop(
                 str(operation["id"]),
                 evidence={
@@ -4619,14 +4981,13 @@ class VMIdleLifecycleService:
                     "controller_authenticated": True,
                 },
             ):
-                return False
+                return await self._held(operation, "pinned_agent_stop_receipt_changed")
         evidence = await self.provisioner.attest_vm_idle_stop(operation)
         if evidence is None or not current():
-            return False
-        return await self.store.complete_release(
-            str(operation["id"]),
-            evidence=evidence,
-        )
+            return await self._held(operation, "physical_stop_unproven")
+        if await self.store.complete_release(str(operation["id"]), evidence=evidence):
+            return True
+        return await self._held(operation, "release_not_accepted")
 
     async def _wake_thread(
         self,
@@ -4636,27 +4997,28 @@ class VMIdleLifecycleService:
     ) -> bool:
         owner_id = str(operation["owner_id"])
         operation_id = str(operation["id"])
-        if (
-            not operation["wake_requested"]
-            or not current()
-            or operation["thread_terminal_intent_at"] is not None
-        ):
-            return False
+        if operation["thread_terminal_intent_at"] is not None:
+            return await self._held(operation, "owner_ended", attention=False)
+        if not current():
+            return await self._held(operation, "claim_lost", attention=False)
         if operation["phase"] == "suspended":
-            operation = await self.store.request_thread_wake(
+            if not operation["wake_requested"]:
+                return await self._held(operation, "wake_not_requested")
+            requested = await self.store.request_thread_wake(
                 owner_id,
                 execution_requested=bool(operation["wake_execution_requested"]),
             )
-            if operation is None:
-                return False
+            if requested is None:
+                return await self._held(operation, "wake_source_changed")
+            operation = requested
         if operation["wake_generation"] is None or operation["wake_id"] is None:
-            return False
+            return await self._held(operation, "wake_identity_missing")
         if operation["wake_ready_at"] is not None:
             if not operation["wake_execution_requested"]:
-                return await self.store.finish_thread_wake(operation_id)
+                return await self._finish_thread_wake(operation)
             fresh = await self.db.get_thread(owner_id)
             if not isinstance(fresh, dict):
-                return False
+                return await self._held(operation, "owner_missing")
             if fresh.get("status") == "suspended":
                 await self.store.finish_thread_wake(operation_id)
                 fresh = await self.db.get_thread(owner_id)
@@ -4666,37 +5028,33 @@ class VMIdleLifecycleService:
             }:
                 # The ordinary prepare already opened the fresh runtime; close
                 # the wake on its exact fresh-agent proof.
-                return await self.store.finish_thread_wake(operation_id)
+                return await self._finish_thread_wake(operation)
             if not isinstance(fresh, dict) or fresh.get("status") != "created":
-                return False
+                return await self._held(operation, "owner_changed")
             # The first finalization CAS opens the fresh runtime only after
             # exact Ready. Keep the wake open until the existing prepare path
             # has produced an authoritative new agent and route. A crash here
             # replays the same fixed wake rather than stranding `created`.
-            if self.thread_prepare is None or not current():
-                return False
-            prepared = await self.thread_prepare(owner_id, operation_id)
-            if not prepared:
-                if current() and operation.get("claim_token") is not None:
-                    await self.store.hold(
-                        operation_id,
-                        token=operation["claim_token"],
-                        claimant=self.claimant,
-                        reason="fresh_agent_prepare_pending",
-                        seconds=60,
-                    )
-                return False
+            if self.thread_prepare is None:
+                return await self._held(operation, "session_prepare_unavailable")
             if not current():
-                return False
-            return await self.store.finish_thread_wake(operation_id)
+                return await self._held(operation, "claim_lost", attention=False)
+            if not await self.thread_prepare(owner_id, operation_id):
+                return await self._held(operation, "fresh_agent_prepare_pending")
+            if not current():
+                return await self._held(operation, "claim_lost", attention=False)
+            return await self._finish_thread_wake(operation)
+        progress = await self.store.wake_progress(operation)
         thread = await self.db.get_thread(owner_id)
-        if not isinstance(thread, dict) or thread.get("status") != "suspended":
-            return False
+        if not isinstance(thread, dict):
+            return await self._held(operation, "owner_missing")
+        if thread.get("status") != "suspended":
+            return await self._held(operation, "owner_changed")
         vm = _object(_object(thread.get("metadata")).get("vm"))
         generation = str(operation["wake_generation"])
         if vm.get("provision_generation") == generation:
             if vm.get("status") != "ready":
-                return False
+                return await self._wait_for_thread_vm(operation, progress)
             attested = await self.provisioner.attest_workspace_runtime(
                 owner_id,
                 entity_type="thread",
@@ -4707,34 +5065,65 @@ class VMIdleLifecycleService:
                 or attested.vmi_uid != vm.get("vmi_uid")
                 or attested.launcher_pod_uid != vm.get("active_pod_uid")
                 or attested.rootdisk_pvc_uid != str(operation["pvc_uid"])
-                or not current()
             ):
-                return False
-            return await self.store.mark_thread_wake_ready(
+                return await self._held(operation, "wake_identity_changed")
+            if not current():
+                return await self._held(operation, "claim_lost", attention=False)
+            if await self.store.mark_thread_wake_ready(
                 operation_id,
                 generation=generation,
                 vm_uid=attested.vm_uid,
                 vmi_uid=attested.vmi_uid,
                 launcher_uid=attested.launcher_pod_uid,
                 pvc_uid=attested.rootdisk_pvc_uid,
-            )
+            ):
+                return True
+            return await self._held(operation, "wake_not_accepted")
         if (
             vm.get("status") != "suspended"
             or vm.get("rootdisk") != "kept"
             or vm.get("provision_generation") != str(operation["provision_generation"])
             or vm.get("rootdisk_pvc_uid") != str(operation["pvc_uid"])
             or operation["stop_verified_at"] is None
-            or self.thread_workspace_suspension is None
         ):
-            return False
+            return await self._held(operation, "wake_source_changed")
+        if self.thread_workspace_suspension is None:
+            return await self._held(operation, "session_restore_unavailable")
         # Restore uses the existing VM create path with the operation's fixed
         # generation/request. Its DB CAS runs before controller I/O; a lost
         # response waits on that one generation instead of issuing another.
-        return bool(
-            await self.thread_workspace_suspension.restore_thread_workspace(
-                owner_id,
-                wake_operation_id=operation_id,
-            )
+        if await self.thread_workspace_suspension.restore_thread_workspace(
+            owner_id,
+            wake_operation_id=operation_id,
+        ):
+            return True
+        progress = await self.store.wake_progress(operation)
+        if progress.state == "no_vm" and progress.reason is None:
+            return await self._held(operation, "wake_creation_refused")
+        return await self._wait_for_thread_vm(operation, progress)
+
+    async def _finish_thread_wake(self, operation: Mapping[str, Any]) -> bool:
+        if await self.store.finish_thread_wake(str(operation["id"])):
+            return True
+        return await self._held(operation, "wake_not_finished")
+
+    async def _wait_for_thread_vm(
+        self, operation: Mapping[str, Any], progress: WakeProgress
+    ) -> bool:
+        """Look again later; only an End may give a Session's VM back.
+
+        So a VM that is too slow is neither replaced nor counted: it is looked
+        at less and less often, and one that gets ready late is still taken.
+        """
+        if progress.state == "blocked":
+            return await self._held(operation, RESTORE_FAILED, seconds=900)
+        if progress.state == "waiting_for_machine":
+            return await self._held(operation, NO_FREE_MACHINE, attention=False)
+        return await self._held(
+            operation,
+            progress.reason or VM_START_PENDING,
+            seconds=_next_pause(operation),
+            attention=progress.state == "overdue",
         )
 
     async def _finish_thread_terminal(
@@ -4795,31 +5184,54 @@ class VMIdleLifecycleService:
         if _release_kind(operation) == "pinned_thread":
             return await self._wake_thread(operation, current=current)
         if operation["terminal_source_command_id"] is not None:
-            return False
+            return await self._held(operation, "owner_ended", attention=False)
         operation_id = str(operation["id"])
         owner_id = str(operation["owner_id"])
         if operation["phase"] == "suspended":
             if not operation["wake_requested"]:
-                return False
-            operation = await self.store.request_wake(
+                # Asleep after its last start: the reason of that stays.
+                return await self._held(
+                    operation, operation["reason"] or "wake_not_requested"
+                )
+            requested = await self.store.request_wake(
                 owner_id,
                 execution_requested=operation["wake_execution_requested"],
             )
-            if operation is None:
-                return False
+            if requested is None:
+                return await self._held(operation, "wake_source_changed")
+            operation = requested
         if operation["wake_id"] is None or operation["wake_generation"] is None:
-            return False
+            return await self._held(operation, "wake_identity_missing")
         if operation["wake_ready_at"] is not None:
-            return await self.store.finish_wake(operation_id)
+            if await self.store.finish_wake(operation_id):
+                return True
+            # finish_wake stores the reason itself when an approval changed.
+            stored = await self.store.get_operation(operation_id)
+            return await self._held(
+                operation,
+                "phase_approval_source_changed"
+                if stored and stored["reason"] == "phase_approval_source_changed"
+                else "wake_not_finished",
+            )
 
+        # Read before the VM record, so what is late by it is late for sure.
+        progress = await self.store.wake_progress(operation)
         job = await self.db.get_job(owner_id)
         vm = _object(_object(job.get("context") if job else None).get("vm"))
         generation = str(operation["wake_generation"])
         if vm.get("provision_generation") == generation:
+            if progress.state == "overdue" and vm.get("status") != "ready":
+                return await self._give_back(operation, job, vm, current=current)
             if vm.get("status") != "ready":
                 # The existing durable creation retry and readiness prober own
                 # boot/replay; this adapter never issues another start request.
-                return False
+                blocked = progress.state == "blocked"
+                return await self._held(
+                    operation,
+                    progress.reason or VM_START_PENDING,
+                    seconds=900 if blocked else 60,
+                    attention=blocked,
+                )
             attested = await self.provisioner.attest_workspace_runtime(owner_id)
             if (
                 attested.workspace_generation != generation
@@ -4827,10 +5239,11 @@ class VMIdleLifecycleService:
                 or attested.vmi_uid != vm.get("vmi_uid")
                 or attested.launcher_pod_uid != vm.get("active_pod_uid")
                 or attested.rootdisk_pvc_uid != str(operation["pvc_uid"])
-                or not current()
             ):
-                return False
-            if not await self.store.mark_wake_ready(
+                return await self._held(operation, "wake_identity_changed")
+            if not current():
+                return await self._held(operation, "claim_lost", attention=False)
+            if await self.store.mark_wake_ready(
                 operation_id,
                 generation=generation,
                 vm_uid=attested.vm_uid,
@@ -4838,8 +5251,8 @@ class VMIdleLifecycleService:
                 launcher_uid=attested.launcher_pod_uid,
                 pvc_uid=attested.rootdisk_pvc_uid,
             ):
-                return False
-            return True
+                return True
+            return await self._held(operation, "wake_not_accepted")
 
         if (
             vm.get("status") != "suspended"
@@ -4847,11 +5260,70 @@ class VMIdleLifecycleService:
             or vm.get("rootdisk_pvc_uid") != str(operation["pvc_uid"])
             or operation["stop_verified_at"] is None
         ):
-            return False
+            return await self._held(operation, "wake_source_changed")
         if not current():
-            return False
+            return await self._held(operation, "claim_lost", attention=False)
         # The typed idle wake publishes only its exact durable preflight.
         # Resource admission belongs to the resulting immutable retry source;
         # retry and controller gates prove its grant before any physical start.
-        result = await self.provisioner.create_vm(owner_id, idle_wake_id=operation_id)
-        return bool(result)
+        if await self.provisioner.create_vm(owner_id, idle_wake_id=operation_id):
+            return True
+        return await self._held(operation, "wake_creation_refused")
+
+    async def _give_back(
+        self,
+        operation: Mapping[str, Any],
+        job: Mapping[str, Any],
+        vm: Mapping[str, Any],
+        *,
+        current: Any,
+    ) -> bool:
+        """Give a VM back that did not get ready in time, and start another.
+
+        The machine is stopped by the ordinary recycle, which keeps the disk.
+        That can take several passes; the Job returns to sleep, and the start
+        counts, only when it is done. A process that dies in between finds the
+        deleted VM and goes on from there.
+        """
+        owner_id = str(operation["owner_id"])
+        if job.get("status") in _TERMINAL_JOB:
+            # The end of the Job owns its machine.
+            return await self._held(operation, "owner_ended", attention=False)
+        if not current():
+            return await self._held(operation, "claim_lost", attention=False)
+        waiting = partial(self._held, operation, START_TIMED_OUT, attention=False)
+        cleaning = vm.get("retirement_cleanup_pending") is True
+        if vm.get("status") != "deleted" or cleaning:
+            if not cleaning:
+                # One winner: from here on the VM cannot get ready any more,
+                # and one that is ready by now is not given back.
+                if not await self.db.merge_vm_context_if_provision_generation(
+                    owner_id,
+                    vm["provision_generation"],
+                    {"retirement_cleanup_pending": True},
+                    require_status_not_ready=True,
+                ):
+                    return await waiting()
+            elif time.time() < float(vm.get("retirement_retry_after") or 0):
+                return await waiting()
+            disposition = await recycle_provisioning_vm(
+                owner_id,
+                dict(vm),
+                db=self.db,
+                provisioner=self.provisioner,
+                recovery_store=self.recovery_store,
+                now=time.time(),
+            )
+            if disposition == "identity_superseded":
+                return await self._held(operation, "wake_identity_changed")
+            if disposition != "completed":
+                return await waiting()
+        again = operation["wake_attempt"] + 1 < container_restore_max_attempts()
+        async with self.db.acquire() as conn, conn.transaction():
+            returned = await self.store.return_to_sleep_on_conn(
+                conn,
+                operation,
+                try_again=again,
+                reason=START_TIMED_OUT if again else START_FAILED,
+            )
+        return returned or await self._held(operation, "wake_source_changed")

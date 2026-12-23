@@ -89,6 +89,55 @@ def test_owner_projection_covers_warm_release_wake_and_safe_holds():
 
 
 @pytest.mark.parametrize(
+    "reason", ["start_timed_out", "workspace_start_failed", "restore_failed"]
+)
+def test_a_held_wake_names_why_the_vm_did_not_start(reason):
+    row = _owner()
+    row["idle_phase"], row["idle_reason"] = "wake_held", reason
+    assert project_vm_idle_state(row) == {"state": "wake_held", "reason_code": reason}
+
+
+@pytest.mark.parametrize(
+    "reason,shown",
+    [
+        ("resource_reservation_unavailable", "resource_reservation_unavailable"),
+        ("start_timed_out", "start_timed_out"),
+        # A start that is on its way needs no words, and no private ones.
+        ("vm_start_pending", None),
+        ("private-controller-error", None),
+        (None, None),
+    ],
+)
+def test_a_wake_that_goes_on_says_what_it_waits_for(reason, shown):
+    row = _owner()
+    row["idle_phase"], row["idle_reason"] = "waking", reason
+    row["idle_retry_after"] = datetime.now(timezone.utc)
+    assert project_vm_idle_state(row) == {
+        "state": "waking",
+        **({"reason_code": shown} if shown else {}),
+    }
+
+
+@pytest.mark.parametrize(
+    "reason,state",
+    [
+        ("workspace_start_failed", "wake_held"),
+        ("restore_failed", "wake_held"),
+        ("start_timed_out", "suspended"),
+        ("physical_stop_unproven", "suspended"),
+        (None, "suspended"),
+    ],
+)
+def test_asleep_after_a_failed_start_is_shown_as_a_held_wake(reason, state):
+    row = _owner()
+    row["idle_phase"], row["idle_reason"] = "suspended", reason
+    assert project_vm_idle_state(row) == {
+        "state": state,
+        **({"reason_code": reason} if state == "wake_held" else {}),
+    }
+
+
+@pytest.mark.parametrize(
     "status", ["pending", "provisioning", "created", "ssh_pending"]
 )
 @pytest.mark.parametrize("owner_kind", ["job", "thread"])
