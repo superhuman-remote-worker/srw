@@ -159,6 +159,16 @@ def vm_provisioning_message(vm: Any) -> str | None:
         return reason + "The workspace disk is retained; cleanup retries automatically."
     if not isinstance(vm.get("status"), str):
         return None
+    observation = vm.get("creation_observation")
+    if (
+        vm["status"] in {"waiting_capacity", "waiting_golden", "waiting_headscale"}
+        and isinstance(observation, dict)
+        and observation.get("outcome") == "transport_unknown"
+    ):
+        return (
+            "The VM controller cannot be reached. The job keeps waiting and "
+            "tries again."
+        )
     return _vm_phase_attention_message(vm)
 
 

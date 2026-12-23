@@ -10,6 +10,7 @@ from uuid import uuid4
 import httpx
 import pytest
 
+from orchestrator.services.job_projection import vm_provisioning_message
 from orchestrator.services.vm_creation_request import (
     build_vm_creation_request,
     capture_vm_creation_request,
@@ -197,13 +198,19 @@ async def test_lost_response_records_ambiguity_and_preserves_first_request(creat
     assert sent[0] == sent[1]
 
 
+def shown_reason(updates):
+    """The reason a job shows, once its row holds these merged updates."""
+    return vm_provisioning_message({k: v for u in updates for k, v in u.items()})
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("error", [httpx.ConnectError, httpx.ConnectTimeout])
 async def test_a_poll_that_never_reached_the_controller_keeps_waiting(
     creator, caplog, error
 ):
     # A controller restart while a job waits for capacity: nothing was sent, so
-    # the job stays in its waiting state and the next poll asks again.
+    # the job stays in its waiting state and the next poll asks again. Until a
+    # poll is answered the row says that the controller was not reached.
     provisioner, sent = creator
     await provisioner._create_http(**options())
     assert provisioner._db.updates[-1]["status"] == "waiting_capacity"
@@ -212,7 +219,11 @@ async def test_a_poll_that_never_reached_the_controller_keeps_waiting(
 
     provisioner._http_client.post.side_effect = error("All connection attempts failed")
     assert await provisioner._create_http(**options(), set_provisioning=False) is False
-    assert provisioner._db.updates == written
+    assert provisioner._db.updates[:-1] == written
+    missed = provisioner._db.updates[-1]
+    assert set(missed) == {"creation_observation"}
+    assert missed["creation_observation"]["outcome"] == "transport_unknown"
+    assert "cannot be reached" in shown_reason(provisioner._db.updates)
     assert [r.levelname for r in caplog.records if "polls again" in r.message] == [
         "WARNING"
     ]
@@ -220,7 +231,10 @@ async def test_a_poll_that_never_reached_the_controller_keeps_waiting(
     provisioner._http_client.post.side_effect = post
     assert await provisioner._create_http(**options(), set_provisioning=False)
     assert sent[0] == sent[1]
-    assert provisioner._db.updates[-1]["status"] == "waiting_capacity"
+    answered = provisioner._db.updates[-1]
+    assert answered["status"] == "waiting_capacity"
+    assert answered["creation_observation"]["outcome"] == "observed"
+    assert shown_reason(provisioner._db.updates) is None
 
 
 @pytest.mark.asyncio

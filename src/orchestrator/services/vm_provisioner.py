@@ -4013,13 +4013,22 @@ class VMProvisioner:
             ):
                 # A job's poll that never reached the controller (a restart,
                 # mostly) created nothing. The job keeps its waiting status
-                # and the dispatcher's next tick polls again.
+                # and the dispatcher's next tick polls again. Until a poll is
+                # answered, the observation is what the job shows as its reason
+                # (vm_provisioning_message).
                 logger.warning(
                     "VM controller not reachable for job %s (%s); it keeps "
                     "waiting and polls again",
                     job_id,
                     e or type(e).__name__,
                 )
+                missed = {"creation_observation": observation}
+                if generation is not None:
+                    await self._set_context_if_generation(
+                        entity_type, job_id, generation, missed
+                    )
+                else:
+                    await self._set_context(entity_type, job_id, missed)
                 return False
             failure = {
                 "status": "failed",

@@ -118,6 +118,54 @@ def test_query_failure_is_visible_even_with_an_expired_previous_boot_clock():
     assert "attention" in result["error_message"].lower()
 
 
+@pytest.mark.parametrize("job_status", ["created", "paused"])
+@pytest.mark.parametrize(
+    "vm_status", ["waiting_capacity", "waiting_golden", "waiting_headscale"]
+)
+def test_a_waiting_job_says_that_the_vm_controller_cannot_be_reached(
+    job_status, vm_status
+):
+    vm = {
+        "status": vm_status,
+        "creation_observation": {
+            "outcome": "transport_unknown",
+            "request_id": "synthetic-private",
+        },
+    }
+    source = {"status": job_status, "context": {"vm": vm}}
+    result = redact(source)
+    assert result["error_message"] == (
+        "The VM controller cannot be reached. The job keeps waiting and tries again."
+    )
+    assert result["status"] == job_status
+    assert "synthetic-private" not in json.dumps(result)
+
+    # The next answered poll takes it back.
+    vm["creation_observation"] = {"outcome": "observed"}
+    assert redact(source).get("error_message") is None
+
+
+@pytest.mark.parametrize(
+    "vm",
+    [
+        {"status": "waiting_capacity", "creation_observation": None},
+        {"status": "waiting_capacity", "creation_observation": "transport_unknown"},
+        {"status": "waiting_capacity"},
+        # An ambiguous create that failed, or one that waits for its preparation.
+        {
+            "status": "failed",
+            "creation_observation": {"outcome": "transport_unknown"},
+        },
+        {
+            "status": "waiting_preparation",
+            "creation_observation": {"outcome": "transport_unknown"},
+        },
+    ],
+)
+def test_other_vm_waits_do_not_name_the_controller(vm):
+    assert projection.vm_provisioning_message(vm) is None
+
+
 def test_ready_identity_conflict_is_visible_after_initialization_completed():
     result = redact(
         {
