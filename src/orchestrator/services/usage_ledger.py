@@ -1113,6 +1113,13 @@ class UsageLedger:
         an admin passes neither (full fleet) or just ``scope_project_id``. Summing
         quantity is only meaningful within a unit, hence the (category, unit)
         grouping; ``cost_usd`` is summed across all rows for the headline total.
+
+        A read for one ``ref_id`` also answers ``cost``, which keeps "no price
+        known" (``usd`` is None) apart from free, and says how many events
+        carried a price, in total and per row (``priced_events``). Both are
+        absent when the read failed, and on any other read: a window's closed
+        days come from the daily rollup, which does not know which events were
+        priced.
         """
         empty = {"by_category": [], "total_cost_usd": 0.0, "cache_hit_ratio": 0.0}
         if self._pool is None:
@@ -1148,6 +1155,7 @@ class UsageLedger:
         sql = (
             "SELECT category, unit, SUM(quantity) AS quantity, "
             "COALESCE(SUM(cost_usd), 0) AS cost_usd, "
+            "COUNT(*) FILTER (WHERE cost_usd IS NOT NULL) AS priced_events, "
             f"{NET_EVENT_COUNT_SQL} AS events "
             f"FROM usage_events WHERE {' AND '.join(clauses)} "
             "GROUP BY category, unit ORDER BY category, unit"
@@ -1170,11 +1178,23 @@ class UsageLedger:
             for r in rows
         ]
         total = sum(item["cost_usd"] for item in by_category)
-        return {
+        result: Dict[str, Any] = {
             "by_category": by_category,
             "total_cost_usd": total,
             "cache_hit_ratio": cache_hit_ratio_from_rows(by_category),
         }
+        if ref_id is not None:
+            for item, r in zip(by_category, rows):
+                item["priced_events"] = int(r["priced_events"])
+            priced = sum(item["priced_events"] for item in by_category)
+            events = sum(item["events"] for item in by_category)
+            result["cost"] = {
+                "usd": total if priced else None,
+                "complete": priced == events,
+                "priced_events": priced,
+                "events": events,
+            }
+        return result
 
     async def query_grouped(
         self,

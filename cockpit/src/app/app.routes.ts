@@ -177,6 +177,15 @@ export const routes: Routes = [
     canActivate: [authGuard],
   },
   {path: 'legion', redirectTo: 'settings/legion'},
+  // The usage page for the user's own work. The guard is only sign-in: the
+  // usage API answers each caller for their own rows.
+  {
+    path: 'settings/usage',
+    loadComponent: () =>
+      import('./views/admin/usage/admin-usage.component').then((m) => m.AdminUsageComponent),
+    canActivate: [authGuard],
+    data: {own: true},
+  },
   // Settings is one page per section, all rendered by SettingsComponent from
   // the route's `section` (navigation_fixed_rail.md §5). Loaded on demand,
   // keeping account and subscription controls out of the initial chat bundle

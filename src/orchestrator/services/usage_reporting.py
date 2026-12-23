@@ -609,9 +609,14 @@ async def usage_summary(
     from_date: str | None,
     to_date: str | None,
     ref_id: str | None,
+    own_only: bool = False,
     dependencies: UsageReportingDependencies,
 ) -> dict[str, Any]:
-    """Aggregate usage (LLM tokens + workspace compute) for the caller (G5)."""
+    """Aggregate usage (LLM tokens + workspace compute) for the caller (G5).
+
+    ``own_only`` narrows it to rows the caller owns: no colleague's in a shared
+    project and, for an admin, not the fleet's.
+    """
     logger = dependencies.logger
     ledger = dependencies.usage_ledger
     rollup = dependencies.usage_rollup
@@ -628,6 +633,8 @@ async def usage_summary(
         days=days, from_date=from_date, to_date=to_date, now=now
     )
     vis = await visibility_kwargs_for_stats(user, dependencies=dependencies)
+    if own_only:
+        vis = {**vis, "owner_user_id": str(user["id"]), "visible_project_ids": None}
     try:
         # Read through the rollup (closed days from usage_daily, raw for the open
         # tail); ref_id per-job cost is not a rollup dim → it goes straight to raw

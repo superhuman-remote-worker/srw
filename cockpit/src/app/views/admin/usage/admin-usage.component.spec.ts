@@ -1,8 +1,12 @@
 import {TestBed} from '@angular/core/testing';
 import {provideHttpClient} from '@angular/common/http';
-import {provideHttpClientTesting} from '@angular/common/http/testing';
+import {HttpTestingController, provideHttpClientTesting} from '@angular/common/http/testing';
+import {signal} from '@angular/core';
+import {ActivatedRoute} from '@angular/router';
 import {TranslocoService} from '@jsverse/transloco';
 import {vi} from 'vitest';
+import {VIEW_AS_OVERRIDE} from '../../../core/interceptors/view-as.interceptor';
+import {UserService} from '../../../core/services/user.service';
 import {AdminUsageComponent} from './admin-usage.component';
 
 // Note: uses TestBed.inject (not createComponent) to avoid JIT styleUrl
@@ -142,7 +146,7 @@ describe('AdminUsageComponent refresh shell', () => {
         'gib-hour': {quantity: 3, cost_usd: 0, events: 1}}},
     ]});
     const rows = c.userRows();
-    expect(rows[0].role).toBe('Admin');
+    expect(rows[0].admin).toBe(true);
     expect(rows[0].prompt).toBe(100);
     expect(rows[0].share).toBe(1);     // max events
     expect(rows[1].share).toBe(0.5);
@@ -333,5 +337,52 @@ describe('AdminUsageComponent refresh shell', () => {
     c.setViewAllData({target: {checked: false}} as unknown as Event);
     expect(c.viewAllData()).toBe(false);
     expect(localStorage.getItem('srw.usageViewAll.a1')).toBe('false');
+  });
+});
+
+describe('AdminUsageComponent as the page of one’s own work', () => {
+  function setup(own: boolean, isAdmin: boolean) {
+    TestBed.resetTestingModule();
+    TestBed.configureTestingModule({
+      providers: [
+        AdminUsageComponent,
+        provideHttpClient(),
+        provideHttpClientTesting(),
+        {provide: TranslocoService, useValue: {translate: (k: string) => k}},
+        {provide: ActivatedRoute, useValue: {snapshot: {data: own ? {own: true} : {}}}},
+        {provide: UserService, useValue: {currentUser: signal({id: 'u1', is_admin: isAdmin}), currentUserId: signal('u1')}},
+      ],
+    });
+    const c = TestBed.inject(AdminUsageComponent);
+    c.reloadAll();
+    const sent = TestBed.inject(HttpTestingController).match(() => true).map((r) => r.request);
+    return {c, sent, paths: sent.map((r) => r.url.replace(/^.*\/api/, '').split('?')[0])};
+  }
+
+  it.each([false, true])('asks only for the caller’s own rows (admin: %s)', (isAdmin) => {
+    const {c, sent, paths} = setup(true, isAdmin);
+    expect(c.isAdmin()).toBe(false);
+    expect(paths.sort()).toEqual([
+      '/usage', '/usage/breakdown', '/usage/breakdown', '/usage/timeseries', '/usage/timeseries',
+    ]);
+    expect(sent.every((r) => r.context.get(VIEW_AS_OVERRIDE) === 'mine')).toBe(true);
+    expect(sent.find((r) => r.url.endsWith('/usage'))!.params.get('own_only')).toBe('true');
+    expect(sent.map((r) => r.params.get('group_by'))).not.toContain('user');
+    expect(c.tsDims.map((d) => d.key)).toEqual(['model', 'project']);
+  });
+
+  it('leaves the admin page as it was: the fleet, unless the switch says otherwise', () => {
+    const {c, sent, paths} = setup(false, true);
+    expect(c.isAdmin()).toBe(true);
+    expect(paths).toEqual(expect.arrayContaining(['/usage/v2', '/stats/agents', '/stats/daily']));
+    expect(sent.find((r) => r.url.endsWith('/usage'))!.params.has('own_only')).toBe(false);
+    expect(sent.find((r) => r.url.endsWith('/usage'))!.context.get(VIEW_AS_OVERRIDE)).toBe('all');
+  });
+
+  it('shows an unknown price as a dash, never as $0.00', () => {
+    const {c} = setup(true, false);
+    expect([c.costOrDash(0), c.costOrDash(undefined), c.costOrDash(1.1)]).toEqual(['—', '—', '$1.10']);
+    c.tsMetric.set('cost');
+    expect([c.fmtShort(0), c.fmtMetric(0), c.fmtShort(2)]).toEqual(['—', '—', '$2.00']);
   });
 });

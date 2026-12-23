@@ -366,6 +366,12 @@ at the provider's price. Claude and OpenAI's models since GPT-5.6 charge 1.25
 times the input price for a write; many others charge nothing extra. Where no
 cache price is listed, SRW uses the input price.
 
+Where people see what it cost: the line above a session's message box shows
+the cost of that session so far, and **Settings > Usage** shows everything
+their own sessions and jobs used, by model and project. A dash means that no
+price is known for the model, not that it was free. **Administration > Usage**
+shows the whole installation to an administrator.
+
 ## Fully self-hosted models
 
 OpenRouter is a convenience, not a requirement. Your own OpenAI-compatible

@@ -148,6 +148,13 @@ deployment authorization.
 - **Progress**: a collapsible checklist shows the agent's current todos; a
   token-usage panel shows context fill; reasoning and tool calls can be
   expanded or collapsed.
+- **Cost**: the figure at the right of the line above the message box is what
+  this session's model calls have cost so far, about 3 minutes behind. Pressing
+  it says what it covers. A dash means that the cost is unknown (most often:
+  no price is set for the model), not that it was free. **Settings → Usage**
+  shows everything the user's own sessions and jobs used, by model and
+  project. The agent has no tool that reads a cost: when the user asks what a
+  chat or a day cost, name these two places instead of guessing.
 - **Chat display**: whether reasoning blocks and tool calls start expanded or
   collapsed, the reading width, the text size, and how officer logs fold are
   set in **Settings → General → Chat display**, not inside the session. They

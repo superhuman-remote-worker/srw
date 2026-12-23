@@ -19,14 +19,15 @@ import {
 import {ApiService} from '../../../core/services/api.service';
 import {UserService} from '../../../core/services/user.service';
 import {AgentStatistics, DailyStatistics, JobStatistics} from '../../../core/models/api.model';
-import {TranslocoPipe} from '@jsverse/transloco';
+import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
+import {ActivatedRoute} from '@angular/router';
 
 /**
- * Admin → Usage & Cost (Slice 4). Read-only surface over the usage_events
- * ledger via `GET /api/usage`: LLM tokens plus dimensionally separate workspace
- * CPU and memory, aggregated by (category, unit) over a selectable window.
- * Costs are $0 until rates are configured — the value today is the measured
- * quantities + attribution.
+ * Usage & Cost (Slice 4). Read-only surface over the usage_events ledger via
+ * `GET /api/usage`: LLM tokens plus dimensionally separate workspace CPU and
+ * memory, aggregated by (category, unit) over a selectable window. A cost
+ * exists only where a rate is configured. Two routes: Administration → Usage,
+ * and Settings → Usage with the user's own work (route data `own`).
  */
 @Component({
   selector: 'app-admin-usage',
@@ -38,7 +39,7 @@ import {TranslocoPipe} from '@jsverse/transloco';
       <div class="admin-container">
         <div class="page-header">
           <app-sidebar-toggle />
-          <h1 class="page-title">Usage &amp; Cost</h1>
+          <h1 class="page-title">{{ (own ? 'admin.usage.own.title' : 'admin.usage.title') | transloco }}</h1>
           <div class="page-controls">
             <div class="seg">
               @for (w of windows; track w.hours) {
@@ -49,26 +50,30 @@ import {TranslocoPipe} from '@jsverse/transloco';
             <div class="seg">
               @for (o of refreshOptions; track o.ms) {
                 <button type="button" class="seg-btn"
-                  [class.active]="refreshIntervalMs() === o.ms" (click)="setRefresh(o.ms)">{{ o.label }}</button>
+                  [class.active]="refreshIntervalMs() === o.ms" (click)="setRefresh(o.ms)">{{ o.ms ? o.label : ('admin.usage.refreshOff' | transloco) }}</button>
               }
             </div>
             @if (isAdmin()) {
-              <label class="scope-switch" [class.on]="viewAllData()" [title]="scopeHint()">
+              <label class="scope-switch" [class.on]="viewAllData()" [title]="(viewAllData() ? 'admin.usage.scopeAllHint' : 'admin.usage.scopeOwnHint') | transloco">
                 <input type="checkbox" [checked]="viewAllData()" (change)="setViewAllData($event)" />
                 <span class="switch-track"><span class="switch-thumb"></span></span>
-                <span class="switch-label">All data</span>
+                <span class="switch-label">{{ 'admin.usage.allData' | transloco }}</span>
               </label>
             }
           </div>
         </div>
         <p class="page-desc">
-          {{ 'admin.usage.pageDescCloud' | transloco }}
+          {{ (own ? 'admin.usage.own.desc' : 'admin.usage.pageDescCloud') | transloco }}
         </p>
+        <p class="page-desc page-note">{{ 'admin.usage.noPriceNote' | transloco }}</p>
+        @if (isAdmin() && usage.v2Off()) {
+          <p class="page-desc page-note" data-testid="usage-v2-off">{{ 'admin.usage.v2Off' | transloco }}</p>
+        }
 
         <section class="kpi-row">
-          <div class="kpi-card"><span class="kpi-label">Tokens</span>
+          <div class="kpi-card"><span class="kpi-label">{{ 'admin.usage.tokens' | transloco }}</span>
             <span class="kpi-value">{{ fmtQty(tokensTotal()) }}</span></div>
-          <div class="kpi-card"><span class="kpi-label">Cache hit</span>
+          <div class="kpi-card"><span class="kpi-label">{{ 'admin.usage.cacheHit' | transloco }}</span>
             <span class="kpi-value">{{ fmtPct(cacheHitRatio()) }}</span></div>
           <div class="kpi-card"><span class="kpi-label">{{ 'admin.usage.vcpuHours' | transloco }}</span>
             <span class="kpi-value">{{ fmtQty(vcpuHours()) }}</span></div>
@@ -86,12 +91,15 @@ import {TranslocoPipe} from '@jsverse/transloco';
             <div class="kpi-card"><span class="kpi-label">{{ 'admin.usage.volumeHours' | transloco }}</span>
               <span class="kpi-value">{{ fmtQty(volumeHours()) }}</span></div>
           }
-          <div class="kpi-card"><span class="kpi-label">Events</span>
+          <div class="kpi-card"><span class="kpi-label">{{ 'admin.usage.events' | transloco }}</span>
             <span class="kpi-value">{{ fmtQty(eventsTotal()) }}</span></div>
-          <div class="kpi-card"><span class="kpi-label">Jobs completed</span>
-            <span class="kpi-value">{{ fmtQty(jobStats()?.completed ?? 0) }}</span></div>
+          <!-- Counts every job the user can see, colleagues' included. -->
+          @if (!own) {
+            <div class="kpi-card"><span class="kpi-label">{{ 'admin.usage.jobsCompleted' | transloco }}</span>
+              <span class="kpi-value">{{ fmtQty(jobStats()?.completed ?? 0) }}</span></div>
+          }
           @if (isAdmin()) {
-            <div class="kpi-card"><span class="kpi-label">Agents in-field</span>
+            <div class="kpi-card"><span class="kpi-label">{{ 'admin.usage.agentsInField' | transloco }}</span>
               <span class="kpi-value">{{ agentStats()?.working ?? 0 }}</span></div>
           }
         </section>
@@ -144,18 +152,18 @@ import {TranslocoPipe} from '@jsverse/transloco';
 
         <section class="admin-section">
           <div class="explorer-head">
-            <h2 class="section-title">Usage over time</h2>
+            <h2 class="section-title">{{ 'admin.usage.overTime' | transloco }}</h2>
             <div class="explorer-toggles">
               <div class="seg">
                 @for (d of tsDims; track d.key) {
                   <button type="button" class="seg-btn" [class.active]="tsDim() === d.key"
-                    (click)="tsDim.set(d.key)">{{ d.label }}</button>
+                    (click)="tsDim.set(d.key)">{{ d.labelKey | transloco }}</button>
                 }
               </div>
               <div class="seg">
                 @for (m of tsMetrics; track m.key) {
                   <button type="button" class="seg-btn" [class.active]="tsMetric() === m.key"
-                    (click)="tsMetric.set(m.key)">{{ m.label }}</button>
+                    (click)="tsMetric.set(m.key)">{{ m.labelKey | transloco }}</button>
                 }
               </div>
             </div>
@@ -191,14 +199,14 @@ import {TranslocoPipe} from '@jsverse/transloco';
                   </svg>
                   <div class="donut-center">
                     <span class="donut-total">{{ c.grandLabel }}</span>
-                    <span class="donut-cap">{{ metricLabel() }}</span>
+                    <span class="donut-cap">{{ metricLabelKey() | transloco }}</span>
                   </div>
                 </div>
                 <ul class="legend">
                   @for (l of c.legend; track l.key) {
                     <li class="legend-item">
                       <span class="swatch" [style.background]="l.color"></span>
-                      <span class="lg-label">{{ l.label }}</span>
+                      <span class="lg-label">{{ l.rest ? ('admin.usage.other' | transloco: {count: l.rest}) : l.label }}</span>
                       <span class="lg-val">{{ fmtMetric(l.total) }}</span>
                     </li>
                   }
@@ -206,65 +214,66 @@ import {TranslocoPipe} from '@jsverse/transloco';
               </div>
             </div>
           } @else {
-            <p class="empty-state">No time-series usage in this window.</p>
+            <p class="empty-state">{{ 'admin.usage.noTimeseries' | transloco }}</p>
           }
         </section>
 
         <section class="admin-section">
           <div class="section-head">
-            <h2 class="section-title">By category</h2>
-            <span class="total">Total: {{ fmtCost(summary()?.total_cost_usd ?? 0) }}</span>
+            <h2 class="section-title">{{ 'admin.usage.byCategory' | transloco }}</h2>
+            <span class="total">{{ 'admin.usage.total' | transloco }}: {{ costOrDash(summary()?.total_cost_usd) }}</span>
           </div>
 
           @if (usage.loading()) {
-            <p class="muted">Loading…</p>
+            <p class="muted">{{ 'admin.usage.loading' | transloco }}</p>
           } @else if (summary() && !summary()!.available) {
             <p class="empty-state">
-              Usage metering is not enabled on this deployment.
+              {{ 'admin.usage.meteringOff' | transloco }}
             </p>
           } @else if (!hasData()) {
-            <p class="empty-state">No usage recorded in this window.</p>
+            <p class="empty-state">{{ 'admin.usage.noUsage' | transloco }}</p>
           } @else {
             <div class="usage-table">
               <div class="usage-header">
-                <span class="col-cat">Category</span>
-                <span class="col-unit">Unit</span>
-                <span class="col-num">Quantity</span>
-                <span class="col-num">Events</span>
-                <span class="col-num">Cost</span>
+                <span class="col-cat">{{ 'admin.usage.category' | transloco }}</span>
+                <span class="col-unit">{{ 'admin.usage.unit' | transloco }}</span>
+                <span class="col-num">{{ 'admin.usage.quantity' | transloco }}</span>
+                <span class="col-num">{{ 'admin.usage.events' | transloco }}</span>
+                <span class="col-num">{{ 'admin.usage.cost' | transloco }}</span>
               </div>
               @for (r of rows(); track r.category + ':' + r.unit) {
                 <div class="usage-row">
-                  <span class="col-cat">{{ catLabel(r.category) }}</span>
+                  <span class="col-cat">{{ catKey(r.category) ? (catKey(r.category)! | transloco) : r.category }}</span>
                   <span class="col-unit mono">{{ r.unit }}</span>
                   <span class="col-num">{{ fmtQty(r.quantity) }}</span>
                   <span class="col-num">{{ r.events }}</span>
-                  <span class="col-num">{{ fmtCost(r.cost_usd) }}</span>
+                  <span class="col-num">{{ costOrDash(r.cost_usd) }}</span>
                 </div>
               }
             </div>
           }
         </section>
 
-        @if (userRows().length > 0) {
+        <!-- One's own page would show one row: the user. -->
+        @if (!own && userRows().length > 0) {
           <section class="admin-section">
-            <h2 class="section-title">{{ isAdmin() ? 'Consumption by user' : 'My consumption' }}</h2>
+            <h2 class="section-title">{{ (isAdmin() ? 'admin.usage.byUser' : 'admin.usage.mine') | transloco }}</h2>
             <div class="breakdown-table">
               <div class="breakdown-header">
-                <span class="col-wide">User</span>
-                <span class="col-role">Role</span>
-                <span class="col-num">Prompt tok.</span>
-                <span class="col-num">Compl. tok.</span>
+                <span class="col-wide">{{ 'admin.usage.user' | transloco }}</span>
+                <span class="col-role">{{ 'admin.usage.role' | transloco }}</span>
+                <span class="col-num">{{ 'admin.usage.promptTokens' | transloco }}</span>
+                <span class="col-num">{{ 'admin.usage.completionTokens' | transloco }}</span>
                 <span class="col-num">{{ 'admin.usage.vcpuHoursShort' | transloco }}</span>
                 <span class="col-num">{{ 'admin.usage.memoryGibHoursShort' | transloco }}</span>
-                <span class="col-num">Events</span>
-                <span class="col-share">Share</span>
-                <span class="col-num">Cost</span>
+                <span class="col-num">{{ 'admin.usage.events' | transloco }}</span>
+                <span class="col-share">{{ 'admin.usage.share' | transloco }}</span>
+                <span class="col-num">{{ 'admin.usage.cost' | transloco }}</span>
               </div>
               @for (r of userRows(); track r.label) {
                 <div class="breakdown-row">
                   <span class="col-wide">{{ r.label }}</span>
-                  <span class="col-role">{{ r.role }}</span>
+                  <span class="col-role">{{ (r.admin ? 'admin.usage.roleAdmin' : 'admin.usage.roleUser') | transloco }}</span>
                   <span class="col-num">{{ fmtQty(r.prompt) }}</span>
                   <span class="col-num">{{ fmtQty(r.completion) }}</span>
                   <span class="col-num">{{ fmtQty(r.vcpu) }}</span>
@@ -274,7 +283,7 @@ import {TranslocoPipe} from '@jsverse/transloco';
                   </span>
                   <span class="col-num">{{ r.events }}</span>
                   <span class="col-share"><span class="share-bar" [style.width.%]="r.share * 100"></span></span>
-                  <span class="col-num">{{ r.cost ? fmtCost(r.cost) : '—' }}</span>
+                  <span class="col-num">{{ costOrDash(r.cost) }}</span>
                 </div>
               }
             </div>
@@ -283,16 +292,16 @@ import {TranslocoPipe} from '@jsverse/transloco';
 
         @if (modelRows().length > 0) {
           <section class="admin-section">
-            <h2 class="section-title">By model</h2>
+            <h2 class="section-title">{{ 'admin.usage.byModel' | transloco }}</h2>
             <div class="breakdown-table">
               <div class="breakdown-header model-grid">
-                <span class="col-wide">Model</span>
-                <span class="col-num">Prompt tok.</span>
-                <span class="col-num">Cached tok.</span>
-                <span class="col-num">Cache hit</span>
-                <span class="col-num">Compl. tok.</span>
-                <span class="col-num">Events</span>
-                <span class="col-num">Cost</span>
+                <span class="col-wide">{{ 'admin.usage.model' | transloco }}</span>
+                <span class="col-num">{{ 'admin.usage.promptTokens' | transloco }}</span>
+                <span class="col-num">{{ 'admin.usage.cachedTokens' | transloco }}</span>
+                <span class="col-num">{{ 'admin.usage.cacheHit' | transloco }}</span>
+                <span class="col-num">{{ 'admin.usage.completionTokens' | transloco }}</span>
+                <span class="col-num">{{ 'admin.usage.events' | transloco }}</span>
+                <span class="col-num">{{ 'admin.usage.cost' | transloco }}</span>
               </div>
               @for (r of modelRows(); track r.label) {
                 <div class="breakdown-row model-grid">
@@ -302,7 +311,7 @@ import {TranslocoPipe} from '@jsverse/transloco';
                   <span class="col-num">{{ fmtPct(r.cacheHit) }}</span>
                   <span class="col-num">{{ fmtQty(r.completion) }}</span>
                   <span class="col-num">{{ r.events }}</span>
-                  <span class="col-num">{{ r.cost ? fmtCost(r.cost) : '—' }}</span>
+                  <span class="col-num">{{ costOrDash(r.cost) }}</span>
                 </div>
               }
             </div>
@@ -311,15 +320,15 @@ import {TranslocoPipe} from '@jsverse/transloco';
 
         @if (projectRows().length > 0) {
           <section class="admin-section">
-            <h2 class="section-title">By project</h2>
+            <h2 class="section-title">{{ 'admin.usage.byProject' | transloco }}</h2>
             <div class="breakdown-table">
               <div class="breakdown-header project-grid">
-                <span class="col-wide">Project</span>
-                <span class="col-num">Tokens</span>
+                <span class="col-wide">{{ 'admin.usage.project' | transloco }}</span>
+                <span class="col-num">{{ 'admin.usage.tokens' | transloco }}</span>
                 <span class="col-num">{{ 'admin.usage.vcpuHoursShort' | transloco }}</span>
                 <span class="col-num">{{ 'admin.usage.memoryGibHoursShort' | transloco }}</span>
-                <span class="col-num">Events</span>
-                <span class="col-num">Cost</span>
+                <span class="col-num">{{ 'admin.usage.events' | transloco }}</span>
+                <span class="col-num">{{ 'admin.usage.cost' | transloco }}</span>
               </div>
               @for (r of projectRows(); track r.label) {
                 <div class="breakdown-row project-grid">
@@ -331,7 +340,7 @@ import {TranslocoPipe} from '@jsverse/transloco';
                     {{ r.memory === null ? '—' : fmtQty(r.memory) }}
                   </span>
                   <span class="col-num">{{ r.events }}</span>
-                  <span class="col-num">{{ r.cost ? fmtCost(r.cost) : '—' }}</span>
+                  <span class="col-num">{{ costOrDash(r.cost) }}</span>
                 </div>
               }
             </div>
@@ -340,10 +349,10 @@ import {TranslocoPipe} from '@jsverse/transloco';
 
         @if (dailyBars(); as d) {
           <section class="admin-section throughput">
-            <h2 class="section-title">Job throughput</h2>
+            <h2 class="section-title">{{ 'admin.usage.throughput' | transloco }}</h2>
             <div class="bar-chart" [style.gap.px]="d.gap">
               @for (b of d.bars; track b.date) {
-                <div class="bar-col" [title]="b.date + ': ' + b.completed + ' completed'">
+                <div class="bar-col" [title]="b.date + ': ' + ('admin.usage.completedCount' | transloco: {count: b.completed})">
                   <div class="bar-fill" [style.height.%]="b.height"></div>
                 </div>
               }
@@ -358,12 +367,12 @@ import {TranslocoPipe} from '@jsverse/transloco';
 
         @if (isAdmin()) {
           <section class="admin-section fleet-status">
-            <h2 class="section-title">Fleet status</h2>
+            <h2 class="section-title">{{ 'admin.usage.fleet' | transloco }}</h2>
             <div class="fleet-list">
-              <div class="fleet-item"><span class="fleet-label">In-field</span><span class="fleet-count">{{ agentStats()?.working ?? 0 }}</span></div>
-              <div class="fleet-item"><span class="fleet-label">Idle</span><span class="fleet-count">{{ agentStats()?.ready ?? 0 }}</span></div>
-              <div class="fleet-item"><span class="fleet-label">Standing by</span><span class="fleet-count">{{ agentStats()?.booting ?? 0 }}</span></div>
-              <div class="fleet-item"><span class="fleet-label">Signal lost</span><span class="fleet-count">{{ (agentStats()?.offline ?? 0) + (agentStats()?.failed ?? 0) }}</span></div>
+              <div class="fleet-item"><span class="fleet-label">{{ 'admin.usage.inField' | transloco }}</span><span class="fleet-count">{{ agentStats()?.working ?? 0 }}</span></div>
+              <div class="fleet-item"><span class="fleet-label">{{ 'admin.usage.idle' | transloco }}</span><span class="fleet-count">{{ agentStats()?.ready ?? 0 }}</span></div>
+              <div class="fleet-item"><span class="fleet-label">{{ 'admin.usage.standingBy' | transloco }}</span><span class="fleet-count">{{ agentStats()?.booting ?? 0 }}</span></div>
+              <div class="fleet-item"><span class="fleet-label">{{ 'admin.usage.signalLost' | transloco }}</span><span class="fleet-count">{{ (agentStats()?.offline ?? 0) + (agentStats()?.failed ?? 0) }}</span></div>
             </div>
           </section>
         }
@@ -389,6 +398,10 @@ import {TranslocoPipe} from '@jsverse/transloco';
         gap: 12px;
         flex-wrap: wrap;
         margin-bottom: 8px;
+      }
+      .page-desc + .page-note {
+        margin-top: -12px;
+        font-size: 12px;
       }
       .page-controls {
         margin-left: auto;
@@ -939,7 +952,11 @@ export class AdminUsageComponent implements OnInit, OnDestroy {
   protected readonly usage = inject(AdminUsageService);
   private readonly api = inject(ApiService);
   private readonly users = inject(UserService);
-  readonly isAdmin = computed(() => this.users.currentUser()?.is_admin === true);
+  private readonly i18n = inject(TranslocoService);
+  /** /settings/usage: the user's own work, for everyone. An admin gets the same
+   *  page there, without the fleet. What it may show is the API's to decide. */
+  readonly own = inject(ActivatedRoute, {optional: true})?.snapshot?.data?.['own'] === true;
+  readonly isAdmin = computed(() => !this.own && this.users.currentUser()?.is_admin === true);
 
   readonly windows = [
     {label: '8h', hours: 8, statsDays: 1},
@@ -1116,7 +1133,7 @@ export class AdminUsageComponent implements OnInit, OnDestroy {
     const max = Math.max(1, ...rows.map((r) => r.events));
     return rows.map((r) => ({
       label: r.label,
-      role: r.is_admin ? 'Admin' : 'User',
+      admin: r.is_admin === true,
       prompt: this.uncachedPrompt(r.units)
         + this.unitQty(r.units, 'cached-prompt-token'),
       completion: this.unitQty(r.units, 'completion-token'),
@@ -1131,14 +1148,14 @@ export class AdminUsageComponent implements OnInit, OnDestroy {
 
   // ---- Usage-over-time explorer (stacked timeline + composition donut) ----
   readonly tsDims = [
-    {key: 'model', label: 'Model'},
-    {key: 'user', label: 'User'},
-    {key: 'project', label: 'Project'},
-  ] as const;
+    {key: 'model' as BreakdownDim, labelKey: 'admin.usage.model'},
+    ...(this.own ? [] : [{key: 'user' as BreakdownDim, labelKey: 'admin.usage.user'}]),
+    {key: 'project' as BreakdownDim, labelKey: 'admin.usage.project'},
+  ];
   readonly tsMetrics = [
-    {key: 'tokens', label: 'Tokens'},
-    {key: 'cost', label: 'Cost'},
-    {key: 'events', label: 'Events'},
+    {key: 'tokens', labelKey: 'admin.usage.tokens'},
+    {key: 'cost', labelKey: 'admin.usage.cost'},
+    {key: 'events', labelKey: 'admin.usage.events'},
   ] as const;
   readonly tsDim = signal<BreakdownDim>('model');
   readonly tsMetric = signal<'tokens' | 'cost' | 'events'>('tokens');
@@ -1170,13 +1187,15 @@ export class AdminUsageComponent implements OnInit, OnDestroy {
       label: t.s.label,
       color: this.PALETTE[i % this.PALETTE.length],
       total: t.total,
+      rest: 0,
     }));
     if (rest.length) {
       legend.push({
         key: '__other__',
-        label: `Other (${rest.length})`,
+        label: this.i18n.translate('admin.usage.other', {count: rest.length}),
         color: this.OTHER_COLOR,
         total: rest.reduce((a, t) => a + t.total, 0),
+        rest: rest.length,
       });
     }
     const grandTotal = legend.reduce((a, l) => a + l.total, 0);
@@ -1263,16 +1282,16 @@ export class AdminUsageComponent implements OnInit, OnDestroy {
       });
   });
 
-  metricLabel(): string {
-    return this.tsMetrics.find((m) => m.key === this.tsMetric())?.label ?? '';
+  metricLabelKey(): string {
+    return this.tsMetrics.find((m) => m.key === this.tsMetric())!.labelKey;
   }
 
   fmtMetric(n: number): string {
-    return this.tsMetric() === 'cost' ? this.fmtCost(n) : this.fmtQty(n);
+    return this.tsMetric() === 'cost' ? this.costOrDash(n) : this.fmtQty(n);
   }
 
   fmtShort(n: number): string {
-    if (this.tsMetric() === 'cost') return this.fmtCost(n);
+    if (this.tsMetric() === 'cost') return this.costOrDash(n);
     const a = Math.abs(n);
     if (a >= 1e9) return (n / 1e9).toFixed(1) + 'B';
     if (a >= 1e6) return (n / 1e6).toFixed(1) + 'M';
@@ -1288,7 +1307,7 @@ export class AdminUsageComponent implements OnInit, OnDestroy {
   private readonly SCOPE_KEY = 'srw.usageViewAll';
   readonly viewAllData = signal<boolean>(this.loadViewAllPref());
   readonly scopeOverride = computed<'all' | 'mine' | null>(() =>
-    this.isAdmin() ? (this.viewAllData() ? 'all' : 'mine') : null,
+    this.own ? 'mine' : this.isAdmin() ? (this.viewAllData() ? 'all' : 'mine') : null,
   );
 
   private scopeStorageKey(): string {
@@ -1313,14 +1332,8 @@ export class AdminUsageComponent implements OnInit, OnDestroy {
     }
     this.reloadAll();
   }
-  scopeHint(): string {
-    return this.viewAllData()
-      ? 'Showing all usage — overrides your global view-as-me mode on this page'
-      : 'Showing only your own usage on this page';
-  }
-
   readonly refreshOptions = [
-    {label: 'Off', ms: 0}, {label: '10s', ms: 10000},
+    {label: '', ms: 0}, {label: '10s', ms: 10000},
     {label: '30s', ms: 30000}, {label: '1m', ms: 60000},
   ] as const;
   readonly refreshIntervalMs = signal<number>(0);
@@ -1341,16 +1354,18 @@ export class AdminUsageComponent implements OnInit, OnDestroy {
     const usageWindow = this.currentUsageWindow();
     const statsDays = this.currentStatsDays();
     const scope = this.scopeOverride();
-    this.usage.loadUsage(usageWindow, scope);
+    this.usage.loadUsage(usageWindow, scope, this.own);
+    this.usage.loadBreakdown('model', usageWindow, scope);
+    this.usage.loadBreakdown('project', usageWindow, scope);
+    this.usage.loadTimeseries('model', usageWindow, scope);
+    this.usage.loadTimeseries('project', usageWindow, scope);
+    // The rest answers for every user and job the caller can see.
+    if (this.own) return;
     this.usage.loadUsageV2(usageWindow, scope);
     this.api.getJobStatistics().subscribe((s) => this.jobStats.set(s));
     if (this.isAdmin()) this.api.getAgentStatistics().subscribe((s) => this.agentStats.set(s));
     this.usage.loadBreakdown('user', usageWindow, scope);
-    this.usage.loadBreakdown('model', usageWindow, scope);
-    this.usage.loadBreakdown('project', usageWindow, scope);
     this.usage.loadTimeseries('user', usageWindow, scope);
-    this.usage.loadTimeseries('model', usageWindow, scope);
-    this.usage.loadTimeseries('project', usageWindow, scope);
     this.api.getDailyStatistics(statsDays).subscribe((stats) => this.daily.set(stats));
   }
 
@@ -1387,6 +1402,12 @@ export class AdminUsageComponent implements OnInit, OnDestroy {
     return '$' + (n ?? 0).toFixed(2);
   }
 
+  /** The ledger's sums count "no price known" as 0, so a zero is no claim that
+   *  something was free: it reads as a dash (the page says so once). */
+  costOrDash(n: number | null | undefined): string {
+    return n ? this.fmtCost(n) : '—';
+  }
+
   fmtCurrency(n: number, currency: string): string {
     try {
       return new Intl.NumberFormat(undefined, {
@@ -1404,9 +1425,7 @@ export class AdminUsageComponent implements OnInit, OnDestroy {
     return ((n ?? 0) * 100).toFixed(1) + '%';
   }
 
-  catLabel(c: string): string {
-    if (c === 'llm') return 'LLM';
-    if (c === 'compute') return 'Compute';
-    return c;
+  catKey(c: string): string | null {
+    return c === 'llm' || c === 'compute' ? `admin.usage.cat.${c}` : null;
   }
 }

@@ -30,6 +30,14 @@ const ADMIN_CHILD_PATHS = [
   'cloud',
 ];
 
+describe('app.routes — the own usage page', () => {
+  it('is open to every signed-in user and asks for their own work only', () => {
+    const usage = routes.find((r) => r.path === 'settings/usage');
+    expect(usage?.canActivate).toEqual([authGuard]);
+    expect(usage?.data).toEqual({own: true});
+  });
+});
+
 describe('app.routes — admin section shell', () => {
   const admin = routes.find((r) => r.path === 'admin');
 

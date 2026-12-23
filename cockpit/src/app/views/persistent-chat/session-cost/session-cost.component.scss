@@ -1,0 +1,61 @@
+@use '../../../../styles/variables' as v;
+
+/* The chip stands in the token strip; its explanation floats above the strip
+   (the strip is the containing block), so opening it moves nothing. */
+:host {
+  display: block;
+  flex-shrink: 0;
+  margin-inline-start: auto;
+}
+
+.cost {
+  display: inline-flex;
+  align-items: baseline;
+  gap: v.$space-xs;
+  min-height: 28px;
+  padding: 0 v.$space-xs;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-mono, monospace);
+  font-size: 12px;
+  line-height: 28px;
+  cursor: pointer;
+
+  &:hover {
+    background: var(--surface-1);
+  }
+}
+
+.cost__label {
+  color: var(--text-muted);
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.cost__value {
+  font-variant-numeric: tabular-nums;
+}
+
+.cost__detail {
+  position: absolute;
+  inset-inline-end: 0;
+  bottom: calc(100% + 4px);
+  z-index: 5;
+  width: max-content;
+  max-width: min(360px, 100%);
+  margin: 0;
+  padding: v.$space-sm v.$space-12;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-surface);
+  background: var(--surface-0);
+  color: var(--text-primary);
+  font-size: v.$font-size-xs;
+  line-height: 1.45;
+
+  a {
+    color: var(--accent-color);
+  }
+}

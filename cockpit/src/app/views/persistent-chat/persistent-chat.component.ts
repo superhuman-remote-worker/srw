@@ -91,6 +91,7 @@ import {CitationsPanelComponent} from './citations-panel/citations-panel.compone
 import {CloudReviewDialogComponent} from '../job-diff-review/cloud-review-dialog.component';
 import {CloudReviewBannerComponent} from './cloud-review-banner/cloud-review-banner.component';
 import {CloudFoldersNoticeComponent} from './cloud-folders-notice/cloud-folders-notice.component';
+import {SessionCostComponent} from './session-cost/session-cost.component';
 import {DraftTargetComponent} from './draft-target/draft-target.component';
 import {McpQuestionCardComponent} from './mcp-question-card/mcp-question-card.component';
 import {SshConnectPanelComponent} from './ssh-connect-panel/ssh-connect-panel.component';
@@ -1195,6 +1196,7 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
         CloudReviewBannerComponent,
     CloudFoldersNoticeComponent,
         DraftTargetComponent,
+        SessionCostComponent,
         McpQuestionCardComponent,
         SshConnectPanelComponent,
         ChatEmptyStateComponent,
@@ -2551,6 +2553,7 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
             }
           </div>
         }
+        <app-session-cost />
         </div>
         <div
           class="composer"

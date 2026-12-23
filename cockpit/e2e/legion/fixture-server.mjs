@@ -387,6 +387,34 @@ async function answerApi(req, res, method, pathname, query) {
     return json(res, 404, {detail: 'No workspace defaults'});
   }
 
+  // ---- the usage ledger: one session's cost (`ref_id`) and /settings/usage ----
+  if (pathname === '/api/usage' && method === 'GET') {
+    const one = query.has('ref_id');
+    const rows = USAGE_ROWS.map(({priced_events, ...row}) => (one ? {...row, priced_events} : row));
+    const total = rows.reduce((sum, row) => sum + row.cost_usd, 0);
+    return json(res, 200, {
+      by_category: rows,
+      total_cost_usd: total,
+      cache_hit_ratio: 0.91,
+      cloud_estimates: [],
+      available: true,
+      ...(one ? {cost: {usd: total, complete: false, priced_events: 84, events: 98}} : {}),
+    });
+  }
+  if (pathname === '/api/usage/breakdown' && method === 'GET') {
+    return json(res, 200, {available: true, group_by: query.get('group_by'), rows: usageRowsBy(query.get('group_by'))});
+  }
+  if (pathname === '/api/usage/timeseries' && method === 'GET') {
+    const days = Array.from({length: 14}, (_, i) => `2026-12-${String(i + 1).padStart(2, '0')}`);
+    return json(res, 200, {
+      available: true, group_by: query.get('group_by'), days,
+      series: usageRowsBy(query.get('group_by')).map((row, s) => ({
+        key: row.key, label: row.label, events: row.events,
+        points: days.map((day, i) => ({day, tokens: 40_000 * ((i + s) % 5), cost_usd: row.cost_usd / 14, events: 3})),
+      })),
+    });
+  }
+
   // ---- a live session: /sessions/<LIVE_THREAD_ID> ----
   const livePath = /^\/api\/(persistent\/threads|sessions)\/([0-9a-f-]{36})(\/.*)?$/.exec(pathname);
   if (livePath && livePath[2] === LIVE_THREAD_ID) {
@@ -399,6 +427,28 @@ async function answerApi(req, res, method, pathname, query) {
 // The header and composer use the fixture's "Plan the week" session on
 // the stateless lane. The chat attaches through its own event stream.
 // ---------------------------------------------------------------------------
+
+const usageRow = (category, unit, quantity, cost_usd, events, priced_events) =>
+  ({category, unit, quantity, cost_usd, events, priced_events});
+const USAGE_ROWS = [
+  usageRow('compute', 'gib-hour', 14.25, 0, 7, 0),
+  usageRow('compute', 'vcpu-hour', 7.12, 0, 7, 0),
+  usageRow('llm', 'cached-prompt-token', 1_936_000, 0.097, 28, 28),
+  usageRow('llm', 'completion-token', 18_400, 0.037, 28, 28),
+  usageRow('llm', 'prompt-token', 193_400, 0.967, 28, 28),
+];
+/** The longest names on record, and one model without a price. */
+function usageRowsBy(dim) {
+  const units = {
+    'prompt-token': {quantity: 193_400, cost_usd: 0, events: 28},
+    'cached-prompt-token': {quantity: 1_936_000, cost_usd: 0, events: 28},
+    'completion-token': {quantity: 18_400, cost_usd: 0, events: 28},
+  };
+  const names = dim === 'model'
+    ? ['muse-spark-1.3-contributor', 'openrouter/deepseek/deepseek-v4.1-flash-20261104:free']
+    : ['Research and Development Platform, Northern Region (2026/2027)', "Ada Fixture's Project"];
+  return names.map((label, i) => ({key: `${dim}-${i}`, label, events: 84, cost_usd: i ? 0 : 1.101, units}));
+}
 
 const LIVE_THREAD_ID = '00000005-0000-4000-8000-000000000008';
 const LIVE_ACTIVATION = '77777777-1111-4000-8000-000000000003';

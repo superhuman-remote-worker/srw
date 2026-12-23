@@ -835,10 +835,13 @@ export class SidebarComponent {
         ],
       },
       {labelKey: 'settings.nav.groupAccess', items: access},
-      // A view, not a setting, for every user: placed last before
-      // Administration, so an admin finds it just above Usage (owner,
+      // Views, not settings, for every user: placed last before
+      // Administration, so an admin finds the legion just above it (owner,
       // 2026-12-08).
-      {labelKey: 'settings.nav.groupOverview', items: [{path: '/settings/legion', labelKey: 'settings.nav.legion'}]},
+      {labelKey: 'settings.nav.groupOverview', items: [
+        {path: '/settings/usage', labelKey: 'settings.nav.usage'},
+        {path: '/settings/legion', labelKey: 'settings.nav.legion'},
+      ]},
     ];
     if (this.userService.currentUser()?.is_admin) {
       groups.push({

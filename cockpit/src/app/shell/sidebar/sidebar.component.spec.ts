@@ -210,8 +210,11 @@ describe('SidebarComponent settings rail', () => {
     ]);
   });
 
-  it('lists the legion for every user, under Overview, just before an admin\'s Administration', () => {
-    const overview = {labelKey: 'settings.nav.groupOverview', items: [{path: '/settings/legion', labelKey: 'settings.nav.legion'}]};
+  it('lists the own usage and the legion for every user, under Overview, just before an admin\'s Administration', () => {
+    const overview = {labelKey: 'settings.nav.groupOverview', items: [
+      {path: '/settings/usage', labelKey: 'settings.nav.usage'},
+      {path: '/settings/legion', labelKey: 'settings.nav.legion'},
+    ]};
     expect(create({url: '/settings/general', isAdmin: false}).component.settingsGroups().at(-1)).toEqual(overview);
     expect(create({url: '/settings/general', isAdmin: true}).component.settingsGroups().at(-2)).toEqual(overview);
   });
