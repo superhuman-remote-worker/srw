@@ -1724,14 +1724,29 @@ def _complete_phase_with_git(
             f"[Phase {phase_number} {phase_type.title()}] Complete - "
             f"archived {todos_archived} todos"
         )
-        git_mgr.commit(commit_msg, allow_empty=True)
-        logger.debug(f"Committed phase completion: {commit_msg}")
+        head_before = git_mgr.get_current_commit()
+        committed = git_mgr.commit(commit_msg, allow_empty=True)
+        head = git_mgr.get_current_commit()
+        if head and head == head_before:
+            committed = False
 
         # Tag the completion commit (namespaced by job short ID, create-once)
         short_id = job_id[:8]
         tag_name = f"{short_id}-phase-{phase_number}-{phase_type}-complete"
-        tag_ok = git_mgr.tag(tag_name, f"Phase {phase_number} {phase_type} complete")
-        logger.debug(f"Tagged phase completion: {tag_name} (ok={tag_ok})")
+        tag_ok = False
+        if committed:
+            logger.debug(f"Committed phase completion: {commit_msg}")
+            tag_ok = git_mgr.tag(
+                tag_name, f"Phase {phase_number} {phase_type} complete"
+            )
+            logger.debug(f"Tagged phase completion: {tag_name} (ok={tag_ok})")
+        else:
+            # The tag would mark a commit without this phase's work.
+            logger.warning(
+                f"[{job_id}] Phase {phase_number} {phase_type}: the completion "
+                f"commit did not land (HEAD is {head or 'unreadable'}); the phase "
+                f"gets no tag and its changes stay uncommitted in the workspace"
+            )
 
         # Push to remote for workspace delivery, then deliver the tag as an
         # exact ref; on a tag invariant violation the ref stays local
