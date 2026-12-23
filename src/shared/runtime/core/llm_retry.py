@@ -587,7 +587,7 @@ def _describe_billing_refusal(error: Exception, model: Optional[str] = None) -> 
     return (
         f"The provider refused {what} for billing ({detail}). The account or key "
         "is out of credit or over its spend cap. Not retried: top up the account "
-        "or switch the model (Admin → Models), then re-run."
+        "or switch the model (Settings → Models), then re-run."
     )
 
 

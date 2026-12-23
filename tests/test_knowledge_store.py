@@ -1098,6 +1098,7 @@ class TestGetNoteBySlug:
         mock_db.fetchrow.return_value = {
             "note_id": "n1",
             "status": "superseded",
+            "priority": 1,
             "superseded_by": "n2",
         }
         out = await store.get_note_by_slug(uuid.uuid4(), "n1")

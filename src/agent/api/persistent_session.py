@@ -4157,7 +4157,7 @@ class PersistentSession:
                     "RecallStore failed to initialize "
                     f"(EMBEDDING_BASE_URL={os.environ.get('EMBEDDING_BASE_URL', 'unset')}, "
                     f"EMBEDDING_MODEL={os.environ.get('EMBEDDING_MODEL', 'unset')}). "
-                    "Check the embedding model/endpoint (Admin → Models)."
+                    "Check the embedding model/endpoint (Settings → Models)."
                 )
         if _memory_required and self.knowledge_bindings and self._kb_degraded:
             if _officer_session:

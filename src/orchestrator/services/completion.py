@@ -1991,7 +1991,7 @@ def determine_job_status(
                         f"{str(fd.get('error_summary'))[:300]}. The job tried "
                         f"again on {repeats} consecutive backoff cycles and gave "
                         "up. Check the installation's network and DNS, and the "
-                        "endpoint's address (Admin → Providers), then resume "
+                        "endpoint's address (Settings → Models → Providers), then resume "
                         "the job.",
                     )
                 summary = (

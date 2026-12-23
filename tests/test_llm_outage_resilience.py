@@ -270,7 +270,7 @@ class TestDetermineJobStatusLlmUnavailable:
         assert status == "failed"
         assert err is not None
         assert "unavailable" in err.lower()
-        assert "Admin" in err  # actionable operator pointer
+        assert "Settings → Models" in err  # actionable operator pointer
 
     def test_attempts_backstop_fails(self):
         job = _llm_job(_real_outage_ctx(LLM_OUTAGE_MAX_ATTEMPTS, 3600, 60))
@@ -643,7 +643,7 @@ class TestRepeatGiveUp:
         status, err = determine_job_status(job, STOP)
         assert status == "failed"
         assert str(LLM_OUTAGE_REPEAT_CEILING) in err
-        assert "Admin" in err  # actionable operator pointer
+        assert "Settings → Models" in err  # actionable operator pointer
 
     def test_first_failure_pauses(self):
         job = self._job(CODEX_503, repeats=0, key=None)
