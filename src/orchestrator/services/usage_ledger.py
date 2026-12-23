@@ -359,6 +359,10 @@ class UsageRates:
     ``miss_reload_s``: an event is priced once, when it is written, so a rate
     the pricing sync just inserted (on the leader replica) must not stay
     invisible here for the whole ``ttl_s``. A hit never reloads.
+
+    A cache write without a rate of its own resolves to the prompt rate. Only
+    the pricing sync writes that rate, so an installation that cannot reach
+    OpenRouter has rates without it, and its writes would cost nothing.
     """
 
     def __init__(
@@ -414,6 +418,8 @@ class UsageRates:
             await self._ensure_loaded(self._miss_reload_s)
             if self._loaded_at != loaded_at:
                 rate = self._lookup(category, resource, unit, ts)
+        if rate is None and unit == CACHE_WRITE_PROMPT_TOKEN_UNIT:
+            return self._lookup(category, resource, PROMPT_TOKEN_UNIT, ts)
         return rate
 
     def _lookup(
