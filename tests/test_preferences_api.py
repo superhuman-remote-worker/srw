@@ -175,6 +175,27 @@ async def test_get_hides_the_retired_workspace_backend(preferences_api):
 
 
 @pytest.mark.asyncio
+async def test_get_leaves_out_the_stored_editor_files(preferences_api):
+    """They share the settings row, are no preference, and a user's VS Code
+    settings often hold the API keys of their extensions."""
+    preferences_api.db.get_user_settings = AsyncMock(
+        return_value={
+            "language": "de-DE",
+            "ide": {
+                "files": {
+                    "settings.json": {"content": '{"ext.apiKey": "sk-1"}', "mtime": 1}
+                }
+            },
+        }
+    )
+    response = await request(preferences_api, "GET")
+    assert response.status_code == 200
+    assert response.json()["language"] == "de-DE"
+    assert "ide" not in response.json()
+    assert "sk-1" not in response.text
+
+
+@pytest.mark.asyncio
 async def test_get_overwrites_stored_resolved_but_does_not_persist_it(preferences_api):
     api = preferences_api
     api.db.get_user_settings.side_effect = None

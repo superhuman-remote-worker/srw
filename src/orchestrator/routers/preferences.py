@@ -292,6 +292,9 @@ async def get_user_preferences(
     """
     user = await dependencies.require_approved_user(request, dependencies.db)
     prefs = await dependencies.db.get_user_settings(str(user["id"]))
+    # The user's VS Code files share this row (services/ide_settings.py). They
+    # are no preference and often hold extensions' API keys.
+    prefs.pop("ide", None)
     # persistent_agent.workspace_backend is a retired preference (Slice A2b):
     # hide it on read even though a stored row may still carry it. The startup
     # backfill copies it into the personal project and leaves it in place; the
