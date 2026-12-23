@@ -71,6 +71,7 @@ from orchestrator.services.config_resolver import (
     inject_blob_credentials,
     resolve_config,
 )
+from orchestrator.services.dispatch_credentials import catalog_model_limits
 from orchestrator.services.grant_enforcement import (
     GrantDenied,
     strip_acknowledged_grants,
@@ -734,6 +735,9 @@ async def resolve_session_config(
                 grant_strip=_grant_strip,
                 db_refs=roster_refs,
                 skill_refs=skill_refs,
+                model_limits=await catalog_model_limits(
+                    base_defaults, project_overrides, expert_row=expert_row
+                ),
             )
         except SkillsResolutionError as exc:
             # A declared skill this person cannot get (expert_skills.md D3).

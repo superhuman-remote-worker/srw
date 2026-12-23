@@ -44,6 +44,7 @@ invocation by a main factory — never captured at import (R1.B05 §P1).
 
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -62,6 +63,7 @@ from orchestrator.services.model_availability import (
     stale_account_model_reason,
     unresolved_model_reason,
 )
+from shared.runtime.core import model_registry
 from shared.runtime.core.loader import (
     INHERIT_MODEL,
     ROSTER_INHERIT_MARKER,
@@ -328,19 +330,60 @@ async def seed_registry_model_overrides(
         meta = await dependencies.resolve_model(model_id)
     except UnknownModelError:
         return request_override
-    if not meta or not (meta.context_window or meta.max_output_tokens):
-        return request_override  # nothing per-model to seed (truthy rejects None/0)
+    limits = _model_limits(meta)
+    if not limits:
+        return request_override  # nothing per-model to seed
     co = dict(request_override or {})
     llm = dict(co.get("llm") or {})
-    if meta.context_window:
-        llm.setdefault("model_max_context_tokens", meta.context_window)
-    if meta.max_output_tokens:
-        # Per-model output cap → enters explicit_llm_keys so the settings matrix
-        # won't re-bake the family value, then _resolve_max_output_tokens clamps
-        # it to the context backstop. Same shadow-avoiding path as context_window.
-        llm.setdefault("max_output_tokens", meta.max_output_tokens)
+    for key, value in limits.items():
+        llm.setdefault(key, value)
     co["llm"] = llm
     return co
+
+
+def _model_limits(meta: Any) -> dict[str, int]:
+    """The ``llm`` keys a catalog row's own limits set (truthy rejects None/0).
+
+    As explicit keys they keep the settings matrix from baking the family's
+    values; ``_resolve_max_output_tokens`` then clamps the output cap to the
+    context backstop.
+    """
+    limits: dict[str, int] = {}
+    if meta and meta.context_window:
+        limits["model_max_context_tokens"] = meta.context_window
+    if meta and meta.max_output_tokens:
+        limits["max_output_tokens"] = meta.max_output_tokens
+    return limits
+
+
+async def catalog_model_limits(
+    *layers: dict[str, Any] | None, expert_row: dict[str, Any] | None = None
+) -> dict[str, dict[str, int]]:
+    """``{model_id: limits}`` for every chat model the lower config layers name.
+
+    The counterpart of :func:`seed_registry_model_overrides` for a run whose
+    request names no model: the account default, the project link or the Expert
+    does. Only ``resolve_config`` knows which layer wins and it reads no
+    database, so it gets the limits of every candidate (``model_limits``) and
+    applies those of the model it settles on.
+    """
+    candidates = list(layers)
+    if expert_row:
+        config = expert_row.get("config")
+        candidates.append(json.loads(config) if isinstance(config, str) else config)
+        candidates.extend(expert_row.get("harness_config_layers") or [])
+    out: dict[str, dict[str, int]] = {}
+    for slot in (slot for layer in candidates for slot in model_slots(layer)):
+        model_id = slot.section.get("model")
+        if slot.label not in ("llm", "llm.strategic", "llm.tactical") or not model_id:
+            continue
+        try:
+            limits = _model_limits(await model_registry.resolve_model(model_id))
+        except UnknownModelError:
+            continue
+        if limits:
+            out[model_id] = limits
+    return out
 
 
 # ---------------------------------------------------------------------------

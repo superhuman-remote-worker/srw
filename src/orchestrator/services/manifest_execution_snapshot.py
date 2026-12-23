@@ -382,6 +382,7 @@ async def prepare_srw_snapshot(
     from orchestrator.services.config_resolver import resolve_config
     from orchestrator.services.dispatch_credentials import (
         DispatchCredentialDependencies,
+        catalog_model_limits,
         seed_registry_model_overrides,
     )
     from orchestrator.services.grant_enforcement import (
@@ -579,6 +580,9 @@ async def prepare_srw_snapshot(
             skills=skills,
             db_refs=refs,
             skill_refs=skill_refs,
+            model_limits=await catalog_model_limits(
+                defaults, project_override, expert_row=expert
+            ),
         )
     except RosterResolutionError as exc:
         # The fragments above passed one layer at a time; a merged roster

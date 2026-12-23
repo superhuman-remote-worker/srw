@@ -46,6 +46,7 @@ from orchestrator.security.access import externalize_gitea_url, redact_config_ov
 from orchestrator.services import connector_bind_time, connector_credential_leases
 from orchestrator.services.config_resolver import unrouted_model_slots
 from orchestrator.services.datasource_policy import SHELL_WORKSPACE_DETAIL
+from orchestrator.services.dispatch_credentials import catalog_model_limits
 from orchestrator.services.job_datasource_selection import shell_connector_names
 from orchestrator.services.implied_project_knowledge import (
     with_implied_project_knowledge,
@@ -810,6 +811,9 @@ async def build_job_start_request(
                     expert_type="worker",
                     capture=_cap,
                     skills=_skills_payload,
+                    model_limits=await catalog_model_limits(
+                        _base_defaults, expert_row=expert_row
+                    ),
                     db_refs=await dependencies.prefetch_roster_refs(
                         expert_row=expert_row,
                         overrides=(config_override,),

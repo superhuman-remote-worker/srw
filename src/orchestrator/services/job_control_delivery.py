@@ -33,6 +33,7 @@ from orchestrator.services.config_resolver import (
 )
 from orchestrator.services.container_provisioner import WorkspaceRuntimeAuthorityError
 from orchestrator.services.datasource_policy import SHELL_WORKSPACE_DETAIL
+from orchestrator.services.dispatch_credentials import catalog_model_limits
 from orchestrator.services.grant_enforcement import GrantDenied
 from orchestrator.services.implied_project_knowledge import (
     with_implied_project_knowledge,
@@ -1086,16 +1087,20 @@ async def resume_job_on_agent(
                     if job.get("expert_id")
                     else None
                 )
+                _rdefaults = await dependencies.resolve_default_models(
+                    job.get("user_id")
+                )
                 _resolved = resolve_config(
                     base_config_name=_rbase,
-                    base_defaults=await dependencies.resolve_default_models(
-                        job.get("user_id")
-                    ),
+                    base_defaults=_rdefaults,
                     expert_row=_rexpert_row,
                     request_override=_req_override,
                     expert_type="worker",
                     capture=_rcap,
                     skills=_skills_payload,
+                    model_limits=await catalog_model_limits(
+                        _rdefaults, expert_row=_rexpert_row
+                    ),
                     db_refs=await dependencies.prefetch_roster_refs(
                         expert_row=_rexpert_row,
                         overrides=(config_override,),
