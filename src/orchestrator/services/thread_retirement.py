@@ -1002,6 +1002,9 @@ async def reconcile_stateless_thread_retirement(
             detail="Stateless retirement could not close its queue",
         )
     if closure.get("retry") and closure.get("permanent") is not permanent:
+        # A soft End does not take a Delete back. Begin already made a soft
+        # End that still waits for its residents the Delete's; one past them
+        # finishes by itself, and the Delete follows it.
         raise HTTPException(
             status_code=409,
             detail="A different stateless retirement intent is still pending",

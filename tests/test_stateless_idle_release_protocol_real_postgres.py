@@ -8,6 +8,7 @@ what happens next. Only the database side runs here; the SSH-bearing stages
 are patched exactly as End's own tests patch them, and nothing calls a quiesce.
 """
 
+import asyncio
 import json
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -18,6 +19,7 @@ from uuid import UUID, uuid4
 import pytest
 from fastapi import HTTPException
 
+from orchestrator.services import account_retirement
 from orchestrator.services import connector_credential_leases as leases
 from orchestrator.services import stateless_session_retirement as protocol
 from orchestrator.services.thread_retirement import end_thread_flow
@@ -25,7 +27,9 @@ from orchestrator.services.workspace_access_leases import (
     acquire_access_lease,
     close_access_lease,
 )
+from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 from shared.run_queue.queries import record_input_seq
+from shared.runtime.services.cloud_mount import RcloneUploadsPending
 from tests import test_stateless_end_resume_restore_real_postgres as end_resume
 from tests import test_stateless_failed_start_end_real_postgres as initial
 from tests import test_stateless_workspace_continuation_real_postgres as continuation
@@ -1012,42 +1016,263 @@ async def test_delete_takes_over_a_pending_idle_release(database, actor, monkeyp
     case.dependencies.snapshot_service.delete_snapshot.assert_awaited_once()
 
 
+def with_an_upload_that_never_finishes(monkeypatch):
+    """The residents stage of a Session whose detached cloud folder never
+    uploads its files: refused while the uploads are required."""
+    residents = protocol.retire_stateless_workspace_residents
+    required = []
+
+    async def stage(thread, *, terminal_token, require_uploads=False, **_):
+        required.append(require_uploads)
+        if require_uploads:
+            raise protocol.ShellRetirementUnavailable(
+                "terminal resident retirement is unavailable"
+            ) from RcloneUploadsPending("files are not uploaded")
+        return await residents(thread, terminal_token=terminal_token)
+
+    monkeypatch.setattr(protocol, "retire_stateless_workspace_residents", stage)
+    return required
+
+
+async def end_refused(database, case, *, permanent=False, status=503):
+    with pytest.raises(HTTPException) as refused:
+        await end_thread_flow(
+            case.thread_id,
+            await database.get_thread(case.thread_id),
+            permanent=permanent,
+            force=False,
+            dependencies=case.dependencies,
+        )
+    assert refused.value.status_code == status
+    return refused.value.detail
+
+
+async def delete(database, case):
+    return await end_thread_flow(
+        case.thread_id,
+        await database.get_thread(case.thread_id),
+        permanent=True,
+        force=False,
+        dependencies=case.dependencies,
+    )
+
+
+def made_permanent(before):
+    """The rows ``before``, with the pending End's marker a Delete's."""
+    thread, queue = before
+    state = metadata(thread)
+    state["_stateless_claim_retirement"]["permanent"] = True
+    return {**thread, "metadata": state}, queue
+
+
+async def open_cleanup(database, case):
+    return tuple(
+        await database.fetchrow(
+            "SELECT resource_policy, reclaim_shared_resources, terminal_queue_token "
+            "FROM managed_repository_workspace_cleanup_intents "
+            "WHERE owner_kind='thread' AND owner_id=$1::uuid AND settled_at IS NULL",
+            case.thread_id,
+        )
+    )
+
+
+async def parsed_rows(database, case):
+    thread, queue = await rows(database, case)
+    return {**thread, "metadata": metadata(thread)}, queue
+
+
 @pytest.mark.asyncio
-async def test_delete_on_a_pending_soft_end_is_still_refused(
+@pytest.mark.parametrize("volume", (False, True))
+async def test_delete_takes_over_a_soft_end_that_waits_for_an_upload(
+    database, actor, monkeypatch, volume
+):
+    case = await wait_for_person(
+        database,
+        await end_resume.ready_session(
+            database, actor, monkeypatch, pvc_enabled=volume
+        ),
+    )
+    assert ("pvc" in case.cluster.objects) is volume
+    required = with_an_upload_that_never_finishes(monkeypatch)
+    assert "still uploading" in await end_refused(database, case)
+    pending = await marker(database, case)
+    assert (await database.get_thread(case.thread_id))["status"] == "ended"
+    assert "disposition" not in pending
+    assert pending["permanent"] is False and pending["residents_retired"] is False
+    # An idle release does not start beside a pending End.
+    assert await begin_idle(database, case) == {"state": "busy", "reason": "ending"}
+    with_deletable_snapshots(case)
+    seen = watch_begin(database, monkeypatch)
+
+    assert await delete(database, case) == {"status": "deleted"}
+
+    _, closure, status, authority, _ = seen[0]
+    assert closure["permanent"] is True and closure["retry"] is True
+    assert closure["terminal_token"] == pending["terminal_token"]
+    assert closure["resident_acknowledged"] is False
+    assert status == "ended"
+    assert authority == {**pending, "permanent": True}
+    # End asked for the uploads; the Delete gave them up.
+    assert required == [True, False]
+    assert await database.get_thread(case.thread_id) is None
+    assert case.cluster.objects == {}
+
+
+@pytest.mark.asyncio
+async def test_delete_on_a_soft_end_past_its_residents_is_still_refused(
     database, actor, monkeypatch
 ):
     case = await idle_session(database, actor, monkeypatch)
-    residents = protocol.retire_stateless_workspace_residents
+    shell = protocol.retire_stateless_session_shell
 
     async def unavailable(*args, **kwargs):
         raise protocol.ShellRetirementUnavailable("the Pod does not answer")
 
-    monkeypatch.setattr(protocol, "retire_stateless_workspace_residents", unavailable)
-    with pytest.raises(HTTPException) as soft:
-        await end_resume.end(case, database)
-    assert soft.value.status_code == 503
-    monkeypatch.setattr(protocol, "retire_stateless_workspace_residents", residents)
+    monkeypatch.setattr(protocol, "retire_stateless_session_shell", unavailable)
+    await end_refused(database, case)
+    monkeypatch.setattr(protocol, "retire_stateless_session_shell", shell)
+    assert (await marker(database, case))["residents_retired"] is True
     before = await rows(database, case)
-    assert before[0]["status"] == "ended"
-    assert "disposition" not in (await marker(database, case))
-    # An idle release does not start beside a pending End.
-    assert await begin_idle(database, case) == {"state": "busy", "reason": "ending"}
     with_deletable_snapshots(case)
 
-    with pytest.raises(HTTPException) as delete:
-        await end_thread_flow(
-            case.thread_id,
-            await database.get_thread(case.thread_id),
-            permanent=True,
-            force=False,
-            dependencies=case.dependencies,
-        )
+    assert await end_refused(database, case, permanent=True, status=409) == (
+        "A different stateless retirement intent is still pending"
+    )
 
-    assert delete.value.status_code == 409
-    assert delete.value.detail == (
+    assert await rows(database, case) == before
+    # That End finishes by itself, and then the Delete goes through.
+    assert await end_resume.end(case, database) == {"status": "ended"}
+    assert await delete(database, case) == {"status": "deleted"}
+
+
+@pytest.mark.asyncio
+async def test_a_delete_that_stopped_after_its_takeover_is_finished_by_the_next(
+    database, actor, monkeypatch
+):
+    case = await idle_session(database, actor, monkeypatch)
+    with_an_upload_that_never_finishes(monkeypatch)
+    await end_refused(database, case)
+    stage = protocol.retire_stateless_workspace_residents
+    with_deletable_snapshots(case)
+
+    async def stopped(*args, **kwargs):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(protocol, "retire_stateless_workspace_residents", stopped)
+    with pytest.raises(asyncio.CancelledError):
+        await delete(database, case)
+    monkeypatch.setattr(protocol, "retire_stateless_workspace_residents", stage)
+    taken = await marker(database, case)
+    assert taken["permanent"] is True and taken["residents_retired"] is False
+    before = await rows(database, case)
+
+    # The Session is on its way out: a soft End does not take it back.
+    assert await end_refused(database, case, status=409) == (
         "A different stateless retirement intent is still pending"
     )
     assert await rows(database, case) == before
+    assert await delete(database, case) == {"status": "deleted"}
+    assert await database.get_thread(case.thread_id) is None
+
+
+@pytest.mark.asyncio
+async def test_a_takeover_keeps_the_claimants_the_end_waits_for(
+    database, actor, monkeypatch
+):
+    """Two Deletes at once: one makes the End permanent, the other joins it.
+    Nothing but the intent changes, the unresolved claimants included."""
+    case = await idle_session(database, actor, monkeypatch)
+    token = (
+        await database.begin_stateless_thread_workspace_retirement(case.thread_id)
+    )["terminal_token"]
+    await database.execute(
+        "UPDATE threads SET metadata = jsonb_set(jsonb_set(metadata, "
+        "'{_stateless_claim_losses}', $2::jsonb), "
+        "'{_stateless_claim_retirement,claimant_quiesced}', 'false') "
+        "WHERE id=$1::uuid",
+        case.thread_id,
+        '{"2": {"pod": "executor-a", "pod_uid": "executor-a-uid", "quiesced": false}}',
+    )
+    before = await parsed_rows(database, case)
+    assert await open_cleanup(database, case) == ("preserve", False, None)
+
+    closures = await asyncio.gather(
+        *(
+            database.begin_stateless_thread_workspace_retirement(
+                case.thread_id, permanent=True
+            )
+            for _ in range(2)
+        )
+    )
+
+    assert closures[0] == closures[1]
+    assert closures[0]["permanent"] is True
+    assert closures[0]["terminal_token"] == token
+    assert closures[0]["claimant_quiesced"] is False
+    assert [loss["pod"] for loss in closures[0]["claim_losses"]] == ["executor-a"]
+    assert await parsed_rows(database, case) == made_permanent(before)
+    # The End would have kept the volume; the Delete reclaims it.
+    assert await open_cleanup(database, case) == ("terminal_reclaim", True, token)
+
+
+@pytest.mark.asyncio
+async def test_delete_does_not_take_over_the_end_of_a_workspace_that_never_started(
+    database, actor, monkeypatch
+):
+    """It has no cloud folder to wait for, and the reaper finishes it."""
+    case = await initial.workspace_attempt(database, actor, monkeypatch)
+    creation = await case.provisioner.capture_initial_stateless_creation_retirement(
+        WorkspaceOwner.session(case.thread_id)
+    )
+    assert creation is not None
+    await database.begin_stateless_thread_workspace_retirement(
+        case.thread_id, initial_creation=creation
+    )
+    assert (await marker(database, case))["residents_retired"] is False
+    before = await rows(database, case)
+
+    closure = await database.begin_stateless_thread_workspace_retirement(
+        case.thread_id, permanent=True, initial_creation=creation
+    )
+
+    assert closure["permanent"] is False
+    assert await rows(database, case) == before
+
+
+@pytest.mark.asyncio
+async def test_an_account_deletion_gets_past_an_end_that_waits_for_an_upload(
+    database, actor, monkeypatch
+):
+    case = await idle_session(database, actor, monkeypatch)
+    required = with_an_upload_that_never_finishes(monkeypatch)
+    await end_refused(database, case)
+    with_deletable_snapshots(case)
+    flows = []
+
+    async def end_flow(thread_id, thread, **kwargs):
+        flows.append(kwargs)
+        return await end_thread_flow(
+            thread_id, thread, dependencies=case.dependencies, **kwargs
+        )
+
+    retirement = account_retirement.RetirementDependencies(
+        store=database,
+        forge=None,
+        end_thread_flow=end_flow,
+        cancel_job=AsyncMock(),
+        prepare_cloud_revoke=AsyncMock(),
+        project_dependencies=lambda: None,
+    )
+    row = {"user_id": str(actor["id"])}
+
+    # The Session is ended already, so only its Delete is left.
+    await account_retirement._end_work(row, retirement)
+    assert flows == []
+    await account_retirement._delete_sessions(row, retirement)
+
+    assert flows == [{"permanent": True, "force": True}]
+    assert required == [True, False]
+    assert await database.get_thread(case.thread_id) is None
 
 
 @pytest.mark.asyncio

@@ -50626,6 +50626,11 @@ class PostgresDB:
         "reason": ...}`` before any write unless the Session is idle in every
         sense the release needs. A later End or Delete takes a pending idle
         release over; a Delete makes it a permanent End.
+
+        A Delete also takes a pending soft End over while its residents are
+        not retired: that End waits, perhaps for good, for a cloud folder's
+        uploads or for a Pod that does not answer. Any other pending End
+        keeps its intent, and the caller refuses the Delete.
         """
         if disposition not in ("ended", "suspended"):
             raise ValueError("stateless retirement disposition is unknown")
@@ -50984,6 +50989,18 @@ class PostgresDB:
                             await self._take_over_stateless_idle_release_on_conn(
                                 conn, thread_id, metadata, permanent=permanent
                             )
+                        )
+                    elif (
+                        permanent
+                        and retirement["permanent"] is False
+                        and retirement["residents_retired"] is False
+                        # An End of a workspace that never started has no
+                        # cloud folder, and the reaper finishes it.
+                        and "initial_creation" not in retirement
+                        and "retained_startup_attention" not in retirement
+                    ):
+                        retirement = await self._make_stateless_end_permanent_on_conn(
+                            conn, thread_id
                         )
                     if retirement["permanent"] is False and disposition == "ended":
                         await self._terminalize_live_session_subagents_for_retirement(
@@ -51657,6 +51674,59 @@ class PostgresDB:
         retirement = stateless_retirement_authority(state)
         if retirement is None:
             raise RuntimeError("stateless idle release takeover lost its marker")
+        return retirement
+
+    async def _make_stateless_end_permanent_on_conn(
+        self, conn: Any, thread_id: str
+    ) -> dict[str, Any]:
+        """A Delete takes a pending soft End over, in place.
+
+        Only the intent changes: the marker's token, the claimants it waits
+        for and its acknowledgements stay, and the Delete goes on with them.
+        The workspace cleanup that the End's transition admitted to preserve
+        the volume reclaims it now, as that transition itself promotes a
+        cleanup admitted before it. Nobody works on it yet: until the
+        residents and the shell are retired it is the End's.
+        """
+        from shared.session_retirement import stateless_retirement_authority
+
+        state = await conn.fetchval(
+            """
+            UPDATE threads
+               SET metadata = jsonb_set(
+                       metadata,
+                       '{_stateless_claim_retirement,permanent}',
+                       'true'::jsonb,
+                       false)
+             WHERE id = $1::uuid
+               AND execution_lane = 'stateless'
+               AND status = 'ended'
+               AND metadata #> '{_stateless_workspace_retirement_pending}'
+                   = 'true'::jsonb
+               AND metadata #> '{_stateless_claim_retirement,residents_retired}'
+                   = 'false'::jsonb
+            RETURNING metadata
+            """,
+            thread_id,
+        )
+        if state is None:
+            raise RuntimeError("stateless End takeover lost thread authority")
+        retirement = stateless_retirement_authority(state)
+        if retirement is None:
+            raise RuntimeError("stateless End takeover lost its marker")
+        await conn.execute(
+            "UPDATE managed_repository_workspace_cleanup_intents "
+            "SET resource_policy = 'terminal_reclaim', "
+            "reclaim_shared_resources = TRUE, "
+            "terminal_queue_token = $3, next_attempt_at = now() "
+            "WHERE owner_kind = 'thread' AND owner_id = $1::uuid "
+            "AND scope = 'workspace_container' "
+            "AND runtime_incarnation::text = $2 "
+            "AND target_disposition = 'deleted' AND settled_at IS NULL",
+            thread_id,
+            retirement["runtime_incarnation"],
+            retirement["terminal_token"],
+        )
         return retirement
 
     async def mark_stateless_thread_idle_release_process_stage(
