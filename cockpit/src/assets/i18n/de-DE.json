@@ -1240,6 +1240,7 @@
       "phasesYes": "Ja",
       "heldForReview": "Zur Prüfung angehalten",
       "pausedReason": "Warum er pausiert ist",
+      "waitingReason": "Warum er wartet",
       "loading": "Details werden geladen…",
       "model": "Modell",
       "modelSource": {

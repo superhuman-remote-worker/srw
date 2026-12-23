@@ -150,6 +150,34 @@ describe('typed workspace creation on job rows', () => {
     expect(text).toContain('Workspace needs attention');
     expect(text).not.toContain('0/3 nodes');
   });
+
+  it('says what a job that has not started waits for its VM on, and nothing on other new jobs', async () => {
+    const reason = 'The VM controller cannot be reached. The job keeps waiting and tries again.';
+    const contract = (assigned_backend: string) =>
+      ({assigned_backend, state: 'waiting'}) as JobSummary['workspace_contract'];
+    const {fixture} = mountLogic({rendered: true, api: {
+      getJobsPage: vi.fn().mockReturnValue(of(page([
+        job('unreachable', {status: 'created', error_message: reason, workspace_contract: contract('vm')}),
+        job('durable', {
+          status: 'created', error_message: 'Waiting for VM capacity.', workspace_contract: contract('vm'),
+          vm_creation: {
+            request_id: 'creation-id', state: 'reconciling', stage: 'creation',
+            reason_code: 'capacity_wait', message: 'Waiting for VM capacity.', resumable: false,
+          },
+        }),
+        job('vm-queued', {status: 'created', error_message: null, workspace_contract: contract('vm')}),
+        job('container-queued', {status: 'created', error_message: null, workspace_contract: contract('sandbox')}),
+      ]))),
+    }});
+    fixture.detectChanges();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    fixture.detectChanges();
+    const cells = [...(fixture.nativeElement as HTMLElement).querySelectorAll('tr:not(.detail-row) .prompt-cell')];
+    const label = 'jobs.detail.waitingReason';
+    expect(cells.map((cell) => cell.textContent?.includes(label))).toEqual([true, false, false, false]);
+    expect(cells[0].textContent).toContain(reason);
+  });
+
   it('offers Resume on a created job only when its workspace ran out of time starting', async () => {
     // Owner 2026-12-06: created rows whose workspace was coming up showed a
     // green Resume, which answered 409 or parked the job as paused.

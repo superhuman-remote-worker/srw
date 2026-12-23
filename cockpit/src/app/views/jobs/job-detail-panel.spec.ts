@@ -26,11 +26,13 @@ import {
   subagentStatusTone,
   subjobBlockedKey,
   subjobElapsedSeconds,
+  waitingReason,
   workspaceBackendLabel,
 } from './job-detail-panel.component';
 import type {Job, JobSubagent, JobSubjob, JobUsage, WorkspaceLifecycleView} from '../../core/models/api.model';
 import type {JobSummary} from '../../core/models/audit.model';
 import en from '../../../assets/i18n/en.json';
+import de from '../../../assets/i18n/de-DE.json';
 import {JobLiveSessionPanelComponent} from './job-live-session-panel.component';
 import {LiveSession} from '../../core/models/live-session.model';
 import {liveSessionFixture} from '../../core/models/fixtures/live-session.fixture';
@@ -578,6 +580,81 @@ describe('paused reason', () => {
       expect(text).toContain('Why it is paused');
       expect(text).toContain('workspace ran out of memory (limit 4 GiB)');
       expect(text).toContain("Resume raises the job's memory limit to 8 GiB.");
+    });
+  });
+});
+
+describe('waiting reason', () => {
+  const reason = 'The VM controller cannot be reached. The job keeps waiting and tries again.';
+  const vm = {assigned_backend: 'vm', state: 'waiting'} as JobSummary['workspace_contract'];
+  const container = {assigned_backend: 'sandbox', state: 'waiting'} as JobSummary['workspace_contract'];
+
+  it('names what a job that has not started waits for', () => {
+    expect(waitingReason({status: 'created', error_message: ` ${reason}\n`, workspace_contract: vm})).toBe(reason);
+  });
+
+  it('stays silent without a reason, without a VM, and for other statuses', () => {
+    expect(waitingReason({status: 'created', error_message: null, workspace_contract: vm})).toBeNull();
+    expect(waitingReason({status: 'created', error_message: '  ', workspace_contract: vm})).toBeNull();
+    expect(waitingReason({status: 'created', error_message: reason, workspace_contract: container})).toBeNull();
+    expect(waitingReason({status: 'created', error_message: reason})).toBeNull();
+    for (const status of ['paused', 'failed', 'processing'] as const) {
+      expect(waitingReason({status, error_message: reason, workspace_contract: vm})).toBeNull();
+    }
+    expect(waitingReason(null)).toBeNull();
+  });
+
+  it('defers to the VM-creation and workspace recovery blocks', () => {
+    const waiting = {status: 'created', error_message: reason, workspace_contract: vm} as JobSummary;
+    expect(waitingReason({...waiting, vm_creation: {state: 'reconciling'} as JobSummary['vm_creation']})).toBeNull();
+    expect(
+      waitingReason({...waiting, workspace_recovery: {state: 'recovering'} as JobSummary['workspace_recovery']}),
+    ).toBeNull();
+  });
+
+  describe('rendered', () => {
+    beforeAll(async () => {
+      await ɵresolveComponentResources(() => Promise.resolve(''));
+    });
+    afterEach(() => TestBed.resetTestingModule());
+
+    function text(lang: 'en' | 'de-DE', extra: Partial<JobSummary>): string {
+      TestBed.configureTestingModule({
+        imports: [
+          JobDetailPanelComponent,
+          TranslocoTestingModule.forRoot({
+            langs: {en, 'de-DE': de},
+            translocoConfig: {availableLangs: ['en', 'de-DE'], defaultLang: lang},
+          }),
+        ],
+        providers: [provideRouter([])],
+      });
+      const transloco = TestBed.inject(TranslocoService);
+      transloco.setTranslation(lang === 'en' ? en : de, lang);
+      transloco.setActiveLang(lang);
+      const fixture = TestBed.createComponent(JobDetailPanelComponent);
+      Object.defineProperty(fixture.componentInstance, 'job', {
+        value: signal({
+          id: 'job-waiting', description: 'Build it', status: 'created',
+          created_at: '2026-12-23T08:00:00Z', ...extra,
+        } as JobSummary),
+      });
+      Object.defineProperty(fixture.componentInstance, 'data', {value: signal(null)});
+      fixture.detectChanges();
+      return (fixture.nativeElement as HTMLElement).textContent ?? '';
+    }
+
+    it.each([['en', 'Why it is waiting'], ['de-DE', 'Warum er wartet']] as const)(
+      'shows the reason on the panel (%s)',
+      (lang, label) => {
+        const panel = text(lang, {error_message: reason, workspace_contract: vm});
+        expect(panel).toContain(label);
+        expect(panel).toContain(reason);
+      },
+    );
+
+    it('shows nothing on an ordinary job that has not started', () => {
+      expect(text('en', {workspace_contract: container})).not.toContain('Why it is waiting');
     });
   });
 });

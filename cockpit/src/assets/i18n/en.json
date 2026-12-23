@@ -1240,6 +1240,7 @@
       "phasesYes": "Yes",
       "heldForReview": "Held for review",
       "pausedReason": "Why it is paused",
+      "waitingReason": "Why it is waiting",
       "loading": "Loading details…",
       "model": "Model",
       "modelSource": {

@@ -28,7 +28,7 @@ import {VMCreationWaitComponent} from '../../core/components/vm-creation-wait.co
 import {AppBadgeComponent, BadgeTone} from '../../ui/badge';
 import {AppSpinnerComponent} from '../../ui/spinner';
 import {asRecord, isTerminalJobStatus, jobStatusTone} from '../../core/util/job-status';
-import {workspaceLifecycleReasonKey, workspaceLifecycleSince} from '../../core/util/vm-lifecycle';
+import {jobRunsInVm, workspaceLifecycleReasonKey, workspaceLifecycleSince} from '../../core/util/vm-lifecycle';
 import {subagentStatusTone} from '../../core/util/subagent-status';
 import {jobPhases, phasesValueKey} from '../../core/util/phases';
 import {networkFactOf, networkSourceKey, networkTierKey} from '../../core/util/network-tier';
@@ -416,6 +416,23 @@ export function pausedReason(
 }
 
 /**
+ * What a job that has not started waits for, when its workspace is a VM and
+ * the server said so (e.g. the VM controller cannot be reached). VM-creation
+ * and workspace recovery messages already render above.
+ */
+export function waitingReason(
+  job: Pick<
+    JobSummary,
+    'status' | 'error_message' | 'vm_creation' | 'workspace_recovery' | 'workspace_contract'
+  > | null,
+): string | null {
+  if (!job || job.status !== 'created' || job.vm_creation || job.workspace_recovery) return null;
+  if (!jobRunsInVm(job)) return null;
+  const reason = (job.error_message ?? '').trim();
+  return reason || null;
+}
+
+/**
  * Why a Job failed, when the server said so (e.g. its workspace image could
  * not be pulled). VM-creation messages already render above.
  */
@@ -608,6 +625,12 @@ export function failureReason(
         <section class="recovery-detail attention held-detail">
           <strong>{{ 'jobs.detail.pausedReason' | transloco }}</strong>
           <span>{{ paused }}</span>
+        </section>
+      }
+      @if (!workspaceCreation() && waitingReason(job()); as waiting) {
+        <section class="recovery-detail attention held-detail">
+          <strong>{{ 'jobs.detail.waitingReason' | transloco }}</strong>
+          <span>{{ waiting }}</span>
         </section>
       }
       @if (heldForReviewReason(job()); as held) {
@@ -1265,6 +1288,7 @@ export class JobDetailPanelComponent {
   protected readonly heldForReviewReason = heldForReviewReason;
   protected readonly failureReason = failureReason;
   protected readonly pausedReason = pausedReason;
+  protected readonly waitingReason = waitingReason;
   protected readonly formatUsd = formatUsd;
   protected readonly shortId = shortJobId;
   protected readonly isTerminal = isTerminalJobStatus;
