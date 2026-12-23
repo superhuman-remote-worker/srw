@@ -714,10 +714,16 @@ message without it, or at End), they are moved to
 `unsent-cloud-files/<folder>-<time>/` in the session's home folder, with the
 same paths as in the cloud folder. The session itself is not held up.
 
+If the session's folders come from sidecars now
+(`connectors.inPodPlane.enabled`), such files are left over from a client that
+ran in the workspace before. Then a message moves them only if the session has
+no cloud folder attached any more; otherwise only End does.
+
 **Fix.** Nothing uploads these files, also not when the folder is attached
 again: the cloud may have newer versions by now. Look through them in the
 session's terminal and copy what is still wanted, for example into the attached
-folder. The warning names the directory.
+folder. The warning names the directory. An ended session has no terminal:
+resume it first.
 
 - A name that ends in `.incomplete` marks a file that may not be whole: only a
   part of it was in the workspace, or it was still being written.
@@ -725,8 +731,9 @@ folder. The warning names the directory.
   kept like that when nothing could tell which files were uploaded. The files
   are under `vfs-cache/vfs`, uploaded ones among them.
 - A path that ends in `.unsent-<time>` under `.cache/srw/rclone` is such a cache
-  that could not be moved, for example because the disk is full. Make room; the
-  next End or message moves it.
+  that could not be moved, for example because the disk is full or
+  `unsent-cloud-files` is a link. Make room, or remove the link; the next End or
+  message moves it.
 
 If the log says `the unsent files of the cloud folder "…" cannot be put aside`,
 not even that directory could be renamed. Nothing was removed, and End answers
