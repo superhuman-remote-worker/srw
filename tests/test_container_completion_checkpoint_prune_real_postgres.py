@@ -922,11 +922,8 @@ async def test_a_finished_job_whose_delete_was_refused_before_the_repair_is_dele
             await control.delete(
                 str(job), caller=caller, job=await db.get_job(str(job))
             )
-    assert refused.value.status_code == 500
-    assert (
-        refused.value.detail
-        == "strict checkpoint prune blocked by workspace recovery authority"
-    )
+    assert refused.value.status_code == 503
+    assert refused.value.detail["code"] == "job_workspace_releasing"
     async with db.acquire() as conn:
         marks = await conn.fetchrow(
             "SELECT j.status::text AS status, j.assigned_agent_id,"

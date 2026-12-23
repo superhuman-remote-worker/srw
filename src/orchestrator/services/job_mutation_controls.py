@@ -21,6 +21,7 @@ from typing_extensions import NotRequired, TypedDict
 
 from shared.operator_pause_hold import operator_pause_hold_present
 from orchestrator.database.postgres import (
+    JobCheckpointPruneBlocked,
     JobCheckpointPruneNotReady,
     JobVMAuditNotReady,
 )
@@ -656,6 +657,14 @@ class JobControlOperations:
             raise HTTPException(
                 status_code=503,
                 detail="Job checkpoint cleanup is incomplete; retry deletion",
+            ) from exc
+        except JobCheckpointPruneBlocked as exc:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code": "job_workspace_releasing",
+                    "message": _RELEASING_WORKSPACE_DELETE_MESSAGE,
+                },
             ) from exc
         except JobVMAuditNotReady as exc:
             raise HTTPException(

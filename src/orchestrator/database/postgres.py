@@ -299,6 +299,14 @@ class SessionMemoryEffectsPending(RuntimeError):
     """Permanent session deletion waits for its final-memory extraction."""
 
 
+class JobCheckpointPruneBlocked(RuntimeError):
+    """A strict prune was refused while the job's workspace is still settling.
+
+    Nothing was deleted, and the same request goes through once the workspace
+    is released.
+    """
+
+
 logger = logging.getLogger(__name__)
 
 #: How long the owner's End waits for the thread row to mark itself
@@ -9927,7 +9935,7 @@ class PostgresDB:
                     return _CheckpointPruneAuthority(allowed=False, coordinated=False)
                 if unresolved:
                     if strict:
-                        raise RuntimeError(
+                        raise JobCheckpointPruneBlocked(
                             "strict checkpoint prune blocked by legacy workspace recovery"
                         )
                     return _CheckpointPruneAuthority(allowed=False, coordinated=False)
@@ -10007,7 +10015,7 @@ class PostgresDB:
                 permit.reason or "workspace recovery unresolved",
             )
             if strict:
-                raise RuntimeError(
+                raise JobCheckpointPruneBlocked(
                     "strict checkpoint prune blocked by workspace recovery authority"
                 )
             return _CheckpointPruneAuthority(allowed=False, coordinated=True)

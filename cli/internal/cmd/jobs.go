@@ -827,12 +827,12 @@ func isNotFound(err error) bool {
 	return errors.As(err, &failure) && failure.Code == exit.NotFound
 }
 
-// stillPruning recognises the API's 500 for a stateless job whose workspace
+// stillPruning recognises an older API's 500 for a stateless job whose workspace
 // recovery is not settled yet: "strict checkpoint prune blocked by workspace
 // recovery authority" (or "by legacy workspace recovery"). It comes for about
 // 15 seconds after such a job ends (measured on k3d), deletes nothing, and
-// passes by itself. The server should answer 503 for it, as it does for the
-// pinned lane; until it does, delete job treats it the same way.
+// passes by itself. A current server answers 503 for it, as it does for the
+// pinned lane; delete job treats both the same way.
 func stillPruning(failure *exit.Error) bool {
 	return failure.Status == http.StatusInternalServerError &&
 		strings.HasPrefix(failure.Message, "strict checkpoint prune blocked by")
