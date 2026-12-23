@@ -7,10 +7,12 @@ Runs on both majors the app database uses (``tests/_pg_majors.py``).
 from __future__ import annotations
 
 import json
+import logging
 import os
 from typing import Annotated, TypedDict
 from uuid import UUID, uuid4
 
+import asyncpg
 import pytest
 from langchain_core.messages import AIMessage
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
@@ -1015,6 +1017,101 @@ async def test_status_changed_inside_the_step_completes_the_admission_without_de
     assert len(delete_mode) == 1
     assert delete_mode[0]["outcome"] == "completed"
     assert await _open_checkpoint_admissions(app_pg) == 0
+
+
+async def _delete_job_with_history(app_pg, job_id: UUID, history: str) -> None:
+    """Delete a job the way its Delete leaves the audit rows."""
+
+    async with app_pg.acquire() as conn, conn.transaction():
+        if history == "retired VM owner":
+            await conn.execute(
+                "INSERT INTO vm_job_creation_owners(job_id,live_job_id) VALUES($1,$1)",
+                job_id,
+            )
+            receipt = {
+                "job_id": str(job_id),
+                "generations": [],
+                "worker_attempts": [],
+                "worker_delivery_bindings": [],
+                "workspace_recoveries": [],
+            }
+            await conn.execute(
+                "UPDATE vm_job_creation_owners SET deleted_at=clock_timestamp(),"
+                "deletion_receipt=$2::jsonb WHERE job_id=$1",
+                job_id,
+                json.dumps(receipt),
+            )
+        elif history == "another cleanup":
+            await conn.execute(
+                "INSERT INTO vm_workspace_cleanup_admissions "
+                "(id,owner_kind,owner_id,source,request_id,intent_digest,"
+                "completed_at,outcome) VALUES($1,'job',$2,'public_vm_delete',$3,"
+                "'sha256:former-cleanup',clock_timestamp(),'completed')",
+                uuid4(),
+                job_id,
+                uuid4(),
+            )
+        await conn.execute("DELETE FROM jobs WHERE id=$1", job_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("history", ["retired VM owner", "another cleanup"])
+async def test_a_thread_that_can_never_be_pruned_is_tried_and_logged_once(
+    app_pg, monkeypatch, caplog, history
+):
+    monkeypatch.setenv("CHECKPOINTER_BACKEND", "postgres")
+    await _fresh_checkpoint_tables(app_pg)
+    gone = await _insert_job(app_pg, status="completed", execution_lane="stateless")
+    orphan = await _insert_job(app_pg, status="completed", execution_lane="stateless")
+    for job_id in (gone, orphan):
+        await prepare_checkpoint_rows(
+            app_pg,
+            job_id,
+            checkpoint_count=5,
+            blob_bytes=_PASS_BLOB_BYTES,
+            truncate=False,
+        )
+    await _delete_job_with_history(app_pg, gone, history)
+    await _delete_job_with_history(app_pg, orphan, "nothing else")
+    db = postgres_db(app_pg)
+
+    with caplog.at_level(logging.INFO, logger=postgres_module.__name__):
+        first = await _retention_pass(db, 3)
+        second = await _retention_pass(db, 3)
+
+    assert first.threads[str(gone)].refused is True
+    assert str(gone) not in second.threads
+    assert await checkpoint_row_counts(app_pg, gone) == (5, 5, 5)
+    # An orphan thread without that history is pruned as before.
+    assert await checkpoint_row_counts(app_pg, orphan) == (3, 3, 3)
+    lines = [r for r in caplog.records if str(gone) in r.getMessage()]
+    assert [r.levelno for r in lines] == [logging.INFO]
+
+
+@pytest.mark.asyncio
+async def test_every_other_refusal_warns_in_every_pass(app_pg, monkeypatch, caplog):
+    monkeypatch.setenv("CHECKPOINTER_BACKEND", "postgres")
+    await _fresh_checkpoint_tables(app_pg)
+    job_id, _ = await insert_leased_job(app_pg)
+    await prepare_checkpoint_rows(
+        app_pg, job_id, checkpoint_count=5, blob_bytes=_PASS_BLOB_BYTES
+    )
+
+    async def _refuse(self, **_kwargs):
+        raise asyncpg.CheckViolationError("some other check")
+
+    monkeypatch.setattr(VMWorkspaceRecoveryStore, "acquire_cleanup_permit", _refuse)
+    db = postgres_db(app_pg)
+
+    for _ in range(2):
+        assert (await _retention_pass(db, 3)).threads[str(job_id)].refused is True
+
+    warnings = [
+        r
+        for r in caplog.records
+        if "checkpoint prune authority unavailable" in r.getMessage()
+    ]
+    assert [r.levelno for r in warnings] == [logging.WARNING] * 2
 
 
 @pytest.mark.asyncio

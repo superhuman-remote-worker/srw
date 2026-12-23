@@ -423,6 +423,11 @@ def _parse_checkpoint_retention_source(source: object) -> tuple[str, int] | None
     return str(UUID(matched.group(1))), int(matched.group(2))
 
 
+# Migration 0328's answer to a cleanup admission for a job that is gone and had a
+# VM, a recovery or another cleanup. Nothing brings the job back, so it is final.
+_RETIRED_JOB_VM_OWNER = "retired Job VM owner cannot acquire obligations"
+
+
 @dataclass(frozen=True, slots=True)
 class _CheckpointPruneAuthority:
     """Durable recovery exclusion for one UUID-backed checkpoint thread."""
@@ -9924,6 +9929,11 @@ class PostgresDB:
             )
             return True
 
+    @property
+    def _never_prunable_checkpoint_threads(self) -> set[str]:
+        """Threads whose prune the database refused for good, since the start."""
+        return self.__dict__.setdefault("_checkpoint_threads_refused_for_good", set())
+
     async def _acquire_checkpoint_prune_authority(
         self,
         thread_id: str,
@@ -10042,6 +10052,22 @@ class PostgresDB:
                         )
                     return _CheckpointPruneAuthority(allowed=False, coordinated=False)
                 return _CheckpointPruneAuthority(allowed=True, coordinated=False)
+            if (
+                not strict
+                and getattr(exc, "sqlstate", None) == "23514"
+                and _RETIRED_JOB_VM_OWNER in str(exc)
+            ):
+                never_prunable = self._never_prunable_checkpoint_threads
+                if thread_id not in never_prunable:
+                    never_prunable.add(thread_id)
+                    logger.info(
+                        "%s: the checkpoint rows of %s stay, its job is gone and "
+                        "had a VM or another cleanup, so no prune is ever "
+                        "admitted; the retention sweep skips the thread from now on",
+                        source,
+                        thread_id,
+                    )
+                return _CheckpointPruneAuthority(allowed=False, coordinated=True)
             level = logging.WARNING
             logger.log(
                 level,
@@ -10740,7 +10766,8 @@ class PostgresDB:
         job is no longer ended. Its outcome is kept under
         ``f"{thread_id}:delete"``. A thread whose job has an open admission of
         another cleanup is left out, since its steps would be refused, and
-        counted in ``held_by_other_cleanup``.
+        counted in ``held_by_other_cleanup``. A thread the database refused for
+        good (a job that is gone and had a VM) is tried once per process.
 
         The pass also counts the checkpoint cleanup admissions open for longer
         than ``stale_admission_after_s``. A refused or gated pass reports a
@@ -10871,6 +10898,7 @@ class PostgresDB:
         rate = await self._resolve_checkpoint_prune_rate(wal_rate_bytes_s)
         pacer = CheckpointPrunePacer(rate)
 
+        candidate_threads -= self._never_prunable_checkpoint_threads
         held = candidate_threads & held_owners
         candidate_threads -= held
 
