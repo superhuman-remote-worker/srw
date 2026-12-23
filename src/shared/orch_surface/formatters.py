@@ -1787,23 +1787,19 @@ def format_completion_report(job_id: str, data: dict[str, Any]) -> str:
 
 
 def format_job_stats(data: dict[str, Any]) -> str:
-    """Format job queue statistics."""
-    total = data.get("total_jobs", 0)
+    """Format job queue statistics.
+
+    The server sends one count per known status, in its own order, and
+    ``by_status`` with whatever else the jobs table holds.
+    """
+    counts = {**data, **(data.get("by_status") or {})}
+    total = counts.pop("total_jobs", 0)
     lines = [f"Job Statistics (total: {total})\n"]
-
-    for status in (
-        "created",
-        "processing",
-        "pending_review",
-        "completed",
-        "failed",
-        "cancelled",
-        "blocked_undelivered",
-    ):
-        count = data.get(status, 0)
-        if count or status in ("created", "processing", "completed"):
-            lines.append(f"  {status}: {count}")
-
+    lines += [
+        f"  {status}: {count}"
+        for status, count in counts.items()
+        if isinstance(count, int) and count > 0
+    ]
     return "\n".join(lines)
 
 

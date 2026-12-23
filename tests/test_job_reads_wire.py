@@ -425,6 +425,38 @@ async def test_the_mcp_job_stats_show_the_total_the_server_sends(reads_wire):
 
 
 @pytest.mark.asyncio
+async def test_the_mcp_job_stats_list_every_status_that_has_jobs():
+    """The lines follow the server's answer, so their sum explains the total."""
+    from orchestrator.database.postgres import KNOWN_JOB_STATUSES, PostgresDB
+    from shared.orch_surface.formatters import format_job_stats
+
+    with_jobs = [s for s in KNOWN_JOB_STATUSES if s not in ("created", "failed")]
+    rows = [
+        {"status": status, "n": n}
+        for n, status in enumerate(
+            ["future_status", "blocked_undelivered", *reversed(with_jobs)], start=1
+        )
+    ]
+    conn = MagicMock(
+        fetch=AsyncMock(return_value=rows), fetchval=AsyncMock(return_value=55)
+    )
+    db = PostgresDB.__new__(PostgresDB)
+    db.acquire = MagicMock()
+    db.acquire.return_value.__aenter__ = AsyncMock(return_value=conn)
+    db.acquire.return_value.__aexit__ = AsyncMock(return_value=False)
+
+    stats = json.loads(json.dumps(await db.get_job_statistics()))
+    header, _, *lines = format_job_stats(stats).split("\n")
+
+    assert header == "Job Statistics (total: 55)"
+    n = {row["status"]: row["n"] for row in rows}
+    assert lines == [
+        f"  {status}: {n[status]}"
+        for status in (*with_jobs, "blocked_undelivered", "future_status")
+    ]
+
+
+@pytest.mark.asyncio
 async def test_stats_wire_ignores_status_and_preserves_future_status_counts(reads_wire):
     reads_wire.state.stats["existing_extension"] = {"id": UUID(CHILD), "at": STAMP}
     response = await get(
