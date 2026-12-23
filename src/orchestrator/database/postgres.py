@@ -122,10 +122,6 @@ from orchestrator.database.job_end_snapshot_hold import (
     JobEndCleanupHoldWrite,
     job_end_snapshot_hold_sql,
 )
-from orchestrator.database.session_end_snapshot_hold import (
-    session_end_cleanup_hold_sql,
-    session_end_needs_snapshot_sql,
-)
 from orchestrator.database import checkpoint_prune_steps
 from orchestrator.database.checkpoint_prune_steps import (
     CheckpointPrunePacer,
@@ -24342,25 +24338,38 @@ class PostgresDB:
         async with self.acquire() as conn:
             # Stateless End's Begin admits the terminal intent for the exact
             # live runtime in the same transaction as its retirement marker.
-            # Until End has durably drained the residents, retired the shell
-            # and recorded the snapshot it needs of that runtime, the explicit
-            # owner (End, Delete or Resume retrying the marker) holds it
-            # (``session_end_cleanup_hold_sql``): deleting the Pod first would
-            # destroy the only object that can produce those proofs, and the
-            # home folder of a Session without a volume.
+            # Until End has durably drained the residents and retired the
+            # shell for that runtime, the explicit owner (End, Delete or
+            # Resume retrying the marker) holds it: deleting the Pod first
+            # would destroy the only object that can produce those proofs.
             #
             # The request that ended a job holds that job's intent while it
             # reads the job's snapshot (``job_end_snapshot_hold_sql``):
             # deleting the Pod first would cut the read off and lose the home
             # folder. The clean-up's guarded reconcile reads the same
-            # predicates again under the mutation guard.
+            # predicate again under the mutation guard.
             rows = await conn.fetch(
                 "SELECT * FROM managed_repository_workspace_cleanup_intents "
                 "AS intent WHERE intent.settled_at IS NULL "
                 "AND intent.intent_generation > $1 "
                 "AND intent.next_attempt_at <= now() "
                 f"AND NOT {job_end_snapshot_hold_sql('intent')} "
-                f"AND NOT {session_end_cleanup_hold_sql('intent')} "
+                "AND NOT EXISTS (SELECT 1 FROM threads AS owner "
+                "WHERE intent.owner_kind = 'thread' "
+                "AND intent.scope = 'workspace_container' "
+                "AND owner.id = intent.owner_id "
+                "AND owner.execution_lane = 'stateless' "
+                "AND owner.metadata #> '{_stateless_workspace_retirement_pending}'"
+                " = 'true'::jsonb "
+                "AND owner.metadata #>> "
+                "'{_stateless_claim_retirement,runtime_incarnation}' "
+                "= intent.runtime_incarnation::text "
+                "AND NOT (COALESCE(owner.metadata #> "
+                "'{_stateless_claim_retirement,residents_retired}' "
+                "= 'true'::jsonb, FALSE) "
+                "AND COALESCE(owner.metadata #> "
+                "'{_stateless_claim_retirement,remote_retired}' "
+                "= 'true'::jsonb, FALSE))) "
                 "ORDER BY intent.intent_generation LIMIT $2",
                 after_generation,
                 limit,
@@ -24473,29 +24482,13 @@ class PostgresDB:
         None for a malformed id or an intent that does not exist.
         """
 
-        return await self._workspace_cleanup_is_held(
-            intent_id, job_end_snapshot_hold_sql("intent")
-        )
-
-    async def session_end_workspace_cleanup_is_held(
-        self, intent_id: str
-    ) -> bool | None:
-        """Whether an ending Session holds this cleanup intent; None as above."""
-
-        return await self._workspace_cleanup_is_held(
-            intent_id, session_end_cleanup_hold_sql("intent")
-        )
-
-    async def _workspace_cleanup_is_held(
-        self, intent_id: str, hold: str
-    ) -> bool | None:
         try:
             intent_uuid = UUID(str(intent_id))
         except (TypeError, ValueError):
             return None
         async with self.acquire() as conn:
             row = await conn.fetchrow(
-                f"SELECT {hold} AS held "
+                f"SELECT {job_end_snapshot_hold_sql('intent')} AS held "
                 "FROM managed_repository_workspace_cleanup_intents AS intent "
                 "WHERE intent.id = $1",
                 intent_uuid,
@@ -50359,13 +50352,9 @@ class PostgresDB:
         Physical cleanup has its own retry owner, but cannot finish the
         business End (including permanent owner deletion). These are hints;
         the End funnel revalidates every proof under its lifecycle lock.
-        ``needs_snapshot`` says that the End still has to read the home
-        folder, which can take minutes.
         """
         rows = await self.fetch(
-            "SELECT thread.*, "
-            f"{session_end_needs_snapshot_sql('thread')} AS needs_snapshot "
-            "FROM threads AS thread JOIN run_queue AS queue "
+            "SELECT thread.* FROM threads AS thread JOIN run_queue AS queue "
             "ON queue.unit_id=thread.id AND queue.unit_kind='session_turn' "
             "AND queue.state='done' AND queue.leased_by IS NULL "
             "CROSS JOIN LATERAL (SELECT COALESCE("
@@ -51110,10 +51099,8 @@ class PostgresDB:
 
         A Delete also takes a pending soft End over while its residents are
         not retired: that End waits, perhaps for good, for a cloud folder's
-        uploads or for a Pod that does not answer. And it takes one over that
-        has stopped everything: that End waits for its snapshot, perhaps for
-        good, or its Pod is gone without one, which settles it. Any other
-        pending End keeps its intent, and the caller refuses the Delete.
+        uploads or for a Pod that does not answer. Any other pending End
+        keeps its intent, and the caller refuses the Delete.
         """
         if disposition not in ("ended", "suspended"):
             raise ValueError("stateless retirement disposition is unknown")
@@ -51337,26 +51324,6 @@ class PostgresDB:
                         "pending_permission": work["pending_permission"],
                     }
 
-                if (
-                    permanent
-                    and marker_pending
-                    and await self.finish_stateless_thread_workspace_retirement(
-                        thread_id, for_delete=True, _connection=conn
-                    )
-                ):
-                    # The clean-up finished the workspace of a soft End, maybe
-                    # without the snapshot that End still waits for. A Delete
-                    # needs none: it goes on as after a finished End.
-                    metadata = _strict_json_object(
-                        await conn.fetchval(
-                            "SELECT metadata FROM threads WHERE id = $1::uuid",
-                            thread_id,
-                        ),
-                        label="metadata",
-                    )
-                    settled = stateless_settled_retirement_authority(metadata)
-                    marker_pending = False
-
                 if settled is not None:
                     if str(thread["status"] or "") != "ended":
                         raise RuntimeError(
@@ -51496,22 +51463,14 @@ class PostgresDB:
                     elif (
                         permanent
                         and retirement["permanent"] is False
-                        and (
-                            retirement["residents_retired"] is False
-                            or retirement["remote_retired"] is True
-                        )
+                        and retirement["residents_retired"] is False
                         # An End of a workspace that never started has no
-                        # cloud folder and no snapshot, and the reaper
-                        # finishes it.
+                        # cloud folder, and the reaper finishes it.
                         and "initial_creation" not in retirement
                         and "retained_startup_attention" not in retirement
-                        and "unpublished_creation" not in retirement
                     ):
-                        retirement = (
-                            await self._make_stateless_end_permanent_on_conn(
-                                conn, thread_id
-                            )
-                            or retirement
+                        retirement = await self._make_stateless_end_permanent_on_conn(
+                            conn, thread_id
                         )
                     if retirement["permanent"] is False and disposition == "ended":
                         await self._terminalize_live_session_subagents_for_retirement(
@@ -52189,27 +52148,18 @@ class PostgresDB:
 
     async def _make_stateless_end_permanent_on_conn(
         self, conn: Any, thread_id: str
-    ) -> dict[str, Any] | None:
+    ) -> dict[str, Any]:
         """A Delete takes a pending soft End over, in place.
 
         Only the intent changes: the marker's token, the claimants it waits
         for and its acknowledgements stay, and the Delete goes on with them.
         The workspace cleanup that the End's transition admitted to preserve
         the volume reclaims it now, as that transition itself promotes a
-        cleanup admitted before it. None, and nothing written, while the
-        clean-up works on it: that finishes the End.
+        cleanup admitted before it. Nobody works on it yet: until the
+        residents and the shell are retired it is the End's.
         """
         from shared.session_retirement import stateless_retirement_authority
 
-        # Only tried, as in that transition: the clean-up takes the thread's
-        # row, which this transaction has, after its own lock.
-        if not await conn.fetchval(
-            "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))",
-            _workspace_runtime_mutation_lock_name(
-                "thread", UUID(thread_id), "workspace_container"
-            ),
-        ):
-            return None
         state = await conn.fetchval(
             """
             UPDATE threads
@@ -52223,10 +52173,8 @@ class PostgresDB:
                AND status = 'ended'
                AND metadata #> '{_stateless_workspace_retirement_pending}'
                    = 'true'::jsonb
-               AND (metadata #> '{_stateless_claim_retirement,residents_retired}'
-                        = 'false'::jsonb
-                    OR metadata #> '{_stateless_claim_retirement,remote_retired}'
-                        = 'true'::jsonb)
+               AND metadata #> '{_stateless_claim_retirement,residents_retired}'
+                   = 'false'::jsonb
             RETURNING metadata
             """,
             thread_id,
@@ -53267,22 +53215,13 @@ class PostgresDB:
         *,
         expected_retained_startup_attention: dict[str, Any] | None = None,
         expected_terminal_token: int | None = None,
-        for_delete: bool = False,
-        _connection: Any | None = None,
     ) -> bool:
-        """Replace a proven soft-retirement fence with a durable tombstone.
-
-        ``for_delete``, inside the Delete's own transaction, also accepts a
-        workspace that is gone without the snapshot its End needed; the
-        tombstone says that there is none.
-        """
+        """Replace a proven soft-retirement fence with a durable tombstone."""
         from shared.session_retirement import (
             stateless_retirement_release_authorized,
         )
 
-        async with (
-            self.acquire() if _connection is None else nullcontext(_connection)
-        ) as conn:
+        async with self.acquire() as conn:
             async with conn.transaction():
                 thread = await conn.fetchrow(
                     "SELECT id, runtime_generation, status::text AS status, execution_lane, metadata "
@@ -53436,7 +53375,6 @@ class PostgresDB:
                     isinstance(backing_id, str)
                     and backing_id.startswith("k8s-pod:")
                     and snapshot_proof is not True
-                    and not for_delete
                 ):
                     return False
                 settled = {
