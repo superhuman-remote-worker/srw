@@ -62,6 +62,7 @@ from shared.worker_execution_hold import (
     worker_execution_held,
     worker_execution_held_sql,
 )
+from shared.worker_queue import hold_worker_batch_for_preflight
 from shared.pinned_job_delivery import stamp_pinned_resume_input_ids
 from shared.container_recovery import CONTAINER_CREATING_STATUSES
 from orchestrator.services.vm_workspace_recovery_store import (
@@ -238,6 +239,9 @@ class JobControlDependencies:
     get_container_context: Callable[[Mapping[str, Any]], Mapping[str, Any]]
     get_vm_context: Callable[[Mapping[str, Any]], Mapping[str, Any]]
     recovery_store: Any
+    #: The lane a workspace tier can run on
+    #: (``job_workspace_runtime.resolve_requested_job_execution_lane``).
+    resolve_execution_lane: Callable[..., str | None]
     validate_workspace_recovery_storage: Callable[[str], Awaitable[bool]] | None = None
     #: Retires a Job workspace whose startup ran out of time (Resume, D-B).
     container_provisioner: Any | None = None
@@ -3014,6 +3018,9 @@ class JobControlOperations:
         at the VM. The agent resumes from its checkpoint with full sudo access (gated
         by the VM's sudo approval system).
 
+        The job keeps its execution lane. A stateless job becomes pinned only when
+        the shared worker pool cannot serve the VM.
+
         The original workspace container is NOT deleted immediately — it is cleaned up
         when the job eventually completes or is cancelled (existing cleanup logic).
         """
@@ -3127,17 +3134,44 @@ class JobControlOperations:
                 "assignment_source": "operator_vm_upgrade",
             }
 
+            # The Job keeps its lane: pinned stays pinned, stateless stays
+            # stateless where the shared pool serves VMs (worker lane on, VM in
+            # this cluster) and falls back to pinned elsewhere.
+            lane = str(job.get("execution_lane") or "pinned")
+            upgraded_lane = lane
+            resume_context: dict[str, Any] = {}
+            if lane == "stateless":
+                upgraded_lane = (
+                    self.dependencies.resolve_execution_lane(
+                        None,
+                        default_stateless=True,
+                        needs_vm=True,
+                        needs_sandbox=False,
+                    )
+                    or "pinned"
+                )
+            if upgraded_lane == "stateless":
+                from orchestrator.database.postgres import _stateless_resume_context
+
+                # A new worker_resume_id. Without it the next batch reads the
+                # old stop from the checkpoint and ends at once.
+                resume_context = _stateless_resume_context(None)
+
             # 5. Update DB in ONE statement: merge the VM keys into context.vm, clear
             #    freeze, set status to paused (dispatchable), unassign agent. Fused so
             #    the context is visible the instant the status flips — a split would
             #    open a dispatch window on half-written context.
             async with self.dependencies.store.acquire() as conn:
                 async with conn.transaction():
-                    if job.get("execution_lane") == "stateless":
-                        # Queue-first handoff: the VM lane belongs to registered
-                        # agents in this slice. Closing the durable worker row and
-                        # flipping execution_lane commit together, so neither
-                        # execution plane can observe a runnable half-transition.
+                    if upgraded_lane == "stateless":
+                        # Queue before Job. The row stays closed until the
+                        # dispatcher admits the Job on its ready VM.
+                        await hold_worker_batch_for_preflight(conn, job_id=job_id)
+                    elif lane == "stateless":
+                        # Queue-first handoff to registered agents: closing the
+                        # durable worker row and flipping execution_lane commit
+                        # together, so neither execution plane can observe a
+                        # runnable half-transition.
                         await conn.fetchrow(
                             "SELECT state FROM run_queue "
                             "WHERE unit_id = $1::uuid "
@@ -3163,7 +3197,7 @@ class JobControlOperations:
                     control_guard = (
                         " AND ("
                         + self.dependencies.completion_control_owned_active_sql(
-                            "context", "$6"
+                            "context", "$8"
                         )
                         + ")"
                         if control_claim is not None
@@ -3173,8 +3207,10 @@ class JobControlOperations:
                         json.dumps(vm_updates),
                         job_id,
                         str(job["status"]),
-                        str(job.get("execution_lane") or "pinned"),
+                        lane,
                         json.dumps(upgraded_workspace_contract),
+                        json.dumps(resume_context),
+                        upgraded_lane,
                     )
                     if control_claim is not None:
                         update_args += (str(control_claim.claim_id),)
@@ -3182,13 +3218,13 @@ class JobControlOperations:
                         f"UPDATE jobs SET context = jsonb_set(jsonb_set("
                         f"        COALESCE(context, '{{}}'::jsonb){control_drop}, '{{vm}}', "
                         "        COALESCE(context->'vm', '{}'::jsonb) || $1::jsonb"
-                        "    ), '{_workspace_contract}', $5::jsonb), "
+                        "    ), '{_workspace_contract}', $5::jsonb) || $6::jsonb, "
                         "    config_override = jsonb_set("
                         "        COALESCE(config_override, '{}'::jsonb), '{workspace}', "
                         "        COALESCE(config_override->'workspace', '{}'::jsonb) "
                         '            || \'{"backend":"vm"}\'::jsonb), '
                         "    status = 'paused', freeze_data = NULL, "
-                        "    assigned_agent_id = NULL, execution_lane = 'pinned', "
+                        "    assigned_agent_id = NULL, execution_lane = $7::text, "
                         "    updated_at = CURRENT_TIMESTAMP "
                         "WHERE id = $2::uuid AND status::text = $3::text "
                         f"AND execution_lane = $4::text{control_guard} "
@@ -3200,7 +3236,7 @@ class JobControlOperations:
                             status_code=409,
                             detail="Job changed while it was being upgraded to a VM",
                         )
-                    if job.get("execution_lane") == "stateless":
+                    if lane == "stateless" and upgraded_lane != "stateless":
                         await conn.execute(
                             "UPDATE run_queue SET state = 'done', "
                             "lease_token = lease_token + 1, leased_by = NULL, "

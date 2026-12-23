@@ -303,6 +303,11 @@ def job_control_operations(
             recovery_store=vm_workspace_recovery_store_module.VMWorkspaceRecoveryStore(
                 resources.postgres_db
             ),
+            resolve_execution_lane=bound(
+                job_workspace_runtime.resolve_requested_job_execution_lane,
+                preparation_composition.job_workspace_runtime_dependencies,
+                resources,
+            ),
             job_mint_gate=connector_minted_credentials.job_mint_gate,
             archive_and_cleanup_workspace=(
                 thread_retirement_operations(resources).archive_and_cleanup_workspace

@@ -93,6 +93,7 @@ def _operations(
                 unresolved_participation=AsyncMock(return_value=None),
                 retry_paused=AsyncMock(),
             ),
+            resolve_execution_lane=MagicMock(return_value=None),
             archive_and_cleanup_workspace=archive_and_cleanup_workspace,
         )
     )
@@ -1035,7 +1036,10 @@ async def test_upgrade_to_vm_commits_contract_before_dispatch(
     sql = connection.fetchrow.await_args.args[0]
     assert "assignment_source" in connection.fetchrow.await_args.args[5]
     assert "status = 'paused', freeze_data = NULL" in sql
-    assert "execution_lane = 'pinned'" in sql
+    # A pinned Job stays pinned; nobody asks which lane could serve the VM.
+    assert "execution_lane = $7::text" in sql
+    assert connection.fetchrow.await_args.args[7] == "pinned"
+    operations.dependencies.resolve_execution_lane.assert_not_called()
     operations.dependencies.trigger_dispatch.assert_called_once_with()
     operations.dependencies.resolve_job_notifications.assert_awaited_once_with(
         JOB_ID,
