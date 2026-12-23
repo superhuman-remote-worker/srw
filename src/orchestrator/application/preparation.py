@@ -700,3 +700,21 @@ def thread_workspace_delivery_dependencies(
             resources,
         ),
     )
+
+
+def mail_dependencies(resources: ApplicationResources):
+    from orchestrator.services.mail_runtime import MailDependencies
+
+    return MailDependencies(
+        store=resources.postgres_db,
+        job_connectors=bound(
+            job_datasource_selection.resolve_authorized_job_datasources,
+            job_datasource_selection_dependencies,
+            resources,
+        ),
+        thread_connectors=bound(
+            thread_datasource_authorization_service.resolve_authorized_thread_datasources,
+            sessions_composition.thread_datasource_authorization_dependencies,
+            resources,
+        ),
+    )

@@ -1844,3 +1844,63 @@ async def test_job_insert_forwards_its_harness_image_to_its_snapshot(
         )
     assert capture.await_args.kwargs["harness_image"] == harness_image
     assert connection.jobs == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("expert", "request_tools", "expected"),
+    [
+        ({}, {}, ["email_read", "email_draft"]),
+        ({"email": []}, {}, []),
+        ({}, {"email": []}, []),
+        (
+            {"email": ["email_read"]},
+            {"email": ["email_read", "email_send"]},
+            ["email_read"],
+        ),
+    ],
+)
+async def test_job_mail_delivery_distinguishes_disconnected_default_from_explicit_limit(
+    expert, request_tools, expected
+):
+    from shared.datasource_policy import narrow_mail_tools
+
+    db = SimpleNamespace(
+        get_user_settings=AsyncMock(return_value={"default_model": "gpt-4o"}),
+        resolve_default_for_capability=AsyncMock(return_value=None),
+        get_system_setting=AsyncMock(return_value={"value": {"enabled": True}}),
+        get_user=AsyncMock(return_value={"id": USER, "is_admin": True}),
+    )
+    result = await snapshots.prepare_srw_snapshot(
+        db,
+        work_kind="Job",
+        work_id=WORK,
+        owner_id=USER,
+        project_ids=[],
+        config_name="general-worker",
+        expert_id=None,
+        description="Prepare a draft",
+        config_override={"tools": request_tools} if request_tools else None,
+        datasource_ids=[],
+        policy_revisions={},
+        expert_row={
+            "name": "mail-test",
+            "harness_config_name": "worker_base",
+            "expert_type": "worker",
+            "config": {"tools": expert},
+            "prompts": {},
+        },
+    )
+    blob, policy = snapshots.srw_snapshot_config(result)
+    before = deepcopy(policy)
+    override = snapshots.job_delivery_override(blob, policy)
+    tools = override.get("tools", {})
+    tools = {
+        **tools,
+        **narrow_mail_tools({"email": ["email_read", "email_draft"]}, tools),
+    }
+    delivered, checked = snapshots.apply_srw_delivery_bindings(
+        blob, policy, {"tools": tools}
+    )
+    assert delivered["agent"]["tools"]["email"] == checked["tools"]["email"] == expected
+    assert policy == before

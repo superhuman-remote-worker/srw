@@ -666,16 +666,18 @@ export function formValue(
     const slotState = state.slots[slot.name];
     Object.assign(credentials, (toValue(node, slotState) ?? {}) as Record<string, unknown>);
     // A slot's keys sit at the top of the credentials object.
-    const values = slotState as {[key: string]: FieldState};
+    const variant = node.kind === 'choice' ? slotState as ChoiceState : null;
+    const active = variant ? node.branches[variant.branch].node : node;
+    const values = (variant ? variant.values[variant.branch] : slotState) as {[key: string]: FieldState};
     const blank = toValue(node, slotState) === undefined;
     if (blank && !(slot.required && !keepsSecrets)) continue;
     const before = problems.length;
-    for (const field of fieldsOf(node)) {
+    for (const field of fieldsOf(active)) {
       const needed = field.required || (replacing && field.secret && field.kind === 'text');
       problems.push(...problemsOf(field, values[field.key], slotPointer(field), keepsSecrets, needed));
     }
     // A required slot whose schema requires no key still needs one.
-    const first = fieldsOf(node).find((field) => field.kind !== 'const');
+    const first = fieldsOf(active).find((field) => field.kind !== 'const');
     if (blank && problems.length === before && first) {
       problems.push({pointer: slotPointer(first), reason: 'required'});
     }
@@ -730,6 +732,10 @@ export function renderedPointers(model: GenericFormModel, state: GenericFormStat
     collectPointers(field, config[field.key], `/config/${escapePointer(field.key)}`, out);
   }
   for (const {slot, node} of model.slots) {
+    if (node.kind === 'choice') {
+      collectPointers(node, state.slots[slot.name], '/credentials', out);
+      continue;
+    }
     const values = (state.slots[slot.name] ?? {}) as {[key: string]: FieldState};
     for (const field of fieldsOf(node)) {
       collectPointers(field, values[field.key], slotPointer(field), out);

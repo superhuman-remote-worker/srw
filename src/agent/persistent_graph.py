@@ -4267,6 +4267,7 @@ async def _execute_turn(
                 tc
                 for index, tc in enumerate(response.tool_calls)
                 if tc.get("name") in tool_map
+                and tc.get("name") != "email_send"
                 and not (_execute_delegation_batch and index >= _delegation_room)
             ]
             try:
@@ -4717,8 +4718,37 @@ async def _execute_turn(
             # consent nor refusal — never fabricate a decision the user did
             # not make (see
             # knowledge-history/done/supervised_parallel_gates_timeout_fabricates_denial.md).
+            gate_args, gate_id = tool_args, tool_call_id
+            if tool_name == "email_send" and getattr(
+                tool_context, "mail_preview", None
+            ):
+                from agent.tools.email.sending import digest
+
+                try:
+                    gate_args = await asyncio.to_thread(
+                        tool_context.mail_preview, **tool_args
+                    )
+                    gate_id = "mail-" + digest([tool_call_id, gate_args["digest"]])
+                except Exception as exc:
+                    error_result = f"Error preparing email review: {exc}"
+                    await callbacks.on_tool_start(tool_name, tool_args, tool_call_id)
+                    await callbacks.on_tool_result(
+                        tool_name, error_result, tool_call_id, is_error=True
+                    )
+                    messages.append(
+                        _adopt(
+                            _ensure_msg_id(
+                                ToolMessage(
+                                    content=error_result, tool_call_id=tool_call_id
+                                )
+                            )
+                        )
+                    )
+                    messages_added += 1
+                    await _persist(messages[-1])
+                    continue
             outcome = PermissionOutcome.coerce(
-                await callbacks.permission_check(tool_name, tool_args, tool_call_id)
+                await callbacks.permission_check(tool_name, gate_args, gate_id)
             )
 
             if outcome is PermissionOutcome.DECLINED:
@@ -4790,7 +4820,16 @@ async def _execute_turn(
             if callbacks.on_tool_execution_start is not None:
                 await callbacks.on_tool_execution_start(tool_name, tool_call_id)
             try:
-                result = await tool.ainvoke(tool_args)
+                if tool_name == "email_send" and gate_id != tool_call_id:
+                    from agent.tools.email.sending import reviewed_call
+
+                    token = reviewed_call.set(gate_id)
+                    try:
+                        result = await tool.ainvoke(tool_args)
+                    finally:
+                        reviewed_call.reset(token)
+                else:
+                    result = await tool.ainvoke(tool_args)
                 result_str = str(result) if result is not None else ""
                 is_error = _is_returned_error(result_str)
             except WorkspaceUnavailableError as e:

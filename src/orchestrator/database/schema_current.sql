@@ -30229,6 +30229,27 @@ COMMENT ON COLUMN public.magic_link_tokens.used_at IS 'Single-use enforcement: C
 
 
 --
+-- Name: mail_submissions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.mail_submissions (
+    run_id uuid NOT NULL,
+    connector_id uuid NOT NULL,
+    digest text NOT NULL,
+    message_id text NOT NULL,
+    permission_call text,
+    recipients jsonb NOT NULL,
+    subject text NOT NULL,
+    attachments jsonb NOT NULL,
+    state text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    graph_id text,
+    CONSTRAINT mail_submissions_state_check CHECK ((state = ANY (ARRAY['submitting'::text, 'sent'::text, 'unknown'::text])))
+);
+
+
+--
 -- Name: main_cloud_active_backend; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -36882,6 +36903,22 @@ ALTER TABLE ONLY public.magic_link_tokens
 
 ALTER TABLE ONLY public.magic_link_tokens
     ADD CONSTRAINT magic_link_tokens_token_hash_key UNIQUE (token_hash);
+
+
+--
+-- Name: mail_submissions mail_submissions_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.mail_submissions
+    ADD CONSTRAINT mail_submissions_pkey PRIMARY KEY (run_id, connector_id, digest);
+
+
+--
+-- Name: mail_submissions mail_submissions_run_id_permission_call_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.mail_submissions
+    ADD CONSTRAINT mail_submissions_run_id_permission_call_key UNIQUE (run_id, permission_call);
 
 
 --

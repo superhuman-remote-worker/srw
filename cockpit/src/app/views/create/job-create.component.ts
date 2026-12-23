@@ -72,7 +72,7 @@ import {ViewportService} from '../../core/services/viewport.service';
           <!-- (keydown.enter): Enter in a one-line settings field (connector
                search, number fields) must not create the job. The task fields
                are textareas, where Enter is a newline. -->
-          <app-agent-settings
+          <app-agent-settings [mailProject]="selectedProjectId()"
             (keydown.enter)="blockImplicitSubmit($event)"
             mode="job"
             [workspacePicker]="true"
@@ -1891,6 +1891,8 @@ export class JobCreateComponent implements OnInit, AfterViewInit {
 
     // Empty is an explicit opt-out; omission means "apply server defaults".
     request.datasource_ids = settings?.getSelectedDatasourceIds() ?? [];
+    const mailboxes = settings?.getMailboxes?.() ?? {};
+    if (Object.keys(mailboxes).length) request.config_override = {...request.config_override, mailboxes};
 
     const projectId = this.selectedProjectId();
     if (projectId) request.project_id = projectId;

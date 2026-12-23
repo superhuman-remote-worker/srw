@@ -221,7 +221,6 @@ def test_forwarded_datasources_keeps_its_behaviour():
     assert [reason for _row, reason in decisions if reason] == [
         facts_module.DEPLOYMENT_GATE_OFF,
         facts_module.DEPLOYMENT_GATE_OFF,
-        facts_module.OVER_PER_EXECUTION_LIMIT,
     ]
 
 
@@ -281,17 +280,14 @@ class TestNotDelivered:
         assert fact["not_delivered"] == facts_module.STDIO_RETIRED
         assert fact["driver"] == "srw.mcp/v1"
 
-    def test_a_second_mailbox_is_over_the_limit(self):
+    def test_both_mailboxes_are_delivered(self):
         rows = [
             resolved_row("email"),
             resolved_row("email", id=REGISTERED_ID, name="Sales inbox"),
         ]
         payload, facts = _build(rows)
-        assert len(payload) == 1
-        assert [f["not_delivered"] for f in facts] == [
-            None,
-            facts_module.OVER_PER_EXECUTION_LIMIT,
-        ]
+        assert len(payload) == 2
+        assert [f["not_delivered"] for f in facts] == [None, None]
 
     @pytest.mark.parametrize(
         ("ds_type", "reason"),

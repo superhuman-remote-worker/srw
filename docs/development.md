@@ -466,6 +466,46 @@ with the Python tests. The k3d gate runs nowhere in CI; run it locally. On
 `main`, `build-cli` builds the archives and the `srw-cli` image for the
 release.
 
+### Mail connector recovery on local k3d
+
+Use the `k3d-srw` context with a healthy Tilt release in `srw`. Check the
+agent image and orchestrator together after a change to mail submission,
+delivery records, or retry handling. A job may land on an existing worker
+after a successful Helm upgrade. Compare the running job pods with the
+image configured for new workers before doing a model rehearsal.
+
+```bash
+kubectl --context k3d-srw -n srw exec deploy/srw-orchestrator -c orchestrator -- printenv PERSISTENT_AGENT_IMAGE
+kubectl --context k3d-srw -n srw get pods -l srw/purpose=job --field-selector=status.phase=Running -o custom-columns=NAME:.metadata.name,IMAGE:.spec.containers[0].image
+```
+
+Drain outdated workers through the normal lifecycle before testing. Wait
+for active work to finish. For the interruption test, the first command
+prints the plan.
+
+```bash
+python scripts/k3d-email-connector-gate.py
+python scripts/k3d-email-connector-gate.py --run --confirm LOCAL-K3D-DISPOSABLE
+```
+
+The test calls `email_send` in disposable pods running the deployed agent
+image. It creates a synthetic user, a leased job and a connector. Mail stays
+inside a local TLS SMTP sink and Dovecot. No model or provider account is
+needed. The test removes its fixtures on exit.
+
+The sink accepts a message before the test deletes the sending pod. The
+replacement repeats the same tool call. Check for one SMTP acceptance and
+one submission row in each case.
+
+| What the server filed | Expected result on retry |
+|---|---|
+| One Sent copy | `sent` |
+| No Sent copy | `unknown` |
+
+An unknown result requires a provider check before any manual resend.
+The test covers recovery within one run. A different job or changed message
+creates a separate submission.
+
 ### VM base reuse in CI
 
 On `main` pushes, stage1 reuses the published base only if its recorded build

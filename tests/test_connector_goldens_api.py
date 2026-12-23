@@ -218,7 +218,11 @@ EMAIL = {
 }
 EMAIL_SEND = _with(
     EMAIL,
-    config={"access": "send", "folders": ["INBOX"], "recipient_allowlist": ["a@b"]},
+    config={
+        "access": "send",
+        "folders": ["INBOX"],
+        "recipient_allowlist": ["a@b.test"],
+    },
     credentials={
         "username": "support@example.test",
         "password": "mail-secret",
@@ -1488,3 +1492,19 @@ def test_every_type_has_a_valid_create_and_a_duplicate(golden):
 
 def test_golden_covers_every_case(golden):
     golden.assert_covers_cases()
+
+
+def test_graph_certificate_creation_returns_only_the_public_half(monkeypatch):
+    creds = {
+        "backend": "microsoft_graph",
+        "mailbox": "sales@example.test",
+        "client_id": "e6a87c76-9021-41c5-892f-c4f46f19ae38",
+        "tenant_id": "8bf7c42b-bbbe-4917-b928-303686c52328",
+        "generate_certificate": True,
+    }
+    result = run_case(_create(_with(EMAIL, credentials=creds)), monkeypatch)
+    assert result["status"] in {200, 201}
+    body = result["body"]
+    assert body["config"]["certificate"].startswith("-----BEGIN CERTIFICATE-----")
+    assert "private_key" not in str(body) and "PRIVATE KEY" not in str(body)
+    assert body["config"]["mailbox"] == creds["mailbox"]

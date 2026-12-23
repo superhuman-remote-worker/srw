@@ -1,6 +1,8 @@
 import {ChangeDetectionStrategy, Component, computed, effect, inject, OnInit, signal} from '@angular/core';
 import {SidebarToggleComponent} from '../../../shell/sidebar-toggle/sidebar-toggle.component';
-import {AdminUsersService} from '../../../core/services/admin-users.service';
+import {AppTextareaComponent} from '../../../ui/textarea';
+import {AppButtonComponent} from '../../../ui/button';
+import {AdminUsersService, MailDisclosure} from '../../../core/services/admin-users.service';
 import {NotificationService} from '../../../core/services/notification.service';
 import {McpServerQuestionsChoice, User} from '../../../core/models/api.model';
 import {AppCheckboxComponent} from '../../../ui/checkbox';
@@ -11,7 +13,7 @@ import {TranslocoPipe} from '@jsverse/transloco';
   selector: 'app-admin-users',
   standalone: true,
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [SidebarToggleComponent, AppCheckboxComponent, AppBadgeComponent, TranslocoPipe],
+  imports: [SidebarToggleComponent, AppCheckboxComponent, AppBadgeComponent, AppTextareaComponent, AppButtonComponent, TranslocoPipe],
   template: `
     <div class="admin-page">
       <div class="admin-container">
@@ -23,6 +25,30 @@ import {TranslocoPipe} from '@jsverse/transloco';
           Manage user roles and grant access to VM workspaces.
         </p>
 
+        @if (disclosure(); as mail) {
+          <section class="admin-section">
+            <h2 class="section-title">{{ 'datasources.form.emailDisclosure' | transloco }}</h2>
+            <app-checkbox [checked]="mail.enabled" (changed)="updateMail({enabled: $event})">
+              {{ 'datasources.form.emailDisclosureOn' | transloco }}
+            </app-checkbox>
+            <app-textarea [value]="mail.text" [rows]="3" (valueChange)="updateMail({text: $event})"
+              [placeholder]="'datasources.form.emailDisclosure' | transloco"/>
+            @if (mail.enabled) {
+              <p class="muted small">{{ 'datasources.form.emailPreview' | transloco }}</p>
+              <p style="white-space:pre-wrap;overflow-wrap:anywhere">{{ mail.text }}</p>
+            } @else {
+              <p class="section-desc">{{ 'datasources.form.emailDisclosureOff' | transloco }}</p>
+            }
+            <app-button size="sm" [disabled]="!mail.text.trim() || mail.text.length > 2000 || savingMail()"
+              (clicked)="saveDisclosure()">{{ 'datasources.form.emailSaveDisclosure' | transloco }}</app-button>
+            @if (mail.updated_at) {
+              <span class="muted small"> {{ mail.updated_by }} · {{ formatDate(mail.updated_at) }}</span>
+            }
+          </section>
+        }
+        @if (mailFailed()) {
+          <p role="alert">{{ 'datasources.form.emailSettingsError' | transloco }}</p>
+        }
         <!-- Kill-switch -->
         <section class="admin-section">
           <h2 class="section-title">Global VM Workspaces</h2>
@@ -470,7 +496,30 @@ export class AdminUsersComponent implements OnInit {
     () => this.mcpQuestionsPending() ?? this.admin.mcpServerQuestions()?.default ?? null,
   );
 
+  readonly disclosure = signal<MailDisclosure | null>(null);
+  readonly mailFailed = signal(false);
+  readonly savingMail = signal(false);
+
+  updateMail(changes: Partial<MailDisclosure>): void {
+    this.disclosure.update(row => row ? {...row, ...changes} : null);
+  }
+
+  saveDisclosure(): void {
+    const row = this.disclosure();
+    if (!row) return;
+    this.savingMail.set(true);
+    this.mailFailed.set(false);
+    this.admin.disclosure({enabled: row.enabled, text: row.text}).subscribe({
+      next: saved => { this.savingMail.set(false); this.disclosure.set(saved); },
+      error: () => { this.savingMail.set(false); this.mailFailed.set(true); },
+    });
+  }
+
   ngOnInit(): void {
+    this.admin.disclosure?.().subscribe({
+      next: row => this.disclosure.set(row),
+      error: () => this.mailFailed.set(true),
+    });
     this.admin.loadUsers();
     this.admin.loadVmWorkspaces();
     this.admin.loadMcpServerQuestions();

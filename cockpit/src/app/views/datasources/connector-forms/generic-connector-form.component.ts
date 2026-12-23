@@ -121,6 +121,11 @@ import {
               {{ 'datasources.generic.slotLevels' | transloco: {levels: entry.slot.access_levels.join(', ')} }}
             }
           </div>
+          @if (entry.node.kind === 'choice') {
+            <ng-container *ngTemplateOutlet="fieldTpl; context: {
+              $implicit: entry.node, path: child('slots', entry.slot.name), pointer: '/credentials', bare: true
+            }" />
+          }
           @for (field of fieldsOf(entry.node); track field.key) {
             <ng-container
               *ngTemplateOutlet="fieldTpl; context: {

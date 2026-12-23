@@ -190,6 +190,7 @@ _RULES: tuple[_Rule, ...] = (
     _prefix("/api/runtime-actors", _REFUSED),
     # A session's agent, with its runtime-actor credential (personal memory).
     _prefix("/api/session-runtime", _REFUSED),
+    _prefix("/api/mail-runtime", _REFUSED),
     # A live connector's public webhook: the provider signs it; no token.
     _prefix("/api/live", _REFUSED),
     # -- Reads that write -----------------------------------------------------

@@ -63,6 +63,7 @@ from orchestrator.services.managed_repository_authority import (
 from orchestrator.services.manifest_execution_snapshot import (
     apply_srw_delivery_bindings,
     delivered_network,
+    job_delivery_override,
     read_execution,
     srw_snapshot_config,
     with_delivered_network,
@@ -467,7 +468,7 @@ async def build_job_start_request(
             frozen_blob, frozen_policy = srw_snapshot_config(execution_snapshot)
             # New work reads the admitted specification. The old columns are
             # a historical compatibility projection, never a second source.
-            config_override = dict(frozen_policy)
+            config_override = job_delivery_override(frozen_blob, frozen_policy)
             run_record_capture.note_execution(
                 run_record, execution_snapshot, frozen_blob
             )

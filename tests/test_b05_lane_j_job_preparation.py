@@ -910,7 +910,7 @@ class TestDatasourcePayload:
             ),
         )
 
-    def test_only_one_email_datasource_is_forwarded(self):
+    def test_all_email_datasources_are_forwarded(self):
         rows = [
             _ds(type="email", name="first", config={}),
             _ds(type="email", name="second", config={}),
@@ -918,7 +918,7 @@ class TestDatasourcePayload:
         payload = agent_datasource_payload.build_datasources_payload(
             rows, dependencies=_datasource_payload_deps()
         )
-        assert [entry["name"] for entry in payload] == ["first"]
+        assert [entry["name"] for entry in payload] == ["first", "second"]
         assert payload == agent_datasource_payload_module.build_datasources_payload(
             rows,
             dependencies=preparation_composition.datasource_payload_dependencies(
@@ -932,7 +932,16 @@ class TestDatasourcePayload:
             (
                 "read",
                 "send",
-                ["email_list_folders", "email_list", "email_search", "email_read"],
+                [
+                    "email_list_folders",
+                    "email_list",
+                    "email_search",
+                    "email_read",
+                    "email_move",
+                    "email_flag",
+                    "email_draft",
+                    "email_send",
+                ],
             ),
             (
                 "send",
@@ -951,8 +960,7 @@ class TestDatasourcePayload:
         ],
     )
     def test_email_tools_come_from_the_forwarded_mailbox(self, first, second, tools):
-        """Only the first mailbox is forwarded, so its tier is the one granted:
-        a read-only mailbox never gets the send tools of one left behind."""
+        """The tools cover both mailboxes. Each invocation checks its own access."""
         rows = [
             _ds(
                 type="email",
@@ -972,14 +980,14 @@ class TestDatasourcePayload:
         payload = agent_datasource_payload.build_datasources_payload(
             rows, dependencies=deps
         )
-        assert [entry["name"] for entry in payload] == ["first"]
+        assert [entry["name"] for entry in payload] == ["first", "second"]
         assert override["tools"]["email"] == tools
         assert [
             row["name"]
             for row in agent_datasource_payload.forwarded_datasources(
                 rows, dependencies=deps
             )
-        ] == ["first"]
+        ] == ["first", "second"]
 
     def test_kb_row_is_stripped_of_url_and_credentials(self):
         rows = [

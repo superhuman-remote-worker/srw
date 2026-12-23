@@ -275,7 +275,7 @@ import type {BadgeTone} from '../../ui/badge';
         (expandedChange)="connectorsOpen.set($event)"
       >
         <div class="es-section">
-          <app-datasources-group
+          <app-datasources-group [mailJobs]="mode() === 'job'" [mailProject]="mailProject()"
             [showHeader]="false"
             [searchable]="true"
             [datasources]="datasources()"
@@ -454,6 +454,9 @@ export class AgentSettingsComponent {
 
   /** Merged expert/framework config for resolved defaults. */
   config = input<Record<string, unknown>>({});
+  mailProject = input<string | null>(null);
+  getMailboxes() { return this.datasourcesGroup?.getMailboxes() ?? {}; }
+
   mode = input<SettingsMode>('job');
   disabled = input(false);
   /** Caller's resolved capability grants for control-greying; null ⇒ no gating

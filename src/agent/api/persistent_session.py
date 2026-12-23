@@ -3137,7 +3137,8 @@ class PersistentSession:
                 ),
                 email_direct_send_enabled=bool(
                     email_configs
-                    and getattr(email_connection, "unattended_send", False)
+                    and email_connection is not None
+                    and email_tier == "send"
                 ),
                 knowledge_binding_available=bool(self.knowledge_bindings),
                 knowledge_store_available=self.knowledge_store is not None,
@@ -3728,7 +3729,15 @@ class PersistentSession:
             self.datasources.update(connections)
             self._datasource_clients = clients
             new_connection_count = len(connections)
-            for category, names in datasource_tool_categories(new_configs).items():
+            from shared.datasource_policy import narrow_mail_tools
+
+            categories = datasource_tool_categories(new_configs)
+            extra = getattr(self.config, "extra", None)
+            if isinstance(extra, dict):
+                categories = narrow_mail_tools(
+                    categories, {"email": extra.get("_expert_email_tools")}
+                )
+            for category, names in categories.items():
                 setattr(self.config.tools, category, list(names))
 
         # Set when this change is no longer wanted (its task cancelled, the

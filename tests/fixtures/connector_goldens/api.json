@@ -3274,7 +3274,7 @@
             "INBOX"
           ],
           "recipient_allowlist": [
-            "a@b"
+            "a@b.test"
           ]
         },
         "credentials": {
@@ -3306,7 +3306,7 @@
         "drafts_folder": "Drafts",
         "from_address": null,
         "recipient_allowlist": [
-          "a@b"
+          "a@b.test"
         ],
         "unattended_send": false
       },
@@ -3357,7 +3357,7 @@
             "drafts_folder": "Drafts",
             "from_address": null,
             "recipient_allowlist": [
-              "a@b"
+              "a@b.test"
             ],
             "unattended_send": false
           },
@@ -3403,7 +3403,7 @@
     },
     "status": 400,
     "body": {
-      "detail": "unattended_send requires the 'email_autonomous_send' capability grant; without it email_send pauses for human approval"
+      "detail": "unattended_send requires the 'email_autonomous_send' capability grant. Without it, leave a draft for review."
     },
     "calls": [
       {
@@ -3563,7 +3563,7 @@
             "INBOX"
           ],
           "recipient_allowlist": [
-            "a@b"
+            "a@b.test"
           ]
         },
         "credentials": {
@@ -3810,7 +3810,7 @@
     },
     "status": 400,
     "body": {
-      "detail": "email credentials backend must be 'imap_smtp' (the only v1 backend)"
+      "detail": "email credentials backend must be 'imap_smtp' or 'microsoft_graph'"
     },
     "calls": []
   },
@@ -7740,7 +7740,7 @@
     },
     "status": 400,
     "body": {
-      "detail": "unattended_send requires the 'email_autonomous_send' capability grant; without it email_send pauses for human approval"
+      "detail": "unattended_send requires the 'email_autonomous_send' capability grant. Without it, leave a draft for review."
     },
     "calls": [
       {

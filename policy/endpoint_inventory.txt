@@ -78,6 +78,8 @@ POST   /api/admin/run-queue/{unit_id}/unpark                                    
 GET    /api/admin/security-events                                                       pat=admin           admin:_require_admin
 GET    /api/admin/system-settings/image_generation                                      pat=admin           admin:_require_admin
 PUT    /api/admin/system-settings/image_generation                                      pat=admin           admin:_require_admin
+GET    /api/admin/system-settings/mail_disclosure                                       pat=admin           admin:_require_admin
+PUT    /api/admin/system-settings/mail_disclosure                                       pat=admin           admin:_require_admin
 DELETE /api/admin/system-settings/main_cloud                                            pat=admin           admin:_require_admin
 GET    /api/admin/system-settings/main_cloud                                            pat=admin           admin:_require_admin
 PUT    /api/admin/system-settings/main_cloud                                            pat=admin           admin:_require_admin
@@ -373,6 +375,8 @@ POST   /api/jobs/{job_id}/workspace-recovery/retry                              
 GET    /api/jobs/{job_id}/workspace-status                                              pat=refused         internal:require_internal
 POST   /api/jobs/{target_job_id}/verification/rounds                                    pat=refused         internal:require_internal
 POST   /api/live/webhooks/{connector_id}                                                pat=refused         public:Standard Webhooks signature and timestamp verified inside the handler against the connector's webhook_secret.
+POST   /api/mail-runtime/graph-token                                                    pat=refused         internal:require_internal_service
+POST   /api/mail-runtime/submission                                                     pat=refused         internal:require_internal_service
 POST   /api/manifests/apply                                                             pat=resources:write gated:require_approved_user
 POST   /api/manifests/export                                                            pat=jobs:read       gated:require_approved_user
 POST   /api/manifests/preview                                                           pat=jobs:read       gated:require_approved_user

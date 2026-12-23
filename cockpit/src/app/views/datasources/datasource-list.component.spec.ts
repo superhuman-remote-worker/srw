@@ -323,6 +323,44 @@ describe('Credentials connector', () => {
 });
 
 describe('DatasourceListComponent email support', () => {
+  it('creates a Graph mailbox without submitting IMAP or private key material', () => {
+    const {api, component} = createComponent();
+    component.openCreateForm();
+    component.onScopeModeChange('all');
+    component.formData.name = 'Microsoft mailbox';
+    component.onTypeSelect('email');
+    component.onEmailProviderSelect('microsoft_graph');
+    Object.assign(component.emailForm, {tenant_id: 'tenant', client_id: 'app', mailbox: 'sales@example.test'});
+    expect(component.canSave()).toBe(true);
+    expect(component.canTestFromForm()).toBe(false);
+    component.saveForm();
+    expect(api.createDatasource).toHaveBeenCalledWith(expect.objectContaining({credentials: {
+      backend: 'microsoft_graph', tenant_id: 'tenant', client_id: 'app', mailbox: 'sales@example.test', generate_certificate: true,
+    }}));
+  });
+
+  it('keeps Graph credentials on a policy-only edit and warns about imminent expiry', () => {
+    const {api, component} = createComponent();
+    component.openEditForm(emailDatasource({config: {
+      backend: 'microsoft_graph', tenant_id: 'tenant', client_id: 'app', mailbox: 'sales@example.test',
+      expires_on: new Date(Date.now() + 86400000).toISOString().slice(0, 10),
+    }}));
+    expect(component.emailForm.auth).toBe('keep');
+    expect(component.mailExpiresSoon()).toBe(true);
+    component.emailForm.signature = 'Sales';
+    component.saveForm();
+    expect(api.updateDatasource.mock.calls[0][1].credentials).toBeUndefined();
+  });
+
+  it('requires an explicit confirmation for every-recipient delivery', () => {
+    const {component} = createComponent();
+    component.openEditForm(emailDatasource());
+    component.emailForm.recipient_allowlist = '*';
+    expect(component.canSave()).toBe(false);
+    component.emailForm.allow_all_recipients = true;
+    expect(component.canSave()).toBe(true);
+  });
+
   it('creates a draft-tier mailbox with imap credentials and email config, no smtp', () => {
     const {api, component} = createComponent();
     component.openCreateForm();

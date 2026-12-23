@@ -1,4 +1,5 @@
-import {Component, computed, effect, inject, input, output, signal} from '@angular/core';
+import {ContactsService} from '../../core/services/contacts.service';
+import {Injector, Component, computed, effect, inject, input, output, signal} from '@angular/core';
 import {TranslocoPipe} from '@jsverse/transloco';
 import {AppIconComponent} from '../../ui/icon';
 import {AppSpinnerComponent} from '../../ui/spinner';
@@ -297,6 +298,9 @@ export function allDatasourcesSelected(
 /**
  * Datasource checkbox list. Hidden entirely when no datasources are available.
  */
+interface MailAddressChoice { contact_id: string; address_id: string; address: string }
+interface MailChoice { mode: string; contacts?: MailAddressChoice[]; access?: string }
+
 @Component({
   selector: 'app-datasources-group',
   standalone: true,
@@ -480,6 +484,40 @@ export function allDatasourcesSelected(
                 }
               }
             </label>
+            @if (mailJobs() && ds.type === 'email' && isChecked(ds)) {
+              @let choice = mailChoice(ds.id);
+              <div class="ds-mail">
+                @if (mailLevel(ds) !== 'read') {
+                  <label>{{ 'datasources.form.emailAccessLabel' | transloco }}
+                    <select class="ds-access-select" [disabled]="disabled()"
+                      (change)="changeMailAccess(ds, $any($event.target).value)">
+                      @for (level of mailLevels(ds); track level.id) {
+                        <option [value]="level.id" [selected]="(choice.access || mailLevel(ds)) === level.id">
+                          {{ level.label | transloco }}
+                        </option>
+                      }
+                    </select>
+                  </label>
+                }
+                @if (mailLevel(ds) === 'send' && (!choice.access || choice.access === 'send')) {
+                  <label>{{ 'datasources.form.emailJobMode' | transloco }}
+                    <select class="ds-access-select" [disabled]="disabled()" [value]="choice.mode"
+                      (change)="updateMail(ds.id, {mode: $any($event.target).value, contacts: []})">
+                      <option value="draft">{{ 'datasources.form.emailDraftOnly' | transloco }}</option>
+                      <option value="autonomy">{{ 'datasources.form.emailAutonomy' | transloco }}</option>
+                      <option value="contacts">{{ 'datasources.form.emailContacts' | transloco }}</option>
+                    </select>
+                  </label>
+                  @if (choice.mode === 'contacts') {
+                    <span>{{ 'datasources.form.emailSelectAddresses' | transloco }}</span>
+                    @for (entry of mailAddresses(); track entry.address_id) {
+                      <label><input type="checkbox" [disabled]="disabled()" [checked]="selectedAddress(choice, entry)"
+                        (change)="toggleAddress(ds.id, entry)" /> {{ entry.address }}</label>
+                    } @empty { <span>{{ 'datasources.form.emailNoContacts' | transloco }}</span> }
+                  }
+                }
+              </div>
+            }
           }
           @if (searchable() && visibleDatasources().length === 0) {
             <div class="ds-empty">
@@ -536,6 +574,8 @@ export function allDatasourcesSelected(
     }
   `,
   styles: [`
+    .ds-mail {display: grid; gap: 8px; padding-inline: 28px 8px; font-size: 13px;}
+    .ds-mail select {max-width: 100%;}
     .settings-group {
       margin-bottom: 20px;
     }
@@ -797,6 +837,65 @@ export class DatasourcesGroupComponent {
   private readonly connectorDrivers = inject(ConnectorDriversService, {optional: true});
 
   datasources = input<Datasource[]>([]);
+  mailJobs = input(false);
+  mailProject = input<string | null>(null);
+  initialMail = input<unknown>();
+  private readonly injector = inject(Injector);
+  private readonly mailChanges = signal<Record<string, Record<string, MailChoice>>>({});
+  readonly mailAddresses = signal<MailAddressChoice[]>([]);
+
+  mailLevel(ds: Datasource): string {
+    return this.accessLevel(ds) ?? String(ds.config?.['access'] ?? 'draft');
+  }
+
+  mailLevels(ds: Datasource) {
+    const levels = [
+      {id: 'read', label: 'datasources.form.emailAccessRead'},
+      {id: 'read_write', label: 'datasources.form.emailAccessReadWrite'},
+      {id: 'draft', label: 'datasources.form.emailAccessDraft'},
+      {id: 'send', label: 'datasources.form.emailAccessSend'},
+    ];
+    return levels.slice(0, levels.findIndex(l => l.id === this.mailLevel(ds)) + 1);
+  }
+
+  changeMailAccess(ds: Datasource, access: string): void {
+    this.updateMail(ds.id, {access: access === this.mailLevel(ds) ? undefined : access, mode: 'draft', contacts: []});
+  }
+
+  mailChoice(id: string): MailChoice {
+    return this.mailChanges()[this.contextKey()]?.[id] ??
+      (this.initialMail() as Record<string, MailChoice> | undefined)?.[id] ?? {mode: 'draft'};
+  }
+
+  updateMail(id: string, patch: Partial<MailChoice>): void {
+    const key = this.contextKey();
+    const next = {...this.mailChoice(id), ...patch};
+    this.mailChanges.update(all => ({...all, [key]: {...all[key], [id]: next}}));
+    this.settingsChange.emit();
+  }
+
+  selectedAddress(choice: MailChoice, entry: MailAddressChoice): boolean {
+    return !!choice.contacts?.some(c => c.address_id === entry.address_id &&
+      c.contact_id === entry.contact_id && c.address === entry.address);
+  }
+
+  toggleAddress(id: string, entry: MailAddressChoice): void {
+    const choice = this.mailChoice(id);
+    const rest = choice.contacts?.filter(c => c.address_id !== entry.address_id) ?? [];
+    this.updateMail(id, {contacts: this.selectedAddress(choice, entry) ? rest : [...rest, entry]});
+  }
+
+  getMailboxes(): Record<string, MailChoice> {
+    const out: Record<string, MailChoice> = {};
+    if (!this.mailJobs()) return out;
+    for (const ds of this.selectedList()) {
+      if (ds.type !== 'email') continue;
+      const choice = this.mailChoice(ds.id);
+      if (choice.access || choice.mode !== 'draft') out[ds.id] = choice;
+    }
+    return out;
+  }
+
   loading = input(false);
   error = input(false);
   disabled = input(false);
@@ -870,6 +969,19 @@ export class DatasourcesGroupComponent {
   readonly indexStatuses = signal<Record<string, DatasourceIndexStatus>>({});
 
   constructor() {
+    effect((cleanup) => {
+      const project = this.mailProject();
+      this.mailAddresses.set([]);
+      if (!this.mailJobs() || !project || !this.selectedList().some(ds =>
+        ds.type === 'email' && this.mailChoice(ds.id).mode === 'contacts')) return;
+      const sub = this.injector.get(ContactsService).list({project_id: project, channel: 'email'}).subscribe({
+        next: contacts => this.mailAddresses.set(contacts.flatMap(c => c.addresses
+          .filter(a => a.channel === 'email' && a.opt_in_status === 'opted_in')
+          .map(a => ({contact_id: c.id, address_id: a.id, address: a.address})))),
+        error: () => this.mailAddresses.set([]),
+      });
+      cleanup(() => sub.unsubscribe());
+    });
     // Fetch central index status for KB rows so the picker can warn when a
     // selected knowledge base isn't fully indexed yet. Re-runs when the eligible
     // list changes (e.g. project switch); the signal write lands in the async

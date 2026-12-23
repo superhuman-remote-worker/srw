@@ -831,6 +831,7 @@ async def resume_job_on_agent(
         from orchestrator.services.manifest_execution_snapshot import (
             apply_srw_delivery_bindings,
             delivered_network,
+            job_delivery_override,
             read_execution,
             srw_snapshot_config,
             with_delivered_network,
@@ -840,7 +841,7 @@ async def resume_job_on_agent(
         frozen_blob = frozen_policy = None
         if execution_snapshot is not None:
             frozen_blob, frozen_policy = srw_snapshot_config(execution_snapshot)
-            config_override = dict(frozen_policy)
+            config_override = job_delivery_override(frozen_blob, frozen_policy)
             run_record_capture.note_execution(
                 record_facts, execution_snapshot, frozen_blob
             )

@@ -9,6 +9,13 @@ import {
 } from '../models/api.model';
 import {environment} from '../environment';
 
+export interface MailDisclosure {
+  enabled: boolean;
+  text: string;
+  updated_at?: string | null;
+  updated_by?: string | null;
+}
+
 export interface AdminUserPatch {
   // Admin status is owned by the Keycloak `admin` realm role and is not
   // settable via the app (it would be reconciled away on the user's next
@@ -100,6 +107,11 @@ export class AdminUsersService {
 
   /** Read the MCP server-questions default. A failed read leaves what is
    *  known (null at first), never a guess. */
+  disclosure(update?: MailDisclosure): Observable<MailDisclosure> {
+    const url = `${this.baseUrl}/admin/system-settings/mail_disclosure`;
+    return update ? this.http.put<MailDisclosure>(url, update) : this.http.get<MailDisclosure>(url);
+  }
+
   loadMcpServerQuestions(): void {
     this.http
       .get<McpServerQuestionsSetting>(

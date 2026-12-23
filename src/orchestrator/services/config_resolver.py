@@ -413,6 +413,24 @@ def resolve_config(
                 model_layer = "expert"
         data, prompts_override = build_expert_config(data, expert_row)
 
+    # The base's empty list is the disconnected default. Only an authored
+    # Expert list is a ceiling on what connector dispatch may add.
+    mail_ceiling = None
+    for authored in [
+        bundled_leaf,
+        *(
+            [expert_cfg, *expert_row.get("harness_config_layers", [])]
+            if expert_row
+            else []
+        ),
+    ]:
+        if (
+            isinstance(authored, dict)
+            and isinstance(authored.get("tools"), dict)
+            and "email" in authored["tools"]
+        ):
+            mail_ceiling = (data.get("tools") or {}).get("email")
+
     # Every remaining authored layer, normalised at birth. Layer-local
     # expansion is what lets deep_merge stay untouched: each layer is already
     # list[str] by the time it merges, so the existing "most specific layer
@@ -446,6 +464,11 @@ def resolve_config(
             if _names_model(layer):
                 model_layer = _source.split("-", 1)[0]
             data = deep_merge(data, layer)
+
+    if isinstance(mail_ceiling, list) and isinstance(data.get("tools"), dict):
+        from shared.datasource_policy import narrow_mail_tools
+
+        data["tools"] = narrow_mail_tools(data["tools"], {"email": mail_ceiling})
 
     # Infrastructure is selected independently of the Expert's private layers.
     # Keep the delivery format expected by the SRW harness, but never let an
@@ -613,6 +636,11 @@ def resolve_config(
 
     config = load_agent_config_from_dict(data, deployment_dir=deployment_dir)
     blob = serialize_resolved_config(config, model=config.llm.model)
+
+    if isinstance(mail_ceiling, list):
+        # A later live attachment replaces the connector-derived list.
+        # Carry the Expert's own limit separately, even when it is empty.
+        blob["agent"]["_expert_email_tools"] = mail_ceiling
 
     # Overlay the DB expert's prompt segments onto the resolved prompts so the
     # frozen blob matches what the render path emits: serialize_resolved_config

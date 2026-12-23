@@ -6324,7 +6324,7 @@ def _gate_needed(mode: str, tool_name: str) -> bool:
     auto_accept also runs workspace writes, autonomous runs everything. An
     undeclared tool counts as external and an unknown mode asks for all.
     """
-    return effect_asks(mode, tool_effect(tool_name))
+    return tool_name == "email_send" or effect_asks(mode, tool_effect(tool_name))
 
 
 async def _has_terminal_permission_decision(tool_call_id: str) -> bool:

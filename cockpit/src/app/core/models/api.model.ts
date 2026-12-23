@@ -398,6 +398,16 @@ export interface DatasourceConfig {
   from_address?: string;
   /** Email: addresses/@domains allowed for new (non-reply) compositions. */
   recipient_allowlist?: string[];
+  signature?: string;
+  allow_all_recipients?: boolean;
+  send_limit?: number;
+  tls_pins?: Record<string, MailCertificate>;
+  backend?: string;
+  tenant_id?: string;
+  client_id?: string;
+  mailbox?: string;
+  certificate?: string;
+  expires_on?: string;
   /** Email: skip the human send-approval freeze (needs the
    *  ``email_autonomous_send`` grant; the server rejects it otherwise). */
   unattended_send?: boolean;
@@ -736,6 +746,13 @@ export interface DatasourceTestEdits {
   credentials?: Record<string, unknown>;
 }
 
+export interface MailCertificate {
+  host: string;
+  port: number;
+  security: 'ssl' | 'starttls';
+  certificate: string;
+}
+
 export interface DatasourceTestResult {
   /** 'unsupported': the connector type has no connection test. */
   status: 'ok' | 'error' | 'unsupported';
@@ -746,6 +763,9 @@ export interface DatasourceTestResult {
      *  ``[host]:port type key``), the form the ``known_hosts`` field pins. */
     host_key?: string;
     host_key_fingerprint?: string;
+    protocol?: 'imap' | 'smtp';
+    fingerprint?: string;
+    pin?: MailCertificate;
     [key: string]: unknown;
   };
 }

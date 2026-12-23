@@ -340,7 +340,12 @@ async def resolve_authorized_thread_datasources(
     if dependencies.connector_credentials is not None:
         await dependencies.connector_credentials(rows, authorized=selected)
     stamp_session_server_questions(thread, rows)
-    return rows
+    from shared.datasource_policy import narrow_mail_access
+
+    metadata = thread.get("metadata") or {}
+    if isinstance(metadata, str):
+        metadata = json.loads(metadata)
+    return narrow_mail_access(rows, metadata.get("datasource_access"))
 
 
 def stamp_session_server_questions(

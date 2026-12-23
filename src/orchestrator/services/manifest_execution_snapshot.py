@@ -223,6 +223,22 @@ def srw_snapshot_config(snapshot: dict) -> tuple[dict, dict]:
     return blob, policy
 
 
+def job_delivery_override(blob: dict, policy: dict) -> dict:
+    """Prepare a fresh override for the connector tool builder.
+
+    A snapshot includes the base's disconnected email default. Only an
+    authored limit may keep the attached mailbox's tools out of the bundle.
+    """
+    override = dict(policy)
+    tools = policy.get("tools")
+    if isinstance(tools, dict) and tools.get("email") == []:
+        if "_expert_email_tools" not in blob.get("agent", {}):
+            override["tools"] = {
+                key: value for key, value in tools.items() if key != "email"
+            }
+    return override
+
+
 def apply_srw_delivery_bindings(
     blob: dict,
     policy: dict,
@@ -592,6 +608,12 @@ async def prepare_srw_snapshot(
     filter_bound_skills(blob)
     policy = capture["merged_fragment"]
     if work_kind == "Job":
+        # Save even an explicitly empty request list. The resolved list
+        # already includes any narrower Expert limit.
+        if "email" in ((requested or {}).get("tools") or {}):
+            blob["agent"]["_expert_email_tools"] = list(
+                (policy.get("tools") or {}).get("email") or []
+            )
         # A job's configuration never changes after admission, so where its
         # model came from is recorded once, for the job's readers. A session's
         # model can change with its settings; it gets no such record.

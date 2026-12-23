@@ -77,6 +77,7 @@ class SessionRuntimeFacts:
     knowledge_index_attached: bool = False
     email_access_tier: EmailAccessTier | None = None
     email_connection_failed: bool = False
+    #: A session can request an exact send review. Jobs have separate authorization.
     email_direct_send_enabled: bool = False
     knowledge_binding_available: bool = False
     knowledge_store_available: bool = False
@@ -388,6 +389,7 @@ class ToolContext:
     _snapshot_callback: Optional[Any] = (
         None  # Callable[[str], None] — pre-write file snapshot for undo
     )
+    mail_preview: Optional[Callable[..., dict]] = None
     orchestrator_client: Optional[Any] = None  # OrchestratorClient for delegation
     _thread_id: Optional[str] = (
         None  # Persistent-session thread UUID. Set by persistent_session so

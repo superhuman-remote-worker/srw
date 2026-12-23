@@ -576,7 +576,7 @@ EMAIL_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "public_internet": False,
         "phases": ["tactical"],
         "description": (
-            "Compose a plain-text draft into the Drafts folder "
+            "Save, replace or withdraw a plain-text draft with attachments "
             "(reply in-thread or to allowlisted recipients)"
         ),
     },
@@ -588,7 +588,7 @@ EMAIL_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "public_internet": False,
         "phases": ["tactical"],
         "description": (
-            "Send mail as the user via SMTP (gated unless unattended send is enabled)"
+            "Send mail after session approval or within the job’s authorized delivery settings"
         ),
     },
 }

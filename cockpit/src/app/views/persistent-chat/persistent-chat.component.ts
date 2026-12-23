@@ -2244,7 +2244,19 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
                 <li class="permission-row">
                   <app-icon size="sm">{{ toolIcon(perm.tool) }}</app-icon>
                   <code class="permission-tool">{{ perm.tool }}</code>
-                  <code class="permission-args">{{ permissionArgs(perm) }}</code>
+                  @if (perm.tool === 'email_send' && perm.args['digest']) {
+                    <div class="permission-args" data-mail-review>
+                      <strong>{{ perm.args['subject'] }}</strong>
+                      <div>{{ perm.args['from'] }} → {{ perm.args['to'] }}</div>
+                      @if (perm.args['cc']) { <div>Cc · {{ perm.args['cc'] }}</div> }
+                      <p>{{ perm.args['body'] }}</p>
+                      @for (file of mailFiles(perm); track $index) {
+                        <div>📎 {{ file.name }} · {{ file.size }} B · SHA-256 <code>{{ file.sha256 }}</code></div>
+                      }
+                    </div>
+                  } @else {
+                    <code class="permission-args">{{ permissionArgs(perm) }}</code>
+                  }
                 </li>
                 @if (permissionNoteKey(perm.tool); as noteKey) {
                   <li class="permission-note">{{ noteKey | transloco }}</li>
@@ -2252,9 +2264,11 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
               }
             </ul>
             <div class="mile-actions">
-              <app-button variant="success" size="sm" (clicked)="chat.approveAll()">{{ permissionApproveKey(chat.pendingPermissions().length) | transloco }}</app-button>
+              <app-button variant="success" size="sm" (clicked)="chat.approveAll()">{{ (hasMailReview() ? 'datasources.form.emailApprove' : permissionApproveKey(chat.pendingPermissions().length)) | transloco }}</app-button>
+              @if (!hasMailReview()) {
               <app-button variant="info" size="sm" [title]="'chat.permission.autoAcceptHint' | transloco"
                           (clicked)="approveAndAutoAccept()">{{ 'chat.permission.autoAccept' | transloco }}</app-button>
+              }
               <app-button variant="danger" size="sm" (clicked)="chat.stop()">{{ 'chat.permission.stop' | transloco }}</app-button>
             </div>
           </div>
@@ -5759,6 +5773,14 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
     permissionTitleKey = permissionTitleKey;
     permissionApproveKey = permissionApproveKey;
     permissionNoteKey = permissionNoteKey;
+
+    hasMailReview(): boolean {
+        return this.chat.pendingPermissions().some(p => p.tool === 'email_send');
+    }
+
+    mailFiles(perm: PermissionRequest): {name: string; size: number; sha256: string}[] {
+        return Array.isArray(perm.args['attachments']) ? perm.args['attachments'] : [];
+    }
 
     permissionArgs(perm: PermissionRequest): string {
         return formatPermissionArgs(perm.args);

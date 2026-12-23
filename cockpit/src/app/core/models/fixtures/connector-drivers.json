@@ -1155,7 +1155,8 @@
             "email_read"
           ],
           "enforced_by": "Only the reading tools are bound, and every email tool re-checks the connection's tier before it acts.",
-          "advisory": false
+          "advisory": false,
+          "writes": "none"
         },
         {
           "id": "read_write",
@@ -1169,7 +1170,8 @@
             "email_flag"
           ],
           "enforced_by": "Moving and flagging tools are added; every email tool re-checks the connection's tier before it acts.",
-          "advisory": false
+          "advisory": false,
+          "writes": "direct"
         },
         {
           "id": "draft",
@@ -1183,8 +1185,9 @@
             "email_flag",
             "email_draft"
           ],
-          "enforced_by": "Drafts are filed over IMAP, nothing is sent; every email tool re-checks the connection's tier before it acts.",
-          "advisory": false
+          "enforced_by": "Drafts are saved to the mailbox, nothing is sent; every email tool re-checks the connection's tier before it acts.",
+          "advisory": false,
+          "writes": "direct"
         },
         {
           "id": "send",
@@ -1199,8 +1202,9 @@
             "email_draft",
             "email_send"
           ],
-          "enforced_by": "email_send needs a folder allowlist and pauses for a person's approval unless unattended sending is granted; every email tool re-checks the connection's tier before it acts.",
-          "advisory": false
+          "enforced_by": "Sending requires a folder allowlist and explicit authorization. Use drafts for review. every email tool re-checks the connection's tier before it acts.",
+          "advisory": false,
+          "writes": "direct"
         }
       ],
       "default_access": "draft",
@@ -1218,45 +1222,145 @@
           "names_field": null,
           "schema": {
             "type": "object",
-            "required": [
-              "username",
-              "password",
-              "imap"
-            ],
-            "properties": {
-              "backend": {
-                "const": "imap_smtp"
-              },
-              "username": {
-                "type": "string"
-              },
-              "password": {
-                "type": "string",
-                "writeOnly": true
-              },
-              "imap": {
+            "oneOf": [
+              {
+                "title": "IMAP / SMTP",
                 "type": "object",
                 "required": [
-                  "host"
+                  "username",
+                  "password",
+                  "imap"
                 ],
                 "properties": {
-                  "host": {
+                  "backend": {
+                    "const": "imap_smtp"
+                  },
+                  "username": {
                     "type": "string"
                   },
-                  "port": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 65535
+                  "password": {
+                    "type": "string",
+                    "writeOnly": true
                   },
-                  "security": {
-                    "enum": [
-                      "ssl",
-                      "starttls"
-                    ]
+                  "imap": {
+                    "type": "object",
+                    "required": [
+                      "host"
+                    ],
+                    "properties": {
+                      "host": {
+                        "type": "string"
+                      },
+                      "port": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 65535
+                      },
+                      "security": {
+                        "enum": [
+                          "ssl",
+                          "starttls"
+                        ]
+                      }
+                    }
                   }
                 }
+              },
+              {
+                "title": "Microsoft 365 \u00b7 Generate certificate",
+                "type": "object",
+                "properties": {
+                  "backend": {
+                    "const": "microsoft_graph"
+                  },
+                  "tenant_id": {
+                    "type": "string"
+                  },
+                  "client_id": {
+                    "type": "string"
+                  },
+                  "mailbox": {
+                    "type": "string"
+                  },
+                  "generate_certificate": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "backend",
+                  "tenant_id",
+                  "client_id",
+                  "mailbox",
+                  "generate_certificate"
+                ]
+              },
+              {
+                "title": "Microsoft 365 \u00b7 Client secret",
+                "type": "object",
+                "properties": {
+                  "backend": {
+                    "const": "microsoft_graph"
+                  },
+                  "tenant_id": {
+                    "type": "string"
+                  },
+                  "client_id": {
+                    "type": "string"
+                  },
+                  "mailbox": {
+                    "type": "string"
+                  },
+                  "client_secret": {
+                    "type": "string",
+                    "writeOnly": true
+                  },
+                  "expires_on": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "backend",
+                  "tenant_id",
+                  "client_id",
+                  "mailbox",
+                  "client_secret",
+                  "expires_on"
+                ]
+              },
+              {
+                "title": "Microsoft 365 \u00b7 Existing certificate",
+                "type": "object",
+                "properties": {
+                  "backend": {
+                    "const": "microsoft_graph"
+                  },
+                  "tenant_id": {
+                    "type": "string"
+                  },
+                  "client_id": {
+                    "type": "string"
+                  },
+                  "mailbox": {
+                    "type": "string"
+                  },
+                  "certificate": {
+                    "type": "string"
+                  },
+                  "private_key": {
+                    "type": "string",
+                    "writeOnly": true
+                  }
+                },
+                "required": [
+                  "backend",
+                  "tenant_id",
+                  "client_id",
+                  "mailbox",
+                  "certificate",
+                  "private_key"
+                ]
               }
-            }
+            ]
           }
         },
         {
@@ -1328,6 +1432,20 @@
               "null"
             ]
           },
+          "signature": {
+            "type": "string",
+            "maxLength": 4000
+          },
+          "send_limit": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "tls_pins": {
+            "type": "object"
+          },
+          "allow_all_recipients": {
+            "type": "boolean"
+          },
           "recipient_allowlist": {
             "type": "array",
             "items": {
@@ -1343,6 +1461,26 @@
             "readOnly": true
           },
           "backend": {
+            "type": "string",
+            "readOnly": true
+          },
+          "tenant_id": {
+            "type": "string",
+            "readOnly": true
+          },
+          "client_id": {
+            "type": "string",
+            "readOnly": true
+          },
+          "mailbox": {
+            "type": "string",
+            "readOnly": true
+          },
+          "certificate": {
+            "type": "string",
+            "readOnly": true
+          },
+          "expires_on": {
             "type": "string",
             "readOnly": true
           },
@@ -1418,7 +1556,7 @@
       "live_attach": true,
       "live_detach": "immediate",
       "delete_while_attached": true,
-      "max_per_execution": 1,
+      "max_per_execution": null,
       "needs_knowledge_profile": false,
       "deployment_gate": null,
       "service": null,

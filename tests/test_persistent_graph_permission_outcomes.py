@@ -92,6 +92,7 @@ async def _run_turn_with_parallel_tools(
     n_calls: int = 2,
     announce_permission_batch=None,
     tool=None,
+    tool_context=None,
     **callback_overrides,
 ):
     """Drive one turn whose single AIMessage carries ``n_calls`` parallel
@@ -103,7 +104,7 @@ async def _run_turn_with_parallel_tools(
         content="",
         tool_calls=[
             {
-                "name": "web_search",
+                "name": tool.name if tool is not None else "web_search",
                 "args": {"query": f"capital of {country}"},
                 "id": f"tc_{i}",
             }
@@ -150,8 +151,10 @@ async def _run_turn_with_parallel_tools(
     await run_persistent_loop(
         llm_with_tools=llm,
         tools=[tool],
+        tool_context=tool_context,
         context_manager=AsyncMock(
-            ensure_within_limits=AsyncMock(side_effect=lambda m, *a, **kw: m)
+            record_main_request=MagicMock(),
+            ensure_within_limits=AsyncMock(side_effect=lambda m, *a, **kw: m),
         ),
         config=_make_config(),
         system_prompt="sys",
@@ -836,3 +839,41 @@ class TestUnboundToolSkipsThePermissionGate:
 
         assert started == ["shell_execute"]
         assert results == [("shell_execute", True)]
+
+
+@pytest.mark.asyncio
+async def test_mail_gate_displays_resolved_message_and_binds_decision_to_version():
+    from agent.tools.email.sending import reviewed_call, digest
+    from agent.api.persistent_app import _gate_needed
+    from types import SimpleNamespace
+
+    for mode in ["autonomous", "auto_accept", "supervised", "read_only"]:
+        assert _gate_needed(mode, "email_send")
+    preview = {
+        "digest": "a" * 64,
+        "subject": "Review me",
+        "body": "Complete body",
+        "to": "sales@example.test",
+    }
+    expected = "mail-" + digest(["tc_0", preview["digest"]])
+    seen = []
+
+    async def invoke(args):
+        seen.append(reviewed_call.get())
+        return "Sent"
+
+    tool = _make_tool("email_send", "Sent")
+    tool.ainvoke = invoke
+    gate = AsyncMock(return_value=PermissionOutcome.APPROVED)
+    batch = AsyncMock()
+    await _run_turn_with_parallel_tools(
+        messages=[],
+        permission_check=gate,
+        announce_permission_batch=batch,
+        n_calls=1,
+        tool=tool,
+        tool_context=SimpleNamespace(mail_preview=lambda **kwargs: preview),
+    )
+    gate.assert_awaited_once_with("email_send", preview, expected)
+    assert all(not call.args[0] for call in batch.await_args_list)
+    assert seen == [expected] and reviewed_call.get() is None

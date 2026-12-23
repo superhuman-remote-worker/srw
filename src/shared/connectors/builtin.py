@@ -528,6 +528,23 @@ _SERVER_BLOCK: Mapping[str, Any] = {
     },
 }
 
+
+def _graph_credentials(title, fields):
+    properties = {
+        "backend": {"const": "microsoft_graph"},
+        "tenant_id": {"type": "string"},
+        "client_id": {"type": "string"},
+        "mailbox": {"type": "string"},
+        **fields,
+    }
+    return {
+        "title": title,
+        "type": "object",
+        "properties": properties,
+        "required": list(properties),
+    }
+
+
 EMAIL_SPEC = DriverSpec(
     name="srw.email/v1",
     legacy_type="email",
@@ -545,6 +562,10 @@ EMAIL_SPEC = DriverSpec(
             "folders": {"type": "array", "items": {"type": "string", "minLength": 1}},
             "drafts_folder": {"type": "string", "minLength": 1},
             "from_address": {"type": ["string", "null"]},
+            "signature": {"type": "string", "maxLength": 4000},
+            "send_limit": {"type": "integer", "minimum": 1},
+            "tls_pins": {"type": "object"},
+            "allow_all_recipients": {"type": "boolean"},
             "recipient_allowlist": {
                 "type": "array",
                 "items": {"type": "string", "minLength": 1},
@@ -552,6 +573,16 @@ EMAIL_SPEC = DriverSpec(
             "unattended_send": {"type": "boolean"},
             "endpoint": _ENDPOINT,
             "backend": _MIRROR,
+            **{
+                name: _MIRROR
+                for name in (
+                    "tenant_id",
+                    "client_id",
+                    "mailbox",
+                    "certificate",
+                    "expires_on",
+                )
+            },
             "username": _MIRROR,
             "imap": {**_SERVER_BLOCK, "readOnly": True},
             "smtp": {**_SERVER_BLOCK, "readOnly": True},
@@ -563,13 +594,42 @@ EMAIL_SPEC = DriverSpec(
             "secret_string",
             {
                 "type": "object",
-                "required": ["username", "password", "imap"],
-                "properties": {
-                    "backend": {"const": "imap_smtp"},
-                    "username": {"type": "string"},
-                    "password": _SECRET,
-                    "imap": _SERVER_BLOCK,
-                },
+                "oneOf": [
+                    {
+                        "title": "IMAP / SMTP",
+                        "type": "object",
+                        "required": ["username", "password", "imap"],
+                        "properties": {
+                            "backend": {"const": "imap_smtp"},
+                            "username": {"type": "string"},
+                            "password": _SECRET,
+                            "imap": _SERVER_BLOCK,
+                        },
+                    },
+                    *(
+                        _graph_credentials(title, fields)
+                        for title, fields in (
+                            (
+                                "Microsoft 365 · Generate certificate",
+                                {"generate_certificate": {"const": True}},
+                            ),
+                            (
+                                "Microsoft 365 · Client secret",
+                                {
+                                    "client_secret": _SECRET,
+                                    "expires_on": {"type": "string"},
+                                },
+                            ),
+                            (
+                                "Microsoft 365 · Existing certificate",
+                                {
+                                    "certificate": {"type": "string"},
+                                    "private_key": _SECRET,
+                                },
+                            ),
+                        )
+                    ),
+                ],
             },
             required=True,
             update="replace",
@@ -589,32 +649,35 @@ EMAIL_SPEC = DriverSpec(
             0,
             f"Only the reading tools are bound, and {_EMAIL_TIER_CHECK}.",
             tools=_EMAIL_READ,
+            writes="none",
         ),
         AccessLevel(
             "read_write",
             1,
             f"Moving and flagging tools are added; {_EMAIL_TIER_CHECK}.",
             tools=_EMAIL_READ_WRITE,
+            writes="direct",
         ),
         AccessLevel(
             "draft",
             2,
-            f"Drafts are filed over IMAP, nothing is sent; {_EMAIL_TIER_CHECK}.",
+            f"Drafts are saved to the mailbox, nothing is sent; {_EMAIL_TIER_CHECK}.",
             tools=_EMAIL_DRAFT,
+            writes="direct",
         ),
         AccessLevel(
             "send",
             3,
-            "email_send needs a folder allowlist and pauses for a person's "
-            f"approval unless unattended sending is granted; {_EMAIL_TIER_CHECK}.",
+            "Sending requires a folder allowlist and explicit authorization. "
+            f"Use drafts for review. {_EMAIL_TIER_CHECK}.",
             tools=_EMAIL_SEND,
+            writes="direct",
         ),
     ),
     default_access="draft",
     supported_backends=ALL_BACKENDS,
     workspace_requirements="None: the agent process holds the mailbox connection.",
     publishable=False,
-    max_per_execution=1,
     holds_upstream_credentials=True,
 )
 

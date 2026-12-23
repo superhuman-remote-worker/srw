@@ -207,7 +207,13 @@ def apply_datasource_enrichment_to_resolved(
     if ds_tool_categories:
         agent_tools = agent_dict.get("tools")
         agent_tools = dict(agent_tools) if isinstance(agent_tools, dict) else {}
-        agent_tools.update(ds_tool_categories)
+        from shared.datasource_policy import narrow_mail_tools
+
+        agent_tools.update(
+            narrow_mail_tools(
+                ds_tool_categories, {"email": agent_dict.get("_expert_email_tools")}
+            )
+        )
         agent_dict["tools"] = agent_tools
 
 
@@ -1505,6 +1511,9 @@ class SessionAttachCoordinator:
             ds_tool_categories = datasource_tool_categories(datasources)
             config_override = dict(config_override or {})
             tools_override = dict(config_override.get("tools", {}))
+            from shared.datasource_policy import narrow_mail_tools
+
+            ds_tool_categories = narrow_mail_tools(ds_tool_categories, tools_override)
             tools_override.update(ds_tool_categories)
             if tools_override:
                 config_override["tools"] = tools_override

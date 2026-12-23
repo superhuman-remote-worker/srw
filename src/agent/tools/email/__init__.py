@@ -1,10 +1,10 @@
-"""Email toolkit — IMAP/SMTP mailbox operations.
+"""Email toolkit — IMAP/SMTP and Microsoft Graph mailbox operations.
 
 Provides email tools when an ``email`` datasource is attached to a job:
 - List folders / list / search / read messages (read tier)
 - Move and flag messages (read_write tier)
 - Compose drafts into the Drafts folder (draft tier)
-- Send mail via SMTP (send tier, gated)
+- Send mail via SMTP or Graph (send tier, gated)
 
 The connection wrapper lives in ``connection.EmailConnection``; see
 knowledge-base/knowledge/features/email_datasource.md for the datasource design.

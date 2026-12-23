@@ -137,6 +137,9 @@ export function isCloudConnectorType(type: string | null | undefined): boolean {
 
 const ACCESS_LEVEL_LABEL_KEYS: ReadonlyMap<string, string> = new Map([
   ['read_only', 'datasources.accessLevel.read_only'],
+  ['read', 'datasources.form.emailAccessRead'],
+  ['draft', 'datasources.form.emailAccessDraft'],
+  ['send', 'datasources.form.emailAccessSend'],
   ['protected', 'datasources.accessLevel.protected'],
   ['read_write', 'datasources.accessLevel.read_write'],
   ['reviewed_write_back', 'datasources.accessLevel.reviewed_write_back'],
