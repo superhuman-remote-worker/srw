@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+from collections.abc import Callable
 
 from fastapi import FastAPI
 
@@ -300,6 +301,30 @@ def catalogue_config_dir():
     return catalogue_composition.get_config_dir()
 
 
+def _with_token_sign_in(build: Callable[[], dict]) -> Callable[[], dict]:
+    """Say in the API document how a client signs in.
+
+    The routes read the user themselves instead of declaring a FastAPI security
+    dependency, so the generated document names no scheme, and the interactive
+    reference had no Authorize button. The empty alternative keeps a token
+    optional: some routes need none, and a signed-in browser sends its cookie.
+    """
+
+    def openapi() -> dict:
+        document = build()
+        document.setdefault("components", {}).setdefault("securitySchemes", {})[
+            "accessToken"
+        ] = {
+            "type": "http",
+            "scheme": "bearer",
+            "description": "A personal access token (`ak_…`) from Settings → API Keys.",
+        }
+        document["security"] = [{"accessToken": []}, {}]
+        return document
+
+    return openapi
+
+
 def create_app(*, settings: DeploymentSettings | None = None) -> FastAPI:
     """Build one orchestrator application."""
 
@@ -328,7 +353,14 @@ def create_app(*, settings: DeploymentSettings | None = None) -> FastAPI:
             "The orchestrator API behind the Cockpit. Authenticate with "
             "`Authorization: Bearer ak_…` (a personal access token from "
             "Settings → API Keys). Guide: "
-            "https://docs.superhuman-remote-worker.com/api/"
+            "https://docs.superhuman-remote-worker.com/api/\n\n"
+            "To send calls from the interactive reference, choose "
+            "**Authorize** and paste a token. Without one, a call that "
+            "changes something answers `403 CSRF check failed` while you are "
+            "signed in to the Cockpit, and `401` while you are not. While you "
+            "are signed in, calls run as you, with all your rights, whatever "
+            "the token's scopes are. To see what a token may do, open the "
+            "reference in a private window."
         ),
         version=installation.server_version()["release_version"],
         docs_url="/api/docs",
@@ -337,6 +369,7 @@ def create_app(*, settings: DeploymentSettings | None = None) -> FastAPI:
         lifespan=lifecycle.lifespan,
         default_response_class=http.CustomJSONResponse,
     )
+    app.openapi = _with_token_sign_in(app.openapi)
     app.state.resources = resources
     routes.bind_router_dependencies(app, resources)
     http.install(app)

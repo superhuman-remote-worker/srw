@@ -26,8 +26,12 @@ The full reference for every endpoint is part of your installation. Open
 `<API address>/api/docs` for the interactive reference, `/api/redoc` for a
 read-only version, or download the OpenAPI document from `/api/openapi.json`.
 The **API documentation** link on the Automations page opens the same
-reference. The reference has no **Authorize** button yet, so use it to look up
-request and response shapes, and send the calls from your own tool.
+reference.
+
+To send calls from the interactive reference, choose **Authorize** and paste a
+token. While you are signed in to the Cockpit in the same browser, those calls
+run as you, with all your rights, whatever the token's scopes are. To see what
+a token may do, open the reference in a private window.
 
 ## Create a personal access token
 
@@ -45,6 +49,13 @@ Send the token in the `Authorization` header of every request:
 ```text
 Authorization: Bearer ak_<your-token>
 ```
+
+If your installation uses a self-signed certificate, your tool has to trust it.
+Export the certificate from the browser, or ask your administrator for it, and
+name it in the call: `curl --cacert srw.pem …`,
+`verify=ssl.create_default_context(cafile="srw.pem")` with Python's `httpx`, or
+`NODE_EXTRA_CA_CERTS=srw.pem` in the environment of Node.js and n8n. Do not
+switch the check off: your token would go to whoever answers.
 
 A token acts as the user who created it and can reach only what that user
 can reach. If the user is suspended, their tokens stop working.
@@ -538,6 +549,7 @@ This token needs `jobs:read` and `jobs:write`.
 |---|---|
 | `401` | The token is missing, malformed, revoked or expired. |
 | `403` | The token lacks the scope, or your user cannot access the job, project or automation. |
+| `403` with `CSRF check failed` | The call changes something and carried your Cockpit login instead of a token. Send the `Authorization` header; in the interactive reference, choose **Authorize** first. |
 | `404` | The resource does not exist or is not visible to you. |
 | `409` | The request conflicts with the current state, for example run-now on an automation whose project is archived. |
 | `422` | The body does not match the schema. The response names the field, not the value you sent. |
