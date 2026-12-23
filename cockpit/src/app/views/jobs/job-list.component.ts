@@ -2114,14 +2114,15 @@ export class JobListComponent implements OnInit, OnDestroy {
           stop();
           this.removeIdeLoading(jobId);
           if (result.error) this.toast.warning(result.error);
-        } else if (result.status === 'available') {
-          // The workspace fell asleep after the click: nothing is being
-          // prepared any more. Start it once more, never in a loop.
+        } else if (result.status === 'available' && result.snapshot_type === 'workspace') {
+          // The job's own workspace fell asleep after the click: nothing is
+          // being prepared any more. Start it once more, never in a loop. Any
+          // other `available` is an IDE Pod that does not exist yet.
           stop();
           if (startedAgain) giveUp();
           else this.startIde(jobId, true);
         }
-        // else 'restoring' — keep polling
+        // else 'restoring', or 'available' until the IDE's Pod exists — keep polling
       });
     }, 3000);
 

@@ -792,11 +792,41 @@ describe('JobReviewComponent delivery section', () => {
       }
     });
 
+    it.each(['vm', 'pod', 'gitea'])(
+      'keeps waiting while a new IDE Pod is not there yet (%s), then opens it',
+      async snapshot_type => {
+        await render(undefined, OPEN_STATUS, CONTAINER, {workspace_lifecycle: null});
+        // After an expired IDE session the server answers `available`, with
+        // the source it restores from, until the new Pod exists.
+        const starting = of({status: 'available', snapshot_type});
+        api['getIdeSession']
+          .mockReturnValueOnce(starting).mockReturnValueOnce(starting)
+          .mockReturnValueOnce(starting).mockReturnValueOnce(starting)
+          .mockReturnValue(of({status: 'active', code_server_url: 'u'}));
+        api['startIdeSession'].mockReturnValue(of({status: 'restoring'}));
+        const opened = vi.spyOn(window, 'open').mockReturnValue(null);
+        vi.useFakeTimers();
+        try {
+          const page = fixture.componentInstance;
+          page.openIde();
+          vi.advanceTimersByTime(9000);
+          expect(page.ideLoading()).toBe(true);
+          vi.advanceTimersByTime(3000);
+          expect(opened).toHaveBeenCalledExactlyOnceWith('u', '_blank');
+          expect(api['startIdeSession']).toHaveBeenCalledExactlyOnceWith(JOB_ID);
+          expect(page.resultMessage()).toBeNull();
+        } finally {
+          vi.useRealTimers();
+          opened.mockRestore();
+        }
+      },
+    );
+
     it('starts the IDE once more when the workspace fell asleep meanwhile, then gives up', async () => {
       await render(undefined, OPEN_STATUS, CONTAINER, {workspace_lifecycle: null});
       api['getIdeSession']
         .mockReturnValueOnce(of({status: 'restoring'}))
-        .mockReturnValue(of({status: 'available'}));
+        .mockReturnValue(of({status: 'available', snapshot_type: 'workspace'}));
       api['startIdeSession'].mockReturnValue(of({status: 'restoring'}));
       vi.useFakeTimers();
       try {

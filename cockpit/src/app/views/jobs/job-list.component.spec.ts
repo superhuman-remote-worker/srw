@@ -759,7 +759,7 @@ describe('JobListComponent — server-resolved tree', () => {
       beforeEach(() => vi.useFakeTimers());
       afterEach(() => vi.useRealTimers());
 
-      function opening(...answers: {status: string}[]) {
+      function opening(...answers: {status: string; snapshot_type?: string; code_server_url?: string}[]) {
         const mounted = mountIde();
         const toast = vi.spyOn(TestBed.inject(AppToastService), 'warning');
         for (const answer of answers) mounted.getIdeSession.mockReturnValueOnce(of(answer));
@@ -767,6 +767,32 @@ describe('JobListComponent — server-resolved tree', () => {
         mounted.component.openIde('c');
         return {...mounted, toast};
       }
+
+      /** The job's own workspace is saved and its Pod gone. */
+      const ASLEEP = {status: 'available', snapshot_type: 'workspace'};
+
+      it.each(['vm', 'pod', 'gitea'])(
+        'keeps waiting while a new IDE Pod is not there yet (%s), then opens it',
+        snapshot_type => {
+          // After an expired IDE session the server answers `available`, with
+          // the source it restores from, until the new Pod exists.
+          const starting = {status: 'available', snapshot_type};
+          const {component, startIdeSession, toast} = opening(
+            starting, starting, starting, starting, {status: 'active', code_server_url: 'u'},
+          );
+          const opened = vi.spyOn(window, 'open').mockReturnValue(null);
+          try {
+            vi.advanceTimersByTime(9000);
+            expect(component.ideLoadingJobIds().has('c')).toBe(true);
+            vi.advanceTimersByTime(3000);
+            expect(opened).toHaveBeenCalledExactlyOnceWith('u', '_blank');
+            expect(startIdeSession).toHaveBeenCalledExactlyOnceWith('c');
+            expect(toast).not.toHaveBeenCalled();
+          } finally {
+            opened.mockRestore();
+          }
+        },
+      );
 
       it('stops asking after 100 polls and says so', () => {
         const {component, getIdeSession, toast} = opening({status: 'restoring'});
@@ -783,7 +809,7 @@ describe('JobListComponent — server-resolved tree', () => {
 
       it('starts the IDE once more when the workspace fell asleep meanwhile, then gives up', () => {
         const {component, startIdeSession, getIdeSession, toast} = opening(
-          {status: 'restoring'}, {status: 'available'}, {status: 'restoring'}, {status: 'available'},
+          {status: 'restoring'}, ASLEEP, {status: 'restoring'}, ASLEEP,
         );
         vi.advanceTimersByTime(3000);
         expect(startIdeSession).toHaveBeenCalledExactlyOnceWith('c');

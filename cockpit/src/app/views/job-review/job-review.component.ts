@@ -1372,9 +1372,10 @@ export class JobReviewComponent {
             result.error || 'Failed to prepare IDE session',
           );
           this.resultIsError.set(true);
-        } else if (result.status === 'available') {
-          // The workspace fell asleep after the click: nothing is being
-          // prepared any more. Start it once more, never in a loop.
+        } else if (result.status === 'available' && result.snapshot_type === 'workspace') {
+          // The job's own workspace fell asleep after the click: nothing is
+          // being prepared any more. Start it once more, never in a loop. Any
+          // other `available` is an IDE Pod that does not exist yet.
           clearInterval(interval);
           this.idePollingInterval = null;
           if (!startedAgain) {
