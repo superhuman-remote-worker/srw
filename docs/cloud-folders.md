@@ -216,6 +216,9 @@ to read-only nor to one folder. Attach a project folder when you want less.
   sets none), the Job's changes there become a diff when it completes; the
   Job waits in review, and its owner's accept writes the diff back. At
   `read_only` nothing is written back. Remove the chip for no copy.
+  - **Files the copy lacks are named.** SRW tries a read again when the cloud
+    is slow or busy. A file it still cannot copy does not stop the Job: the
+    brief gives the number of missing files and names the first 20.
   - **A Job at `full` autonomy applies its own changes.** When it completes,
     SRW writes its diff back without a review and the Job ends `completed`.
     Its brief tells the agent so. If a file the diff touches changed in the

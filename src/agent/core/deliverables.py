@@ -224,9 +224,17 @@ def _checkout_lines(entry: dict, baseline: Any) -> List[str]:
                 f"{skipped} binary file(s) of the cloud folder were not copied "
                 "and are not in it."
             )
-        failed = _count(record, "failed")
-        if failed:
-            lines.append(f"{failed} file(s) could not be copied and are missing.")
+    failed = _count(record, "failed")
+    if failed:
+        named = record.get("missing_files")
+        named = named if isinstance(named, list) else []
+        lines.append(
+            f"{failed} file(s) could not be copied and are missing"
+            + (":" if named else ".")
+        )
+        lines += [f"- `{path}{name}`" for name in named]
+        if named and failed > len(named):
+            lines.append(f"- and {failed - len(named)} more")
     edits = entry.get("edits")
     lines.append("")
     if edits == EDITS_DISCARDED:
