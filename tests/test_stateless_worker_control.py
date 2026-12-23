@@ -1798,6 +1798,10 @@ async def test_internal_resume_retries_pinned_verb_after_vm_lane_repair(monkeypa
     monkeypatch.setattr(
         main.app.state.resources.postgres_db, "queue_job_for_resume", pinned_queue
     )
+    monkeypatch.setattr(
+        "orchestrator.services.vm_idle_lifecycle.VMIdleLifecycleStore.schema_available",
+        AsyncMock(return_value=False),
+    )
     monkeypatch.setattr(job_dispatcher_module, "trigger_dispatch", MagicMock())
 
     await control_seams.internal_resume_job(
@@ -2919,6 +2923,10 @@ async def test_internal_stateless_reply_forwards_exact_route_fence(monkeypatch):
     queued = AsyncMock(return_value=True)
     monkeypatch.setattr(
         main.app.state.resources.postgres_db, "queue_stateless_job_for_resume", queued
+    )
+    monkeypatch.setattr(
+        "orchestrator.services.vm_idle_lifecycle.VMIdleLifecycleStore.schema_available",
+        AsyncMock(return_value=False),
     )
     monkeypatch.setattr(job_dispatcher_module, "trigger_dispatch", MagicMock())
     assert await control_seams.internal_resume_job(

@@ -405,15 +405,20 @@ async def test_nonterminal_resume_intent_survives_proven_stop(db, monkeypatch, k
         wake = await store.request_wake(str(retry["job_id"]), execution_requested=True)
         assert wake is not None and wake["id"] == operation["id"]
     else:
-        assert await db.queue_stateless_job_for_resume(
+        # An open release refuses the ordinary resume write. A Job that was
+        # queued past it before that rule is still settled with its intent.
+        assert not await db.queue_stateless_job_for_resume(
             str(retry["job_id"]),
             expected_status="waiting_for_reply",
         )
-        assert (
-            await db.fetchval(
-                "SELECT workspace_idle_episode FROM jobs WHERE id=$1", retry["job_id"]
-            )
-            is None
+        await db.execute(
+            "UPDATE jobs SET status='paused',freeze_data=NULL,"
+            "workspace_idle_revision=workspace_idle_revision+1,"
+            "workspace_idle_episode=NULL WHERE id=$1",
+            retry["job_id"],
+        )
+        await db.execute(
+            "UPDATE run_queue SET state='queued' WHERE unit_id=$1", retry["job_id"]
         )
     before = await db.fetchrow(
         "SELECT j.status,q.state FROM jobs j JOIN run_queue q ON q.unit_id=j.id WHERE j.id=$1",

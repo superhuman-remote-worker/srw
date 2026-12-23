@@ -697,7 +697,7 @@ async def test_committed_creation_parent_reader_accepts_and_cancel_fences_native
         )
 
 
-async def adopted_resume(db, *, ready=True):
+async def adopted_resume(db, *, ready=True, cancel=True):
     state = await claimed_resume(db)
     permit = await authorize_resume(db, state)
     retry = state["retry"]
@@ -742,7 +742,8 @@ async def adopted_resume(db, *, ready=True):
         retry["job_id"],
         json.dumps(context),
     )
-    assert (await db.cancel_stateless_job(state["job_id"]))[0]
+    if cancel:
+        assert (await db.cancel_stateless_job(state["job_id"]))[0]
     from orchestrator.services.vm_provisioner import VMTeardownIdentity
 
     state["identity"] = VMTeardownIdentity(
@@ -2062,3 +2063,162 @@ async def test_missing_typed_marker_cannot_fall_back_to_legacy_physical_purge(db
         await acquire_job_retained_disk_purge(
             state["recovery"], job_id=state["job_id"], identity=state["identity"]
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("historical_phase", ["ready", "superseded"])
+async def test_retained_job_resume_access_uses_current_source_after_closed_idle(
+    db, historical_phase
+):
+    from datetime import datetime, timezone
+
+    from orchestrator.services.vm_idle_access import _identity
+    from tests.test_vm_retained_resume_access_real_postgres import (
+        HistoricalDb,
+        HistoricalProjection,
+    )
+
+    state = await adopted_resume(db, cancel=False)
+    job = UUID(str(state["job_id"]))
+    prior = dict(
+        id=uuid4(),
+        phase=historical_phase,
+        wake_id=uuid4(),
+        wake_request_id=state["resume"]["predecessor_request_id"],
+        wake_generation=state["resume"]["predecessor_generation"],
+        wake_ready_at=datetime.now(timezone.utc),
+        pvc_uid=state["retry"]["expected_pvc_uid"],
+        closed_at=datetime.now(timezone.utc),
+    )
+    access = VMIdleAccessStore(HistoricalDb(db, prior))
+    async with db.acquire() as conn, conn.transaction():
+        row = await access._locked_owner(conn, "job", job)
+        assert row is not None
+        expected = _identity(row)
+        assert expected is not None and expected[0] != prior["wake_generation"]
+        assert await access._ready_identity(conn, "job", job, row) == (
+            *expected,
+            None,
+        )
+        assert await access._ready_identity(
+            HistoricalProjection(conn, prior), "job", job, row
+        ) == (*expected, None)
+    lease = await access.acquire(
+        owner_kind="job", owner_id=str(job), kind="ide", claimant="retained-job-tab"
+    )
+    assert lease is not None and lease["wake_id"] is None
+    assert (lease["provision_generation"], lease["vm_uid"]) == expected
+    assert await access.renew(
+        str(lease["id"]),
+        owner_kind="job",
+        owner_id=str(job),
+        kind="ide",
+        claimant="retained-job-tab",
+    )
+    assert await access.close(
+        str(lease["id"]),
+        owner_kind="job",
+        owner_id=str(job),
+        kind="ide",
+        claimant="retained-job-tab",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "field",
+    [
+        "_vm_job_retained_resume",
+        "creation_request_id",
+        "provision_generation",
+        "vm_uid",
+        "vmi_uid",
+        "active_pod_uid",
+        "rootdisk_pvc_uid",
+    ],
+)
+async def test_retained_job_access_refuses_mismatched_current_tuple(db, field):
+    from datetime import datetime, timezone
+
+    from tests.test_vm_retained_resume_access_real_postgres import HistoricalProjection
+
+    state = await adopted_resume(db, cancel=False)
+    job = UUID(str(state["job_id"]))
+    prior = dict(
+        id=uuid4(),
+        phase="superseded",
+        wake_id=uuid4(),
+        wake_request_id=state["resume"]["predecessor_request_id"],
+        wake_generation=state["resume"]["predecessor_generation"],
+        wake_ready_at=datetime.now(timezone.utc),
+        pvc_uid=state["retry"]["expected_pvc_uid"],
+        closed_at=datetime.now(timezone.utc),
+    )
+    access = VMIdleAccessStore(db)
+    async with db.acquire() as conn, conn.transaction():
+        row = await access._locked_owner(conn, "job", job)
+        context = json.loads(row["context"])
+        if field == "_vm_job_retained_resume":
+            context[field] = str(uuid4())
+        else:
+            context["vm"][field] = str(uuid4())
+        row["context"] = context
+        assert (
+            await access._ready_identity(
+                HistoricalProjection(conn, prior), "job", job, row
+            )
+            is None
+        )
+
+
+@pytest.mark.asyncio
+async def test_retained_job_access_never_bypasses_open_idle(db):
+    from tests.test_vm_retained_resume_access_real_postgres import HistoricalDb
+
+    state = await adopted_resume(db, cancel=False)
+    access = VMIdleAccessStore(HistoricalDb(db, dict(id=uuid4(), closed_at=None)))
+    assert (
+        await access.acquire(
+            owner_kind="job",
+            owner_id=str(state["job_id"]),
+            kind="ide",
+            claimant="blocked-by-open-operation",
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["revision", "generation"])
+async def test_retained_job_access_refuses_changed_current_execution(db, field):
+    from datetime import datetime, timezone
+
+    from tests.test_vm_retained_resume_access_real_postgres import HistoricalProjection
+
+    state = await adopted_resume(db, cancel=False)
+    job = UUID(str(state["job_id"]))
+    prior = dict(
+        id=uuid4(),
+        phase="superseded",
+        wake_id=uuid4(),
+        wake_request_id=state["resume"]["predecessor_request_id"],
+        wake_generation=state["resume"]["predecessor_generation"],
+        wake_ready_at=datetime.now(timezone.utc),
+        pvc_uid=state["retry"]["expected_pvc_uid"],
+        closed_at=datetime.now(timezone.utc),
+    )
+    access = VMIdleAccessStore(db)
+    async with db.acquire() as conn, conn.transaction():
+        rollback = conn.transaction()
+        await rollback.start()
+        row = await access._locked_owner(conn, "job", job)
+        historical = HistoricalProjection(conn, prior)
+        assert await access._ready_identity(historical, "job", job, row) is not None
+        statement = (
+            "UPDATE srw_execution_specs SET revision=revision||'-changed' "
+            if field == "revision"
+            else "UPDATE srw_execution_specs SET generation=generation+1 "
+        )
+        await conn.execute(statement + "WHERE work_kind='Job' AND work_id=$1", job)
+        assert await access._ready_identity(historical, "job", job, row) is None
+        await rollback.rollback()

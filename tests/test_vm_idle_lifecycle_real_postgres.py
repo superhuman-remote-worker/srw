@@ -456,8 +456,6 @@ async def test_active_child_and_access_hold_release_until_finished_or_expired(
 async def test_access_renewal_and_reply_serialize_with_release_admission(
     db, monkeypatch
 ):
-    from shared.worker_queue import claim_worker_batch
-
     for key, value in {
         "WORKSPACE_IDLE_RELEASE_ENABLED": "true",
         "VM_CREATION_RETRY_ENABLED": "true",
@@ -507,7 +505,10 @@ async def test_access_renewal_and_reply_serialize_with_release_admission(
         release(owner, idle, identity),
     )
     assert not expired_renewal and admitted is not None
-    assert await claim_worker_batch(db, pod_name="access-race-worker") is None
+    assert (
+        await db.fetchval("SELECT state FROM run_queue WHERE unit_id=$1", owner)
+        == "done"
+    )
 
     reply_owner, reply_idle, reply_identity = await seed_wait(db)
     reply, raced = await asyncio.gather(
@@ -517,9 +518,8 @@ async def test_access_renewal_and_reply_serialize_with_release_admission(
         ),
         release(reply_owner, reply_idle, reply_identity),
     )
-    assert reply
     if raced is not None:
-        assert await claim_worker_batch(db, pod_name="reply-race-worker") is None
+        assert not reply
         assert (
             await db.fetchval(
                 "SELECT state FROM run_queue WHERE unit_id=$1",
@@ -528,6 +528,7 @@ async def test_access_renewal_and_reply_serialize_with_release_admission(
             == "done"
         )
     else:
+        assert reply
         assert await store.get_open_for_owner(str(reply_owner)) is None
         assert (
             json.loads(
@@ -771,27 +772,35 @@ async def test_reply_queue_cannot_claim_worker_through_releasing_vm(db, monkeypa
         identity=identity,
     )
     monkeypatch.setenv("WORKSPACE_IDLE_RELEASE_ENABLED", "false")
-    assert await db.queue_stateless_job_for_resume(
+    assert not await db.queue_stateless_job_for_resume(
         str(owner), expected_status="waiting_for_reply"
     )
-    # The shared PG fixture can retain earlier orphan queue units after its
-    # jobs-only teardown. Drain them until this owner's queued unit is the
-    # one the real worker claimant rejects; every claim must stay non-runnable.
-    for _ in range(32):
-        assert await claim_worker_batch(db, pod_name="idle-race-worker") is None
-        if (
-            await db.fetchval("SELECT state FROM run_queue WHERE unit_id=$1", owner)
-            == "done"
-        ):
-            break
+    assert await store.request_wake(
+        str(owner),
+        execution_requested=True,
+        expected_route_id=idle.wait_key,
+        context_merge={"queued_feedback": "Continue after the retained wake."},
+    )
+    # Only this owner is under test: a done queue unit cannot be claimed.
+    # Do not consume or drain another retained case's runnable work.
     assert (
         await db.fetchval("SELECT state FROM run_queue WHERE unit_id=$1", owner)
         == "done"
     )
+    assert await claim_worker_batch(db, pod_name="idle-race-worker") is None
     assert (
         await db.fetchval("SELECT phase FROM vm_idle_operations WHERE id=$1", op["id"])
         == "releasing"
     )
+    waiting = await db.fetchrow(
+        "SELECT status,freeze_data,workspace_idle_episode FROM jobs WHERE id=$1", owner
+    )
+    assert waiting["status"] == "waiting_for_reply"
+    assert json.loads(waiting["freeze_data"])["route_id"] == idle.wait_key
+    assert (
+        json.loads(waiting["workspace_idle_episode"])["episode_id"] == idle.episode_id
+    )
+    assert not await store.finish_wake(str(op["id"]))
     await db.execute(
         "INSERT INTO managed_repository_process_zero_receipts "
         "(owner_kind,owner_id,scope,provisioner,runtime_incarnation) "
@@ -814,6 +823,12 @@ async def test_reply_queue_cannot_claim_worker_through_releasing_vm(db, monkeypa
     assert await store.complete_release(str(op["id"]), evidence=evidence)
     state = await store.get_operation(str(op["id"]))
     assert state["wake_requested"] and state["wake_execution_requested"]
+    assert state["wake_ready_at"] is None
+    assert not await store.finish_wake(str(op["id"]))
+    assert (
+        await db.fetchval("SELECT state FROM run_queue WHERE unit_id=$1", owner)
+        == "done"
+    )
 
 
 @pytest.mark.asyncio

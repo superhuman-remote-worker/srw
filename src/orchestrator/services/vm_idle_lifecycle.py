@@ -18,6 +18,9 @@ from uuid import UUID, uuid4
 from fastapi import HTTPException
 from shared.pinned_job_delivery import stamp_pinned_resume_input_ids
 from shared.pinned_session_identity import PinnedJobRecipient
+from orchestrator.services.job_workspace_wake import (
+    QUEUED_BEHIND_THE_WAKE_FEEDBACK_REASON,
+)
 from orchestrator.services.pinned_k8s_effect import pod_containers_are_terminal
 
 from orchestrator.services.vm_provisioner import (
@@ -2265,6 +2268,10 @@ class VMIdleLifecycleStore:
                 and (queue is not None or _release_kind(operation) != "pinned_job")
             ):
                 return None
+            already_resumed = bool(
+                operation["wake_execution_requested"]
+                or operation["post_ready_resume_requested"]
+            )
             if expected_route_id is not None and (
                 _object(
                     await conn.fetchval(
@@ -2273,6 +2280,7 @@ class VMIdleLifecycleStore:
                     )
                 ).get("route_id")
                 != expected_route_id
+                or (execution_requested and already_resumed)
             ):
                 return None
             vm = _object(_object(job["context"]).get("vm"))
@@ -2297,12 +2305,20 @@ class VMIdleLifecycleStore:
                 operation,
                 execution_requested=execution_requested,
             )
-            if context_merge and not operation["wake_execution_requested"]:
-                merge = (
-                    stamp_pinned_resume_input_ids(context_merge)
-                    if job["execution_lane"] == "pinned"
-                    else dict(context_merge)
-                )
+            merge = stamp_pinned_resume_input_ids(context_merge)
+            if merge and already_resumed:
+                # The Job is queued only after this wake closed, so nothing has
+                # read the text that is already stored: keep it, oldest first.
+                text = merge.get("queued_feedback")
+                stored = context.get("queued_feedback")
+                if not text:
+                    merge = None
+                elif stored:
+                    merge["queued_feedback"] = f"{stored}\n\n{text}"
+                    merge["queued_feedback_reason"] = (
+                        QUEUED_BEHIND_THE_WAKE_FEEDBACK_REASON
+                    )
+            if merge:
                 await conn.execute(
                     "UPDATE jobs SET context=COALESCE(context,'{}'::jsonb) || $2::jsonb "
                     "WHERE id=$1",
@@ -2996,6 +3012,22 @@ class VMIdleLifecycleStore:
                     == _object(operation["thread_agent_pod_identity"]).get("pod_uid")
                 ):
                     return False
+            # The public IDE route stays restoring while this wake is open.
+            # Give tabs joined to this wake a fresh bounded window when
+            # Ready becomes observable, including tabs joining after mark-ready.
+            await conn.execute(
+                "UPDATE vm_idle_access_leases SET "
+                "expires_at=LEAST(max_expires_at,clock_timestamp()+interval '2 minutes') "
+                "WHERE owner_kind='thread' AND owner_id=$1 AND kind='ide' "
+                "AND wake_id=$2 AND provision_generation=$3 AND vm_uid=$4 "
+                "AND closed_at IS NULL "
+                "AND max_expires_at>clock_timestamp() "
+                "AND claimed_by NOT LIKE '%:operation:%'",
+                operation["owner_id"],
+                operation["wake_id"],
+                operation["wake_generation"],
+                _uuid(vm.get("vm_uid")),
+            )
             await conn.execute(
                 "UPDATE vm_idle_operations SET phase='ready',"
                 "closed_at=clock_timestamp(),last_progress_at=clock_timestamp() "
@@ -3419,6 +3451,15 @@ class VMIdleLifecycleStore:
                             completion_commands_enabled=True,
                         )
                     else:
+                        # The ordinary resume CAS excludes every open idle
+                        # owner. Close this attested owner in the same commit;
+                        # a failed queue/Job write restores the fence.
+                        await conn.execute(
+                            "UPDATE vm_idle_operations SET phase='ready',"
+                            "closed_at=clock_timestamp(),last_progress_at=clock_timestamp() "
+                            "WHERE id=$1",
+                            operation["id"],
+                        )
                         admitted = await enqueue_worker_batch_wake(
                             conn,
                             job_id=owner_id,
@@ -3458,6 +3499,22 @@ class VMIdleLifecycleStore:
                             owner_id,
                             json.dumps(approval_intent),
                         )
+                # Mark-ready may precede this public Ready commit by one
+                # or more reconcile passes. Refresh only still-open tabs
+                # tied to this exact wake and successor, including late joins.
+                await conn.execute(
+                    "UPDATE vm_idle_access_leases SET "
+                    "expires_at=LEAST(max_expires_at,clock_timestamp()+interval '2 minutes') "
+                    "WHERE owner_kind='job' AND owner_id=$1 AND kind='ide' "
+                    "AND wake_id=$2 AND provision_generation=$3 AND vm_uid=$4 "
+                    "AND closed_at IS NULL "
+                    "AND max_expires_at>clock_timestamp() "
+                    "AND claimed_by NOT LIKE '%:operation:%'",
+                    owner_id,
+                    operation["wake_id"],
+                    operation["wake_generation"],
+                    _uuid(vm.get("vm_uid")),
+                )
                 # The operation ID authorizes this successor only while the
                 # wake is open. Remove its marker in the same close transaction
                 # so a later idle episode can reserve a different successor.

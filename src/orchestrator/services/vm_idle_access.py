@@ -410,7 +410,8 @@ class VMIdleAccessStore:
         ):
             return None
         prior = await conn.fetchrow(
-            "SELECT id,phase,wake_id,wake_generation,wake_ready_at,pvc_uid "
+            "SELECT id,phase,wake_id,wake_request_id,wake_generation,"
+            "wake_ready_at,pvc_uid,closed_at "
             "FROM vm_idle_operations WHERE owner_kind=$1 AND owner_id=$2 "
             "ORDER BY admitted_at DESC,id DESC LIMIT 1 FOR UPDATE",
             owner_kind,
@@ -420,15 +421,157 @@ class VMIdleAccessStore:
             return identity[0], identity[1], None
         context = _object(row["context"] if owner_kind == "job" else row["metadata"])
         vm = _object(context.get("vm"))
+        if prior["closed_at"] is not None and (
+            owner_kind == "thread"
+            and await VMIdleAccessStore._retained_thread_ready(
+                conn, owner_id, identity, vm
+            )
+            or owner_kind == "job"
+            and await VMIdleAccessStore._retained_job_ready(
+                conn, owner_id, identity, context, vm
+            )
+        ):
+            # Ordinary retained Resume has its own immutable creation source.
+            # A closed earlier idle wake is history, not the current runtime's
+            # access authority. Never attach its wake ID to this new lease.
+            return identity[0], identity[1], None
         if (
             prior["phase"] != "ready"
             or prior["wake_ready_at"] is None
             or prior["wake_generation"] != identity[0]
-            or vm.get("idle_wake_operation_id") != str(prior["id"])
             or _uuid(vm.get("rootdisk_pvc_uid")) != prior["pvc_uid"]
         ):
             return None
+        if vm.get("idle_wake_operation_id") != str(prior["id"]):
+            # Job finish_wake removes its temporary actuator marker in the
+            # same transaction that closes Ready. Access then follows the
+            # immutable completed wake and its exact successful creation,
+            # rather than demanding a marker the producer deliberately cleared.
+            # A conflicting marker, open wake or unrelated receipt still holds.
+            if (
+                owner_kind != "job"
+                or vm.get("idle_wake_operation_id") is not None
+                or prior["closed_at"] is None
+                or prior["wake_request_id"] is None
+            ):
+                return None
+            if not await conn.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM vm_creation_retries "
+                "WHERE owner_kind='job' AND job_id=$1 AND request_id=$2 "
+                "AND provision_generation=$3 AND state='succeeded' "
+                "AND observed_vm_uid=$4 AND observed_pvc_uid=$5)",
+                owner_id,
+                prior["wake_request_id"],
+                identity[0],
+                identity[1],
+                prior["pvc_uid"],
+            ):
+                return None
         return identity[0], identity[1], prior["wake_id"]
+
+    @staticmethod
+    async def _retained_thread_ready(conn, owner_id, identity, vm) -> bool:
+        resume, request, pvc, vmi, launcher = (
+            _uuid(vm.get(name))
+            for name in (
+                "retained_resume_id",
+                "creation_request_id",
+                "rootdisk_pvc_uid",
+                "vmi_uid",
+                "active_pod_uid",
+            )
+        )
+        if None in (resume, request, pvc, vmi, launcher):
+            return False
+        return bool(
+            await conn.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM threads t "
+                "JOIN vm_thread_retained_resumes op ON op.thread_id=t.id "
+                "JOIN vm_creation_retries source ON source.request_id=op.request_id "
+                "AND source.thread_retained_resume_id=op.id "
+                "WHERE t.id=$1 AND t.execution_lane='pinned' "
+                "AND t.status IN ('created','active','awaiting_user') "
+                "AND t.runtime_retirement_token IS NULL "
+                "AND op.id=$2 AND source.request_id=$3 "
+                "AND public.valid_vm_thread_retained_runtime(op,t) "
+                "AND public.valid_vm_thread_retained_resume_source(source) "
+                "AND source.thread_runtime_generation=t.runtime_generation "
+                "AND source.thread_agent_id=t.agent_id "
+                "AND source.thread_attach_token=t.runtime_attach_token "
+                "AND source.controller_configuration->>'version'='3' "
+                "AND source.state='succeeded' AND source.ready_at IS NOT NULL "
+                "AND source.provision_generation=$4 AND op.provision_generation=$4 "
+                "AND source.observed_vm_uid=$5 "
+                "AND source.expected_pvc_uid=$6 AND source.observed_pvc_uid=$6 "
+                "AND t.metadata->'vm'->>'retained_resume_id'=$2::uuid::text "
+                "AND t.metadata->'vm'->>'creation_request_id'=$3::uuid::text "
+                "AND t.metadata->'vm'->>'provision_generation'=$4::uuid::text "
+                "AND t.metadata->'vm'->>'vm_uid'=$5::uuid::text "
+                "AND t.metadata->'vm'->>'rootdisk_pvc_uid'=$6::uuid::text "
+                "AND t.metadata->'vm'->>'vmi_uid'=$7::uuid::text "
+                "AND t.metadata->'vm'->>'active_pod_uid'=$8::uuid::text)",
+                owner_id,
+                resume,
+                request,
+                identity[0],
+                identity[1],
+                pvc,
+                vmi,
+                launcher,
+            )
+        )
+
+    @staticmethod
+    async def _retained_job_ready(conn, owner_id, identity, context, vm) -> bool:
+        resume = _uuid(context.get("_vm_job_retained_resume"))
+        request, pvc, vmi, launcher = (
+            _uuid(vm.get(name))
+            for name in (
+                "creation_request_id",
+                "rootdisk_pvc_uid",
+                "vmi_uid",
+                "active_pod_uid",
+            )
+        )
+        if None in (resume, request, pvc, vmi, launcher):
+            return False
+        return bool(
+            await conn.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM jobs j "
+                "JOIN vm_job_retained_resumes op ON op.job_id=j.id "
+                "JOIN vm_creation_retries source ON source.request_id=op.request_id "
+                "AND source.job_retained_resume_id=op.id "
+                "JOIN srw_execution_specs spec ON spec.work_kind='Job' AND spec.work_id=j.id "
+                "AND spec.id=source.execution_id AND spec.revision=source.execution_revision "
+                "AND spec.generation=source.execution_generation "
+                "WHERE j.id=$1 AND op.id=$2 AND source.request_id=$3 "
+                "AND spec.harness_adapter='srw/v1' "
+                "AND source.owner_kind='job' AND source.job_id=j.id "
+                "AND source.controller_configuration->>'version'='3' "
+                "AND source.state='succeeded' AND source.ready_at IS NOT NULL "
+                "AND source.provision_generation=$4 AND op.provision_generation=$4 "
+                "AND source.observed_vm_uid=$5 "
+                "AND source.expected_pvc_uid=$6 AND source.observed_pvc_uid=$6 "
+                "AND public.vm_job_retained_creation_allowed(j.id,$6,"
+                "public.uuid_generate_v5(public.uuid_ns_url(),'vm-create:'||source.request_id),"
+                "public.vm_job_retained_creation_digest(source)) "
+                "AND j.context->>'_vm_job_retained_resume'=$2::uuid::text "
+                "AND j.context->'vm'->>'creation_request_id'=$3::uuid::text "
+                "AND j.context->'vm'->>'provision_generation'=$4::uuid::text "
+                "AND j.context->'vm'->>'vm_uid'=$5::uuid::text "
+                "AND j.context->'vm'->>'rootdisk_pvc_uid'=$6::uuid::text "
+                "AND j.context->'vm'->>'vmi_uid'=$7::uuid::text "
+                "AND j.context->'vm'->>'active_pod_uid'=$8::uuid::text)",
+                owner_id,
+                resume,
+                request,
+                identity[0],
+                identity[1],
+                pvc,
+                vmi,
+                launcher,
+            )
+        )
 
     async def acquire(
         self, *, owner_kind: str, owner_id: str, kind: str, claimant: str

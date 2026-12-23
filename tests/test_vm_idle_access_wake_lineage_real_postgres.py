@@ -49,6 +49,10 @@ async def access_only_cycle(
     execution_requested=False,
     finish=True,
     pinned=False,
+    access_user_id=None,
+    wake_context_merge=None,
+    expected_route_id=None,
+    open_wake=None,
 ):
     from orchestrator.services.vm_idle_lifecycle import (
         VMIdleLifecycleService,
@@ -58,6 +62,7 @@ async def access_only_cycle(
     from orchestrator.services.vm_workspace_recovery_store import cleanup_intent_digest
 
     store = VMIdleLifecycleStore(db)
+    original_status = await db.fetchval("SELECT status FROM jobs WHERE id=$1", owner)
     operation = await store.admit_release(
         str(owner),
         episode_id=episode.episode_id,
@@ -121,7 +126,28 @@ async def access_only_cycle(
         uuid4(),
         cleanup_intent_digest(cleanup_intent),
     )
-    wake = await store.request_wake(str(owner), execution_requested=execution_requested)
+    if open_wake is not None:
+        await open_wake()
+        wake = await store.get_operation(str(operation["id"]))
+    elif access_user_id is None:
+        wake = await store.request_wake(
+            str(owner),
+            execution_requested=execution_requested,
+            context_merge=wake_context_merge,
+            expected_route_id=expected_route_id,
+        )
+    else:
+        from orchestrator.services.vm_idle_access import VMIdleAccessStore
+
+        assert not execution_requested
+        lease = await VMIdleAccessStore(db).request(
+            owner_kind="job",
+            owner_id=str(owner),
+            kind="ide",
+            user_id=access_user_id,
+        )
+        assert lease is not None
+        wake = await store.get_operation(str(operation["id"]))
     assert wake is not None and wake["wake_execution_requested"] is execution_requested
     if pinned:
         state = await db.fetchrow(
@@ -234,11 +260,13 @@ async def access_only_cycle(
         owner,
     )
     if execution_requested:
-        assert row["status"] == "paused" and row["workspace_idle_episode"] is None
-        assert (
-            await db.fetchval("SELECT state FROM run_queue WHERE unit_id=$1", owner)
-            == "queued"
-        )
+        if finish:
+            assert row["status"] == "paused" and row["workspace_idle_episode"] is None
+            assert await db.fetchval(
+                "SELECT state FROM run_queue WHERE unit_id=$1", owner
+            ) == (None if pinned else "queued")
+        else:
+            assert row["status"] == original_status
         assert (
             await db.fetchval(
                 "SELECT access_rebind_proof FROM vm_idle_operations WHERE id=$1",
@@ -251,7 +279,7 @@ async def access_only_cycle(
         json.loads(row["workspace_idle_episode"]),
         revision=row["workspace_idle_revision"],
     )
-    assert row["status"] == ("waiting_for_reply" if pinned else "pending_review")
+    assert row["status"] == original_status
     assert rebound.episode_id == episode.episode_id
     assert rebound.wait_key == episode.wait_key
     assert rebound.entered_at == episode.entered_at
@@ -745,3 +773,169 @@ async def test_execution_wake_cannot_be_used_as_access_lineage(
             request=None,
         )
     assert raised.value.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_real_finished_access_wake_keeps_original_ide_lease_usable(db):
+    from orchestrator.services.vm_idle_access import VMIdleAccessStore
+
+    await _schema(db)
+    owner, episode, identity, _ = await seed_final_review(db)
+    user = str(uuid4())
+    op, _, successor = await access_only_cycle(
+        db, owner, episode, identity, access_user_id=user
+    )
+    context = json.loads(
+        await db.fetchval("SELECT context FROM jobs WHERE id=$1", owner)
+    )
+    assert context["vm"].get("idle_wake_operation_id") is None
+    lease = await db.fetchrow(
+        "SELECT * FROM vm_idle_access_leases WHERE owner_id=$1 AND claimed_by LIKE $2",
+        owner,
+        user + ":%",
+    )
+    before = dict(lease)
+    access = VMIdleAccessStore(db)
+    current = await access.inspect_for_user(
+        str(lease["id"]),
+        owner_kind="job",
+        owner_id=str(owner),
+        kind="ide",
+        user_id=user,
+    )
+    assert current is not None, (
+        "completed wake removed its transient marker; immutable wake custody must replace it"
+    )
+    assert current["provision_generation"] == UUID(successor["generation"])
+    assert current["vm_uid"] == UUID(successor["vm_uid"])
+    assert (
+        dict(
+            await db.fetchrow(
+                "SELECT * FROM vm_idle_access_leases WHERE id=$1", lease["id"]
+            )
+        )
+        == before
+    )
+    new = await access.request(
+        owner_kind="job", owner_id=str(owner), kind="ide", user_id=user
+    )
+    assert new is not None and new["id"] != lease["id"]
+    assert new["wake_id"] == current["wake_id"]
+    assert (
+        await db.fetchval("SELECT state FROM run_queue WHERE unit_id=$1", owner)
+        == "done"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", ["expired", "closed", "conflicting_marker"])
+async def test_finished_wake_does_not_revive_dead_tabs_or_conflicting_runtime(
+    db, invalid
+):
+    from orchestrator.services.vm_idle_access import VMIdleAccessStore
+
+    await _schema(db)
+    owner, episode, identity, _ = await seed_final_review(db)
+    user = str(uuid4())
+    await access_only_cycle(db, owner, episode, identity, access_user_id=user)
+    lease = await db.fetchrow(
+        "SELECT * FROM vm_idle_access_leases WHERE owner_id=$1 AND claimed_by LIKE $2",
+        owner,
+        user + ":%",
+    )
+    if invalid == "expired":
+        await db.execute(
+            "UPDATE vm_idle_access_leases SET acquired_at=clock_timestamp()-interval '3 minutes', expires_at=clock_timestamp()-interval '1 second' WHERE id=$1",
+            lease["id"],
+        )
+    elif invalid == "closed":
+        await db.execute(
+            "UPDATE vm_idle_access_leases SET closed_at=clock_timestamp() WHERE id=$1",
+            lease["id"],
+        )
+    else:
+        await db.execute(
+            "UPDATE jobs SET context=jsonb_set(context,'{vm,idle_wake_operation_id}',$2::jsonb) WHERE id=$1",
+            owner,
+            json.dumps(str(uuid4())),
+        )
+    assert (
+        await VMIdleAccessStore(db).inspect_for_user(
+            str(lease["id"]),
+            owner_kind="job",
+            owner_id=str(owner),
+            kind="ide",
+            user_id=user,
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_execution_wake_closed_by_real_finalizer_allows_new_ide_access(db):
+    from orchestrator.services.vm_idle_access import VMIdleAccessStore
+
+    await _schema(db)
+    owner, episode, identity, _ = await seed_final_review(db)
+    _, _, successor = await access_only_cycle(
+        db, owner, episode, identity, execution_requested=True
+    )
+    before = await db.fetchrow("SELECT * FROM run_queue WHERE unit_id=$1", owner)
+    new = await VMIdleAccessStore(db).request(
+        owner_kind="job", owner_id=str(owner), kind="ide", user_id=str(uuid4())
+    )
+    assert new is not None
+    assert new["provision_generation"] == UUID(successor["generation"])
+    assert new["vm_uid"] == UUID(successor["vm_uid"])
+    assert (
+        await db.fetchrow("SELECT * FROM run_queue WHERE unit_id=$1", owner) == before
+    )
+
+
+@pytest.mark.asyncio
+async def test_ready_but_unfinished_wake_still_refuses_the_pending_lease(db):
+    from orchestrator.services.vm_idle_access import VMIdleAccessStore
+
+    await _schema(db)
+    owner, episode, identity, _ = await seed_final_review(db)
+    user = str(uuid4())
+    await access_only_cycle(
+        db, owner, episode, identity, access_user_id=user, finish=False
+    )
+    lease = await db.fetchrow(
+        "SELECT * FROM vm_idle_access_leases WHERE owner_id=$1 AND claimed_by LIKE $2",
+        owner,
+        user + ":%",
+    )
+    assert (
+        await VMIdleAccessStore(db).inspect_for_user(
+            str(lease["id"]),
+            owner_kind="job",
+            owner_id=str(owner),
+            kind="ide",
+            user_id=user,
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_closed_wake_cannot_admit_a_new_tab_for_an_unrelated_ready_vm(db):
+    from orchestrator.services.vm_idle_access import VMIdleAccessStore
+
+    await _schema(db)
+    owner, episode, identity, _ = await seed_final_review(db)
+    await access_only_cycle(db, owner, episode, identity)
+    # Historical projections can be incomplete. A matching generation and PVC
+    # alone cannot promote a different VM into this completed wake's custody.
+    await db.execute(
+        "UPDATE jobs SET context=jsonb_set(context,'{vm,vm_uid}',$2::jsonb) WHERE id=$1",
+        owner,
+        json.dumps(str(uuid4())),
+    )
+    assert (
+        await VMIdleAccessStore(db).request(
+            owner_kind="job", owner_id=str(owner), kind="ide", user_id=str(uuid4())
+        )
+        is None
+    )

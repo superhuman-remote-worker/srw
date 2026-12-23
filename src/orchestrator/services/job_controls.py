@@ -3715,7 +3715,7 @@ class JobControlOperations:
                 job_id, source="internal_resume"
             )
 
-        if job.get("execution_lane") == "pinned":
+        if job.get("execution_lane") in {"stateless", "pinned"}:
             from orchestrator.services.vm_idle_lifecycle import VMIdleLifecycleStore
 
             idle_store = VMIdleLifecycleStore(self.dependencies.store)

@@ -279,6 +279,54 @@ async def test_internal_resume_refuses_terminal_job_before_control_claim(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["releasing", "suspended", "waking"])
+async def test_internal_stateless_reply_reserves_retained_wake_before_queue_resume(
+    tmp_path: Path,
+    phase: str,
+) -> None:
+    job = {
+        "id": JOB_ID,
+        "status": "waiting_for_reply",
+        "execution_lane": "stateless",
+        "context": {"vm": {"status": "suspended"}},
+        "freeze_data": {"route_id": REQUEST_ID},
+    }
+    store = MagicMock()
+    store.get_job = AsyncMock(return_value=job)
+    store.queue_stateless_job_for_resume = AsyncMock(return_value=True)
+    operations = _operations(tmp_path, store=store)
+
+    with patch(
+        "orchestrator.services.vm_idle_lifecycle.VMIdleLifecycleStore"
+    ) as idle_class:
+        idle = idle_class.return_value
+        idle.schema_available = AsyncMock(return_value=True)
+        idle.get_open_for_owner = AsyncMock(
+            return_value={"id": REQUEST_ID, "phase": phase}
+        )
+        idle.request_wake = AsyncMock(return_value={"id": REQUEST_ID, "phase": phase})
+        assert await operations.internal_resume_job(
+            JOB_ID,
+            "Use a comma.",
+            reason="Answer to the original blocking question.",
+            expected_status="waiting_for_reply",
+            expected_route_id=REQUEST_ID,
+        )
+
+    idle.request_wake.assert_awaited_once_with(
+        JOB_ID,
+        execution_requested=True,
+        context_merge={
+            "queued_feedback": "Use a comma.",
+            "queued_feedback_reason": "Answer to the original blocking question.",
+        },
+        expected_route_id=REQUEST_ID,
+    )
+    store.queue_stateless_job_for_resume.assert_not_awaited()
+    operations.dependencies.trigger_dispatch.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_command_mode_resume_queues_stateless_before_agent_delivery(
     tmp_path: Path,
 ) -> None:

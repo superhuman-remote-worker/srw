@@ -887,6 +887,21 @@ async def test_two_connections_join_one_thread_wake_and_preserve_pause_clock(
     monkeypatch,
     second_execution,
 ):
+    await _exercise_thread_wake_and_pause_clock(db, monkeypatch, second_execution)
+
+
+async def _exercise_thread_wake_and_pause_clock(
+    db,
+    monkeypatch,
+    second_execution=False,
+    *,
+    ready_only=False,
+    delayed_access=False,
+    late_join_access=False,
+    upgrade_after_access=False,
+):
+    assert not (delayed_access and late_join_access)
+    assert not upgrade_after_access or (second_execution is True and delayed_access)
     thread_id, body, identity = await ready_pinned_thread(db, monkeypatch)
     if second_execution in {
         "profiled_allowlist_drift",
@@ -1475,13 +1490,24 @@ async def test_two_connections_join_one_thread_wake_and_preserve_pause_clock(
         retired.end_thread_flow.assert_awaited_once()
         assert await idle.get_open_for_thread(str(thread_id)) is not None
         return
-    first, second = await asyncio.gather(
-        idle.request_thread_wake(str(thread_id), execution_requested=False),
-        idle.request_thread_wake(
-            str(thread_id),
-            execution_requested=second_execution,
+    claimant = f"{uuid4()}:delayed-public-ready"
+    access_request = idle.request_thread_wake(
+        str(thread_id),
+        execution_requested=False,
+        **(
+            {"access_kind": "ide", "access_claimant": claimant}
+            if delayed_access
+            else {}
         ),
     )
+    execution_request = idle.request_thread_wake(
+        str(thread_id), execution_requested=second_execution
+    )
+    if upgrade_after_access:
+        first = await access_request
+        second = await execution_request
+    else:
+        first, second = await asyncio.gather(access_request, execution_request)
     assert first is not None and second is not None
     assert first["wake_id"] == second["wake_id"]
     assert first["wake_generation"] == second["wake_generation"]
@@ -1567,6 +1593,48 @@ async def test_two_connections_join_one_thread_wake_and_preserve_pause_clock(
         "launcher_uid": str(successor_launcher),
         "pvc_uid": identity["pvc_uid"],
     }
+    if late_join_access:
+        joined = await idle.request_thread_wake(
+            str(thread_id),
+            execution_requested=False,
+            access_kind="ide",
+            access_claimant=claimant,
+        )
+        assert joined is not None
+        assert joined["wake_id"] == latest["wake_id"]
+        assert joined["wake_generation"] == latest["wake_generation"]
+    if delayed_access or late_join_access:
+        lease = await db.fetchrow(
+            "SELECT * FROM vm_idle_access_leases WHERE owner_kind='thread' "
+            "AND owner_id=$1 AND kind='ide' AND claimed_by=$2",
+            thread_id,
+            claimant,
+        )
+        assert lease is not None and lease["wake_id"] == latest["wake_id"]
+        if late_join_access:
+            marked_at = await db.fetchval(
+                "SELECT wake_ready_at FROM vm_idle_operations WHERE id=$1",
+                latest["id"],
+            )
+            assert lease["acquired_at"] > marked_at
+            assert lease["provision_generation"] == latest["wake_generation"]
+            assert lease["vm_uid"] == successor_uid
+            await db.execute(
+                "UPDATE vm_idle_access_leases SET "
+                "expires_at=acquired_at+interval '1 microsecond' WHERE id=$1",
+                lease["id"],
+            )
+            assert await db.fetchval(
+                "SELECT expires_at<clock_timestamp() "
+                "FROM vm_idle_access_leases WHERE id=$1",
+                lease["id"],
+            )
+        else:
+            await db.execute(
+                "UPDATE vm_idle_access_leases SET acquired_at=clock_timestamp()-interval '3 minutes',"
+                "expires_at=clock_timestamp()-interval '1 second' WHERE id=$1",
+                lease["id"],
+            )
     with pytest.raises(asyncpg.CheckViolationError):
         await db.execute(
             "UPDATE vm_idle_operations SET thread_wake_ready_identity=NULL WHERE id=$1",
@@ -1659,6 +1727,29 @@ async def test_two_connections_join_one_thread_wake_and_preserve_pause_clock(
         assert attempts == 2
     else:
         assert await idle.finish_thread_wake(str(latest["id"]))
+    if delayed_access or late_join_access:
+        refreshed = await db.fetchrow(
+            "SELECT * FROM vm_idle_access_leases WHERE id=$1", lease["id"]
+        )
+        now = await db.fetchval("SELECT clock_timestamp()")
+        assert (
+            refreshed["id"] == lease["id"] and refreshed["wake_id"] == latest["wake_id"]
+        )
+        assert refreshed["provision_generation"] == latest["wake_generation"]
+        assert refreshed["vm_uid"] == successor_uid
+        assert (
+            now + timedelta(minutes=1)
+            < refreshed["expires_at"]
+            <= refreshed["max_expires_at"]
+        )
+        first_expiry = refreshed["expires_at"]
+        assert await idle.finish_thread_wake(str(latest["id"]))
+        assert (
+            await db.fetchval(
+                "SELECT expires_at FROM vm_idle_access_leases WHERE id=$1", lease["id"]
+            )
+            == first_expiry
+        )
     current = await db.fetchrow(
         "SELECT status,workspace_idle_revision,workspace_idle_episode "
         "FROM threads WHERE id=$1",
@@ -1672,6 +1763,8 @@ async def test_two_connections_join_one_thread_wake_and_preserve_pause_clock(
     assert rebound["runtime_identity"]["runtime_generation"] == str(
         latest["wake_generation"]
     )
+    if ready_only:
+        return
     if not second_execution:
         first_access = await idle.request_thread_wake(
             str(thread_id),
