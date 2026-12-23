@@ -860,6 +860,24 @@ BEGIN
         END;
         inserted_cleanup := NULL;
 
+        -- A Job's own IDE Pod that expired or was stopped before the Job
+        -- ended (0615) already reached process zero and its cleanup is
+        -- settled. Nothing is left to tear down, and a new intent could never
+        -- capture a Pod that is gone. Keep the record as it is: an ended Job
+        -- may open its IDE again from it. Delete completes its history.
+        IF source_kind = 'job'
+           AND scope_name = 'ide'
+           AND runtime_state ->> 'status' = 'expired'
+           AND public.managed_repository_workspace_has_process_zero_receipt(
+               source_kind, NEW.id, scope_name, runtime_uid
+           )
+           AND public.managed_repository_workspace_cleanup_projection_is_settled(
+               source_kind, NEW.id, scope_name, runtime_uid,
+               runtime_uid, 'expired'
+           ) THEN
+            CONTINUE;
+        END IF;
+
         -- A terminal Class-A transition must not lose to a cleanup generation
         -- admitted just before it took the owner lock.  Promote that exact
         -- live-runtime generation in place; the one-active-per-scope index
