@@ -115,7 +115,9 @@ refused when it conflicts.
 
 - The create forms preselect the work's own connectors, each removable: the
   project's knowledge base, its folder (Sessions) or folder copy (Jobs), your
-  outbox, and for a Session of your personal project My cloud. They also
+  outbox, and for a Session of your personal project My cloud once you have
+  [connected it](#connect-your-cloud) (until then it is offered, not
+  preselected). They also
   preselect the project's connector defaults (set by a project owner through
   the API or a manifest) and your own connectors marked "Attach by default to
   my new work" whose scope covers the project. The home composer attaches the

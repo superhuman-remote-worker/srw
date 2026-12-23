@@ -163,6 +163,11 @@ A new session or job picks its workspace in the **Workspace** field of
 **Sessions → New Session** or **Jobs → New Job**. Its **Default** entry follows
 the project's default, then the installation default. The shipped installation
 default is Container for jobs and Virtual for sessions; an operator can change it.
+Where a session's default is the installation's Virtual, an expert with shell
+tools (the Assistant has them) starts on a Container instead, when the user may
+use one; the entry then reads **Container (because this Expert uses a shell)**.
+A project whose sessions are set to Virtual keeps them there, and so does
+choosing **Virtual** in the form.
 
 | Workspace | What it provides | Important limits |
 |---|---|---|

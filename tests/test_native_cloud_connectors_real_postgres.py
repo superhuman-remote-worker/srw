@@ -365,6 +365,8 @@ async def test_a_users_own_connector_is_eligible_for_that_user_only(database):
             "backend_id": "nextcloud",
             "backend_instance_id": instance,
             "folder_handle": "nextcloud:home",
+            "account_id": "root-owner",
+            "grant": {"state": "connected"},
         },
         created_by=owner["id"],
         scope_mode="projects",

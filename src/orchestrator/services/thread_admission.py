@@ -839,14 +839,19 @@ async def _container_allowed(
     *,
     effective_project_ids: list[str],
     dependencies: ThreadAdmissionDependencies,
+    shell_tools: list[str] | None = None,
 ) -> bool:
-    """Whether this install runs containers and the owner may use one."""
+    """Whether this install runs containers and the owner may use one, with
+    ``shell_tools`` in it when they are named."""
     provisioners = (dependencies.container_provisioner, dependencies.docker_provisioner)
     if not any(getattr(p, "is_available", False) for p in provisioners):
         return False
+    fragment: dict[str, Any] = {"workspace": {"backend": "sandbox"}}
+    if shell_tools:
+        fragment["tools"] = {"shell": list(shell_tools)}
     try:
         await dependencies.enforce_session_create_grants(
-            {"workspace": {"backend": "sandbox"}},
+            fragment,
             user_id=str(user["id"]),
             project_ids=effective_project_ids,
         )
@@ -925,6 +930,77 @@ async def cloud_folders_can_take_a_container(
     except HTTPException:
         return False
     return await _container_allowed(
+        user,
+        effective_project_ids=effective_project_ids,
+        dependencies=dependencies,
+    )
+
+
+def _shell_tool_names(config: dict[str, Any]) -> list[str]:
+    """The shell tools a resolved config binds once its workspace has one."""
+    from shared.runtime.core.loader import _has_shell_tools
+
+    tools = config.get("tools")
+    names = tools.get("shell") if isinstance(tools, dict) else None
+    named = [str(name) for name in names] if isinstance(names, (list, tuple)) else []
+    return named if _has_shell_tools(set(named)) else []
+
+
+async def _expert_shell_takes_a_container(
+    config: dict[str, Any],
+    workspace_selection: dict[str, Any] | None,
+    user: dict[str, Any],
+    *,
+    effective_project_ids: list[str],
+    dependencies: ThreadAdmissionDependencies,
+) -> bool:
+    """Whether a Session on the installation's Virtual default gets a
+    Container for its Expert's shell tools.
+
+    Without it the first command waits for an upgrade in the middle of the
+    answer. Only the installation's default moves: a request, a Project that
+    set its Sessions to Virtual and an installation without any workspace
+    keep what they chose, and so does an Officer, whose post names its own.
+    """
+    sources = (workspace_selection or {}).get("sources") or {}
+    if sources.get("tier") != "installation":
+        return False
+    if backend_from_override(config) != "virtual":
+        return False
+    if materialized_session_class_override(config)["enabled"]:
+        return False
+    shell_tools = _shell_tool_names(config)
+    return bool(shell_tools) and await _container_allowed(
+        user,
+        effective_project_ids=effective_project_ids,
+        dependencies=dependencies,
+        shell_tools=shell_tools,
+    )
+
+
+async def expert_shell_takes_a_container(
+    user: dict[str, Any],
+    *,
+    project_id: str | None,
+    config: dict[str, Any],
+    workspace_selection: dict[str, Any] | None,
+    dependencies: ThreadAdmissionDependencies,
+) -> bool:
+    """The New Session form's prediction of
+    :func:`_expert_shell_takes_a_container`, for its resolved config."""
+    try:
+        effective_project_ids = await dependencies.authorize_thread_project_ids(
+            user,
+            thread_creation_project_ids(
+                ThreadCreateRequest(project_id=project_id), user
+            ),
+        )
+    except HTTPException:
+        # The create is refused anyway; the form names no tier for it.
+        return False
+    return await _expert_shell_takes_a_container(
+        config,
+        workspace_selection,
         user,
         effective_project_ids=effective_project_ids,
         dependencies=dependencies,
@@ -1109,6 +1185,27 @@ async def resolve_thread_creation_plan(
         config_override=config_override,
         account_defaults=account_defaults,
     )
+    # What the request and its account chose, before a workspace is bound.
+    unbound_override = config_override
+
+    async def container_workspace(reason: str) -> tuple[dict, dict]:
+        """The defaults' Container in place of their Virtual, and why."""
+        from shared.workspace_defaults import Upgrade
+
+        workspace, selection = await select_execution_workspace(
+            dependencies.store,
+            user,
+            project_id=primary_project_id,
+            role="session",
+            workspace=None,
+            supplied=False,
+            config_override=unbound_override,
+            account_defaults=account_defaults,
+            upgrade=Upgrade(current="virtual", requested="container"),
+        )
+        selection["sources"] = {**selection["sources"], "tier": reason}
+        return workspace, selection
+
     # A Session whose own cloud folders would attach only on a Container gets
     # one when its tier came from the defaults (owner 2026-10-21, narrowed
     # 2026-10-28): Virtual serves its folders itself now, so only a folder
@@ -1147,30 +1244,16 @@ async def resolve_thread_creation_plan(
             dependencies=dependencies,
         )
     ):
-        from shared.workspace_defaults import Upgrade
-
-        selected_workspace, workspace_selection = await select_execution_workspace(
-            dependencies.store,
-            user,
-            project_id=primary_project_id,
-            role="session",
-            workspace=None,
-            supplied=False,
-            config_override=config_override,
-            account_defaults=account_defaults,
-            upgrade=Upgrade(current="virtual", requested="container"),
+        selected_workspace, workspace_selection = await container_workspace(
+            "cloud_connectors"
         )
-        workspace_selection["sources"] = {
-            **workspace_selection["sources"],
-            "tier": "cloud_connectors",
-        }
         cloud_rows = []
-    config_override = bind_execution_workspace(config_override, selected_workspace)
 
     # Resolve the complete create-time policy view.  This is also the source
     # for infrastructure-affecting values and grants, preventing the create
     # path from validating only a thin request fragment while attach sees a
     # broader expert/base config.
+    config_override = bind_execution_workspace(unbound_override, selected_workspace)
     create_capture: dict[str, Any] = {}
     resolve_config(
         base_config_name=config_name,
@@ -1188,6 +1271,25 @@ async def resolve_thread_creation_plan(
         ),
     )
     effective_create_config = create_capture["merged_fragment"]
+    # Whether the Expert uses a shell is known only now, with every layer
+    # merged: a Session the installation would start on Virtual then starts
+    # on a Container instead of upgrading at its first command. Only the
+    # workspace moves, so the resolved view is stamped, not resolved again.
+    if await _expert_shell_takes_a_container(
+        effective_create_config,
+        workspace_selection,
+        user,
+        effective_project_ids=effective_project_ids,
+        dependencies=dependencies,
+    ):
+        selected_workspace, workspace_selection = await container_workspace(
+            "expert_shell"
+        )
+        cloud_rows = []
+        config_override = bind_execution_workspace(unbound_override, selected_workspace)
+        effective_create_config = bind_execution_workspace(
+            effective_create_config, selected_workspace
+        )
 
     effective_class = materialized_session_class_override(effective_create_config)
     if effective_class["enabled"]:
@@ -2294,6 +2396,7 @@ __all__ = [
     "cloud_folders_need_a_container",
     "commit_thread_creation",
     "create_thread",
+    "expert_shell_takes_a_container",
     "list_threads",
     "provision_thread_workspace",
     "resolve_thread_creation_plan",

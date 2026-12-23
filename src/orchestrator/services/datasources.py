@@ -79,6 +79,7 @@ from orchestrator.services.connector_drivers.saved_secret import (
     refuse_carried_secret,
     secret_required_result,
 )
+from orchestrator.services.cloud_user_root import never_connected
 from orchestrator.services.connector_access import access_choice, strict_spec_row
 from orchestrator.services.datasource_policy import (
     access_ceiling_for,
@@ -364,6 +365,9 @@ async def list_eligible_datasources(
         execution=execution if execution in ("session", "job") else None,
     )
     for row in rows:
+        if never_connected(row):
+            # Offered, never preselected: as in default_datasource_selection.
+            row["default_selected"] = False
         role = row.pop("native_member_role", None)
         if strict_spec_row(row):
             row["access"] = access_choice(

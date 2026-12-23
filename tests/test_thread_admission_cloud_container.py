@@ -1,4 +1,5 @@
-"""A Session whose cloud folders Virtual cannot serve gets a Container.
+"""A Session whose cloud folders Virtual cannot serve gets a Container, and
+so does one whose Expert has shell tools.
 
 The rule of 2026-10-21 (a Virtual Session mounts no cloud folder, so a
 defaulted Virtual with a cloud connector became a Container) was narrowed on
@@ -455,3 +456,142 @@ async def test_a_list_beside_a_defaulted_tier_is_the_users_own_choice():
     assert _backend(plan) == "virtual"
     assert plan.selected_datasource_ids == [KB]
     assert _left_out(plan) == []
+
+
+# --------------------------------------------------------------------------- #
+# An Expert with shell tools starts on a Container
+# --------------------------------------------------------------------------- #
+
+SHELL = {"tools": {"shell": ["run_command", "cancel_command", "shell_read"]}}
+
+
+def _shell_grant_deps(*, shell_granted: bool = True, **over: Any):
+    """``_deps_with`` whose grants may also refuse the shell tools."""
+    from dataclasses import replace
+
+    deps = _deps_with([], **over)
+    allowed = deps.enforce_session_create_grants.side_effect
+
+    async def grants(fragment, **kw):
+        await allowed(fragment, **kw)
+        sandbox = (fragment.get("workspace") or {}).get("backend") == "sandbox"
+        if sandbox and (fragment.get("tools") or {}).get("shell") and not shell_granted:
+            raise HTTPException(status_code=422, detail="shell_tools not granted")
+
+    return replace(deps, enforce_session_create_grants=AsyncMock(side_effect=grants))
+
+
+def _tier_source(plan) -> str | None:
+    return plan.create_kwargs["workspace_selection"]["sources"]["tier"]
+
+
+@pytest.mark.asyncio
+async def test_a_session_whose_expert_uses_a_shell_starts_on_a_container():
+    """The Assistant has shell tools: its first command used to wait for an
+    upgrade in the middle of the answer."""
+    plan = await _plan(_shell_grant_deps(), config_name="assistant")
+
+    assert _backend(plan) == "sandbox"
+    assert plan.thread_backend == "sandbox"
+    assert _tier_source(plan) == "expert_shell"
+    assert plan.effective_create_config["workspace"]["backend"] == "sandbox"
+
+
+@pytest.mark.asyncio
+async def test_shell_tools_ticked_for_this_session_count_too():
+    plan = await _plan(_shell_grant_deps(), config_override=SHELL)
+
+    assert _backend(plan) == "sandbox"
+    assert _tier_source(plan) == "expert_shell"
+
+
+@pytest.mark.asyncio
+async def test_an_expert_without_a_shell_stays_virtual():
+    plan = await _plan(_shell_grant_deps())
+
+    assert _backend(plan) == "virtual"
+    assert _tier_source(plan) == "installation"
+
+
+@pytest.mark.asyncio
+async def test_shell_tools_unticked_for_this_session_keep_it_virtual():
+    plan = await _plan(
+        _shell_grant_deps(),
+        config_name="assistant",
+        config_override={"tools": {"shell": []}},
+    )
+
+    assert _backend(plan) == "virtual"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "refused",
+    [{"containers": False}, {"container_granted": False}, {"shell_granted": False}],
+    ids=["no-container-provisioner", "container-not-granted", "shell-not-granted"],
+)
+async def test_a_shell_takes_no_container_the_user_cannot_have(refused):
+    plan = await _plan(_shell_grant_deps(**refused), config_name="assistant")
+
+    assert _backend(plan) == "virtual"
+    assert _tier_source(plan) == "installation"
+
+
+@pytest.mark.asyncio
+async def test_a_chosen_virtual_is_kept_whatever_the_expert_uses():
+    plan = await _plan(
+        _shell_grant_deps(),
+        config_name="assistant",
+        workspace={"template": {"inline": {"backend": "virtual"}}},
+    )
+
+    assert _backend(plan) == "virtual"
+
+
+@pytest.mark.asyncio
+async def test_a_project_that_set_its_sessions_to_virtual_keeps_them(monkeypatch):
+    from orchestrator.services import workspace_defaults_resolution as resolution
+    from shared.workspace_defaults import ProjectDefaults
+
+    async def virtual_project(*_args, **_kwargs):
+        return ProjectDefaults(sessions="virtual")
+
+    monkeypatch.setattr(resolution, "read_current_project_defaults", virtual_project)
+    plan = await _plan(_shell_grant_deps(), config_name="assistant")
+
+    assert _backend(plan) == "virtual"
+    assert _tier_source(plan) == "project"
+
+
+@pytest.mark.asyncio
+async def test_an_installation_without_session_workspaces_keeps_none(monkeypatch):
+    monkeypatch.setenv("WORKSPACE_DEFAULTS", '{"sessions": "none"}')
+    plan = await _plan(_shell_grant_deps(), config_name="assistant")
+
+    assert _backend(plan) == "none"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("config", "source", "expected"),
+    [
+        (SHELL, "installation", True),
+        ({"tools": {"shell": []}}, "installation", False),
+        (SHELL, "project", False),
+        ({**SHELL, "officer": {"enabled": True}}, "installation", False),
+    ],
+    ids=["shell", "no-shell", "project-virtual", "officer"],
+)
+async def test_the_new_session_form_predicts_the_shells_container(
+    config, source, expected
+):
+    assert (
+        await ta.expert_shell_takes_a_container(
+            USER,
+            project_id=PROJECT,
+            config={"workspace": {"backend": "virtual"}, **config},
+            workspace_selection={"sources": {"tier": source}},
+            dependencies=_shell_grant_deps(),
+        )
+        is expected
+    )

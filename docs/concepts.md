@@ -46,7 +46,8 @@ A workspace is *where* the work happens. Choose one of four tiers:
 | **Container** | A workspace pod of its own with a shell, Git, a browser and an IDE, reached over SSH. Its image and size come from a workspace template. |
 | **VM** | A KubeVirt virtual machine with its own kernel, where `sudo` is gated by your approval. |
 
-Out of the box, jobs get a container and sessions start virtual; a project can
+Out of the box, jobs get a container and sessions start virtual, or on a
+container when their expert uses a shell, as the Assistant does; a project can
 change these defaults. A live session can move up to a higher tier (its files
 come along) but not back down. Workspaces always run apart from the agent
 process: pods and VMs are separate from the control plane, and the agent
@@ -170,9 +171,8 @@ browser and puts it on the Canvas for you to try, beside the chat where you
 ask for changes.
 
 The shared browser needs a session with a machine: a **Container**
-workspace, or a **VM** running on the same cluster as SRW. A session that
-starts on the default Virtual workspace asks to upgrade when the task needs
-one. Jobs have no Canvas. Operators can turn the shared browser
+workspace, or a **VM** running on the same cluster as SRW. A session on a
+Virtual workspace asks to upgrade when the task needs one. Jobs have no Canvas. Operators can turn the shared browser
 off with the chart value `canvas.sharedBrowser.enabled: false`.
 
 ## Job statuses

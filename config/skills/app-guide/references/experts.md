@@ -21,7 +21,7 @@ the role in which the expert runs.
 | Expert | Type | Use it for |
 |---|---|---|
 | **General Worker** | Worker | General-purpose research, writing, analysis, planning, and file deliverables. It runs commands in its workspace, so it can convert documents (for example to PDF), run scripts and process data. This is the initial application worker default. |
-| **Assistant** | Session | General turn-by-turn research, writing, analysis, planning, and light coding. It runs commands on a Container or VM workspace; a session that starts on Virtual asks you to upgrade when the work needs a shell. This is the initial application session default. |
+| **Assistant** | Session | General turn-by-turn research, writing, analysis, planning, and light coding. It runs commands, so its sessions start on a Container where the user may use one; on a Virtual workspace it asks you to upgrade when the work needs a shell. This is the initial application session default. |
 | **Centurion** | Session | The officer expert. With the new profile, an officer can use it for worker jobs and Talk. It reads a charter when knowledge is connected, follows up on jobs and records progress in officer memory. Check the installed version before choosing it. |
 | **Scholar** | Worker | Broad exploration: web/codebase research, experiments, and high-volume findings for later evaluation. |
 | **Critic** | Worker | Evidence-based review of diffs, proposals, tests, and quality. It is also used by the optional job verification workflow. |

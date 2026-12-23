@@ -281,7 +281,7 @@ async def test_seed_upgrade_adds_only_the_keys_the_row_lacks():
     await seed_managed_default_experts(db, ROOT / "config")
 
     upgraded = db.rows["application-default-session-seed"]
-    assert upgraded["seed_version"] == 4
+    assert upgraded["seed_version"] == 5
     assert upgraded["config"]["subagents"]["default"] == "explorer"
     assert set(upgraded["config"]["subagents"]["roster"]) == {
         "explorer",
@@ -303,7 +303,7 @@ async def test_seed_upgrade_never_replaces_an_operators_roster():
 
     await seed_managed_default_experts(db, ROOT / "config")
 
-    assert row["seed_version"] == 4
+    assert row["seed_version"] == 5
     assert row["config"]["subagents"] == theirs
 
 
@@ -386,7 +386,7 @@ async def test_v3_assistant_gains_the_shell_an_unpinned_roster_and_the_descripti
 
     await seed_managed_default_experts(db, ROOT / "config")
 
-    assert row["seed_version"] == 4
+    assert row["seed_version"] == 5
     assert row["config"]["tools"] == {
         "shell": ["run_command", "cancel_command", "shell_read"]
     }
@@ -409,11 +409,45 @@ async def test_v3_assistant_keeps_an_operators_tools_roster_and_description():
 
     await seed_managed_default_experts(db, ROOT / "config")
 
-    assert row["seed_version"] == 4
+    assert row["seed_version"] == 5
     assert row["config"]["tools"] == {"shell": []}
     assert row["config"]["subagents"] == theirs
     assert row["description"] == "Our house assistant."
     assert row["config"]["description"] == "Our house assistant."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edited", [False, True])
+async def test_v4_assistant_gains_only_the_new_description(edited):
+    """Seed 5: its sessions start on a Container, so the text that said they
+    start on the lite workspace goes; an operator's own text stays."""
+    from orchestrator.services.default_experts import _ASSISTANT_V4_DESCRIPTION
+
+    # Exactly what seed 4 shipped.
+    assert (
+        hashlib.sha256(_ASSISTANT_V4_DESCRIPTION.encode()).hexdigest()
+        == "2f9aa76f2193ac2126ce61c2f9e9e00c6a341c490bfad906142104615ad95a04"
+    )
+    db = SeedDB()
+    await seed_managed_default_experts(db, ROOT / "config")
+    bundle = load_seed_bundle(
+        ROOT / "config", directory="assistant", expert_type="session"
+    )
+    row = db.rows["application-default-session-seed"]
+    text = "Our house assistant." if edited else _ASSISTANT_V4_DESCRIPTION
+    row["seed_version"] = 4
+    row["description"] = text
+    row["config"]["description"] = text + "\n"
+    before = deepcopy(row["config"])
+
+    await seed_managed_default_experts(db, ROOT / "config")
+
+    expected = text if edited else bundle["description"]
+    assert row["seed_version"] == 5
+    assert row["description"] == expected
+    assert row["config"].pop("description").strip() == expected
+    before.pop("description")
+    assert row["config"] == before
 
 
 def _v1_general_worker(db):

@@ -72,6 +72,10 @@ class SessionToolViewDependencies:
     #: Admission's ``cloud_folders_can_take_a_container``: whether a cloud
     #: folder would take such a Session to a Container at all.
     cloud_folders_can_take_a_container: Callable[..., Awaitable[bool]]
+    #: Admission's ``expert_shell_takes_a_container``: whether a Session on
+    #: the installation's Virtual default gets a Container for the shell tools
+    #: of its Expert.
+    expert_shell_takes_a_container: Callable[..., Awaitable[bool]]
 
 
 async def session_tool_grants(
@@ -353,6 +357,26 @@ async def preview_tool_groups(
         account_defaults=account,
         request=request,
     )
+
+    async def container_workspace(reason: str) -> tuple[dict, dict]:
+        """Admission's Container in place of a defaulted Virtual, and why."""
+        from shared.workspace_defaults import Upgrade
+
+        config, selection = await select_execution_workspace(
+            store,
+            user,
+            project_id=body.project_id,
+            role=body.expert_type,
+            workspace=None,
+            supplied=False,
+            config_override=body.config_override,
+            account_defaults=account,
+            request=request,
+            upgrade=Upgrade(current="virtual", requested="container"),
+        )
+        selection["sources"] = {**selection["sources"], "tier": reason}
+        return config, selection
+
     # Admission's rule (resolve_thread_creation_plan): a Session whose tier
     # came from the defaults and whose cloud connectors Virtual cannot serve
     # (a protected folder, a provider without the Virtual delivery) gets a
@@ -388,24 +412,9 @@ async def preview_tool_groups(
             )
             needs_container = False
         if needs_container:
-            from shared.workspace_defaults import Upgrade
-
-            workspace_config, workspace_selection = await select_execution_workspace(
-                store,
-                user,
-                project_id=body.project_id,
-                role=body.expert_type,
-                workspace=None,
-                supplied=False,
-                config_override=body.config_override,
-                account_defaults=account,
-                request=request,
-                upgrade=Upgrade(current="virtual", requested="container"),
+            workspace_config, workspace_selection = await container_workspace(
+                "cloud_connectors"
             )
-            workspace_selection["sources"] = {
-                **workspace_selection["sources"],
-                "tier": "cloud_connectors",
-            }
     sources = (workspace_selection or {}).get("sources") or {}
     template_name = (workspace_selection or {}).get("template_name")
     workspace_source = (
@@ -430,21 +439,6 @@ async def preview_tool_groups(
     preview_override = bind_execution_workspace(
         body.config_override or {}, workspace_config
     )
-    preview_workspace = {
-        "backend": workspace_config["backend"],
-        "source": workspace_source,
-        "binding": workspace_selection["document"]
-        if workspace_selection
-        else (
-            None
-            if workspace_config["backend"] == "none"
-            else {"template": {"inline": {"backend": workspace_config["backend"]}}}
-        ),
-        "sources": sources,
-        "template_name": template_name,
-        "cloud_folders_take_container": cloud_folders_take_container,
-    }
-
     # The legacy branch models ONE agent's behaviour: persistent_session's
     # re-adding of the closed group lists when no disable marker is present.
     # Worker jobs have no such step, so on the worker surface "experts off" only
@@ -457,6 +451,7 @@ async def preview_tool_groups(
     from shared.runtime.core.subagent_roster import roster_summary
 
     roster: dict[str, Any] = roster_summary(None)
+    capture: dict[str, Any] = {}
     try:
         if use_legacy:
             configured, provenance = await asyncio.to_thread(
@@ -474,7 +469,6 @@ async def preview_tool_groups(
                 user_id=str(user["id"]),
                 project_ids=[str(body.project_id)] if body.project_id else [],
             )
-            capture: dict[str, Any] = {}
             configured, provenance = await asyncio.to_thread(
                 merged_session_tool_policy,
                 base_config_name=base,
@@ -495,6 +489,44 @@ async def preview_tool_groups(
             detail="This configuration cannot be resolved, so its toolset "
             "cannot be predicted.",
         )
+
+    # The other half of admission's rule: a Session the installation would
+    # start on Virtual starts on a Container when its Expert has shell tools.
+    if not is_worker and workspace_source == "default":
+        try:
+            shell_takes_container = await dependencies.expert_shell_takes_a_container(
+                user,
+                project_id=body.project_id,
+                config={
+                    **(capture.get("merged_fragment") or preview_override),
+                    "tools": configured,
+                },
+                workspace_selection=workspace_selection,
+            )
+        except Exception:
+            logger.warning("Tool-group preview could not read the Expert's tier")
+            shell_takes_container = False
+        if shell_takes_container:
+            workspace_config, workspace_selection = await container_workspace(
+                "expert_shell"
+            )
+            sources = workspace_selection["sources"]
+            template_name = workspace_selection.get("template_name")
+            cloud_folders_take_container = False
+    preview_workspace = {
+        "backend": workspace_config["backend"],
+        "source": workspace_source,
+        "binding": workspace_selection["document"]
+        if workspace_selection
+        else (
+            None
+            if workspace_config["backend"] == "none"
+            else {"template": {"inline": {"backend": workspace_config["backend"]}}}
+        ),
+        "sources": sources,
+        "template_name": template_name,
+        "cloud_folders_take_container": cloud_folders_take_container,
+    }
 
     try:
         grants = await dependencies.resolve_runner_grants(

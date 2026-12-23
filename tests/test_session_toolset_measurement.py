@@ -1744,6 +1744,45 @@ async def test_the_form_predicts_the_container_its_cloud_folders_get(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("takes", [True, False])
+async def test_the_form_predicts_the_container_its_expert_gets(
+    user_a, fake_db, fake_request, takes
+):
+    """Admission starts a default Session on a Container when its Expert has
+    shell tools. The form asks the same rule, with the tools it predicts."""
+    from shared.workspace_defaults import Upgrade
+
+    rule = AsyncMock(return_value=takes)
+    with patch(
+        "orchestrator.services.thread_admission.expert_shell_takes_a_container", rule
+    ):
+        result, select, _ = await _preview_cloud_folders(
+            user_a,
+            fake_db,
+            fake_request,
+            need_container=False,
+            project_id=_PROJECT,
+            config_override={"tools": {"shell": ["run_command"]}},
+        )
+
+    asked = rule.await_args.kwargs
+    assert asked["project_id"] == _PROJECT
+    assert asked["config"]["tools"]["shell"] == ["run_command"]
+    assert asked["workspace_selection"]["sources"]["tier"] == "installation"
+    if not takes:
+        assert result["workspace"]["backend"] == "virtual"
+        assert select.await_count == 1
+        return
+    assert select.await_args.kwargs["upgrade"] == Upgrade(
+        current="virtual", requested="container"
+    )
+    assert result["workspace"]["backend"] == "sandbox"
+    assert result["workspace"]["source"] == "default"
+    assert result["workspace"]["sources"]["tier"] == "expert_shell"
+    assert result["workspace"]["template_name"] == "container-full"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("can_take", [True, False])
 async def test_without_cloud_connectors_the_form_predicts_virtual(
     user_a, fake_db, fake_request, can_take

@@ -1179,9 +1179,12 @@ workspace:
 | `workspace.defaults.vm` | `""` | The name of a `backend: vm` WorkspaceTemplate in Catalog `shared`; empty means `vm-full` |
 | `workspace.defaults.network` | `internet-only` | The network tier of a Job or Session when neither it nor its Project chooses one. It must name a tier in `workspace.networkPolicy.tiers`, or the render fails |
 
-- **The shipped values change nothing.** Jobs get a container with the
+- **What the shipped values give.** Jobs get a container with the
   installation image and sizes (through `container-full`); Sessions get
-  `virtual`. The image pulls as before too: `Always` for a `latest` tag without
+  `virtual`, or a container when their Expert has shell tools and the user may
+  use both (see [Which Sessions leave
+  Virtual](../examples/manifests/container-workspace-templates.md#which-sessions-leave-virtual)).
+  The image pulls as before too: `Always` for a `latest` tag without
   a digest, `IfNotPresent` for a pinned tag or a digest, whatever
   `image.workspace.pullPolicy` says.
 - **A template name must exist in the shared Catalog** with the matching
