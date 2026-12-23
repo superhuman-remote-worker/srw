@@ -1113,6 +1113,16 @@ def format_llm_request(request: dict[str, Any]) -> str:
         for k, v in model_kwargs.items():
             lines.append(f"  {k}: {v}")
 
+    # What the request body carried, where the transport records it. The last
+    # attempt is the one this row's response answers.
+    wire = req_data.get("wire") or []
+    sent = wire[-1].get("params") if wire else None
+    if sent:
+        attempt = f" (attempt {len(wire)} of {len(wire)})" if len(wire) > 1 else ""
+        lines.append(f"\n=== Sent Parameters{attempt} ===")
+        for k, v in sent.items():
+            lines.append(f"  {k}: {truncate_text(str(v), limit=200)}")
+
     # Messages (last 5)
     messages = req_data.get("messages", [])
     if messages:

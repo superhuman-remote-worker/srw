@@ -124,8 +124,18 @@ def _iso_utc_now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-# The model parameters a main-call row records as ``request.model_kwargs``.
-_ARCHIVED_MODEL_ATTRS = ("temperature", "model_name", "max_tokens")
+# The model parameters a main-call row records as ``request.model_kwargs``. The
+# last four are how the providers' clients name the reasoning setting: the
+# native Claude and Gemini clients leave no wire record that would show it.
+_ARCHIVED_MODEL_ATTRS = (
+    "temperature",
+    "model_name",
+    "max_tokens",
+    "reasoning_effort",
+    "reasoning",
+    "thinking",
+    "thinking_level",
+)
 
 
 def bound_tool_schemas(bound_llm: Any) -> Optional[List[Dict[str, Any]]]:
@@ -147,7 +157,7 @@ def bound_tool_schemas(bound_llm: Any) -> Optional[List[Dict[str, Any]]]:
 
 
 def bound_model_kwargs(bound_llm: Any) -> Dict[str, Any]:
-    """``temperature``, ``model_name`` and ``max_tokens`` of a (bound) model.
+    """The ``_ARCHIVED_MODEL_ATTRS`` a (bound) model sets.
 
     Read from the binding, then from the model under it, where a binding
     holds its own value. Only plain values are kept: a model that does not
@@ -159,7 +169,7 @@ def bound_model_kwargs(bound_llm: Any) -> Dict[str, Any]:
             continue
         for attr in _ARCHIVED_MODEL_ATTRS:
             value = getattr(source, attr, None)
-            if isinstance(value, (str, int, float)):
+            if isinstance(value, (str, int, float, dict)):
                 kwargs[attr] = value
     return kwargs
 

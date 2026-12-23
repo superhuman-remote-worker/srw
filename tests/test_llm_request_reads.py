@@ -110,3 +110,47 @@ def test_a_row_shows_its_call_type_and_a_failed_one_its_error() -> None:
         "error: ValidationError: Structured-output validation failed xxx"
     )
     assert len(error) < 260
+
+
+def test_one_request_shows_the_parameters_that_were_sent() -> None:
+    text = fmt.format_llm_request(
+        {
+            "id": 7,
+            "request": {
+                "model_kwargs": {"max_tokens": 64, "reasoning_effort": "max"},
+                "wire": [
+                    {"params": {"reasoning_effort": "max"}, "status": 503},
+                    {
+                        "params": {
+                            "reasoning_effort": "high",
+                            "temperature": 0.0,
+                            "response_format": {"schema": "x" * 5000},
+                        },
+                        "status": 200,
+                    },
+                ],
+            },
+        }
+    )
+    model, sent = text.split("=== Sent Parameters (attempt 2 of 2) ===")
+    assert "  reasoning_effort: max" in model.splitlines()
+    assert "  reasoning_effort: high" in sent.splitlines()
+    assert "  temperature: 0.0" in sent.splitlines()
+    assert len(sent) < 400
+
+
+def test_a_request_without_a_wire_record_shows_its_model_parameters_only() -> None:
+    text = fmt.format_llm_request(
+        {
+            "id": 7,
+            "request": {
+                "model_kwargs": {
+                    "reasoning_effort": "max",
+                    "thinking": {"type": "adaptive"},
+                }
+            },
+        }
+    )
+    assert "  reasoning_effort: max" in text.splitlines()
+    assert "  thinking: {'type': 'adaptive'}" in text.splitlines()
+    assert "Sent Parameters" not in text
