@@ -57,6 +57,17 @@ from orchestrator.services.session_wake import notify_officer
 logger = logging.getLogger(__name__)
 
 
+async def _reindex_after_ticket_close(
+    project_id: str, *, dependencies: ProjectLoopDependencies
+) -> None:
+    try:
+        await dependencies.reindex_project_kb(project_id)
+    except Exception:
+        logger.warning(
+            "kb_reindex after a ticket close failed (non-fatal)", exc_info=True
+        )
+
+
 async def spawn_campaign_member(
     loop: dict[str, Any],
     *,
@@ -421,7 +432,16 @@ async def advance_planner_campaign(
                 ticket_status,
                 postgres_db=dependencies.store,
             )
-            if not closed:
+            if closed:
+                # The reindex the finishing job started may have read this
+                # ticket before the close and would write ``active`` back over
+                # it. This one waits for it and reads the closed file.
+                asyncio.create_task(
+                    _reindex_after_ticket_close(
+                        str(loop.get("project_id")), dependencies=dependencies
+                    )
+                )
+            else:
                 logger.warning(
                     "project loop %s: close_backlog_ticket reported failure "
                     "for ticket %s → %s — the durable (file) mirror did not "

@@ -23,6 +23,7 @@ planner branch.
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from contextlib import ExitStack
 from typing import Any
@@ -1700,6 +1701,78 @@ class TestDispositionClosesBacklogTicket:
         close.assert_not_awaited()
         pre_spawn = db.update_project_loop.call_args_list[0].kwargs
         assert pre_spawn["campaign_history"][-1]["outcome"] == "ship"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("outcome", "closes", "reindexes"),
+        [
+            ("ship", True, True),
+            ("kill", True, True),
+            ("ship", False, False),
+            ("extend", True, False),
+        ],
+    )
+    async def test_a_closed_ticket_is_indexed_again_after_the_close(
+        self, outcome, closes, reindexes, caplog
+    ):
+        """The reindex the finishing job started runs detached and may have
+        read the ticket while it was still active; only one that starts after
+        the close is sure to write the closed status last."""
+        order: list[str] = []
+
+        async def close(*_args, **_kwargs):
+            order.append("close")
+            return closes
+
+        async def reindex(_project_id):
+            order.append("reindex")
+            raise RuntimeError("vault unreachable")
+
+        reindex_mock = AsyncMock(side_effect=reindex)
+        prior_critic = "aaaaaaaa-0000-0000-0000-00000000dead"
+        reviewed = _campaign(
+            status="review",
+            stages_done=3,
+            extensions_used=0,
+            id=prior_critic,
+            plan_job_id=prior_critic,
+        )
+        disposition = {"outcome": outcome, "notes": "checked"}
+        plan = (
+            _plan(stages=["developer"], disposition=disposition)
+            if outcome == "extend"
+            else {"disposition": disposition}
+        )
+        pid = str(uuid.uuid4())
+        with _patched_engine(_spawn_mock()):
+            with patch(
+                "orchestrator.services.project_backlog.close_backlog_ticket", close
+            ):
+                await rotate_loop_to_next_stage(
+                    _loop(campaign=reviewed, project_id=pid),
+                    seq_index_completed=1,
+                    base_total=13,
+                    next_remaining=16,
+                    consecutive=0,
+                    last_error=None,
+                    actions=[],
+                    completed_job=_critic_job(plan),
+                    completed_ctx=_critic_job(plan)["context"],
+                    completed_failed=False,
+                    dependencies=_deps(
+                        vector_store=MagicMock(), reindex_project_kb=reindex_mock
+                    ),
+                )
+        for _ in range(3):  # the reindex is detached
+            await asyncio.sleep(0)
+
+        if reindexes:
+            reindex_mock.assert_awaited_once_with(pid)
+            assert order == ["close", "reindex"]
+            # Its failure is logged and never reaches the loop.
+            assert "kb_reindex after a ticket close failed" in caplog.text
+        else:
+            reindex_mock.assert_not_awaited()
 
 
 class TestLoopPlanTool:
