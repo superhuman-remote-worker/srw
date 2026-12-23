@@ -4255,6 +4255,26 @@ class TestCleanup:
         runtime.quiesce.assert_awaited_once_with("session background work quiescing")
 
     @pytest.mark.asyncio
+    async def test_quiesce_lets_source_embeddings_finish(self):
+        from agent.core.source_embeddings import SourceEmbeddings
+
+        embedded = AsyncMock(side_effect=lambda: asyncio.sleep(0.02))
+        stopped = AsyncMock()
+        embeddings = SourceEmbeddings()
+        embeddings.start("source", embedded, stopped)
+        session = _make_session()
+        # A subagent registered it; the session itself never used citations.
+        session.tool_context = SimpleNamespace(
+            citation_engine=None, source_embeddings=embeddings
+        )
+
+        await session.quiesce_background_tasks()
+
+        assert await embeddings.wait(0) == 0
+        embedded.assert_awaited_once_with()
+        stopped.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_quiesces_memory_and_citation_before_cleanup(self):
         session = _make_session(shell_owner_token=19)
         citation = SimpleNamespace(aclose=AsyncMock())

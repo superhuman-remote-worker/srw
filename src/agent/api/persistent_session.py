@@ -26,6 +26,7 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import BaseMessage
 
 from agent.core.context import ContextConfig, ContextManager
+from agent.core.source_embeddings import SourceEmbeddings
 from agent.core.summarizer import load_summarizer_prompt
 from shared.permission_modes import DEFAULT_PERMISSION_MODE
 from shared.personal_memory import past_sessions_granted, personal_memory_granted
@@ -4393,6 +4394,9 @@ class PersistentSession:
                 # aclose disarms and joins first; only now may the cached
                 # engine/source registry be released.
                 self.tool_context.close_citation_engine()
+            embeddings = getattr(self.tool_context, "source_embeddings", None)
+            if isinstance(embeddings, SourceEmbeddings):
+                await embeddings.settle(timeout=10.0)
 
         if self.memory_service is not None:
             close_memory = getattr(self.memory_service, "close_background", None)

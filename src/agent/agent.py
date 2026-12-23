@@ -50,6 +50,7 @@ from shared.runtime.core.loader import (
 )
 from shared.runtime.core.loader import get_project_root
 from agent.core.phase_snapshot import PhaseSnapshotManager
+from agent.core.source_embeddings import SourceEmbeddings
 from agent.core.state import UniversalAgentState, create_initial_state
 from agent.core.workspace import (
     WorkspaceManager,
@@ -2775,6 +2776,8 @@ class UniversalAgent:
                 logger.debug(
                     "Worker document registration cleanup failed", exc_info=True
                 )
+        # What that registration started after the stream had ended.
+        await self._settle_source_embeddings(timeout=0)
 
         # Legacy/unit-test ``__new__`` instances may predate optional
         # datasource attributes.  Full initialized workers always take the
@@ -3150,6 +3153,10 @@ class UniversalAgent:
                 except Exception as e:
                     logger.debug(f"Memory drain at job-end failed (non-fatal): {e}")
 
+            # The same for the sources this job and its subagents registered
+            # last: their embedding runs behind the tool call.
+            await self._settle_source_embeddings(timeout=30.0)
+
             # After everything above that still archives (child reports, the
             # memory drain): flush the audit spool and leave the receipt.
             await self._close_audit_record()
@@ -3162,6 +3169,14 @@ class UniversalAgent:
                 self._cleanup_shell_manager()
                 self._close_datasource_connections()
                 await self._cleanup_checkpointer()
+
+    async def _settle_source_embeddings(self, *, timeout: float) -> None:
+        """Let the running source embeddings finish, for a bounded time."""
+        embeddings = getattr(
+            getattr(self, "_tool_context", None), "source_embeddings", None
+        )
+        if isinstance(embeddings, SourceEmbeddings):
+            await embeddings.settle(timeout)
 
     async def _close_audit_record(self) -> None:
         """Flush the audit spool for this job and leave its receipt.
