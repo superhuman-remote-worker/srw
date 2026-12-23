@@ -395,6 +395,21 @@ With one model per role, SRW pins the four defaults itself. When each model
 runs in its own server, declare one endpoint per server. The next section
 covers what the embedding and rerank servers must do.
 
+Gemma 4 on vLLM can repeat itself without end when it has to answer in a JSON
+schema, which is how SRW asks for memories and knowledge notes
+([vLLM issue 40080](https://github.com/vllm-project/vllm/issues/40080)). Users
+there report that the server's `disable_any_whitespace` setting with the
+`xgrammar` backend helps:
+
+```bash
+vllm serve RedHatAI/gemma-4-31B-it-FP8-Dynamic \
+  --structured-outputs-config '{"backend": "xgrammar", "disable_any_whitespace": true}'
+```
+
+A fix in vLLM itself was proposed
+([PR 40099](https://github.com/vllm-project/vllm/pull/40099)) and closed
+without being merged. SRW has not tested the setting.
+
 ## Self-hosted embedding and rerank
 
 Any server that speaks the OpenAI embeddings API can serve the embedding role,

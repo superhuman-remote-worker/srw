@@ -1471,9 +1471,10 @@ gpt-oss:
 #
 # 2. Repetition loops: the structured-output (memory/curation) variants add
 #    explicit anti-repetition guidance to mitigate vllm#40080 (xgrammar JSON
-#    schema can trigger infinite repetition). The complementary
-#    `repetition_penalty` / `frequency_penalty` below are the runtime-side
-#    mitigation.
+#    schema can trigger infinite repetition). SRW sends no repetition or
+#    frequency penalty. What users of that issue report as helping is a
+#    setting of the vLLM server, `disable_any_whitespace` for xgrammar: see
+#    docs/models.md, "Fully self-hosted models".
 gemma:
   reasoning:
     # Gemma 4 is a hybrid thinking model — binary on/off via the vLLM chat
@@ -1520,12 +1521,6 @@ gemma:
     # The auxiliary summarizer writes plain Markdown, no tool calls or JSON,
     # so it gets Google's values instead of the tool-calling 0.3.
     summarization_sampling: { temperature: 1.0, top_p: 0.95, top_k: 64 }
-    # Partial mitigation for vllm#40080 — Gemma 4 + xgrammar JSON schema
-    # enters infinite repetition loops. Values >1.0 discourage token repeats.
-    # Kept mild (1.05) to avoid distorting legitimate repeated structure
-    # (e.g. code, tables, list items). Upstream fix not yet shipped.
-    repetition_penalty: 1.05
-    frequency_penalty: 0.1  # Additional defense-in-depth against loop output
     multimodal: true  # Gemma 4 31B accepts text + image + video (no audio on 31B)
     # Off: vLLM's gemma4 parser merges or drops calls of one response before
     # v0.30.0 (vllm#53642 fixed in 0.29, #53431 in 0.30; #54256 still open),
