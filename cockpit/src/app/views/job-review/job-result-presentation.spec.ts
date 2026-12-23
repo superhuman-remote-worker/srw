@@ -47,11 +47,15 @@ describe('verdictLines', () => {
     expect(keys(checked)).toEqual(['fact.deliverablesAll_other']);
   });
 
-  it('says how many quotes were not found in their source', () => {
+  it('says how many quotes are not confirmed, which is not the same as wrong', () => {
+    // The count holds quotes that nobody checked yet beside those not found.
+    for (const key of ['quotesUnconfirmed_one', 'quotesUnconfirmed_other'] as const) {
+      expect(en.jobResult.fact[key]).toContain('not confirmed');
+    }
     const result: JobResult = {...ready, checks: [ready.checks[0]], citations: {total: 12, verified: 11}};
     const line = verdictLines(result, 'en').at(-1)!;
     expect([line.key, line.source, line.params]).toEqual([
-      'fact.quotesMissing_one', 'platform', {count: 1, total: 12},
+      'fact.quotesUnconfirmed_one', 'platform', {count: 1, total: 12},
     ]);
   });
 
@@ -69,7 +73,7 @@ describe('verdictLines', () => {
   it('gives each voice one paragraph', () => {
     const paragraphs = verdictParagraphs(verdictLines(problem, 'en'));
     expect(paragraphs.map((p) => [p.source, p.lines.map((line) => line.key)])).toEqual([
-      ['platform', ['reason.deliverable_missing_one', 'reason.evidence_unavailable_one', 'fact.quotesMissing_one']],
+      ['platform', ['reason.deliverable_missing_one', 'reason.evidence_unavailable_one', 'fact.quotesUnconfirmed_one']],
       ['agent', ['reason.check_failed_one', 'reason.agent_unsure_one', 'fact.notChecked_one']],
       // A remark beside a point to fix is counted on the review's row.
       ['reviewer', ['reason.review_blocking_one']],

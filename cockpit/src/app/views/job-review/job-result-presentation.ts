@@ -81,7 +81,7 @@ function names(values: string[], lang: string): string {
 /**
  * The verdict in sentences: first what stands against the result, by name and
  * each from the one who vouches for it, then what SRW found when it looked for
- * the files, then what nobody checked or found: a result that is ready for
+ * the files, then what nobody checked or confirmed: a result that is ready for
  * review must not hide it in a closed row. Checks and reviews that went well
  * are counted on their own rows below the files, so they are not said here
  * again. The agent's own estimate appears only as a doubt (`agent_unsure`); a
@@ -151,8 +151,9 @@ export function verdictLines(
 
   const quotes = result.citations;
   if (quotes && quotes.verified < quotes.total) {
-    const missing = quotes.total - quotes.verified;
-    fact('platform', plural('fact.quotesMissing', missing), {count: missing, total: quotes.total});
+    // Not found in the source, or not checked yet: the server counts both.
+    const open = quotes.total - quotes.verified;
+    fact('platform', plural('fact.quotesUnconfirmed', open), {count: open, total: quotes.total});
   }
 
   const unchecked = result.checks.filter((c) => c.status === 'not_checked');

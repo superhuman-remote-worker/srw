@@ -4725,8 +4725,8 @@
       "elsewhere_one": "Das Ergebnis liegt an anderer Stelle, SRW hat es daher nicht geprüft.",
       "elsewhere_other": "Die {{count}} Ergebnisse liegen an anderer Stelle, SRW hat sie daher nicht geprüft.",
       "pullRequest": "Die Arbeit liegt im Pull Request #{{number}}.",
-      "quotesMissing_one": "1 von {{total}} Zitaten wurde nicht in seiner Quelle gefunden.",
-      "quotesMissing_other": "{{count}} von {{total}} Zitaten wurden nicht in ihrer Quelle gefunden.",
+      "quotesUnconfirmed_one": "1 von {{total}} Zitaten ist nicht durch seine Quelle bestätigt.",
+      "quotesUnconfirmed_other": "{{count}} von {{total}} Zitaten sind nicht durch ihre Quelle bestätigt.",
       "notChecked_one": "Einen Punkt hat der Agent nicht geprüft: {{names}}.",
       "notChecked_other": "{{count}} Punkte hat der Agent nicht geprüft: {{names}}.",
       "noChecks": "Der Agent meldet keine Prüfungen."

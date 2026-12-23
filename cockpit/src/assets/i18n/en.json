@@ -4725,8 +4725,8 @@
       "elsewhere_one": "The deliverable is stored elsewhere, so SRW did not check it.",
       "elsewhere_other": "The {{count}} deliverables are stored elsewhere, so SRW did not check them.",
       "pullRequest": "The work is in pull request #{{number}}.",
-      "quotesMissing_one": "1 of {{total}} quotes was not found in its source.",
-      "quotesMissing_other": "{{count}} of {{total}} quotes were not found in their source.",
+      "quotesUnconfirmed_one": "1 of {{total}} quotes is not confirmed by its source.",
+      "quotesUnconfirmed_other": "{{count}} of {{total}} quotes are not confirmed by their source.",
       "notChecked_one": "The agent left one point unchecked: {{names}}.",
       "notChecked_other": "The agent left {{count}} points unchecked: {{names}}.",
       "noChecks": "The agent reports no checks."
