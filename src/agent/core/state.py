@@ -146,6 +146,8 @@ class UniversalAgentState(TypedDict):
         llm_call_baseline: ``iteration`` the optional model-call cap counts from
         plain_reply_streak: Replies in a row without a tool call while a todo
             was pending (for the optional plain-reply limit)
+        job_tool_call_count: Tool calls since the job started, for the optional
+            tool-call cap
         client_report_id: Random idempotency key minted once for a genuine stop
         completion_report_payload: Exact four-field completion operation payload
 
@@ -228,6 +230,10 @@ class UniversalAgentState(TypedDict):
     # Replies without a tool call in a row while a todo was pending (the
     # condition of the todo reminder); 0 after a reply with a tool call.
     plain_reply_streak: int
+    # Tool calls counted against limits.max_tool_calls_per_job (off by default),
+    # rejected ones included. Checkpointed, absent from older checkpoints and
+    # started again at 0 by the same two events as ``llm_call_baseline``.
+    job_tool_call_count: int
 
     # Completion report retry envelope. A graph node writes both immediately
     # before END, so a successor re-reporting the durable checkpoint reuses the
@@ -371,6 +377,7 @@ def create_initial_state(
         consecutive_llm_errors=0,
         llm_call_baseline=0,
         plain_reply_streak=0,
+        job_tool_call_count=0,
         client_report_id=None,
         completion_report_payload=None,
         # Worker batch budget (default-unarmed)

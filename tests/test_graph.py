@@ -2551,7 +2551,10 @@ class TestPerCallPhaseGate:
                 }
             )
             frozen = await audited(
-                _gate_state([{"name": "read_file", "id": "c3", "args": {}}])
+                {
+                    **_gate_state([{"name": "read_file", "id": "c3", "args": {}}]),
+                    "job_tool_call_count": result["job_tool_call_count"],
+                }
             )
             assert frozen["freeze_data"]["freeze_type"] == "budget_exceeded"
             assert frozen["freeze_data"]["tool_calls_this_job"] == 3

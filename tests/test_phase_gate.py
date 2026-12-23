@@ -311,7 +311,10 @@ class TestAuditAndAccounting:
             return_value={"messages": [result_for("read_file", "c3")]}
         )
         second = await audited(
-            state([tc("read_file", "c3")], is_strategic=False, phase_number=4)
+            {
+                **state([tc("read_file", "c3")], is_strategic=False, phase_number=4),
+                "job_tool_call_count": first["job_tool_call_count"],
+            }
         )
         assert second["should_stop"] is True
         assert second["freeze_data"]["freeze_type"] == "budget_exceeded"

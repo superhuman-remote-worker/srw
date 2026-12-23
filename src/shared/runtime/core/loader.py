@@ -2570,8 +2570,8 @@ class LimitsConfig:
     # masks tools, and the orchestrator has no job-duration ceiling. Hitting
     # it freezes with budget_exceeded, which is NOT in
     # AUTO_REDISPATCH_FREEZE_TYPES, so the job waits for review instead of
-    # looping. The count lives in the worker process, so on the stateless lane
-    # it starts again with every lease.
+    # looping. The count is checkpointed with the job
+    # (``job_tool_call_count``), so it holds across the worker's batches.
     max_tool_calls_per_job: int = 0
     # Act-ratio tripwire: consecutive tool actions touching ONLY process
     # artifacts (see process_artifact_patterns) before a "stop planning"

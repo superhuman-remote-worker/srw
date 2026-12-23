@@ -111,8 +111,8 @@ limits:
   # Job ceiling: OFF by default, like every limit on a job's own work. A job
   # runs until it finishes unless its expert or the job sets one here. With a
   # value >0, exceeding it freezes with budget_exceeded, which waits for a
-  # review rather than auto-redispatching. The count lives in the worker
-  # process, so on the stateless lane it starts again with every lease.
+  # review rather than auto-redispatching. The count is checkpointed with the
+  # job and starts again when a person resumes it with feedback or after the stop.
   max_tool_calls_per_job: 0
   max_llm_calls_per_job: 0         # model calls per round of work (start or last feedback) before the job fails; 0 = off
   max_plain_replies_in_a_row: 0    # replies without a tool call in a row, a todo pending, before the job fails; 0 = off

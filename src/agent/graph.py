@@ -5268,10 +5268,11 @@ def create_restore_from_feedback_node(
             "staged_todos": todo_state["staged_todos"],
             "todo_next_id": todo_state["next_id"],
             # A resume with feedback is a new round of work: the optional
-            # model-call cap counts from here, and the plain-reply streak
-            # starts over.
+            # model-call and tool-call caps count from here, and the
+            # plain-reply streak starts over.
             "llm_call_baseline": state.get("iteration", 0) or 0,
             "plain_reply_streak": 0,
+            "job_tool_call_count": 0,
         }
         updates.update(_clear_completion_report_updates(state))
         return updates
@@ -5415,7 +5416,6 @@ def create_audited_tool_node(
     _calls_since_progress = [0]
     _reflection_injected = [False]
     _phase_tool_call_count = [0]
-    _job_tool_call_count = [0]  # never reset at a phase boundary
     _last_phase_number = [-1]
 
     # Loop warning state: signatures that have triggered warnings
@@ -5427,7 +5427,8 @@ def create_audited_tool_node(
     # Per-phase ceiling, now OFF by default (0). See LimitsConfig.
     _PHASE_CAP = config.limits.max_tool_calls_per_phase
     # Job ceiling, OFF by default (0) like the per-phase one. When an expert
-    # sets it, it is counted across phases and never reset at a boundary.
+    # sets it, it is counted across phases on checkpointed state
+    # (job_tool_call_count), so a rebuilt graph continues the count.
     _JOB_CAP = getattr(config.limits, "max_tool_calls_per_job", 0)
 
     # Act-ratio tripwire: N consecutive executed tool actions touching ONLY
@@ -5775,8 +5776,10 @@ def create_audited_tool_node(
         # Budget check. Both ceilings are opt-in (0 = off) and neither fires
         # by default.
         _phase_tool_call_count[0] += len(tool_calls_info)
-        _job_tool_call_count[0] += len(tool_calls_info)
-        _over_job_cap = _JOB_CAP > 0 and _job_tool_call_count[0] > _JOB_CAP
+        job_tool_calls = int(state.get("job_tool_call_count") or 0) + len(
+            tool_calls_info
+        )
+        _over_job_cap = _JOB_CAP > 0 and job_tool_calls > _JOB_CAP
         _over_phase_cap = _PHASE_CAP > 0 and _phase_tool_call_count[0] > _PHASE_CAP
         if _over_job_cap or _over_phase_cap:
             # Always freeze — never the old destructive tactical rewind, which
@@ -5789,9 +5792,7 @@ def create_audited_tool_node(
             # workspace is committed and pushed.
             _scope = "job" if _over_job_cap else "phase"
             _cap = _JOB_CAP if _over_job_cap else _PHASE_CAP
-            _used = (
-                _job_tool_call_count[0] if _over_job_cap else _phase_tool_call_count[0]
-            )
+            _used = job_tool_calls if _over_job_cap else _phase_tool_call_count[0]
             logger.error(
                 f"[{job_id}] Tool-call budget exceeded ({_scope}): "
                 f"{_used} > {_cap} (phase {phase_number} {phase_str})"
@@ -5806,7 +5807,7 @@ def create_audited_tool_node(
                 ),
                 "budget_scope": _scope,
                 "tool_calls_this_phase": _phase_tool_call_count[0],
-                "tool_calls_this_job": _job_tool_call_count[0],
+                "tool_calls_this_job": job_tool_calls,
                 "warned_signatures": len(_warned_signatures),
             }
             if tool_context and tool_context.workspace_manager:
@@ -5837,6 +5838,9 @@ def create_audited_tool_node(
                 "should_stop": True,
                 "freeze_data": freeze_data,
                 "messages": freeze_msgs,
+                # A resume after the job's stop starts a fresh budget instead
+                # of stopping again at once.
+                "job_tool_call_count": 0 if _over_job_cap else job_tool_calls,
             }
 
         # Fingerprint-based loop detection -> track signatures for warnings
@@ -6124,7 +6128,7 @@ def create_audited_tool_node(
                 # unbounded job must not be told it has "0 calls remaining".
                 if _JOB_CAP > 0:
                     budget_line = (
-                        f" Job budget: {_JOB_CAP - _job_tool_call_count[0]}/"
+                        f" Job budget: {_JOB_CAP - job_tool_calls}/"
                         f"{_JOB_CAP} calls remaining."
                     )
                 else:
@@ -6296,6 +6300,7 @@ def create_audited_tool_node(
         # the state mirror too.
         result.update(_decision_state_mirror(job_id))
 
+        result["job_tool_call_count"] = job_tool_calls
         return result
 
     return audited_tools
