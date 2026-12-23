@@ -367,7 +367,9 @@ class TestDetermineJobStatus:
         status, err = determine_job_status(job, result)
         assert status == "pending_review"
 
-    @pytest.mark.parametrize("freeze_type", ["phase_boundary", "budget_exceeded"])
+    @pytest.mark.parametrize(
+        "freeze_type", ["phase_boundary", "budget_exceeded", "blocking_message"]
+    )
     def test_freeze_for_a_person_is_pending_review(self, freeze_type, caplog):
         """A review the agent asked for is routine, so nothing is logged."""
         job = make_job(freeze_data={"freeze_type": freeze_type})
