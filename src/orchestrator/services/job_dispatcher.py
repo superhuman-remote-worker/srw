@@ -89,6 +89,7 @@ from orchestrator.services.workspace_lifecycle import (
 from orchestrator.services.workspace_suspension import (
     WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY,
 )
+from shared.phase_boundary_approval import phase_approval_context
 from shared.runtime.core.loader import canonical_config_name
 from shared.workspace_contract import resolve_workspace_runtime
 from shared.workspace_contract import workspace_runtime_authority_digest
@@ -814,12 +815,24 @@ async def _preflight_job(
                     "WHERE id = $1::uuid "
                     "AND execution_lane = 'stateless' "
                     "AND status::text = $2::text "
-                    "RETURNING id",
+                    "RETURNING context->'last_freeze_data' AS last_stop, "
+                    "context ? 'queued_feedback' AS has_feedback",
                     job_id,
                     str(job.get("status") or ""),
                 )
                 if moved is not None:
                     moved_to_pinned = True
+                    # A paused job whose last stop is a phase boundary was
+                    # resumed by a person. The stateless mark for that says
+                    # nothing to a pinned agent; it needs the stop by name.
+                    approval = phase_approval_context(moved["last_stop"])
+                    if approval and not moved["has_feedback"]:
+                        await conn.execute(
+                            "UPDATE jobs SET context = context || $2::jsonb "
+                            "WHERE id = $1::uuid",
+                            job_id,
+                            json.dumps(approval),
+                        )
                     await conn.execute(
                         "UPDATE run_queue SET state = 'done', "
                         "lease_token = lease_token + 1, "

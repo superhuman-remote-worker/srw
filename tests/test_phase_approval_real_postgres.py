@@ -18,6 +18,7 @@ import pytest
 from orchestrator.schemas.job_controls import JobResumeRequest
 from orchestrator.services.vm_idle_lifecycle import VMIdleLifecycleStore
 from shared.phase_boundary_approval import PHASE_APPROVAL_KEY, phase_approval_context
+from tests.test_b11_job_dispatcher import FakeStore, _deps, dispatch_pending_jobs
 from tests.test_job_control_operations import _operations
 from tests.test_pinned_job_delivery_real_postgres import _due_pinned_route
 from tests.test_vm_idle_lifecycle_real_postgres import (
@@ -358,6 +359,41 @@ async def test_a_second_feedback_during_the_wake_joins_the_first(
 
     context = await _awake(job)
     assert context["queued_feedback"] == f"{CHANGE}\n\n---\n\nAnd shorten Y."
+
+
+# --- A job that changes its lane ---------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("feedback", [None, CHANGE])
+async def test_the_approval_moves_to_the_pinned_lane_with_the_job(db, feedback):
+    """The stateless mark (``worker_resume_id``) says nothing to a pinned agent."""
+    job_id = await _stopped_job(db, "stateless")
+    await db.execute(
+        "UPDATE jobs SET config_override=$2::jsonb WHERE id=$1",
+        job_id,
+        json.dumps({"workspace": {"backend": "vm"}}),
+    )
+    assert await db.queue_stateless_job_for_resume(
+        job_id,
+        {"queued_feedback": feedback} if feedback else None,
+        expected_status="pending_review",
+    )
+    store = FakeStore(stateless=[await db.get_job(job_id)])
+    store.acquire = db.acquire
+
+    await dispatch_pending_jobs(
+        dependencies=_deps(store, stateless_worker_enabled=True)
+    )
+
+    assert (
+        await db.fetchval("SELECT execution_lane FROM jobs WHERE id=$1", job_id)
+        == "pinned"
+    )
+    context = await _context(db, job_id)
+    assert context.get(PHASE_APPROVAL_KEY) == (
+        None if feedback else APPROVED[PHASE_APPROVAL_KEY]
+    )
 
 
 # --- Nobody brings an approval along -----------------------------------------
