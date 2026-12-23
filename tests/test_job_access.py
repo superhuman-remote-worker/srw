@@ -1722,7 +1722,8 @@ class TestJobMutationGates:
 
         calls: list[str] = []
 
-        async def _cleanup(jid):
+        async def _cleanup(jid, *, discard_unsaved_files):
+            assert discard_unsaved_files is True
             calls.append("workspace")
             return []
 
@@ -1776,7 +1777,7 @@ class TestJobMutationGates:
         assert result["ticket_claim_retained"] is has_claim
         assert result["ticket_rearmed"] is False
         assert ("remains durable" in result["message"]) is has_claim
-        cleanup.assert_awaited_once_with(str(job_a["id"]))
+        cleanup.assert_awaited_once_with(str(job_a["id"]), discard_unsaved_files=True)
         fake_snapshot.delete_snapshot.assert_awaited_once_with(str(job_a["id"]))
         fake_db.job_has_durable_ticket_claim.assert_not_awaited()
         assert calls == ["workspace", "row"]

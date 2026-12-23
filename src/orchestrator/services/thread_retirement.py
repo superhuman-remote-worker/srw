@@ -22,6 +22,7 @@ from orchestrator.database.postgres import (
     OfficerPostLifecycleConflict,
     SessionMemoryEffectsPending,
 )
+from orchestrator.database.unsaved_workspace import unsaved_workspace_record
 from orchestrator.services import (
     officer_post_lifecycle as officer_post_lifecycle_service,
 )
@@ -52,6 +53,11 @@ from orchestrator.services.stateless_workspace_gate import (
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 from orchestrator.services.workspace_suspension import (
     WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY,
+)
+from orchestrator.services.unsaved_workspace import (
+    KEPT,
+    RELEASED,
+    release_finished_job_workspace,
 )
 from orchestrator.services.vm_thread_legacy_absence import (
     settle_legacy_failed_vm_absence,
@@ -3321,6 +3327,7 @@ async def archive_and_cleanup_workspace(
     entity_type: str = "jobs",
     *,
     reclaim_volume: bool = True,
+    discard_unsaved_files: bool = False,
     dependencies: ThreadRetirementDependencies,
 ) -> list[str]:
     """Retire workspace compute under its admitted storage policy.
@@ -3343,6 +3350,9 @@ async def archive_and_cleanup_workspace(
             destroy a workspace the user can still reopen. Only a genuine
             permanent delete passes True. Job storage policy is selected from
             its cleanup authority, including typed VM Cancel retention.
+        discard_unsaved_files: Jobs only — True when a person deletes the
+            job. Otherwise a container workspace whose files could not be
+            saved is kept (``unsaved_workspace``) and this returns normally.
 
     Returns:
         List of action descriptions for logging.
@@ -3773,33 +3783,46 @@ async def archive_and_cleanup_workspace(
                 )
                 if replay is not None:
                     released = replay.settled
-                else:
-                    teardown_identity = (
-                        await container_provisioner.capture_terminal_workspace_identity(
-                            owner
-                        )
-                    )
+                elif (
                     # ``ws_ctx`` is the job's row as this teardown read it.
-                    restore_pending = (
-                        ws_ctx.get(WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY) is True
+                    # The idle snapshot is the last whole copy; this Pod is
+                    # only partly restored.
+                    ws_ctx.get(WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY) is True
+                    # A person deletes the job with the files that could not
+                    # be saved: do not wait for another try.
+                    or (
+                        discard_unsaved_files
+                        and unsaved_workspace_record(raw_context) is not None
                     )
+                ):
                     released = await container_provisioner.release_workspace(
                         owner,
-                        teardown_identity=teardown_identity,
-                        strict=True,
-                        # The idle snapshot is the last whole copy; this Pod is
-                        # only partly restored. Otherwise the job's processes
-                        # are stopped and the snapshot is strict, with one
-                        # non-strict second try.
-                        **(
-                            {"capture_snapshot": False, "require_snapshot": False}
-                            if restore_pending
-                            else {
-                                "strict_terminal_snapshot": True,
-                                "non_strict_retry": True,
-                            }
+                        teardown_identity=(
+                            await container_provisioner.capture_terminal_workspace_identity(
+                                owner
+                            )
                         ),
+                        strict=True,
+                        capture_snapshot=False,
+                        require_snapshot=False,
                     )
+                else:
+                    outcome = await release_finished_job_workspace(
+                        container_provisioner,
+                        postgres_db,
+                        entity_id,
+                        None
+                        if runtime is None or discard_unsaved_files
+                        else str(runtime),
+                    )
+                    if outcome == KEPT:
+                        # The job's end is done; the lifecycle tick saves the
+                        # files later, or its time runs out.
+                        actions.append(
+                            "k8s workspace kept: its files could not be saved"
+                        )
+                        return actions
+                    released = outcome == RELEASED
                 if not released:
                     raise RuntimeError(
                         "Kubernetes workspace exact teardown is incomplete"
@@ -4101,11 +4124,13 @@ class ThreadRetirementOperations:
         entity_type: str = "jobs",
         *,
         reclaim_volume: bool = True,
+        discard_unsaved_files: bool = False,
     ) -> list[str]:
         return await archive_and_cleanup_workspace(
             entity_id,
             entity_type,
             reclaim_volume=reclaim_volume,
+            discard_unsaved_files=discard_unsaved_files,
             dependencies=self.dependencies,
         )
 

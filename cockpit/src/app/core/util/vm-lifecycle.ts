@@ -14,6 +14,8 @@ export function workspaceLifecycleReasonKey(reason: string): string {
   if (reason === 'release_failed') return 'jobs.lifecycle.reason.releaseFailed';
   if (reason === 'store_unreachable') return 'jobs.lifecycle.reason.storeUnreachable';
   if (reason === 'start_timed_out') return 'jobs.lifecycle.reason.startTimedOut';
+  if (reason === 'snapshot_failed') return 'jobs.lifecycle.reason.snapshotFailed';
+  if (reason === 'workspace_unreachable') return 'jobs.lifecycle.reason.workspaceUnreachable';
   return 'jobs.lifecycle.reason.attention';
 }
 

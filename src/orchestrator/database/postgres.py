@@ -122,6 +122,7 @@ from orchestrator.database.job_end_snapshot_hold import (
     JobEndCleanupHoldWrite,
     job_end_snapshot_hold_sql,
 )
+from orchestrator.database.unsaved_workspace import UNSAVED_WORKSPACE_KEY
 from orchestrator.database.workspace_start_retry import (
     WORKSPACE_START_RETRY_KEY,
     retry_names_start,
@@ -24552,9 +24553,10 @@ class PostgresDB:
 
         Only while the intent still carries this request's last lease
         (``held_until``): a hold another request has renewed since is left
-        alone. Afterwards the hold predicate is FALSE for this admission, so
-        the clean-up's next pass takes over a teardown the request left
-        unfinished.
+        alone, and so is a workspace kept because its files could not be
+        saved (``unsaved_workspace``). Afterwards the hold predicate is FALSE
+        for this admission, so the clean-up's next pass takes over a teardown
+        the request left unfinished.
         """
 
         try:
@@ -24576,10 +24578,15 @@ class PostgresDB:
                 "AND intent.runtime_incarnation = $2::uuid "
                 "AND intent.settled_at IS NULL "
                 "AND intent.eligible_after = $3 "
+                "AND NOT EXISTS (SELECT 1 FROM jobs AS job "
+                "WHERE job.id = intent.owner_id "
+                "AND job.context -> $4::text ->> 'runtime_incarnation' "
+                "= intent.runtime_incarnation::text) "
                 "RETURNING intent.id",
                 owner_uuid,
                 runtime,
                 held_until,
+                UNSAVED_WORKSPACE_KEY,
             )
         return released is not None
 

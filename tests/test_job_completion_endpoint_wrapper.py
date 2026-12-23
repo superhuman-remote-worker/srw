@@ -2989,6 +2989,16 @@ async def test_hybrid_s36_retry_precedes_replacement_supersede(
     release_kubernetes.assert_awaited_once()
 
 
+def _without_unsaved_callbacks(kwargs):
+    """The release's arguments without its two callbacks: a workspace whose
+    snapshot fails is recorded, and is not deleted between this command's
+    own tries."""
+    kwargs = dict(kwargs)
+    assert callable(kwargs.pop("on_snapshot_captured"))
+    assert callable(kwargs.pop("keep_unsaved"))
+    return kwargs
+
+
 @pytest.mark.asyncio
 async def test_flagged_kubernetes_teardown_captures_and_uses_exact_uids(
     monkeypatch: pytest.MonkeyPatch,
@@ -3021,7 +3031,7 @@ async def test_flagged_kubernetes_teardown_captures_and_uses_exact_uids(
 
     async def release(owner, **kwargs):
         assert owner == WorkspaceOwner.job(JOB_ID)
-        assert kwargs == {
+        assert _without_unsaved_callbacks(kwargs) == {
             "teardown_identity": identity,
             "require_snapshot": True,
             "expected_runtime_incarnation": "pod-uid-a",
@@ -3153,7 +3163,7 @@ async def test_kubernetes_teardown_resume_reuses_intent_after_pod_disappears(
         ssh_host_key_fingerprint=host_key,
     )
     assert all(
-        call.kwargs
+        _without_unsaved_callbacks(call.kwargs)
         == {
             "teardown_identity": expected_identity,
             "require_snapshot": True,

@@ -289,6 +289,23 @@ describe('workspace lifecycle detail', () => {
       .toContain('The workspace is waiting for a safe retry.');
   });
 
+  it('says that the files of a finished job are not saved, the next try and until when they are kept', () => {
+    const at = (time: string) => formatDate(time, 'short', 'en-US').replace(/\s+/g, ' ');
+    const text = renderLifecycle({
+      state: 'unsaved', reason_code: 'snapshot_failed', since: '2026-12-01T10:00:00Z',
+      next_retry_at: '2026-12-02T10:05:00Z', kept_until: '2026-12-08T10:00:00Z',
+    });
+    expect(text).toContain('Files not saved');
+    expect(text).toContain('SRW keeps the workspace and tries again by itself.');
+    expect(text).toContain(`Next retry: ${at('2026-12-02T10:05:00Z')}`);
+    expect(text).toContain(`kept until ${at('2026-12-08T10:00:00Z')} and is deleted then`);
+    TestBed.resetTestingModule();
+    const forGood = renderLifecycle({state: 'unsaved', reason_code: 'workspace_unreachable', kept_until: null});
+    expect(forGood).toContain('The workspace does not answer');
+    expect(forGood).toContain('kept until you delete the job');
+    expect(forGood).not.toContain('Next retry');
+  });
+
   it('shows nothing extra without a since time', () => {
     const text = renderLifecycle({state: 'waking'});
     expect(text).toContain('Starting workspace…');

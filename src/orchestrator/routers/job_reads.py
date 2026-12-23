@@ -199,8 +199,8 @@ async def get_job(
         result["workspace_lifecycle"] = states.get(job_id) or result.get(
             "workspace_lifecycle"
         )
-    else:
-        result["workspace_lifecycle"] = None
+    # A finished job keeps the projection's answer: null, or the workspace that
+    # is kept because its files could not be saved.
     creations = await dependencies.store.container_workspace_creation_views(
         "job", [job_id]
     )

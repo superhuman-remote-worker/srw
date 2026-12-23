@@ -3717,6 +3717,14 @@ workspace:
   # once. Needs orchestrator.containerStartupStageAuthority.enabled, which
   # records these deadlines.
   startRetries: 2
+  # -- How many days a finished Job's workspace is kept when its files could
+  # not be saved to the snapshot store. SRW tries again after 5 and 30
+  # minutes, 2 and 8 hours, then once a day, and deletes the workspace once it
+  # is saved. After this many days it is deleted unsaved. 0 keeps it until the
+  # Job is deleted. A kept workspace goes on using its CPU, memory and disk,
+  # so a store that stays broken fills the cluster. Without a snapshot store
+  # nothing is kept.
+  unsavedKeepDays: 7
   # -- Access mode for the shared workspace PVC. Production uses
   # ReadWriteMany (Longhorn). Single-node clusters with RWO-only storage
   # (k3s local-path) can override to "ReadWriteOnce".

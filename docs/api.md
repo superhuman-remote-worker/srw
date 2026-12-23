@@ -204,6 +204,25 @@ on, a container workspace reports `{"state": …, "since": …, "reason_code": �
 The job keeps its own status in each of these states: a job in
 `pending_review` whose workspace is asleep is still in `pending_review`.
 
+A finished job reports `null` too, with one exception. When a job ends, SRW
+saves the files of its workspace and then deletes the workspace. If the files
+could not be saved, the workspace is kept and `workspace_lifecycle` says so
+until it is saved or deleted:
+
+| Field | Means |
+|---|---|
+| `state` | `unsaved`. |
+| `since` | When saving it failed first. |
+| `reason_code` | Of the last try: `snapshot_failed`, `snapshot_store_unavailable` or `workspace_unreachable`. |
+| `next_retry_at` | When SRW tries to save it again, or `null` when no further try is planned. |
+| `kept_until` | When the workspace is deleted, saved or not ([`workspace.unsavedKeepDays`](../helm/README.md#a-finished-job-whose-files-could-not-be-saved), 7 days by default). `null` keeps it until the job is deleted. |
+
+The job's status does not change. While a failed or cancelled job is in this
+state, `POST /api/jobs/{id}/resume` answers `409` with
+`"code": "workspace_files_not_saved"` and makes the next try due at once, so
+resume it again a few minutes later. `DELETE /api/jobs/{id}` deletes the
+workspace with the job.
+
 `GET /api/jobs/{id}` and the job list also carry `workspace_creation`, the
 start of the job's container workspace. It is `null` when no start is under
 way. A job whose workspace does not start keeps its status (`created`, or

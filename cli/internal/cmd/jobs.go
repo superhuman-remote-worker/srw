@@ -1188,6 +1188,9 @@ func (a *App) describeJob(ctx context.Context, typed string) error {
 	if creation, ok := job["workspace_creation"].(map[string]any); ok {
 		fmt.Fprintf(table, "Workspace:\t%s\n", workspaceStartLine(creation, id))
 	}
+	if workspace, ok := job["workspace_lifecycle"].(map[string]any); ok && workspace["state"] == "unsaved" {
+		fmt.Fprintf(table, "Workspace:\t%s\n", unsavedWorkspaceLine(workspace))
+	}
 	expert, project := text(job, "expert_display_name"), text(job, "project_id")
 	if listed := a.jobListRow(ctx, client, id); listed != nil {
 		if expert == "" {
@@ -1270,6 +1273,22 @@ func workspaceStartLine(creation map[string]any, id string) string {
 		return line + "SRW starts it again by itself"
 	}
 	return line + "start it again with `srw resume job/" + id + "`"
+}
+
+// unsavedWorkspaceLine says that a finished job's files are only in its
+// workspace, and for how long (the server's workspace_lifecycle).
+func unsavedWorkspaceLine(workspace map[string]any) string {
+	reason, _ := workspace["reason_code"].(string)
+	line := "kept, its files could not be saved (" + dash(reason) + ")"
+	if until, _ := workspace["kept_until"].(string); until != "" {
+		line += "; deleted at " + until
+	} else {
+		line += "; deleted with the job"
+	}
+	if next, _ := workspace["next_retry_at"].(string); next != "" {
+		line += "; next try to save them at " + next
+	}
+	return line
 }
 
 // The Cockpit's names for the networks, and for where a job's network came

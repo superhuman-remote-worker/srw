@@ -59,8 +59,9 @@ spec:
         # Container idle release settings are read per call but a change should
         # still replace the orchestrator Pod.
         checksum/container-idle-release: {{ toJson (.Values.orchestrator.containerIdleRelease | default dict) | sha256sum | quote }}
-        # What happens to a Job's workspace that did not start: the same.
-        checksum/job-workspace-settings: {{ dict "startRetries" .Values.workspace.startRetries | toJson | sha256sum | quote }}
+        # What happens to a Job's workspace that did not start, or whose files
+        # could not be saved: the same.
+        checksum/job-workspace-settings: {{ dict "startRetries" .Values.workspace.startRetries "unsavedKeepDays" .Values.workspace.unsavedKeepDays | toJson | sha256sum | quote }}
         # Stateless session/worker admission is also read once at startup.
         # Keep the authority that admits work synchronized with executor
         # topology after any source-controlled pool-mode change.
@@ -1639,6 +1640,12 @@ spec:
                 configMapKeyRef:
                   name: {{ include "srw.configMapName" . }}
                   key: WORKSPACE_START_RETRIES
+                  optional: true
+            - name: WORKSPACE_UNSAVED_KEEP_DAYS
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "srw.configMapName" . }}
+                  key: WORKSPACE_UNSAVED_KEEP_DAYS
                   optional: true
             - name: WORKSPACE_MEMORY_GROW_MAX
               valueFrom:

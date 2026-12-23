@@ -196,6 +196,9 @@ class JobControlDependencies:
         Callable[[CancelledContainerCompletionReplay], Awaitable[bool]] | None
     ) = None
     reclaim_job_workspace_history: Callable[[str], Awaitable[bool]] | None = None
+    #: The teardown for a Delete: the workspace goes with the job, also one
+    #: that is kept because its files could not be saved.
+    archive_and_delete_workspace: Callable[[str], Awaitable[Any]] | None = None
 
 
 class JobControlOperations:
@@ -465,7 +468,10 @@ class JobControlOperations:
                         )
 
             async def retire_workspace_authority() -> None:
-                await d.archive_and_cleanup_workspace(job_id)
+                await (
+                    getattr(d, "archive_and_delete_workspace", None)
+                    or d.archive_and_cleanup_workspace
+                )(job_id)
                 select_vm = getattr(
                     store, "quiesce_cancelled_stateless_vm_parent", None
                 )

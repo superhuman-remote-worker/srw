@@ -752,6 +752,28 @@ pod is gone, so look at the namespace's events, not at the pod:
 quota, or an image that cannot be pulled. The Job can be cancelled while it is
 held.
 
+## A finished Job shows "Files not saved"
+
+**Symptom.** A Job has ended, its panel shows **Files not saved**, and its
+workspace pod is still running. Resume answers that the files could not be
+saved yet.
+
+**Cause.** SRW could not store the last snapshot of the Job's home folder, so
+it keeps the workspace instead of deleting the only copy.
+[The chart guide](../helm/README.md#a-finished-job-whose-files-could-not-be-saved)
+says how often it tries again and for how long. `reason_code` in
+`workspace_lifecycle` names the kind of failure:
+
+| `reason_code` | Means |
+|---|---|
+| `snapshot_store_unavailable` | The snapshot store did not answer, or refused a small test object. |
+| `snapshot_failed` | Reading the files or storing them failed, for example because the home folder is larger than `s3.snapshotMaxSizeGb` or the store is full. `context.snapshot` in `GET /api/jobs/{id}` has the error. |
+| `workspace_unreachable` | The workspace pod does not answer. |
+
+**Fix.** Repair the cause. SRW saves the files at its next try, which can be a
+day away; pressing **Resume** on a failed or cancelled Job makes it try at
+once. To give the files up, delete the Job.
+
 ## The IDE says it opened from the Git repository
 
 **Symptom.** The IDE of a Job that has ended shows **Opened from the Git
@@ -765,9 +787,9 @@ what the Job's Git repository holds:
   workspace from its Git repository.
 - The Job was approved on the default lane while its workspace ran. Approve
   does not take a final snapshot there yet.
-- The snapshot at the Job's end failed, for example because the snapshot
-  store did not answer or the home folder was larger than
-  `s3.snapshotMaxSizeGb`.
+- The snapshot at the Job's end failed until the kept workspace was deleted
+  (see [above](#a-finished-job-shows-files-not-saved)), for example because
+  the home folder was larger than `s3.snapshotMaxSizeGb`.
 - The snapshot is older than `s3.snapshotRetentionDays` (90 by default) and
   was removed.
 - The Job's volume was deleted or lost while the Job waited, and its workspace

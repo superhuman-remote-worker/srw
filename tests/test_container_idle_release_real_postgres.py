@@ -142,7 +142,7 @@ class FakeSnapshots:
         self.write_probes = 0
         self.write_answer = True
 
-    async def store_accepts_writes(self):
+    async def store_accepts_writes(self, *, must_delete=True):
         self.write_probes += 1
         return self.write_answer
 

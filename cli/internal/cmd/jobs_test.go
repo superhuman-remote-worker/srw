@@ -1132,6 +1132,40 @@ func TestDescribeJobSaysWhyItsWorkspaceDoesNotStart(t *testing.T) {
 	}
 }
 
+// A finished job keeps its workspace when its files could not be saved.
+func TestDescribeJobSaysThatItsFilesAreNotSaved(t *testing.T) {
+	for _, test := range []struct {
+		workspace any
+		line      string
+	}{
+		{nil, ""},
+		{map[string]any{"state": "suspended"}, ""},
+		{map[string]any{"state": "unsaved", "reason_code": "snapshot_failed", "kept_until": "2026-12-30T10:00:00+00:00", "next_retry_at": "2026-12-23T10:05:00+00:00"},
+			"kept, its files could not be saved (snapshot_failed); deleted at 2026-12-30T10:00:00+00:00; next try to save them at 2026-12-23T10:05:00+00:00"},
+		{map[string]any{"state": "unsaved", "reason_code": "workspace_unreachable", "kept_until": nil, "next_retry_at": nil},
+			"kept, its files could not be saved (workspace_unreachable); deleted with the job"},
+	} {
+		h := newHarness(t)
+		h.login()
+		h.record("GET /api/jobs/"+jobID, 200, map[string]any{"id": jobID, "workspace_lifecycle": test.workspace})
+		h.record("GET "+jobRoute("/progress"), 200, map[string]any{"status": "failed", "state": "failed"})
+		h.record("GET "+jobRoute("/todos"), 404, map[string]any{"detail": "none"})
+		h.record("GET "+jobRoute("/frozen"), 404, map[string]any{"detail": "none"})
+		h.record("GET "+jobRoute("/completion-report"), 404, map[string]any{"detail": "none"})
+		out, errOut, code := h.run("", "describe", "job", jobID)
+		if code != 0 {
+			t.Fatal(errOut)
+		}
+		if test.line == "" {
+			if strings.Contains(out, "Workspace:") {
+				t.Errorf("a workspace line without unsaved files:\n%s", out)
+			}
+			continue
+		}
+		want(t, out, "Workspace:", test.line)
+	}
+}
+
 func step(number int, kind string, done bool, extra map[string]any) map[string]any {
 	entry := map[string]any{"step_number": number, "step_type": kind, "timestamp": "2026-11-17T09:00:0" + string(rune('0'+number)) + "Z", "started_at": "x"}
 	if done {

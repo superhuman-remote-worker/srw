@@ -2724,12 +2724,15 @@ export interface WorkspaceUpgradeView {
 
 /** Workspace compute state beside the human wait or Job/session status. */
 export interface WorkspaceLifecycleView {
-  state: 'warm' | 'releasing' | 'release_held' | 'suspended' | 'waking' | 'wake_held' | 'ready' | 'unsupported';
+  /** `unsaved`: the job is finished, but its files could not be saved, so its workspace is kept. */
+  state: 'warm' | 'releasing' | 'release_held' | 'suspended' | 'waking' | 'wake_held' | 'ready' | 'unsupported' | 'unsaved';
   /** When the state began; null when it is not known. */
   since?: string | null;
   idle_expires_at?: string | null;
   reason_code?: string | null;
   next_retry_at?: string | null;
+  /** Only with `unsaved`: when the workspace is deleted. Null keeps it until the job is deleted. */
+  kept_until?: string | null;
 }
 
 /**

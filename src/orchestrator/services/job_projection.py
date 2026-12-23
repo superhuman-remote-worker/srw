@@ -22,6 +22,8 @@ from orchestrator.services.container_idle_release_store import (
     IDLE_RELEASE_KEY,
     LAST_IDLE_RELEASE_KEY,
 )
+from orchestrator.database.unsaved_workspace import UNSAVED_WORKSPACE_KEY
+from orchestrator.database.workspace_start_retry import WORKSPACE_START_RETRY_KEY
 from orchestrator.services.container_lifecycle_view import (
     container_job_lifecycle_view,
 )
@@ -328,6 +330,10 @@ def redact_job_config_override(
             RESTORE_KEY,
             "ide_session",
             IDE_RESTORE_KEY,
+            # Shown as workspace_creation and workspace_lifecycle; both name
+            # internal identities.
+            WORKSPACE_START_RETRY_KEY,
+            UNSAVED_WORKSPACE_KEY,
         ):
             public_context.pop(key, None)
         if "snapshot" in public_context:

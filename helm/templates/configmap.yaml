@@ -892,6 +892,8 @@ data:
   WORKSPACE_IMAGE_PULL_TIMEOUT_SECONDS: {{ .Values.workspace.imagePullTimeoutSeconds | int | quote }}
   # New starts of a Job's workspace that ran out of time; 0 waits for a person.
   WORKSPACE_START_RETRIES: {{ .Values.workspace.startRetries | int | quote }}
+  # Days a finished Job's unsaved workspace is kept; 0 until the Job is deleted.
+  WORKSPACE_UNSAVED_KEEP_DAYS: {{ .Values.workspace.unsavedKeepDays | int | quote }}
   # A memory-killed Job's next Resume doubles its memory limit once, up to this.
   # Empty switches it off.
   WORKSPACE_MEMORY_GROW_MAX: {{ .Values.workspace.memoryGrowth.max | default "" | quote }}

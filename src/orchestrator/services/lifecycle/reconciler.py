@@ -281,6 +281,15 @@ class InstanceLifecycleReconciler:
                 except Exception:
                     logger.exception("Start retry failed for kind=%s", kind)
 
+            # Finished jobs whose files could not be saved keep their
+            # workspace; try the ones that are due again, in the background.
+            retry_unsaved = getattr(manager, "retry_unsaved_workspaces", None)
+            if retry_unsaved is not None:
+                try:
+                    await retry_unsaved()
+                except Exception:
+                    logger.exception("Unsaved workspace retry failed for kind=%s", kind)
+
             # Once-per-tick orphan sweep — optional manager capability for
             # detached resources that never surface as a live Instance (e.g. a
             # workspace PVC whose pod is already gone). Managers without the

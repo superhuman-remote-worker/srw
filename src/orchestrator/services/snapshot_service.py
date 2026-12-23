@@ -1454,7 +1454,7 @@ class SnapshotService:
             logger.error(f"S3 delete_blob failed for {key}: {e}")
             return False
 
-    async def store_accepts_writes(self) -> bool:
+    async def store_accepts_writes(self, *, must_delete: bool = True) -> bool:
         """Whether the store accepts a write: one small object is put at
         :data:`STORE_WRITE_PROBE_KEY` and deleted again, both on the
         store-check client (:meth:`_check_client`), which gives up after
@@ -1463,6 +1463,8 @@ class SnapshotService:
         False when the store is not available, and on any error of either
         call (a store that answers reads but refuses writes, one that cannot
         be reached or does not answer in time); a cancellation is raised.
+        With ``must_delete=False`` a refused delete does not count: a job's
+        last snapshot can be stored by a key that may not delete.
         Logs nothing: the caller says what it means.
         """
         if not self._available:
@@ -1475,13 +1477,18 @@ class SnapshotService:
                 Key=STORE_WRITE_PROBE_KEY,
                 Body=b"srw",
             )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return False
+        try:
             await _joined_blocking_call(
                 client.delete_object, Bucket=self._bucket, Key=STORE_WRITE_PROBE_KEY
             )
         except asyncio.CancelledError:
             raise
         except Exception:
-            return False
+            return not must_delete
         return True
 
     async def capture_vm_snapshot(

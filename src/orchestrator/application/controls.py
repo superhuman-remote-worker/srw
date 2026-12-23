@@ -536,6 +536,10 @@ def job_mutation_operations(
                     job_id,
                 )
             ),
+            archive_and_delete_workspace=functools.partial(
+                thread_retirement_operations(resources).archive_and_cleanup_workspace,
+                discard_unsaved_files=True,
+            ),
         )
     )
 

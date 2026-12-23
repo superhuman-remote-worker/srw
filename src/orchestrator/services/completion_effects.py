@@ -20,6 +20,7 @@ from orchestrator.services.vm_workspace_recovery_store import (
     complete_vm_cleanup_permit,
     prepare_vm_cleanup_resource,
 )
+from orchestrator.services.unsaved_workspace import KeepUnsavedWorkspace
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 from orchestrator.services.workspace_suspension import (
     WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY,
@@ -474,11 +475,18 @@ async def run_completion_workspace_teardown(
                     "capture_snapshot": False,
                 }
             else:
+                # This command repeats its own teardown; between its tries the
+                # clean-up must not delete the unsaved workspace.
+                files = KeepUnsavedWorkspace(
+                    postgres_db, job_id, pod_uid, tried_again=False
+                )
                 snapshot_kwargs = {
                     "require_snapshot": True,
                     "strict_terminal_snapshot": True,
                     "terminal_snapshot_generation": snapshot_generation,
                     "terminal_snapshot_created_at": snapshot_created_at,
+                    "on_snapshot_captured": files.saved,
+                    "keep_unsaved": files.keep,
                 }
             released = await container_provisioner.release_workspace(
                 WorkspaceOwner.job(job_id),

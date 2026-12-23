@@ -28,6 +28,10 @@ from orchestrator.schemas.job_controls import (
     SudoRuleCreateRequest,
     WorkspaceRecoveryRetryRequest,
 )
+from orchestrator.database.unsaved_workspace import (
+    UnsavedWorkspaces,
+    unsaved_workspace_record,
+)
 from orchestrator.database.workspace_start_retry import (
     RETIRABLE_STARTUP_ATTENTION_REASONS,
 )
@@ -1457,6 +1461,25 @@ class JobControlOperations:
                 raise HTTPException(
                     status_code=400,
                     detail=f"Job cannot be resumed (status: {job['status']}).",
+                )
+            if unsaved_workspace_record(resume_context) is not None:
+                # A new workspace would start without the files that are only
+                # in the kept one, so save them first: this Resume makes the
+                # next try due now.
+                await UnsavedWorkspaces(self.dependencies.store).try_now(job_id)
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "workspace_files_not_saved",
+                        "message": (
+                            "The files of this job's workspace could not be saved "
+                            "yet, so its workspace is kept and the job cannot "
+                            "start a new one. SRW tries to save them again now: "
+                            "resume the job in a few minutes. If it stays like "
+                            "this, an administrator has to check the snapshot "
+                            "store."
+                        ),
+                    },
                 )
 
             # Honest [FEEDBACK_RESUME] banner cause for this explicit resume

@@ -55,6 +55,7 @@ from orchestrator.services.workspace_lifecycle import (
     SessionWorkspaceObservationYielded,
     WorkspaceOwner,
 )
+from orchestrator.services.unsaved_workspace import start_unsaved_workspace_retries
 from orchestrator.services.workspace_start_retry import retry_timed_out_job_starts
 from orchestrator.services.workspace_suspension import (
     WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY,
@@ -552,6 +553,16 @@ class WorkspaceInstanceManager:
             provisioner=self._provisioner,
             completion_commands_enabled=self._completion_commands_enabled,
         )
+
+    async def retry_unsaved_workspaces(self) -> None:
+        """Try again to save the finished jobs' workspaces that were kept.
+
+        Called once per tick; starts a background pass and does not wait for
+        it. See :mod:`orchestrator.services.unsaved_workspace`.
+        """
+
+        if self._db is not None and self._provisioner_ready():
+            start_unsaved_workspace_retries(self._provisioner, self._db)
 
     def _idle_release_owns(self, inst: Instance) -> bool:
         """Whether the container idle release, not the reaper, decides this Pod.

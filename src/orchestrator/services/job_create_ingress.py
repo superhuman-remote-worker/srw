@@ -80,6 +80,8 @@ _SERVER_OWNED_RAW_CREATE_CONTEXT_KEYS = (
         LAST_OPERATOR_PAUSE_HOLD_CONTEXT_KEY,
         # The count of automatic new starts; only the retry itself writes it.
         "_workspace_start_retry",
+        # A finished job's workspace that is kept; only its teardown writes it.
+        "_unsaved_workspace",
         # Only a person's approval of the stop it names writes it.
         PHASE_APPROVAL_KEY,
         # The main cloud's checkout and outbox are decided by admission from
@@ -176,6 +178,7 @@ PUBLIC_JOB_CONTEXT_RESERVED_KEYS = {
     OPERATOR_PAUSE_HOLD_CONTEXT_KEY,
     LAST_OPERATOR_PAUSE_HOLD_CONTEXT_KEY,
     "_workspace_start_retry",
+    "_unsaved_workspace",
     PHASE_APPROVAL_KEY,
 }
 

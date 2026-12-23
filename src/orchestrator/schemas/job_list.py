@@ -42,10 +42,22 @@ class WorkspaceLifecycleView(BaseModel):
     """Safe workspace compute state (a VM's, or a job container's), separate
     from the human wait or Job status."""
 
-    state: str
+    state: str = Field(
+        description=(
+            "What the workspace is doing. unsaved: the job is finished, but "
+            "its files could not be saved, so its workspace is kept."
+        )
+    )
     idle_expires_at: datetime | None = None
     reason_code: str | None = None
     next_retry_at: datetime | None = None
+    kept_until: datetime | None = Field(
+        default=None,
+        description=(
+            "Only with state unsaved: when the workspace is deleted, saved or "
+            "not. Null keeps it until the job is deleted."
+        ),
+    )
     since: datetime | None = Field(
         default=None,
         description="When a container workspace entered this state, if known.",

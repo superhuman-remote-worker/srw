@@ -219,3 +219,13 @@ async def test_a_store_that_never_answers_fails_the_write_probe_in_seconds(
     # never sent.
     assert len(accepted) == 2
     assert data.calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_store_whose_key_may_not_delete_still_takes_a_jobs_last_snapshot():
+    client = RecordingS3(delete_error=RuntimeError("access denied"))
+
+    assert await store_with(client).store_accepts_writes(must_delete=False) is True
+
+    refused = RecordingS3(put_error=RuntimeError("access denied"))
+    assert await store_with(refused).store_accepts_writes(must_delete=False) is False

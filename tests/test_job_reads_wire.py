@@ -435,6 +435,41 @@ async def test_detail_passes_the_exit_code_of_an_exited_job_container(reads_wire
 
 
 @pytest.mark.asyncio
+async def test_detail_of_a_finished_job_says_that_its_files_are_not_saved(reads_wire):
+    assert (await get(reads_wire, DETAIL)).json()["workspace_lifecycle"] is None
+    reads_wire.state.job["context"] = {
+        "workspace_container": {
+            "status": "retiring_process_zero",
+            "provisioner": "k8s",
+            "_runtime_incarnation": POD_UID,
+        },
+        "_unsaved_workspace": {
+            "runtime_incarnation": POD_UID,
+            "since": "2026-12-23T10:00:00+00:00",
+            "reason_code": "snapshot_failed",
+            "attempts": 1,
+            "next_try_at": "2026-12-23T10:05:00+00:00",
+            "kept_until": "2026-12-30T10:00:00+00:00",
+        },
+        "_workspace_start_retry": {"count": 1, "reservation_id": POD_UID},
+    }
+
+    response = await get(reads_wire, DETAIL)
+
+    assert response.status_code == 200
+    assert response.json()["workspace_lifecycle"] == {
+        "state": "unsaved",
+        "since": "2026-12-23T10:00:00+00:00",
+        "reason_code": "snapshot_failed",
+        "idle_expires_at": None,
+        "next_retry_at": "2026-12-23T10:05:00+00:00",
+        "kept_until": "2026-12-30T10:00:00+00:00",
+    }
+    # The Pod's identity stays private.
+    assert POD_UID not in response.text
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("status", ["processing", "completed"])
 async def test_detail_says_when_the_workspace_passed_its_network_check(
     reads_wire, status

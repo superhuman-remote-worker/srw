@@ -1317,6 +1317,9 @@ Job on the default lane whose workspace still runs does not take one yet: its
 Pod is removed a few minutes later without a final snapshot. A Job that was
 asleep when it was approved keeps the snapshot of its release.
 
+When that snapshot cannot be taken, SRW keeps the workspace: see
+[below](#a-finished-job-whose-files-could-not-be-saved).
+
 **When a workspace comes from Git instead.** Resume of a Job that failed or
 was cancelled does not use that snapshot: the Job gets a new workspace from
 its Git repository. The IDE of an ended Job opens from the Git repository
@@ -1392,6 +1395,30 @@ are asleep still come back.
 [A Job shows "Workspace start needs attention"](../docs/troubleshooting.md#a-job-shows-workspace-start-needs-attention)
 and
 [The IDE says it opened from the Git repository](../docs/troubleshooting.md#the-ide-says-it-opened-from-the-git-repository).
+
+### A finished Job whose files could not be saved
+
+When a Job completes, fails or is cancelled, SRW saves its home folder to the
+snapshot store and deletes its workspace. If the snapshot fails twice, or the
+store does not take a small test object, or the workspace does not answer, the
+workspace is **kept**, with idle release on or off. The Job's status does not
+change and its end does not wait.
+
+SRW tries again after 5 and 30 minutes, 2 and 8 hours, and then once a day,
+one workspace at a time. Once the files are saved the workspace is deleted.
+After `workspace.unsavedKeepDays` (default `7`) it is deleted unsaved; with `0`
+it is kept until the Job is deleted. Deleting the Job always deletes it.
+
+The Job's panel shows **Files not saved**, the reason, the next try and until
+when the workspace is kept; the API has it in `workspace_lifecycle` (see
+[API](../docs/api.md#follow-and-control-a-job)). Resume of such a Job is
+refused, because a new workspace would replace the kept one, and makes the
+next try due at once.
+
+A kept workspace goes on using its CPU, memory and disk, and its hours go on
+being recorded. With a snapshot store that stays broken, every Job that ends
+adds one, so repair the store first when the cluster fills up. Without a
+snapshot store nothing is saved and nothing is kept.
 
 ---
 

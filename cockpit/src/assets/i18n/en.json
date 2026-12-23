@@ -1158,7 +1158,8 @@
         "waking": "Starting workspace…",
         "wake_held": "Workspace start needs attention",
         "ready": "Workspace ready",
-        "unsupported": "Workspace access unavailable"
+        "unsupported": "Workspace access unavailable",
+        "unsaved": "Files not saved"
       },
       "reason": {
         "identity": "Workspace identity could not be verified.",
@@ -1171,10 +1172,14 @@
         "clusterRefused": "The cluster did not accept the workspace; SRW tries again by itself.",
         "releaseFailed": "Saving the workspace failed several times. An administrator may have to look at it; messages you send wait until it works.",
         "storeUnreachable": "The workspace could not be saved because the snapshot store cannot be reached. Please contact your administrator. Messages you send wait until the store is back.",
-        "startTimedOut": "The workspace did not start in time; SRW tries again by itself."
+        "startTimedOut": "The workspace did not start in time; SRW tries again by itself.",
+        "snapshotFailed": "The files of the workspace could not be saved. SRW keeps the workspace and tries again by itself.",
+        "workspaceUnreachable": "The workspace does not answer, so its files could not be saved."
       },
       "idleAt": "May pause at",
       "nextRetry": "Next retry",
+      "keptUntil": "The workspace is kept until {{time}} and is deleted then.",
+      "keptForGood": "The workspace is kept until you delete the job.",
       "since": "since {{time}}",
       "wakingTab": "Starting your workspace…",
       "popupBlocked": "Allow popups for this site, then open the IDE again.",

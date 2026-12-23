@@ -611,7 +611,10 @@ export function failureReason(
             <span>{{ lifecycleReasonKey(lifecycle.reason_code) | transloco }}</span>
           }
           @if (lifecycle.next_retry_at) {
-            <span>{{ 'jobs.lifecycle.nextRetry' | transloco }}: {{ lifecycle.next_retry_at | date:'mediumTime' }}</span>
+            <span>{{ 'jobs.lifecycle.nextRetry' | transloco }}: {{ lifecycle.next_retry_at | date:(lifecycle.state === 'unsaved' ? 'short' : 'mediumTime') }}</span>
+          }
+          @if (lifecycle.state === 'unsaved') {
+            <span>{{ (lifecycle.kept_until ? 'jobs.lifecycle.keptUntil' : 'jobs.lifecycle.keptForGood') | transloco: {time: (lifecycle.kept_until | date:'short')} }}</span>
           }
         </section>
       }
