@@ -401,6 +401,28 @@ async def test_a_second_feedback_during_the_wake_joins_the_first(
 
 
 @pytest.mark.asyncio
+async def test_a_resume_after_feedback_approves_nothing_when_the_vm_is_already_up(
+    db, monkeypatch, tmp_path
+):
+    """Opening the workspace woke the VM, and the wake is not finished yet."""
+    job = await _sleeping_vm_job(db, monkeypatch)
+    assert await job.store.request_wake(
+        str(job.id),
+        execution_requested=False,
+        access_kind="ide",
+        access_claimant="reviewer",
+    )
+    await _vm_up(job)
+
+    await _resume(db, tmp_path, job.id, CHANGE)
+    await _resume(db, tmp_path, job.id)
+
+    context = await _queued_after_the_wake(job)
+    assert context["queued_feedback"] == CHANGE
+    assert PHASE_APPROVAL_KEY not in context
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("left_over", [None, "Shorten Y."])
 async def test_an_older_delivery_does_not_count_for_feedback_during_the_wake(
     db, monkeypatch, tmp_path, left_over

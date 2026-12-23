@@ -2302,13 +2302,15 @@ class VMIdleLifecycleStore:
                 execution_requested=execution_requested,
             )
             feedback = (context_merge or {}).get("queued_feedback")
+            queued = context.get("queued_feedback")
+            # Without feedback the merge is an approval, and an earlier Resume
+            # or its feedback decides what the job does.
             if context_merge and (
-                feedback or not operation["wake_execution_requested"]
+                feedback or not (operation["wake_execution_requested"] or queued)
             ):
                 # On the stateless lane too: without an id the same text at a
                 # later stop counts as delivered already.
                 merge = stamp_pinned_resume_input_ids(context_merge)
-                queued = context.get("queued_feedback")
                 if feedback and isinstance(queued, str) and queued:
                     # Not delivered before the VM is up: joined, never replaced,
                     # and once only when the same text comes again.
