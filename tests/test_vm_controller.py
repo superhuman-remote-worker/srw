@@ -5041,7 +5041,7 @@ class TestLifecycleIdentityGeneration:
         )
 
     @pytest.mark.asyncio
-    async def test_status_names_the_launcher_node(self, controller):
+    async def test_status_names_the_launcher_node(self, controller, caplog):
         job_id = SAMPLE_JOB_CONFIG["job_id"]
         controller.k8s_client.get_namespaced_custom_object.return_value = {
             "metadata": {"name": f"agent-vm-{job_id}", "uid": "admitted-vm-uid-001"},
@@ -5049,6 +5049,7 @@ class TestLifecycleIdentityGeneration:
             "status": {"printableStatus": "Running", "activePods": {"pod-uid": "x"}},
         }
         controller.core_api.read_node.return_value = self._node()
+        caplog.set_level("WARNING")
 
         async def status(*nodes, **kwargs):
             controller.core_api.list_namespaced_pod.return_value = self._launchers(
@@ -5070,13 +5071,82 @@ class TestLifecycleIdentityGeneration:
             assert "launcher_node" not in await status(*nodes, exact_absence=True)
         controller.core_api.read_node.return_value = self._node(uid=None)
         assert "launcher_node" not in await status("node-a", exact_absence=True)
-        controller.core_api.read_node.side_effect = _FakeApiException(404)
+        assert caplog.text == ""
+        controller.core_api.read_node.side_effect = _FakeApiException(403)
         assert "launcher_node" not in await status("node-a", exact_absence=True)
+        assert f"agent-vm-{job_id}" in caplog.text
 
         # The ordinary status poll does not pay for it.
         controller.core_api.read_node.reset_mock(side_effect=True)
         assert "launcher_node" not in await status("node-a")
         controller.core_api.read_node.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("spec", "outlives"),
+        [
+            ({}, True),
+            ({"dataVolumeTemplates": []}, True),
+            ({"dataVolumeTemplates": [{"metadata": {"name": "disk"}}]}, False),
+            (None, False),
+        ],
+        ids=["standalone", "empty", "owned", "unreadable"],
+    )
+    async def test_status_says_whether_the_disk_outlives_the_vm(
+        self, controller, spec, outlives
+    ):
+        job_id = SAMPLE_JOB_CONFIG["job_id"]
+        vm = {
+            "metadata": {"name": f"agent-vm-{job_id}", "uid": "admitted-vm-uid-001"},
+            "status": {"printableStatus": "Running", "created": True},
+        }
+        controller.k8s_client.get_namespaced_custom_object.return_value = (
+            vm if spec is None else {**vm, "spec": spec}
+        )
+        controller.core_api.list_namespaced_pod.return_value = self._launchers()
+
+        status = await controller._do_status(
+            job_id, PROVISION_GENERATION, exact_absence=True
+        )
+
+        assert status["rootdisk_outlives_vm"] is outlives
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("vm_status", "ran_before"),
+        [
+            ({}, False),
+            ({"created": False}, False),
+            # KubeVirt keeps this from the first start on. ``created`` only says
+            # whether a machine exists now.
+            ({"created": False, "runStrategy": "RerunOnFailure"}, True),
+        ],
+        ids=["no_status", "new", "ran"],
+    )
+    async def test_status_tells_a_vm_that_ran_from_a_new_one(
+        self, controller, vm_status, ran_before
+    ):
+        job_id = SAMPLE_JOB_CONFIG["job_id"]
+        vm = {
+            "metadata": {"name": f"agent-vm-{job_id}", "uid": "admitted-vm-uid-001"},
+            "spec": {"runStrategy": "RerunOnFailure"},
+            "status": vm_status,
+        }
+
+        def read(**kwargs):
+            if kwargs["plural"] == "virtualmachines":
+                return vm
+            raise _FakeApiException(404)
+
+        controller.k8s_client.get_namespaced_custom_object.side_effect = read
+        controller.core_api.list_namespaced_pod.return_value = self._launchers()
+
+        status = await controller._do_status(
+            job_id, PROVISION_GENERATION, exact_absence=True
+        )
+
+        assert status["credential_runtime_started"] is False
+        assert status["ran_before"] is ran_before
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

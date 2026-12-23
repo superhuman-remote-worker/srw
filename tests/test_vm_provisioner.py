@@ -1825,6 +1825,15 @@ class TestReleaseReportsSnapshotOutcome:
     snapshot it did not, or the logs actively mislead whoever investigates the
     missing workspace state."""
 
+    @pytest.fixture(autouse=True)
+    def _guest_stops(self):
+        """These VMs were ready, so their guest is asked to stop first."""
+        with patch(
+            "orchestrator.services.vm_provisioner.retire_managed_repository_processes",
+            new=AsyncMock(return_value=True),
+        ):
+            yield
+
     @pytest.mark.asyncio
     async def test_thread_release_does_not_claim_capture_when_skipped(
         self, provisioner_with_nats, mock_nats_bridge, caplog
@@ -2343,6 +2352,11 @@ class TestCapturedVmTeardown:
         provisioner_with_db._probe_vm_teardown_identity = AsyncMock(
             side_effect=[present, present]
         )
+        if not credential_runtime_started:
+            # A VM that never had a machine never had an address either.
+            mock_db.get_job.return_value = {
+                "context": {"vm": _ready_vm_context(ssh_host=None)}
+            }
         mock_db.managed_repository_workspace_process_zero_is_current.return_value = (
             False
         )
@@ -2968,6 +2982,14 @@ async def test_the_launcher_node_travels_signed_and_comes_back_as_seconds(
         assert "launcher_node" not in get.sent
         assert present.identity.launcher_node == node
         assert present.shutdown_grace_s == 240
+        # Unless the controller says so, the disk may go with the VM.
+        assert present.rootdisk_outlives_vm is False
+        for said, outlives in ((True, True), (False, False), ("true", False)):
+            answer["rootdisk_outlives_vm"] = said
+            assert (await probe()).rootdisk_outlives_vm is outlives
+        assert present.ran_before is False
+        answer["ran_before"] = True
+        assert (await probe()).ran_before is True
         for broken in (None, "node-a", {"name": "node-a"}, {"name": "", "uid": "u"}):
             answer["launcher_node"] = broken
             assert (await probe()).identity.launcher_node is None

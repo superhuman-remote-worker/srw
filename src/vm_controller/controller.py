@@ -3425,9 +3425,10 @@ class VMController:
     ) -> dict:
         """Query KubeVirt for a VM's current status.
 
-        ``exact_absence`` also names the node of a VM that is there. A caller
-        that deletes the VM sends that ``launcher_node`` back later, to learn
-        for how long the node has been in contact since.
+        ``exact_absence`` also names the node of a VM that is there, and says
+        whether its disk outlives it. A caller that deletes the VM sends that
+        ``launcher_node`` back later, to learn for how long the node has been in
+        contact since.
         """
         from kubernetes.client.exceptions import ApiException
 
@@ -3636,10 +3637,10 @@ class VMController:
                     active_pod_uid = getattr(items[0].metadata, "uid", None)
             result["pod_ip"] = pod_ip
             result["active_pod_uid"] = active_pod_uid
-        # Authenticated teardown callers may skip guest SSH only when this VM
-        # generation has never created a VMI and none exists now.  KubeVirt's
-        # durable `status.created` bit prevents a stopped/restarting guest from
-        # being misclassified as never credential-capable.
+        # Whether a guest can hold credentials now. This says nothing about the
+        # past: KubeVirt sets `status.created` to "a VMI exists" at every sync,
+        # so a VM that lost its machine looks like one that never had any.
+        # `ran_before` below tells them apart.
         result["credential_runtime_started"] = bool(
             status.get("created") is True or vmi_observed
         )
@@ -3651,6 +3652,15 @@ class VMController:
                 wait=False,
             )
             result["rootdisk_identity_known"] = rootdisk_known
+            # KubeVirt leaves this empty until the first VMI and keeps it from
+            # then on (1.8.4, watch/vm/vm.go, updateStatus).
+            result["ran_before"] = bool(status.get("runStrategy"))
+            # A disk from the VM's own template is deleted with the VM, also by
+            # a delete that asks to keep it.
+            spec = vm.get("spec")
+            result["rootdisk_outlives_vm"] = isinstance(spec, Mapping) and not spec.get(
+                "dataVolumeTemplates"
+            )
             node = await self._launcher_node(vm_name)
             if node is not None:
                 result["launcher_node"] = node
@@ -3777,7 +3787,8 @@ class VMController:
             if name is None:
                 return None
             node = await asyncio.to_thread(self.core_api.read_node, name=name)
-        except Exception:
+        except Exception as exc:
+            log.warning("The node of %s could not be read: %s", vm_name, exc)
             return None
         uid = _safe_uid(_metadata_value(node, "uid"))
         return {"name": name, "uid": uid} if uid is not None else None
@@ -3786,8 +3797,11 @@ class VMController:
         """Seconds that exactly this node has been Ready without a break.
 
         0 when it is not Ready, is another machine of the same name, is gone or
-        cannot be read.
+        cannot be read. The start is written with the node's own clock, so a node
+        whose clock is late seems Ready for longer than it is.
         """
+        from kubernetes.client.exceptions import ApiException
+
         if self.core_api is None or not isinstance(launcher_node, Mapping):
             return 0
         name = _safe_uid(launcher_node.get("name"))
@@ -3810,8 +3824,11 @@ class VMController:
                 if isinstance(since, str):
                     since = datetime.fromisoformat(since.replace("Z", "+00:00"))
                 return max(0, int((datetime.now(timezone.utc) - since).total_seconds()))
-        except Exception:
-            log.debug("Node %s could not be read", name, exc_info=True)
+        except ApiException as exc:
+            if exc.status != 404:
+                log.warning("Node %s could not be read: %s", name, exc)
+        except Exception as exc:
+            log.warning("Node %s could not be read: %s", name, exc)
         return 0
 
     async def _provisioning_status_evidence(

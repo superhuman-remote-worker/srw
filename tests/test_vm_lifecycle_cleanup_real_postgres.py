@@ -8,6 +8,7 @@ stop over SSH, the TCP probe and the upload of the save are faked.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import time
@@ -73,7 +74,9 @@ class ControllerFake(VMProvisioner):
     ``terminating`` counts the probes after an accepted delete that still see
     the machine: the controller answers 200 when Kubernetes accepted the
     delete, not when the machine is gone. ``ready_for_s`` is how long ``node``
-    has been in contact with the cluster.
+    says it has been in contact with the cluster. ``vmi_present=False``: the VM
+    object is there without its machine. ``owns_disk``: the disk goes with the
+    VM. ``accepts=False``: the delete is refused.
     """
 
     def __init__(self, identity: dict, *, terminating: int = 0):
@@ -86,6 +89,10 @@ class ControllerFake(VMProvisioner):
         self.before_delete = None
         self.node: dict | None = {"name": "node-a", "uid": str(uuid4())}
         self.ready_for_s = 86400
+        self.vmi_present = True
+        self.ran_before = True
+        self.owns_disk = False
+        self.accepts = True
 
     async def list_vms(self, **_kwargs):
         return None
@@ -109,12 +116,14 @@ class ControllerFake(VMProvisioner):
                     generation,
                     self.identity["vm_uid"],
                     disk,
-                    ssh_host="10.42.0.91",
-                    ssh_port=22,
-                    credential_runtime_started=True,
-                    launcher_node=self.node,
+                    ssh_host="10.42.0.91" if self.vmi_present else None,
+                    ssh_port=22 if self.vmi_present else None,
+                    credential_runtime_started=self.vmi_present,
+                    launcher_node=self.node if self.vmi_present else None,
                 ),
                 rootdisk_identity_known=True,
+                rootdisk_outlives_vm=not self.owns_disk,
+                ran_before=self.ran_before,
             )
         return _VMTeardownProbe(
             "absent",
@@ -141,9 +150,11 @@ class ControllerFake(VMProvisioner):
     ):
         if self.before_delete is not None:
             await self.before_delete()
+        if not self.accepts:
+            return False
         self.deletes.append({"purge_disk": purge_disk})
         self.vm_present = False
-        if purge_disk:
+        if purge_disk or self.owns_disk:
             self.disk_present = False
         if record_deleted_status:
             await self._set_context_if_generation(
@@ -1007,7 +1018,9 @@ def _warnings(caplog, text):
 
 @pytest.mark.asyncio
 @COMMANDS
-async def test_an_unreachable_vm_is_freed_and_its_disk_kept(db, monkeypatch, commands):
+async def test_an_unreachable_vm_is_freed_and_its_disk_kept(
+    db, monkeypatch, caplog, commands
+):
     from orchestrator.services.vm_creation_preflight import VMCreationPreflightStore
     from tests.test_vm_creation_preflight_real_postgres import candidate
 
@@ -1023,6 +1036,7 @@ async def test_an_unreachable_vm_is_freed_and_its_disk_kept(db, monkeypatch, com
 
     await reconciler.tick()
 
+    assert "deleted nothing" not in caplog.text
     assert controller.deletes == [{"purge_disk": False}]
     # Written before the delete was sent, or a crash would forget the node.
     assert before == [
@@ -1119,6 +1133,8 @@ async def test_a_vm_on_a_lost_node_is_never_called_stopped(
     assert await _admissions(db, owner) == [("lifecycle_vm_delete", None)]
     assert len(_warnings(caplog, "node-a")) == 1
     assert str(owner) in _warnings(caplog, "node-a")[0]
+    # A machine with another UID never comes back as this one.
+    assert "until" not in _warnings(caplog, "node-a")[0]
     assert controller.disk_present
     assert "rootdisk" not in await _vm(db, owner)
 
@@ -1168,17 +1184,179 @@ async def test_the_wait_starts_again_when_the_machine_is_seen_again(db, monkeypa
 
 
 @pytest.mark.asyncio
-async def test_no_delete_is_sent_when_the_node_is_unknown(db, monkeypatch):
+@pytest.mark.parametrize("seen_away", [True, False])
+async def test_a_late_node_clock_does_not_shorten_the_wait(db, monkeypatch, seen_away):
+    """The node is back since a second. By its own clock that was an hour ago."""
+    owner, _route, identity, controller, manager, reconciler = await _unreachable(
+        db, monkeypatch, terminating=0 if seen_away else 100
+    )
+    await reconciler.tick()
+    if seen_away:
+        controller.ready_for_s = 0
+        await _time_passes(db, owner, 3600)
+        assert await manager.settle_open_deletes() == 0
+        assert (await _marker(db, owner))["gone_at"] is None
+    else:
+        # Nobody looked while the node was away and the Pod was forced off it.
+        controller.terminating = 0
+        await _time_passes(db, owner, 3600)
+
+    controller.ready_for_s = 3600
+    for _ in range(2):
+        assert await manager.settle_open_deletes() == 0
+    assert not await _receipt(db, owner, identity)
+
+    await _time_passes(db, owner, STOP_WITHOUT_GUEST_SETTLE_S)
+    assert await manager.settle_open_deletes() == 1
+    assert await _receipt(db, owner, identity)
+
+
+@pytest.mark.asyncio
+async def test_no_delete_is_sent_when_the_node_is_unknown(db, monkeypatch, caplog):
     owner, _route, _identity, controller, manager, reconciler = await _unreachable(
         db, monkeypatch
     )
     controller.node = None
 
-    await reconciler.tick()
-    assert await manager.settle_open_deletes() == 0
+    with caplog.at_level(logging.WARNING):
+        for _ in range(3):
+            await reconciler.tick()
+            assert await manager.settle_open_deletes() == 0
 
     assert controller.deletes == []
     assert await _marker(db, owner) is None
+    named = _warnings(caplog, "node it runs on is unknown")
+    assert len(named) == 1 and str(owner) in named[0]
+
+
+@pytest.mark.asyncio
+async def test_a_refused_delete_is_not_called_deleted(db, monkeypatch, caplog):
+    owner, _route, _identity, controller, manager, reconciler = await _unreachable(
+        db, monkeypatch
+    )
+    controller.accepts = False
+
+    with caplog.at_level(logging.WARNING):
+        await reconciler.tick()
+        await _time_passes(db, owner, 3600)
+        for _ in range(2):
+            assert await manager.settle_open_deletes() == 0
+
+    assert _warnings(caplog, "was deleted") == []
+    named = _warnings(caplog, "was not accepted")
+    assert len(named) == 1 and str(owner) in named[0]
+
+    controller.accepts = True
+    assert await manager.settle_open_deletes() == 0
+    assert controller.deletes == [{"purge_disk": False}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["switched_off", "older_vm", "marked"])
+async def test_a_disk_the_vm_owns_is_never_taken_from_outside(
+    db, monkeypatch, caplog, case
+):
+    """``persistentRootdisk`` is off, or was when the VM was made.
+
+    Kubernetes then removes the disk with the VM, whatever the delete says.
+    """
+    owner, _route, identity, controller, manager, reconciler = await _unreachable(
+        db, monkeypatch
+    )
+    if case == "marked":
+        controller.accepts = False
+        await reconciler.tick()
+        assert await _marker(db, owner) is not None
+        controller.accepts = True
+    controller.owns_disk = True
+    if case == "switched_off":
+        monkeypatch.setenv("VM_PERSISTENT_ROOTDISK", "false")
+
+    with caplog.at_level(logging.WARNING):
+        for _ in range(3):
+            await reconciler.tick()
+            assert await manager.settle_open_deletes() == 0
+
+    assert controller.deletes == [] and controller.disk_present
+    assert not await _receipt(db, owner, identity)
+    named = _warnings(caplog, "its disk may go with it")
+    assert len(named) == 1 and str(owner) in named[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("purge_disk", [False, True])
+@pytest.mark.parametrize("sign", ["marker", "address", "phases", "kubevirt"])
+async def test_a_vm_that_ran_is_never_called_never_started(
+    db, monkeypatch, sign, purge_disk
+):
+    """The VM is still there and its machine is not, on a node without contact.
+
+    KubeVirt says ``created: false`` then, as for a VM that never ran.
+    """
+    owner, _route, identity, controller, _manager, reconciler = await _unreachable(
+        db, monkeypatch
+    )
+    if sign == "marker":
+        await reconciler.tick()
+        controller.vm_present = True
+        controller.deletes.clear()
+    # Only one sign is left.
+    if sign != "address":
+        await _set_vm(db, owner, ssh_host=None)
+    phases = {"identity": {"vmi_uid": str(uuid4())}} if sign == "phases" else None
+    await _set_vm(db, owner, provisioning=phases)
+    controller.ran_before = sign == "kubevirt"
+    controller.vmi_present = False
+    controller.ready_for_s = 0
+
+    for _ in range(2):
+        outcome = await controller.release_vm_captured(
+            str(owner),
+            await controller.capture_vm_teardown_identity(str(owner)),
+            purge_disk=purge_disk,
+            capture_snapshot=False,
+            record_deleted_status=False,
+        )
+        assert outcome.deleted is False
+        assert not await _receipt(db, owner, identity)
+    assert {"purge_disk": True} not in controller.deletes
+    assert controller.disk_present
+
+
+@pytest.mark.asyncio
+async def test_a_job_cancelled_during_the_outside_stop_waits_for_the_proof(
+    db, monkeypatch
+):
+    owner, _route, identity, controller, _manager, reconciler = await _unreachable(
+        db, monkeypatch
+    )
+    await reconciler.tick()
+    await _set_status(db, owner, "cancelled")
+    controller.ready_for_s = 0
+    await _time_passes(db, owner, 3600)
+
+    for _ in range(3):
+        await reconciler.tick()
+    assert controller.deletes == [{"purge_disk": False}]
+    assert controller.disk_present
+    assert not await _receipt(db, owner, identity)
+    assert await _admissions(db, owner) == [("lifecycle_vm_delete", None)]
+
+    proven = []
+
+    async def remember():
+        proven.append(await _receipt(db, owner, identity))
+
+    controller.before_delete = remember
+    controller.ready_for_s = 86400
+    await reconciler.tick()
+    await _time_passes(db, owner, STOP_WITHOUT_GUEST_SETTLE_S)
+    for _ in range(3):
+        await reconciler.tick()
+    assert await _receipt(db, owner, identity)
+    assert ("lifecycle_vm_delete", "completed") in await _admissions(db, owner)
+    # Whatever becomes of the disk of an ended Job, it is after the proof.
+    assert all(proven)
 
 
 @pytest.mark.asyncio
@@ -1300,6 +1478,29 @@ async def test_a_missing_disk_is_not_recorded_as_kept(db, monkeypatch, caplog, d
     named = _warnings(caplog, "is missing")
     assert len(named) == 1
     assert str(owner) in named[0] and identity["pvc_uid"] in named[0]
+
+
+@pytest.mark.asyncio
+async def test_a_disk_nobody_captured_proves_nothing(db, monkeypatch):
+    owner, _route, identity, controller, manager, reconciler = await _unreachable(
+        db, monkeypatch
+    )
+    await reconciler.tick()
+    assert await manager.settle_open_deletes() == 0
+    await _time_passes(db, owner, 3600)
+    controller.disk_present = False
+    captured = await controller.capture_vm_teardown_identity(str(owner))
+
+    outcome = await controller.release_vm_captured(
+        str(owner),
+        dataclasses.replace(captured, rootdisk_pvc_uid=None),
+        purge_disk=False,
+        capture_snapshot=False,
+        record_deleted_status=False,
+    )
+
+    assert outcome.deleted is False
+    assert not await _receipt(db, owner, identity)
 
 
 @pytest.mark.asyncio

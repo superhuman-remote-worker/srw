@@ -349,7 +349,7 @@ class InstanceLifecycleReconciler:
                 if deleted is False:
                     logger.warning(
                         "Lifecycle reaper gave up on dirty unreachable instance "
-                        "kind=%s id=%s bound=%s but deleted nothing; it stays "
+                        "kind=%s id=%s bound=%s but it is not proven gone; it stays "
                         "(snapshot attempts exhausted)",
                         manager.kind,
                         inst.id,
