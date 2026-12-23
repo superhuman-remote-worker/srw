@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import signal
 import shutil
 import subprocess
@@ -256,6 +257,134 @@ def test_stateless_admission_settings_change_orchestrator_rollout_checksum() -> 
     assert len({disabled, sessions, recovery, worker, default_worker}) == 5
 
 
+def _executor_process_settings_checksum(*settings: str) -> str:
+    deployment = _only_kind(
+        _render(
+            "agent.stateless.enabled=true",
+            *settings,
+            show_only="templates/agent/stateless-deployment.yaml",
+        ),
+        "Deployment",
+    )
+    return deployment["spec"]["template"]["metadata"]["annotations"][
+        "checksum/agent-process-settings"
+    ]
+
+
+@pytest.fixture(scope="module")
+def default_executor_process_settings_checksum() -> str:
+    return _executor_process_settings_checksum()
+
+
+@pytest.mark.skipif(shutil.which("helm") is None, reason="Helm is not installed")
+@pytest.mark.parametrize(
+    "setting",
+    [
+        "agent.auditFullToolIo=true",
+        "agent.auditSynchronousCommit=on",
+        "agent.stateless.worker.errorBackoffSeconds=60",
+        "agent.dbPool.app.max=7",
+        "agent.configDbOverridesEnabled=true",
+        "agent.appGuideBreakGlassDisabled=true",
+        "agent.productCapabilitiesToolEnabled=true",
+        "orchestrator.completionCommandsEnabled=true",
+        "checkpointer.backend=sqlite",
+        "databases.audit.sslMode=require",
+        "llm.keyCooldownSeconds=60",
+        "llm.debugCodexRawResponse=1",
+        "llmOutage.ceilingSeconds=600",
+        "logLevel=DEBUG",
+        "logFormat=text",
+    ],
+)
+def test_a_setting_the_executor_reads_at_start_rolls_the_pool(
+    setting: str, default_executor_process_settings_checksum: str
+) -> None:
+    """The pool opts out of Reloader, so only its pod template can carry it."""
+    assert (
+        _executor_process_settings_checksum(setting)
+        != default_executor_process_settings_checksum
+    )
+
+
+@pytest.mark.skipif(shutil.which("helm") is None, reason="Helm is not installed")
+@pytest.mark.parametrize(
+    "setting",
+    [
+        # Orchestrator settings, and one that every claim bundle delivers.
+        "agent.pool.maxAgents=3",
+        "agent.codexContextWindowCap=1000",
+        "agent.stateless.worker.batchMinWallSeconds=60",
+    ],
+)
+def test_other_settings_leave_the_running_executors_alone(
+    setting: str, default_executor_process_settings_checksum: str
+) -> None:
+    assert (
+        _executor_process_settings_checksum(setting)
+        == default_executor_process_settings_checksum
+    )
+
+
+# ConfigMap keys named in src/agent or src/shared whose change needs no roll of
+# the executor pool through checksum/agent-process-settings, and why.
+_NO_EXECUTOR_ROLL_NEEDED = {
+    # The pod template already carries the value.
+    "AGENT_CONFIG",
+    "AGENT_IMAGE",
+    "AGENT_PORT",
+    "STATELESS_CLOUD_PUSH_RECOVERY_ENABLED",
+    "VM_WORKSPACE_RECOVERY_ENABLED",
+    "VM_WORKSPACE_REPLACEMENT_RECOVERY_ENABLED",
+    "WORKSPACE_IDLE_RELEASE_ENABLED",
+    # Fixed by the chart, or a label of the release.
+    "LANGGRAPH_STRICT_MSGPACK",
+    "ORCHESTRATOR_URL",
+    "SRW_DEPLOYMENT_PROVENANCE_JSON",
+    "WORKSPACE_PATH",
+    # Read by the orchestrator, which hands the executor the result.
+    "CODEX_CONTEXT_WINDOW_CAP",
+    "WORKSPACE_DEFAULTS",
+    "WORKSPACE_NETWORK_DEFAULT",
+    "WORKSPACE_NETWORK_TIERS",
+    # Read only by an agent pod that serves one pinned Session.
+    "NATS_URL",
+    "ORCHESTRATOR_ID",
+    "PERSISTENT_INPUT_CANCELLATION_ENABLED",
+}
+
+
+@pytest.mark.skipif(shutil.which("helm") is None, reason="Helm is not installed")
+def test_every_setting_the_agent_code_reads_is_rolled_or_listed() -> None:
+    template = (CHART / "templates/agent/stateless-deployment.yaml").read_text()
+    listed = re.search(
+        r"checksum/agent-process-settings: \{\{(.*?)\}\}", template, re.DOTALL
+    )
+    assert listed is not None
+    rolled = set(re.findall(r'"([A-Z0-9_]+)"', listed.group(1)))
+    config = _only_kind(_render(show_only="templates/configmap.yaml"), "ConfigMap")
+    keys = set(config["data"])
+    assert rolled <= keys, "the checksum names a key the ConfigMap does not have"
+
+    source = "\n".join(
+        path.read_text()
+        for root in ("src/agent", "src/shared")
+        for path in (ROOT / root).rglob("*.py")
+    )
+    # VM_PREPARATION_* is the preparation controller's own environment.
+    read = {
+        key
+        for key in keys & set(re.findall(r'"([A-Z][A-Z0-9_]+)"', source))
+        if not key.startswith("VM_PREPARATION_")
+    }
+    missing = read - rolled - _NO_EXECUTOR_ROLL_NEEDED
+    assert not missing, (
+        f"{sorted(missing)}: running executors keep the old value after a helm "
+        "upgrade. Name them in checksum/agent-process-settings "
+        "(helm/templates/agent/stateless-deployment.yaml), or here with the reason."
+    )
+
+
 @pytest.mark.skipif(shutil.which("helm") is None, reason="Helm is not installed")
 def test_generic_pool_opens_sessions_without_opening_worker_admission() -> None:
     documents = _render(
@@ -434,6 +563,7 @@ def test_rendered_stateless_shell_delivers_sigterm_to_agent(
         """\
 import os
 from pathlib import Path
+import re
 import signal
 
 

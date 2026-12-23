@@ -2208,6 +2208,31 @@ helm upgrade srw oci://ghcr.io/superhuman-remote-worker/charts/superhuman-remote
 The chart preserves `APP_ENCRYPTION_KEY` across upgrades when `secrets.create=true`
 via `lookup`. ESO mode reads from Vault on each refresh interval.
 
+### Settings that restart the stateless executors
+
+The stateless executors (`agent.stateless`) take most of their configuration
+with each unit of work, so a changed value usually reaches the next message or
+Job without a restart, and Reloader leaves the pool alone on purpose. A few
+settings are read once, when an executor starts. A `helm upgrade` that changes
+one of them replaces the pool the way a new image does: new Pods come up
+first, and a busy executor finishes its unit within
+`agent.stateless.shutdownTimeoutSeconds`.
+
+| Settings | Values |
+|---|---|
+| Audit | `agent.auditFullToolIo`, `agent.auditSynchronousCommit` |
+| Retries and provider outages | `agent.stateless.worker.errorBackoffSeconds`, `llm.keyCooldownSeconds`, `llmOutage.ceilingSeconds` |
+| Databases and Git | host, port, name and `sslMode` of the `databases.*` entries for the app, vector and audit databases, `agent.dbPool.app`, `checkpointer.backend`, the Neo4j and Gitea addresses |
+| Switches | `orchestrator.completionCommandsEnabled`, `agent.configDbOverridesEnabled`, `agent.appGuideBreakGlassDisabled`, `agent.productCapabilitiesToolEnabled`, `vm.mode` |
+| Logging | `logLevel`, `logFormat`, `llm.debugCodexRawResponse`, `llm.codexRawDumpDir` |
+
+A changed key in the Secret (a rotated database password, for example) is not
+seen by the chart. Restart the pool by hand after it:
+
+```bash
+kubectl -n srw rollout restart deployment -l app.kubernetes.io/component=agent-stateless
+```
+
 ### Bundled Postgres: SRW's role stops being a superuser
 
 Chart 0.1.0 and earlier ran SRW's role on the `statefulset` engine as the

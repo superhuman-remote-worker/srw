@@ -1307,7 +1307,9 @@ agent:
     # to drain; ReplicaSet scale-down then removes idle pods first via the
     # pod-deletion-cost the orchestrator stamps. The Deployment is also opted
     # OUT of Stakater Reloader (config is re-resolved per claim), so only an
-    # image change rolls the pool.
+    # image change, a changed pod setting, or a changed setting the executor
+    # reads at start rolls the pool (helm/README.md, "Settings that restart
+    # the stateless executors").
     rollingUpdate:
       maxUnavailable: 0
       maxSurge: "25%"
