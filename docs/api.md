@@ -637,6 +637,13 @@ is `409`, and `detail.blockers` lists them (`type` is `automation`, `expert` or
 `default`). For the same reason an expert in use cannot be turned into a voice, or a
 voice into an ordinary expert.
 
+An admin can share a voice with everybody: `PUT /api/experts/{id}` with
+`{"is_global": true}`, or the same field when it is created. Everybody can choose it
+then, and only an admin can change it. Its owner can take it back with `false`, unless
+it is a default voice or other people's automations or experts name it; the `409` lists
+them in `detail.blockers`. Every other kind of expert, and a voice that should stand in
+the shared catalog, is shared with a manifest (`scope: {kind: Catalog, name: shared}`).
+
 #### When a voice fails
 
 An admin can set two voices for the whole installation, in Admin → Defaults or here:
@@ -654,7 +661,7 @@ curl -X PUT "https://api.example.com/api/admin/providers/defaults/live_voice_fal
 
 Name a stored voice with `expert` or a live voice model with `model`; `{"model": ""}`
 clears the setting. A voice that not everybody can use is refused: it must be shared
-with everybody, and none of its models may be restricted.
+with everybody (`is_global`), and none of its models may be restricted.
 `GET /api/admin/providers/defaults/live-voices` says who the two are, in `problem` why
 one of them cannot speak now, and in `backup_helped_7_days` how many talks the backup
 had to help. The backup also has `lines`, every line of the installation with `helps`:

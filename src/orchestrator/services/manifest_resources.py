@@ -21,6 +21,9 @@ from orchestrator.services.datasource_policy_errors import (
     DatasourcePolicyConflictError,
     DatasourcePolicyValidationError,
 )
+from orchestrator.services.live.voice_sharing import (
+    refuse_manifest_of_a_global_voice,
+)
 from orchestrator.services.manifest_authority import ManifestAuthority
 from orchestrator.services.manifest_resolution import LiveManifestResolver
 from orchestrator.services.manifest_store import (
@@ -247,6 +250,8 @@ class ManifestResourceService:
                 )
                 old_rows[key] = old
                 identities[key] = old["id"] if old else uuid4()
+                if old and old["document"] != resolver.prepared[key]["document"]:
+                    await refuse_manifest_of_a_global_voice(self.db, old, user)
             # All validation precedes project/domain identity materialization.
             for project_id, project in resolver.projects.items():
                 prepared = resolver.prepared[resource_key(project)]
