@@ -8,20 +8,25 @@ import asyncpg
 import pytest
 
 from orchestrator.services.vm_creation_preflight import VMCreationPreflightStore
+from orchestrator.services.vm_creation_retry_store import VMCreationRetryConflict
 from shared.vm_creation_retry import canonical_request_digest
 from shared.vm_network_profile import NETWORK_PROFILE
-from tests.test_vm_creation_preflight_real_postgres import (
-    db as _db_fixture,
+from tests.test_vm_creation_preflight_real_postgres import candidate, initial_job
+from tests.test_vm_resource_job_runtime_real_postgres import (
+    db as _runtime_db,
+    runtime_schema,  # noqa: F401
+    _db_fixture,  # noqa: F401
+    whole_schema,  # noqa: F401
+    _base_db,  # noqa: F401
+    _schema_applied,  # noqa: F401
     postgres_db_fixture,  # noqa: F401
     pg_dsn,  # noqa: F401
-    _schema_applied,  # noqa: F401
-    initial_job,
-    candidate,
 )
 
 
-db = _db_fixture
+db = _runtime_db
 IMAGE = "registry.example/srw-vm@sha256:" + "a" * 64
+OTHER_IMAGE = "registry.example/other@sha256:" + "b" * 64
 
 
 @pytest.mark.asyncio
@@ -67,6 +72,54 @@ async def test_default_off_and_mutable_image_leave_ordinary_first_create_unchang
         job_id=str(other), request=mutable, fresh_context=fresh
     )
     assert "network_profile" not in second["request"]
+
+
+@pytest.mark.asyncio
+async def test_a_vm_job_wakes_after_its_image_left_the_list(db, monkeypatch):
+    """The operator took the digest off the list while the VM slept.
+
+    The disk was made from it long ago. The list is about new disks."""
+    from tests import test_vm_idle_admission_handoff_real_postgres as handoff
+    from tests.test_vm_resource_job_runtime_real_postgres import PROFILED_IMAGE
+
+    monkeypatch.setenv("VM_NETWORK_PROFILE_ENABLED", "true")
+    policy, _, _, wake, identity = await handoff.suspended_charged_job(db, monkeypatch)
+    monkeypatch.setenv("VM_NETWORK_PROFILE_IMAGE_ALLOWLIST", OTHER_IMAGE)
+
+    assert await handoff.application_service(db, monkeypatch).reconcile_once() == 1
+    creation = await handoff.resolve_wake(db, monkeypatch, policy, wake, identity)
+
+    request = creation["canonical_request"]
+    assert request["vm_image"] == PROFILED_IMAGE
+    assert request["network_profile"] == NETWORK_PROFILE
+    assert str(creation["expected_pvc_uid"]) == identity["pvc_uid"]
+    assert creation["controller_configuration"]["network_profile_policy"] == {
+        "version": 1,
+        "image": PROFILED_IMAGE,
+        "profile": NETWORK_PROFILE,
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_new_disk_still_needs_the_list(db, monkeypatch):
+    """The orchestrator decides that, before anybody calculates anything."""
+    monkeypatch.setenv("VM_NETWORK_PROFILE_ENABLED", "true")
+    monkeypatch.setenv("VM_NETWORK_PROFILE_IMAGE_ALLOWLIST", OTHER_IMAGE)
+    store = VMCreationPreflightStore(db)
+
+    job = await initial_job(db)
+    request, fresh = candidate(job)
+    request["vm_image"] = IMAGE
+    plain = await store.begin(job_id=str(job), request=request, fresh_context=fresh)
+    assert "network_profile" not in plain["request"]
+
+    asking = await initial_job(db)
+    request, fresh = candidate(asking)
+    request.update(vm_image=IMAGE, network_profile=NETWORK_PROFILE)
+    with pytest.raises(
+        VMCreationRetryConflict, match="network_profile_selection_unproven"
+    ):
+        await store.begin(job_id=str(asking), request=request, fresh_context=fresh)
 
 
 @pytest.mark.asyncio
