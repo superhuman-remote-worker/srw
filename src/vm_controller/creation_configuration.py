@@ -103,10 +103,11 @@ def resolve_creation_configuration(
         )
 
         validate_network_profile(payload["network_profile"])
-        # This endpoint only calculates, it permits nothing. Whether a new disk
-        # may use an image is decided by the orchestrator, by the operator's list
-        # of today, before it freezes the request. A kept disk follows its own
-        # chain: its VM must wake also after its image left that list.
+        # Nothing here asks the operator's list, neither for the endpoint that
+        # resolves a request nor for the creation itself, which resolves the
+        # frozen one again. The orchestrator asks it before it freezes the request
+        # for a new disk. A kept disk follows its own chain: its VM must wake also
+        # after its image left the list.
         image = payload["vm_image"]
         if (
             not compatible_image(image, allowlist=image)

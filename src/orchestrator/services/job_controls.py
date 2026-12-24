@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
@@ -69,9 +70,12 @@ from orchestrator.services.job_vm_final_save import (
     admit_job_disk_purge,
     purge_job_vm_disk,
 )
+from orchestrator.services.vm_provisioner import VMTeardownIdentity
 from shared.runtime.core.tool_policy import ToolPolicyError
 from shared.workspace_contract import resolve_workspace_contract
 
+# How long an approval waits for the controller's word about a VM's disk.
+_DISK_ANSWER_SECONDS = 10
 
 # Approval selects ordinary terminal VM cleanup in the same transaction as
 # completed status. Historical terminal rows without this intent remain owned
@@ -2245,6 +2249,52 @@ class JobControlOperations:
         )
         return await unmerged_pr_block_reason(job, datasources=datasources)
 
+    async def _reviewed_vm_without_its_disk(
+        self, job_id: str, job: Mapping[str, Any], review: Mapping[str, Any]
+    ) -> VMTeardownIdentity | None:
+        """The VM of a final review when the controller says that its disk stays
+        without it. None also when it does not say so in time."""
+        identity = VMTeardownIdentity(
+            provision_generation=str(review["runtime_generation"]),
+            vm_uid=str(review["runtime_uid"]),
+            rootdisk_pvc_uid=(_job_context(job).get("vm") or {}).get(
+                "rootdisk_pvc_uid"
+            ),
+        )
+        try:
+            takes = await asyncio.wait_for(
+                self.dependencies.vm_provisioner.vm_takes_its_disk(job_id, identity),
+                timeout=_DISK_ANSWER_SECONDS,
+            )
+        except Exception:
+            self.dependencies.logger.warning(
+                "Nobody says whether the disk of the VM of job %s stays without it",
+                job_id,
+                exc_info=True,
+            )
+            return None
+        return identity if takes is False else None
+
+    @asynccontextmanager
+    async def _final_review_transaction(self, job_id: str, control_claim: Any | None):
+        """The transaction of a final approval, with the locks of queue and Job."""
+        if control_claim is not None:
+            async with self.dependencies.completion_control.finish_claim(
+                control_claim
+            ) as (conn, _locked_job):
+                yield conn
+            return
+        async with self.dependencies.store.acquire() as conn:
+            async with conn.transaction():
+                await conn.fetchrow(
+                    "SELECT unit_id FROM run_queue WHERE unit_id=$1::uuid FOR UPDATE",
+                    job_id,
+                )
+                await conn.fetchrow(
+                    "SELECT id FROM jobs WHERE id=$1::uuid FOR UPDATE", job_id
+                )
+                yield conn
+
     async def _approve_job_internal(
         self,
         job_id: str,
@@ -2609,8 +2659,15 @@ class JobControlOperations:
 
             completion_json = json.dumps(completion_data, indent=2, ensure_ascii=False)
 
+            approval_committed = False
             if review_snapshot is not None:
-                if control_claim is None:
+                # An ended owner does not sleep. Only a VM whose disk surely
+                # stays without it is released with that disk kept; any other
+                # gets the ordinary end: save first, then remove.
+                disk_stays_of = await self._reviewed_vm_without_its_disk(
+                    job_id, job, review_snapshot
+                )
+                if control_claim is None and disk_stays_of is not None:
                     raise HTTPException(
                         status_code=409,
                         detail="Terminal review requires durable control authority",
@@ -2633,25 +2690,41 @@ class JobControlOperations:
                     if user and user.get("id")
                     else None,
                 }
+                operation = None
                 try:
-                    async with self.dependencies.completion_control.finish_claim(
-                        control_claim
-                    ) as (conn, _locked_job):
-                        operation = await idle_store.approve_terminal_review_on_conn(
-                            conn,
-                            job_id=job_id,
-                            claim_id=str(control_claim.claim_id),
-                            expected_source=review_snapshot,
-                            publication=publication,
-                            queue_state_before_claim=control_claim.queue_state_before_claim,
-                            queue_token_before_claim=control_claim.fence_value,
+                    async with self._final_review_transaction(
+                        job_id, control_claim
+                    ) as conn:
+                        ends_awake = (
+                            await idle_store.review_may_end_awake_on_conn(
+                                conn, job_id=job_id, expected_source=review_snapshot
+                            )
+                            if disk_stays_of is None
+                            else None
                         )
-                        if operation is None:
+                        if ends_awake is None and control_claim is not None:
+                            operation = await idle_store.approve_terminal_review_on_conn(
+                                conn,
+                                job_id=job_id,
+                                claim_id=str(control_claim.claim_id),
+                                expected_source=review_snapshot,
+                                publication=publication,
+                                disk_stays_of=disk_stays_of,
+                                queue_state_before_claim=control_claim.queue_state_before_claim,
+                                queue_token_before_claim=control_claim.fence_value,
+                            )
+                        if not ends_awake and operation is None:
                             raise CompletionControlClaimConflict(
                                 "terminal review source or retained storage authority changed"
                             )
+                        ordinary_end = (
+                            f"context={_TERMINAL_VM_APPROVAL_CONTEXT_SQL},"
+                            if ends_awake
+                            else ""
+                        )
                         updated = await conn.fetchrow(
-                            "UPDATE jobs SET status='completed',freeze_data=NULL,"
+                            f"UPDATE jobs SET status='completed',{ordinary_end}"
+                            "freeze_data=NULL,"
                             "assigned_agent_id=NULL,completed_at=COALESCE(completed_at,CURRENT_TIMESTAMP),"
                             "updated_at=CURRENT_TIMESTAMP WHERE id=$1::uuid "
                             "AND status='pending_review' "
@@ -2665,7 +2738,9 @@ class JobControlOperations:
                             )
                 except CompletionControlClaimConflict as exc:
                     raise HTTPException(status_code=409, detail=str(exc)) from exc
-                control_claim_finished = True
+                control_claim_finished = control_claim is not None
+                approval_committed = operation is None
+            if review_snapshot is not None and not approval_committed:
                 # Preserve the pre-existing best-effort merge on this one
                 # transition. Publication replay must never repeat it.
                 try:
@@ -2733,8 +2808,11 @@ class JobControlOperations:
                     "_terminal_notification_owned": True,
                 }
 
-            stateless_approval_committed = False
-            if job.get("execution_lane") == "stateless" and control_claim is None:
+            if (
+                not approval_committed
+                and job.get("execution_lane") == "stateless"
+                and control_claim is None
+            ):
                 # Linearize the stateless approval before any durable artifact
                 # advertises completion. Cancel/resume take the same queue->jobs
                 # lock order, so a stale verb fails without deleting the frozen
@@ -2761,7 +2839,7 @@ class JobControlOperations:
                                 status_code=409,
                                 detail="Job changed while approval was being committed",
                             )
-                stateless_approval_committed = True
+                approval_committed = True
 
             # 4. Write job_completion.json and remove job_frozen.json
             wrote_to_gitea = False
@@ -2790,7 +2868,7 @@ class JobControlOperations:
                     frozen_path.unlink()
 
             # 5. Update DB: status → completed, clear freeze_data, set completed_at
-            if control_claim is not None:
+            if control_claim is not None and not approval_committed:
                 from orchestrator.services.completion_control import (
                     CompletionControlClaimConflict,
                 )
@@ -2821,7 +2899,7 @@ class JobControlOperations:
                 except CompletionControlClaimConflict as exc:
                     raise HTTPException(status_code=409, detail=str(exc)) from exc
                 control_claim_finished = True
-            elif not stateless_approval_committed:
+            elif not approval_committed:
                 async with self.dependencies.store.acquire() as conn:
                     await conn.execute(
                         "UPDATE jobs SET status = 'completed', freeze_data = NULL, "

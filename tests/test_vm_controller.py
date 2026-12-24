@@ -323,6 +323,97 @@ spec:
         assert create_call.call_count == 1
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("cap", [0, 5])
+    async def test_a_create_does_not_wait_for_an_old_vm_to_shut_down(self, cap):
+        """A deleted VM keeps its name until its guest is down, up to 180 s. The
+        create of its next VM gives up at once, makes nothing and holds up no
+        other. The orchestrator asks it again without using an attempt."""
+        from orchestrator.services.dispatch_guards import (
+            VM_CAPACITY_POLL,
+            vm_provisioning_decision,
+        )
+
+        ctrl = _make_controller(headscale_available=True)
+        again = {**SAMPLE_JOB_CONFIG, "job_id": "sleepy"}
+        other = {**SAMPLE_JOB_CONFIG, "job_id": "other"}
+        clock, made = [0.0], {}
+        create_call = ctrl.k8s_client.create_namespaced_custom_object
+        admit = create_call.side_effect
+
+        def shutting_down(name):
+            return name == "agent-vm-sleepy" and clock[0] < 180
+
+        def read(**kwargs):
+            if kwargs["plural"] == KUBEVIRT_PLURAL and shutting_down(kwargs["name"]):
+                metadata = {
+                    "name": kwargs["name"],
+                    "uid": "old-vm",
+                    "deletionTimestamp": "2026-12-24T00:00:00Z",
+                }
+                return {"metadata": metadata}
+            if kwargs["name"] in made:
+                return made[kwargs["name"]]
+            raise _FakeApiException(status=404, body="")
+
+        def create(**kwargs):
+            name = kwargs["body"]["metadata"]["name"]
+            if shutting_down(name):
+                raise _FakeApiException(status=409, body="object is being deleted")
+            made[name] = admit(**kwargs)
+            return made[name]
+
+        async def sleep(seconds):
+            clock[0] += seconds
+
+        ctrl.k8s_client.get_namespaced_custom_object.side_effect = read
+        ctrl.k8s_client.list_namespaced_custom_object.return_value = {"items": []}
+        create_call.side_effect = create
+        with (
+            patch("vm_controller.controller.VM_MAX_CONCURRENT", cap),
+            patch("asyncio.sleep", sleep),
+        ):
+            for _ in range(6):
+                first = await ctrl._do_create(again)
+                assert first["job_id"] == "sleepy"
+                assert first["status"] == "waiting_capacity"
+                assert (
+                    vm_provisioning_decision(
+                        first,
+                        provision_attempts=3,
+                        max_provision_attempts=3,
+                        now=clock[0],
+                        timeout_s=600.0,
+                    )
+                    == VM_CAPACITY_POLL
+                )
+                clock[0] += 30
+            # Nobody waited, and nothing was made for it.
+            assert clock[0] == 180
+            create_call.assert_not_called()
+            ctrl.core_api.create_namespaced_secret.assert_not_called()
+            ctrl.headscale.create_auth_key.assert_not_awaited()
+
+            clock[0] = 10.0
+            waiting, second = await asyncio.gather(
+                ctrl._do_create(again), ctrl._do_create(other)
+            )
+            assert waiting["status"] == "waiting_capacity"
+            assert second["status"] == "created" and clock[0] == 10.0
+
+            clock[0] = 180.0
+            assert (await ctrl._do_create(again))["status"] == "created"
+
+    @pytest.mark.asyncio
+    async def test_a_name_that_cannot_be_read_does_not_stop_a_create(self):
+        """The create itself says when the name is taken."""
+        ctrl = _make_controller(headscale_available=False)
+        ctrl.k8s_client.get_namespaced_custom_object.side_effect = _FakeApiException(
+            status=500, body="etcd"
+        )
+        with patch("vm_controller.controller.VM_MAX_CONCURRENT", 0):
+            assert await ctrl._capacity_wait("agent-vm-one") is None
+
+    @pytest.mark.asyncio
     async def test_cloud_init_secret_create_and_delete_calls_core_api(self):
         ctrl = _make_controller(headscale_available=False)
         await ctrl._ensure_cloud_init_secret(
@@ -1531,10 +1622,9 @@ class TestHandleCreate:
         with patch("asyncio.sleep", new_callable=AsyncMock) as sleep:
             await controller.handle_create(msg)
 
-        # The VM before it may take 180 s to shut down. KubeVirt gives its
-        # launcher 30 s more, and the VM object goes after that.
-        waited = sum(call.args[0] for call in sleep.await_args_list)
-        assert waited == 180 + 60
+        # Only a VM whose delete came after the look at its name is waited for
+        # here: the wait holds up every other create.
+        assert sum(call.args[0] for call in sleep.await_args_list) == 60
         payload = json.loads(controller.nc.publish.call_args[0][1].decode())
         assert payload["status"] == "failed"
 
@@ -1562,7 +1652,9 @@ class TestHandleCreate:
         assert payload["status"] == "created"
         assert payload["vm_name"] == f"agent-vm-{SAMPLE_JOB_CONFIG['job_id']}"
         assert payload["vm_uid"] == "existing-vm-uid-002"
-        controller.k8s_client.get_namespaced_custom_object.assert_called_once_with(
+        # Once before anything is made, and once for the VM that is there.
+        assert controller.k8s_client.get_namespaced_custom_object.call_count == 2
+        controller.k8s_client.get_namespaced_custom_object.assert_called_with(
             group=KUBEVIRT_GROUP,
             version=KUBEVIRT_VERSION,
             namespace=VM_NAMESPACE,
@@ -5425,21 +5517,76 @@ class TestLifecycleIdentityGeneration:
     async def test_status_says_whether_the_disk_outlives_the_vm(
         self, controller, spec, outlives
     ):
+        assert await self._outlives(controller, spec=spec) is outlives
+
+    async def _outlives(self, controller, *, spec, volume=None, claim=None):
+        """What the status says. ``volume`` and ``claim``: what is different about
+        the metadata of the DataVolume and its claim, or what reading them gives."""
         job_id = SAMPLE_JOB_CONFIG["job_id"]
         vm = {
             "metadata": {"name": f"agent-vm-{job_id}", "uid": "admitted-vm-uid-001"},
             "status": {"printableStatus": "Running", "created": True},
+            **({} if spec is None else {"spec": spec}),
         }
-        controller.k8s_client.get_namespaced_custom_object.return_value = (
-            vm if spec is None else {**vm, "spec": spec}
+
+        def disk(uid, change):
+            if isinstance(change, Exception):
+                raise change
+            return {
+                "metadata": {
+                    "name": f"agent-vm-{job_id}-rootdisk",
+                    "uid": uid,
+                    "labels": {"srw.io/owner-kind": "job", "srw.io/owner-id": job_id},
+                    **(change or {}),
+                }
+            }
+
+        controller.k8s_client.get_namespaced_custom_object.side_effect = lambda **kw: (
+            disk("dv-uid", volume) if kw["plural"] == CDI_PLURAL else vm
+        )
+        controller.core_api.read_namespaced_persistent_volume_claim.side_effect = (
+            lambda **kw: disk("pvc-uid", claim)
         )
         controller.core_api.list_namespaced_pod.return_value = self._launchers()
-
         status = await controller._do_status(
             job_id, PROVISION_GENERATION, exact_absence=True
         )
+        return status["rootdisk_outlives_vm"]
 
-        assert status["rootdisk_outlives_vm"] is outlives
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("which", ["volume", "claim"])
+    @pytest.mark.parametrize(
+        ("what", "outlives"),
+        [
+            (
+                {
+                    "ownerReferences": [
+                        {"kind": "DataVolume", "uid": "dv-uid", "controller": True}
+                    ]
+                },
+                True,
+            ),
+            (
+                {
+                    "ownerReferences": [
+                        {"kind": "VirtualMachine", "uid": "admitted-vm-uid-001"}
+                    ]
+                },
+                False,
+            ),
+            ({"deletionTimestamp": "2026-12-24T00:00:00Z"}, False),
+            (_FakeApiException(status=500, body="etcd"), False),
+            (RuntimeError("no answer"), False),
+            # Nothing is there that could go with the VM.
+            (_FakeApiException(status=404, body=""), True),
+        ],
+        ids=["another_owner", "vm_owns_it", "being_deleted", "error", "lost", "gone"],
+    )
+    async def test_a_disk_outlives_its_vm_only_when_that_is_sure(
+        self, controller, which, what, outlives
+    ):
+        """The VM's own template is not the only way to lose the disk with it."""
+        assert (await self._outlives(controller, spec={}, **{which: what})) is outlives
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

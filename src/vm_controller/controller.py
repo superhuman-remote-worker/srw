@@ -2284,9 +2284,41 @@ class VMController:
     # payload. Both NATS and HTTP transports wrap these.
     # =========================================================================
 
-    async def _capacity_wait(self, vm_name: str) -> dict | None:
-        """Return waiting_capacity when the live VM cap is already occupied."""
+    async def _is_shutting_down(self, vm_name: str) -> bool:
+        """Whether a deleted VM still has this name.
 
+        KubeVirt frees it only when the guest is down: up to 180 s, and 30 s
+        more for the launcher.
+        """
+        from kubernetes.client.exceptions import ApiException
+
+        try:
+            vm = await asyncio.to_thread(
+                self.k8s_client.get_namespaced_custom_object,
+                group=KUBEVIRT_GROUP,
+                version=KUBEVIRT_VERSION,
+                namespace=VM_NAMESPACE,
+                plural=KUBEVIRT_PLURAL,
+                name=vm_name,
+            )
+        except ApiException as exc:
+            if exc.status != 404:
+                # The create itself says when the name is taken.
+                log.warning("VM %s could not be read before its create", vm_name)
+            return False
+        return isinstance(_metadata_value(vm, "deletionTimestamp"), str)
+
+    async def _capacity_wait(self, vm_name: str) -> dict | None:
+        """Return waiting_capacity when no VM of this name can be made now.
+
+        Either an old VM still has the name, or the live VM cap is occupied.
+        Asked before anything is made and never waited for here: a create holds
+        the lock for every other one.
+        """
+
+        if await self._is_shutting_down(vm_name):
+            log.info("VM %s waits: the one before it still shuts down", vm_name)
+            return {"status": "waiting_capacity"}
         if VM_MAX_CONCURRENT == 0:
             return None
         response = await asyncio.to_thread(
@@ -2730,9 +2762,7 @@ class VMController:
                 host_key_fingerprint=fingerprint,
             )
 
-        # A deleted VM keeps its name until its guest has shut down: up to 180 s,
-        # and KubeVirt gives the launcher 30 s more.
-        max_retries = 48  # ~240s total
+        max_retries = 12  # ~60s total
         admitted_vm: object | None = None
         try:
             if rootdisk_reservation is not None:
@@ -3697,11 +3727,9 @@ class VMController:
             # KubeVirt leaves this empty until the first VMI and keeps it from
             # then on (1.8.4, watch/vm/vm.go, updateStatus).
             result["ran_before"] = bool(status.get("runStrategy"))
-            # A disk from the VM's own template is deleted with the VM, also by
-            # a delete that asks to keep it.
             spec = vm.get("spec")
-            result["rootdisk_outlives_vm"] = isinstance(spec, Mapping) and not spec.get(
-                "dataVolumeTemplates"
+            result["rootdisk_outlives_vm"] = await self._rootdisk_outlives_vm(
+                spec, vm_uid, rootdisk
             )
             # Without a machine: what the VM would give one.
             machine = vmi if vmi_observed else _object_value(spec, "template", {})
@@ -5398,6 +5426,51 @@ class VMController:
             wait=wait,
         )
         return uid
+
+    async def _rootdisk_outlives_vm(
+        self, spec: object, vm_uid: str | None, name: str
+    ) -> bool:
+        """Whether this disk surely stays when its VM is deleted.
+
+        A disk from the VM's own template goes with it, also by a delete that
+        asks to keep it. So does one that names the VM as its owner, and one
+        whose own delete only waits for the VM. What cannot be read may go too.
+        """
+        from kubernetes.client.exceptions import ApiException
+
+        if (
+            vm_uid is None
+            or not isinstance(spec, Mapping)
+            or spec.get("dataVolumeTemplates")
+        ):
+            return False
+        try:
+            volume = await self._get_dv(name)
+            try:
+                claim = await asyncio.to_thread(
+                    self.core_api.read_namespaced_persistent_volume_claim,
+                    name=name,
+                    namespace=VM_NAMESPACE,
+                )
+            except ApiException as exc:
+                if exc.status != 404:
+                    raise
+                claim = None
+            return not any(
+                _metadata_value(disk, "deletionTimestamp") is not None
+                or _metadata_value(disk, "deletion_timestamp") is not None
+                or any(
+                    _object_value(owner, "uid") == vm_uid
+                    for owner in _owner_references(disk)
+                )
+                for disk in (volume, claim)
+                if disk is not None
+            )
+        except Exception as exc:
+            log.warning(
+                "It is not known whether disk %s outlives its VM: %s", name, exc
+            )
+            return False
 
     async def _rootdisk_pvc_probe(
         self,

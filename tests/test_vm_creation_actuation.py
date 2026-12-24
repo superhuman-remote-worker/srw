@@ -2115,6 +2115,26 @@ async def test_unproven_existing_vm_receives_no_new_dependencies(
 
 
 @pytest.mark.asyncio
+async def test_a_creation_waits_while_the_old_vm_of_its_name_shuts_down(setup):
+    """The name is free when the guest is down. That is a wait, not something
+    for a person to look at, and nothing is made before it."""
+    ctrl, api, authority, payload = setup
+    vm = foreign_vm(payload)
+    vm["metadata"]["deletionTimestamp"] = "2026-12-24T00:00:00Z"
+    name = vm["metadata"]["name"]
+    api.objects["VirtualMachine", name] = vm
+
+    result = await ctrl._do_create_serialized(payload)
+
+    assert (result["status"], result["reason"]) == ("creation_pending", "capacity_wait")
+    assert api.writes == [] and authority.row["effects"] == []
+
+    del api.objects["VirtualMachine", name]
+    result = await poll_until_terminal(ctrl._do_create_serialized, payload)
+    assert result["status"] == "created"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "stage,forbidden",
     [("rootdisk", "DataVolume"), ("cloud_init", "Secret"), ("vm", "VirtualMachine")],

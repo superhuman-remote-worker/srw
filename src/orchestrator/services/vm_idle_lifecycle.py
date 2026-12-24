@@ -369,12 +369,41 @@ async def retained_terminal_rootdisk(
             await conn.fetchval(
                 "SELECT 1 FROM vm_idle_operations WHERE owner_kind='job' AND owner_id=$1 "
                 "AND provision_generation=$2 AND pvc_uid=$3 "
-                "AND storage_disposition='retention_unknown' LIMIT 1",
+                "AND storage_disposition='retention_unknown' "
+                # This VM was never stopped by the sleep: its disk was not kept.
+                "AND NOT (phase='superseded' AND reason IS NOT DISTINCT FROM $4) "
+                "LIMIT 1",
                 owner,
                 generation_id,
                 pvc_id,
+                DISK_GOES_WITH_VM,
             )
         )
+
+
+async def _reviewed_vm_in_use_on_conn(conn: Any, owner_id: UUID) -> bool:
+    """Whether somebody or something still works in the VM of a final review."""
+    return bool(
+        await conn.fetchval(
+            "SELECT EXISTS(SELECT 1 FROM vm_idle_access_leases WHERE owner_kind='job' "
+            "AND owner_id=$1 AND closed_at IS NULL AND expires_at>clock_timestamp()) "
+            "OR EXISTS(SELECT 1 FROM vm_remote_operation_leases WHERE owner_kind='job' "
+            "AND owner_id=$1 AND settled_at IS NULL) "
+            "OR EXISTS(SELECT 1 FROM vm_workspace_recoveries WHERE owner_kind='job' "
+            "AND owner_id=$1 AND resolved_at IS NULL) "
+            "OR EXISTS(SELECT 1 FROM vm_workspace_recovery_jobs WHERE job_id=$1 "
+            "AND resolved_at IS NULL) "
+            "OR EXISTS(SELECT 1 FROM vm_workspace_cleanup_admissions WHERE owner_kind='job' "
+            "AND owner_id=$1 AND completed_at IS NULL) "
+            "OR EXISTS(SELECT 1 FROM jobs WHERE parent_job_id=$1 "
+            "AND status NOT IN ('completed','failed','cancelled') "
+            "AND context->>'inherits_parent_workspace'='true') "
+            "OR EXISTS(SELECT 1 FROM job_completion_commands WHERE job_id=$1 "
+            "AND state IN ('pending','finalizing','parked')) "
+            "OR EXISTS(SELECT 1 FROM job_completion_sweep_exclusions WHERE job_id=$1)",
+            owner_id,
+        )
+    )
 
 
 class _ThreadIdleAdmissionLost(Exception):
@@ -691,6 +720,7 @@ class VMIdleLifecycleStore:
         claim_id: str,
         expected_source: Mapping[str, Any] | None,
         publication: Mapping[str, Any],
+        disk_stays_of: VMTeardownIdentity | None,
         queue_state_before_claim: str | None = None,
         queue_token_before_claim: str | None = None,
     ) -> dict[str, Any] | None:
@@ -698,6 +728,10 @@ class VMIdleLifecycleStore:
 
         CompletionControl.finish_claim owns the queue -> Job locks and the
         surrounding transaction. This method performs no external I/O.
+
+        ``disk_stays_of`` is the VM whose disk, as the controller said just
+        before, stays without it. Only that VM gets a new release; an open one
+        is joined, it asks for itself before each stop.
         """
         if (
             not conn.is_in_transaction()
@@ -812,6 +846,9 @@ class VMIdleLifecycleStore:
             launcher_uid = _uuid(identity.launcher_pod_uid)
             if (
                 None in (generation, vm_uid, launcher_uid)
+                or disk_stays_of is None
+                or _uuid(disk_stays_of.provision_generation) != generation
+                or _uuid(disk_stays_of.vm_uid) != vm_uid
                 or _uuid(vm.get("vmi_uid")) is None
                 or _uuid(vm.get("rootdisk_pvc_uid")) is None
             ):
@@ -865,25 +902,7 @@ class VMIdleLifecycleStore:
                 in {"active", "idle", "restoring"}
             ):
                 return None
-            if await conn.fetchval(
-                "SELECT EXISTS(SELECT 1 FROM vm_idle_access_leases "
-                "WHERE owner_kind='job' AND owner_id=$1 AND closed_at IS NULL "
-                "AND expires_at>clock_timestamp()) OR "
-                "EXISTS(SELECT 1 FROM vm_remote_operation_leases "
-                "WHERE owner_kind='job' AND owner_id=$1 AND settled_at IS NULL) OR "
-                "EXISTS(SELECT 1 FROM vm_workspace_recoveries "
-                "WHERE owner_kind='job' AND owner_id=$1 AND resolved_at IS NULL) OR "
-                "EXISTS(SELECT 1 FROM vm_workspace_recovery_jobs "
-                "WHERE job_id=$1 AND resolved_at IS NULL) OR "
-                "EXISTS(SELECT 1 FROM vm_workspace_cleanup_admissions "
-                "WHERE owner_kind='job' AND owner_id=$1 AND completed_at IS NULL) OR "
-                "EXISTS(SELECT 1 FROM jobs WHERE parent_job_id=$1 "
-                "AND status NOT IN ('completed','failed','cancelled') "
-                "AND context->>'inherits_parent_workspace'='true') OR "
-                "EXISTS(SELECT 1 FROM job_completion_commands WHERE job_id=$1 "
-                "AND state IN ('pending','finalizing','parked'))",
-                owner_id,
-            ):
+            if await _reviewed_vm_in_use_on_conn(conn, owner_id):
                 return None
             source_receipt = await pinned_wait_receipt_on_conn(
                 conn,
@@ -990,25 +1009,7 @@ class VMIdleLifecycleStore:
                 or ide.get("status") in {"active", "idle", "restoring"}
             ):
                 return None
-            if await conn.fetchval(
-                "SELECT EXISTS(SELECT 1 FROM vm_idle_access_leases WHERE owner_kind='job' "
-                "AND owner_id=$1 AND closed_at IS NULL AND expires_at>clock_timestamp()) "
-                "OR EXISTS(SELECT 1 FROM vm_remote_operation_leases WHERE owner_kind='job' "
-                "AND owner_id=$1 AND settled_at IS NULL) "
-                "OR EXISTS(SELECT 1 FROM vm_workspace_recoveries WHERE owner_kind='job' "
-                "AND owner_id=$1 AND resolved_at IS NULL) "
-                "OR EXISTS(SELECT 1 FROM vm_workspace_recovery_jobs WHERE job_id=$1 "
-                "AND resolved_at IS NULL) "
-                "OR EXISTS(SELECT 1 FROM vm_workspace_cleanup_admissions WHERE owner_kind='job' "
-                "AND owner_id=$1 AND completed_at IS NULL) "
-                "OR EXISTS(SELECT 1 FROM jobs WHERE parent_job_id=$1 "
-                "AND status NOT IN ('completed','failed','cancelled') "
-                "AND context->>'inherits_parent_workspace'='true') "
-                "OR EXISTS(SELECT 1 FROM job_completion_commands WHERE job_id=$1 "
-                "AND state IN ('pending','finalizing','parked')) "
-                "OR EXISTS(SELECT 1 FROM job_completion_sweep_exclusions WHERE job_id=$1)",
-                owner_id,
-            ):
+            if await _reviewed_vm_in_use_on_conn(conn, owner_id):
                 return None
             operation = await conn.fetchrow(
                 "INSERT INTO vm_idle_operations "
@@ -1058,6 +1059,116 @@ class VMIdleLifecycleStore:
                 if new_operation and not changed:
                     raise ResourceAdmissionError("resource_idle_charge_changed")
         return dict(operation)
+
+    async def review_may_end_awake_on_conn(
+        self, conn: Any, *, job_id: str, expected_source: Mapping[str, Any]
+    ) -> bool | None:
+        """Whether a final review may be approved without a release of its VM.
+
+        The VM then goes by the ordinary end of a Job. None: a release is open,
+        and the approval joins that. The caller holds the locks of queue and
+        Job. What refuses a release because the VM is in use refuses this too.
+        """
+        from orchestrator.services.vm_idle_phase_approval import (
+            review_source_snapshot,
+        )
+
+        owner_id = UUID(job_id)
+        job = await conn.fetchrow("SELECT * FROM jobs WHERE id=$1 FOR UPDATE", owner_id)
+        if job is None or review_source_snapshot(dict(job)) != expected_source:
+            return False
+        if await conn.fetchval(
+            "SELECT EXISTS(SELECT 1 FROM vm_idle_operations WHERE owner_kind='job' "
+            "AND owner_id=$1 AND closed_at IS NULL)",
+            owner_id,
+        ):
+            return None
+        ide = _object(_object(job["context"]).get("ide_session"))
+        return ide.get("status") not in {
+            "active",
+            "idle",
+            "restoring",
+        } and not await _reviewed_vm_in_use_on_conn(conn, owner_id)
+
+    async def leave_release_to_job_end(
+        self, operation_id: str, *, token: int, claimant: str
+    ) -> bool:
+        """Close the release of an approved Job whose VM takes its disk with it.
+
+        An ended Job does not sleep. Its VM gets the ordinary end: the files are
+        saved, then VM and disk go. Not once the stop of the VM was admitted.
+        """
+        if _uuid(operation_id) is None:
+            return False
+        async with self.db.acquire() as conn, conn.transaction():
+            owner_id = await conn.fetchval(
+                "SELECT owner_id FROM vm_idle_operations WHERE id=$1 "
+                "AND owner_kind='job'",
+                UUID(operation_id),
+            )
+            if owner_id is None:
+                return False
+            await conn.fetchrow(
+                "SELECT unit_id FROM run_queue WHERE unit_id=$1 FOR UPDATE", owner_id
+            )
+            job = await conn.fetchrow(
+                "SELECT status,context FROM jobs WHERE id=$1 FOR UPDATE", owner_id
+            )
+            operation = await conn.fetchrow(
+                "SELECT * FROM vm_idle_operations WHERE id=$1 AND claim_token=$2 "
+                "AND claimed_by=$3 AND claim_expires_at>clock_timestamp() "
+                "AND closed_at IS NULL FOR UPDATE",
+                UUID(operation_id),
+                token,
+                claimant,
+            )
+            if job is None or operation is None:
+                return False
+            context = _object(job["context"])
+            vm = _object(context.get("vm"))
+            if (
+                job["status"] != "completed"
+                or operation["phase"] not in {"releasing", "release_held"}
+                or operation["terminal_source_command_id"] is None
+                or vm.get("status") != "suspending"
+                or vm.get("_suspend_remote_io_closed") != operation_id
+                or _uuid(vm.get("provision_generation"))
+                != operation["provision_generation"]
+                or _uuid(vm.get("vm_uid")) != operation["vm_uid"]
+                or await conn.fetchval(
+                    "SELECT EXISTS(SELECT 1 FROM vm_workspace_cleanup_admissions "
+                    "WHERE owner_kind='job' AND owner_id=$1 AND completed_at IS NULL)",
+                    owner_id,
+                )
+            ):
+                return False
+            # As it was before the release: the save goes over SSH.
+            vm["status"] = "ready"
+            del vm["_suspend_remote_io_closed"]
+            context["vm"] = vm
+            context["_job_terminal_vm_cleanup"] = {
+                "version": 1,
+                "source": "approve",
+                "provision_generation": vm["provision_generation"],
+            }
+            await conn.execute(
+                "UPDATE jobs SET context=$2::jsonb WHERE id=$1",
+                owner_id,
+                json.dumps(context),
+            )
+            await conn.execute(
+                "UPDATE vm_idle_operations SET phase='superseded',reason=$2,"
+                "closed_at=clock_timestamp(),last_progress_at=clock_timestamp(),"
+                "retry_after=NULL,claimed_by=NULL,claim_expires_at=NULL WHERE id=$1",
+                operation["id"],
+                DISK_GOES_WITH_VM,
+            )
+        logger.info(
+            "VM of approved job %s does not fall asleep, its disk would go with it: "
+            "its files are saved, then it is deleted",
+            owner_id,
+        )
+        return True
 
     async def admit_release(
         self,
@@ -4563,6 +4674,20 @@ class VMIdleLifecycleService:
         )
 
     async def _held_for_disk(self, operation: Mapping[str, Any], risk: str) -> bool:
+        if (
+            risk == DISK_GOES_WITH_VM
+            and operation.get("terminal_source_command_id") is not None
+            and await self.store.leave_release_to_job_end(
+                str(operation["id"]),
+                token=operation["claim_token"],
+                claimant=self.claimant,
+            )
+        ):
+            return True
+        held_for = operation.get("reason")
+        if risk == DISK_UNCONFIRMED and held_for == "process_zero_unproven":
+            # The next pass must still know that the guest did not answer.
+            return await self._held(operation, held_for)
         return await self._held(
             operation,
             risk,

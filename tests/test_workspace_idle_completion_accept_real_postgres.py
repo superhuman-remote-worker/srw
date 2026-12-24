@@ -401,19 +401,19 @@ async def test_fast_pinned_phase_report_freezes_delivered_source_before_202(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("takes_its_disk", [False, True, None])
 async def test_fast_pinned_final_review_approves_immediate_exact_no_wake_stop(
-    pg, monkeypatch
+    pg, monkeypatch, tmp_path, takes_its_disk
 ):
     from pathlib import Path
     from unittest.mock import AsyncMock
     from orchestrator.database.postgres import PostgresDB
-    from orchestrator.services.completion_control import CompletionControl
-    from orchestrator.services.vm_idle_lifecycle import VMIdleLifecycleStore
     from orchestrator.services.vm_idle_phase_approval import review_source_snapshot
     from shared.pinned_session_identity import PinnedJobRecipient
     from shared.pinned_job_delivery import pinned_job_delivery_proof
     from shared.workspace_contract import pinned_dispatch_authority_jsonb_sql
     from tests.test_completion_finalizer_real_postgres import _pool_db, _claimed_runner
+    from tests.test_vm_idle_terminal_review_real_postgres import controls_for
     from tests.test_workspace_idle_completion_publish_real_postgres import (
         through_status,
     )
@@ -516,27 +516,36 @@ async def test_fast_pinned_final_review_approves_immediate_exact_no_wake_stop(
         job = await conn.fetchrow("SELECT * FROM jobs WHERE id=$1", job_id)
     snapshot = review_source_snapshot(dict(job))
     assert snapshot is not None
-    control = CompletionControl(db, AsyncMock())
-    claim = await control.claim_job(
-        job_id,
-        source="public_approve",
-        expected_status="pending_review",
-        expected_lane="pinned",
-        terminal_review_source=snapshot,
+    controls = await controls_for(
+        db, monkeypatch, tmp_path, takes_its_disk=takes_its_disk
     )
-    async with control.finish_claim(claim) as (conn, _):
-        operation = await VMIdleLifecycleStore(db).approve_terminal_review_on_conn(
-            conn,
-            job_id=str(job_id),
-            claim_id=str(claim.claim_id),
-            expected_source=snapshot,
-            publication={"version": 1, "job_id": str(job_id)},
+    monkeypatch.setattr(type(controls), "publish_terminal_review", AsyncMock())
+    controls.dependencies.forge.is_initialized = False
+    monkeypatch.setattr(
+        "orchestrator.services.completion.apply_terminal_job_side_effects",
+        AsyncMock(return_value={}),
+    )
+    result = await controls.approve_job(
+        str(job_id), user={"id": "reviewer"}, job=dict(job), request=None
+    )
+    assert result["status"] == "approved"
+    async with pg.acquire() as conn:
+        ended = await conn.fetchrow("SELECT * FROM jobs WHERE id=$1", job_id)
+        operation = await conn.fetchrow(
+            "SELECT * FROM vm_idle_operations WHERE owner_id=$1", job_id
         )
-        assert operation is not None
-        await conn.execute(
-            "UPDATE jobs SET status='completed',assigned_agent_id=NULL WHERE id=$1",
-            job_id,
-        )
+    assert ended["status"] == "completed" and ended["assigned_agent_id"] is None
+    context = json.loads(ended["context"])
+    if takes_its_disk is not False:
+        # No sleep: the VM goes by the ordinary end of a Job.
+        assert operation is None and context["vm"]["status"] == "ready"
+        assert context["_job_terminal_vm_cleanup"] == {
+            "version": 1,
+            "source": "approve",
+            "provision_generation": vm["provision_generation"],
+        }
+        return
+    assert "_job_terminal_vm_cleanup" not in context
     assert operation["release_kind"] == "pinned_job"
     assert operation["terminal_source_command_id"] == UUID(accepted.command_id)
     assert not operation["wake_requested"]

@@ -92,8 +92,9 @@ class GuestStopObserver:
                 )
                 if watch.outcome == "killed":
                     log.warning(
-                        "The guest of %s (Job or Session %s) was killed, it did not "
-                        "shut down. Files written shortly before may be missing.",
+                        "The guest of %s (Job or Session %s) did not shut down "
+                        "normally: it was stopped after its time, or it crashed. "
+                        "Files written shortly before may be missing.",
                         name,
                         name.removeprefix("agent-vm-"),
                     )

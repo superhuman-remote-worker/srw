@@ -1188,7 +1188,7 @@
         "startTimedOut": "The workspace did not start in time; SRW tries again by itself.",
         "startOverdue": "The workspace has not started in time. SRW takes it as soon as it is up. If this stays, cancel the job or end the session.",
         "diskMissing": "The disk of the workspace cannot be found, so the workspace cannot start. Cancel the job or end the session.",
-        "diskGoesWithVm": "SRW keeps this workspace running, because its disk could be deleted together with it. Please contact your administrator.",
+        "diskGoesWithVm": "SRW keeps this workspace running, because its disk could be deleted together with it. Please contact your administrator. Messages you send wait until this is solved.",
         "settingsChanged": "The settings of this job changed after it started, so its workspace cannot start again. Cancel the job and create a new one.",
         "timeLimitPassed": "The time limit of this job has passed, so its workspace cannot start again. Cancel the job and create a new one."
       },

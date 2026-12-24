@@ -1089,6 +1089,8 @@ class CreationActuator:
             # Already-issued VM observation/adoption returned above. All paths
             # below would grant a fresh effect and require authoritative absence.
             _mark_creation_stage("prepublish_absence")
+            if await self.controller._is_shutting_down("agent-vm-" + row["job_id"]):
+                return {**pending, "reason": "capacity_wait"}
             await self.require_vm_absent(row)
             _mark_creation_stage("configuration")
             resolved = resolve_creation_configuration(self.controller, request)

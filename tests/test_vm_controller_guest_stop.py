@@ -69,6 +69,8 @@ async def test_outcome(phases, outcome, caplog):
     assert len(warnings) == (outcome == "killed")
     if warnings:
         assert "owner-1" in warnings[0] and "may be missing" in warnings[0]
+        # KubeVirt has one phase for a guest that was killed and one that crashed.
+        assert "crashed" in warnings[0] and "killed" not in warnings[0]
 
 
 @pytest.mark.asyncio
@@ -116,8 +118,9 @@ async def test_memory_is_bounded():
     cluster = Cluster("Succeeded")
     for number in range(300):
         cluster.observer.watch(**{**MACHINE, "generation": f"generation-{number}"})
-    # What was dropped is not read any more either.
-    assert len(asyncio.all_tasks()) <= 300 + 1
+    # What was dropped is not followed any more either.
+    followed = asyncio.all_tasks() - {asyncio.current_task()}
+    assert sum(not task.cancelling() for task in followed) == 256
     await asyncio.sleep(0)
     await asyncio.sleep(0)
 

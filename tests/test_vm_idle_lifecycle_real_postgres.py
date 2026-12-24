@@ -1682,6 +1682,12 @@ async def test_an_unreachable_stateless_vm_falls_asleep_on_the_second_try(
     assert await one_pass() == ("release_held", "process_zero_unproven")
     assert controller.deletes == []
 
+    # One pass without an answer about the disk does not take the try back.
+    ask, controller._query_http = controller._query_http, AsyncMock(return_value=None)
+    assert await one_pass() == ("release_held", "process_zero_unproven")
+    controller._query_http = ask
+    assert controller.deletes == []
+
     assert await one_pass() == ("release_held", "retry_pending")
     assert controller.deletes == [{"purge_disk": False}]
     assert await one_pass() == ("release_held", "retry_pending")

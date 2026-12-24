@@ -7133,6 +7133,10 @@ class PostgresDB:
                           j.context->'vm'->>'provision_generation'
                       AND idle.pvc_uid::text=
                           j.context->'vm'->>'rootdisk_pvc_uid'
+                      -- This VM was never stopped by the sleep, which gave it
+                      -- back to the ordinary end.
+                      AND NOT (idle.phase='superseded' AND idle.reason
+                          IS NOT DISTINCT FROM 'disk_goes_with_vm')
                   )
                 ORDER BY j.id LIMIT $1
                 """,
