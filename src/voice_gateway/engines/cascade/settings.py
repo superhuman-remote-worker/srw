@@ -91,7 +91,7 @@ STAGE_TIMEOUT_SECS = 8.0
 
 #: The formats a stage can speak, its default first (``formats``).
 APIS = {
-    "stt": ("openai-transcriptions",),
+    "stt": ("openai-transcriptions", "elevenlabs"),
     "llm": ("openai-chat",),
     "tts": ("openai-speech", "elevenlabs"),
 }
@@ -123,8 +123,12 @@ class SttSettings(Stage):
 @dataclass(frozen=True)
 class LlmSettings(Stage):
     api: str = APIS["llm"][0]
-    temperature: float = 0.3
-    max_tokens: int = 300
+    #: None: not sent (``null`` in the profile), here and for ``max_tokens``.
+    temperature: float | None = 0.3
+    max_tokens: int | None = 300
+    #: The field that carries ``max_tokens``: OpenAI's newer models only take
+    #: ``max_completion_tokens``, other servers only know ``max_tokens``.
+    max_tokens_field: str = "max_tokens"
     #: Role for the gateway's own notes (back-office commentary, thinking,
     #: steering instructions): "system" when the model's chat template accepts
     #: a system message mid-conversation, else "user".
@@ -261,6 +265,13 @@ def _integer(raw: dict, key: str, label: str, default: int, low: int, high: int)
     return value
 
 
+def _unless_null(raw: dict, key: str, read, label: str, *limits):
+    """The setting as ``read`` reads it; None when the profile says null."""
+    if key in raw and raw[key] is None:
+        return None
+    return read(raw, key, label, *limits)
+
+
 def _boolean(raw: dict, key: str, label: str, default: bool) -> bool:
     value = raw.get(key, default)
     if not isinstance(value, bool):
@@ -355,20 +366,35 @@ def _stage(raw, label: str, extra: set[str], base: Path | None) -> dict:
 
 def _stt(raw, label: str, base: Path | None) -> SttSettings:
     stage = _stage(raw, label, {"prompt"}, base)
-    return SttSettings(**stage, prompt=_optional_text(raw, "prompt", label))
+    prompt = _optional_text(raw, "prompt", label)
+    if prompt is not None and stage["api"] == "elevenlabs":
+        raise ConfigError(
+            f"{label}.prompt is not part of ElevenLabs' format; "
+            "list the words under extra_body.keyterms"
+        )
+    return SttSettings(**stage, prompt=prompt)
 
 
 def _llm(raw, label: str, base: Path | None) -> LlmSettings:
     stage = _stage(
-        raw, label, {"temperature", "max_tokens", "note_role", "prewarm"}, base
+        raw,
+        label,
+        {"temperature", "max_tokens", "max_tokens_field", "note_role", "prewarm"},
+        base,
     )
     role = raw.get("note_role", "system")
     if role not in {"system", "user", "developer"}:
         raise ConfigError(f"{label}.note_role must be system, user or developer")
+    max_tokens_field = raw.get("max_tokens_field", "max_tokens")
+    if max_tokens_field not in {"max_tokens", "max_completion_tokens"}:
+        raise ConfigError(
+            f"{label}.max_tokens_field must be max_tokens or max_completion_tokens"
+        )
     return LlmSettings(
         **stage,
-        temperature=_number(raw, "temperature", label, 0.3, 0.0, 2.0),
-        max_tokens=_integer(raw, "max_tokens", label, 300, 16, 4096),
+        temperature=_unless_null(raw, "temperature", _number, label, 0.3, 0.0, 2.0),
+        max_tokens=_unless_null(raw, "max_tokens", _integer, label, 300, 16, 4096),
+        max_tokens_field=max_tokens_field,
         note_role=role,
         prewarm=_boolean(raw, "prewarm", label, True),
     )
