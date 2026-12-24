@@ -13,7 +13,9 @@ container workspace and carries a one-time notice for the job's agent:
   some of them apart (:data:`RESTORE_STORE_UNAVAILABLE`,
   :data:`RESTORE_POD_NOT_CREATED`, :data:`RESTORE_POD_FAILED_TO_START`,
   :data:`RESTORE_POD_START_TIMED_OUT`, :data:`RESTORE_VOLUME_MISSING`,
-  :data:`RESTORE_VOLUME_REPLACED`).
+  :data:`RESTORE_VOLUME_REPLACED`, :data:`RESTORE_WAITS_FOR_LAST_POD`).
+- ``wait_told_at``: when an administrator was last told that a restore waits
+  for the job's last Pod (:func:`note_wait_for_last_pod`).
 - ``volume_loss_accepted``: the UID of the volume claim a person gave up when
   they resumed a job held for :data:`RESTORE_VOLUME_MISSING`. Only that
   claim's loss is accepted, and only while no other claim has its name; the
@@ -115,6 +117,9 @@ RESTORE_POD_FAILED_TO_START = "workspace pod failed to start"
 #: ``last_error`` of a restore whose new Pod was not attested by its restore
 #: start deadline (``container_restore_start_deadline_seconds``).
 RESTORE_POD_START_TIMED_OUT = "workspace pod did not start in time"
+#: ``last_error`` of a restore that waits until its last Pod, which was given
+#: up, has stopped. No failure: it is not counted.
+RESTORE_WAITS_FOR_LAST_POD = "the last workspace pod has not stopped"
 
 _ERROR_MAX_CHARS = 300
 _ZERO_RECORD = {"attempts": 0, "last_error": None, "held": False, "held_at": None}
@@ -219,6 +224,30 @@ async def record_restore_attempt(
             record["held"] = True
         await _write_record(conn, job_uuid, record, key)
         return record
+
+
+async def note_wait_for_last_pod(pool, *, job_id: str) -> bool:
+    """Record that a sleeping job's restore waits until its last Pod has
+    stopped. True when somebody is to be told: the wait begins, or it was
+    told an hour ago. The next failed or finished restore writes over it."""
+    async with pool.acquire() as conn:
+        return (
+            await conn.fetchval(
+                "UPDATE jobs SET context=jsonb_set(context,'{workspace_restore}',"
+                "$2::jsonb||COALESCE(context->'workspace_restore','{}'::jsonb)||"
+                "jsonb_build_object('last_error',$3::text,'wait_told_at',now())) "
+                "WHERE id=$1 "
+                "AND context->'workspace_container'->>'status'='suspended' "
+                "AND (context->'workspace_restore'->>'last_error' "
+                "IS DISTINCT FROM $3::text "
+                "OR (context->'workspace_restore'->>'wait_told_at')::timestamptz "
+                "<= now() - interval '1 hour') RETURNING true",
+                _job_uuid(job_id),
+                json.dumps(_ZERO_RECORD),
+                RESTORE_WAITS_FOR_LAST_POD,
+            )
+            is True
+        )
 
 
 async def hold_restore_for_volume(
@@ -653,6 +682,7 @@ __all__ = [
     "RESTORE_VOLUME_HOLDS",
     "RESTORE_VOLUME_MISSING",
     "RESTORE_VOLUME_REPLACED",
+    "RESTORE_WAITS_FOR_LAST_POD",
     "VOLUME_REPLACED_MESSAGE",
     "WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY",
     "accepted_volume_loss",
@@ -664,6 +694,7 @@ __all__ = [
     "drop_accepted_volume_loss",
     "git_rebuild_expected",
     "hold_restore_for_volume",
+    "note_wait_for_last_pod",
     "pending_notice_fields",
     "read_restore_record",
     "record_kept_after_release",

@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -717,6 +718,69 @@ async def test_a_claim_that_cannot_be_checked_does_not_stop_a_new_workspace(
     assert (await job_row(db, w.job_id))["status"] == "failed"
 
 
+async def job_without_a_volume(db, monkeypatch, tmp_path, *, lane, state):
+    """A job whose Pod has no volume: ``never`` had one and sleeps, or was
+    ended, lost its own with that, and was resumed while volumes were off. It
+    is ``awake`` or ``asleep`` then."""
+    w = await job_asleep(db, monkeypatch, lane=lane, volume=state != "never")
+    if state != "never":
+        controls = await end_controls(db, w, commands_on=lane == "stateless")
+        await cancel(db, w, controls)
+        await sweep(w)
+        assert w.cluster.resources == {}
+        w.provisioner._pvc_enabled = False
+        await resume_for_a_new_workspace(db, tmp_path, w)
+        await dispatched(db, w, monkeypatch)
+        assert "pod" in w.cluster.resources and w.new_claims == []
+        await write_past_the_guards(  # its agent gave it back
+            db,
+            "UPDATE jobs SET status='paused',assigned_agent_id=NULL WHERE id=$1",
+            w.job_id,
+        )
+    if state == "asleep":
+        [pod] = w.restore.created
+        slept = {"expected_runtime_incarnation": pod}
+        intent = await w.provisioner.prepare_workspace_cleanup_intent(
+            w.owner,
+            **slept,
+            target_disposition="suspended",
+            reclaim_shared_resources=False,
+            suspended_at=datetime.now(timezone.utc).isoformat(),
+            snapshot_restore_required=True,
+        )
+        await w.provisioner.reconcile_workspace_cleanup_intent(
+            w.owner, **slept, intent_generation=int(intent["intent_generation"])
+        )
+        [asleep] = await cleanup_intents_of(db, w, pod)
+        assert (asleep["result_kind"], asleep["pvc_uid"]) == ("settled", None)
+    w.provisioner._pvc_enabled = True
+    return w
+
+
+@pytest.mark.asyncio
+@LANES
+@pytest.mark.parametrize("state", ["never", "asleep", "awake"])
+async def test_a_job_without_a_volume_leaves_a_claim_that_has_its_name(
+    db, monkeypatch, tmp_path, caplog, lane, state
+):
+    """No record names that claim, so files of somebody may be in it."""
+    w = await job_without_a_volume(db, monkeypatch, tmp_path, lane=lane, state=state)
+    other = str(uuid4())
+    w.cluster.resources["pvc"] = a_claim(w, other)
+    controls = await end_controls(db, w, commands_on=lane == "stateless")
+
+    with caplog.at_level(logging.WARNING):
+        await cancel(db, w, controls)
+        for _ in range(2):
+            await sweep(w)
+
+    assert set(w.cluster.resources) == {"pvc"} and the_claim(w) == other
+    told = [r for r in caplog.records if "leaves volume claim" in r.getMessage()]
+    assert len(told) == 1 and str(w.job_id) in told[0].getMessage()
+    assert (await delete(db, w, controls))["status"] == "deleted"
+    assert await db.get_job(str(w.job_id)) is None and the_claim(w) == other
+
+
 async def a_claim_made_without_a_record(db, w):
     """A settled creation of the job made the claim that is there now, and was
     cut off before it recorded that claim. Returns its UID."""
@@ -808,3 +872,10 @@ async def test_a_claim_is_foreign_when_no_record_of_the_job_names_it(db, monkeyp
     )
     # It ended before it recorded the claim it made.
     assert await foreign(str(uuid4()), made_by=str(creation["id"])) is False
+    await write_past_the_guards(
+        db,
+        "UPDATE managed_repository_workspace_cleanup_intents SET pvc_uid=NULL "
+        "WHERE owner_id=$1",
+        w.job_id,
+    )
+    assert await foreign(str(uuid4())) is True  # it never had one

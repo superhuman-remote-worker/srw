@@ -56,6 +56,7 @@ from orchestrator.services.job_workspace_restore_record import (
     bound_namespace,
     claim_restored_from,
     hold_restore_for_volume,
+    note_wait_for_last_pod,
     record_restore_attempt,
     record_restore_success,
 )
@@ -1261,8 +1262,17 @@ class WorkspaceSuspensionService:
     ) -> bool:
         """Cancel the open restore creation of a job that stays asleep, and
         remove the Pod it bound, if any. False while that is not finished; the
-        background clean-up then finishes it."""
+        background clean-up then finishes it.
+
+        Once its Pod is being deleted, only a read asks whether it has
+        stopped: waiting for that here would hold the workspace's mutation
+        guard, and Cancel of the job needs it.
+        """
         provisioner = self._container_provisioner
+        if await self._given_up_creation_is_open(
+            owner.id
+        ) and await self._last_pod_still_stops(owner):
+            return False
         try:
             async with asyncio.timeout(RESTORE_POD_RETIREMENT_TIMEOUT_SECONDS):
                 cancelled = await provisioner.request_workspace_creation_cancellation(
@@ -1278,6 +1288,28 @@ class WorkspaceSuspensionService:
             isinstance(cancelled, dict)
             and cancelled.get("reconciliation_outcome") == "retryable"
         )
+
+    async def _last_pod_still_stops(self, owner: WorkspaceOwner) -> bool:
+        """Whether the Pod of a given-up creation is being deleted and has not
+        stopped, or could not be read. Tells an administrator which Pod that
+        is when the wait begins, and once an hour."""
+        try:
+            pod = await self._container_provisioner.read_workspace_pod(owner)
+        except _POD_READ_ERRORS:
+            return True
+        if pod is None or not pod.still_stopping:
+            return False
+        if await note_wait_for_last_pod(self._db, job_id=owner.id):
+            logger.warning(
+                "The workspace of job %s cannot start yet: its last Pod %s (UID "
+                "%s) on node %s is being deleted and has not stopped. The job goes "
+                "on by itself once it has, and can be cancelled until then.",
+                owner.id,
+                owner.pod_name,
+                pod.runtime_incarnation,
+                pod.node,
+            )
+        return True
 
     async def _retire_unrestored_restore_pod(
         self,

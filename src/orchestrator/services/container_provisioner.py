@@ -434,12 +434,16 @@ class WorkspacePodObservation:
 
     ``stopped``: the cluster reports the Pod as finished and none of its
     containers runs. Its emptyDir is gone then, the object may still be there.
+    ``still_stopping``: it is being deleted, and nothing shows yet that all
+    its containers have ended. ``node`` is where it runs.
     """
 
     runtime_incarnation: str
     phase: str | None
     terminating: bool
     stopped: bool = False
+    still_stopping: bool = False
+    node: str | None = None
 
 
 @dataclass(frozen=True)
@@ -478,7 +482,8 @@ class WorkspaceTeardownIdentity:
     destructive call later carries the corresponding UID precondition.
 
     ``pvc_made_by`` is no identity: the creation the volume claim says it was
-    made by, for ``job_workspace_claim_is_foreign``.
+    made by, for ``job_workspace_claim_is_foreign``. Neither is ``pvc_on_pod``:
+    the Pod was there and mounts the claim, which was not only found by name.
     """
 
     pod_uid: str | None
@@ -489,6 +494,7 @@ class WorkspaceTeardownIdentity:
     ssh_host_key_fingerprint: str | None = None
     ssh_port: int = 30022
     pvc_made_by: str | None = field(default=None, compare=False)
+    pvc_on_pod: bool = field(default=False, compare=False)
 
 
 def _canonical_runtime_uuid(value: Any, *, label: str) -> str:
@@ -9096,16 +9102,22 @@ class ContainerProvisioner:
         read_claim = getattr(type(self._db), "get_job_workspace_claim", None)
         if owner.kind == "job" and callable(read_claim):
             # The capture reads the claim by its name. What the job sleeps on,
-            # or what its end deletes, is the claim this Pod was made on.
+            # or what its end deletes, is the claim this Pod was made on. When
+            # no record names that one, the Pod itself does while it is there.
             recorded_claim = await read_claim(
                 self._db, owner.id, runtime_incarnation=runtime
             )
-            if recorded_claim not in (None, identity.pvc_uid) and (
-                identity.pvc_uid is None
-                or await self._db.job_workspace_claim_is_foreign(
-                    owner.id,
-                    pvc_uid=identity.pvc_uid,
-                    made_by=identity.pvc_made_by,
+            named_by_pod = recorded_claim is None and identity.pvc_on_pod
+            if (
+                recorded_claim != identity.pvc_uid
+                and not named_by_pod
+                and (
+                    identity.pvc_uid is None
+                    or await self._db.job_workspace_claim_is_foreign(
+                        owner.id,
+                        pvc_uid=identity.pvc_uid,
+                        made_by=identity.pvc_made_by,
+                    )
                 )
             ):
                 identity = replace(identity, pvc_uid=recorded_claim)
@@ -10107,7 +10119,8 @@ class ContainerProvisioner:
         claim is deleted here, by its UID, only when a settled ``preserve``
         intent of an earlier Pod of this workspace recorded it
         (``get_preserved_workspace_pvc_uids``); any other claim is kept, and
-        the reclaim stays retryable.
+        the reclaim stays retryable. A claim that is not the job's, by the
+        job's records, stays as well, but the reclaim goes on.
         """
 
         name = _pvc_name_for(owner)
@@ -10119,6 +10132,9 @@ class ContainerProvisioner:
             )
         except Exception as error:
             return getattr(error, "status", None) == 404
+        if owner.kind == "job" and await self._claim_is_foreign(owner, claim):
+            self._log_other_claim_left(owner)
+            return True
         try:
             uid: str | None = self._require_stateless_pvc_identity(
                 claim,
@@ -13161,6 +13177,7 @@ class ContainerProvisioner:
             service_uid=service_uid,
             seed_configmap_uid=seed_configmap_uid,
             pvc_made_by=pvc_made_by,
+            pvc_on_pod=pvc_uid is not None and not pod_absent,
         )
 
     async def capture_terminal_workspace_identity(
@@ -13194,6 +13211,8 @@ class ContainerProvisioner:
             pod_ip=attestation.pod_ip,
             ssh_host_key_fingerprint=attestation.ssh_host_key_fingerprint,
             ssh_port=attestation.port,
+            pvc_made_by=identity.pvc_made_by,
+            pvc_on_pod=identity.pvc_on_pod,
         )
 
     async def classify_workspace_teardown_identity(
@@ -15222,13 +15241,15 @@ class ContainerProvisioner:
             raise
         metadata = getattr(pod, "metadata", None)
         phase = getattr(getattr(pod, "status", None), "phase", None)
+        terminating = getattr(metadata, "deletion_timestamp", None) is not None
+        ended = _pod_has_exact_process_zero(pod)
         return WorkspacePodObservation(
             runtime_incarnation=str(getattr(metadata, "uid", "") or ""),
             phase=phase,
-            terminating=getattr(metadata, "deletion_timestamp", None) is not None,
-            stopped=(
-                phase in ("Failed", "Succeeded") and _pod_has_exact_process_zero(pod)
-            ),
+            terminating=terminating,
+            stopped=phase in ("Failed", "Succeeded") and ended,
+            still_stopping=terminating and not ended,
+            node=_resource_field(getattr(pod, "spec", None), "node_name", "nodeName"),
         )
 
     async def _workspace_pod_has_stopped(

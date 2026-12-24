@@ -165,7 +165,7 @@ on, a container workspace reports `{"state": …, "since": …, "reason_code": �
 | `state` | Means |
 |---|---|
 | `releasing` | The workspace is being saved and its pod released. |
-| `suspended` | The workspace is asleep. A resume or a reply brings it back. |
+| `suspended` | The workspace is asleep. A resume or a reply brings it back. With the `reason_code` `last_pod_stopping` that was asked for, and it starts when its last pod has stopped. |
 | `waking` | The workspace is starting again from its saved files. |
 | `wake_held` | Bringing it back failed several times, or its volume is not there, and it waits for a resume. `reason_code` is `restore_failed`, `workspace_start_failed`, `snapshot_store_unavailable`, `volume_missing` or `volume_replaced`. |
 

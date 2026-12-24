@@ -26,6 +26,9 @@ from orchestrator.services import container_lifecycle_view as view_module
 from orchestrator.services.container_lifecycle_view import (
     container_job_lifecycle_view,
 )
+from orchestrator.services.job_workspace_restore_record import (
+    RESTORE_WAITS_FOR_LAST_POD,
+)
 from orchestrator.services import job_workspace_wake as wake_module
 from orchestrator.services.job_workspace_runtime import job_needs_vm
 from orchestrator.services.job_workspace_wake import (
@@ -319,6 +322,14 @@ def test_a_pod_retired_without_a_release_of_its_own_is_releasing(record, marker)
 def test_a_released_workspace_is_suspended_since_it_was_put_to_sleep():
     assert view(job(ws=asleep(), idle_release=release_record("released"))) == shown(
         "suspended", since=SUSPENDED_AT
+    )
+
+
+def test_a_workspace_that_waits_for_its_last_pod_says_so():
+    waits = {"attempts": 1, "last_error": RESTORE_WAITS_FOR_LAST_POD, "held": False}
+
+    assert view(job(ws=asleep(), workspace_restore=waits)) == shown(
+        "suspended", since=SUSPENDED_AT, reason_code="last_pod_stopping"
     )
 
 

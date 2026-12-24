@@ -919,6 +919,18 @@ pod is gone, so look at the namespace's events, not at the pod:
 quota, or an image that cannot be pulled. The Job can be cancelled while it is
 held.
 
+If the panel still shows **Workspace asleep** after a Resume, with **The workspace
+is waiting for a safe retry.**, the Job's last pod has not stopped yet. The
+orchestrator's log names the pod and its node (`cannot start yet`), once when the
+wait begins and then once an hour. The Job goes on by itself when the pod has
+stopped, and it can be cancelled until then. On a node that is lost a pod never
+stops. When you are sure that the node is off, remove the pod:
+
+```bash
+kubectl -n <workspace-namespace> delete pod <pod> --force --grace-period=0 --wait=false
+kubectl -n <workspace-namespace> patch pod <pod> -p '{"metadata":{"finalizers":null}}'
+```
+
 ## The IDE says it opened from the Git repository
 
 **Symptom.** The IDE of a Job that has ended shows **Opened from the Git

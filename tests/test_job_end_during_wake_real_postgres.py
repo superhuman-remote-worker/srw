@@ -26,6 +26,7 @@ from kubernetes.client.exceptions import ApiException
 from orchestrator.database.postgres import PostgresDB
 from orchestrator.services import container_provisioner as provisioner_module
 from orchestrator.services import workspace_suspension as suspension_module
+from orchestrator.services.container_lifecycle_view import container_job_lifecycle_view
 from orchestrator.services.container_provisioner import WorkspaceImagePullError
 from orchestrator.services.job_workspace_wake import WakeResult, WakeState
 from tests.test_container_idle_release_real_postgres import (
@@ -862,6 +863,154 @@ async def test_a_wake_waits_uncounted_for_a_pod_that_stops_slowly(
     await sweep(w)
     await wakes(db, w, service)
     assert len(w.restore.created) == 2
+
+
+async def waits_for_its_last_pod(db, w, monkeypatch):
+    """The wake's unpublished Pod is being deleted and does not stop; the first
+    look counted it and gave it up. Returns that Pod."""
+    await wake_stops(db, w, "bound")
+    pod = w.cluster.resources["pod"]
+    pod.metadata.deletion_timestamp = datetime.now(timezone.utc)
+    pod.spec.node_name = "node-7"
+    with monkeypatch.context() as short:
+        short.setattr(suspension_module, "RESTORE_POD_RETIREMENT_TIMEOUT_SECONDS", 1)
+        await wake(db, w, suspension_for(db, w, FakeExtract(db)), inline=True)
+    [creation] = await restore_reservations(db, w)
+    assert creation["cancel_requested_at"] is not None
+    assert creation["settled_at"] is None
+    return pod
+
+
+def the_guard(db, w):
+    return db.workspace_runtime_mutation_lock(
+        str(w.job_id), owner_kind="job", scope="workspace_container", wait=False
+    )
+
+
+@pytest.mark.asyncio
+@LANES
+@pytest.mark.parametrize("claim", ["present", "replaced"])
+async def test_a_job_that_waits_for_its_last_pod_can_be_cancelled(
+    db, monkeypatch, lane, claim
+):
+    """No look at the Pod holds the guard that the end needs."""
+    w = await job_asleep(db, monkeypatch, lane=lane, volume=True)
+    pod = await waits_for_its_last_pod(db, w, monkeypatch)
+    if claim == "replaced":
+        lose_the_claim(w, "replaced")
+    there = w.cluster.resources["pvc"].metadata.uid
+    service = suspension_for(db, w, FakeExtract(db))
+    controls = await end_controls(db, w, commands_on=lane == "stateless")
+
+    for _ in range(3):
+        look = asyncio.create_task(wake(db, w, service, inline=True))
+        await asyncio.sleep(0.5)
+        async with the_guard(db, w) as free:
+            assert free
+        assert await look == WakeResult(WakeState.WAKING)
+        restore = (await context_of(db, w))["workspace_restore"]
+        assert (restore["attempts"], restore["held"]) == (1, False)
+    look = asyncio.create_task(wake(db, w, service, inline=True))
+    await asyncio.sleep(0.5)
+    asyncio.get_running_loop().call_later(2, stop_every_container, pod)
+    await cancel(db, w, controls)
+    await look
+
+    await past_the_open_call(db, w)
+    await sweep(w)
+    [creation] = await restore_reservations(db, w)
+    assert (creation["phase"], creation["result_kind"]) == ("aborted", "aborted")
+    left = {"pvc": there} if claim == "replaced" else {}
+    assert {k: r.metadata.uid for k, r in w.cluster.resources.items()} == left
+    assert (await delete(db, w, controls))["status"] == "deleted"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ends", ["stops", "vanishes", "never-scheduled"])
+async def test_a_wake_goes_on_by_itself_when_its_last_pod_has_stopped(
+    db, monkeypatch, ends
+):
+    """The next look finishes the creation, without the background clean-up."""
+    w = await job_asleep(db, monkeypatch, lane="pinned", volume=True)
+    pod = await waits_for_its_last_pod(db, w, monkeypatch)
+    service = suspension_for(db, w, FakeExtract(db))
+    assert await wake(db, w, service, inline=True) == WakeResult(WakeState.WAKING)
+    if ends == "stops":
+        stop_every_container(pod)
+    elif ends == "vanishes":
+        vanishes(w, claim=False)
+    else:
+        pod.spec.node_name, pod.status.phase = None, "Pending"
+        pod.status.container_statuses = None
+
+    assert await wake(db, w, service, inline=True) == WakeResult(WakeState.WAKING)
+    assert "pod" not in w.cluster.resources
+    restore = (await context_of(db, w))["workspace_restore"]
+    assert (restore["attempts"], restore["held"]) == (1, False)
+    await wakes(db, w, service)
+    assert len(w.restore.created) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_last_pod_that_cannot_be_read_is_asked_again(db, monkeypatch):
+    w = await job_asleep(db, monkeypatch, lane="pinned", volume=True)
+    pod = await waits_for_its_last_pod(db, w, monkeypatch)
+    service = suspension_for(db, w, FakeExtract(db))
+    read = w.provisioner._core_api.read_namespaced_pod
+    reads, read.side_effect = read.side_effect, ApiException(status=500)
+    monkeypatch.setattr(
+        w.provisioner,
+        "request_workspace_creation_cancellation",
+        AsyncMock(side_effect=AssertionError("the guard is not taken")),
+    )
+
+    assert await wake(db, w, service, inline=True) == WakeResult(WakeState.WAKING)
+
+    read.side_effect = reads
+    restore = (await context_of(db, w))["workspace_restore"]
+    assert (restore["attempts"], restore["held"]) == (1, False)
+    assert w.cluster.resources["pod"] is pod
+
+
+@pytest.mark.asyncio
+async def test_the_wait_for_the_last_pod_is_told_and_shown(db, monkeypatch, caplog):
+    """One WARNING names the Pod and its node when the wait begins, and one an
+    hour later; the job's page says that the workspace waits."""
+    w = await job_asleep(db, monkeypatch, lane="pinned", volume=True)
+    pod = await waits_for_its_last_pod(db, w, monkeypatch)
+    service = suspension_for(db, w, FakeExtract(db))
+
+    def told():
+        lines = [r.getMessage() for r in caplog.records if "last Pod" in r.getMessage()]
+        for line in lines:
+            assert str(w.job_id) in line and pod.metadata.uid in line
+            assert w.owner.pod_name in line and "node node-7" in line
+        return len(lines)
+
+    async def shown():
+        view = container_job_lifecycle_view(await db.get_job(str(w.job_id)))
+        return view and (view["state"], view["reason_code"])
+
+    caplog.set_level("WARNING", logger=suspension_module.__name__)
+    assert (told(), await shown()) == (0, ("suspended", None))
+    for _ in range(3):
+        await wake(db, w, service, inline=True)
+        assert (told(), await shown()) == (1, ("suspended", "last_pod_stopping"))
+
+    await db.execute(
+        "UPDATE jobs SET context=jsonb_set(context,"
+        "'{workspace_restore,wait_told_at}',"
+        "to_jsonb(now() - interval '61 minutes')) WHERE id=$1",
+        w.job_id,
+    )
+    for _ in range(2):
+        await wake(db, w, service, inline=True)
+        assert told() == 2
+
+    stop_every_container(pod)
+    await wake(db, w, service, inline=True)
+    await wakes(db, w, service)
+    assert (told(), await shown()) == (2, None)
 
 
 @pytest.mark.asyncio

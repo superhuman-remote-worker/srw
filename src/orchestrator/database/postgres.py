@@ -24709,9 +24709,10 @@ class PostgresDB:
         """Whether the volume claim ``pvc_uid`` is another one than the job's,
         although it has their name.
 
-        True when the records of the job's workspace name claims, but not this
-        one. ``made_by`` is the creation the claim itself says it was made by:
-        a creation of this job that ended before it recorded its claim made it.
+        True when no record of the job's workspace names it. A job from before
+        creations were recorded, with no claim on record, is not judged.
+        ``made_by`` is the creation the claim itself says it was made by: a
+        creation of this job that ended before it recorded its claim made it.
         """
         try:
             job_uuid = UUID(str(job_id))
@@ -24733,7 +24734,8 @@ class PostgresDB:
                 "FROM managed_repository_workspace_cleanup_intents "
                 "WHERE owner_kind = 'job' AND owner_id = $1 "
                 "AND scope = 'workspace_container') "
-                "SELECT EXISTS(SELECT 1 FROM recorded WHERE pvc_uid IS NOT NULL) "
+                "SELECT (EXISTS(SELECT 1 FROM creations) "
+                "OR EXISTS(SELECT 1 FROM recorded WHERE pvc_uid IS NOT NULL)) "
                 "AND NOT EXISTS(SELECT 1 FROM recorded WHERE pvc_uid = $2) "
                 "AND NOT EXISTS(SELECT 1 FROM creations "
                 "WHERE id = $3 AND pvc_uid IS NULL)",

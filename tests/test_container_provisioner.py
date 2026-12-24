@@ -1528,6 +1528,23 @@ class TestReadWorkspacePod:
         )
 
     @pytest.mark.asyncio
+    async def test_a_pod_that_still_stops_names_its_node(self):
+        provisioner = self._provisioner()
+        provisioner._core_api.read_namespaced_pod.return_value = SimpleNamespace(
+            metadata=SimpleNamespace(
+                uid=self.RUNTIME, deletion_timestamp="2026-12-02T10:00:00Z"
+            ),
+            spec=SimpleNamespace(node_name="node-7"),
+            status=SimpleNamespace(phase="Running"),
+        )
+
+        pod = await provisioner.read_workspace_pod(
+            WorkspaceOwner.job("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
+        )
+
+        assert (pod.still_stopping, pod.stopped, pod.node) == (True, False, "node-7")
+
+    @pytest.mark.asyncio
     async def test_a_missing_pod_is_none(self):
         provisioner = self._provisioner()
         provisioner._core_api.read_namespaced_pod.side_effect = ApiException(status=404)
@@ -10424,6 +10441,11 @@ _LEFTOVER_CLAIM_OWNERS = [
 ]
 
 
+class _LeftoverClaimDB(SimpleNamespace):
+    async def job_workspace_claim_is_foreign(self, job_id, *, pvc_uid, made_by=None):
+        return False  # some record of the job names it
+
+
 class TestLeftoverWorkspaceClaim:
     """A terminal reclaim whose last Pod ran without a claim (an older version
     resumed the workspace without its volume) finds the claim an earlier Pod
@@ -10448,7 +10470,7 @@ class TestLeftoverWorkspaceClaim:
 
     @staticmethod
     def _db(*recorded):
-        return SimpleNamespace(
+        return _LeftoverClaimDB(
             get_preserved_workspace_pvc_uids=AsyncMock(return_value=frozenset(recorded))
         )
 
@@ -10577,7 +10599,7 @@ class TestLeftoverWorkspaceClaim:
     async def test_a_database_without_the_read_keeps_the_claim(self, owner, caplog):
         import logging
 
-        p = self._provisioner(SimpleNamespace())
+        p = self._provisioner(_LeftoverClaimDB())
         p._core_api.read_namespaced_persistent_volume_claim.return_value = self._claim(
             p, owner
         )

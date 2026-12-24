@@ -29,6 +29,7 @@ from orchestrator.services.job_workspace_restore_record import (
     RESTORE_STORE_UNAVAILABLE,
     RESTORE_VOLUME_MISSING,
     RESTORE_VOLUME_REPLACED,
+    RESTORE_WAITS_FOR_LAST_POD,
     WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY,
 )
 from orchestrator.services.job_workspace_runtime import (
@@ -73,7 +74,8 @@ def container_job_lifecycle_view(
        (:func:`~orchestrator.services.container_idle_release_store.open_release_of_current_pod`),
        else None.
     5. ``suspended`` with the restore marker: ``suspended`` since
-       ``suspended_at``.
+       ``suspended_at``, with the reason ``last_pod_stopping`` while the wake
+       waits until the last Pod has stopped.
     6. The marker with a status the wake restores from: ``waking``.
     7. The marker with any other status but ``deleted``, or ``suspended`` or
        ``restoring`` without it: ``wake_held``, ``restore_failed``; the wake
@@ -135,7 +137,15 @@ def container_job_lifecycle_view(
         and status != "deleted"
     ):
         if status == "suspended":
-            return _view("suspended", since=workspace.get("suspended_at"))
+            waits = (
+                isinstance(restore, dict)
+                and restore.get("last_error") == RESTORE_WAITS_FOR_LAST_POD
+            )
+            return _view(
+                "suspended",
+                since=workspace.get("suspended_at"),
+                reason_code="last_pod_stopping" if waits else None,
+            )
         if status in _WAKING_STATUSES:
             return _view("waking")
         return _view("wake_held", reason_code="restore_failed")
