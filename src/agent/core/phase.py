@@ -31,6 +31,7 @@ from shared.deliverable_contract import (
     normalize_deliverable,
     parse_required_deliverables,
 )
+from shared.runtime.live.contract import IDLE_END, CloseReason
 
 if TYPE_CHECKING:
     from shared.runtime.core.loader import AgentConfig
@@ -2132,6 +2133,8 @@ def on_tactical_phase_complete(
 
     if live_end is not None:
         failure = live_flag.get("failure")
+        if not failure and live_end == CloseReason.IDLE:
+            failure = IDLE_END
         why = f"{failure} " if failure else ""
         banner = (
             f"[LIVE SESSION ENDED: {live_end}] {why}The live session is over and "

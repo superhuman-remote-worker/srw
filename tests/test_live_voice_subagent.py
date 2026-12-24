@@ -973,7 +973,7 @@ class TestVoiceFailed:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "reason", ["expired", "connection_lost", "close_requested", "unknown"]
+        "reason", ["expired", "connection_lost", "close_requested", "unknown", "idle"]
     )
     async def test_every_ordinary_end_is_no_failure(self, tmp_path, pod, reason):
         sid = pod.open_session()
@@ -984,6 +984,11 @@ class TestVoiceFailed:
 
         assert ctx.consume_live_session_end() == reason
         assert ctx.live_session_failure is None
+        silence = (
+            "Ended: idle. Nobody spoke any more, so the line ended the session. "
+            "That is a normal end, not a fault.\n"
+        )
+        assert (silence in report_of(runtime, handle)) is (reason == "idle")
         await runtime.close()
 
     @pytest.mark.asyncio

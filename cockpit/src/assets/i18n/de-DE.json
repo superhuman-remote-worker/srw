@@ -961,7 +961,8 @@
         "expired": "Zeitlimit des Telefonats erreicht",
         "content": "Telefonat nach dem Gespräch beendet",
         "connection_lost": "Verbindung verloren",
-        "recorder_lost": "Gesprächsaufzeichnung getrennt"
+        "recorder_lost": "Gesprächsaufzeichnung getrennt",
+        "idle": "Beendet, weil niemand mehr sprach"
       },
       "connector": "Connector",
       "usage": "Nutzung: {{seconds}} s"

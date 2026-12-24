@@ -156,6 +156,24 @@ async def test_an_ordinary_end_goes_into_the_after_talk_step(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_an_end_after_silence_is_an_ordinary_end_and_says_so(tmp_path):
+    """The line hung up because nobody spoke (``idle_hangup_s``)."""
+    job = _live_job(tmp_path)
+    job.rebuild([write_file_call("during_the_talk"), _done()])
+    job.ctx.end_live_session("idle")
+
+    state = await job.start()
+
+    _assert_completed(state)
+    assert "failure" not in state["live_session_ended"]
+    assert (
+        "[LIVE SESSION ENDED: idle] Nobody spoke any more, so the line ended the "
+        "session. That is a normal end, not a fault. The live session is over and"
+        in request_text(job.llm.requests[1])
+    )
+
+
+@pytest.mark.asyncio
 async def test_a_resumed_job_does_its_after_talk_step(tmp_path):
     job = _live_job(tmp_path)
     job.ctx.end_live_session("voice_failed", failure=FAILURE)

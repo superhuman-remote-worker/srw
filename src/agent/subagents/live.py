@@ -73,9 +73,11 @@ import aiohttp
 
 from agent.subagents.driver import SubagentResult
 from shared.runtime.live.contract import (
+    IDLE_END,
     TERMINAL_SESSION_STATUSES,
     VOICE_FAILED,
     AppendKind,
+    CloseReason,
     DelegationCreated,
     EngineError,
     SessionClosed,
@@ -1478,7 +1480,8 @@ class LiveVoiceDriver:
                 "connector keeps covering it)."
             )
         elif self.failure is None:
-            lines.append(f"Ended: {state}.")
+            told = f" {IDLE_END}" if state == CloseReason.IDLE else ""
+            lines.append(f"Ended: {state}.{told}")
         elif state == VOICE_FAILED:
             lines.append(
                 f"Ended: {state}. {self.failure} The conversation broke off; the "

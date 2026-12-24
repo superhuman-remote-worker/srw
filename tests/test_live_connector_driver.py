@@ -204,6 +204,28 @@ class TestValidateConfig:
         assert (schema["minimum"], schema["maximum"]) == (0, high)
 
     @pytest.mark.asyncio
+    async def test_the_end_after_silence_is_offered_and_off(self):
+        """drivers/gpt-live-sip hangs up after this much quiet (config.go)."""
+        for value in (0, 37, 600):
+            normalized = await _validate(
+                {"model": "gpt-live-1", "idle_hangup_s": value}
+            )
+            assert normalized.config["idle_hangup_s"] == value
+        for value in (-1, 601, True, 1.5, "0", None):
+            error = await _refused({"model": "gpt-live-1", "idle_hangup_s": value})
+            assert error.status_code == 400
+            assert error.detail == "idle_hangup_s is 0 to 600 seconds"
+        # A line saved without it stays without it: the pod then never hangs up.
+        assert "idle_hangup_s" not in (await _validate({"model": "gpt-live-1"})).config
+        schema = GPT_LIVE_SIP_SPEC.config_schema["properties"]["idle_hangup_s"]
+        assert schema == {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 600,
+            "default": 0,
+        }
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("target", ["sip:+4969123@pbx.test", "tel:+4969123"])
     async def test_a_sip_or_tel_transfer_target(self, target):
         normalized = await _validate({"model": "gpt-live-1", "transfer_target": target})

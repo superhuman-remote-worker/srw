@@ -961,7 +961,8 @@
         "expired": "Call time limit reached",
         "content": "Call ended after the conversation",
         "connection_lost": "Connection lost",
-        "recorder_lost": "Call recorder disconnected"
+        "recorder_lost": "Call recorder disconnected",
+        "idle": "Ended because nobody spoke any more"
       },
       "connector": "Connector",
       "usage": "Usage: {{seconds}} s"
