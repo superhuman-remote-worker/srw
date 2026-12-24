@@ -63,6 +63,17 @@ export interface Automation {
   /** Whether a page can call this automation, computed by the server for a
    *  live one. Absent (an older server) = it cannot. */
   live_start?: LiveStartAccess | null;
+  /** The voice a live automation has while its shape names none, as it is
+   *  stored. Only when one automation is read or written, not in a list. */
+  voice_if_none?: VoiceIfNone | null;
+}
+
+/** Either a name and a model, or the problem: why the expert's voice cannot speak. */
+export interface VoiceIfNone {
+  from: 'expert' | 'line';
+  name: string | null;
+  model: string | null;
+  problem: string | null;
 }
 
 export interface LiveStartAccess {
@@ -88,6 +99,11 @@ export interface AutomationJobShape {
    *  default at each fire. Read only: it is set through the request's
    *  top-level `network_tier`, and a request's `job_shape` may not carry it. */
   network_tier?: NetworkTier;
+  /** Who speaks in the talks of a live automation: a stored voice by its id,
+   *  or one written here. Absent = the expert's own voice, else the line's. */
+  voice?: string | {inline: unknown};
+  /** What that voice should know. */
+  voice_prompt?: string;
 }
 
 /** Request shape for `POST /api/automations`. */
