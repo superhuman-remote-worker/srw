@@ -4776,7 +4776,8 @@ def build_auxiliary_llm_config(
         provider=aux.provider,
         extra_headers=aux.extra_headers,
         served_model=aux.served_model,
-        request_fields=aux.request_fields,
+        # Read again: job naming builds its section straight from the dispatch.
+        request_fields=read_request_fields(aux.request_fields),
         tls_pinned_cert=aux.tls_pinned_cert,
         temperature=aux.temperature,
         reasoning_level=aux.reasoning_level,

@@ -82,6 +82,10 @@ from shared.runtime.core.transport_resolution import (
     provider_base_url,
     same_endpoint,
 )
+from shared.request_fields import (
+    REQUEST_FIELDS_ENV_PREFIXES,
+    REQUEST_FIELDS_ENV_SUFFIX,
+)
 from shared.subscription_routing import subscription_request_headers
 from shared.tls_pinning import (
     TLS_PINNED_CERT_SUFFIX,
@@ -120,6 +124,7 @@ _SECTION_ROUTE_KEYS = (
     "base_url",
     "api_key",
     "served_model",
+    "request_fields",
     "client_protocol",
     "extra_headers",
     "tls_pinned_cert",
@@ -139,7 +144,13 @@ def clear_section_route(section: dict[str, Any]) -> None:
 
 def clear_env_route(env_keys: dict[str, Any], prefix: str) -> None:
     """Drop a flat-env helper's model and everything routed for it."""
-    for suffix in ("MODEL", "SERVED_MODEL", "API_KEY", TLS_PINNED_CERT_SUFFIX):
+    for suffix in (
+        "MODEL",
+        "SERVED_MODEL",
+        REQUEST_FIELDS_ENV_SUFFIX,
+        "API_KEY",
+        TLS_PINNED_CERT_SUFFIX,
+    ):
         env_keys.pop(f"{prefix}_{suffix}", None)
     for name in env_endpoint_names(prefix):
         env_keys.pop(name, None)
@@ -526,6 +537,10 @@ async def inject_model_credentials(
     # id, so a caller-chosen name could run one model at another row's rate.
     # `None` clears it on a session hot swap, like `extra_headers` above.
     section["served_model"] = meta.served_model_id if meta is not None else None
+    # The row's own request fields, under the same rule: they decide the price
+    # of a call, so they are the catalog's, never a caller's, and `None` clears
+    # them on a swap. One text, never merged with the previous model's.
+    section["request_fields"] = meta.request_fields_wire if meta is not None else None
     # The API shape the model is called with; `None` clears it on a swap.
     section["client_protocol"] = (
         effective_client_protocol(meta) if meta is not None else None
@@ -625,7 +640,9 @@ async def inject_env_key_credentials(
 
     ``{PREFIX}_MODEL`` stays the catalog id (sessions persist it and resolve it
     again on resume); ``{PREFIX}_SERVED_MODEL`` carries the name the provider
-    is sent, and is absent when that is the id itself.
+    is sent, and is absent when that is the id itself. For the slots whose
+    client sends a chat request, ``{PREFIX}_REQUEST_FIELDS`` carries the row's
+    request fields under the same rule.
 
     Sibling of :func:`inject_model_credentials` for capabilities that travel as
     flat env vars (vision, whisper, tts, ...) rather than structured config
@@ -662,6 +679,7 @@ async def inject_env_key_credentials(
         env_keys.get(name) for name in env_endpoint_names(prefix)
     ):
         env_keys.pop(f"{prefix}_SERVED_MODEL", None)
+        env_keys.pop(f"{prefix}_{REQUEST_FIELDS_ENV_SUFFIX}", None)
         return
 
     meta = None
@@ -676,6 +694,20 @@ async def inject_env_key_credentials(
         env_keys[f"{prefix}_SERVED_MODEL"] = meta.served_model_id
     else:
         env_keys.pop(f"{prefix}_SERVED_MODEL", None)
+    # The row's request fields, set or dropped the same way, for the clients
+    # that send a chat request.
+    env_keys.pop(f"{prefix}_{REQUEST_FIELDS_ENV_SUFFIX}", None)
+    fields = meta.request_fields_wire if meta is not None else None
+    if fields and prefix in REQUEST_FIELDS_ENV_PREFIXES:
+        env_keys[f"{prefix}_{REQUEST_FIELDS_ENV_SUFFIX}"] = fields
+    elif fields:
+        # Saving such a row is refused (request_fields_route_problem).
+        dependencies.logger.warning(
+            "Dispatch: model %r has request fields, which %s calls do not "
+            "send; give this use a catalog row without them.",
+            model_id,
+            prefix,
+        )
     if prefix == "CITATION_LLM":
         # The flat citation client speaks OpenAI chat unless told otherwise; a
         # row on the Anthropic shape names its client the way a model section's
