@@ -778,10 +778,10 @@ have read the home folder already. If End was cut off after it stored the
 snapshot, the next End finds it in the store and records it. So before the
 orchestrator removes a stopped pod, it asks the store for that snapshot. The pod
 stays while the snapshot is there and not recorded, and also while the store
-does not answer. Then it can hold up a drain of its node, and the orchestrator
-warns once for each pod
-`The stopped workspace Pod of session … stays`: make the store answer, or delete
-the session.
+does not answer. In both cases it can hold up a drain of its node. If the store
+does not answer, the orchestrator warns once for each pod
+`The stopped workspace Pod of session … stays`: make the store answer. Delete
+the session only if nobody needs the files: that removes the snapshot too.
 
 If the pod is gone or has stopped and no snapshot is recorded or found, End and
 Resume answer `Required emptyDir snapshot was not durably captured`, and the
@@ -796,7 +796,11 @@ the archive if somebody needs the files. **Deleting the session removes it.**
 
 If End answers `Required emptyDir snapshot could not be looked up in the store`,
 nothing is known about the files yet. Check that the store answers; the
-orchestrator asks again on its own.
+orchestrator asks again on its own. The orchestrator's warning
+`The snapshot of thread … could not be looked up in the store` names the answer.
+`partial` means that the archive is incomplete or damaged: the session cannot be
+ended with it, and a stopped pod stays until the session is deleted. Copy what
+is under `threads/<session>/history/` first if somebody needs it.
 
 ## A Job shows "Workspace start needs attention"
 
