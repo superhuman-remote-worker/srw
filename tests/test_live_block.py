@@ -3,12 +3,18 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import Any
 
 import pytest
+from jsonschema import Draft202012Validator
 
 from shared.runtime.core.subagent_roster import LiveEntryError, validate_roster_fragment
 from shared.runtime.live.live_block import (
+    ENGINE_MODEL_KEYS,
+    SPEECH_EAGERNESS,
+    VOICE_KEYS,
     LiveBlockError,
     Voice,
     engine_models,
@@ -117,6 +123,58 @@ class TestEngine:
         stages = {"stt": {"model": "a"}, "llm": {"model": "b"}, "tts": {"voice": "c"}}
         assert list(engine_models({"engine": stages})) == ["a", "b"]
         assert list(engine_models({"persona": "x"})) == []
+
+
+def _valid(value: Any, *, definition: str) -> bool:
+    """Whether ``config/schema.json`` takes ``value`` as this definition."""
+    schema = json.loads(Path("config/schema.json").read_text())
+    return Draft202012Validator(
+        {"$ref": f"#/$defs/{definition}", "$defs": schema["$defs"]}
+    ).is_valid(value)
+
+
+class TestTheSchemaSaysTheSame:
+    """An editor that reads ``config/schema.json`` marks what the check refuses."""
+
+    def test_the_fields(self):
+        defs = json.loads(Path("config/schema.json").read_text())["$defs"]
+        engine = defs["voiceEngine"]["properties"]
+        assert tuple(engine) == ENGINE_MODEL_KEYS
+        assert tuple(engine["speech_eagerness"]["enum"]) == SPEECH_EAGERNESS
+        voice = defs["voiceExpert"]["properties"]["live"]["properties"]
+        assert tuple(voice) == VOICE_KEYS
+        entry = defs["subagentRosterEntry"]["properties"]["live"]["properties"]
+        assert set(VOICE_KEYS) <= set(entry)
+
+    @pytest.mark.parametrize(
+        "engine",
+        [
+            GATEWAY,
+            {"model": "gpt-live-1.1", "voice_label": "Warm", "speech_eagerness": "low"},
+            {},
+            {"model": " "},
+            {"model": "m", "voice": ""},
+            {"model": "m", "voice": {"id": "voice_1"}},
+            {"model": "m", "speech_eagerness": "auto"},
+            {"model": "m", "api_key": "x"},
+            {"stt": {}, "llm": {}, "tts": {}},
+        ],
+    )
+    def test_an_engine_in_all_three_places(self, engine):
+        try:
+            validate_engine(engine, "engine")
+            taken = True
+        except LiveBlockError:
+            taken = False
+        assert _valid(engine, definition="voiceEngine") is taken
+        live = {"engine": engine, "prompt": "Slow."}
+        voice = {"driver": "live", "live": live}
+        assert _valid(voice, definition="voiceExpert") is taken
+        assert _valid(voice, definition="subagentRosterEntry") is taken
+
+    def test_a_job_s_text_in_a_voice(self):
+        assert not _valid(voice_config(facts="Pool: 9"), definition="voiceExpert")
+        assert _valid(voice_config(facts="Pool: 9"), definition="subagentRosterEntry")
 
 
 class TestARosterEntry:

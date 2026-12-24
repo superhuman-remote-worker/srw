@@ -592,6 +592,8 @@ def test_runtime_and_cockpit_schemas_agree_on_the_live_voice_entry():
         "facts",
         "facts_file",
         "greeting",
+        "engine",
+        "prompt",
         "voice",
         "answer_timeout_s",
         "texts",
