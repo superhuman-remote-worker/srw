@@ -56,6 +56,10 @@ for (const [look, theme] of Object.entries(THEMES)) {
     await voice.selectOption({index: 2});
     await expect(stage(page, 'tts')).toContainText(t.voices.consent);
     await openAll(page);
+    const checking = page.locator('app-voice-setting').filter({hasText: t.setting.talk.checking_phrases.label});
+    await checking.getByRole('button', {name: t.setting.talk.checking_phrases.nothing}).click();
+    await expect(checking.getByRole('button', {name: t.setting.reset})).toBeVisible();
+    await expect(checking.locator('textarea')).toHaveAttribute('placeholder', t.setting.talk.checking_phrases.nothing);
     await assertLayout(page, 'every setting');
     await wholePicture(page, `${look}-s2-every-setting`, 4200);
 
@@ -63,6 +67,7 @@ for (const [look, theme] of Object.entries(THEMES)) {
     await expect(page).toHaveURL(/\/voice-pipelines\/dddddddd-/);
     expect(await live(page)).toEqual({engine: {
       language: words() === de ? 'de' : 'en',
+      checking_phrases: [],
       stt: {model: 'scribe_v3', settings: {keyterms: ['Beispielhof', 'Seestraße']}},
       llm: {model: GEMMA, temperature: 0.5},
       tts: {

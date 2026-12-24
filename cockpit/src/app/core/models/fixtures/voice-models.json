@@ -90,10 +90,32 @@
         },
         "additionalProperties": false
       },
+      "checking_phrases": {
+        "type": "array",
+        "maxItems": 5,
+        "items": {
+          "type": "string",
+          "maxLength": 80,
+          "minLength": 1,
+          "pattern": "\\S"
+        },
+        "description": "What it may say when it looks something up; it picks one. None: in its own words."
+      },
+      "person_phrases": {
+        "type": "array",
+        "maxItems": 5,
+        "items": {
+          "type": "string",
+          "maxLength": 80,
+          "minLength": 1,
+          "pattern": "\\S"
+        },
+        "description": "What it may say when the caller wants a person; it picks one. No promise: whether they are put through is decided afterwards."
+      },
       "filler": {
         "type": "string",
         "maxLength": 80,
-        "description": "Said when it looks something up."
+        "description": "Said when it looks something up and said nothing itself."
       },
       "hold_after_secs": {
         "type": "number",
@@ -559,6 +581,12 @@
               "min_words": 2,
               "backchannels": []
             },
+            "checking_phrases": [
+              "One moment, I'll check."
+            ],
+            "person_phrases": [
+              "One moment, I'll ask."
+            ],
             "filler": "One moment.",
             "hold_after_secs": 6.0,
             "hold_max": 2,
@@ -610,6 +638,12 @@
   ],
   "sentences": {
     "de": {
+      "checking_phrases": [
+        "Einen Moment, ich schaue nach."
+      ],
+      "person_phrases": [
+        "Einen Moment, ich frage nach."
+      ],
       "filler": "Einen Moment, ich schaue nach.",
       "hold_phrases": [
         "Einen kleinen Moment noch, bitte.",
@@ -650,6 +684,12 @@
       ]
     },
     "en": {
+      "checking_phrases": [
+        "One moment, I'll check."
+      ],
+      "person_phrases": [
+        "One moment, I'll ask."
+      ],
       "filler": "One moment.",
       "hold_phrases": [
         "Just a moment longer, please.",
