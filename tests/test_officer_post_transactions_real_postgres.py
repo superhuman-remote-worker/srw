@@ -3386,6 +3386,7 @@ async def test_completion_merge_can_record_server_owned_evidence_manifest(db):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("claimed", [False, True], ids=["ordinary", "claimed"])
 async def test_delete_response_reports_only_an_actual_durable_claim(db, claimed):
+    from orchestrator.services.container_provisioner import container_provisioner
     from tests._b09_control_seams import delete_job
 
     seed = await _seed_post(db)
@@ -3429,6 +3430,8 @@ async def test_delete_response_reports_only_an_actual_durable_claim(db, claimed)
         patch("orchestrator.main.app.state.resources.gitea_client", gitea),
         patch("orchestrator.services.snapshot_service.snapshot_service", snapshots),
         patch("orchestrator.main.app.state.resources.vector_db", vector),
+        # Connected as in every orchestrator, here one without Kubernetes.
+        patch.object(container_provisioner, "_db", db),
     ):
         result = await delete_job(
             SimpleNamespace(headers={}, query_params={}), str(created["id"])
