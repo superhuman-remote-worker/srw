@@ -35,6 +35,12 @@ the expert's manifest, and it can be loaded when the agent chooses, at the
 start of a phase, or before a tool runs. The `use_skill` tool comes with the
 skills.
 
+A **voice** is an expert that only speaks: a live voice model and a few lines on
+how it talks. A live job, which talks with a person on the phone or from a page,
+has an ordinary expert for what the assistant is and knows, and a voice beside
+it. Another voice can be chosen without touching the expert
+([how](api.md#choose-the-voice-of-a-live-job)).
+
 ### Workspace
 
 A workspace is *where* the work happens. Choose one of four tiers:

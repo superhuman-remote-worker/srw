@@ -138,7 +138,7 @@ The fields most integrations use:
 | Field | Meaning |
 |---|---|
 | `description` | Required. What the agent should do. It is also how the job is listed until it has a name. A job you start with a longer task is named by your auxiliary model a few seconds after it is created; `PATCH /api/jobs/{id}` sets a name of your own. |
-| `expert` | The expert that runs the job: a bundled expert name such as `scholar` or `developer`, or the ID of an expert from the Cockpit. `GET /api/experts` lists what you can use. Leave it out to use the installation's default worker expert. An expert that names a skill you cannot see (another user's private skill) is refused with `422`, naming the skill. |
+| `expert` | The expert that runs the job: a bundled expert name such as `scholar` or `developer`, or the ID of an expert from the Cockpit. `GET /api/experts` lists what you can use; voices for live jobs are not experts for a job and have [a list of their own](#choose-the-voice-of-a-live-job). Leave it out to use the installation's default worker expert. An expert that names a skill you cannot see (another user's private skill) is refused with `422`, naming the skill. |
 | `project_id` | Run the job in a project. You need at least the editor role on it. |
 | `priority` | 0 to 10, default 5. |
 | `phases` | `true` or `false`: whether the job plans in phases. Without phases the job does its task directly and ends with `job_complete`; with phases it plans, works through todos in phases and reviews its result, for long work. Leave it out to use what the project default or the expert says, which is `false` unless one of them sets `phases`. A job that starts inside a live session (`live_session`) always plans in phases, so `false` is refused there. `GET /api/jobs` and `GET /api/jobs/{id}` return `phases` for each job (`null` for a job from before this setting and for one on a custom harness). |
@@ -429,7 +429,7 @@ curl -sS -X POST "https://api.example.com/api/automations" \
 | `prompt` | Required. What each job should do. |
 | `autonomy` | `full`, `review` (default), `partial`, `guided` or `dependent`. |
 | `config_override` | Settings for each job the automation starts. `{"phases": true}` makes each job plan in phases, for long work; without the key each job follows its expert. A value that is neither true nor false is refused with `422`, and so is `false` on an automation that answers live sessions (`trigger_type: live`). Reads show a credential in `llm.extra_headers` as `***`; sent back unchanged, it keeps the stored value. |
-| `job_shape` | The connectors and the workspace of each job, for every trigger type: `{"execution": {"connectors": {"<alias>": {"ref": {"name": "…"}}}}, "workspace": …}`, written as on a [job request](#create-a-job). The connectors you name are the job's whole selection; without `execution` each job gets your default connectors. Leave `workspace` out for the project's default, or send `null` for no workspace. A connector you cannot use is refused with `422` when you save, and a run whose connectors you have lost since is not started (`last_status` says why). |
+| `job_shape` | The connectors and the workspace of each job, for every trigger type: `{"execution": {"connectors": {"<alias>": {"ref": {"name": "…"}}}}, "workspace": …}`, written as on a [job request](#create-a-job). The connectors you name are the job's whole selection; without `execution` each job gets your default connectors. Leave `workspace` out for the project's default, or send `null` for no workspace. A connector you cannot use is refused with `422` when you save, and a run whose connectors you have lost since is not started (`last_status` says why). For `trigger_type: live` it also takes `voice` and `voice_prompt`: see [Choose the voice of a live job](#choose-the-voice-of-a-live-job). A `PATCH` replaces the whole `job_shape`, so send its other keys again. |
 | `project_id` | Runs the jobs in a project. You need at least the editor role on it. |
 | `network_tier` | The network of each job the automation starts (see [Network](#network)). Leave it out for the project's default at each run. It is checked when you save the automation and again each time it starts a job; a `PATCH` with `null` removes it. |
 | `enabled` | `false` creates the automation paused. |
@@ -511,6 +511,85 @@ To try again after such an answer or after `fire_limit`, use a new
 | `501` | `webrtc_unavailable` | A GPT-Live line cannot be talked to from a page in this version. |
 | `502` | `handoff_failed` | The job was created and the voice could not take the talk. `detail` has its `job_id` and `session_id`. |
 | `502`, `503` | `gateway_refused`, `gateway_failed`, `gateway_unreachable`, `line_not_ready`, `stopping` | The voice gateway or the line's connector did not answer as it should, or SRW is restarting. |
+
+### Choose the voice of a live job
+
+A live job talks with a person: on the phone, or from a page. What the
+assistant is and knows (persona, facts, greeting) comes from the job's expert.
+Who speaks is a separate choice, so the same desk can be held by different
+voices.
+
+A **voice** is an expert with `driver: live` that has only two things to say:
+
+```yaml
+driver: live
+live:
+  engine: {model: gpt-live-1, voice: marin}
+  prompt: Speak slowly and warmly. One short sentence at a time.
+```
+
+| Key | Meaning |
+|---|---|
+| `engine.model` | Required. The model that hears and speaks. It has the capability `live_voice` in the model catalog: GPT-Live, or a voice installed in the [voice gateway](voice-gateway.md). |
+| `engine.voice` | The name of the voice at that model. Leave it out for the model's default. |
+| `engine.voice_label` | What people call the voice. It is shown and never sent. |
+| `engine.speech_eagerness` | `low`, `medium` or `high`: how soon GPT-Live answers in a pause. Other models ignore it. |
+| `prompt` | How the voice speaks, in plain prose. |
+
+Facts, a persona, tools and the other settings of an expert are refused in a
+voice, and the answer says where they belong. Create one in the Cockpit or with
+a manifest ([example](../examples/manifests/voice.yaml)).
+
+You name the voice in one of three places, always with the same two values:
+
+| | Job request with `live_session` | `job_shape` of a live automation | Manifest of a live Job |
+|---|---|---|---|
+| The voice | `voice` | `voice` | `spec.execution.voice` |
+| What the voice should know for this job | `voice_prompt` | `voice_prompt` | `spec.execution.voicePrompt` |
+
+- `voice` is the ID or the name of a voice, or a voice written out:
+  `{"inline": {"runtime": {"adapter": "srw/v1", "config": {"config": {"driver": "live", "live": {…}}}}}}`.
+  A manifest writes `{ref: {name: …}}` or `{inline: …}`. An automation stores
+  the ID, so renaming the voice breaks nothing.
+- The voice you name takes the place of the `engine` and the `prompt` in the
+  expert's live entry, both together. A voice without a `prompt` therefore does
+  not speak with the prompt of the one it replaces.
+- Without `voice` the expert's own voice speaks (`engine` in its live entry), and
+  without that the model of the line.
+- `voice_prompt` stands after the expert's persona and facts. The agent that
+  answers the voice's questions reads it too.
+- The job runs with the rights of its owner: they need to see the voice and to be
+  allowed its model, and the model of the line whoever speaks on it. GPT-Live speaks only on a line at OpenAI, and an installed
+  voice only on a line of the gateway it is installed in.
+- Persona, facts, `voice_prompt` and `prompt` share 48,000 characters with SRW's
+  own rules for the voice.
+
+A voice that cannot speak is refused before a job exists, with `422` (`409` when a
+page starts the talk):
+
+```json
+{"detail": {"code": "voice_refused", "field": "voice",
+            "message": "The voice 'calm-evening' cannot speak: its model 'gpt-live-1' is switched off (Admin → Models)"}}
+```
+
+`field` is `voice` or `voice_prompt`. A phone call is different, because nobody is
+there to read the answer: when an automation's voice stopped working after it was
+saved, the call is declined and leaves a failed job, and the automation's
+`last_status` says why.
+
+A live Job from a manifest follows the same rules as a job request: the same
+refusals, and the same check that its owner may use the model of the line (`403`
+with `model.not_allowed`) as well as the voice's.
+
+| Request | What it tells about voices |
+|---|---|
+| `GET /api/experts?driver=live` | The voices you can use, each with its `engine` and its `scope` (whose it is). `GET /api/projects/{id}/experts?driver=live` lists a project's. Without `driver` neither list has voices in it. |
+| `GET /api/experts/{id}` | For your own voice also `uses`: the automations and experts that speak with it. |
+| `GET /api/automations/{id}` | `voice_if_none`: who speaks when the automation names no voice. `from` is `expert` or `line`, `name` and `model` say which, and `problem` says why that one cannot speak. |
+
+A voice that an automation or an expert still names cannot be deleted: the answer
+is `409`, and `detail.blockers` lists them. For the same reason an expert in use
+cannot be turned into a voice, or a voice into an ordinary expert.
 
 ## Project officers
 
