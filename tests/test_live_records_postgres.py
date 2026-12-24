@@ -20,7 +20,7 @@ import pytest
 import pytest_asyncio
 
 from orchestrator.database.migrate import run_migrations
-from orchestrator.services.live import retire
+from orchestrator.services.live import direct, pods, retire
 from orchestrator.services.live.exchange import LiveExchange, LivePod, StateBody
 from orchestrator.services.usage_ledger import UsageLedger, UsageRates
 from tests.test_live_start_postgres import (  # noqa: F401 (fixtures)
@@ -161,7 +161,7 @@ class TestDeletingAJob:
         front = records.desk
         kept = await records.talk()
         talk = await records.talk(briefing=BRIEFING)
-        assert await _tables_with(front.db, "16:47") == ["live_sessions"]
+        assert await _tables_with(front.db, "pool heating") == ["live_sessions"]
         [provider_id] = [
             sid for sid in front.gateway.sessions if sid != await _provider(front, kept)
         ]
@@ -174,7 +174,7 @@ class TestDeletingAJob:
         assert await front.db.get_job(talk.job) is None
         assert await records.rows(talk.session) == (0, 0)
         # Nothing the page sent along is left anywhere either.
-        assert await _tables_with(front.db, "16:47") == []
+        assert await _tables_with(front.db, "pool heating") == []
 
         [cost] = await records.costs(talk.session)
         assert cost["quantity"] == Decimal("42.5")
@@ -260,8 +260,11 @@ class TestDeletingAJob:
 
     @pytest.mark.asyncio
     async def test_a_talk_that_is_just_being_handed_over_is_ended_after_it(
-        self, records
+        self, records, monkeypatch
     ):
+        """However long that takes: the time for a voice that does not answer the
+        hang-up begins with the hang-up."""
+        monkeypatch.setattr(retire, "END_WAIT_SECONDS", 0.3)
         front = records.desk
         front.pod.gate = asyncio.Event()
         start = asyncio.create_task(front.start())
@@ -281,6 +284,18 @@ class TestDeletingAJob:
         assert await records.rows(str(session["id"])) == (0, 0)
         [engine] = front.gateway.sessions.values()
         assert engine.status == "closed"
+
+    @pytest.mark.asyncio
+    async def test_a_report_that_is_late_is_no_talk_that_goes_on(
+        self, records, monkeypatch
+    ):
+        """The engine ended the talk: only its seconds are still missing."""
+        monkeypatch.setattr(retire, "END_WAIT_SECONDS", 0.3)
+        monkeypatch.setattr(retire, "REPORT_WAIT_SECONDS", 0.8)
+        records.reports = False
+        talk = await records.talk()
+        assert (await records.delete(talk.job)).status_code == 200
+        assert await records.rows(talk.session) == (0, 0)
 
     @pytest.mark.asyncio
     async def test_a_delete_that_fails_keeps_what_was_said(self, records):
@@ -379,3 +394,8 @@ class TestTheClock:
             "handoff": {"limits": {"max_duration_s": limit}} if limit else {},
         }
         assert retire._over_by_the_clock(session, self.NOW) is over
+
+    def test_a_start_is_decided_before_its_ringing_is_over(self):
+        """Else a delete would take the job from under a talk that then begins."""
+        longest = direct.CREATE_TIMEOUT_SECONDS + pods.HANDOFF_TIMEOUT_SECONDS
+        assert longest + 5 < retire.RINGING_SECONDS
