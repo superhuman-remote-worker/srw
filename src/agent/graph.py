@@ -5707,6 +5707,19 @@ def create_audited_tool_node(
             "turn — delegation runs in a turn of its own"
         )
 
+    def _only_speaks(tc: dict) -> bool:
+        """A message to the job's live voice: it starts no child and waits for
+        nothing, so ordinary calls may run beside it. One with ``then_wait``
+        may wait for minutes and keeps its own turn."""
+        if tc["name"] != "message_agent" or (tc["args"] or {}).get("then_wait"):
+            return False
+        runtime = getattr(tool_context, "subagent_runtime", None)
+        is_live_voice = getattr(runtime, "is_live_voice", None)
+        return (
+            callable(is_live_voice)
+            and is_live_voice((tc["args"] or {}).get("handle")) is True
+        )
+
     def _stamp_delegation_batch(
         state: UniversalAgentState, messages: List[Any], n_delegation_calls: int
     ) -> None:
@@ -5821,6 +5834,12 @@ def create_audited_tool_node(
             for i, tc in enumerate(tool_calls_info)
             if i not in rejected_idx and _get_tool_category(tc["name"]) == "delegation"
         }
+        if len(legal_calls) > len(delegation_idx) and all(
+            _only_speaks(tool_calls_info[i]) for i in delegation_idx
+        ):
+            # The line that bridges a person's wait and the lookup it
+            # announces are one step: an ordinary batch.
+            delegation_idx = set()
         cobatched_idx: set = set()
         delegation_batch = bool(delegation_idx)
         delegation_spawn_count = sum(
