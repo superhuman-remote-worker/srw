@@ -19,6 +19,7 @@ import yaml
 from orchestrator.services.connector_egress import SERVICE_EGRESS_ANNOTATION
 from orchestrator.services.connector_service_launch import label_value
 from shared.connectors.builtin import GPT_LIVE_SIP_SPEC
+from shared.live_voice.row import row_problem
 from voice_gateway.asterisk.render import load_values, render
 from voice_gateway.config import load_config
 from voice_gateway.engines.cascade.settings import PipelineDefaults, pipeline_defaults
@@ -473,6 +474,110 @@ def test_the_profiles_are_seeded_as_live_voice_rows(voice_docs):
         "name": f"{FULL}-voice-gateway",
         "key": "api-key",
     }
+
+
+CASCADES = {
+    "calm": {
+        "engine": "cascade",
+        "stt": {"base_url": "http://stt.voice.svc:8000/v1/", "model": "org/whisper-7"},
+        "llm": {
+            "base_url": "http://llm.voice.svc:8080/v1",
+            "model": "gemma-7b",
+            "context_window": 12288,
+            "max_talks": 2,
+            "note_role": "user",
+            "temperature": 0.3,
+            "extra_body": {"cache_prompt": True},
+        },
+        "tts": {
+            "base_url": "http://stt.voice.svc:8000/v1",
+            "model": "says-7",
+            "voice": "10",
+            "response_format": "wav",
+        },
+    },
+    "hosted": {
+        "engine": "cascade",
+        "stt": {"base_url": "http://other.svc:8000/v1", "model": "org/whisper-7"},
+        "llm": {"base_url": "http://llm.voice.svc:8080/v1", "model": "gemma-7b"},
+        "tts": {
+            "api": "elevenlabs",
+            "base_url": "https://api.elevenlabs.io/v1",
+            "model": "eleven_v4_turbo",
+            "voice": "/run/voices/clip.wav",
+            "api_key_file": "/run/srw-voice/profiles/elevenlabs",
+        },
+    },
+}
+HOSTED_KEY = {"name": "elevenlabs", "secretName": "voice-keys", "key": "eleven"}
+
+
+def test_the_models_behind_the_voices_are_seeded_for_voices_only(tmp_path):
+    """With them a user puts a voice together, or starts from an installed one."""
+    values = {
+        "voiceGateway": {
+            "profiles": {**PROFILES, **CASCADES},
+            "profileSecrets": [HOSTED_KEY],
+        }
+    }
+    docs = _docs(tmp_path, _merge(VOICE, values))
+    _gateway, *servers = _payload(docs)["systemEndpoints"]
+    house, llm, hosted = servers
+    # One endpoint per address and key; a model is seeded once.
+    assert {s["label"]: s["baseUrl"] for s in servers} == {
+        "Voice models at stt.voice.svc:8000/v1": "http://stt.voice.svc:8000/v1",
+        "Voice models at llm.voice.svc:8080/v1": "http://llm.voice.svc:8080/v1",
+        "Voice models at api.elevenlabs.io/v1 (elevenlabs)": (
+            "https://api.elevenlabs.io/v1"
+        ),
+    }
+    assert house["models"] == [
+        {
+            "id": "org/whisper-7-voice",
+            "servedModelId": "org/whisper-7",
+            "displayName": "org/whisper-7 (voice)",
+            "capabilities": ["whisper"],
+            "params": {"live_voice": {"only": True}},
+            "enabled": True,
+        },
+        {
+            "id": "says-7-voice",
+            "servedModelId": "says-7",
+            "displayName": "says-7 (voice)",
+            "capabilities": ["tts"],
+            "params": {
+                "voice": "10",
+                "live_voice": {"only": True, "response_format": "wav"},
+            },
+            "enabled": True,
+        },
+    ]
+    [talks] = llm["models"]
+    assert (talks["capabilities"], talks["contextWindow"]) == (["chat"], 12288)
+    assert talks["params"] == {
+        "live_voice": {"only": True, "max_talks": 2, "note_role": "user"},
+        "request_fields": {"cache_prompt": True},
+    }
+    assert hosted["models"][0]["params"] == {
+        "provider": "elevenlabs",
+        "live_voice": {"only": True},
+    }
+    # Only the names of the Secret and its key leave the profile, for the Job.
+    assert "apiKeyEnv" not in house and "secret" not in hosted
+    job = docs[("Job", f"{FULL}-llm-seed")]["spec"]["template"]["spec"]
+    env = {item["name"]: item for item in job["containers"][0]["env"]}
+    assert env[hosted["apiKeyEnv"]]["valueFrom"]["secretKeyRef"] == {
+        "name": "voice-keys",
+        "key": "eleven",
+    }
+    for server in servers:
+        for row in server["models"]:
+            facts = row["params"]["live_voice"]
+            assert row_problem(facts, row["capabilities"]) is None
+
+    without = _merge(values, {"voiceGateway": {"catalog": {"stages": False}}})
+    docs = _docs(tmp_path, _merge(VOICE, without))
+    assert len(_payload(docs)["systemEndpoints"]) == 1
 
 
 def test_the_gateway_joins_an_existing_seed(tmp_path):

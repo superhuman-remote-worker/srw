@@ -4371,6 +4371,12 @@ voiceGateway:
     # minute costs on the usage ledger; default 0, a local engine) and voice
     # (the voice an expert that names none gets).
     models: {}
+    # -- Also one row per model behind the cascade profiles (id <model>-voice),
+    # each at its own server with the key its profile uses: with them a user puts
+    # a voice of three models together, or starts from an installed one
+    # (docs/voice-gateway.md). They are marked "only for voices", so nobody is
+    # offered them anywhere else.
+    stages: true
   resources:
     requests:
       cpu: "250m"
