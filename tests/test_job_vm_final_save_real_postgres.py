@@ -1810,7 +1810,11 @@ async def test_a_delete_goes_on_where_the_minute_pass_gave_up(db, monkeypatch):
 
     await said()  # The audit of the row itself needs a charged VM.
     assert not controller.disk_present
-    assert ("job_terminal_vm_release", "completed") in await _all_admissions(db, owner)
+    assert await _all_admissions(db, owner) == [
+        ("job_terminal_vm_release", "completed"),
+        # Held back until then by the clean-up that was open before the Delete.
+        ("terminal_checkpoint_prune", "completed"),
+    ]
 
 
 @pytest.mark.asyncio
