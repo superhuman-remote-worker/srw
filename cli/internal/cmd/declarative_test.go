@@ -412,14 +412,13 @@ func TestAVoiceIsAnExpertOfItsOwnType(t *testing.T) {
 		"expert_type": "worker", "driver": "live", "source": "user", "manifest_uid": voiceUID}
 	namesake := map[string]any{"id": otherUID, "name": "hall", "expert_type": "worker", "driver": "live", "source": "global", "manifest_uid": otherUID}
 	older := false
-	h.record("GET /api/experts", 200, nil) // makes the route table
-	h.routes["GET /api/experts"] = func(w http.ResponseWriter, r *http.Request) {
+	h.handle("GET /api/experts", func(w http.ResponseWriter, r *http.Request) {
 		rows := []any{expert}
 		if r.URL.Query().Get("driver") == "live" && !older {
 			rows = []any{voice, namesake}
 		}
 		json.NewEncoder(w).Encode(rows)
-	}
+	})
 	h.record("GET /api/resources/"+voiceUID, 200, map[string]any{"uid": voiceUID, "resourceVersion": 1,
 		"resource": map[string]any{"apiVersion": "srw/v1alpha1", "kind": "Expert", "metadata": map[string]any{"name": "evening"}}})
 
