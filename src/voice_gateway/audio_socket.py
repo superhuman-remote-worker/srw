@@ -63,6 +63,8 @@ CLOSE_S = 2.0
 #: How long a page may take to answer ``flush``. Without an answer its next
 #: report of what it played counts from the gateway's own estimate.
 FLUSHED_S = 1.0
+#: How long one frame may take to leave; a page that takes no more is gone.
+STALLED_S = 5.0
 #: What a page that has not come yet is told when it comes.
 EARLY_MESSAGES = 200
 
@@ -127,6 +129,8 @@ class SocketPort(MediaPort):
         self._out: deque[str | bytes] = deque()
         self._queued = asyncio.Event()
         self._last = False
+        #: Set when the page takes nothing more.
+        self.stalled = asyncio.Event()
         self._writer: asyncio.Task | None = None
         self._early: deque[dict] = deque(maxlen=EARLY_MESSAGES)
         self._early_state: dict | None = None
@@ -185,7 +189,10 @@ class SocketPort(MediaPort):
                 await asyncio.wait({self._writer}, timeout=CLOSE_S)
             self._writer.cancel()
             await asyncio.gather(self._writer, return_exceptions=True)
-            await self.ws.close(code=code)
+            async with asyncio.timeout(CLOSE_S):
+                await self.ws.close(code=code)
+        except TimeoutError:
+            pass  # the handler returns and the connection goes with it
         finally:
             self.gone.set()
 
@@ -244,14 +251,19 @@ class SocketPort(MediaPort):
             while True:
                 while self._out:
                     item = self._out.popleft()
-                    if isinstance(item, bytes):
-                        await self.ws.send_bytes(item)
-                    else:
-                        await self.ws.send_str(item)
+                    send = (
+                        self.ws.send_bytes
+                        if isinstance(item, bytes)
+                        else self.ws.send_str
+                    )
+                    async with asyncio.timeout(STALLED_S):
+                        await send(item)
                 if self._last:
                     return
                 self._queued.clear()
                 await self._queued.wait()
+        except TimeoutError:
+            self.stalled.set()
         except (ConnectionError, RuntimeError):
             pass  # the page is gone; the reader ends the talk
 
@@ -428,7 +440,10 @@ class SocketSource:
             await self.lose(port, "no page came")
             return
         while (quiet := port.clock() - port.last_sound) < limit:
-            if await self.over(port, limit - quiet + 0.001):
+            if await self.over(port, limit - quiet + 0.001, port.stalled):
+                return
+            if port.stalled.is_set():
+                await self.lose(port, "the page stopped reading")
                 return
         port.error("no_sound", f"no sound arrived for {limit:g} s", True)
         await self.lose(port, "the page sent no sound")
@@ -468,8 +483,9 @@ class SocketSource:
     async def handle(self, request: web.Request) -> web.StreamResponse:
         if not self.welcome(request.headers.get("Origin")):
             logger.warning(
-                "refused a page of a foreign origin (the socket source's "
-                "allowed_origins lists those that may connect)"
+                "refused a page of %s: the socket source's allowed_origins "
+                "lists the origins that may connect",
+                _name(request.headers["Origin"]) or "an unknown origin",
             )
             return web.Response(status=403)
         if self.waiting >= self.settings.max_waiting:
