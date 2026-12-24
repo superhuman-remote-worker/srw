@@ -69,6 +69,7 @@ from tests.test_container_idle_release_real_postgres import (
     HOST_KEY,
     _schema_applied,  # noqa: F401
     db as _db_fixture,
+    lose_the_last_write,
     no_cleanup_flag,  # noqa: F401
     one_second_wait,  # noqa: F401
     pg_dsn,  # noqa: F401
@@ -675,7 +676,10 @@ async def test_a_background_restore_that_finished_as_its_bound_expired_is_not_co
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("archive", ["the_released_one", "replaced"])
+@pytest.mark.parametrize(
+    "archive",
+    ["the_released_one", "replaced", "capturing", "capture_failed", "no_record"],
+)
 async def test_wake_finishes_a_release_whose_last_write_is_missing(
     db, monkeypatch, archive
 ):
@@ -706,6 +710,16 @@ async def test_wake_finishes_a_release_whose_last_write_is_missing(
     if archive == "replaced":
         # Another capture replaced the archive after the release's verify.
         await db.merge_snapshot_context(str(w.job_id), {"checksum_sha256": "e" * 64})
+    elif archive in ("capturing", "capture_failed"):
+        # Another capture was cut off, or failed: the archive in the store is
+        # the released one or that capture's, and the record does not say which.
+        await db.merge_snapshot_context(str(w.job_id), {"status": archive})
+    elif archive == "no_record":
+        async with db.acquire() as conn:
+            await conn.execute(
+                "UPDATE jobs SET context = context - 'snapshot' WHERE id = $1",
+                w.job_id,
+            )
     extract = FakeExtract(db)
     service = suspension_for(db, w, extract)
 
@@ -716,6 +730,8 @@ async def test_wake_finishes_a_release_whose_last_write_is_missing(
     [call] = extract.calls
     # No "kept" notice was armed before the restore.
     assert call["workspace_restore"] is None
+    # What the release verified can still be looked up.
+    assert context["last_idle_release"]["snapshot"]["checksum_sha256"] == checksum
     # The release is over either way: this restore was the last to need its
     # record, and the job can be released again.
     assert "idle_release" not in context
@@ -727,6 +743,35 @@ async def test_wake_finishes_a_release_whose_last_write_is_missing(
     else:
         assert last["reason"] == "snapshot_changed"
         assert call["expected_checksum_sha256"] is None
+
+
+@pytest.mark.asyncio
+async def test_no_restore_after_a_replaced_archive_asks_for_the_released_one(
+    db, monkeypatch
+):
+    w = await waiting_pod_job(db)
+    lose_the_last_write(monkeypatch)
+    assert await w.service.release_job(str(w.job_id)) == ReleaseOutcome(
+        "skipped", "settle_pending"
+    )
+    await db.merge_snapshot_context(str(w.job_id), {"checksum_sha256": "e" * 64})
+    monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED")
+    w.restore = restorable(w, monkeypatch)
+    extract = FakeExtract(db, answers=[False])
+    service = suspension_for(db, w, extract)
+    assert await wake(db, w, service, inline=True) == WakeResult(WakeState.WAKING)
+
+    # A pass of the release finds nothing left to finish. A record kept open by
+    # the wake would become `released` here, and the next restore would ask for
+    # an archive that is no longer the current one, at every try.
+    assert await w.service.finish_interrupted(str(w.job_id)) == ReleaseOutcome(
+        "skipped", "no_record"
+    )
+    await step_past_the_restore_backoff(db, w)
+    assert await wake(db, w, service, inline=True) == WakeResult(WakeState.WAKING)
+
+    assert_restored(await context_of(db, w), w)
+    assert [call["expected_checksum_sha256"] for call in extract.calls] == [None, None]
 
 
 @pytest.mark.asyncio

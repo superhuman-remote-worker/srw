@@ -331,6 +331,7 @@ async def test_open_release_records(writes, job_status):
         release_id=RELEASE_ID,
         snapshot={},
         durations_ms={},
+        archive_replaced=False,
     )
     restorer.restore.assert_awaited_once_with(WorkspaceOwner.job(JOB_ID))
     writes.abandon.assert_not_awaited()
@@ -347,19 +348,29 @@ async def test_open_release_records(writes, job_status):
     ],
     ids=["another-archive", "capturing", "capture-failed", "no-snapshot-record"],
 )
-async def test_a_release_whose_archive_was_replaced_is_not_finished(writes, snapshot):
+async def test_a_release_whose_archive_may_be_replaced_ends_without_its_checksum(
+    writes, snapshot
+):
     context = {"idle_release": release_record("settling")}
     if snapshot is not None:
         context["snapshot"] = snapshot
     store = FakeStore(job(ws=workspace("suspended", marker=True), **context))
     restorer = suspension()
 
-    # The record stays; the restore then runs without an expected checksum.
+    # The Pod is gone, so the release is over. It is never kept as `released`:
+    # that would make every restore ask for a checksum the store may not have.
     assert await wake(store, restorer) == WakeResult(WakeState.WAKING)
 
-    writes.finish.assert_not_awaited()
+    writes.finish.assert_awaited_once_with(
+        store,
+        job_id=JOB_ID,
+        release_id=RELEASE_ID,
+        snapshot={},
+        durations_ms={},
+        archive_replaced=True,
+    )
     writes.abandon.assert_not_awaited()
-    restorer.restore.assert_awaited_once()
+    restorer.restore.assert_awaited_once_with(WorkspaceOwner.job(JOB_ID))
 
 
 @pytest.mark.asyncio
