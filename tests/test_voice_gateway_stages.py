@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import wave
+from contextlib import asynccontextmanager
 from io import BytesIO
 from pathlib import Path
 
@@ -24,6 +26,7 @@ import pytest_asyncio
 pytest.importorskip("pipecat")
 
 from aiohttp import web  # noqa: E402
+from loguru import logger as pipecat_logger  # noqa: E402
 
 from tests import test_voice_gateway_cascade as cascade  # noqa: E402
 from tests.test_voice_gateway_cascade import Call, tone  # noqa: E402
@@ -33,7 +36,10 @@ from voice_gateway.engines.cascade.prompt import (  # noqa: E402
     delegate_schema,
     system_prompt,
 )
-from voice_gateway.engines.cascade.services import PHRASES  # noqa: E402
+from voice_gateway.engines.cascade.services import (  # noqa: E402
+    PHRASES,
+    voice_identity,
+)
 from voice_gateway.engines.cascade.settings import (  # noqa: E402
     FAILED_TALK,
     FAILED_TURN,
@@ -388,7 +394,7 @@ class Faults(cascade.Fakes):
         if stage == "stt":
             await response.write(b'{"text": "Ab wa')
         elif stage == "llm":
-            delta = {"role": "assistant", "content": "Einen "}
+            delta = {"role": "assistant", "content": "Einen Augenblick bitte "}
             chunk = {
                 "id": "c",
                 "object": "chat.completion.chunk",
@@ -490,12 +496,35 @@ async def faults():
     await asyncio.wait_for(fakes.runner.cleanup(), 10)
 
 
+@asynccontextmanager
+async def talking(faults: Faults, tmp_path: Path, **overrides):
+    """A talk on the line. Whatever happens in it, neither the key nor a
+    provider's own text is in the events or in any log."""
+    talk = Talk(faults, tmp_path, **overrides)
+    logs: list[str] = []
+    collect = logging.Handler(logging.INFO)
+    collect.emit = lambda record: logs.append(collect.format(record))
+    root, level = logging.getLogger(), logging.getLogger().level
+    root.addHandler(collect)
+    root.setLevel(logging.INFO)
+    await talk.accept()
+    sink = pipecat_logger.add(lambda message: logs.append(str(message)), level="INFO")
+    talk.logs = logs
+    try:
+        yield talk
+    finally:
+        await asyncio.wait_for(talk.close(), 10)
+        pipecat_logger.remove(sink)
+        root.removeHandler(collect)
+        root.setLevel(level)
+    told = "\n".join([*logs, json.dumps(talk.events)])
+    assert KEY not in told and "PROVIDER-TEXT" not in told
+
+
 @pytest_asyncio.fixture
 async def talk(faults, tmp_path):
-    talk = Talk(faults, tmp_path)
-    await talk.accept()
-    yield talk
-    await asyncio.wait_for(talk.close(), 10)
+    async with talking(faults, tmp_path) as talk:
+        yield talk
 
 
 NAMES = {"stt": "recognition", "llm": "talking model", "tts": "speech"}
@@ -540,14 +569,335 @@ async def test_the_same_stage_failing_twice_in_a_row_ends_the_talk(talk, faults,
 @pytest.mark.asyncio
 async def test_a_voice_that_never_spoke_ends_the_talk_in_silence(faults, tmp_path):
     faults.always["tts"] = 401
-    talk = Talk(faults, tmp_path)
-    await talk.accept()
-    try:
+    async with talking(faults, tmp_path) as talk:
         started = asyncio.get_running_loop().time()
         await talk.append("instructions", cascade.GREETING)
         assert await talk.closed() == "voice_failed"
         assert asyncio.get_running_loop().time() - started < 2
         assert talk.errors() == [("voice_failed", "speech: 401")]
         assert heard(talk.port) == [] and talk.transcripts("assistant") == []
-    finally:
-        await asyncio.wait_for(talk.close(), 10)
+
+
+#: How each failure of each stage is told.
+TOLD = {
+    "stt": {"empty": "unreadable answer", "text": "unreadable answer"},
+    "llm": {"empty": "empty answer", "text": "empty answer"},
+    "tts": {"empty": "empty answer", "text": "not audio"},
+}
+for told in TOLD.values():
+    told |= {"cut": "cut off", "gone": "not reachable", "no answer": "no answer"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", STAGES)
+@pytest.mark.parametrize(
+    "kind", [429, 500, "no answer", "cut", "empty", "text", "gone"]
+)
+async def test_one_failed_turn_is_heard_and_the_next_one_works(
+    talk, faults, stage, kind
+):
+    await talk.greet()
+    faults.always[stage] = kind
+    started = asyncio.get_running_loop().time()
+    await talk.ask()
+    await talk.until(talk.errors)
+    # 0.8 s of question, the stage's second, the end of the turn.
+    assert asyncio.get_running_loop().time() - started < 3.5
+    del faults.always[stage]
+    await talk.quiet()
+    told = TOLD[stage].get(kind, kind)
+    assert talk.errors() == [("stage_failed", f"{NAMES[stage]}: {told}")]
+    # What came before the connection broke was said, and nothing else: a
+    # text or an error page never becomes sound.
+    begun = [REPLY] if kind == "cut" and stage != "stt" else []
+    assert pitches(talk.port) == [*begun, SORRY]
+    if stage == "tts" and begun:
+        assert 200 <= heard(talk.port)[0][1] <= 600
+    assert talk.session.state == "active"
+
+    faults.llm_replies = ["Ab fünfzehn Uhr können Sie einchecken."]
+    talk.port.heard.clear()
+    await talk.ask()
+    await talk.until(lambda: "einchecken" in "".join(talk.transcripts("assistant")))
+    await talk.quiet()
+    [(pitch, ms)] = heard(talk.port)
+    assert abs(pitch - REPLY) <= 10
+    expected = len("Ab fünfzehn Uhr können Sie einchecken.") * MS_PER_CHAR
+    assert abs(ms - expected) <= 200
+    assert len(talk.errors()) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_good_turn_between_two_failures_starts_the_count_again(talk, faults):
+    await talk.greet()
+    for number in (1, 2):
+        faults.faults["tts"] = [500]
+        faults.llm_replies = ["Ab fünfzehn Uhr.", "Ab fünfzehn Uhr."]
+        await talk.ask()
+        await talk.until(lambda n=number: len(talk.errors()) == n)
+        await talk.quiet()
+        await talk.ask()
+        await talk.quiet(1.5)
+    assert talk.errors() == [("stage_failed", "speech: 500")] * 2
+    assert pitches(talk.port) == [SORRY, REPLY, SORRY, REPLY]
+    assert talk.session.state == "active"
+
+
+@pytest.mark.asyncio
+async def test_a_wrong_key_of_the_talking_model_is_found_before_the_first_question(
+    faults, tmp_path
+):
+    faults.always["llm"] = 401
+    async with talking(faults, tmp_path) as talk:
+        await talk.append("instructions", cascade.GREETING)
+        assert await talk.closed() == "voice_failed"
+        assert talk.errors() == [("voice_failed", "talking model: 401")]
+        # The voice is fine, so the greeting is said and the goodbye as well.
+        assert pitches(talk.port) == [REPLY, GOODBYE, GOODBYE_2]
+        assert faults.llm_requests == []
+
+
+@pytest.mark.asyncio
+async def test_a_greeting_that_failed_is_said_again(talk, faults):
+    faults.faults["tts"] = [500]
+    await talk.append("instructions", cascade.GREETING)
+    await talk.until(lambda: talk.transcripts("assistant"))
+    await talk.quiet()
+    assert talk.errors() == [("stage_failed", "speech: 500")]
+    assert pitches(talk.port) == [REPLY]
+    assert talk.transcripts("assistant") == ["Guten Tag, hier ist das Hotel."]
+    # The caller heard it once, so the talking model is told of it once.
+    said = [m["content"] for m in talk.engine.context.messages]
+    assert said == ["Guten Tag, hier ist das Hotel."]
+
+
+@pytest.mark.asyncio
+async def test_an_answer_the_talking_model_failed_on_is_not_lost(talk, faults):
+    await talk.greet()
+    faults.llm_replies = [("delegate", "Doppelzimmer am Freitag?")]
+    await talk.ask("Ist am Freitag ein Zimmer frei?")
+    await talk.until(lambda: cascade.delegation_ids(talk))
+    await talk.quiet()
+    faults.always["llm"] = 500
+    await talk.append("commentary", "Freitag frei.", cascade.delegation_ids(talk)[0])
+    await talk.until(talk.errors)
+    del faults.always["llm"]
+    faults.llm_replies = ["Ja, am Freitag ist eins frei."]
+    await talk.until(lambda: "eins frei" in "".join(talk.transcripts("assistant")))
+    # The caller said nothing, so the caller is not asked to say it again.
+    assert SORRY not in pitches(talk.port)
+    assert talk.errors() == [("stage_failed", "talking model: 500")]
+
+
+@pytest.mark.asyncio
+async def test_two_lost_stretches_of_one_sentence_are_one_failed_turn(talk, faults):
+    await talk.greet()
+    faults.faults["stt"] = [500, 500]
+    talk.port.say(tone(0.6) + bytes(9_600) + tone(0.6))  # 0.3 s between them
+    await talk.until(lambda: len(talk.errors()) == 2)
+    await talk.quiet()
+    assert talk.errors() == [("stage_failed", "recognition: 500")] * 2
+    assert pitches(talk.port) == [SORRY]
+    assert talk.session.state == "active"
+
+
+@pytest.mark.asyncio
+async def test_silence_and_an_interruption_are_no_failures(talk, faults):
+    await talk.greet()
+    await talk.ask("")  # a cough: nothing was said
+    await talk.until(lambda: faults.stt_calls)
+    faults.llm_replies = ["Das ist eine lange Antwort. " * 6, "Bis elf Uhr."]
+    await talk.ask()
+    await talk.until(lambda: talk.transcripts("assistant")[1:], timeout=15)
+    await talk.ask("Moment, noch eine Frage dazu.")  # cuts the answer off
+    await talk.until(lambda: "elf" in "".join(talk.transcripts("assistant")))
+    await talk.quiet()
+    assert talk.errors() == [] and SORRY not in pitches(talk.port)
+
+
+@pytest.mark.asyncio
+async def test_the_goodbye_is_not_cut_off_by_the_caller(talk, faults):
+    await talk.greet()
+    faults.always["stt"] = 401
+    await talk.ask()
+    await talk.until(lambda: talk.port.voice_playing)
+    talk.port.say(tone(2.0))
+    assert await talk.closed() == "voice_failed"
+    goodbye = [ms for pitch, ms in heard(talk.port) if pitch > 550]
+    words = sum(map(len, sentences(FAILED_TALK["de"]))) * MS_PER_CHAR
+    assert abs(sum(goodbye) - words) <= 300
+
+
+@pytest.mark.asyncio
+async def test_a_hangup_during_the_goodbye_ends_the_talk_once(talk, faults):
+    await talk.greet()
+    faults.always["llm"] = 401
+    await talk.ask()
+    await talk.until(lambda: talk.port.voice_playing)
+    await asyncio.wait_for(talk.session.control("hangup", {}), 5)
+    await asyncio.sleep(0.3)
+    assert talk.session.close_reason == "close_requested"
+    assert [e["type"] for e in talk.events].count("session.closed") == 1
+    assert talk.errors() == []
+
+
+@pytest.mark.asyncio
+async def test_the_same_handover_again_and_again_comes_to_an_end(talk, faults):
+    await talk.greet()
+    # A confused model hands the request over again when the answer is there.
+    faults.llm_replies = [("delegate", "Zimmer frei?")] * 40
+    await talk.ask("Ist ein Zimmer frei?")
+    await talk.until(lambda: cascade.delegation_ids(talk))
+    await talk.quiet()
+    await talk.append("commentary", "Eins ist frei.", cascade.delegation_ids(talk)[0])
+    await talk.until(talk.errors)
+    await talk.quiet(1.0)
+    assert talk.errors() == [("stage_failed", "talking model: same handover again")]
+    # The request itself, and three more that were refused.
+    assert len(faults.llm_requests) == 4
+    assert len(cascade.delegation_ids(talk)) == 1
+    # The answer the model never said is said as it came.
+    assert talk.transcripts("assistant")[-1].strip() == "Eins ist frei."
+    assert SORRY not in pitches(talk.port)
+    # The next question starts the count again.
+    faults.llm_replies = ["Bis elf Uhr."]
+    await talk.ask("Bis wann gibt es Frühstück?")
+    await talk.until(lambda: "elf" in "".join(talk.transcripts("assistant")))
+    assert len(talk.errors()) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_sentence_that_was_cut_off_is_never_replayed(faults, tmp_path):
+    faults.faults["tts"] = ["cut"]
+    async with talking(faults, tmp_path) as talk:
+        await talk.append("instructions", cascade.GREETING)
+        await talk.until(lambda: len(faults.tts_inputs) == 2)
+        await talk.quiet()
+        # The part that came, then the whole sentence.
+        whole = len("Guten Tag, hier ist das Hotel.") * MS_PER_CHAR
+        assert abs(talk.port.played_ms() - 400 - whole) <= 100
+    async with talking(faults, tmp_path) as talk:
+        await talk.append("instructions", cascade.GREETING)
+        await talk.until(lambda: talk.transcripts("assistant"))
+        await talk.quiet()
+        assert len(faults.tts_inputs) == 2  # the whole one, from the store
+        assert abs(talk.port.played_ms() - whole) <= 50
+
+
+@pytest.mark.asyncio
+async def test_the_sentences_for_a_failure_are_the_profiles_own(faults, tmp_path):
+    own = {"failed_turn": "Bitte noch einmal.", "failed_talk": ""}
+    async with talking(faults, tmp_path, **own) as talk:
+        await talk.append("instructions", cascade.GREETING)
+        await talk.until(lambda: "Bitte noch einmal." in faults.tts_inputs)
+        await talk.quiet()
+        faults.always["stt"] = 500
+        await talk.ask()
+        await talk.until(lambda: len(talk.transcripts("assistant")) == 2)
+        assert talk.transcripts("assistant")[-1].strip() == "Bitte noch einmal."
+        await talk.quiet()
+        before = talk.port.played_ms()
+        await talk.ask()
+        assert await talk.closed() == "voice_failed"
+        assert talk.port.played_ms() == before
+
+
+# -- the phrase store --------------------------------------------------------
+
+
+def _identity(tmp_path: Path, key: str | None = None, language="de", **tts) -> str:
+    raw = _german("http://voice.example/v1", tmp_path)
+    raw["tts"] |= tts
+    if key:
+        (tmp_path / "voice-key").write_text(key)
+        raw["tts"]["api_key_file"] = str(tmp_path / "voice-key")
+    stage = cascade.parse_settings("p", raw).tts
+    return voice_identity(stage, stage.voice, language)
+
+
+def test_every_setting_of_a_voice_tells_its_sound_apart(tmp_path):
+    changes = [
+        {},
+        {"base_url": "http://other.example/v1"},
+        {"model": "other"},
+        {"voice": "speaker-2"},
+        {"response_format": "wav"},
+        {"sample_rate": 16_000},
+        {"speed": 1.1},
+        {"extra_body": {"voice_settings": {"stability": 0.5}}},
+        {"extra_body": {"voice_settings": {"stability": 0.7}}},
+        {"api": "elevenlabs", "sample_rate": 24_000},
+        {"key": KEY},
+        {"key": KEY + "2"},
+        {"language": "en"},
+    ]
+    keys = [_identity(tmp_path, **change) for change in changes]
+    assert len(set(keys)) == len(changes)
+    assert keys == [_identity(tmp_path, **change) for change in changes]
+    assert not any(KEY in key for key in keys)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["setting", "key"])
+async def test_another_setting_or_key_is_another_voice_to_the_ear(
+    faults, tmp_path, change
+):
+    # The server says the same words at another pitch for each of the two.
+    async def speech(request):
+        body = await request.json()
+        second = body.get("style") == "calm" or "second" in str(request.headers)
+        faults.tts_inputs.append(body["input"])
+        pitch = GOODBYE if second else REPLY
+        return web.Response(
+            body=tone(0.6, rate=24_000, freq=pitch), content_type="audio/pcm"
+        )
+
+    faults.speech = speech
+    await faults.runner.cleanup()
+    faults.base = await faults.start()
+    other = tmp_path / "other"
+    other.write_text("second-key")
+    changed = {
+        "setting": {"extra_body": {"style": "calm"}},
+        "key": {"api_key_file": str(other)},
+    }[change]
+    for tts, pitch in (({}, REPLY), (changed, GOODBYE), ({}, REPLY)):
+        async with talking(faults, tmp_path, tts=tts) as talk:
+            await talk.append("instructions", cascade.GREETING)
+            await talk.until(lambda: talk.transcripts("assistant"))
+            await talk.quiet()
+            assert pitches(talk.port) == [pitch]
+    # The third talk is the first one's voice: its greeting was kept.
+    assert faults.tts_inputs.count("Guten Tag, hier ist das Hotel.") == 2
+
+
+@pytest.mark.asyncio
+async def test_only_sentences_known_beforehand_are_kept(talk, faults):
+    await talk.greet()
+    faults.llm_replies = ["Zimmer sieben, Frau Beispiel."] * 2
+    for _ in range(2):
+        await talk.ask()
+        await talk.quiet(1.2)
+    await talk.append("instructions", 'Say exactly: "Frau Beispiel wartet."')
+    await talk.until(lambda: "wartet" in "".join(talk.transcripts("assistant")))
+    await talk.quiet()
+    # The same short reply twice is made twice, and is not in the store.
+    assert faults.tts_inputs.count("Zimmer sieben, Frau Beispiel.") == 2
+    kept = {text for _, text in PHRASES._entries}
+    assert kept == {
+        "Guten Tag, hier ist das Hotel.",
+        cascade.FILLER,
+        "Einen Moment, ich frage nach.",
+        *PITCH,
+    }
+
+
+@pytest.mark.asyncio
+async def test_without_the_store_a_talk_still_has_its_sentences(faults, tmp_path):
+    async with talking(faults, tmp_path, tts={"cache_phrases": False}) as talk:
+        await talk.greet()
+        faults.always["tts"] = 401
+        await talk.ask()
+        assert await talk.closed() == "voice_failed"
+        assert pitches(talk.port) == [GOODBYE, GOODBYE_2]
+        assert not PHRASES._entries

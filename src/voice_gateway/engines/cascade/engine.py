@@ -253,6 +253,17 @@ class CascadeEngine:
         self._lost_turn = LostTurn()
         self._prewarm: list[asyncio.Task] = []
         self._tts: SpeechTTS | None = None
+        #: The sentences whose sound other calls may reuse: the profile's own
+        #: and the greeting (the first exact words, before the caller spoke).
+        self._phrases = {
+            settings.filler,
+            *HOLDING_PHRASES.get(settings.language, ()),
+            *(s for p in settings.hold_phrases for s in sentences(p)),
+            *sentences(settings.hold_longer),
+            *sentences(settings.failed_turn),
+            *sentences(settings.failed_talk),
+        }
+        self._opening = True
         #: Set once the voice first played audio (the greeting).
         self._greeted = asyncio.Event()
         self.output: CallOutput | None = None
@@ -293,7 +304,11 @@ class CascadeEngine:
                 return
             # One TTS request per sentence: a TTS that answers once a
             # request is synthesised starts with the first sentence.
-            await self._say_when_free(speak(Utterance(sentences(words), again=True)))
+            said = sentences(words)
+            if self._opening:
+                self._opening = False
+                self._phrases.update(said)
+            await self._say_when_free(speak(Utterance(said, again=True)))
             return
         message = {"role": "developer", "content": note(kind, content)}
         silent = kind == "thinking"
@@ -406,6 +421,7 @@ class CascadeEngine:
             language=settings.language,
             http=self._http,
             timings=self.timings,
+            phrases=self._phrases,
             on_failure=self._failed,
             on_answer=self._worked,
         )
@@ -541,6 +557,7 @@ class CascadeEngine:
                 await self._failed(StageFailure("llm", SAME_HANDOVER))
             return
         self._worked("llm")
+        self._answer_owed = None
         self.timings.delegated()
         self._touch()
         pending = _Delegation(params.result_callback, params.tool_call_id)
@@ -642,8 +659,9 @@ class CascadeEngine:
         owed = self._answer_owed
         if owed is None or self._llm is None or self._llm.started <= self._owed_after:
             return
-        if spoke or called:
+        if spoke:
             self._answer_owed = None
+        if spoke or called:  # a call may still be refused (``_delegate``)
             return
         if not self._asked_again:
             self._asked_again = True
@@ -713,8 +731,11 @@ class CascadeEngine:
             self._sorry = stage
             await self._lost_turn.end()
         elif failure.kind == SAME_HANDOVER:
-            # With a request open the caller waits for its answer.
-            self._sorry = None if self._pending else stage
+            if self._answer_owed is not None:  # handed over instead of said
+                answer, self._answer_owed = self._answer_owed, None
+                self._held.append(speak(Utterance(sentences(answer), again=True)))
+            elif not self._pending:  # else the caller waits for an answer
+                self._sorry = stage
         elif stage == "llm" and not self._for_caller:
             self._owed = True  # a note or an answer: the LLM is asked again
         elif utterance is not None and utterance.again:
@@ -877,6 +898,7 @@ class CascadeEngine:
         if speaker == "assistant":
             self._last_said = (time.monotonic(), text)
         else:
+            self._opening = False
             self._refused = 0
             if self._sorry == "stt":
                 self._sorry = None
