@@ -19,7 +19,8 @@ const ICONS: Partial<Record<StepState, string>> = {
 
 /**
  * One tap, and each server of a voice is asked once: does it answer, and how
- * fast (browser_live_talk.md §4.11 step 3). The voice as it stands in the form.
+ * fast (browser_live_talk.md §4.11 step 3). The voice as it stands in the form,
+ * or in `brief` one that is only named: one button, and then what is wrong.
  */
 @Component({
   selector: 'app-voice-quick-check',
@@ -27,14 +28,15 @@ const ICONS: Partial<Record<StepState, string>> = {
   changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [TranslocoPipe, AppIconComponent, AppSpinnerComponent, VoiceTestControlComponent],
   template: `
-    <h2>{{ 'voicePipelines.check.title' | transloco }}</h2>
+    @if (!brief()) { <h2>{{ 'voicePipelines.check.title' | transloco }}</h2> }
     @if (gptLive()) {
-      <p class="hint">{{ 'voicePipelines.check.gptLive' | transloco }}</p>
+      <p class="hint">{{ 'voicePipelines.check.gptLive' | transloco }}@if (!brief()) { {{ 'voicePipelines.check.gptLiveTalk' | transloco }}}</p>
     } @else {
-      <p class="hint">{{ 'voicePipelines.check.hint' | transloco }}</p>
-      <app-voice-test-control [run]="run()" [start]="'voicePipelines.check.start' | transloco" [again]="'voicePipelines.check.again' | transloco"
-        [disabled]="disabled()" [changed]="changed()" [result]="allGood() ? ('voicePipelines.check.allGood' | transloco) : ''" (began)="begin()" />
-      @if (steps(); as steps) {
+      @if (!brief()) { <p class="hint">{{ 'voicePipelines.check.hint' | transloco }}</p> }
+      <app-voice-test-control [run]="run()" [start]="(brief() ? 'voicePipelines.check.title' : 'voicePipelines.check.start') | transloco"
+        [again]="'voicePipelines.check.again' | transloco" [progress]="progress()"
+        [disabled]="disabled()" [changed]="changed()" [result]="result()" (began)="begin()" />
+      @if (shown(); as steps) {
         <ol>
           @for (step of steps; track step.name) {
             <li [attr.data-state]="step.state">
@@ -81,6 +83,8 @@ export class VoiceQuickCheckComponent {
   readonly live = input.required<VoiceLive>();
   /** The form knows itself that this voice cannot speak yet. */
   readonly disabled = input(false);
+  /** Outside of a voice's form: no heading, only the steps that are not good, and no word about what stands around it there. */
+  readonly brief = input(false);
   /** What of the draft the server refused: its path (`live.engine.tts.voice`) and the reason. */
   readonly refused = output<{field: string; message: string}>();
 
@@ -107,6 +111,12 @@ export class VoiceQuickCheckComponent {
     });
   });
   protected readonly allGood = computed(() => !!this.steps()?.every(({state}) => state === 'good' || state === 'warned'));
+  protected readonly shown = computed(() => {
+    const steps = this.steps();
+    if (!this.brief()) return steps;
+    const wrong = steps?.filter(({state}) => state === 'bad' || state === 'warned' || state === 'skipped');
+    return wrong?.length ? wrong : null;
+  });
 
   constructor() {
     effect(() => {
@@ -119,6 +129,19 @@ export class VoiceQuickCheckComponent {
   begin(): void {
     const run = this.tests.start(this.draft(), {mode: 'quick'});
     if (run) this.run.set(run);
+  }
+
+  /** Where it is, while its steps are not shown. */
+  protected progress(): string {
+    const at = this.brief() ? this.steps()?.findIndex(({state}) => state === 'running') ?? -1 : -1;
+    return at < 0 ? '' : `${this.transloco.translate(`${ROOT}.step.${STEPS[at][0]}`)} · ${at + 1}/${STEPS.length}`;
+  }
+
+  protected result(): string {
+    if (!this.allGood()) return '';
+    const good = this.transloco.translate(`${ROOT}.allGood`);
+    const first = this.brief() ? this.steps()![0].line?.first_s : null;
+    return typeof first === 'number' ? `${good} ${this.transloco.translate(`${ROOT}.said.speak`, {time: this.time(first)})}` : good;
   }
 
   protected time(value: number): string {
@@ -138,7 +161,9 @@ export class VoiceQuickCheckComponent {
       return [text(`said.${line.step}`, said[line.step]), ...(line.repaired ? [text('repaired')] : [])];
     }
     if (line.step === 'hear') return [line.heard ? text('bad.hear', {text: line.heard}) : text('bad.hearNothing')];
-    if (line.step === 'hand_over') return [line.said ? text('bad.hand_over', {text: line.said}) : text('bad.handOverNothing')];
+    if (line.step === 'hand_over') {
+      return [line.said ? text('bad.hand_over', {text: line.said}) : text('bad.handOverNothing'), ...(this.brief() ? [] : [text('bad.situations')])];
+    }
     return [text(`bad.${line.step}`)];
   }
 }
