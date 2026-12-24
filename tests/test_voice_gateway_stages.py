@@ -23,10 +23,14 @@ from pathlib import Path
 import pytest
 import pytest_asyncio
 
-pytest.importorskip("pipecat")
+from tests._voice_venv import need_pipecat
+
+need_pipecat()
 
 from aiohttp import web  # noqa: E402
 from loguru import logger as pipecat_logger  # noqa: E402
+from pipecat.frames.frames import InterruptionWorkerFrame  # noqa: E402
+from pipecat.processors.frame_processor import FrameDirection  # noqa: E402
 
 from tests import test_voice_gateway_cascade as cascade  # noqa: E402
 from tests.test_voice_gateway_cascade import Call, tone  # noqa: E402
@@ -726,6 +730,47 @@ async def test_the_goodbye_is_not_cut_off_by_the_caller(talk, faults):
     goodbye = [ms for pitch, ms in heard(talk.port) if pitch > 550]
     words = sum(map(len, sentences(FAILED_TALK["de"]))) * MS_PER_CHAR
     assert abs(sum(goodbye) - words) <= 300
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cut", ["tap", "interruption already under way"])
+async def test_a_goodbye_that_is_cut_off_ends_the_talk_at_once(talk, faults, cut):
+    await talk.greet()
+    faults.always["llm"] = 401
+    await talk.ask()
+    await talk.until(lambda: GOODBYE in pitches(talk.port))
+    if cut == "tap":
+        await talk.engine.interrupt(talk.session)
+        limit = 0.5
+    else:  # it was sent before the stage failed and arrives after it
+        await talk.engine._worker.queue_frame(
+            InterruptionWorkerFrame(), FrameDirection.UPSTREAM
+        )
+        limit = 2.0
+    assert await talk.closed(limit) == "voice_failed"
+    assert pitches(talk.port) == [GOODBYE]  # the second sentence is gone
+    assert talk.errors() == [("voice_failed", "talking model: 401")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", STAGES)
+async def test_a_tap_while_the_failure_is_explained_leaves_the_talk_listening(
+    talk, faults, stage
+):
+    await talk.greet()
+    faults.always[stage] = 500
+    await talk.ask()
+    await talk.until(lambda: pitches(talk.port) == [SORRY])
+    del faults.always[stage]
+    await talk.engine.interrupt(talk.session)
+    played = talk.port.played_ms()
+    await asyncio.sleep(1.0)
+    assert talk.port.played_ms() <= played + 200
+    assert talk.engine._line_free() and talk.session._status == "listening"
+    faults.llm_replies = ["Ab fünfzehn Uhr."]
+    await talk.ask()
+    await talk.until(lambda: "Uhr" in "".join(talk.transcripts("assistant")[2:]))
+    assert talk.errors() == [("stage_failed", f"{NAMES[stage]}: 500")]
 
 
 @pytest.mark.asyncio
