@@ -2800,6 +2800,9 @@ async def test_the_ide_of_a_job_whose_storage_is_gone_says_so(
     hold = {**_hold(), "last_error": last_error}
     _serve(svc, _waiting_job(ws=_asleep(), workspace_restore=hold))
     wake_recorders.result = WakeResult(WakeState.HELD, last_error)
+    svc._container_provisioner.get_settled_workspace_suspension.return_value = {
+        "pvc_uid": "a-claim"
+    }
 
     result = await (
         svc.start_session(WAKE_JOB) if opened else svc.get_session_status(WAKE_JOB)
@@ -2812,12 +2815,29 @@ async def test_the_ide_of_a_job_whose_storage_is_gone_says_so(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("opened", [False, True], ids=["status", "open"])
-@pytest.mark.parametrize("named", [True, False])
-async def test_the_ide_says_gone_only_of_storage_the_sleep_names(
-    wake_service, wake_recorders, browser_ide_transport_available, named, opened
+@pytest.mark.parametrize(
+    ("sleep", "creation", "refusal"),
+    [
+        ({"pvc_uid": "a-claim"}, None, None),
+        ({"pvc_uid": None}, {"pvc_uid": "a-claim"}, "unnamed"),
+        # The Pod of an earlier try is still being put back to sleep.
+        (None, {"pvc_uid": "a-claim"}, None),
+        (None, {"pvc_uid": None}, "unknown"),
+        (None, None, "unknown"),
+    ],
+    ids=["sleep", "sleep without", "restore", "restore without", "nothing"],
+)
+async def test_the_ide_says_gone_only_of_storage_that_resume_looks_for(
+    wake_service,
+    wake_recorders,
+    browser_ide_transport_available,
+    sleep,
+    creation,
+    refusal,
+    opened,
 ):
-    # A sleep of an older version can name no claim. Resume then refuses, so
-    # the IDE must not send anybody there; it says what Resume says.
+    # Without a claim to look for Resume refuses, so the IDE must not send
+    # anybody there; it says what Resume says.
     from orchestrator.services.job_controls import _volume_refusal
     from orchestrator.services.job_workspace_wake import WakeResult, WakeState
 
@@ -2828,17 +2848,19 @@ async def test_the_ide_says_gone_only_of_storage_the_sleep_names(
     _serve(svc, _waiting_job(ws=workspace, workspace_restore=hold))
     wake_recorders.result = WakeResult(WakeState.HELD, last_error)
     read = svc._container_provisioner.get_settled_workspace_suspension
-    read.return_value = {"pvc_uid": "a-claim" if named else None}
+    read.return_value = sleep
+    restores = svc._container_provisioner.get_current_workspace_creation_result
+    restores.return_value = creation
 
     result = await (
         svc.start_session(WAKE_JOB) if opened else svc.get_session_status(WAKE_JOB)
     )
 
     assert result["status"] == "failed"
-    if named:
+    if refusal is None:
         assert "go on from Git" in result["error"]
     else:
-        assert result["error"] == _volume_refusal("unnamed").detail
+        assert result["error"] == _volume_refusal(refusal).detail
         assert "code" not in result
     assert read.await_args.args[0].id == WAKE_JOB
     assert read.await_args.kwargs == {

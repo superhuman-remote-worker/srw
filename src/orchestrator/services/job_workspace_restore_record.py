@@ -69,6 +69,7 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
+from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 from shared.git_restore_deprecation import log_git_restore
 from shared.job_steering import context_delivery_key
 from shared.workspace_disk import volume_from_backing, volume_kept_from_backing
@@ -113,6 +114,8 @@ VOLUME_UNNAMED_MESSAGE = (
     "The records of this job do not say which storage its files are on, so it "
     "can't go on by itself. Ask an administrator before you delete it."
 )
+#: The same while no record says which claim that is, or nobody can ask for it.
+VOLUME_NOT_CHECKED_MESSAGE = "The storage of this job could not be checked. Try again."
 #: The holds that ask where the job's volume is, before anything goes on.
 RESTORE_VOLUME_HOLDS = frozenset({RESTORE_VOLUME_MISSING, RESTORE_VOLUME_REPLACED})
 #: ``last_error`` of a restore whose new Pod was not created.
@@ -475,6 +478,32 @@ async def claim_restored_from(store, *, job_id: str, creation: Any) -> str | Non
     return str(claim) if claim is not None else None
 
 
+async def claim_of_a_held_job(
+    provisioner: Any, *, job_id: str, context: Mapping[str, Any]
+) -> tuple[Literal["named", "unnamed", "unknown"], str | None]:
+    """The claim the files of a job are on that is held for its volume, as its
+    wake looks for it: that of the suspension the wake starts from, or, while
+    the Pod of an earlier try is still being put back to sleep, of that Pod's
+    creation.
+
+    ``unnamed``: the suspension names no claim, and never will. ``unknown``:
+    no record says it now.
+    """
+    owner = WorkspaceOwner.job(job_id)
+    workspace = context.get("workspace_container") or {}
+    suspension = await provisioner.get_settled_workspace_suspension(
+        owner, expected_runtime_incarnation=workspace.get("_runtime_incarnation")
+    )
+    if suspension and suspension.get("pvc_uid") is None:
+        return "unnamed", None
+    saved = suspension or await provisioner.get_current_workspace_creation_result(
+        owner, operation_kind="restore"
+    )
+    if saved and saved.get("pvc_uid") is not None:
+        return "named", str(saved["pvc_uid"])
+    return "unknown", None
+
+
 def bound_namespace(context: Mapping[str, Any] | str | None, claim: str) -> str | None:
     """The namespace of the job's volume claim ``claim``, when its workspace is
     bound to that claim; else None."""
@@ -707,12 +736,14 @@ __all__ = [
     "RESTORE_VOLUME_MISSING",
     "RESTORE_VOLUME_REPLACED",
     "RESTORE_WAITS_FOR_LAST_POD",
+    "VOLUME_NOT_CHECKED_MESSAGE",
     "VOLUME_REPLACED_MESSAGE",
     "VOLUME_UNNAMED_MESSAGE",
     "WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY",
     "accepted_volume_loss",
     "arm_git_rebuild_notice",
     "bound_namespace",
+    "claim_of_a_held_job",
     "claim_restored_from",
     "clear_restore_notice",
     "delivered_notice_ids",

@@ -53,9 +53,11 @@ from orchestrator.services.job_workspace_restore_record import (
     IDE_RESTORE_KEY,
     RESTORE_VOLUME_MISSING,
     RESTORE_VOLUME_REPLACED,
+    VOLUME_NOT_CHECKED_MESSAGE,
     VOLUME_REPLACED_MESSAGE,
     VOLUME_UNNAMED_MESSAGE,
     WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY,
+    claim_of_a_held_job,
     read_restore_record,
     record_restore_attempt,
     reset_restore_hold,
@@ -95,7 +97,6 @@ from orchestrator.services.workspace_access_leases import (
     acquire_access_lease,
     read_access_state_on_conn,
 )
-from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 from shared.git_restore_deprecation import log_git_restore
 from shared.runtime.core.managed_repository import (
     managed_repository_agent_launch_command,
@@ -1029,20 +1030,22 @@ class IdeSessionService:
         self, job: Mapping[str, Any], last_error: str | None
     ) -> dict[str, Any]:
         """The IDE's answer for a held wake. "Gone" is only said of a claim
-        the job's sleep names: without one, Resume does not go on from Git
-        either, and its words are the ones to show
+        that Resume looks for too: without one, Resume does not go on from Git,
+        and its words are the ones to show
         (``JobControlOperations._volume_the_job_lost``)."""
         if last_error == RESTORE_VOLUME_MISSING and self._container_provisioner:
-            workspace = _job_context(job).get("workspace_container") or {}
-            sleep = await self._container_provisioner.get_settled_workspace_suspension(
-                WorkspaceOwner.job(str(job.get("id"))),
-                expected_runtime_incarnation=workspace.get("_runtime_incarnation"),
+            state, claim = await claim_of_a_held_job(
+                self._container_provisioner,
+                job_id=str(job.get("id")),
+                context=_job_context(job),
             )
-            if sleep and sleep.get("pvc_uid") is None:
+            if claim is None:
                 return {
                     "status": "failed",
                     "code_server_url": None,
-                    "error": VOLUME_UNNAMED_MESSAGE,
+                    "error": VOLUME_UNNAMED_MESSAGE
+                    if state == "unnamed"
+                    else VOLUME_NOT_CHECKED_MESSAGE,
                 }
         return _ide_workspace_held(last_error)
 

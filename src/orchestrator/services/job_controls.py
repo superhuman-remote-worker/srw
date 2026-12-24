@@ -41,10 +41,12 @@ from orchestrator.services.job_workspace_restore_record import (
     RESTORE_KEY,
     RESTORE_VOLUME_HOLDS,
     RESTORE_VOLUME_REPLACED,
+    VOLUME_NOT_CHECKED_MESSAGE,
     VOLUME_REPLACED_MESSAGE,
     VOLUME_UNNAMED_MESSAGE,
     arm_git_rebuild_notice,
     bound_namespace,
+    claim_of_a_held_job,
     hold_restore_for_volume,
     reset_restore_hold,
 )
@@ -129,7 +131,7 @@ def _volume_refusal(state: str) -> HTTPException:
         detail=(
             "The storage of this job is still being deleted. Try again in a moment."
             if state == "deleting"
-            else "The storage of this job could not be checked. Try again."
+            else VOLUME_NOT_CHECKED_MESSAGE
         ),
     )
 
@@ -1250,9 +1252,8 @@ class JobControlOperations:
         """The claim a held job's files were on, when no claim has its name
         any more and a person resumes; None when it is back.
 
-        The claim is the one its wake looks for: that of the suspension the
-        wake starts from, or, while the Pod of an earlier try is still being
-        put back to sleep, of that Pod's creation. Another claim with its
+        The claim is the one its wake looks for (``claim_of_a_held_job``, which
+        the IDE asks too before it sends a person here). Another claim with its
         name (409) may have the files, as after a restore from a backup, and
         the job is then held for that. A suspension that names no claim (409)
         never will: only an administrator can find the files. A claim that is
@@ -1266,25 +1267,15 @@ class JobControlOperations:
         claim: str | None = None
         state = "unknown"
         if provisioner is not None:
-            owner = WorkspaceOwner.job(job_id)
             context = _job_context(job)
-            workspace = context.get("workspace_container") or {}
-            suspension = await provisioner.get_settled_workspace_suspension(
-                owner,
-                expected_runtime_incarnation=workspace.get("_runtime_incarnation"),
+            state, claim = await claim_of_a_held_job(
+                provisioner, job_id=job_id, context=context
             )
-            saved = (
-                suspension
-                or await provisioner.get_current_workspace_creation_result(
-                    owner, operation_kind="restore"
-                )
-            )
-            if suspension and suspension.get("pvc_uid") is None:
-                state = "unnamed"
-            elif saved and saved.get("pvc_uid") is not None:
-                claim = str(saved["pvc_uid"])
+            if claim is not None:
                 state, _ = await provisioner.read_volume_claim(
-                    owner, pvc_uid=claim, namespace=bound_namespace(context, claim)
+                    WorkspaceOwner.job(job_id),
+                    pvc_uid=claim,
+                    namespace=bound_namespace(context, claim),
                 )
         if state == "present":
             return None
