@@ -80,11 +80,15 @@ from shared.runtime.live.contract import (
     clip_append_content,
     event_from_wire,
 )
+from shared.runtime.live.live_block import (
+    LIVE_DRIVER,
+    VOICE_PROMPT_KEY,
+    find_live_entry,
+)
 from shared.runtime.live.voice_entry import LiveVoiceError, live_entry_text
 
 logger = logging.getLogger(__name__)
 
-LIVE_DRIVER = "live"
 #: The reason ``SubagentRuntime.stop_agent`` passes; only this one hangs up.
 PARENT_STOP_REASON = "parent requested stop"
 #: The refusal ``delegate_agent`` returns for a live entry (single attach).
@@ -137,10 +141,14 @@ def is_live_entry(entry: Optional[Mapping[str, Any]]) -> bool:
     return str(entry.get("driver") or "").strip().lower() == LIVE_DRIVER
 
 
-def live_entry_name(roster: Mapping[str, Any]) -> Optional[str]:
-    """The roster's live voice entry (the first one), if it has one."""
+def live_entry_name(
+    roster: Mapping[str, Any], default: Optional[str] = None
+) -> Optional[str]:
+    """The live voice entry this job's session speaks with, if there is one:
+    picked by the rule the orchestrator built the voice with."""
 
-    return next((str(n) for n, e in roster.items() if is_live_entry(e)), None)
+    found = find_live_entry({"subagents": {"default": default, "roster": roster}})
+    return found[0] if found else None
 
 
 def live_session_block(config: Any) -> Optional[Mapping[str, Any]]:
@@ -1493,7 +1501,7 @@ async def attach_live_session(context: Any) -> Optional[List[Any]]:
         )
         _end_unattached(context, "the voice subagent could not start")
         return None
-    name = live_entry_name(runtime.roster)
+    name = live_entry_name(runtime.roster, runtime.default)
     if name is None:
         logger.error(
             "live-session job whose expert has no live voice entry: the "
@@ -1551,11 +1559,13 @@ async def attach_live_session(context: Any) -> Optional[List[Any]]:
 
 
 def voice_briefing(entry: Optional[Mapping[str, Any]]) -> str:
-    """The voice's facts for the back office, appended to the attach receipt.
+    """What the voice knows, for the back office: its facts and the job's
+    ``voice_prompt``, appended to the attach receipt.
 
-    The voice answers what its facts cover by itself and hands over the rest;
+    The voice answers what they cover by itself and hands over the rest;
     without them the back office would not know what the person was already
-    told (phone_calls_as_subagents §7.4 I1). ``""`` when there are none.
+    told (phone_calls_as_subagents §7.4 I1). How the voice speaks is not its
+    concern. ``""`` when there is neither.
     """
 
     live = entry.get("live") if isinstance(entry, Mapping) else None
@@ -1565,7 +1575,9 @@ def voice_briefing(entry: Optional[Mapping[str, Any]]) -> str:
         facts = live_entry_text(live, entry, "facts")
     except LiveVoiceError as exc:
         logger.warning("live-session job: the voice's facts are unreadable: %s", exc)
-        return ""
+        facts = ""
+    voice_prompt = str(live.get(VOICE_PROMPT_KEY) or "").strip()
+    facts = "\n\n".join(text for text in (facts, voice_prompt) if text)
     if not facts:
         return ""
     return (

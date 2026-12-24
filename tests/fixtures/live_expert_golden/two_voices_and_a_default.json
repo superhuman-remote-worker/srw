@@ -1,7 +1,7 @@
 {
   "back_office": {
-    "briefing": "\n\nThe voice was briefed with these facts. It answers what they cover by itself and hands you everything else; rely on them in your answers too.\n<voice_facts>\nBreakfast is from seven to ten.\n</voice_facts>",
-    "entry": "voice"
+    "briefing": "\n\nThe voice was briefed with these facts. It answers what they cover by itself and hands you everything else; rely on them in your answers too.\n<voice_facts>\nOpen from nine to five.\n</voice_facts>",
+    "entry": "night"
   },
   "order": [
     "voice",

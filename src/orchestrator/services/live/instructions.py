@@ -1,20 +1,32 @@
-"""The live voice's accept payload; knowledge-base/knowledge/features/live_session_jobs.md §6.4.
+"""The live voice's accept payload; knowledge-base/knowledge/features/live_session_jobs.md §6.4
+and, for the prompt in two parts, browser_live_talk.md §4.11 step 2.
 
-A live job's expert names its voice in its subagent roster: one entry with
-``driver: live`` and a ``live`` block (persona, facts, greeting, voice,
-texts). The connector's pod accepts the session with what this module builds
-from it: the instructions (persona, facts, then SRW's short rules, which come
-after them so they win, then the engine's delegation rules for a GPT-Live
-line, then what the page that started the talk knows (:func:`with_briefing`),
-then the call's date), the exact greeting instruction, the quiet-line
-instruction, the voice and the no-job fallback text. The engine model comes
-from the connector.
+A live job's expert has one entry with ``driver: live`` in its subagent roster.
+Its ``live`` block says who the assistant is and what it knows (persona, facts,
+greeting, texts), and may say what the voice is made of and how it speaks
+(``engine``, ``prompt``); a voice the job names takes the place of these two.
+The connector's pod accepts the session with what this module builds from it:
+the instructions, the greeting instruction, the quiet-line instruction, the
+voice and the no-job fallback text.
 
-The voice: the expert's ``live.voice``; else the line's catalog row's
-``params.voice`` (Admin → Models offers it for a ``live_voice`` row; see
-:func:`with_default_voice`); else :data:`DEFAULT_VOICE`, a GPT-Live voice. An
-engine that does not know the name (SRW's voice gateway) maps it to its own
-default.
+The instructions, in this order; a part that is not there is left out, and no
+part replaces another (:func:`session_instructions` joins 1 to 3):
+
+1. the job's part: the persona, ``## Facts``, the job's ``voice_prompt``
+2. the voice's part: ``## How you speak`` with its ``prompt``
+3. SRW's rules, after both so that they win, and the delegation rules of the
+   engine for a GPT-Live line (:func:`with_engine_rules`)
+4. what the page that started the talk knows (:func:`with_briefing`), then the
+   call's date (:func:`with_call_time`)
+
+GPT-Live and a voice of the gateway get the same text; only the engine's rules
+differ.
+
+The voice's name: the engine's; without an engine ``live.voice``; else the
+catalog row's ``params.voice`` (Admin → Models offers it for a ``live_voice``
+row; see :func:`with_default_voice`); else :data:`DEFAULT_VOICE`, a GPT-Live
+voice. An engine that does not know the name (SRW's voice gateway) maps it to
+its own default.
 
 The call's date and time are added at the handoff (:func:`with_call_time`):
 the start in the line's local time and the next two weeks' dates, so the
@@ -40,6 +52,7 @@ from typing import Any, Mapping
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from shared.runtime.live.contract import MAX_APPEND_CHARS
+from shared.runtime.live.live_block import VOICE_PROMPT_KEY, find_live_entry
 from shared.runtime.live.voice_entry import LiveVoiceError, live_entry_text
 
 logger = logging.getLogger(__name__)
@@ -54,11 +67,13 @@ __all__ = [
     "catalog_voice",
     "find_live_entry",
     "greeting_instruction",
+    "how_you_speak",
     "idle_instruction",
     "is_gpt_live",
     "live_voice_of",
     "live_timezone",
     "session_instructions",
+    "talk_model",
     "with_briefing",
     "with_call_time",
     "with_default_voice",
@@ -146,6 +161,12 @@ GPT_LIVE_IDLE_INSTRUCTION = (
     "now. Otherwise say one short sentence: ask whether the caller is still "
     "there, or briefly repeat your last question."
 )
+#: What the voice says first when the job's expert has no greeting. It names no
+#: language: the voice knows from its instructions which one it speaks.
+DEFAULT_GREETING_INSTRUCTION = (
+    "Greet the person now in one short sentence, in the language you speak with "
+    "them: say that you are an AI assistant and ask how you can help. Then listen."
+)
 DEFAULT_FALLBACK = (
     "Tell the caller: I have noted your request. A colleague will get back to "
     "you as soon as possible."
@@ -167,53 +188,98 @@ class LiveVoice:
     #: The expert named ``voice``; otherwise it is :data:`DEFAULT_VOICE` and
     #: the line's catalog row may name another (:func:`with_default_voice`).
     voice_named: bool = True
+    #: The live voice model of the entry's ``engine``; ``None`` without one:
+    #: the line's model speaks (:func:`talk_model`).
+    model: str | None = None
+    #: How soon GPT-Live answers in a pause; ``None`` leaves it to OpenAI.
+    speech_eagerness: str | None = None
+    #: Characters of the job's texts that did not fit and were cut.
+    cut: int = 0
 
 
-def find_live_entry(agent: Mapping[str, Any]) -> tuple[str, Mapping[str, Any]] | None:
-    """The expert's live voice entry ``(name, entry)``: the roster's default
-    when it is live, else its first live entry."""
-    block = agent.get("subagents")
-    roster = block.get("roster") if isinstance(block, Mapping) else None
-    if not isinstance(roster, Mapping):
-        return None
-    live = {
-        str(name): entry
-        for name, entry in roster.items()
-        if isinstance(entry, Mapping) and entry.get("driver") == "live"
-    }
-    default = block.get("default")
-    if default in live:
-        return str(default), live[default]
-    return next(iter(live.items()), None)
+def how_you_speak(prompt: str) -> str:
+    """The voice's part of the instructions, ``""`` when it says nothing."""
+    return f"## How you speak\n{prompt}" if prompt else ""
 
 
-def session_instructions(
-    persona: str, facts: str, *, entry: str = "", briefing: str = ""
-) -> str:
-    """Persona, facts (truncated to the budget with a warning), then SRW's
-    rules last so they override the persona. The budget keeps room for the
-    sections the handoff adds: the engine's rules (:func:`with_engine_rules`),
-    the page's ``briefing`` when there is one (:func:`with_briefing`) and the
-    date (:func:`with_call_time`)."""
-    fixed = (
-        len(persona)
-        + len("\n\n## Facts\n")
-        + len("\n\n")
-        + len(LIVE_VOICE_RULES)
-        + len("\n\n")
-        + len(GPT_LIVE_RULES)
-        + len(with_briefing("", briefing))
-        + CALL_TIME_CHARS
+def _job_part(persona: str, facts: str, voice_prompt: str) -> str:
+    """Who the assistant is and what it knows. A job without a ``voice_prompt``
+    gets the same text as before there was one, an empty heading included."""
+    if not voice_prompt:
+        return f"{persona}\n\n## Facts\n{facts}"
+    known = f"## Facts\n{facts}" if facts else ""
+    return "\n\n".join(part for part in (persona, known, voice_prompt) if part)
+
+
+def _joined(persona: str, facts: str, voice_prompt: str, prompt: str) -> str:
+    parts = (_job_part(persona, facts, voice_prompt), how_you_speak(prompt))
+    return "\n\n".join([*(part for part in parts if part), LIVE_VOICE_RULES])
+
+
+def _excess(
+    persona: str, facts: str, voice_prompt: str, prompt: str, briefing: str
+) -> int:
+    """How many characters the instructions are over the budget; it keeps room
+    for the sections the handoff adds: the engine's rules, the page's
+    ``briefing`` when there is one, and the date."""
+    text = with_briefing(
+        with_engine_rules(
+            _joined(persona, facts, voice_prompt, prompt), GPT_LIVE_MODEL_PREFIX
+        ),
+        briefing,
     )
-    remaining = MAX_INSTRUCTION_CHARS - fixed
-    if remaining < 0:
-        raise LiveVoiceError("The live persona exceeds the instruction budget")
-    if len(facts) > remaining:
+    return len(text) + CALL_TIME_CHARS - MAX_INSTRUCTION_CHARS
+
+
+def _shortened(
+    persona: str,
+    facts: str,
+    voice_prompt: str,
+    prompt: str,
+    briefing: str,
+    entry: str,
+) -> tuple[str, str, int]:
+    """``(facts, voice_prompt, characters cut)``: what does not fit is cut off
+    the end of the facts, then off the job's own text."""
+    before = len(facts) + len(voice_prompt)
+    excess = _excess(persona, facts, voice_prompt, prompt, briefing)
+    if excess > 0 and facts:
+        facts = facts[: max(len(facts) - excess, 0)]
+        excess = _excess(persona, facts, voice_prompt, prompt, briefing)
+    if excess > 0 and voice_prompt:
+        voice_prompt = voice_prompt[: max(len(voice_prompt) - excess, 0)]
+        excess = _excess(persona, facts, voice_prompt, prompt, briefing)
+    if excess > 0:
+        raise LiveVoiceError(
+            "The live persona exceeds the instruction budget"
+            if not prompt
+            else "The live persona and the voice's prompt exceed the instruction "
+            f"budget by {excess} characters"
+        )
+    cut = before - len(facts) - len(voice_prompt)
+    if cut:
         logger.warning(
             "Truncating the facts of live voice %s to the instruction budget", entry
         )
-        facts = facts[:remaining]
-    return f"{persona}\n\n## Facts\n{facts}\n\n{LIVE_VOICE_RULES}"
+    return facts, voice_prompt, cut
+
+
+def session_instructions(
+    persona: str,
+    facts: str,
+    *,
+    voice_prompt: str = "",
+    prompt: str = "",
+    entry: str = "",
+    briefing: str = "",
+) -> str:
+    """The job's part, the voice's part (``prompt``), then SRW's rules last so
+    they override both. Text over the budget is cut (:func:`_shortened`);
+    ``briefing`` only sets its room aside, the handoff adds the text."""
+    facts, voice_prompt, _cut = _shortened(
+        persona, facts, voice_prompt, prompt, briefing, entry
+    )
+    return _joined(persona, facts, voice_prompt, prompt)
 
 
 def live_timezone() -> ZoneInfo:
@@ -311,16 +377,25 @@ def greeting_instruction(greeting: str) -> str:
     return content
 
 
+def _text(live: Mapping[str, Any], key: str) -> str:
+    value = live.get(key)
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise LiveVoiceError(f"live.{key} is text")
+    return value.strip()
+
+
 def build_live_voice(
     name: str, entry: Mapping[str, Any], *, briefing: str = ""
 ) -> LiveVoice:
     live = entry.get("live")
     if not isinstance(live, Mapping):
         raise LiveVoiceError(f"The live voice entry {name!r} has no live block")
-    greeting = live.get("greeting")
-    if not isinstance(greeting, str) or not greeting.strip():
-        raise LiveVoiceError(f"The live voice entry {name!r} has no greeting")
-    named = live.get("voice")
+    greeting = _text(live, "greeting")
+    engine = live.get("engine") if isinstance(live.get("engine"), Mapping) else None
+    # The voice's name has one place: the engine's, when there is one.
+    named = (live if engine is None else engine).get("voice")
     voice = named or DEFAULT_VOICE
     if not isinstance(voice, str):
         raise LiveVoiceError("live.voice is a voice name")
@@ -328,19 +403,46 @@ def build_live_voice(
     fallback = texts.get("fallback") or DEFAULT_FALLBACK
     if not isinstance(fallback, str):
         raise LiveVoiceError("live.texts.fallback is text")
+    persona, prompt = live_entry_text(live, entry, "persona"), _text(live, "prompt")
+    facts, voice_prompt, cut = _shortened(
+        persona,
+        live_entry_text(live, entry, "facts"),
+        _text(live, VOICE_PROMPT_KEY),
+        prompt,
+        briefing,
+        name,
+    )
     return LiveVoice(
         entry=name,
         instructions=session_instructions(
-            live_entry_text(live, entry, "persona"),
-            live_entry_text(live, entry, "facts"),
+            persona,
+            facts,
+            voice_prompt=voice_prompt,
+            prompt=prompt,
             entry=name,
             briefing=briefing,
         ),
-        greeting_instruction=greeting_instruction(greeting.strip()),
+        greeting_instruction=(
+            greeting_instruction(greeting) if greeting else DEFAULT_GREETING_INSTRUCTION
+        ),
         voice=voice,
         fallback=fallback.strip()[:MAX_APPEND_CHARS],
         voice_named=bool(named),
+        model=engine.get("model") if engine is not None else None,
+        speech_eagerness=(
+            engine.get("speech_eagerness") if engine is not None else None
+        ),
+        cut=cut,
     )
+
+
+def talk_model(line_model: str, voice: LiveVoice) -> str:
+    """The live voice model a talk on this line runs on. A GPT-Live line keeps
+    its own version (a call that arrives at OpenAI has it already); a line of
+    the voice gateway speaks with whichever installed voice the job has."""
+    if is_gpt_live(line_model) or not voice.model:
+        return line_model
+    return voice.model
 
 
 def catalog_voice(row: Mapping[str, Any] | None) -> str | None:

@@ -371,9 +371,9 @@ class TestBuildLiveVoice:
         [
             ({"driver": "live"}, "has no live block"),
             ({"driver": "live", "live": "text"}, "has no live block"),
-            ({"live": {"persona": "p"}}, "has no greeting"),
-            ({"live": {"greeting": "   "}}, "has no greeting"),
-            ({"live": {"greeting": 5}}, "has no greeting"),
+            ({"live": {"greeting": 5}}, "live.greeting is text"),
+            ({"live": {"prompt": 5}}, "live.prompt is text"),
+            ({"live": {"voice_prompt": 5}}, "live.voice_prompt is text"),
             ({"live": {"greeting": "g", "voice": 7}}, "voice name"),
             ({"live": {"greeting": "g", "texts": {"fallback": 7}}}, "fallback is text"),
             ({"live": {"greeting": "g", "persona": 7}}, "live.persona is text"),
@@ -936,12 +936,20 @@ def _agent(**live: Any) -> dict[str, Any]:
     return {"phases": True, "subagents": {"roster": {"desk": _entry(**live)}}}
 
 
+@contextlib.asynccontextmanager
+async def _same_connection(_conn: Any):
+    yield
+
+
 class TestOnCreated:
     def _admission(self, bound: bool = True, **fields: Any) -> LiveAdmission:
         return LiveAdmission(
             session=_session_row(),
             connector=_connector(),
-            sessions=SimpleNamespace(bind_job=AsyncMock(return_value=bound)),
+            sessions=SimpleNamespace(
+                bind_job=AsyncMock(return_value=bound),
+                db=SimpleNamespace(using_connection=_same_connection),
+            ),
             **fields,
         )
 
@@ -976,7 +984,6 @@ class TestOnCreated:
         [
             ({"phases": True, "subagents": {"roster": {}}}, "no live voice"),
             ({**_agent(), "phases": False}, "without phases"),
-            (_agent(greeting=" "), "has no greeting"),
         ],
     )
     async def test_a_job_that_cannot_talk_is_422_and_binds_nothing(

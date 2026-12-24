@@ -299,7 +299,7 @@ def record(name: str) -> dict[str, Any]:
                 LIVE_VOICE_RULES, "<SRW's rules>"
             ),
         }
-        spoken = live_entry_name(roster)
+        spoken = live_entry_name(roster, agent["subagents"].get("default"))
         result["back_office"] = {
             "entry": spoken,
             "briefing": voice_briefing(roster[spoken]),
