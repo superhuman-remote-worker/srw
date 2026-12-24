@@ -1,7 +1,5 @@
 """Exact recipient/fingerprint gates for pinned session effects."""
 
-from tests import _b09_control_seams as control_seams
-
 import asyncio
 import json
 from types import SimpleNamespace
@@ -165,74 +163,6 @@ async def test_detach_wrong_fingerprint_has_zero_effect():
 
     assert response.status_code == 409
     terminate.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_orchestrator_detach_sends_exact_bound_fingerprint(monkeypatch):
-    from orchestrator import main
-
-    binding = _binding()
-    db = SimpleNamespace(
-        get_thread=AsyncMock(
-            return_value={
-                "id": THREAD_ID,
-                "execution_lane": "pinned",
-                "status": "active",
-                "runtime_generation": GENERATION,
-            }
-        ),
-        get_pinned_session_binding=AsyncMock(return_value=binding),
-    )
-    observed = {}
-
-    class _Response:
-        status_code = 200
-
-    class _Client:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return False
-
-        async def post(self, url, *, json):
-            observed.update({"url": url, "json": json})
-            return _Response()
-
-    monkeypatch.setattr(main.app.state.resources, "postgres_db", db)
-    monkeypatch.setattr(httpx, "AsyncClient", _Client)
-
-    assert await control_seams.detach_agent_session(THREAD_ID, timeout=1) is True
-    assert observed == {
-        "url": "http://10.42.0.17:8001/session/detach",
-        "json": {"session_identity_fingerprint": binding.session_identity_fingerprint},
-    }
-
-
-@pytest.mark.asyncio
-async def test_orchestrator_detach_never_dials_without_exact_binding(monkeypatch):
-    from orchestrator import main
-
-    db = SimpleNamespace(
-        get_thread=AsyncMock(
-            return_value={
-                "id": THREAD_ID,
-                "execution_lane": "pinned",
-                "status": "active",
-                "runtime_generation": GENERATION,
-            }
-        ),
-        get_pinned_session_binding=AsyncMock(return_value=None),
-    )
-    client = AsyncMock()
-    monkeypatch.setattr(main.app.state.resources, "postgres_db", db)
-    monkeypatch.setattr(httpx, "AsyncClient", client)
-
-    assert await control_seams.detach_agent_session(THREAD_ID, timeout=1) is False
-    client.assert_not_called()
 
 
 @pytest.mark.asyncio

@@ -4358,8 +4358,14 @@ class VMProvisioner:
         late create made or finds nothing; 404 counts as done. Only a signed
         absence observation after the delete is proof: VM, VMI, launcher Pod
         and rootdisk all gone. True only then; anything ambiguous is False and
-        retryable.
+        retryable. A disk that the create left behind goes under this proof's
+        own clean-up admission.
         """
+        from orchestrator.services import vm_thread_legacy_absence as legacy_absence
+        from orchestrator.services.vm_workspace_recovery_store import (
+            VMWorkspaceRecoveryStore,
+            vm_cleanup_kwargs,
+        )
 
         generation = _provision_generation(provision_generation)
         if generation is None:
@@ -4369,24 +4375,37 @@ class VMProvisioner:
         before = await self._probe_vm_teardown_identity(thread_id, generation)
         if before.disposition not in {"absent", "present"} or before.identity is None:
             return False
+        store = VMWorkspaceRecoveryStore(self._db)
+        disk = (
+            before.identity.rootdisk_pvc_uid if before.rootdisk_identity_known else None
+        )
+        cleanup = None
+        if disk is not None:
+            cleanup = await legacy_absence.admit_disk_of_absent_vm(
+                store, thread_id, generation, disk
+            )
+            if not cleanup.allowed:
+                logger.warning(
+                    "Thread %s: the disk of its failed VM creation stays: %s",
+                    thread_id,
+                    cleanup.reason,
+                )
+                return False
+        # The admission names no VM, so the delete does not either. The
+        # controller deletes only a VM of this generation, by its observed UID.
         if not await self._delete_vm_with_identity(
             thread_id,
             purge_disk=True,
             provision_generation=generation,
-            expected_vm_uid=(
-                before.identity.vm_uid if before.disposition == "present" else None
-            ),
-            expected_rootdisk_pvc_uid=(
-                before.identity.rootdisk_pvc_uid
-                if before.rootdisk_identity_known
-                else None
-            ),
+            expected_vm_uid=None,
+            expected_rootdisk_pvc_uid=disk,
             entity_type="thread",
             record_deleted_status=False,
+            **vm_cleanup_kwargs(cleanup),
         ):
             return False
         after = await self._probe_vm_teardown_identity(thread_id, generation)
-        return bool(
+        if not (
             after.disposition == "absent"
             and after.identity is not None
             and after.runtime_absence_known
@@ -4394,7 +4413,10 @@ class VMProvisioner:
             and after.launcher_absent
             and after.rootdisk_identity_known
             and after.identity.rootdisk_pvc_uid is None
-        )
+        ):
+            return False
+        await legacy_absence.complete_clean_up_of_absent_vm(store, thread_id)
+        return True
 
     async def release_vm(
         self,
@@ -4426,43 +4448,6 @@ class VMProvisioner:
             identity,
             ssh_host=ssh_host,
             ssh_port=ssh_port,
-        )
-        return outcome.disposition == "completed"
-
-    async def release_thread_vm(
-        self,
-        thread_id: str,
-        ssh_host: Optional[str] = None,
-        ssh_port: Optional[int] = None,
-    ) -> bool:
-        """Snapshot a thread VM to S3, then delete it.
-
-        Args:
-            thread_id: Thread UUID.
-            ssh_host: SSH host for snapshot (read from DB if omitted).
-            ssh_port: SSH port for snapshot (read from DB if omitted).
-
-        Returns:
-            True if deletion succeeded (snapshot failure is non-fatal).
-        """
-        try:
-            identity = await self.capture_vm_teardown_identity(
-                thread_id,
-                entity_type="thread",
-            )
-        except Exception:
-            logger.warning(
-                "VM release refused without exact mutation identity for thread %s",
-                thread_id,
-                exc_info=True,
-            )
-            return False
-        outcome = await self.release_vm_captured(
-            thread_id,
-            identity,
-            ssh_host=ssh_host,
-            ssh_port=ssh_port,
-            entity_type="thread",
         )
         return outcome.disposition == "completed"
 

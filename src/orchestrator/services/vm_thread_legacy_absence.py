@@ -13,6 +13,11 @@ process-zero receipt. Only then does it replace the marker with the proof (or,
 for a failed upgrade from the virtual tier, undo the upgrade), and the Session
 retires as a life that never had a VM.
 
+That create may have made the lasting disk before it failed. No guest ever ran
+on it, so the proof deletes it, under a clean-up admission of its own: the
+marker names no VM that ran and no disk that was kept, and it is read again
+when the admission is given.
+
 A create sent before the marker turned ``failed`` may still reach the
 controller within its signed-request window (``MAX_MESSAGE_AGE_SECONDS``). The
 proof waits until this process has seen the same failed marker for longer than
@@ -26,14 +31,23 @@ import json
 import time
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from typing import Any, Literal
+from uuid import UUID
 
+from orchestrator.services.vm_workspace_recovery_store import (
+    CleanupPermit,
+    acquire_vm_cleanup_permit,
+)
 from shared.pinned_vm_creation_retirement import legacy_failed_vm_generation
 from shared.vm_lifecycle_auth import MAX_FUTURE_SKEW_SECONDS, MAX_MESSAGE_AGE_SECONDS
 from shared.workspace_upgrade import VM_UPGRADE_SOURCE_KEY
 
 __all__ = [
+    "LEGACY_VM_ABSENCE_CLEANUP_SOURCE",
     "LEGACY_VM_ABSENCE_SETTLE_DELAY_SECONDS",
+    "admit_disk_of_absent_vm",
+    "complete_clean_up_of_absent_vm",
     "legacy_failed_vm_marker_generation",
     "settle_legacy_failed_vm_absence",
 ]
@@ -42,6 +56,8 @@ __all__ = [
 LEGACY_VM_ABSENCE_SETTLE_DELAY_SECONDS = 2 * (
     MAX_MESSAGE_AGE_SECONDS + MAX_FUTURE_SKEW_SECONDS
 )
+
+LEGACY_VM_ABSENCE_CLEANUP_SOURCE = "legacy_thread_vm_absence"
 
 # (thread, provision generation) -> monotonic time this process first saw the
 # failed marker. A marker is already failed when first seen, so every create
@@ -81,6 +97,62 @@ def legacy_failed_vm_marker_generation(thread: Mapping[str, Any]) -> str | None:
     if metadata is None:
         return None
     return legacy_failed_vm_generation(metadata.get("vm"))
+
+
+async def admit_disk_of_absent_vm(
+    recovery_store: Any, thread_id: str, generation: str, rootdisk_pvc_uid: str
+) -> CleanupPermit:
+    """Permit the delete of the disk that a failed creation left behind.
+
+    The Session's row is locked and read again: once its record names a VM or
+    a kept disk, there can be work on the disk, and it does not go this way.
+    The admission names no VM, also when a late one is there, so that a retry
+    after that VM has gone finds the same admission.
+    """
+    from orchestrator.services.vm_thread_retained_resume import lock_owner_on_conn
+
+    async with recovery_store.db.acquire() as conn, conn.transaction():
+        await lock_owner_on_conn(conn, thread_id)
+        thread = await conn.fetchrow(
+            "SELECT execution_lane,runtime_retirement_token,metadata "
+            "FROM threads WHERE id=$1 FOR UPDATE",
+            UUID(thread_id),
+        )
+        if (
+            thread is None
+            or legacy_failed_vm_marker_generation(dict(thread)) != generation
+        ):
+            return CleanupPermit(allowed=False, reason="vm_record_changed")
+        return await acquire_vm_cleanup_permit(
+            recovery_store,
+            owner_kind="thread",
+            owner_id=thread_id,
+            identity=SimpleNamespace(
+                provision_generation=generation,
+                vm_uid=None,
+                rootdisk_pvc_uid=rootdisk_pvc_uid,
+            ),
+            source=LEGACY_VM_ABSENCE_CLEANUP_SOURCE,
+            purge_disk=True,
+            _conn=conn,
+        )
+
+
+async def complete_clean_up_of_absent_vm(recovery_store: Any, thread_id: str) -> None:
+    """The VM and its disk are proven gone, so their clean-up is over.
+
+    By owner, not by disk: after a lost answer the disk has no UID any more.
+    """
+    async with recovery_store.db.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT id FROM vm_workspace_cleanup_admissions "
+            "WHERE owner_kind='thread' AND owner_id=$1 AND source=$2 "
+            "AND completed_at IS NULL",
+            UUID(thread_id),
+            LEGACY_VM_ABSENCE_CLEANUP_SOURCE,
+        )
+    for row in rows:
+        await recovery_store.complete_cleanup_permit(row["id"], outcome="completed")
 
 
 async def settle_legacy_failed_vm_absence(

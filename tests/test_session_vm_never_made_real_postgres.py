@@ -1,0 +1,484 @@
+"""A Session whose VM upgrade failed can be ended and deleted, on real PostgreSQL.
+
+The creation can fail after its lasting disk was made. End then proves that
+nothing of that VM is left, and that proof deletes the disk. Everything here is
+the real code: the provisioner, the controller's HTTP handlers, the route by
+which the controller asks for permission, and the store. Only Kubernetes and
+the object storage are faked, and the requests stay in this process.
+"""
+# ruff: noqa: F811 -- imported pytest fixtures and their parameter names
+
+from __future__ import annotations
+
+import copy
+import json
+import logging
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from uuid import UUID, uuid4
+
+import httpx
+import pytest
+from fastapi import FastAPI
+from kubernetes.client import ApiClient
+from kubernetes.client.exceptions import ApiException
+
+from orchestrator.routers import vm_workspace_cleanup_authority as authority
+from orchestrator.services import thread_uploads
+from orchestrator.services import vm_thread_legacy_absence as legacy
+from orchestrator.services.pinned_retirement import PinnedRetirementOperations
+from orchestrator.services.vm_provisioner import VMProvisioner
+from orchestrator.services.vm_workspace_recovery_store import (
+    VMWorkspaceRecoveryStore,
+)
+from tests.test_persistent_recycler_real_postgres import _install_vm_upgrade
+from tests.test_pinned_vm_legacy_failed_end_real_postgres import (
+    _base_db,  # noqa: F401
+    _begin_authorized,
+    _legacy_failed,
+    _metadata,
+    _schema_applied,  # noqa: F401
+    db as _db,
+    pg_dsn,  # noqa: F401
+    thread_schema,  # noqa: F401
+)
+from vm_controller import controller as controller_module
+from vm_controller.controller import VMController
+
+db = _db
+
+SECRET = "x" * 64
+
+
+class Namespace:
+    """The objects of the VM namespace, and the three APIs that read them.
+
+    A VM takes its machine along when it goes, and its launcher Pod only once
+    ``machines_stop`` is called. A claim that a Pod still uses is not removed,
+    only marked, as Kubernetes does it.
+    """
+
+    def __init__(self):
+        self.objects: dict[tuple[str, str], dict] = {}
+        self.deleted: list[str] = []
+
+    def put(self, kind, name, *, owner=None, generation=None, owned_by=None):
+        metadata = {
+            "name": name,
+            "namespace": controller_module.VM_NAMESPACE,
+            "uid": str(uuid4()),
+            "resourceVersion": "1",
+        }
+        if owner is not None:
+            metadata["labels"] = {
+                "srw.io/owner-kind": "thread",
+                "srw.io/owner-id": owner,
+            }
+        if generation is not None:
+            metadata["annotations"] = {
+                controller_module._PROVISION_GENERATION_ANNOTATION: generation
+            }
+        if owned_by is not None:
+            metadata["ownerReferences"] = [
+                {
+                    "apiVersion": "v1",
+                    "kind": owned_by[0],
+                    "name": name,
+                    "uid": owned_by[1],
+                    "controller": True,
+                }
+            ]
+        spec = {"containers": []} if kind == "pod" else {}
+        self.objects[kind, name] = {"metadata": metadata, "spec": spec, "status": {}}
+        return self.objects[kind, name]
+
+    def make_disk(self, owner, generation):
+        name = f"agent-vm-{owner}-rootdisk"
+        volume = self.put("datavolumes", name, owner=owner, generation=generation)
+        volume["status"]["phase"] = "Succeeded"
+        self.put(
+            "pvc", name, owner=owner, owned_by=("DataVolume", volume["metadata"]["uid"])
+        )
+
+    def make_vm(self, owner, generation):
+        name = f"agent-vm-{owner}"
+        self.put("virtualmachines", name, owner=owner, generation=generation)
+        machine = self.put("virtualmachineinstances", name)
+        self.put(
+            "pod",
+            "virt-launcher-" + name,
+            owned_by=("VirtualMachineInstance", machine["metadata"]["uid"]),
+        )
+
+    def machines_stop(self):
+        for key in [key for key in self.objects if key[0] == "pod"]:
+            del self.objects[key]
+        for key, value in list(self.objects.items()):
+            if value["metadata"].get("deletionTimestamp"):
+                del self.objects[key]
+
+    def disk(self, owner):
+        return self.objects.get(("pvc", f"agent-vm-{owner}-rootdisk"))
+
+    # --- the APIs ------------------------------------------------------------
+
+    def _get(self, kind, name):
+        if (kind, name) not in self.objects:
+            raise ApiException(status=404)
+        return copy.deepcopy(self.objects[kind, name])
+
+    def _delete(self, kind, name, body=None):
+        uid = self._get(kind, name)["metadata"]["uid"]
+        if ((body or {}).get("preconditions") or {}).get("uid", uid) != uid:
+            raise ApiException(status=409)
+        if kind == "pvc" and any(kind == "pod" for kind, _name in self.objects):
+            self.objects[kind, name]["metadata"]["deletionTimestamp"] = "now"
+            return
+        del self.objects[kind, name]
+        self.deleted.append(kind)
+        if kind == "virtualmachines":
+            self.objects.pop(("virtualmachineinstances", name), None)
+        elif kind == "datavolumes" and ("pvc", name) in self.objects:
+            self._delete("pvc", name)
+
+    def _list(self, kind):
+        return {
+            "items": [
+                copy.deepcopy(value)
+                for (found, _name), value in self.objects.items()
+                if found == kind
+            ]
+        }
+
+    def get_namespaced_custom_object(self, *, plural, name, **_kwargs):
+        return self._get(plural, name)
+
+    def delete_namespaced_custom_object(self, *, plural, name, body=None, **_kwargs):
+        self._delete(plural, name, body)
+
+    def read_namespaced_persistent_volume_claim(self, *, name, **_kwargs):
+        return self._get("pvc", name)
+
+    def delete_namespaced_persistent_volume_claim(self, *, name, body=None, **_kwargs):
+        self._delete("pvc", name, body)
+
+    def delete_namespaced_secret(self, *, name, **_kwargs):
+        raise ApiException(status=404)
+
+    def list_namespaced_pod(self, **_kwargs):
+        # The controller reads Pods as objects of the client, not as dicts.
+        answer = SimpleNamespace(data=json.dumps(self._list("pod")))
+        return ApiClient().deserialize(answer, "V1PodList")
+
+    def create_namespaced_lease(self, *, body, **_kwargs):
+        name = body["metadata"]["name"]
+        if ("lease", name) in self.objects:
+            raise ApiException(status=409)
+        self.objects["lease", name] = lease = copy.deepcopy(body)
+        lease["metadata"] |= {"uid": str(uuid4()), "resourceVersion": "1"}
+        return copy.deepcopy(lease)
+
+    def read_namespaced_lease(self, *, name, **_kwargs):
+        return self._get("lease", name)
+
+    def replace_namespaced_lease(self, *, name, body, **_kwargs):
+        self._get("lease", name)
+        self.objects["lease", name] = copy.deepcopy(body)
+        return copy.deepcopy(body)
+
+    def list_namespaced_lease(self, **_kwargs):
+        return self._list("lease")
+
+    def delete_namespaced_lease(self, *, name, body=None, **_kwargs):
+        self._delete("lease", name, body)
+
+
+class Installation:
+    """The orchestrator and the controller, connected to each other."""
+
+    def __init__(self, db, monkeypatch):
+        self.db = db
+        self.cluster = Namespace()
+        self.requests: list[str] = []
+        self.lose_answers = 0
+        self.now = 0.0
+
+        self.controller = VMController.__new__(VMController)
+        self.controller.k8s_client = self.cluster
+        self.controller.core_api = self.cluster
+        self.controller.coordination_api = self.cluster
+        self.controller.headscale = SimpleNamespace(is_available=False)
+        self.controller._guest_stop_observer = None
+        monkeypatch.setattr(controller_module, "LIFECYCLE_HMAC_SECRET", SECRET.encode())
+        monkeypatch.setattr(controller_module, "ORCHESTRATOR_URL", "http://srw.test")
+
+        monkeypatch.setenv("VM_LIFECYCLE_HMAC_SECRET", SECRET)
+        monkeypatch.setenv("VM_CONTROLLER_URL", "http://controller.test")
+        monkeypatch.setenv("VM_MODE", "same-cluster")
+        monkeypatch.setenv("VM_CREATION_RETRY_ENABLED", "false")
+        monkeypatch.setattr(
+            authority, "_store_factory", lambda: VMWorkspaceRecoveryStore(db)
+        )
+        application = FastAPI()
+        application.include_router(authority.router)
+        client = httpx.AsyncClient
+        monkeypatch.setattr(
+            httpx,
+            "AsyncClient",
+            lambda **kwargs: client(
+                transport=httpx.ASGITransport(app=application),
+                base_url=kwargs["base_url"],
+            ),
+        )
+        self.provisioner = VMProvisioner()
+        self.provisioner.connect(db)
+        self.provisioner._http_client = client(
+            transport=httpx.MockTransport(self._controller_answers),
+            base_url="http://controller.test",
+        )
+        monkeypatch.setattr(legacy, "_first_seen", {})
+        # The files of the Session's own workspace are in object storage.
+        monkeypatch.setattr(
+            thread_uploads,
+            "purge_attested_pinned_virtual_workspace",
+            AsyncMock(return_value=True),
+        )
+
+    async def _controller_answers(self, request: httpx.Request) -> httpx.Response:
+        from aiohttp.test_utils import make_mocked_request
+
+        self.requests.append(request.method)
+        handler = {
+            "DELETE": self.controller.http_delete,
+            "GET": self.controller.http_status,
+        }[request.method]
+        answer = await handler(
+            make_mocked_request(
+                request.method,
+                request.url.raw_path.decode(),
+                match_info={"job_id": request.url.path.rsplit("/", 1)[-1]},
+            )
+        )
+        if request.method == "DELETE" and self.lose_answers:
+            self.lose_answers -= 1
+            raise httpx.ReadTimeout("the answer was lost", request=request)
+        return httpx.Response(answer.status, content=answer.body)
+
+    async def prove(self, thread_id) -> str:
+        """What End and Delete do first, after the replay window has passed."""
+        self.now += legacy.LEGACY_VM_ABSENCE_SETTLE_DELAY_SECONDS
+        thread = await self.db.get_thread(str(thread_id))
+        generation = legacy.legacy_failed_vm_marker_generation(thread)
+        legacy._first_seen.setdefault((str(thread_id), str(generation)), 0.0)
+        return await legacy.settle_legacy_failed_vm_absence(
+            thread,
+            store=self.db,
+            vm_provisioner=self.provisioner,
+            logger=logging.getLogger(__name__),
+            clock=lambda: self.now,
+        )
+
+    async def clean_ups(self, thread_id):
+        return [
+            (row["source"], row["outcome"], row["child"])
+            for row in await self.db.fetch(
+                "SELECT source,outcome,parent_admission_id IS NOT NULL AS child "
+                "FROM vm_workspace_cleanup_admissions WHERE owner_id=$1 "
+                "ORDER BY admitted_at",
+                UUID(str(thread_id)),
+            )
+        ]
+
+
+async def _never_made(db, monkeypatch, creation):
+    """A Session whose VM creation failed after its lasting disk was made."""
+    agent = None
+    if creation == "first":
+        thread, agent, generation, _marker = await _legacy_failed(db, monkeypatch)
+        thread_id = str(thread["id"])
+    else:
+        ids, _binding, _before, generation = await _install_vm_upgrade(db)
+        thread_id = ids["thread"]
+        assert await db.merge_thread_vm_context_if_provision_generation(
+            thread_id,
+            generation,
+            {"status": "failed", "error": "VM controller transport unavailable"},
+        )
+    installation = Installation(db, monkeypatch)
+    installation.cluster.make_disk(thread_id, generation)
+    return installation, thread_id, generation, agent
+
+
+async def _end(db, installation, thread_id, *, permanent):
+    """The rest of End (soft) or Delete (permanent), after the proof."""
+    thread = await db.get_thread(thread_id)
+    retirement = await _begin_authorized(db, thread, permanent=permanent)
+    # The upgrade is undone, so this is the Session without a VM that it was.
+    assert retirement["context"]["workspace_backend"] == "virtual"
+    assert retirement["context"].get("vm") is None
+    await PinnedRetirementOperations(
+        SimpleNamespace(
+            store=db,
+            vm_provisioner=installation.provisioner,
+            agent_provisioner=SimpleNamespace(is_available=True),
+            session_router=SimpleNamespace(),
+            recovery_store=VMWorkspaceRecoveryStore(db),
+            logger=logging.getLogger(__name__),
+        )
+    ).cleanup_pinned_thread_retirement(retirement, cleanup_agent_pod=False)
+    if permanent:
+        await db.delete_thread(
+            thread_id,
+            expected_runtime_retirement_token=retirement["token"],
+            expected_runtime_generation=retirement["generation"],
+        )
+        assert await db.get_thread(thread_id) is None
+        return
+    assert await db.settle_pinned_thread_retirement(
+        thread_id,
+        token=retirement["token"],
+        generation=retirement["generation"],
+        final_status="ended",
+    )
+    assert (await db.get_thread(thread_id))["status"] == "ended"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("permanent", [False, True], ids=["end", "delete"])
+async def test_a_session_whose_vm_was_never_made_can_go(db, monkeypatch, permanent):
+    installation, thread_id, _generation, _agent = await _never_made(
+        db, monkeypatch, "upgrade"
+    )
+
+    assert await installation.prove(thread_id) == "proven"
+
+    assert installation.cluster.disk(thread_id) is None
+    assert await installation.clean_ups(thread_id) == [
+        (legacy.LEGACY_VM_ABSENCE_CLEANUP_SOURCE, "completed", False),
+        ("controller_rootdisk_delete", "deleted", True),
+    ]
+    await _end(db, installation, thread_id, permanent=permanent)
+
+
+@pytest.mark.asyncio
+async def test_a_vm_that_appears_late_goes_with_its_disk(db, monkeypatch):
+    """The creation was slow, not lost. Its machine stops only after a while."""
+    installation, thread_id, generation, _agent = await _never_made(
+        db, monkeypatch, "upgrade"
+    )
+    installation.cluster.make_vm(thread_id, generation)
+
+    assert await installation.prove(thread_id) == "pending"
+    assert "virtualmachines" in installation.cluster.deleted
+    assert await installation.prove(thread_id) == "pending"
+
+    installation.cluster.machines_stop()
+    # The controller goes on by itself, every five seconds.
+    await installation.controller._reconcile_workspace_cleanup_carriers()
+    assert await installation.prove(thread_id) == "proven"
+    assert installation.cluster.disk(thread_id) is None
+    await _end(db, installation, thread_id, permanent=True)
+
+
+@pytest.mark.asyncio
+async def test_a_lost_answer_is_asked_for_again(db, monkeypatch):
+    installation, thread_id, _generation, _agent = await _never_made(
+        db, monkeypatch, "upgrade"
+    )
+    installation.lose_answers = 1
+
+    assert await installation.prove(thread_id) == "pending"
+    assert installation.cluster.disk(thread_id) is None
+    assert await installation.prove(thread_id) == "proven"
+
+    assert None not in [row[1] for row in await installation.clean_ups(thread_id)]
+    await _end(db, installation, thread_id, permanent=False)
+
+
+@pytest.mark.asyncio
+async def test_a_first_creation_is_refused_before_its_end_begins(db, monkeypatch):
+    """PostgreSQL ends a Session that never had a VM only while no clean-up is
+    on record for it (migration 0529). So the marker stays, and End answers 409
+    instead of beginning what it could not finish."""
+    installation, thread_id, generation, _agent = await _never_made(
+        db, monkeypatch, "first"
+    )
+
+    assert await installation.prove(thread_id) == "pending"
+    assert await installation.prove(thread_id) == "pending"
+
+    assert installation.cluster.disk(thread_id) is None
+    assert None not in [row[1] for row in await installation.clean_ups(thread_id)]
+    thread = await db.get_thread(thread_id)
+    assert _metadata(thread)["vm"]["provision_generation"] == generation
+    assert thread["runtime_retirement_token"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("work", ["runs", "kept", "kept_and_its_resume_failed"])
+async def test_a_disk_with_work_on_it_never_goes_this_way(db, monkeypatch, work):
+    """What tells them apart is the VM's record: it names the VM that ran, or
+    says that its disk was kept, also after a new VM for that disk failed."""
+    installation, thread_id, generation, _agent = await _never_made(
+        db, monkeypatch, "upgrade"
+    )
+    disk = installation.cluster.disk(thread_id)["metadata"]["uid"]
+    vm_uid = str(uuid4())
+    await db.merge_thread_vm_context(
+        thread_id,
+        {
+            "status": "ready",
+            "error": None,
+            "vm_uid": vm_uid,
+            "_runtime_incarnation": vm_uid,
+            "rootdisk_pvc_uid": disk,
+            "identity_authenticated": True,
+            "identity_provision_generation": generation,
+        },
+    )
+    if work == "runs":
+        # Even if somebody calls it failed.
+        await db.merge_thread_vm_context(thread_id, {"status": "failed"})
+    else:
+        await _process_zero(db, thread_id, generation)
+        await db.merge_thread_vm_context(
+            thread_id, {"status": "deleted", "rootdisk": "kept"}
+        )
+    if work == "kept_and_its_resume_failed":
+        thread = await db.get_thread(thread_id)
+        installation.provisioner._create_http = AsyncMock(return_value=False)
+        assert not await installation.provisioner.create_thread_vm(
+            thread_id,
+            expected_runtime_generation=str(thread["runtime_generation"]),
+            expected_vm_context=_metadata(thread)["vm"],
+        )
+        vm = _metadata(await db.get_thread(thread_id))["vm"]
+        assert (vm["status"], vm["vm_uid"]) == ("failed", None)
+        assert vm["provision_generation"] != generation
+
+    assert await installation.prove(thread_id) == "not_applicable"
+
+    assert installation.requests == []
+    # Nor when the record changed only after End had read it.
+    permit = await legacy.admit_disk_of_absent_vm(
+        VMWorkspaceRecoveryStore(db),
+        thread_id,
+        _metadata(await db.get_thread(thread_id))["vm"]["provision_generation"],
+        disk,
+    )
+    assert (permit.allowed, permit.reason) == (False, "vm_record_changed")
+    assert installation.cluster.disk(thread_id)["metadata"]["uid"] == disk
+    assert await installation.clean_ups(thread_id) == []
+
+
+async def _process_zero(db, thread_id, generation):
+    receipt = {
+        "owner_kind": "thread",
+        "scope": "vm",
+        "provisioner": "vm",
+        "runtime_incarnation": generation,
+    }
+    assert await db.claim_managed_repository_workspace_retirement(thread_id, **receipt)
+    assert await db.record_managed_repository_workspace_process_zero(
+        thread_id, **receipt
+    )

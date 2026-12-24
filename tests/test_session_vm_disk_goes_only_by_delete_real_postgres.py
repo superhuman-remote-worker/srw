@@ -12,7 +12,7 @@ import json
 import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -211,15 +211,12 @@ async def test_a_keep_that_an_older_version_left_open_does_not_block_delete(db, 
     assert not controller.vm_present and not controller.disk_present
 
 
-@pytest.mark.asyncio
-@COMMANDS
-@pytest.mark.parametrize("purge", ["not_sent", "sent"])
-async def test_a_purge_that_an_older_version_left_open(db, commands, purge):
-    """One that was never sent is taken back. One that was sent is finished:
-    the controller may have begun, and an open clean-up blocks the Session."""
-    thread, identity = await _session(db)
-    controller = ControllerFake(identity)
-    _manager, reconciler, _saves = _build(db, controller, commands=commands)
+async def _older_purge(db, thread, identity, *, claimed, child=False):
+    """What an older version admitted for an ended Session and did not finish.
+
+    ``claimed``: it recorded that the VM retires. ``child``: the controller
+    asked for its part, so it has the order.
+    """
     permit = await _admit(
         db,
         thread,
@@ -229,24 +226,212 @@ async def test_a_purge_that_an_older_version_left_open(db, commands, purge):
         ended_owner_only=True,
     )
     assert permit.allowed
-    if purge == "sent":
-        controller.vm_present = False
-        await db.execute(
-            "UPDATE threads SET metadata=jsonb_set(metadata,'{vm,status}',"
-            "'\"retiring_process_zero\"') WHERE id=$1",
-            thread,
+    if claimed:
+        await db.merge_thread_vm_context(
+            str(thread), {"status": "retiring_process_zero"}
         )
+    if child:
+        await db.execute(
+            "INSERT INTO vm_workspace_cleanup_admissions(id,owner_kind,owner_id,"
+            "pvc_uid,source,request_id,intent_digest,parent_admission_id) VALUES("
+            "gen_random_uuid(),'thread',$1,$2,'controller_rootdisk_delete',"
+            "gen_random_uuid(),'sha256:child',$3)",
+            thread,
+            UUID(identity["pvc_uid"]),
+            permit.admission_id,
+        )
+
+
+def _goes_silent(monkeypatch, controller, manager):
+    """The guest does not answer, and was seen gone long enough ago."""
+    controller.vmi_present = False
+    manager._tcp_probe = AsyncMock(return_value=False)
+    monkeypatch.setattr(
+        vm_provisioner_module,
+        "retire_managed_repository_processes",
+        AsyncMock(return_value=False),
+    )
+    monkeypatch.setattr(vm_provisioner_module, "STOP_WITHOUT_GUEST_SETTLE_S", 0)
+
+
+@pytest.mark.asyncio
+@COMMANDS
+@pytest.mark.parametrize("purge", ["not_sent", "claimed", "vm_gone", "taken"])
+async def test_a_purge_that_an_older_version_left_open(
+    db, monkeypatch, commands, purge
+):
+    """The disk stays, unless the controller already has the order for it. An
+    open clean-up blocks the Session, so in every case it comes to an end."""
+    thread, identity = await _session(db)
+    controller = ControllerFake(identity)
+    _manager, reconciler, _saves = _build(db, controller, commands=commands)
+    if purge == "vm_gone":
+        # Its machine was seen, so its node can say that it stopped.
+        await controller.query_status(str(thread), entity_type="thread")
+        monkeypatch.setattr(vm_provisioner_module, "STOP_WITHOUT_GUEST_SETTLE_S", 0)
+    await _older_purge(
+        db, thread, identity, claimed=purge != "not_sent", child=purge == "taken"
+    )
+    controller.vm_present = purge in {"not_sent", "claimed"}
 
     await _ticks(reconciler, 4)
 
-    assert controller.disk_present is (purge == "not_sent")
+    assert controller.disk_present is (purge != "taken")
     assert not controller.vm_present
     vm = await _thread_vm(db, thread)
     assert vm["status"] == "deleted"
-    assert vm.get("rootdisk") == ("kept" if purge == "not_sent" else None)
-    assert [outcome for _source, outcome in await _admissions(db, thread)] == [
-        "completed"
-    ]
+    assert vm.get("rootdisk") == (None if purge == "taken" else "kept")
+    assert await _admissions(db, thread) == [("lifecycle_vm_delete", "completed")]
+
+
+@pytest.mark.asyncio
+async def test_an_older_purge_is_never_sent_while_its_vm_does_not_retire(db):
+    """The controller has the order for the disk, but nobody stopped the VM."""
+    thread, identity = await _session(db)
+    controller = ControllerFake(identity)
+    _manager, reconciler, _saves = _build(db, controller)
+    await _older_purge(db, thread, identity, claimed=False, child=True)
+
+    await _ticks(reconciler, 4)
+
+    assert controller.deletes == []
+    assert controller.vm_present and controller.disk_present
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("guest", ["answers", "silent"])
+async def test_an_older_purge_of_a_vm_that_owns_its_disk_waits_for_a_person(
+    db, monkeypatch, caplog, guest
+):
+    thread, identity = await _session(db)
+    controller = ControllerFake(identity)
+    controller.owns_disk = True
+    manager, reconciler, _saves = _build(db, controller)
+    await controller.query_status(str(thread), entity_type="thread")
+    if guest == "silent":
+        _goes_silent(monkeypatch, controller, manager)
+    await _older_purge(db, thread, identity, claimed=True)
+
+    await _ticks(reconciler, 8)
+
+    assert controller.deletes == [] and await _admissions(db, thread) == []
+    assert controller.vm_present and controller.disk_present
+    assert len(_warnings(caplog, "stays")) == 1, _warnings(caplog, "")
+    await _delete_clicks(db, controller, thread, most=1 if guest == "answers" else 2)
+    assert not controller.vm_present and not controller.disk_present
+
+
+@pytest.mark.asyncio
+async def test_an_older_purge_waits_until_the_controller_says_whose_disk_it_is(db):
+    thread, identity = await _session(db)
+    controller = ControllerFake(identity)
+    controller.hides = {"rootdisk_outlives_vm"}
+    _manager, reconciler, _saves = _build(db, controller)
+    await _older_purge(db, thread, identity, claimed=True)
+
+    await _ticks(reconciler, 4)
+    assert controller.deletes == [] and controller.vm_present
+
+    controller.hides = set()
+    await _ticks(reconciler, 4)
+    assert not controller.vm_present and controller.disk_present
+    assert (await _thread_vm(db, thread))["rootdisk"] == "kept"
+
+
+async def _delete_clicks(db, controller, thread, *, most):
+    """Delete, and again while the node has not confirmed that the VM stopped."""
+    for click in range(1, most + 1):
+        try:
+            await _retire(db, controller, thread, permanent=True)
+            return click
+        except RuntimeError as exc:
+            assert str(exc) == "exact VM cleanup is retryable"
+    raise AssertionError("Delete does not get through")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("begun", ["purge", "keep"])
+@pytest.mark.parametrize("passes", [0, 4])
+async def test_delete_gets_through_what_the_reaper_began_for_a_silent_vm(
+    db, monkeypatch, begun, passes
+):
+    """Before a minute pass finished that clean-up, and after."""
+    thread, identity = await _session(db)
+    controller = ControllerFake(identity)
+    manager, reconciler, _saves = _build(db, controller)
+    await controller.query_status(str(thread), entity_type="thread")
+    _goes_silent(monkeypatch, controller, manager)
+    if begun == "purge":
+        await _older_purge(db, thread, identity, claimed=True)
+    else:
+        assert (
+            await _admit(db, thread, identity, purge_disk=False, owner_kind="thread")
+        ).allowed
+        await db.merge_thread_vm_context(
+            str(thread), {"status": "retiring_process_zero"}
+        )
+
+    await _ticks(reconciler, passes)
+
+    assert controller.disk_present
+    assert controller.vm_present is (passes == 0)
+    await _delete_clicks(db, controller, thread, most=2)
+    assert not controller.vm_present and not controller.disk_present
+
+
+@pytest.mark.asyncio
+async def test_a_vm_that_stays_is_named_again_when_something_is_new(db, caplog):
+    """Another answer about its disk, or another VM of the same Session."""
+    thread, identity = await _session(db)
+    controller = ControllerFake(identity)
+    controller.hides = {"rootdisk_outlives_vm"}
+    _manager, reconciler, _saves = _build(db, controller)
+
+    await _ticks(reconciler, 3)
+    assert len(_warnings(caplog, "nobody says")) == 1
+
+    controller.hides, controller.owns_disk = set(), True
+    await _ticks(reconciler, 3)
+    assert len(_warnings(caplog, "Delete the session to free")) == 1
+
+    receipt = {
+        "owner_kind": "thread",
+        "scope": "vm",
+        "provisioner": "vm",
+        "runtime_incarnation": identity["generation"],
+    }
+    assert await db.claim_managed_repository_workspace_retirement(
+        str(thread), **receipt
+    )
+    assert await db.record_managed_repository_workspace_process_zero(
+        str(thread), **receipt
+    )
+    identity["generation"] = str(uuid4())
+    await db.merge_thread_vm_context(
+        str(thread),
+        {
+            "provision_generation": identity["generation"],
+            "identity_provision_generation": identity["generation"],
+        },
+    )
+    await _ticks(reconciler, 3)
+    assert len(_warnings(caplog, "Delete the session to free")) == 2
+    assert controller.deletes == []
+
+
+@pytest.mark.asyncio
+async def test_a_disk_that_nobody_can_ask_for_is_one_line_in_the_log(db, caplog):
+    _thread, identity = await _session(db)
+    controller = ControllerFake(identity)
+    controller.vm_takes_its_disk = AsyncMock(side_effect=OSError("no route"))
+    _manager, reconciler, _saves = _build(db, controller)
+
+    await _ticks(reconciler, 2)
+
+    said = [r for r in caplog.records if "could not be asked for" in r.getMessage()]
+    assert said and all(record.exc_info is None for record in said)
+    assert all("no route" in record.getMessage() for record in said)
+    assert controller.deletes == []
 
 
 # --- the controller's own sweep ----------------------------------------------

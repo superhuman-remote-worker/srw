@@ -1868,7 +1868,7 @@ class TestListVms:
 
 
 # =============================================================================
-# release_vm / release_thread_vm — snapshot outcome must be reported truthfully
+# release_vm / release_vm_captured — snapshot outcome must be reported truthfully
 # knowledge-base/knowledge/issues/vm_workspace_snapshot_unreachable_from_orchestrator.md
 # =============================================================================
 
@@ -1909,6 +1909,16 @@ class TestReleaseReportsSnapshotOutcome:
         ):
             yield
 
+    @staticmethod
+    async def _release_thread(provisioner, thread_id):
+        identity = await provisioner.capture_vm_teardown_identity(
+            thread_id, entity_type="thread"
+        )
+        outcome = await provisioner.release_vm_captured(
+            thread_id, identity, entity_type="thread"
+        )
+        return outcome.disposition == "completed"
+
     @pytest.mark.asyncio
     async def test_thread_release_does_not_claim_capture_when_skipped(
         self, provisioner_with_nats, mock_nats_bridge, caplog
@@ -1925,7 +1935,7 @@ class TestReleaseReportsSnapshotOutcome:
         )
 
         with caplog.at_level("INFO"):
-            ok = await provisioner_with_nats.release_thread_vm("tid-1")
+            ok = await self._release_thread(provisioner_with_nats, "tid-1")
 
         assert ok is True  # deletion still proceeds — non-fatal by design
         text = caplog.text
@@ -1948,7 +1958,7 @@ class TestReleaseReportsSnapshotOutcome:
         )
 
         with caplog.at_level("INFO"):
-            await provisioner_with_nats.release_thread_vm("tid-2")
+            await self._release_thread(provisioner_with_nats, "tid-2")
 
         assert "snapshot captured" in caplog.text.lower()
         capture = provisioner_with_nats._snapshot_service.capture_vm_snapshot
@@ -2054,19 +2064,6 @@ class TestPurgeDiskIntent:
             purge_disk=True,
             provision_generation=PROVISION_GENERATION,
             entity_type="job",
-            expected_vm_uid="captured-vm-uid",
-            expected_rootdisk_pvc_uid="captured-root-uid",
-        )
-
-    @pytest.mark.asyncio
-    async def test_thread_release_purges(self, provisioner_with_nats, mock_nats_bridge):
-        provisioner_with_nats._snapshot_service = None
-        await provisioner_with_nats.release_thread_vm("tid-1")
-        mock_nats_bridge.request_vm_delete.assert_awaited_once_with(
-            "tid-1",
-            purge_disk=True,
-            provision_generation=PROVISION_GENERATION,
-            entity_type="thread",
             expected_vm_uid="captured-vm-uid",
             expected_rootdisk_pvc_uid="captured-root-uid",
         )

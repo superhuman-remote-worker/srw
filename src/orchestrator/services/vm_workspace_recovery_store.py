@@ -2091,6 +2091,74 @@ class VMWorkspaceRecoveryStore:
                 )
             )
 
+    async def take_back_session_vm_cleanup(
+        self, admission_id: UUID, *, keep_for: Any = None
+    ) -> bool:
+        """Take back the reaper's open clean-up of a Session's VM that may retire.
+
+        For a person who deletes the Session: what was done so far is in the
+        VM's own record and in the receipt of its stop, and the Delete goes on
+        from there. And for a purge from an older version, which no person asked
+        for. ``keep_for`` is the identity of its VM: the keep of that VM then
+        takes the purge's place in the same transaction. The two share their
+        request ID, and without either nobody would remember the disk.
+
+        False when nothing is open, or when the controller asked for its part of
+        a purge: it has the order for the disk, so the purge is finished first.
+        """
+        async with self.db.acquire() as conn, conn.transaction():
+            selected = await conn.fetchrow(
+                "SELECT owner_id,pvc_uid FROM vm_workspace_cleanup_admissions "
+                "WHERE id=$1 AND owner_kind='thread' AND source='lifecycle_vm_delete' "
+                "AND parent_admission_id IS NULL AND completed_at IS NULL",
+                admission_id,
+            )
+            if selected is None:
+                return False
+            # The lock order of admission: owner, disk, owner row, admission.
+            lock_keys = [f"workspace-recovery:thread:{selected['owner_id']}"]
+            if selected["pvc_uid"] is not None:
+                lock_keys.append(f"workspace-recovery-pvc:{selected['pvc_uid']}")
+            for lock_key in lock_keys:
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", lock_key
+                )
+            await conn.fetchrow(
+                "SELECT id FROM threads WHERE id=$1 FOR UPDATE", selected["owner_id"]
+            )
+            if not await conn.fetchval(
+                "DELETE FROM vm_workspace_cleanup_admissions a "
+                "WHERE id=$1 AND completed_at IS NULL AND NOT EXISTS(SELECT 1 "
+                "FROM vm_workspace_cleanup_admissions WHERE parent_admission_id=a.id) "
+                "RETURNING TRUE",
+                admission_id,
+            ):
+                return False
+            if keep_for is not None:
+                owner_id, pvc_uid, request_id, intent = lifecycle_vm_cleanup_identity(
+                    owner_kind="thread",
+                    owner_id=str(selected["owner_id"]),
+                    identity=keep_for,
+                    source="delete",
+                    purge_disk=False,
+                )
+                permit = await self.acquire_cleanup_permit_on_conn(
+                    conn,
+                    owner_kind="thread",
+                    owner_id=owner_id,
+                    pvc_uid=pvc_uid,
+                    request_id=request_id,
+                    source="lifecycle_vm_delete",
+                    intent_digest=cleanup_intent_digest(intent),
+                )
+                if not permit.allowed:
+                    # Nothing changes, and the purge is not sent either.
+                    raise WorkspaceRecoveryControlConflict(
+                        "session_keep_refused",
+                        f"The disk of this session cannot be kept now: {permit.reason}",
+                    )
+            return True
+
     async def take_back_job_vm_cleanup(self, job_id: str, identity: Any) -> bool:
         """Take back what the reaper or the minute pass has open for this VM.
 

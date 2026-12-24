@@ -248,7 +248,7 @@ class VMInstanceManager:
         # Ended Jobs whose VM or disk stays because it is not saved, likewise,
         # each with its last claim: another end is named again. And the VMs of
         # ended Sessions that stay for their disk, with their generation.
-        self._reported_unsaved: set[tuple[str, str | None]] = set()
+        self._reported_unsaved: set[tuple[Any, ...]] = set()
         # The strict saves of Jobs that wait: how many this pass may still make,
         # and when each Job had its last one.
         self._whole_saves_left = _WHOLE_SAVES_PER_PASS
@@ -599,8 +599,8 @@ class VMInstanceManager:
                 return await self._provisioner.vm_takes_its_disk(
                     inst.bound_to, identity
                 )
-        except Exception:
-            logger.exception("Disk of VM %s could not be asked for", inst.id)
+        except Exception as exc:
+            logger.warning("Disk of VM %s could not be asked for: %r", inst.id, exc)
             return None
 
     @staticmethod
@@ -611,7 +611,7 @@ class VMInstanceManager:
         self, inst: Instance, identity: VMTeardownIdentity | None = None
     ) -> bool:
         """Whether the VM of an ended Session is left as it is, because its disk
-        may go with it. Named once in the log for each VM.
+        may go with it. Named once in the log for each VM and each answer.
 
         Then a person decides: Delete takes both. An open clean-up refuses that
         Delete, so a keep that an older version admitted for this VM and never
@@ -620,7 +620,11 @@ class VMInstanceManager:
         takes_disk = await self._takes_its_disk(inst, identity)
         if takes_disk is False:
             return False
-        named = (str(inst.bound_to), inst.metadata.get("provision_generation"))
+        named = (
+            str(inst.bound_to),
+            inst.metadata.get("provision_generation"),
+            takes_disk,
+        )
         if named not in self._reported_unsaved:
             self._reported_unsaved.add(named)
             logger.warning(
@@ -1445,8 +1449,10 @@ class VMInstanceManager:
         - A delete that was never sent is taken back once its owner went on,
           or when it is a purge and the disk may not go: of an ended Job whose
           files are not saved, or of a Session.
-        - A purge of an ended Session that was sent is repeated. Only an older
-          version admitted one.
+        - A purge of an ended Session whose VM retires is from an older version,
+          and no person asked for it. It becomes a keep. A VM that owns its disk
+          is left alone, so that a person can delete both. Only when the
+          controller already has the order for the disk is the purge repeated.
 
         A purge that took the VM but not the disk of an owner that went on is
         never repeated: the disk holds its work. It is named once in the log.
@@ -1514,6 +1520,26 @@ class VMInstanceManager:
                 # The reaper repeats the purge of an ended Job.
                 self._report_open_delete(row)
                 return False
+            if not gone:
+                if not retiring:
+                    # The controller has the order for the disk and finishes it.
+                    return False
+                async with asyncio.timeout(LIFECYCLE_EXTERNAL_TIMEOUT_SECONDS):
+                    takes_disk = await self._provisioner.vm_takes_its_disk(
+                        owner_id, identity
+                    )
+                if takes_disk is None:
+                    return False
+                if await store.take_back_session_vm_cleanup(
+                    row["id"], keep_for=None if takes_disk else identity
+                ):
+                    logger.info(
+                        "VM clean-up %s of session %s no longer deletes the disk: %s",
+                        row["id"],
+                        owner_id,
+                        "the VM owns it and stays" if takes_disk else "it is kept",
+                    )
+                    return True
         if owner_kind == "job":
             from orchestrator.services.vm_workspace_recovery_store import (
                 prepare_vm_cleanup_resource,
@@ -2281,6 +2307,7 @@ class VMInstanceManager:
             # inherits the parent's context.vm, so its native id equals this
             # one; a delegation child on its own VM does not.
             "vm_native_id": vm_native_id,
+            "provision_generation": vm_ctx.get("provision_generation"),
             "vm_status": vm_ctx.get("status"),
             "ssh_host": vm_ctx.get("ssh_host") or vm_ctx.get("host"),
             "ssh_port": vm_ctx.get("ssh_port") or vm_ctx.get("port"),
@@ -2294,7 +2321,6 @@ class VMInstanceManager:
         if self._completion_lifecycle is not None:
             metadata.update(
                 {
-                    "provision_generation": vm_ctx.get("provision_generation"),
                     "vm_uid": vm_ctx.get("vm_uid"),
                     "rootdisk_pvc_uid": vm_ctx.get("rootdisk_pvc_uid"),
                     "identity_authenticated": (

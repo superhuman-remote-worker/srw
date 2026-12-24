@@ -13,6 +13,7 @@ from orchestrator.services.vm_provisioner import (
     VMTeardownIdentity,
     _VMTeardownProbe,
 )
+from orchestrator.services.vm_workspace_recovery_store import CleanupPermit
 from shared.pinned_vm_creation_retirement import legacy_failed_vm_generation
 
 
@@ -259,8 +260,23 @@ def _proof_provisioner(*probes, deleted=True, generation=GENERATION):
 
 
 class TestProveLegacyThreadVmAbsent:
+    """The admission itself is tested on a real database, in
+    ``test_session_vm_never_made_real_postgres``."""
+
+    PARENT = {"admission_id": "the proof's own"}
+
+    @pytest.fixture(autouse=True)
+    def admission(self, monkeypatch):
+        admit = AsyncMock(
+            return_value=CleanupPermit(allowed=True, parent_cleanup=self.PARENT)
+        )
+        complete = AsyncMock()
+        monkeypatch.setattr(legacy, "admit_disk_of_absent_vm", admit)
+        monkeypatch.setattr(legacy, "complete_clean_up_of_absent_vm", complete)
+        return SimpleNamespace(admit=admit, complete=complete)
+
     @pytest.mark.asyncio
-    async def test_absent_vm_is_still_deleted_by_name_before_the_proof(self):
+    async def test_absent_vm_is_still_deleted_by_name_before_the_proof(self, admission):
         provisioner = _proof_provisioner(_absent(), _absent())
         assert await provisioner.prove_legacy_thread_vm_absent(
             THREAD, provision_generation=GENERATION
@@ -274,9 +290,13 @@ class TestProveLegacyThreadVmAbsent:
             entity_type="thread",
             record_deleted_status=False,
         )
+        # There is no disk, so nothing needs a permission.
+        admission.admit.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_a_late_vm_is_deleted_by_its_observed_identity(self):
+    async def test_a_late_vm_goes_with_its_disk_under_the_proofs_admission(
+        self, admission
+    ):
         present = _VMTeardownProbe(
             "present",
             _identity(vm_uid=VM_UID, rootdisk=DISK_UID),
@@ -287,8 +307,23 @@ class TestProveLegacyThreadVmAbsent:
             THREAD, provision_generation=GENERATION
         )
         kwargs = provisioner._delete_vm_with_identity.await_args.kwargs
-        assert kwargs["expected_vm_uid"] == VM_UID
+        # The admission names no VM, and a delete must match its admission.
+        assert kwargs["expected_vm_uid"] is None
         assert kwargs["expected_rootdisk_pvc_uid"] == DISK_UID
+        assert kwargs["parent_cleanup"] == self.PARENT
+        assert admission.admit.await_args.args[1:] == (THREAD, GENERATION, DISK_UID)
+        admission.complete.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_a_disk_without_permission_stays(self, admission):
+        admission.admit.return_value = CleanupPermit(
+            allowed=False, reason="vm_record_changed"
+        )
+        provisioner = _proof_provisioner(_absent(rootdisk=DISK_UID))
+        assert not await provisioner.prove_legacy_thread_vm_absent(
+            THREAD, provision_generation=GENERATION
+        )
+        provisioner._delete_vm_with_identity.assert_not_awaited()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -302,11 +337,12 @@ class TestProveLegacyThreadVmAbsent:
             ),
         ],
     )
-    async def test_only_complete_absence_after_delete_is_proof(self, after):
+    async def test_only_complete_absence_after_delete_is_proof(self, admission, after):
         provisioner = _proof_provisioner(_absent(), after)
         assert not await provisioner.prove_legacy_thread_vm_absent(
             THREAD, provision_generation=GENERATION
         )
+        admission.complete.assert_not_awaited()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("before", ["unknown", "superseded"])

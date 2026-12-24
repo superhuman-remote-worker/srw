@@ -179,8 +179,14 @@ class PinnedRetirementOperations:
         if (
             not permit.allowed
             and permit.reason == "workspace_cleanup_already_admitted"
-            and await self._finish_open_upgrade_abort(
-                thread_id, identity, getattr(permit, "admission_id", None)
+            and (
+                await self._finish_open_upgrade_abort(
+                    thread_id, identity, getattr(permit, "admission_id", None)
+                )
+                or (
+                    purge_disk
+                    and await self._take_over_reaper_cleanup(thread_id, identity)
+                )
             )
         ):
             permit = await acquire_pinned_thread_retirement_cleanup_permit(
@@ -211,6 +217,23 @@ class PinnedRetirementOperations:
                 retirement,
             )
         return permit if permit.allowed else None
+
+    async def _take_over_reaper_cleanup(self, thread_id: str, identity: Any) -> bool:
+        """What the reaper has begun for this VM goes on in a person's Delete.
+
+        A guest that does not answer can hold the reaper's clean-up for good.
+        """
+        store = self.dependencies.recovery_store
+        for purge_disk in (False, True):
+            cleanup = await store.open_lifecycle_vm_delete(
+                owner_kind="thread",
+                owner_id=UUID(thread_id),
+                identity=identity,
+                purge_disk=purge_disk,
+            )
+            if cleanup is not None:
+                return await store.take_back_session_vm_cleanup(cleanup.admission_id)
+        return False
 
     async def _finish_open_upgrade_abort(
         self, thread_id: str, identity: Any, admission_id: Any

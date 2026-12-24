@@ -2040,13 +2040,17 @@ CARRIES_OUT = "does what an admission of its caller says"
 #: The disk of a Session goes only when a person deletes the Session.
 DELETE = "a Session's disk, and only when a person deletes the Session"
 FAILED_UPGRADE = "the VM of an upgrade that failed: the Session keeps its old one"
-UNUSED = "a Session's disk; only tests call it"
+UNUSED = "only tests call it"
+#: Its own admission reads the VM's record again: it names no VM and no kept disk.
+NEVER_MADE = "the disk of a VM that never ran: its creation failed"
 OTHER = "no disk with files of an ended Job or of a Session"
 
 PURGES = {
     "completion_effects.run_completion_workspace_teardown"
     "._archive_and_teardown_workspace._release_captured_vm": OLD,
     "ide_session.IdeSessionService._delete_ide_vm": ASKED,
+    # The route. Its operation goes through ``admit_job_disk_purge``.
+    "job_controls.delete_vm": PERSON,
     "job_vm_final_save._End.admit": ASKED,
     "job_vm_final_save._release_admitted_vm": CARRIES_OUT,
     "job_vm_final_save.admit_job_disk_purge": PERSON,
@@ -2061,6 +2065,8 @@ PURGES = {
     "pinned_retirement.PinnedRetirementOperations"
     "._recover_captured_sandbox_process_zero": DELETE,
     "pinned_retirement.PinnedRetirementOperations._settle_vm_creation_source": DELETE,
+    # It only looks for a purge of the reaper, to take it back.
+    "pinned_retirement.PinnedRetirementOperations._take_over_reaper_cleanup": DELETE,
     "postgres.PostgresDB.quiesce_cancelled_stateless_vm_parent": REPEATS,
     "vm_job_cancel_retention._ready_purge_replay_on_conn": REPEATS,
     "vm_job_cancel_retention.acquire_cancel_retention": REPEATS,
@@ -2084,6 +2090,7 @@ PURGES = {
     # No row is left that could say whose files they were.
     "vm_manager.VMInstanceManager.reap_orphans": OTHER,
     "vm_manager.VMInstanceManager.resume_pending_cleanup": REPEATS,
+    "vm_provisioner.VMProvisioner._delete_vm_with_identity": CARRIES_OUT,
     "vm_provisioner.VMProvisioner._stop_without_guest": CARRIES_OUT,
     "vm_provisioner.VMProvisioner.captured_vm_and_disk_are_gone": CARRIES_OUT,
     "vm_provisioner.VMProvisioner.delete_orphan_vm_captured": CARRIES_OUT,
@@ -2091,12 +2098,13 @@ PURGES = {
     "vm_provisioner.VMProvisioner.delete_thread_vm_exact": UNUSED,
     "vm_provisioner.VMProvisioner.delete_vm": CARRIES_OUT,
     "vm_provisioner.VMProvisioner.delete_vm_captured": CARRIES_OUT,
-    # It proves that a VM is absent, and deletes nothing.
-    "vm_provisioner.VMProvisioner.prove_legacy_thread_vm_absent": OTHER,
+    "vm_provisioner.VMProvisioner.prove_legacy_thread_vm_absent": NEVER_MADE,
+    "vm_provisioner.VMProvisioner.release_vm": UNUSED,
     "vm_provisioner.VMProvisioner.release_vm_captured": CARRIES_OUT,
     "vm_provisioner.VMProvisioner.release_vm_captured.guest_not_stopped": CARRIES_OUT,
     "vm_provisioner.VMProvisioner.revalidate_vm_teardown_identity": CARRIES_OUT,
     "vm_thread_cleanup_refusal_recovery.recover_completed_thread_vm_refusal": DELETE,
+    "vm_thread_legacy_absence.admit_disk_of_absent_vm": NEVER_MADE,
     "vm_thread_retained_disk_purge._intent": DELETE,
     "vm_thread_retained_disk_purge._validated_candidate": DELETE,
     "vm_thread_retained_resume.handoff_on_conn": DELETE,
@@ -2129,19 +2137,60 @@ PURGES = {
 }
 
 
+#: What the VM controller asks for itself, and what holds for the disk then.
+CONTROLLER = {
+    # The child of a purge from the list above, or the controller's own clean-up,
+    # which gets a no while the Session exists or without the proof of a save.
+    "controller_rootdisk_delete": CARRIES_OUT,
+    # The disk made for a creation that was cancelled before its VM was made. It
+    # needs that cancellation as its parent.
+    "controller_creation_rootdisk_delete": NEVER_MADE,
+    # The import of the disk's image failed, so nothing ran on it. Known gap: CDI
+    # also calls a finished disk Failed when its PersistentVolume is lost.
+    "controller_failed_dv_recreate": OTHER,
+    # It deletes nothing.
+    "controller_rootdisk_adopt": OTHER,
+}
+
+
+def _purges_unless_told(tree):
+    """The functions whose ``purge_disk`` is not False when a call leaves it out."""
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            words = [*node.args.posonlyargs, *node.args.args]
+            given = node.args.defaults
+            defaults = [
+                *zip(words[len(words) - len(given) :], given),
+                *zip(node.args.kwonlyargs, node.args.kw_defaults),
+            ]
+            for word, value in defaults:
+                if word.arg == "purge_disk" and value is not None:
+                    if not (isinstance(value, ast.Constant) and value.value is False):
+                        yield node.name
+
+
 def _purging_functions():
-    """Every function that passes ``purge_disk`` as anything but False."""
+    """Every function that passes ``purge_disk`` as anything but False, or that
+    leaves it out of a call that then purges."""
+    trees = [
+        (file.stem, ast.parse(file.read_text()))
+        for file in sorted(SRC.rglob("*.py"))
+        if "operator_cli" not in file.parts
+    ]
+    # ``delete`` is the name of too many other things. The lifecycle manager's
+    # own is in the list, whoever calls it.
+    silent = {name for _file, tree in trees for name in _purges_unless_told(tree)}
+    silent.discard("delete")
     found = set()
 
     def says_purge(node):
         if isinstance(node, ast.Call):
-            return any(
-                word.arg == "purge_disk"
-                and not (
-                    isinstance(word.value, ast.Constant) and word.value.value is False
-                )
-                for word in node.keywords
-            )
+            called = getattr(node.func, "attr", getattr(node.func, "id", None))
+            words = {word.arg: word.value for word in node.keywords}
+            if "purge_disk" not in words:
+                return called in silent
+            value = words["purge_disk"]
+            return not (isinstance(value, ast.Constant) and value.value is False)
         return isinstance(node, ast.Dict) and any(
             isinstance(key, ast.Constant)
             and key.value == "purge_disk"
@@ -2159,9 +2208,8 @@ def _purging_functions():
                 found.add(".".join(path))
             walk(child, inner)
 
-    for file in sorted(SRC.rglob("*.py")):
-        if "operator_cli" not in file.parts:
-            walk(ast.parse(file.read_text()), [file.stem])
+    for name, tree in trees:
+        walk(tree, [name])
     return found
 
 
@@ -2176,3 +2224,12 @@ def test_every_purge_of_a_job_disk_is_known():
     (see the test of that above).
     """
     assert _purging_functions() == set(PURGES)
+
+
+def test_every_request_of_the_controller_for_a_disk_is_known():
+    """The same for the VM controller: a new kind of request fails here."""
+    from orchestrator.routers import vm_workspace_cleanup_authority as authority
+    from vm_controller import controller
+
+    assert set(CONTROLLER) == set(authority._SOURCES)
+    assert set(CONTROLLER) == set(controller._CLEANUP_OUTCOMES)

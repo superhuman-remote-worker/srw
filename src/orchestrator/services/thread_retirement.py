@@ -42,7 +42,6 @@ from orchestrator.services.managed_repository_authority import (
 from orchestrator.services.pinned_retirement import PinnedRetirementOperations
 from orchestrator.services.pinned_k8s_effect import PINNED_AUTHORITY_FINALIZER
 from orchestrator.services.session_provisioner import ensure_session_workspace
-from orchestrator.services.session_runtime_admission import thread_runtime_authority
 from orchestrator.services.session_workspace_view import REASON_VOLUME_REPLACED
 from orchestrator.services.snapshot_service import snapshot_limit_seconds
 from orchestrator.services.stateless_workspace_gate import (
@@ -4163,82 +4162,6 @@ async def archive_and_cleanup_workspace(
     return actions
 
 
-async def detach_agent_session(
-    thread_id: str,
-    timeout: float = 150.0,
-    *,
-    dependencies: ThreadRetirementDependencies,
-) -> bool:
-    """Ask the thread's live agent to terminate its session, and wait.
-
-    Gives the agent the chance to run its full terminate path — final
-    memory capture (memory_bugs.md B11) and the workspace git push —
-    BEFORE the caller tears down the workspace and pod. Without this, the user-facing DELETE deleted the pod outright
-    and the session's final extraction died with it (the agent kept
-    heartbeating through the grace period, then got SIGKILLed).
-
-    Best-effort by design: returns False (and never raises) when the
-    thread has no bound agent, the agent isn't serving a session, or the
-    call fails — teardown then proceeds exactly as before. The read
-    timeout is sized to the persistent auxiliary extraction budget
-    (auxiliary.timeout=120s) plus git-push headroom; unreachable pods
-    fail in seconds via the connect timeout, and an already-terminated
-    agent answers "already_idle" instantly.
-    """
-
-    postgres_db = dependencies.store
-    logger = dependencies.logger
-    _thread_uses_pinned_execution = dependencies.thread_uses_pinned_execution
-
-    try:
-        thread = await postgres_db.get_thread(thread_id)
-        runtime_authority = thread_runtime_authority(thread)
-        if runtime_authority is None or not _thread_uses_pinned_execution(thread):
-            return False
-        binding = await postgres_db.get_pinned_session_binding(
-            thread_id,
-            expected_runtime_generation=runtime_authority.generation,
-        )
-        # 'session' is the heartbeat status of an agent serving a live
-        # session — anything else (ready/offline/busy) either has nothing
-        # to capture or is unreachable, so skip fast and let the normal
-        # teardown run.
-        if binding is None or binding.agent_status != "session":
-            return False
-        url = f"http://{binding.pod_ip}:{binding.pod_port}/session/detach"
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(timeout, connect=3.0)
-        ) as client:
-            resp = await client.post(
-                url,
-                json={
-                    "session_identity_fingerprint": (
-                        binding.session_identity_fingerprint
-                    )
-                },
-            )
-        if resp.status_code == 200:
-            logger.info(
-                "Thread %s: agent detach completed before teardown",
-                thread_id,
-            )
-            return True
-        logger.warning(
-            "Thread %s: pre-teardown detach returned %s — proceeding",
-            thread_id,
-            resp.status_code,
-        )
-        return False
-    except Exception as e:
-        logger.warning(
-            "Thread %s: pre-teardown detach failed (%s: %s) — proceeding",
-            thread_id,
-            type(e).__name__,
-            e,
-        )
-        return False
-
-
 async def suspend_thread_resources(
     thread_id: str,
     *,
@@ -4399,7 +4322,6 @@ __all__ = [
     "ThreadRetirementDependencies",
     "ThreadRetirementOperations",
     "archive_and_cleanup_workspace",
-    "detach_agent_session",
     "end_thread_flow",
     "idle_release_stop_reason",
     "reconcile_stateless_thread_retirement",
