@@ -1,0 +1,63 @@
+<div
+  #transcript
+  class="session-transcript"
+  tabindex="0"
+  role="region"
+  [attr.aria-label]="'jobs.liveSessions.transcript' | transloco"
+  (scroll)="onScroll()"
+>
+  @for (entry of timeline(); track entry.id) {
+    @switch (entry.type) {
+      @case ('transcript') {
+        <div
+          class="transcript-bubble"
+          [class.transcript-bubble--assistant]="entry.speaker === 'assistant'"
+          [class.transcript-bubble--right]="entry.speaker === (ownTalk() ? 'caller' : 'assistant')"
+        >
+          <span class="speaker-label">{{
+            (entry.speaker === 'caller' && ownTalk()
+              ? 'liveTalk.you'
+              : 'jobs.liveSessions.speaker.' + (entry.speaker || 'unknown')
+            ) | transloco
+          }}</span>
+          <p>{{ entry.text }}</p>
+        </div>
+      }
+      @case ('backoffice') {
+        <div class="backoffice-card" [attr.data-state]="entry.state">
+          <div class="backoffice-heading">
+            <span class="material-symbols-outlined" aria-hidden="true">support_agent</span>
+            <strong>{{ 'jobs.liveSessions.backoffice' | transloco }}</strong>
+            <app-badge [tone]="entry.state === 'answered' ? 'success' : 'neutral'" size="xs">
+              {{ 'jobs.liveSessions.backofficeState.' + entry.state | transloco }}
+            </app-badge>
+          </div>
+          @if (entry.request) {
+            <p class="backoffice-request">{{ entry.request }}</p>
+          }
+          @if (entry.response) {
+            <p class="backoffice-response">{{ entry.response }}</p>
+          }
+        </div>
+      }
+      @case ('system') {
+        <p class="system-line" [class.system-line--error]="entry.kind === 'error'">
+          @if (entry.kind === 'instruction') {
+            <span>{{ 'jobs.liveSessions.steering' | transloco }} </span>
+          }
+          {{ entry.text }}
+        </p>
+      }
+    }
+  } @empty {
+    <p class="transcript-empty">{{ emptyText() }}</p>
+  }
+</div>
+@if (!following()) {
+  <div class="jump-latest">
+    <app-button variant="secondary" size="sm" (clicked)="jumpToLatest()">
+      <span class="material-symbols-outlined" aria-hidden="true">arrow_downward</span>
+      {{ 'jobs.liveSessions.jumpLatest' | transloco }}
+    </app-button>
+  </div>
+}

@@ -21,6 +21,8 @@ export interface LiveSession {
   usage_seconds: number;
   from_number: string | null;
   to_number: string | null;
+  /** Where a talk from a page is held; such a talk has no numbers. */
+  place?: string | null;
 }
 
 export type LiveSessionEventKind =
