@@ -227,6 +227,8 @@ The caller hears it when a server gives no answer or a wrong one:
 - **One failed turn.** The voice says one short sentence ("I didn't catch that,
   please say it again") and the talk goes on. Words of its own, such as the
   greeting, it says again instead, and an answer of the back office is not lost.
+  Of a sentence that broke off half-way the talking model knows only the part the
+  caller heard, by an estimate from the length of its sound.
 - **The same stage twice in a row**, or a failure that a second try cannot help
   (a wrong key, an empty balance, an unknown model or voice): the talk ends. If
   the voice still can, it says so first. SRW marks the job as failed.

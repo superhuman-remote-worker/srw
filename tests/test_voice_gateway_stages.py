@@ -774,6 +774,56 @@ async def test_a_question_without_a_word_in_reply_is_a_failed_turn(talk, faults)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply, heard_of_it",
+    [
+        ("Im ersten Stock ist noch ein ruhiges Zimmer zum Garten frei.", "Im …"),
+        # Not even its first word was heard: then it is not in the talk at all.
+        ("Selbstverständlich ist noch ein ruhiges Zimmer frei.", None),
+    ],
+)
+async def test_a_sentence_that_broke_off_counts_as_far_as_it_was_heard(
+    talk, faults, reply, heard_of_it
+):
+    await talk.greet()
+    faults.faults["tts"] = ["cut"]  # 0.4 s of its sound, then the server is gone
+    faults.llm_replies = [reply, "Gern."]
+    await talk.ask()
+    await talk.until(lambda: talk.errors())
+    await talk.quiet()
+    await talk.ask("Wie bitte?")
+    await talk.until(lambda: len(faults.llm_requests) == 2)
+    assert talk.errors() == [("stage_failed", "speech: cut off")]
+    messages = faults.llm_requests[-1]["messages"][1:]
+    said = [m["content"] for m in messages if m["role"] == "assistant"]
+    # The model must not refer to what the caller never heard.
+    told = " ".join(" ".join(said).split())
+    expected = ["Guten Tag, hier ist das Hotel.", heard_of_it, FAILED_TURN["de"]]
+    assert told == " ".join(part for part in expected if part)
+
+
+@pytest.mark.asyncio
+async def test_a_tap_on_a_sentence_that_broke_off_counts_no_more_of_it(talk, faults):
+    # Its length is not known: the sound that came is not the whole of it.
+    await talk.greet()
+    faults.faults["tts"] = ["cut"]
+    faults.llm_replies = [
+        "Im ersten Stock ist noch ein ruhiges Zimmer zum Garten frei.",
+        "Gern.",
+    ]
+    await talk.ask()
+    await talk.until(lambda: talk.errors())
+    assert talk.engine.output.audible()
+    await talk.engine.interrupt(talk.session)
+    await talk.quiet()
+    await talk.ask("Wie bitte?")
+    await talk.until(lambda: len(faults.llm_requests) == 2)
+    messages = faults.llm_requests[-1]["messages"][1:]
+    said = " ".join(m["content"] for m in messages if m["role"] == "assistant")
+    assert "Stock" not in said and "Zimmer" not in said
+
+
+@pytest.mark.asyncio
 async def test_a_good_turn_between_two_failures_starts_the_count_again(talk, faults):
     await talk.greet()
     for number in (1, 2):

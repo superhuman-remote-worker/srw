@@ -884,9 +884,6 @@ class SpeechTTS(TTSService):
         self._on_failure = on_failure
         self._on_answer = on_answer
         self._utterance = Utterance()
-        #: Whether the conversation holds a sentence that broke off only as far
-        #: as it was heard: another voice goes on from there.
-        self.tell_breaks = False
         self._identity = voice_identity(settings, voice, language)
         #: The sentences whose sound may be kept for other calls; the engine
         #: adds the greeting when it comes.
@@ -896,10 +893,16 @@ class SpeechTTS(TTSService):
         self._prepared: dict[str, bytes] = {}
         #: Milliseconds of audio per TTS context, for "what was heard" maths.
         self.durations: dict[str, float] = {}
+        #: Those whose sound broke off: how long it is does not say how long
+        #: the sentence would have been.
+        self._broken: set[str] = set()
         self._sentence_context: str | None = None
 
     def sentence_ms(self, context_id: str | None) -> float | None:
-        return self.durations.get(context_id) if context_id else None
+        """How long the whole sentence sounds, None while nobody knows."""
+        if context_id is None or context_id in self._broken:
+            return None
+        return self.durations.get(context_id)
 
     async def _push_tts_frames(self, src_frame, *args, **kwargs):
         """One sentence's request, then its context is closed at once.
@@ -1001,6 +1004,7 @@ class SpeechTTS(TTSService):
                 PHRASES.put(key, bytes(kept))
         except StageFailure as failure:
             utterance.broken = produced > 0
+            self._broken.add(context_id)
             await self._fail(failure)
         finally:
             self.durations[context_id] = produced / (SAMPLE_RATE * 2 / 1000)
@@ -1109,16 +1113,16 @@ class SpeechTTS(TTSService):
             return None
 
     async def append_to_audio_context(self, context_id: str, frame) -> None:
-        """What a failure left unsaid does not count as said."""
+        """What a failure left unsaid does not count as said: of a sentence
+        that broke off only what its sound was long enough for."""
         if isinstance(frame, TTSTextFrame) and self._utterance.failed:
-            heard_ms = self.durations.get(context_id)
-            if not heard_ms:
+            heard_ms = self.durations.get(context_id, 0)
+            whole_ms = max(1, len(frame.text)) * MS_PER_CHAR
+            part = heard_prefix(frame.text, heard_ms / whole_ms)
+            if part:
+                frame.text = f"{part} …"
+            else:
                 frame.append_to_context = False
-            elif self.tell_breaks:
-                part = heard_prefix(
-                    frame.text, heard_ms / (len(frame.text) * MS_PER_CHAR)
-                )
-                frame.text = f"{part or ''} …".strip()
         await super().append_to_audio_context(context_id, frame)
 
     def _request(self, text: str):
