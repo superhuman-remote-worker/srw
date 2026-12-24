@@ -92,6 +92,8 @@ if (!existsSync(resolve(DIST_ROOT, 'index.html'))) {
  * @property {'no' | 'unknown' | 'none'} [ownVoices]  no gateway can speak with such a voice, none answers, or there is none
  * @property {boolean} [voiceList]  false: the voices of the account cannot be read
  * @property {boolean} [admin]      the person is an admin, with an ElevenLabs endpoint
+ * @property {'own' | 'other'} [sharedVoice]  the first voice is shared with everybody, and is this person's or somebody else's
+ * @property {'none' | 'set' | 'broken'} [defaultVoices]  what an admin finds as the two voices of the installation
  * @property {{status: number, detail: unknown}} [refuseSave]  the answer to saving a voice or an automation
  */
 const gateway = new FakeGateway();
@@ -102,7 +104,7 @@ let state = freshState();
 function freshState(scenario = {}) {
   gateway.reset({refuse: scenario.closeHelloWith ?? null});
   voices = new FakeVoices({...scenario, none: scenario.noVoices});
-  models = new FakeModels();
+  models = new FakeModels(scenario);
   return {
     scenario,
     /** Every start: its automation, body and Idempotency-Key. */
