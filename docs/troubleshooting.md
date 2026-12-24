@@ -819,7 +819,9 @@ Session**, or the IDE of an ended Job shows only what is in Git.
 **Cause.** The retention period is over: for ended Jobs
 `s3.snapshotRetentionDays` or the number an admin saved in the Cockpit, for
 ended Sessions only the latter. The clean-up runs once a day and whenever the
-orchestrator starts.
+orchestrator starts. It also removes snapshots of ended Sessions on a volume or a
+VM, but only a Session without a volume is refused: one on a volume is resumed
+with the files on it.
 
 **Fix.** For seven days the files are still in the bucket of the snapshot store,
 under `gc/pending_delete/threads/<session>/<time>/` or

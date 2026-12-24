@@ -15533,6 +15533,12 @@ class PostgresDB:
                 # Its End is not finished.
                 "runtime_retirement_token IS NULL",
                 "NOT (metadata ?| $4::text[])",
+                # The End does not move ended_at either when it is finished at
+                # last, and only then the Session can be resumed.
+                "NOT EXISTS (SELECT 1 "
+                "FROM managed_repository_workspace_cleanup_intents i "
+                "WHERE i.owner_kind = 'thread' AND i.owner_id = threads.id "
+                "AND i.settled_at > $2)",
                 # A capture does not move ended_at.
                 "metadata #>> '{snapshot,status}' IS DISTINCT FROM 'capturing'",
             ],
@@ -15558,15 +15564,18 @@ class PostgresDB:
         *,
         entity_type: str,
         expired_at: datetime | None = None,
+        expired_before: datetime | None = None,
     ) -> None:
         """Take claims of :meth:`mark_snapshot_expired` back: the archives are
         still there, so their records say again what they said before.
 
-        With ``expired_at`` only the claim that was made with it. A record that
-        changed its status since is left alone. For a Job the period starts
-        again, because a trigger moves ``jobs.updated_at``.
+        Only the claim made with exactly ``expired_at``, or those made earlier
+        than ``expired_before``. A record that changed its status since is left
+        alone. For a Job the period starts again, because a trigger moves
+        ``jobs.updated_at``.
         """
         column = {"jobs": "context", "threads": "metadata"}[entity_type]
+        claimed_at = f"({column} #>> '{{snapshot,gc_deleted_at}}')::timestamptz"
         ids = []
         for entity_id in entity_ids:
             try:
@@ -15583,9 +15592,10 @@ class PostgresDB:
                 "WHERE id = ANY($1::uuid[]) "
                 f"AND {column} #>> '{{snapshot,status}}' = 'gc_deleted' "
                 f"AND {column}->'snapshot' ? 'status_before_removal' "
-                f"AND ($2::text IS NULL OR {column} #>> '{{snapshot,gc_deleted_at}}' = $2)",
+                f"AND ({claimed_at} = $2 OR {claimed_at} < $3)",
                 ids,
-                expired_at.isoformat() if expired_at else None,
+                expired_at,
+                expired_before,
             )
 
     async def finish_snapshot_capture(

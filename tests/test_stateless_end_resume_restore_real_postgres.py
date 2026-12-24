@@ -800,6 +800,43 @@ async def test_a_session_on_a_volume_resumes_although_its_archive_expired(
     case.suspension._extract_snapshot.assert_not_awaited()
 
 
+async def store_with(archives, database, *, stored_at):
+    """The clean-up over a store in memory, with a period of 30 days."""
+    store = SnapshotService()
+    store._available, store._bucket, store._db = True, "snapshots", database
+    store._s3 = FakeS3()
+    store._s3.store.update(archives)
+    store._s3.modified.update(dict.fromkeys(archives, stored_at))
+    await database.merge_system_setting(
+        "snapshot_retention",
+        {"ended_session_days": 30},
+        damaged_value={},
+        updated_by="admin@example.test",
+    )
+    return store
+
+
+async def set_ended_at(case, database, when):
+    async with database.acquire() as conn:
+        await _execute_pre_0195(
+            conn,
+            "UPDATE threads SET ended_at=$2 WHERE id=$1::uuid",
+            case.thread_id,
+            when,
+        )
+
+
+async def clean_up_31_days_later(store):
+    stats = {"soft_deleted": 0, "purged": 0, "errors": 0}
+    await store._gc_soft_delete(
+        datetime.now(timezone.utc) + timedelta(days=31),
+        {"ended_job_days": 0, "ended_session_days": 30},
+        stats,
+    )
+    assert stats["errors"] == 0
+    return stats["soft_deleted"]
+
+
 @pytest.mark.asyncio
 async def test_an_end_that_took_longer_than_the_period_starts_it_at_its_finish(
     database, actor, monkeypatch
@@ -818,29 +855,13 @@ async def test_an_end_that_took_longer_than_the_period_starts_it_at_its_finish(
         f"{prefix}/history/completion-1/env.tar.zst": b"of this End, not recorded",
         f"{prefix}/history/completion-1/manifest.json": manifest,
     }
-    store = SnapshotService()
-    store._available, store._bucket, store._db = True, "snapshots", database
-    store._s3 = FakeS3()
-    store._s3.store.update(archives)
-    store._s3.modified.update(dict.fromkeys(archives, long_ago))
-    await database.merge_system_setting(
-        "snapshot_retention",
-        {"ended_session_days": 30},
-        damaged_value={},
-        updated_by="admin@example.test",
-    )
+    store = await store_with(archives, database, stored_at=long_ago)
 
     case.snapshots.capture_vm_snapshot.return_value = False
     with pytest.raises(HTTPException) as unfinished:
         await end(case, database)
     assert unfinished.value.status_code == 503
-    async with database.acquire() as conn:
-        await _execute_pre_0195(
-            conn,
-            "UPDATE threads SET ended_at=$2 WHERE id=$1::uuid",
-            case.thread_id,
-            long_ago,
-        )
+    await set_ended_at(case, database, long_ago)
     before = await database.get_thread(case.thread_id)
     assert before["status"] == "ended"
     assert "_stateless_workspace_retirement_pending" in metadata(before)
@@ -863,19 +884,65 @@ async def test_an_end_that_took_longer_than_the_period_starts_it_at_its_finish(
     assert store._s3.store == archives
     assert await database.get_thread(case.thread_id) == before
 
-    stats = {"soft_deleted": 0, "purged": 0, "errors": 0}
-    await store._gc_soft_delete(
-        datetime.now(timezone.utc) + timedelta(days=31),
-        {"ended_job_days": 0, "ended_session_days": 30},
-        stats,
-    )
+    assert await clean_up_31_days_later(store) == 1
 
-    assert stats == {"soft_deleted": 1, "purged": 0, "errors": 0}
     folder = long_ago.strftime("%Y%m%dT%H%M%S.%fZ")
     assert store._s3.store == {
         key.replace(prefix, f"gc/pending_delete/{prefix}/{folder}"): data
         for key, data in archives.items()
     }
+    with pytest.raises(HTTPException) as refused:
+        await initial.resume_case(database, case, actor)
+    assert refused.value.detail["code"] == "session_archive_expired"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("then", ["resumed", "a_period_later"])
+async def test_the_period_starts_when_the_pod_is_proven_gone(
+    database, actor, monkeypatch, then
+):
+    """The snapshot was stored at once, but the Pod's node was lost and its
+    deletion is proven 40 days later. Only then the Session can be resumed, so
+    its archive is not removed on that day."""
+    case = await ready_session_without_volume(database, actor, monkeypatch)
+
+    def node_is_lost(*, name, body=None, **_):
+        case.cluster._read("pod", name).metadata.deletion_timestamp = datetime.now(
+            timezone.utc
+        )
+
+    monkeypatch.setattr(case.cluster, "delete_namespaced_pod", node_is_lost)
+    monkeypatch.setenv("STATELESS_TERMINAL_RELEASE_TIMEOUT_S", "3")
+    with pytest.raises(HTTPException) as unfinished:
+        await end(case, database)
+    assert unfinished.value.status_code == 503
+    begun = datetime.now(timezone.utc) - timedelta(days=40)
+    await set_ended_at(case, database, begun)
+    prefix = f"threads/{case.thread_id}"
+    archives = {
+        f"{prefix}/env.tar.zst": b"files",
+        f"{prefix}/manifest.json": json.dumps(
+            {"created_at": begun.isoformat()}
+        ).encode(),
+    }
+    store = await store_with(archives, database, stored_at=begun)
+    assert (await store.run_gc())["soft_deleted"] == 0
+
+    del case.cluster.objects["pod"]
+    assert await end(case, database) == {"status": "ended"}
+    before = await database.get_thread(case.thread_id)
+    assert before["ended_at"] == begun
+    assert "_stateless_workspace_retirement_pending" not in metadata(before)
+
+    assert (await store.run_gc())["soft_deleted"] == 0
+
+    assert store._s3.store == archives
+    assert await database.get_thread(case.thread_id) == before
+    if then == "resumed":
+        await resume_until_ready(case, database, actor)
+        case.suspension._extract_snapshot.assert_awaited_once()
+        return
+    assert await clean_up_31_days_later(store) == 1
     with pytest.raises(HTTPException) as refused:
         await initial.resume_case(database, case, actor)
     assert refused.value.detail["code"] == "session_archive_expired"

@@ -3025,10 +3025,11 @@ class SnapshotService:
                 )
             if staying := found.get("stays"):
                 # One of them can carry a claim whose move never came, and the
-                # period is longer now or the work went on.
+                # period is longer now or the work went on. Not a claim younger
+                # than this pass: that is another replica's, which moves it.
                 try:
                     await self._db.unmark_snapshots_expired(
-                        staying, entity_type=entity_type
+                        staying, entity_type=entity_type, expired_before=now
                     )
                 except Exception as e:
                     logger.warning("GC could not take back old claims: %s", e)

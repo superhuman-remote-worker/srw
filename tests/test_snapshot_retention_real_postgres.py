@@ -190,6 +190,7 @@ NOW = datetime(2026, 12, 24, 3, 0, tzinfo=timezone.utc)
 CUTOFF = NOW - timedelta(days=30)
 LONG_AGO = NOW - timedelta(days=400)
 RECENTLY = NOW - timedelta(days=5)
+LATER = NOW + timedelta(microseconds=1)
 
 ARCHIVE = {
     "status": "available",
@@ -238,11 +239,9 @@ class Owner:
             expired_at=expired_at,
         )
 
-    async def give_back(self, expired_at=None):
+    async def give_back(self, **claims):
         await self.db.unmark_snapshots_expired(
-            [str(uuid4()), str(self.id)],
-            entity_type=self.entity_type,
-            expired_at=expired_at,
+            [str(uuid4()), str(self.id)], entity_type=self.entity_type, **claims
         )
 
     async def row(self):
@@ -405,17 +404,22 @@ async def test_an_interrupted_removal_can_be_claimed_again(db, entity_type, stat
     [ARCHIVE, {**ARCHIVE, "status": "failed", "error": "e"}, {}],
     ids=["available", "failed", "no_record"],
 )
-async def test_a_claim_is_taken_back_as_a_whole(db, entity_type, status, snapshot):
+@pytest.mark.parametrize("which", [{"expired_at": NOW}, {"expired_before": LATER}])
+async def test_a_claim_is_taken_back_as_a_whole(
+    db, entity_type, status, snapshot, which
+):
     owner = await Owner(db, entity_type).create(status, snapshot=snapshot)
     before = await owner.row()
     # A second claim must not remember the first one as what was there before.
     assert await owner.claim(NOW - timedelta(days=1)) is True
     assert await owner.claim() is True
 
-    await owner.give_back(NOW - timedelta(days=1))
-    assert (await owner.state())["snapshot"]["status"] == "gc_deleted"
+    # Neither of these is the claim that stands.
+    for claims in ({"expired_at": NOW - timedelta(days=1)}, {"expired_before": NOW}):
+        await owner.give_back(**claims)
+        assert (await owner.state())["snapshot"]["status"] == "gc_deleted"
 
-    await owner.give_back(NOW)
+    await owner.give_back(**which)
 
     after = await owner.row()
     assert await owner.state() == json.loads(before[owner.column])
@@ -442,8 +446,8 @@ async def test_what_changed_after_the_claim_is_not_taken_back(
     )
     changed = await owner.state()
 
-    await owner.give_back(NOW)
-    await owner.give_back()
+    await owner.give_back(expired_at=NOW)
+    await owner.give_back(expired_before=LATER)
 
     if since == "pinned":
         assert (await owner.state())["snapshot"] == {**ARCHIVE, "pinned": True}
@@ -455,11 +459,11 @@ async def test_what_changed_after_the_claim_is_not_taken_back(
 @pytest.mark.parametrize(("entity_type", "status"), ONE_OF_EACH)
 async def test_a_removal_without_a_note_of_the_status_stays(db, entity_type, status):
     """Written by an earlier version, after its move."""
-    removed = {**ARCHIVE, "status": "gc_deleted"}
+    removed = {**ARCHIVE, "status": "gc_deleted", "gc_deleted_at": NOW.isoformat()}
     owner = await Owner(db, entity_type).create(status, snapshot=removed)
     before = await owner.row()
 
-    await owner.give_back()
+    await owner.give_back(expired_before=LATER)
 
     assert await owner.row() == before
 
@@ -473,9 +477,9 @@ def clean_up(db, setting):
     return store
 
 
-def put_archive(clean_up, owner):
+def put_archive(clean_up, owner, made_at=None):
     prefix = f"{owner.entity_type}/{owner.id}"
-    made_at = datetime.now(timezone.utc) - timedelta(days=400)
+    made_at = made_at or datetime.now(timezone.utc) - timedelta(days=400)
     objects = {
         f"{prefix}/env.tar.zst": b"files",
         f"{prefix}/manifest.json": json.dumps(
@@ -555,3 +559,32 @@ async def test_a_claim_without_a_move_ends_when_the_archive_may_stay(
     assert stats == {"soft_deleted": 0, "purged": 0, "errors": 0}
     assert clean_up._s3.store == objects
     assert await owner.state() == before
+
+
+@pytest.mark.parametrize(("entity_type", "status"), ONE_OF_EACH)
+async def test_a_slower_pass_leaves_the_claim_of_a_later_one(
+    db, clean_up, monkeypatch, entity_type, status
+):
+    """Every replica cleans up. The first finds the archive 30 seconds too young;
+    before it is done, the second, begun a minute later, moves it."""
+    began = datetime.now(timezone.utc)
+    owner = await Owner(db, entity_type).create(status)
+    put_archive(clean_up, owner, began - timedelta(days=30, seconds=-30))
+    periods = {"ended_job_days": 30, "ended_session_days": 30}
+    first = {"soft_deleted": 0, "purged": 0, "errors": 0}
+    second = dict(first)
+    look = clean_up._gc_expire_snapshot
+
+    async def overtaken(*args, **kwargs):
+        monkeypatch.setattr(clean_up, "_gc_expire_snapshot", look)
+        outcome = await look(*args, **kwargs)
+        await clean_up._gc_soft_delete(began + timedelta(minutes=1), periods, second)
+        return outcome
+
+    monkeypatch.setattr(clean_up, "_gc_expire_snapshot", overtaken)
+    await clean_up._gc_soft_delete(began, periods, first)
+
+    assert (first["soft_deleted"], second["soft_deleted"]) == (0, 1)
+    assert first["errors"] == second["errors"] == 0
+    assert all(key.startswith("gc/pending_delete/") for key in clean_up._s3.store)
+    assert (await owner.state())["snapshot"]["status"] == "gc_deleted"

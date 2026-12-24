@@ -1339,8 +1339,10 @@ until a try works. A permanent Delete with force ends the Session.
   periods in the Cockpit. `0` keeps them for ever; in earlier versions it
   removed them at the next clean-up. The period starts at the latest of three
   times: when the snapshot was made, when the store got it, and the end of the
-  Session or the last change of the Job's record, which can be later than its
-  end.
+  Session, with the clean-up of its workspace, or the last change of the Job's
+  record, which can be later than its end. The period of Sessions also covers
+  the snapshots of Sessions on a volume or a VM. Only a Session without a volume
+  can then no longer be resumed; one on a volume comes back with its files.
 - Give each installation a bucket of its own. Snapshots of a Job that the
   installation has no record of count as those of a deleted Job and are removed
   after the same period, so two installations with one bucket remove each

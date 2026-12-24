@@ -28,7 +28,7 @@ import hashlib
 import json
 import logging
 from datetime import datetime, timedelta, timezone
-from unittest.mock import AsyncMock, MagicMock, call, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
 
 import pytest
 from botocore.exceptions import (
@@ -1662,9 +1662,11 @@ class TestSnapshotRetention:
 
         assert stats == {"soft_deleted": 0, "purged": 0, "errors": 0}
         assert self.s3.store == kept
+        # Only an earlier claim: another replica may just have moved it.
+        before = self.claimed_at()
         assert self.taken_back() == [
-            call([self.JOB], entity_type="jobs"),
-            call([self.SESSION], entity_type="threads"),
+            call([self.JOB], entity_type="jobs", expired_before=before),
+            call([self.SESSION], entity_type="threads", expired_before=before),
         ]
 
     @pytest.mark.asyncio
@@ -1861,8 +1863,8 @@ class TestSnapshotRetention:
         assert stats == {"soft_deleted": 0, "purged": 0, "errors": 0}
         assert self.s3.store == kept
         assert self.taken_back() == [
-            call([self.JOB], entity_type="jobs"),
-            call([self.SESSION], entity_type="threads"),
+            call([self.JOB], entity_type="jobs", expired_before=ANY),
+            call([self.SESSION], entity_type="threads", expired_before=ANY),
         ]
 
 
