@@ -30,8 +30,8 @@ caller ── PSTN ── your PBX ──SIP/RTP (LAN)──▶ Asterisk addon
   API the phone-line driver uses, so the driver, the jobs and the Cockpit work
   as with GPT-Live. Each of its **profiles** is one engine: `cascade` (voice
   activity detection and turn detection in the gateway; speech-to-text, a voice
-  LLM and text-to-speech over OpenAI-compatible HTTP), or `echo` and `scripted`
-  for tests.
+  LLM and text-to-speech over HTTP, each in OpenAI's format or another one the
+  stage's `api` names), or `echo` and `scripted` for tests.
 - The model servers are yours: a profile names their URLs, like any endpoint
   in the model catalog. They can run on a GPU node, another machine or a hosted
   service.
@@ -99,6 +99,21 @@ asterisk:
 A stage that needs an API key reads it from a file: list the key under
 `voiceGateway.profileSecrets` and name `/run/srw-voice/profiles/<name>` as the
 stage's `api_key_file`.
+
+The text-to-speech stage can speak ElevenLabs' API instead of the
+OpenAI-compatible one. Recognition and the voice LLM stay where they are; only
+the text of each reply goes to ElevenLabs:
+
+```yaml
+tts:
+  api: elevenlabs
+  base_url: https://api.elevenlabs.io/v1
+  model: eleven_v4_turbo           # or eleven_flash_v2_5
+  voice: <voice id>
+  api_key_file: /run/srw-voice/profiles/elevenlabs
+```
+
+Fields such as `voice_settings` go under `extra_body`.
 
 ### How the PBX reaches Asterisk
 

@@ -14,6 +14,7 @@ from voice_gateway.config import load_config
 from voice_gateway.engines import build_engines
 from voice_gateway.engines.cascade import cascade_kind, parse_settings
 from voice_gateway.engines.cascade.clauses import clause_end, sentences
+from voice_gateway.engines.cascade.formats import left_out, speech_request
 from voice_gateway.engines.cascade.prompt import (
     ADDITION_OPEN,
     COVERED,
@@ -41,6 +42,52 @@ def profile(**overrides) -> dict:
     }
     raw.update(overrides)
     return raw
+
+
+class TestSpeechRequest:
+    """``formats``: what the voice's server is sent, from the settings alone."""
+
+    def request(self, **stage):
+        raw = {
+            "api": "elevenlabs",
+            "base_url": "https://voice.example/v1",
+            "model": "eleven_flash_v2_5",
+            "voice": "id/1",
+            **stage,
+        }
+        tts = parse_settings("p", profile(tts=raw)).tts
+        return tts, speech_request(tts, voice=tts.voice, language="de", text="Hallo.")
+
+    def test_an_elevenlabs_sentence(self, tmp_path):
+        key = tmp_path / "key"
+        key.write_text("el-key\n")
+        _, request = self.request(
+            api_key_file=str(key), speed=0.9, extra_body={"seed": 7}
+        )
+        assert request.url == "https://voice.example/v1/text-to-speech/id%2F1/stream"
+        assert request.headers == {"xi-api-key": "el-key"}
+        assert "el-key" not in repr(request)
+        assert request.params == {"output_format": "pcm_16000"}
+        assert request.json == {
+            "text": "Hallo.",
+            "model_id": "eleven_flash_v2_5",
+            "language_code": "de",
+            "seed": 7,
+            "voice_settings": {"speed": 0.9},
+        }
+
+    @pytest.mark.parametrize("model", ["eleven_v4", "eleven_v4_turbo"])
+    def test_eleven_v4_is_sent_no_speed(self, model):
+        tts, request = self.request(model=model, speed=0.9)
+        assert "voice_settings" not in request.json
+        assert left_out(tts) == ["speed"]
+        body = {"voice_settings": {"stability": 0.5, "speed": 1.1}}
+        tts, request = self.request(model=model, extra_body=body)
+        assert request.json["voice_settings"] == {"stability": 0.5}
+        assert left_out(tts) == ["speed"]
+        assert body["voice_settings"]["speed"] == 1.1  # the profile is not changed
+        assert left_out(self.request(model=model)[0]) == []
+        assert left_out(self.request(speed=0.9)[0]) == []
 
 
 class TestParseSettings:
@@ -189,6 +236,46 @@ class TestParseSettings:
     def test_unusable_settings_are_refused(self, overrides, message):
         with pytest.raises(ConfigError, match=message):
             parse_settings("p", profile(**overrides))
+
+    def test_an_elevenlabs_tts_stage(self):
+        tts = {
+            "api": "elevenlabs",
+            "base_url": "https://api.elevenlabs.io/v1",
+            "model": "eleven_v4_turbo",
+            "voice": "voice-id",
+        }
+        settings = parse_settings("p", profile(tts=tts)).tts
+        assert settings.api == "elevenlabs"
+        assert settings.sample_rate == 16_000  # the gateway's own rate
+        assert parse_settings("p", profile()).tts.api == "openai-speech"
+        assert parse_settings("p", profile()).tts.sample_rate == 24_000
+        for change, message in (
+            ({"api": "acme"}, "openai-speech or elevenlabs"),
+            ({"voice": " "}, "voice id"),
+            ({"response_format": "wav"}, "must be pcm"),
+            ({"sample_rate": 12_000}, "sample_rate"),
+            ({"speed": 1.5}, "from 0.7 to 1.2"),
+            ({"extra_body": {"voice_settings": [1]}}, "voice_settings"),
+            ({"provider": "elevenlabs"}, "unknown fields: provider"),
+        ):
+            with pytest.raises(ConfigError, match=message):
+                parse_settings("p", profile(tts={**tts, **change}))
+
+    @pytest.mark.parametrize(
+        ("stage", "default"),
+        [
+            ("stt", "openai-transcriptions"),
+            ("llm", "openai-chat"),
+            ("tts", "openai-speech"),
+        ],
+    )
+    def test_a_stage_names_its_format_and_defaults_to_openais(self, stage, default):
+        raw = profile()
+        assert getattr(parse_settings("p", raw), stage).api == default
+        named = profile(**{stage: {**raw[stage], "api": default}})
+        assert parse_settings("p", named) == parse_settings("p", raw)
+        with pytest.raises(ConfigError, match=f"{stage}.api must be {default}"):
+            parse_settings("p", profile(**{stage: {**raw[stage], "api": "openai"}}))
 
     def test_every_stage_is_required(self):
         raw = profile()

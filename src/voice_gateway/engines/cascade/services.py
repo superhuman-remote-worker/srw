@@ -4,9 +4,10 @@
   caller speech (Pipecat segments it by VAD), JSON response.
 - ``VoiceLLM``: Pipecat's OpenAI chat service with the profile's
   ``extra_body`` (e.g. thinking off) and note-role mapping.
-- ``SpeechTTS``: one streamed ``/audio/speech`` request per sentence, PCM or
-  WAV at any rate, resampled to 16 kHz. ``SpokenTextAggregator`` cuts the
-  reply into those sentences; a long first sentence starts at a clause.
+- ``SpeechTTS``: one streamed request per sentence in the stage's format
+  (``formats.speech_request``), PCM or WAV at any rate, resampled to 16 kHz.
+  ``SpokenTextAggregator`` cuts the reply into those sentences; a long first
+  sentence starts at a clause.
   Short texts that recur (the filler, the greeting, the holding phrases the
   rules prescribe) are kept in ``PHRASES``, in memory, and replayed at once.
 
@@ -16,6 +17,7 @@ Nothing here logs what was said; errors carry status codes only.
 from __future__ import annotations
 
 import json
+import logging
 import re
 import struct
 import time
@@ -44,10 +46,14 @@ from pipecat.utils.text.simple_text_aggregator import (
 from pipecat.utils.time import time_now_iso8601
 
 from voice_gateway.engines.cascade.clauses import clause_end
+from voice_gateway.engines.cascade.formats import left_out, speech_request
 from voice_gateway.engines.cascade.prompt import HANDED_ON
 from voice_gateway.engines.cascade.settings import LlmSettings, SttSettings, TtsSettings
 from voice_gateway.engines.cascade.timings import Timings
 from voice_gateway.interfaces import SAMPLE_RATE
+
+# Settings and statuses only, like the rest of the gateway.
+logger = logging.getLogger(__name__)
 
 #: Whisper's best-known German inventions on silence and noise. A stretch
 #: that transcribes to exactly one of these was not speech.
@@ -66,6 +72,16 @@ WHISPER_PHANTOMS = frozenset(
         "copyright wdr 2021",
     }
 )
+
+
+_said: set[tuple] = set()
+
+
+def _say_once(message: str, *values: str) -> None:
+    """Log it for the first talk only."""
+    if (message, *values) not in _said:
+        _said.add((message, *values))
+        logger.warning(message, *values)
 
 
 def _headers(key: str | None) -> dict:
@@ -551,7 +567,7 @@ _REPLAY_BYTES = SAMPLE_RATE * 2 // 10
 
 
 class SpeechTTS(TTSService):
-    """One streamed ``POST {base_url}/audio/speech`` per sentence."""
+    """One streamed request per sentence, in the stage's format (``api``)."""
 
     def __init__(
         self,
@@ -581,7 +597,10 @@ class SpeechTTS(TTSService):
             clause_chars=settings.clause_chars, language=language
         )
         self._stage = settings
+        for name in left_out(settings):
+            _say_once("%s takes no %s: not sent", settings.model, name)
         self._voice = voice
+        self._language = language
         self._http = http
         self._timings = timings
         #: Milliseconds of audio per TTS context, for "what was heard" maths.
@@ -613,7 +632,6 @@ class SpeechTTS(TTSService):
     async def run_tts(
         self, text: str, context_id: str
     ) -> AsyncGenerator[Frame | None, None]:
-        body = self._body(text)
         self._sentence_context = context_id
         self._timings.tts_requested()
         key = PHRASES.key(self._stage, self._voice, text)
@@ -638,11 +656,7 @@ class SpeechTTS(TTSService):
         produced = 0
         kept = bytearray() if key is not None else None
         try:
-            async with self._http.post(
-                self._stage.base_url + "/audio/speech",
-                json=body,
-                headers=_headers(self._stage.api_key),
-            ) as response:
+            async with self._request(text) as response:
                 if response.status != 200:
                     yield ErrorFrame(error=f"TTS answered {response.status}")
                     return
@@ -700,11 +714,7 @@ class SpeechTTS(TTSService):
             wav = _WavStream() if self._stage.response_format == "wav" else None
             rate, carry, kept = self._stage.sample_rate, b"", bytearray()
             try:
-                async with self._http.post(
-                    self._stage.base_url + "/audio/speech",
-                    json=self._body(text),
-                    headers=_headers(self._stage.api_key),
-                ) as response:
+                async with self._request(text) as response:
                     if response.status != 200:
                         continue
                     async for chunk in response.content.iter_chunked(4096):
@@ -721,14 +731,14 @@ class SpeechTTS(TTSService):
                 continue  # a cold phrase only costs latency
             PHRASES.put(key, bytes(kept))
 
-    def _body(self, text: str) -> dict:
-        body = {
-            "model": self._stage.model,
-            "input": text,
-            "voice": self._voice,
-            "response_format": self._stage.response_format,
-            **self._stage.extra_body,
-        }
-        if self._stage.speed is not None:
-            body["speed"] = self._stage.speed
-        return body
+    def _request(self, text: str):
+        """The streamed request for one sentence, to be entered."""
+        request = speech_request(
+            self._stage, voice=self._voice, language=self._language, text=text
+        )
+        return self._http.post(
+            request.url,
+            params=request.params,
+            json=request.json,
+            headers=request.headers,
+        )

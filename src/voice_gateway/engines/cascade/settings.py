@@ -1,9 +1,11 @@
 """Settings of a ``cascade`` profile; knowledge-base/knowledge/features/local_voice_gateway.md §4.3.
 
-A profile names three OpenAI-compatible stages (STT, voice LLM, TTS), each a
-``base_url`` and ``model`` with an optional key file, plus turn, barge-in and
-filler settings that default to the note's values. Parsing reads key files
-once, at config load, and never puts a key or a path's content in a message.
+A profile names three stages (STT, voice LLM, TTS), each a ``base_url`` and
+``model`` with an optional key file, plus turn, barge-in and filler settings
+that default to the note's values. A stage's ``api`` is the format it speaks
+(``APIS``, browser_live_talk.md §4.11); without one it is OpenAI's. Parsing
+reads key files once, at config load, and never puts a key or a path's content
+in a message.
 This module imports nothing heavy, so a config check runs without Pipecat.
 """
 
@@ -73,24 +75,38 @@ HOLD_LONGER = {
 HOLD_MAX_CHARS = 80
 
 
+#: The formats a stage can speak, its default first (``formats``).
+APIS = {
+    "stt": ("openai-transcriptions",),
+    "llm": ("openai-chat",),
+    "tts": ("openai-speech", "elevenlabs"),
+}
+#: ElevenLabs' raw PCM rates (``output_format`` ``pcm_<rate>``).
+ELEVENLABS_RATES = (8_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000)
+
+
 @dataclass(frozen=True)
 class Stage:
-    """One OpenAI-compatible endpoint. ``api_key`` is read from its file."""
+    """One model server. ``api_key`` is read from its file."""
 
     base_url: str
     model: str
     api_key: str | None = field(default=None, repr=False)
     extra_body: dict = field(default_factory=dict)
+    #: The format it speaks, one of ``APIS``.
+    api: str = ""
 
 
 @dataclass(frozen=True)
 class SttSettings(Stage):
+    api: str = APIS["stt"][0]
     #: Whisper's initial prompt: vocabulary the transcription should prefer.
     prompt: str | None = None
 
 
 @dataclass(frozen=True)
 class LlmSettings(Stage):
+    api: str = APIS["llm"][0]
     temperature: float = 0.3
     max_tokens: int = 300
     #: Role for the gateway's own notes (back-office commentary, thinking,
@@ -104,12 +120,14 @@ class LlmSettings(Stage):
 
 @dataclass(frozen=True)
 class TtsSettings(Stage):
+    api: str = APIS["tts"][0]
     voice: str = ""
     #: GPT-Live voice names (the expert's ``live.voice``) mapped to this
     #: server's voices; an unmapped name gets ``voice``.
     voices: dict = field(default_factory=dict)
     #: "pcm" (raw 16-bit mono at ``sample_rate``) or "wav" (rate in header).
     response_format: str = "pcm"
+    #: Default 24 kHz; for ElevenLabs the gateway's own 16 kHz.
     sample_rate: int = 24_000
     speed: float | None = None
     #: A reply's first sentence may start at a clause (comma, "und", …) once
@@ -287,12 +305,17 @@ def _extra_body(raw: dict, label: str) -> dict:
     return dict(value)
 
 
-_STAGE_KEYS = {"base_url", "model", "api_key_file", "extra_body"}
+_STAGE_KEYS = {"api", "base_url", "model", "api_key_file", "extra_body"}
 
 
 def _stage(raw, label: str, extra: set[str], base: Path | None) -> dict:
     raw = _mapping(raw, label, _STAGE_KEYS | extra)
+    choices = APIS[label.rpartition(".")[2]]
+    api = raw.get("api", choices[0])
+    if api not in choices:
+        raise ConfigError(f"{label}.api must be {' or '.join(choices)}")
     return {
+        "api": api,
         "base_url": _base_url(raw, label),
         "model": _text(raw, "model", label),
         "api_key": _key(raw, label, base),
@@ -349,13 +372,33 @@ def _tts(raw, label: str, base: Path | None) -> TtsSettings:
     if response_format not in {"pcm", "wav"}:
         raise ConfigError(f"{label}.response_format must be pcm or wav")
     speed = raw.get("speed")
+    elevenlabs = stage["api"] == "elevenlabs"
+    sample_rate = _integer(
+        raw, "sample_rate", label, 16_000 if elevenlabs else 24_000, 8_000, 48_000
+    )
+    if elevenlabs:
+        if not voice.strip():
+            raise ConfigError(f"{label}.voice must be an ElevenLabs voice id")
+        if response_format != "pcm":
+            raise ConfigError(f"{label}.response_format must be pcm for elevenlabs")
+        if sample_rate not in ELEVENLABS_RATES:
+            raise ConfigError(
+                f"{label}.sample_rate must be one of "
+                f"{', '.join(map(str, ELEVENLABS_RATES))} for elevenlabs"
+            )
+        if not isinstance(stage["extra_body"].get("voice_settings", {}), dict):
+            raise ConfigError(f"{label}.extra_body.voice_settings must be a mapping")
     return TtsSettings(
         **stage,
         voice=voice.strip(),
         voices={k: v.strip() for k, v in voices.items()},
         response_format=response_format,
-        sample_rate=_integer(raw, "sample_rate", label, 24_000, 8_000, 48_000),
-        speed=None if speed is None else _number(raw, "speed", label, 1.0, 0.5, 2.0),
+        sample_rate=sample_rate,
+        speed=None
+        if speed is None
+        else _number(
+            raw, "speed", label, 1.0, *((0.7, 1.2) if elevenlabs else (0.5, 2.0))
+        ),
         clause_chars=_integer(raw, "clause_chars", label, 30, 0, 500),
         cache_phrases=_boolean(raw, "cache_phrases", label, True),
     )

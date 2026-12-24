@@ -105,6 +105,7 @@ class Fakes:
         self.ms_per_char = 40
         #: So many of the next sentences are answered without any audio.
         self.silent = 0
+        self.elevenlabs_requests: list[tuple] = []
 
     async def transcriptions(self, request: web.Request) -> web.Response:
         form = await request.post()
@@ -188,11 +189,27 @@ class Fakes:
             await response.write(pcm[at : at + 9600])
         return response
 
+    async def elevenlabs(self, request: web.Request) -> web.StreamResponse:
+        self.elevenlabs_requests.append(
+            (
+                request.match_info["voice"],
+                request.headers.get("xi-api-key"),
+                "Authorization" in request.headers,
+                dict(request.query),
+                body := await request.json(),
+            )
+        )
+        response = web.StreamResponse(headers={"Content-Type": "audio/pcm"})
+        await response.prepare(request)
+        await response.write(tone(len(body["text"]) * self.ms_per_char / 1000))
+        return response
+
     async def start(self) -> str:
         app = web.Application()
         app.router.add_post("/v1/audio/transcriptions", self.transcriptions)
         app.router.add_post("/v1/chat/completions", self.completions)
         app.router.add_post("/v1/audio/speech", self.speech)
+        app.router.add_post("/v1/text-to-speech/{voice}/stream", self.elevenlabs)
         self.runner = web.AppRunner(app)
         await self.runner.setup()
         site = web.TCPSite(self.runner, "127.0.0.1", 0)
@@ -424,6 +441,48 @@ async def test_a_sentence_without_sound_is_not_in_the_transcript(call, fakes):
         "Der dritte Satz.",
     ]
     assert not call.engine.output.speaking()
+
+
+@pytest.mark.asyncio
+async def test_an_elevenlabs_voice_speaks(fakes, tmp_path):
+    key = tmp_path / "elevenlabs"
+    key.write_text("el-key\n")
+    call = Call(
+        fakes,
+        fakes.base,
+        tts={
+            "api": "elevenlabs",
+            "base_url": fakes.base,
+            "model": "eleven_flash_v2_5",
+            "voice": "voice-id",
+            "api_key_file": str(key),
+            "speed": 0.9,
+            "extra_body": {"voice_settings": {"stability": 0.5}},
+        },
+    )
+    await call.accept()
+    try:
+        await call.append("instructions", GREETING)
+        await call.until(lambda: call.transcripts("assistant"))
+        await call.quiet()
+        text = "Guten Tag, hier ist das Hotel."
+        spoken = [r for r in fakes.elevenlabs_requests if r[4]["text"].strip() == text]
+        assert len(spoken) == 1
+        voice, api_key, bearer, query, body = spoken[0]
+        assert (voice, api_key, bearer) == ("voice-id", "el-key", False)
+        assert query == {"output_format": "pcm_16000"}
+        assert body == {
+            "text": body["text"],
+            "model_id": "eleven_flash_v2_5",
+            "language_code": "de",
+            "voice_settings": {"stability": 0.5, "speed": 0.9},
+        }
+        # The filler is prewarmed the same way, so its first use plays at once.
+        assert FILLER in [r[4]["text"] for r in fakes.elevenlabs_requests]
+        assert call.port.played_ms() >= 0.8 * len(text) * fakes.ms_per_char
+        assert fakes.tts_inputs == []
+    finally:
+        await call.close()
 
 
 @pytest.mark.asyncio
