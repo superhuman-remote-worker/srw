@@ -52,29 +52,7 @@ from shared.runtime.live.webhook import (
     parse_incoming_call,
     verify_webhook,
 )
-
-
-def match_answer(
-    answers: list[dict],
-    heard: str,
-    used: set[int] | None = None,
-    default: str | None = None,
-) -> tuple[int, dict] | None:
-    """The first entry whose keyword groups all appear in what the caller
-    said (``a|b`` for either; no keywords match anything); entries in
-    ``used`` are skipped; ``default`` (index -1) when none matches."""
-    said = " ".join(heard.lower().split())
-    for index, entry in enumerate(answers):
-        if used is not None and index in used:
-            continue
-        if all(
-            any(k in said for k in group.lower().split("|"))
-            for group in entry.get("keywords", [])
-        ):
-            return index, entry
-    if default:
-        return -1, {"answer": default}
-    return None
+from voice_gateway.judge import match_answer
 
 
 class Driver:

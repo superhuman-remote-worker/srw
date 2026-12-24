@@ -382,11 +382,11 @@ def make_harness(settings, scenario, background):
     """The try-it harness of voice_cascade_try.py with the scenario's canned
     back office, a line that carries the condition's background between the
     caller's lines, and a record of every flush (barge-in)."""
-    from tests.voice_bench.srw_driver import match_answer
     from voice_cascade_try import Harness
 
     from voice_gateway.engines.cascade.fileport import FRAME_MS
     from voice_gateway.interfaces import FRAME_BYTES
+    from voice_gateway.judge import match_answer
 
     class EvalHarness(Harness):
         def __init__(self):
@@ -815,7 +815,7 @@ def score_scenarios(
 ) -> tuple[list[dict], dict]:
     """Verdicts for every observed turn and the totals; ``today`` resolves
     relative dates (the day of the run)."""
-    import voice_cascade_eval as cascade_eval
+    from voice_gateway.judge import relay_wording, wording
 
     today = today or dt.date.today()
     results = []
@@ -829,8 +829,8 @@ def score_scenarios(
                 turn,
                 obs,
                 today=today,
-                wording=cascade_eval.wording,
-                relay_wording=cascade_eval.relay_wording,
+                wording=wording,
+                relay_wording=relay_wording,
                 judge=judge_llm,
             )
             results.append({"scenario": scenario.id, "turn": index, "verdict": verdict})

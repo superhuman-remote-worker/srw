@@ -153,15 +153,3 @@ def load_profile(path: Path, name: str) -> dict:
         turn["vad_model_file"] = str(vad.resolve())
         profile["turn"] = turn
     return profile
-
-
-def normalise(text: str) -> str:
-    return re.sub(r"[^\wäöüß]+", "", text.lower())
-
-
-def matches(text: str, keywords: list[str]) -> bool:
-    """utterances.yaml matching: every keyword, ``a|b`` for either."""
-    said = normalise(text)
-    return all(
-        any(normalise(k) in said for k in group.split("|")) for group in keywords
-    )
