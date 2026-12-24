@@ -275,6 +275,16 @@ def vision_env(monkeypatch):
     return monkeypatch
 
 
+@pytest.mark.asyncio
+async def test_without_a_key_the_call_says_why(vision_env):
+    # The SDK refuses to build a client without a key; the helper answers.
+    vision_env.delenv("OPENAI_API_KEY")
+    helper = VisionHelper()
+    assert helper.client is None and not helper.api_key
+    answer = await helper.describe_image(_png((8, 8)))
+    assert "no VISION_API_KEY or OPENAI_API_KEY is configured" in answer
+
+
 class TestVisionPin:
     @pytest.mark.asyncio
     async def test_describes_through_the_pin(self, vision_env, tls_certs):
