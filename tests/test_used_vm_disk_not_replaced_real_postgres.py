@@ -25,7 +25,11 @@ from orchestrator.services.dispatch_guards import vm_provisioning_decision
 from orchestrator.services.vm_rootdisk_use import of_the_vm_before
 from orchestrator.services.workspace_suspension import WorkspaceSuspensionService
 from tests.test_job_vm_final_save_real_postgres import _delete_by_person
-from tests.test_session_vm_never_made_real_postgres import Installation, Namespace
+from tests.test_session_vm_never_made_real_postgres import (
+    MADE_FOR,
+    Installation,
+    Namespace,
+)
 from tests.test_vm_lifecycle_cleanup_real_postgres import (
     _schema,
     _schema_applied,  # noqa: F401
@@ -80,10 +84,12 @@ class Cluster(Namespace):
         self.objects[plural, name] = made
         if plural == "datavolumes":
             made["status"] = {"phase": "ImportScheduled"}
-            self.put("pvc", name, owned_by=("DataVolume", made["metadata"]["uid"]))
-            claim = self.objects["pvc", name]
-            claim["metadata"]["labels"] = dict(made["metadata"]["labels"])
-            claim["status"]["phase"] = "Bound"
+            if ("pvc", name) in self.objects:
+                # CDI takes over a claim that it finds.
+                owner = self.objects["pvc", name]["metadata"]["ownerReferences"][0]
+                owner["uid"] = made["metadata"]["uid"]
+            else:
+                self.make_claim(made)["status"]["phase"] = "Bound"
         return copy.deepcopy(made)
 
     def disk_reads(self, owner, volume, claim, **annotations):
@@ -91,7 +97,11 @@ class Cluster(Namespace):
         name = f"agent-vm-{owner}-rootdisk"
         self.objects["datavolumes", name]["status"]["phase"] = volume
         self.objects["pvc", name]["status"]["phase"] = claim
-        self.objects["pvc", name]["metadata"]["annotations"] = annotations
+        marks = self.objects["pvc", name]["metadata"]["annotations"]
+        self.objects["pvc", name]["metadata"]["annotations"] = {
+            **{key: marks[key] for key in marks if key == MADE_FOR},
+            **annotations,
+        }
 
     def import_failed(self, owner):
         self.disk_reads(owner, "Failed", "Bound", **{POD: "Failed", FATAL: "true"})
@@ -507,6 +517,38 @@ async def test_a_failed_import_is_still_made_anew(db, monkeypatch, kind):
     assert await hosting.clean_ups(hosting.owner) == [
         ("controller_failed_dv_recreate", "recreated", False)
     ]
+
+
+@pytest.mark.asyncio
+@BOTH
+async def test_files_put_back_under_a_failed_disk_stay(db, monkeypatch, kind):
+    """The volume of a clone was lost, and an operator put its files back in a new
+    claim. That one carries no mark of CDI, and no record knows it."""
+    hosting = await _owner(db, monkeypatch, kind)
+    hosting.cluster.put_claim_back(hosting.owner)
+    hosting.cluster.disk_reads(hosting.owner, "Failed", "Bound")
+    files = hosting.disk_uid
+
+    assert not await hosting.start()
+
+    _is_refused(hosting, await hosting.record(), files)
+
+
+@pytest.mark.asyncio
+@BOTH
+async def test_a_claim_that_was_put_back_is_no_new_disk(db, monkeypatch, kind):
+    """Its DataVolume is new, and names the creation of today."""
+    hosting = await _owner(db, monkeypatch, kind)
+    lost = hosting.disk_uid
+    del hosting.cluster.objects["datavolumes", f"agent-vm-{hosting.owner}-rootdisk"]
+    hosting.cluster.put_claim_back(hosting.owner)
+    files = hosting.disk_uid
+
+    assert await hosting.start()
+
+    vm = await hosting.record()
+    assert vm["rootdisk_pvc_uid"] == hosting.disk_uid == files
+    assert vm["previous_rootdisk"] == {"pvc_uid": lost, "used": True}
 
 
 @pytest.mark.asyncio

@@ -15,7 +15,7 @@ import json
 import logging
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 
 import httpx
@@ -49,6 +49,10 @@ from vm_controller.controller import VMController
 db = _db
 
 SECRET = "x" * 64
+#: What CDI writes on each claim that it makes, and KubeVirt on each DataVolume
+#: that it makes from a template. One that they only found does not carry it.
+MADE_FOR = "cdi.kubevirt.io/createdForDataVolume"
+CREATED_BY = "kubevirt.io/created-by"
 
 
 class Namespace:
@@ -99,9 +103,24 @@ class Namespace:
         name = f"agent-vm-{owner}-rootdisk"
         volume = self.put("datavolumes", name, owner=owner, generation=generation)
         volume["status"]["phase"] = "Succeeded"
-        self.put(
-            "pvc", name, owner=owner, owned_by=("DataVolume", volume["metadata"]["uid"])
-        )
+        self.make_claim(volume)
+
+    def make_claim(self, volume):
+        """As CDI makes it for this DataVolume, with the same labels."""
+        name, uid = volume["metadata"]["name"], volume["metadata"]["uid"]
+        claim = self.put("pvc", name, owned_by=("DataVolume", uid))
+        claim["metadata"]["labels"] = dict(volume["metadata"]["labels"])
+        claim["metadata"]["annotations"] = {MADE_FOR: uid}
+        return claim
+
+    def put_claim_back(self, owner, *, made_for=None):
+        """An operator puts a claim with somebody's files under the name of this
+        disk, and CDI gives it to the DataVolume. ``made_for``: it comes from a
+        backup and still names the DataVolume that it was made for."""
+        claim = self.disk(owner)["metadata"]
+        claim["uid"] = str(uuid4())
+        claim["annotations"] = {} if made_for is None else {MADE_FOR: made_for}
+        return claim
 
     def make_vm(self, owner, generation):
         name = f"agent-vm-{owner}"
@@ -113,10 +132,10 @@ class Namespace:
             owned_by=("VirtualMachineInstance", machine["metadata"]["uid"]),
         )
 
-    def make_vm_with_its_disk(self, owner, generation, *, found_since=None):
+    def make_vm_with_its_disk(self, owner, generation, *, found=False):
         """As without persistent disks: KubeVirt makes the disk from the VM's
-        template, without our mark. One it finds, from ``found_since``, it takes
-        over."""
+        template, without our mark. One that it finds it takes over. The server
+        that stamped the disk is a little slow, so the times say nothing."""
         name = f"agent-vm-{owner}"
         self.make_vm(owner, generation)
         vm = self.objects["virtualmachines", name]
@@ -124,7 +143,9 @@ class Namespace:
         vm["spec"]["dataVolumeTemplates"] = [{"metadata": {"name": f"{name}-rootdisk"}}]
         volume = self.objects["datavolumes", f"{name}-rootdisk"]["metadata"]
         volume["annotations"] = {}
-        volume["creationTimestamp"] = found_since or "2026-12-24T08:00:01Z"
+        volume["creationTimestamp"] = "2026-12-24T07:59:59Z"
+        if not found:
+            volume["labels"][CREATED_BY] = vm["metadata"]["uid"]
         volume["ownerReferences"] = [
             {
                 "kind": "VirtualMachine",
@@ -447,14 +468,38 @@ async def test_a_late_vm_that_took_an_older_disk_over_stays(db, monkeypatch):
     installation, thread_id, generation, _agent = await _never_made(
         db, monkeypatch, "upgrade"
     )
-    installation.cluster.make_vm_with_its_disk(
-        thread_id, generation, found_since="2026-12-24T07:59:59Z"
-    )
+    installation.cluster.make_vm_with_its_disk(thread_id, generation, found=True)
 
     assert await installation.prove(thread_id) == "pending"
 
     assert installation.cluster.deleted == []
     assert installation.cluster.disk(thread_id) is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("made_for", [None, "the-dv-before"])
+@pytest.mark.parametrize("made_at", ["2026-12-24T07:00:00Z", "2026-12-24T08:00:05Z"])
+async def test_a_late_vm_that_was_given_the_claim_of_somebody_stays(
+    db, monkeypatch, made_for, made_at
+):
+    """The DataVolume is of this VM, and the files are not. A claim that was put
+    back is as old as the moment when that was done, so its age says nothing."""
+    monkeypatch.setattr(controller_module, "VM_PERSISTENT_ROOTDISK", False)
+    monkeypatch.setenv("VM_PERSISTENT_ROOTDISK", "false")
+    installation, thread_id, generation, _agent = await _never_made(
+        db, monkeypatch, "upgrade"
+    )
+    cluster = installation.cluster
+    cluster.make_vm_with_its_disk(thread_id, generation)
+    volume = cluster.objects["datavolumes", f"agent-vm-{thread_id}-rootdisk"]
+    volume["metadata"]["creationTimestamp"] = "2026-12-24T08:00:01Z"
+    claim = cluster.put_claim_back(thread_id, made_for=made_for)
+    claim["creationTimestamp"] = made_at
+
+    assert await installation.prove(thread_id) == "pending"
+
+    assert cluster.deleted == []
+    assert cluster.disk(thread_id)["metadata"]["uid"] == claim["uid"]
 
 
 @pytest.mark.asyncio
@@ -582,7 +627,10 @@ async def test_a_disk_with_work_on_it_never_goes_this_way(db, monkeypatch, work)
         ("none", -90, "stays"),
         ("none", None, "stays"),
         ("of_another_creation", 5, "stays"),
+        ("of_this_creation_and_the_claim_was_put_back", 5, "stays"),
+        ("none_and_the_claim_was_put_back", 5, "stays"),
         ("unreadable", 5, "unclear"),
+        ("of_this_creation_and_the_claim_unreadable", 5, "unclear"),
     ],
 )
 @pytest.mark.parametrize("polled", [False, True])
@@ -604,18 +652,28 @@ async def test_whose_disk_it_is_when_the_record_names_no_vm(
         },
     )
     cluster = installation.cluster
+    if mark.endswith("put_back"):
+        cluster.put_claim_back(thread_id)
     disk = cluster.disk(thread_id)["metadata"]["uid"]
     volume = cluster.objects["datavolumes", f"agent-vm-{thread_id}-rootdisk"]
-    volume["metadata"]["annotations"] = (
-        {controller_module._PROVISION_GENERATION_ANNOTATION: str(uuid4())}
-        if mark == "of_another_creation"
-        else {}
-    )
+    if not mark.startswith("of_this_creation"):
+        volume["metadata"]["annotations"] = (
+            {controller_module._PROVISION_GENERATION_ANNOTATION: str(uuid4())}
+            if mark == "of_another_creation"
+            else {}
+        )
     if made_after_s is not None:
         made = started + timedelta(seconds=made_after_s)
         volume["metadata"]["creationTimestamp"] = made.strftime("%Y-%m-%dT%H:%M:%SZ")
     if mark == "unreadable":
         installation.controller._get_dv = AsyncMock(side_effect=TimeoutError)
+    elif mark.endswith("unreadable"):
+        read = cluster.read_namespaced_persistent_volume_claim
+        monkeypatch.setattr(
+            cluster,
+            "read_namespaced_persistent_volume_claim",
+            Mock(side_effect=[read(name=volume["metadata"]["name"]), TimeoutError]),
+        )
 
     answer = await installation.prove(thread_id)
 

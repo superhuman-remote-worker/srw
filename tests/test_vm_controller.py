@@ -3553,6 +3553,7 @@ class TestPersistentRootdiskEnabled:
                         )
                     ],
                     annotations={
+                        "cdi.kubevirt.io/createdForDataVolume": dv_uid,
                         "cdi.kubevirt.io/storage.pod.phase": "Failed",
                         "cdi.kubevirt.io/storage.import.fatalError": "true",
                     },
@@ -3593,8 +3594,14 @@ class TestPersistentRootdiskEnabled:
 
     @staticmethod
     def _failed_rootdisk(controller, phase, annotations, volume="Failed"):
-        """A DataVolume that reads Failed, with its claim as given."""
+        """A DataVolume that reads Failed, with its claim as given. CDI made that,
+        unless the annotations say something else."""
         read = controller.core_api.read_namespaced_persistent_volume_claim.side_effect
+        if isinstance(annotations, dict):
+            annotations = {
+                "cdi.kubevirt.io/createdForDataVolume": "rootdisk-dv-uid",
+                **annotations,
+            }
 
         def claim(**kwargs):
             value = read(**kwargs)
@@ -3629,6 +3636,9 @@ class TestPersistentRootdiskEnabled:
             (None, None),
             ("", {"cdi.kubevirt.io/storage.pod.phase": "Failed"}),
             ("Bound", "unreadable"),
+            # An operator put it there: CDI did not make it for this DataVolume.
+            ("Bound", None),
+            ("Bound", {"cdi.kubevirt.io/createdForDataVolume": "the-dv-before"}),
         ],
     )
     async def test_a_failed_rootdisk_that_was_used_is_not_replaced(
@@ -8154,6 +8164,9 @@ class TestWorkspaceRecoveryControllerPins:
                             kind="DataVolume", uid="failed-dv-uid", controller=True
                         )
                     ],
+                    annotations={
+                        "cdi.kubevirt.io/createdForDataVolume": "failed-dv-uid"
+                    },
                 ),
                 status=types.SimpleNamespace(phase="Bound"),
             )

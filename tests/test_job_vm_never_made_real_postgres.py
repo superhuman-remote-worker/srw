@@ -323,6 +323,23 @@ async def test_a_vm_that_appears_late_goes_first(
 
 @pytest.mark.asyncio
 @THEN
+async def test_files_put_back_under_the_disk_of_a_failed_creation_stay(
+    db, monkeypatch, tmp_path, then
+):
+    """The disk itself names that creation. The person's Delete takes them."""
+    job = await _job(db, monkeypatch)
+    monkeypatch.setattr(db, "delete_job", AsyncMock(return_value=True))
+    repaired = job.breaks("vm")
+    await job.fails_to_start()
+    job.cluster.put_claim_back(job.owner)
+    files = job.disk_uid
+    repaired()
+
+    await _goes_on(job, then, tmp_path, "a_disk", files)
+
+
+@pytest.mark.asyncio
+@THEN
 @pytest.mark.parametrize("before", BEFORE)
 async def test_without_an_answer_of_the_controller_nothing_changes(
     db, monkeypatch, tmp_path, before, then

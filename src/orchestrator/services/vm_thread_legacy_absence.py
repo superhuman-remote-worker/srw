@@ -97,7 +97,8 @@ DISK_STAYS = "rootdisk_not_of_this_creation"
 
 #: The controller's answer for a disk that no creation is written on. It was
 #: made by a controller from before disks were marked, by KubeVirt from the
-#: template of a VM, or by somebody else.
+#: template of a VM, or by somebody else. Also for a claim that somebody put
+#: under a disk of ours: then without its age, because the files are older.
 DISK_UNMARKED = "unmarked"
 
 #: When a creation began, in the VM's record. A poll moves the first one.

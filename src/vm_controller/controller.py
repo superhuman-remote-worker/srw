@@ -332,6 +332,12 @@ MAX_DESCRIPTION_LEN = 200
 
 _OWNER_KINDS = frozenset({"job", "thread"})
 _PROVISION_GENERATION_ANNOTATION = "srw.io/provision-generation"
+#: On every claim that CDI makes: the UID of the DataVolume it is for (v1.59 to
+#: v1.66). CDI itself tells by it a claim that it only found and took over.
+_CLAIM_MADE_FOR = "cdi.kubevirt.io/createdForDataVolume"
+#: On every DataVolume that KubeVirt makes from a template: the UID of the VM
+#: (v1.6 to v1.8). One that it only found gets the owner, and not this label.
+_VOLUME_MADE_BY = "kubevirt.io/created-by"
 _SSH_HOST_KEY_FINGERPRINT_ANNOTATION = "srw.io/ssh-host-key-fingerprint"
 _NETWORK_TIER_PATTERN = re.compile(r"^[a-z0-9-]{1,63}$")
 
@@ -677,12 +683,26 @@ def _rootdisk_is_lost(pvc: object) -> str | None:
     return "its claim is Lost" if _claim_phase(pvc) == "Lost" else None
 
 
-def _rootdisk_was_used(pvc: object) -> str | None:
+def _claim_made_for(pvc: object, volume: object) -> bool:
+    """Whether CDI made this claim for this DataVolume.
+
+    Otherwise somebody put it there, for example an operator with files from a
+    backup, and CDI gave it to the DataVolume of its name. What the DataVolume
+    says of its maker and its age then says nothing about the files. Neither
+    does the age of the claim: it is that of the moment when it was put back.
+    """
+    marks = _metadata_value(pvc, "annotations")
+    made_for = marks.get(_CLAIM_MADE_FOR) if isinstance(marks, Mapping) else None
+    return bool(made_for) and made_for == _metadata_value(volume, "uid")
+
+
+def _rootdisk_was_used(pvc: object, volume: object) -> str | None:
     """Why the disk of a ``Failed`` DataVolume may have files on it, or None.
 
     ``Failed`` is a failed import, and also a finished clone whose volume is
     gone: its claim is ``Lost``. A claim that was filled carries one of the
-    three marks. A claim that cannot be read counts as used.
+    three marks. A claim that cannot be read counts as used, and so does one
+    that CDI did not make for this DataVolume.
     """
     phase = _claim_phase(pvc)
     if phase not in ("Pending", "Bound"):
@@ -698,6 +718,8 @@ def _rootdisk_was_used(pvc: object) -> str | None:
         value = marks.get(f"cdi.kubevirt.io/{mark}")
         if value and done in (None, value):
             return f"its claim was filled ({mark}: {value})"
+    if not _claim_made_for(pvc, volume):
+        return "its claim was not made for it"
     return None
 
 
@@ -5719,7 +5741,9 @@ class VMController:
     ) -> dict[str, str]:
         """Which creation made this disk, for whoever may delete it only then.
 
-        Empty when it is not known now: no DataVolume, or it cannot be read.
+        Empty when it is not known now: no DataVolume, or it or the claim cannot
+        be read. ``unmarked`` without a time when the claim, and so the files on
+        it, was not made for this DataVolume.
         KubeVirt makes a disk from the template of ``vm`` without our mark. It is
         of the creation of that VM, unless KubeVirt found it and took it over.
         """
@@ -5727,26 +5751,22 @@ class VMController:
             return {}
         try:
             volume = await self._get_dv(name)
+            claim = await self._cleanup_carrier_pvc(name)
         except Exception as exc:
             log.warning("It is not known who made disk %s: %s", name, exc)
             return {}
-        if volume is None:
+        if volume is None or claim is None or _metadata_value(claim, "uid") != pvc_uid:
             return {}
-        annotations = (volume.get("metadata") or {}).get("annotations") or {}
-        made_by = annotations.get(_PROVISION_GENERATION_ANNOTATION)
+        if not _claim_made_for(claim, volume):
+            return {"rootdisk_made_by": "unmarked"}
+        metadata = volume.get("metadata") or {}
+        made_by = (metadata.get("annotations") or {}).get(
+            _PROVISION_GENERATION_ANNOTATION
+        )
         made_at = _created_at(volume)
-        if not made_by and vm is not None and made_at is not None:
-            vm_made_at = _created_at(vm)
-            if (
-                _object_value(_object_value(vm, "spec"), "dataVolumeTemplates")
-                and _owned_by(
-                    volume, kind="VirtualMachine", uid=_metadata_value(vm, "uid")
-                )
-                # The same clock, in the same spelling.
-                and vm_made_at is not None
-                and vm_made_at <= made_at
-            ):
-                made_by = _admitted_provision_generation(vm)
+        maker = (metadata.get("labels") or {}).get(_VOLUME_MADE_BY)
+        if not made_by and maker and maker == _metadata_value(vm, "uid"):
+            made_by = _admitted_provision_generation(vm)
         return {
             "rootdisk_made_by": made_by or "unmarked",
             **({"rootdisk_made_at": made_at} if made_at is not None else {}),
@@ -6092,7 +6112,7 @@ class VMController:
                 require_failed_dv
                 and dv is not None
                 and not _metadata_value(dv, "deletionTimestamp")
-                and _rootdisk_was_used(pvc)
+                and _rootdisk_was_used(pvc, dv)
             ):
                 # An older version asked for it. A delete that began goes on.
                 raise RootdiskUnusable
@@ -6703,12 +6723,11 @@ class VMController:
             # A disk that replaced a failed import names the note of that for
             # good. The note goes once it is over. One that was lost before is
             # still open in the database, which then refuses the reservation.
-            look = (
-                _rootdisk_was_used
+            if reason := (
+                _rootdisk_was_used(exact_pvc, exact_dv)
                 if source == "controller_failed_dv_recreate"
-                else _rootdisk_is_lost
-            )
-            if reason := look(exact_pvc):
+                else _rootdisk_is_lost(exact_pvc)
+            ):
                 log.error(
                     "rootdisk %s (PVC %s) can't be used and is not replaced: "
                     "the DataVolume is %s, and %s",

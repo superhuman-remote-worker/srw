@@ -657,6 +657,33 @@ async def test_an_empty_disk_that_the_failed_creation_made_goes(db, monkeypatch)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("then", ["resume", "end", "delete"])
+async def test_files_put_back_under_the_disk_of_a_failed_creation_stay(
+    db, monkeypatch, then
+):
+    """The disk itself names that creation. The person's Delete takes them."""
+    session, _before = await _kept_by_the_reaper(db, monkeypatch)
+    for kind in ("datavolumes", "pvc"):
+        del session.cluster.objects[kind, f"agent-vm-{session.owner}-rootdisk"]
+    repaired = session.breaks("vm")
+    await session.opens()
+    session.cluster.put_claim_back(session.owner)
+    files = session.disk_uid
+
+    assert await session.prove(session.owner) == "proven"
+
+    assert session.disk_uid == files
+    vm = await session.record()
+    assert (vm["rootdisk"], vm["rootdisk_pvc_uid"]) == ("kept", files)
+    repaired()
+    if then == "resume":
+        session.runs(await session.opens(), files)
+        return
+    await session.ends(permanent=then == "delete")
+    assert session.disk_uid == (files if then == "end" else None)
+
+
+@pytest.mark.asyncio
 async def test_a_disk_carries_the_creation_that_made_it(db, monkeypatch):
     thread, _identity = await _session(db, "created")
     session = Session(db, monkeypatch, "thread", thread)
