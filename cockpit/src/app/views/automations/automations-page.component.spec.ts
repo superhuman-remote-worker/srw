@@ -1411,12 +1411,23 @@ describe('the workspace of a live automation, with the real picker', () => {
   it('takes no answer for an expert that is no longer chosen', () => {
     const {component, api, newLive, settle} = mount();
     const late = new Subject<unknown>();
-    api.getExpertDetail.mockImplementation((id: string) => id === 'front-desk' ? late : of({id, workspace_preference: null}));
+    api.getExpertDetail.mockImplementation((id: string) =>
+      id === 'front-desk' ? late : of({id, workspace_preference: {backend: 'sandbox'}}));
     newLive('front-desk');
     component.updateEditor('expert', 'scholar');
     late.next({id: 'front-desk', workspace_preference: {backend: 'none'}});
     settle();
+    expect(component.editor()?.workspaceChoice).toMatchObject({kind: 'ref', ref: {name: 'container-full'}});
+  });
+
+  it('does not keep the last expert\'s recommendation while the next one is read', () => {
+    const {component, api, newLive, settle, picked} = mount();
+    newLive('front-desk');
+    api.getExpertDetail.mockReturnValue(new Subject());
+    component.updateEditor('expert', 'scholar');
+    settle();
     expect(component.editor()?.workspaceChoice).toEqual({kind: 'default'});
+    expect(picked()).toBeNull();
   });
 
   it("a project's own default comes before the expert's recommendation", () => {
@@ -1468,8 +1479,10 @@ describe('the workspace of a live automation, with the real picker', () => {
     expect(api.getExpertDetail).not.toHaveBeenCalled();
     expect(component.editor()).toMatchObject({workspaceChoice: {kind: 'default'}, workspaceChanged: false});
     expect(wait()).toBe(en.automations.editor.workspaceWait);
-    component.updateEditor('name', 'Reception, evenings');
+    component.updateEditor('expert', 'scholar');
+    component.updateEditor('expert', 'front-desk');
     settle();
+    expect(component.editor()?.workspaceChoice, 'nor with another expert').toEqual({kind: 'default'});
     expect(savedShape()).not.toHaveProperty('workspace');
   });
 
