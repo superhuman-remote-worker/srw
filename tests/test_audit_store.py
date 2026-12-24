@@ -1075,13 +1075,14 @@ class TestUsageLedger:
 
     async def test_rate_snapshot(self, pg_dsn):
         async with _audit_pool(pg_dsn) as pool:
-            # usage_rates is an app-DB table; create it on this pool so the
-            # resolver has something to read (one DB is fine for the test).
+            # usage_rates and models are app-DB tables; create them on this pool
+            # so the resolver has something to read (one DB is fine for the test).
             await pool.execute(
                 "CREATE TABLE usage_rates (category text, resource text, "
                 "unit text, rate_usd numeric, effective_from timestamptz, "
                 "PRIMARY KEY (category, resource, unit, effective_from))"
             )
+            await pool.execute("CREATE TABLE models (model_id text, params_json jsonb)")
             now = datetime.now(timezone.utc)
             await pool.execute(
                 "INSERT INTO usage_rates "
@@ -1117,6 +1118,7 @@ class TestUsageLedger:
                 "unit text, rate_usd numeric, effective_from timestamptz, "
                 "PRIMARY KEY (category, resource, unit, effective_from))"
             )
+            await pool.execute("CREATE TABLE models (model_id text, params_json jsonb)")
             now = datetime.now(timezone.utc)
             await pool.executemany(
                 "INSERT INTO usage_rates VALUES ('llm', $1, $2, $3, $4)",
