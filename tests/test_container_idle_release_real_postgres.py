@@ -162,6 +162,9 @@ class FakeSnapshots:
         self.write_probes += 1
         return self.write_answer
 
+    async def keep_archive_of_volume(self, _job_id, _pvc_uid, *, checksum_sha256):
+        return checksum_sha256 in self.checksums
+
     async def get_blob(self, _key, *, raise_unreachable, store_check):
         assert raise_unreachable and store_check
         if self.blob_error is not None:

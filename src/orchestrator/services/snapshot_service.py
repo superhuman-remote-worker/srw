@@ -14,6 +14,8 @@ Architecture:
     verified, then promoted — never overwritten in place)
   - ``history/container-<ts>/`` holds the container of a Job that went on in a
     VM. It is not pruned
+  - ``history/volume-<claim uid>/`` holds what was on a Job's volume that was
+    deleted. It is not pruned
 
 Selection logic:
   - S3_ENDPOINT configured → S3 features enabled
@@ -1009,8 +1011,8 @@ class SnapshotService:
         ``history_only``: only the ``history/`` generation is written. The
         canonical archive and the entity's record stay as they are.
         Without ``keep_generation`` only the canonical archive is written, for
-        a caller that reads it back before it gives up the files. The archive
-        that it replaces has its own generation. ``report`` is filled in.
+        a caller that reads it back and calls :meth:`keep_archive_of_volume`
+        before it gives up the files. ``report`` is filled in.
 
         Args:
             job_id: Job or thread UUID.
@@ -2837,6 +2839,52 @@ class SnapshotService:
 
         return True, "ok"
 
+    async def keep_archive_of_volume(
+        self, job_id: str, pvc_uid: str, *, checksum_sha256: str
+    ) -> bool:
+        """Copy the Job's own archive to ``history/volume-<pvc_uid>/``, inside
+        the store, for a caller that has read it back as ``checksum_sha256`` and
+        gives up the volume. The next end of the Job replaces its own archive,
+        and only this copy still has the files that were on that volume. Each
+        volume has one, and no number of later archives pushes it out. False:
+        it is not there. Never raises."""
+        if not self._available:
+            return False
+        prefix = f"jobs/{job_id}"
+        kept = f"{prefix}/history/volume-{pvc_uid}"
+        try:
+            manifest_bytes = await self.get_blob(
+                f"{prefix}/manifest.json", max_bytes=MAX_SNAPSHOT_MANIFEST_BYTES
+            )
+            manifest = json.loads(manifest_bytes or b"null")
+            if (
+                not isinstance(manifest, dict)
+                or manifest.get("checksum_sha256") != checksum_sha256
+            ):
+                return False
+            # As in upload_snapshot: the managed copy, for more than 5 GB.
+            await _joined_blocking_call(
+                self._s3.copy,
+                {"Bucket": self._bucket, "Key": f"{prefix}/env.tar.zst"},
+                self._bucket,
+                f"{kept}/env.tar.zst",
+            )
+            await _joined_blocking_call(
+                self._s3.put_object,
+                Bucket=self._bucket,
+                Key=f"{kept}/manifest.json",
+                Body=manifest_bytes,
+                ContentType="application/json",
+            )
+            stored = await _joined_blocking_call(
+                self._s3.head_object, Bucket=self._bucket, Key=f"{kept}/env.tar.zst"
+            )
+        except Exception as e:
+            logger.info("The archive %s could not be kept: %s", kept, e)
+            return False
+        size = manifest.get("size_compressed_bytes")
+        return not size or stored["ContentLength"] == size
+
     async def verified_history_checksum(
         self, owner_id: str, generation: str, *, entity_type: str = "jobs"
     ) -> str | None:
@@ -3656,9 +3704,9 @@ class SnapshotService:
 
         ``container-`` generations hold the container that a Job had before its
         VM, and nothing else does. They are counted on their own, so that the
-        newest one always stays. ``completion-`` generations all stay: later ones
-        do not replace them. They go with the others when the owner's period is
-        over.
+        newest one always stays. ``completion-`` and ``volume-`` generations all
+        stay: later ones do not replace them. They go with the others when the
+        owner's period is over.
         """
         history_prefix = f"{prefix}/history/"
         paginator = self._s3.get_paginator("list_objects_v2")
@@ -3669,7 +3717,7 @@ class SnapshotService:
             for obj in page.get("Contents", []):
                 rest = obj["Key"][len(history_prefix) :]
                 generation = rest.split("/", 1)[0]
-                if generation and not generation.startswith("completion-"):
+                if generation and not generation.startswith(("completion-", "volume-")):
                     generations[generation.startswith("container-")].add(generation)
 
         stale = [

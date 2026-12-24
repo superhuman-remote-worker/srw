@@ -83,6 +83,7 @@ _SAVE_LIMIT_SECONDS = 3600
 _TELL_AGAIN = timedelta(days=1)
 _A_CLAIM_IS_GONE_WITHIN = timedelta(hours=1)
 _NOT_READ_BACK = "the archive could not be read back"
+_NOT_KEPT = "the archive could not be copied inside the store"
 _SOMEBODY_WRITES = "an IDE connection or a child job could still write to it"
 _WENT_ON = "the job went on meanwhile"
 
@@ -371,8 +372,9 @@ async def prove_and_record_final_save(
     generation: str | None,
 ) -> str | None:
     """After a strict capture: read the archive back from the store as a whole,
-    and only then :func:`record_final_save`. None when that is done, otherwise
-    why not, and nothing is written.
+    keep a copy that no later end of the Job replaces, and only then
+    :func:`record_final_save`. None when that is done, otherwise why not, and
+    nothing is recorded.
 
     ``beside``: the archive is ``history/<generation>/``, not the Job's own.
     """
@@ -402,6 +404,10 @@ async def prove_and_record_final_save(
         )
         if proven is not True:
             return f"{_NOT_READ_BACK}: {why}"
+        if not await snapshots.keep_archive_of_volume(
+            job_id, pvc_uid, checksum_sha256=str(checksum)
+        ):
+            return _NOT_KEPT
     return await record_final_save(
         pool,
         job_id=job_id,
@@ -1056,8 +1062,9 @@ class JobFinalSaveService:
             strict_terminal=True,
             capture_authority=still_due,
             report=report,
-            # A second copy under history/ would be for nobody: it is read back
-            # before the volume goes, and what it replaces has its own there.
+            # The copy under history/ is made once the archive was read back
+            # (keep_archive_of_volume): one that is not good must not push out
+            # an older one that is.
             **({"history_only": True} if beside else {"keep_generation": False}),
         )
         if captured is not True:
@@ -1074,7 +1081,7 @@ class JobFinalSaveService:
         )
         if why is None:
             return None
-        if why.startswith(_NOT_READ_BACK):
+        if why.startswith((_NOT_READ_BACK, _NOT_KEPT)):
             return await self._store_failed(why)
         return _NotSaved(why)
 

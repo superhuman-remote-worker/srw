@@ -1369,10 +1369,13 @@ async def test_a_due_volume_is_saved_from_a_pod_and_then_deleted(db, monkeypatch
         "volume delete",
     ]
     prefix = f"jobs/{w.job_id}"
-    # One archive and its manifest: no second copy under history/.
+    # The archive, and the copy that no later end of the job replaces.
+    manifest = w.snapshots.stored[f"{prefix}/manifest.json"]
     assert w.snapshots.stored == {
         f"{prefix}/env.tar.zst": w.snapshots.files,
-        f"{prefix}/manifest.json": w.snapshots.stored[f"{prefix}/manifest.json"],
+        f"{prefix}/manifest.json": manifest,
+        f"{prefix}/history/volume-{w.claim}/env.tar.zst": w.snapshots.files,
+        f"{prefix}/history/volume-{w.claim}/manifest.json": manifest,
     }
     assert w.cluster.resources == {} and w.save_pods == {}
     after = await db.get_job(str(w.job_id))
@@ -2513,7 +2516,11 @@ async def test_a_claim_whose_archive_is_gone_is_saved_again(db, monkeypatch, bes
     works, api.side_effect = api.side_effect, ApiException(status=500)
     service = service_of(db, w)
     assert await service.save(str(w.job_id)) == "claim_left"
-    [archive] = [key for key in w.snapshots.stored if key.endswith("env.tar.zst")]
+    [archive] = [
+        key
+        for key in w.snapshots.stored
+        if key.endswith("env.tar.zst") and "/volume-" not in key
+    ]
     api.side_effect = works
     ask = w.snapshots._ask_for_object
     w.snapshots._ask_for_object = AsyncMock(side_effect=ConnectionError)
@@ -2606,6 +2613,73 @@ async def test_the_orphan_sweep_notes_a_volume_nobody_knows_about(
     else:
         assert await record_of(db, w) is None and kept == []
         assert "pvc" in w.cluster.resources
+
+
+async def ends_once_more(db, w, monkeypatch, tmp_path, files):
+    """The Job is resumed, gets a new and empty home, and is cancelled."""
+    await runs_on_a_new_pod(db, monkeypatch, tmp_path, w)
+    w.snapshots.files = files
+    await write_past_the_guards(
+        db,
+        "UPDATE jobs SET status='pending_review',assigned_agent_id=NULL WHERE id=$1",
+        w.job_id,
+    )
+    await cancel(db, w, await controls_of(db, w))
+    await sweep(w)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_end", ["asleep", "with_a_pod"])
+async def test_the_archive_that_freed_a_volume_outlives_later_ends(
+    db, monkeypatch, tmp_path, no_dispatcher_error, first_end
+):
+    """It is the only copy, and the next homes start without its files."""
+    monkeypatch.setenv("SNAPSHOT_KEEP_GENERATIONS", "1")
+    asleep = first_end == "asleep"
+    w = await (ended_asleep if asleep else job_on_a_volume)(db, monkeypatch)
+    w.snapshots = w.provisioner._snapshot_service = VolumeSnapshots(db)
+    if asleep:
+        assert await a_round(service_of(db, w)) == 1
+    else:
+        await cancel(db, w, await controls_of(db, w))
+        await sweep(w)
+    assert "pvc" not in w.cluster.resources
+    kept = f"jobs/{w.job_id}/history/volume-{w.claim}/env.tar.zst"
+    assert w.snapshots.stored[kept] == b"never pushed: notes.txt"
+
+    for files in (b"from Git", b"from Git again"):
+        await ends_once_more(db, w, monkeypatch, tmp_path, files)
+
+    assert w.snapshots.stored[f"jobs/{w.job_id}/env.tar.zst"] == b"from Git again"
+    assert w.snapshots.stored[kept] == b"never pushed: notes.txt"
+
+
+@pytest.mark.asyncio
+async def test_a_volume_stays_while_its_archive_has_no_copy(db, monkeypatch):
+    w = await ended_asleep(db, monkeypatch)
+    w.snapshots = VolumeSnapshots(db)
+    copy = w.snapshots._s3.copy
+
+    def refuses(source, bucket, key, **how):
+        if "/history/volume-" in key:
+            raise ClientError({"Error": {"Code": "SlowDown"}}, "CopyObject")
+        copy(source, bucket, key, **how)
+
+    w.snapshots._s3.copy = refuses
+    service = service_of(db, w)
+
+    assert await a_round(service) == 0
+
+    assert set(w.cluster.resources) == {"pvc"}
+    save = await record_of(db, w)
+    assert (save.state, save.last_error) == (
+        "due",
+        "the archive could not be copied inside the store",
+    )
+    w.snapshots._s3.copy = copy
+    await the_pause_is_over(db, w)
+    assert await a_round(service) == 1
+    assert w.cluster.resources == {}
 
 
 @pytest.mark.asyncio
