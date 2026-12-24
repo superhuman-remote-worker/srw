@@ -33,6 +33,7 @@ const DEFAULT_ROUTES = [
   '/jobs', '/jobs/new', '/jobs/review', '/inbox',
   '/projects', ...(PROJECT ? [`/projects/${PROJECT}`] : []),
   '/datasources', '/contacts', '/experts', '/experts/new', '/workspaces', '/workspaces/new', '/skills', '/skills/new',
+  '/voice-pipelines', '/voice-pipelines/new',
   '/automations', '/settings/general', '/settings/defaults',
   '/settings/notifications', '/settings/mcp', '/settings/api-keys', '/settings/ssh-keys',
   '/admin/models', '/admin/subscriptions', '/admin/users', '/admin/config', '/admin/grants',
