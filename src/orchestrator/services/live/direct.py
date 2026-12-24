@@ -26,6 +26,7 @@ refusal, so only the status and the code of one are passed on.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import re
@@ -140,13 +141,17 @@ class DirectTalk:
     async def create(self, handoff: Mapping[str, Any]) -> str:
         """Ask the engine for the talk: its id there, and :attr:`answer`."""
         try:
-            async with httpx.AsyncClient(timeout=CREATE_TIMEOUT_SECONDS) as client:
+            # For the whole answer: the client's own limit is one for each step.
+            async with (
+                asyncio.timeout(CREATE_TIMEOUT_SECONDS),
+                httpx.AsyncClient(timeout=CREATE_TIMEOUT_SECONDS) as client,
+            ):
                 response = await client.post(
                     self.engine["api_base"] + "/live/sessions",
                     json=create_request(handoff, self.offer),
                     headers={"Authorization": f"Bearer {self.engine['api_key']}"},
                 )
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, TimeoutError) as exc:
             raise LivePodError(
                 f"the voice's provider did not answer ({type(exc).__name__})"
             ) from None

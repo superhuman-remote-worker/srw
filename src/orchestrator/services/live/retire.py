@@ -29,14 +29,16 @@ from shared.runtime.live.contract import SessionStatus
 
 logger = logging.getLogger(__name__)
 
-#: How long a delete works on one running talk. A handoff that is still under
-#: way is decided within 14 s, and the talk is ended after it.
+#: How long a delete asks for the end of a talk whose voice does not answer the
+#: hang-up. It begins with the first try: a talk that still starts is waited for,
+#: and that ends by itself (``RINGING_SECONDS``).
 END_WAIT_SECONDS = 20.0
 #: How long the pod has to report the end after the engine hung up.
 REPORT_WAIT_SECONDS = 5.0
 POLL_SECONDS = 0.25
 #: A session nobody accepted in this time stopped ringing at its engine
-#: (15 s at the provider), whatever its row says.
+#: (15 s at the provider), whatever its row says. A page's own talk with GPT-Live is
+#: decided in 24 s: the engine's 10 (``direct``) and the pod's 14 (``pods``).
 RINGING_SECONDS = 30
 #: The longest a talk runs when its handoff does not say.
 DEFAULT_MAX_DURATION_SECONDS = 900
@@ -106,13 +108,15 @@ async def _close(
 
 async def _end(session: dict[str, Any], dependencies: LiveRetireDependencies) -> None:
     clock = asyncio.get_running_loop().time
-    deadline = clock() + END_WAIT_SECONDS
+    give_up_at: float | None = None
     report_by: float | None = None
     hung_up_at: datetime | None = None
     current: dict[str, Any] | None = session
     while current is not None and current["status"] in RUNNING:
         now = datetime.now(timezone.utc)
         if report_by is None and current["status"] == SessionStatus.ACTIVE:
+            if give_up_at is None:
+                give_up_at = clock() + END_WAIT_SECONDS
             try:
                 if await _hang_up(current, dependencies):
                     hung_up_at = datetime.now(timezone.utc)
@@ -125,7 +129,7 @@ async def _end(session: dict[str, Any], dependencies: LiveRetireDependencies) ->
             return await _close(current, dependencies, hung_up_at=None)
         if report_by is not None and clock() >= report_by:
             return await _close(current, dependencies, hung_up_at=hung_up_at)
-        if clock() >= deadline:
+        if report_by is None and give_up_at is not None and clock() >= give_up_at:
             raise HTTPException(
                 503,
                 detail={

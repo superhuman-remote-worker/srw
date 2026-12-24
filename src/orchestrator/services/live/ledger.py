@@ -14,6 +14,9 @@ engine such as a voice gateway profile, which the chart seeds), else by an
 engine's published list price (:data:`DEFAULT_RATES`); a model with neither
 stays unpriced. A configured rate always wins.
 
+A voice of three own models has no catalog row, so its row counts the seconds
+without a price; ``details.models`` names what spoke.
+
 Trying a voice out (``services/live/tryout.py``) has no session and no job. Its
 seconds are billed to whoever tests, at the same price, as source ``live-test``
 (:func:`record_test_usage`).
@@ -23,7 +26,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -35,9 +38,16 @@ logger = logging.getLogger(__name__)
 SOURCE = "live"
 TEST_SOURCE = "live-test"
 UNIT = "live-voice-second"
-#: List prices per voice second (OpenAI: gpt-live-1 is $0.05 per minute,
-#: billed per second).
-DEFAULT_RATES: dict[str, Decimal] = {"gpt-live-1": Decimal("0.05") / Decimal(60)}
+#: List prices per voice second. OpenAI bills these models per second, $0.05 for a
+#: minute of sound (2026-12-24):
+#: https://developers.openai.com/api/docs/pricing#live-session-duration
+#: The rate is the same on the phone and from a page (WebRTC). Two things on that
+#: list cannot happen in a talk SRW starts: standby ($0.02) needs a wake policy, and
+#: the video of gpt-live-1.2 (+$0.02) a page that shares it. One is not counted here:
+#: a talk from a page is billed for at least 15 s, also when it never began.
+DEFAULT_RATES: dict[str, Decimal] = dict.fromkeys(
+    ("gpt-live-1", "gpt-live-1.1", "gpt-live-1.2"), Decimal("0.05") / Decimal(60)
+)
 #: A ``live_voice`` catalog row's own price, in ``params`` (USD per minute).
 RATE_PARAM = "rate_usd_per_minute"
 
@@ -82,6 +92,11 @@ def usage_event(
     if seconds is None or float(seconds) <= 0:
         return None
     ended_at = session.get("ended_at") or datetime.now(timezone.utc)
+    details: dict[str, Any] = {"connector_id": str(session.get("connector_id") or "")}
+    spoke = (session.get("metadata") or {}).get("voice") or {}
+    if spoke.get("models"):
+        # Its name tells nobody what a voice of three own models was made of.
+        details["models"] = list(spoke["models"])
     return UsageEvent(
         category="llm",
         resource=str(session.get("model") or "live-voice"),
@@ -98,7 +113,7 @@ def usage_event(
         ),
         ref_kind="job" if session.get("job_id") else None,
         ref_id=str(session["job_id"]) if session.get("job_id") else None,
-        details={"connector_id": str(session.get("connector_id") or "")},
+        details=details,
     )
 
 
@@ -126,13 +141,15 @@ async def record_test_usage(
     test_id: str,
     model: str,
     mode: str,
+    models: Sequence[str] = (),
     user_id: str,
     seconds: float,
     requests: int,
     usage: Mapping[str, int],
 ) -> int:
     """What a voice's test used, billed to the person who tested. ``requests``
-    to the talking model and their tokens (``usage``) are noted beside it."""
+    to the talking model and their tokens (``usage``) are noted beside it, and
+    the ``models`` of a voice of its own as in a talk's row."""
     if ledger is None or not getattr(ledger, "is_available", False) or seconds <= 0:
         return 0
     return await _record(
@@ -147,7 +164,12 @@ async def record_test_usage(
             source_id=test_id,
             ts=datetime.now(timezone.utc),
             user_id=user_id,
-            details={"voice_test": mode, "requests": requests, **usage},
+            details={
+                "voice_test": mode,
+                "requests": requests,
+                **usage,
+                **({"models": list(models)} if models else {}),
+            },
         ),
     )
 

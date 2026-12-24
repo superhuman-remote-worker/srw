@@ -1082,7 +1082,9 @@ class ExpertCatalogService:
                 from orchestrator.services.live.voice_uses import uses_of_voice
 
                 detail["uses"] = await uses_of_voice(self.store, expert_id)
-            return detail
+            from orchestrator.services.live.own_voices import expert_voice_warnings
+
+            return {**detail, **await expert_voice_warnings(self.store, row)}
 
         if expert_id in {
             "default",

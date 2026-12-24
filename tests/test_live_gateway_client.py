@@ -130,6 +130,24 @@ class TestTryOut:
                 "servers 5W",
             ),
             (
+                404,
+                {"code": "no_pipeline", "message": "old"},
+                409,
+                "no_pipeline",
+                "cannot take a voice of its own",
+            ),
+            (
+                400,
+                {
+                    "code": "invalid_pipeline",
+                    "message": "a text that is not passed on",
+                    "param": "pipeline.tts.settings.speed",
+                },
+                409,
+                "invalid_pipeline",
+                "refuses engine.tts.settings.speed)",
+            ),
+            (
                 409,
                 {"code": "test_running", "message": "Another test 7Q is running."},
                 409,

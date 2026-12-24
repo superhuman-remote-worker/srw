@@ -196,6 +196,8 @@ _RULES: tuple[_Rule, ...] = (
     # A session's agent, with its runtime-actor credential (personal memory).
     _prefix("/api/session-runtime", _REFUSED),
     _prefix("/api/mail-runtime", _REFUSED),
+    # What a voice can be made of: names of models, as GET /api/models.
+    _exact("/api/live/voice-models", _CATALOG, "GET"),
     # A live connector's public webhook: the provider signs it; no token.
     _prefix("/api/live", _REFUSED),
     # -- Reads that write -----------------------------------------------------

@@ -47,12 +47,14 @@ from orchestrator.services.expert_catalog_contracts import (
     DefaultModels,
     PrefetchRosterRefs,
 )
+from orchestrator.services.live.own_voices import expert_voice_warnings
 from orchestrator.services.live.voices import (
     is_voice_expert,
+    known_as,
     refuse_missing_voice_models,
     refuse_unusable_voice,
     refuse_voice_as_expert,
-    voice_engines,
+    voice_blocks,
 )
 from shared.hidden_credentials import hide_transport_credentials
 from shared.runtime.live.live_block import is_live
@@ -185,7 +187,7 @@ async def _refuse_unusable_voice(
     layers = source.get("harness_config_layers") or []
     refuse_unusable_voice(config, prompts, layers=layers)
     await refuse_missing_voice_models(
-        store, voice_engines(config, name=name, layers=layers)
+        store, voice_blocks(config, name=name, layers=layers)
     )
 
 
@@ -338,13 +340,17 @@ class ExpertAuthoringService:
             body.config = self.catalog.validate_expert_fragment(body.config)
             _refuse_contradicting_extends(body.config, {}, expert_type=body.expert_type)
             await _refuse_unusable_voice(
-                self.store, body.config, body.prompts, name=body.name, source={}
+                self.store,
+                body.config,
+                body.prompts,
+                name=body.display_name or body.name,
+                source={},
             )
             await self.catalog.require_visible_roster_refs(body.config, user=user)
             await self.catalog.require_visible_skill_refs(body.config, user=user)
         await write_policy.enforce_save(body.config or {}, user=user)
         try:
-            return await self.store.create_expert(
+            created = await self.store.create_expert(
                 name=body.name,
                 display_name=body.display_name,
                 expert_type=body.expert_type,
@@ -365,6 +371,7 @@ class ExpertAuthoringService:
                     detail=f"You already have an expert named '{body.name}'",
                 ) from e
             raise
+        return {**created, **await expert_voice_warnings(self.store, created)}
 
     async def update_expert(
         self,
@@ -408,7 +415,7 @@ class ExpertAuthoringService:
                 self.store,
                 body.config,
                 body.prompts if body.prompts is not None else existing.get("prompts"),
-                name=existing["name"],
+                name=body.display_name or known_as(existing),
                 source=existing,
             )
             await self._refuse_change_of_kind(existing, body.config)
@@ -434,7 +441,9 @@ class ExpertAuthoringService:
                 expert_type=existing["expert_type"],
                 actor_user_id=str(user["id"]),
             )
-        return updated
+        if not updated:
+            return updated
+        return {**updated, **await expert_voice_warnings(self.store, updated)}
 
     async def _refuse_change_of_kind(
         self, existing: dict[str, Any], config: dict[str, Any]
@@ -536,7 +545,7 @@ class ExpertAuthoringService:
             self.store,
             src["config"],
             src.get("prompts"),
-            name=src["name"],
+            name=known_as(src),
             source=src,
         )
         # The copier must see the skills the copy names (expert_skills.md D3).
@@ -608,7 +617,11 @@ class ExpertAuthoringService:
             body.config = self.catalog.validate_expert_fragment(body.config)
             _refuse_contradicting_extends(body.config, {}, expert_type=body.expert_type)
             await _refuse_unusable_voice(
-                self.store, body.config, body.prompts, name=body.name, source={}
+                self.store,
+                body.config,
+                body.prompts,
+                name=body.display_name or body.name,
+                source={},
             )
             await self.catalog.require_visible_roster_refs(body.config, user=user)
             await self.catalog.require_visible_skill_refs(body.config, user=user)

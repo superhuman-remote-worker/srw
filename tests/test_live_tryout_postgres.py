@@ -10,8 +10,10 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import logging
 import socket
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import asyncpg
@@ -25,10 +27,16 @@ from aiohttp.test_utils import TestServer
 
 from orchestrator.database.migrate import run_migrations
 from orchestrator.services.live import tryout
-from orchestrator.services.live.gateway import VoiceGatewayClient
+from orchestrator.services.live.gateway import GatewayRefused, VoiceGatewayClient
 from orchestrator.services.usage_ledger import UsageLedger, UsageRates
 from shared.live_voice.tryout import check_test
 from tests._fake_asterisk import until
+from tests.test_live_own_voices_postgres import (  # noqa: F401 (fixtures)
+    KEYS,
+    house,
+    models,
+)
+from tests.test_live_own_voices_postgres import engine as own_engine
 from tests.test_live_records_postgres import AUDIT
 from tests.test_live_voices_postgres import (  # noqa: F401 (fixtures)
     CALM,
@@ -51,6 +59,7 @@ from tests.test_live_start_postgres import VOICE
 from tests.test_voice_gateway_tryouts import TestedVoice, hangs
 from voice_gateway.audio_socket import SocketSettings, SocketSource
 from voice_gateway.config import Config
+from voice_gateway.engines import cascade
 from voice_gateway.judge import Reply, judge, says
 from voice_gateway.server import Gateway
 
@@ -78,7 +87,14 @@ async def gateway():
     for voice in voices.values():
         voice.rule = spoken
     real = Gateway(
-        Config("127.0.0.1", 0, (KEY.encode(),), "http://srw.test", {}, {}),
+        Config(
+            "127.0.0.1",
+            0,
+            (KEY.encode(),),
+            "http://srw.test",
+            {},
+            dict.fromkeys(voices, {}),
+        ),
         sources=[pages],
         engines=voices,
     )
@@ -290,6 +306,107 @@ class TestTheQuickCheck:
         assert (status, code) == (422, "voice_refused")
 
 
+@pytest.fixture
+def made_here(lab, house, monkeypatch):  # noqa: F811
+    """The voices the gateway made of the messages it got, checked as for a talk."""
+    made = []
+    pushed_voice = cascade.pushed_voice
+
+    def pushed(push, defaults):
+        voice = TestedVoice(None, ("http://gpu.example/v1", 1))
+        voice.rule = spoken
+        voice.settings = pushed_voice(push, defaults).settings
+        made.append(voice)
+        return voice
+
+    monkeypatch.setattr(cascade, "available", lambda: True)
+    monkeypatch.setattr(cascade, "pushed_voice", pushed)
+    lab.gateway.real.own_voices = True
+    return made
+
+
+def own_draft(test: dict | None = OWN, **stages) -> dict:
+    live = {"engine": own_engine(**stages), "prompt": CALM}
+    return live if test is None else {**live, "test": copy.deepcopy(test)}
+
+
+class TestAVoiceOfThreeOwnModels:
+    @pytest.mark.asyncio
+    async def test_it_goes_to_the_gateway_as_for_a_talk(self, lab, made_here):
+        """With the settings of the form and the keys of the catalog."""
+        first, run, last = await lab.tried(own_draft(test=OWN))
+        assert (first["model"], last["reason"]) == ("own:Alma", "done")
+        assert (run["got"], run["right"]) == ("handed_over", True)
+        [voice] = made_here
+        settings = voice.settings
+        assert settings.llm.extra_body["top_p"] == 0.83
+        assert settings.tts.voice == "alma-7"
+        keys = {s: getattr(settings, s).api_key for s in ("stt", "llm", "tts")}
+        assert keys == KEYS
+        [made] = voice.made
+        assert CALM in made.texts[0] and FACTS in made.texts[0]
+
+    @pytest.mark.asyncio
+    async def test_its_keys_stay_there(self, lab, made_here, caplog):
+        caplog.set_level(logging.DEBUG)
+        answers = [await lab.ask(own_draft()), await lab.ask(own_draft(), mode="quick")]
+        answers.append(await lab.ask(own_draft(llm={"top_p": 7})))
+        assert [a.status_code for a in answers] == [200, 200, 422]
+        assert len(made_here) == 2
+        used = await lab.used()
+        told = [caplog.text, json.dumps(used, default=str), *(a.text for a in answers)]
+        assert not [key for key in KEYS.values() for text in told if key in text]
+        # Its name is no row of the catalog: what spoke, and no price.
+        assert [row["details"]["models"] for row in used] == [
+            ["hears", "gemma-4-12b-it", "eleven_v4_turbo"]
+        ] * 2
+        assert {(row["resource"], row["cost_usd"]) for row in used} == {
+            ("own:Alma", None)
+        }
+
+    @pytest.mark.asyncio
+    async def test_the_quick_check_takes_it_too(self, lab, made_here):
+        first, *steps, last = await lab.tried(own_draft(test=None), mode="quick")
+        assert (first["model"], first["mode"]) == ("own:Alma", "quick")
+        assert len(steps) == 2 and last["reason"] == "done"
+        [voice] = made_here
+        assert voice.made[0].texts[1] == "alma-7"
+
+    @pytest.mark.asyncio
+    async def test_with_an_automation_of_the_tester(self, lab, made_here):
+        made = await lab.automation(voice=_inline(_voice(QUICK)), voice_prompt=KNOWS)
+        test = {**OWN, "knows": {"automation": made.json()["id"]}}
+        await lab.tried(own_draft(test=test))
+        [voice] = made_here
+        assert KNOWS in voice.made[0].texts[0] and CALM in voice.made[0].texts[0]
+
+    @pytest.mark.asyncio
+    async def test_what_is_wrong_with_it_is_said_at_its_field(self, lab, made_here):
+        at = "live.engine.llm.model"
+        found = await lab.refused(own_draft(llm={"model": "nobody-5R"}))
+        assert found[:3] == (422, "voice_refused", at)
+        assert "'nobody-5R' does not exist" in found[3]
+        row = await lab.db.find_model_by_model_id("gemma-4-12b-it")
+        await lab.db.update_model(str(row["id"]), access="restricted")
+        found = await lab.refused(own_draft())
+        assert found[:3] == (422, "voice_refused", at)
+        assert "is not available to you" in found[3]
+
+    @pytest.mark.asyncio
+    async def test_a_gateway_that_takes_none_or_is_away(
+        self, lab, made_here, monkeypatch
+    ):
+        lab.gateway.real.own_voices = False
+        found = await lab.refused(own_draft())
+        assert found[:3] == (409, "no_pipeline", "live.engine")
+        assert "Update the gateway" in found[3]
+        away = GatewayRefused(503, "gateway_unreachable", "The gateway is away 3K")
+        monkeypatch.setattr(VoiceGatewayClient, "about", AsyncMock(side_effect=away))
+        found = await lab.refused(own_draft())
+        assert found[:3] == (503, "gateway_unreachable", "live.engine")
+        assert "away 3K" in found[3]
+
+
 class TestAnAutomationOfTheTester:
     @pytest.mark.asyncio
     async def test_the_voice_knows_what_its_job_would(self, lab):
@@ -321,8 +438,8 @@ class TestWhoMayTry:
     async def test_a_model_the_tester_may_not_use(self, lab):
         model = await lab.db.find_model_by_model_id(SECOND)
         await lab.db.update_model(str(model["id"]), access="restricted")
-        status, code, _field, message = await lab.refused(draft())
-        assert (status, code) == (422, "voice_refused")
+        status, code, field, message = await lab.refused(draft())
+        assert (status, code, field) == (422, "voice_refused", "live.engine.model")
         assert f"{SECOND!r} is not available to you" in message
         await _catalog(lab.desk, SECOND, enabled=False)
         assert "switched off" in (await lab.refused(draft()))[3]

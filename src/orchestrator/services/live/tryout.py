@@ -5,8 +5,9 @@ What is tested is the voice as it stands in the form (``live``: ``engine``,
 for the rights of the person who tests, builds the texts with the functions of a
 real talk (``instructions.build_live_voice``, ``admission.handoff_body``) and
 gives them to the voice gateway with the sentences a caller might say
-(``gateway.open_test``). The gateway asks, answers for the job and judges by
-rules; its lines go to the page as they come.
+(``gateway.open_test``). A voice of three own models goes with them, keys and
+all, as it does to a talk (``own_voices.py``). The gateway asks, answers for the
+job and judges by rules; its lines go to the page as they come.
 
 The quick check (``mode: quick``) is the same with sentences of the gateway's
 own: does each server of the voice answer, and how fast. It knows the example,
@@ -27,7 +28,7 @@ import functools
 import logging
 import time
 from collections.abc import AsyncIterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -51,6 +52,7 @@ from orchestrator.services.live.instructions import (
     with_default_voice,
 )
 from orchestrator.services.live.ledger import record_test_usage
+from orchestrator.services.live.own_voices import a_gateway_for_own_voices
 from orchestrator.services.live.saved_voice import VOICE, voice_of
 from orchestrator.services.live.stream import HEARTBEAT_SECONDS, frame
 from orchestrator.services.live.voices import (
@@ -59,11 +61,13 @@ from orchestrator.services.live.voices import (
     check_engine,
     refuse_unusable_voice,
 )
+from shared.live_voice import Refused, build_push
 from shared.live_voice.tryout import QUICK, RUNS, SITUATIONS
 from shared.runtime.live.live_block import (
     LIVE_DRIVER,
     VOICE_TEST_KEY,
     Voice,
+    engine_models,
     set_voice,
     without_test,
 )
@@ -71,6 +75,7 @@ from shared.runtime.live.live_block import (
 logger = logging.getLogger(__name__)
 
 THIS_VOICE = "This voice"
+ENGINE = "live.engine"
 KNOWS_FIELD = f"live.{VOICE_TEST_KEY}.knows"
 EXAMPLES = Path(__file__).parent / "examples"
 #: The parts of a ``live`` block that say who the assistant is.
@@ -135,13 +140,21 @@ class Prepared:
     #: Where its gateway stands, with the key.
     engine: dict[str, Any] = field(repr=False)
     #: ``session`` and ``script`` of the gateway's message. A voice of three
-    #: models of its own brings its ``pipeline`` here, the push of a talk.
-    voice: dict[str, Any]
+    #: models of its own has its ``pipeline`` here, the message a talk gives it
+    #: with. That holds keys: it is sent, and forgotten.
+    voice: dict[str, Any] = field(repr=False)
     situations: list[dict[str, Any]]
+    #: The three models of a voice of its own, whose ``model`` is only a name.
+    models: tuple[str, ...] = ()
 
 
 async def prepare(
-    db: Any, live: Any, *, user_id: str, mode: str = SITUATIONS
+    db: Any,
+    gateway: VoiceGatewayClient,
+    live: Any,
+    *,
+    user_id: str,
+    mode: str = SITUATIONS,
 ) -> Prepared:
     """Check the draft and build what a talk with it would be told. Refuses
     (:class:`HTTPException`) what cannot be tried, with the field it is about."""
@@ -151,10 +164,10 @@ async def prepare(
         live = without_test(live)
     draft = refuse_unusable_voice({"driver": LIVE_DRIVER, "live": live})
     assert draft is not None  # it has a driver
-    model = str(draft.engine.get("model"))
+    model = str(draft.engine.get("model") or "")
     grants = await resolve_model_grants(db, user_id=user_id, project_ids=[])
     try:
-        default_voice = await check_engine(
+        usable = await check_engine(
             db,
             draft.engine,
             label=THIS_VOICE,
@@ -164,6 +177,9 @@ async def prepare(
         )
         if is_gpt_live(model):
             raise _refusal(409, *_ONLY_A_TALK[mode], "live.engine.model")
+        own, default_voice = usable.own, usable.default_voice
+        if own is not None:
+            draft = replace(draft, engine=own.engine)
         test, knows, automation = _what_it_knows(live.get(VOICE_TEST_KEY) or {}, draft)
         named = NamedVoice(voice=draft, label=THIS_VOICE, default_voice=default_voice)
         if automation is not None:
@@ -175,15 +191,36 @@ async def prepare(
             )
             if voice.cut:
                 raise too_long(voice, None)
+        message = _message(voice, model, test)
+        if own is not None:
+            engine = await a_gateway_for_own_voices(
+                db, gateway, label=THIS_VOICE, grants=grants
+            )
+            model = message["session"]["model"]
+            message["pipeline"] = build_push(
+                model, own.engine, own.servers, own.request_fields
+            )
+        else:
+            engine = await _gateway_of(db, model)
     except LiveVoiceError as exc:
         raise _refusal(422, "voice_refused", str(exc), KNOWS_FIELD) from None
+    except Refused as exc:
+        at = exc.at.removeprefix("engine.")
+        raise _refusal(
+            422, "voice_refused", f"{THIS_VOICE}: {exc}", f"{ENGINE}.{at}"
+        ) from None
     except VoiceRefused as exc:
+        if exc.code:
+            raise _refusal(exc.status or 409, exc.code, str(exc), ENGINE) from None
+        if exc.at:
+            raise _refusal(422, "voice_refused", str(exc), f"live.{exc.at}") from None
         raise exc.answer() from None
     return Prepared(
         model=model,
-        engine=await _gateway_of(db, model),
-        voice=_message(voice, model, test),
+        engine=engine,
+        voice=message,
         situations=test["situations"],
+        models=tuple(engine_models({"engine": own.engine})) if own else (),
     )
 
 
@@ -245,7 +282,7 @@ async def _automations_voice(
             db,
             automation,
             # Its line is no part of a test: the draft fits the one it brings.
-            {"config": {"model": named.voice.engine["model"]}},
+            {"config": {"model": named.voice.engine.get("model") or ""}},
             shape={**(automation.get("job_shape") or {}), VOICE: named},
         )
         assert voice is not None  # a named voice is refused, never left out
@@ -305,13 +342,15 @@ class VoiceTest:
         test: OpenedTest,
         dependencies: VoiceTestDependencies,
         *,
-        model: str,
+        voice: Prepared,
         mode: str,
         user_id: str,
     ):
         self._test = test
         self._dependencies = dependencies
-        self._model, self._mode, self._user_id = model, mode, user_id
+        # Without its message, which may hold keys.
+        self._model, self._models = voice.model, voice.models
+        self._mode, self._user_id = mode, user_id
         self._started = time.monotonic()
         self._requests = 0
         self._usage: dict[str, int] = {}
@@ -366,6 +405,7 @@ class VoiceTest:
                 test_id=str(uuid4()),
                 model=self._model,
                 mode=self._mode,
+                models=self._models,
                 user_id=self._user_id,
                 seconds=seconds,
                 requests=self._requests,
@@ -382,7 +422,9 @@ async def start_test(
     mode: str = SITUATIONS,
 ) -> VoiceTest:
     """Start a test of the voice in the form, or refuse it."""
-    prepared = await prepare(dependencies.db, live, user_id=user_id, mode=mode)
+    prepared = await prepare(
+        dependencies.db, dependencies.gateway, live, user_id=user_id, mode=mode
+    )
     message = {**prepared.voice, "situations": prepared.situations, "runs": runs}
     if mode == QUICK:
         message = {
@@ -393,9 +435,7 @@ async def start_test(
         test = await dependencies.gateway.open_test(prepared.engine, message)
     except GatewayRefused as refusal:
         raise _refusal(refusal.status, refusal.code, str(refusal)) from None
-    return VoiceTest(
-        test, dependencies, model=prepared.model, mode=mode, user_id=user_id
-    )
+    return VoiceTest(test, dependencies, voice=prepared, mode=mode, user_id=user_id)
 
 
 __all__ = [
