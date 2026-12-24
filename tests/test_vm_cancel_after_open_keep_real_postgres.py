@@ -18,7 +18,11 @@ from fastapi import HTTPException
 from orchestrator.services import job_vm_final_save
 from orchestrator.services import vm_provisioner as vm_provisioner_module
 from orchestrator.services.job_vm_final_save import claim_digest
+from orchestrator.services.vm_job_cancel_retention import acquire_cancel_retention
 from orchestrator.services.vm_provisioner import STOP_WITHOUT_GUEST_SETTLE_S
+from orchestrator.services.vm_workspace_recovery_store import (
+    VMWorkspaceRecoveryStore,
+)
 from tests.test_job_end_saves_first_real_postgres import (
     RELEASE,
     Killed,
@@ -267,3 +271,26 @@ async def test_a_delete_goes_on_while_the_kept_disk_is_still_being_deleted(
 
     assert await _deleted(db, controller, owner)
     assert not controller.disk_present and await _is_gone(db, owner)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sent", [False, True])
+async def test_an_open_purge_goes_on_only_when_it_was_sent(db, monkeypatch, sent):
+    """The Cancel keeps the disk for a while. A purge that did nothing yet does not
+    take that away; the keep above goes on from wherever it is."""
+    owner, controller = await _failed_unsaved_job(db)
+    controller.snapshot_service.works = True
+    await _set_vm(db, owner, snapshot_attempts=0)
+    await _dies(db, monkeypatch, owner, controller, "retiring" if sent else "admitted")
+    assert await _open_admissions(db, owner) == [(RELEASE, None)]
+    assert (await db.cancel_stateless_job(str(owner)))[0]
+    identity = await controller.capture_vm_teardown_identity(
+        str(owner), entity_type="job"
+    )
+
+    permit = await acquire_cancel_retention(
+        VMWorkspaceRecoveryStore(db), job_id=str(owner), identity=identity
+    )
+
+    # None: not the retention's business, so the open admission goes on.
+    assert (permit is None) is sent

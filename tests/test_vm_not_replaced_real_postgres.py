@@ -7,6 +7,7 @@ provisioner. Only the VM controller and SSH are faked.
 
 from __future__ import annotations
 
+import json
 import logging
 from unittest.mock import AsyncMock
 
@@ -15,10 +16,15 @@ from fastapi import HTTPException
 
 from orchestrator import main
 from orchestrator.schemas.job_runtime import JobCompleteRequest
-from orchestrator.services import job_dispatcher
+from orchestrator.services import job_dispatcher, legacy_job_completion
 from orchestrator.services import vm_provisioner as vm_provisioner_module
 from orchestrator.services.completion_finalizer import CompletionFinalizer
-from shared.operator_pause_hold import operator_pause_lift_token
+from shared.operator_pause_hold import (
+    OPERATOR_PAUSE_HOLD_CONTEXT_KEY,
+    operator_pause_lift_token,
+)
+from shared.worker_queue import claim_worker_batch
+from shared.workspace_disk import WorkspaceDiskFullReport
 from tests import b08_completion_helpers as b08_helpers
 from tests.test_job_completion_endpoint_wrapper import (
     _patch_normal_route_dependencies,
@@ -50,10 +56,23 @@ from tests.test_vm_lifecycle_cleanup_real_postgres import (
 )
 
 LOST = {"type": "workspace_unavailable", "message": "sshd gone"}
+FULL = LOST | WorkspaceDiskFullReport(usage=None).error_fields()
 LEASE = 7
 
 LANES = pytest.mark.parametrize("lane", ["pinned", "pinned_command", "stateless"])
 UNSAFE = pytest.mark.parametrize("disk", ["goes", "unread", "silent", "raises"])
+
+
+@pytest.fixture(autouse=True)
+def _no_pause(monkeypatch):
+    waits = getattr(legacy_job_completion, "VM_DISK_ANSWER_PAUSES_S", ())
+    assert sum(waits) < 15
+    monkeypatch.setattr(
+        legacy_job_completion,
+        "VM_DISK_ANSWER_PAUSES_S",
+        (0,) * len(waits),
+        raising=False,
+    )
 
 
 async def _running_job(db, monkeypatch, lane):
@@ -106,12 +125,12 @@ def _disk(monkeypatch, controller, disk):
         )
 
 
-async def _report(db, owner, lane):
+async def _report(db, owner, lane, error=LOST):
     """The agent says that it cannot reach the VM."""
     body = JobCompleteRequest(
         should_stop=True,
         goal_achieved=False,
-        error=LOST,
+        error=error,
         lease_token=LEASE if lane == "stateless" else None,
     )
     if lane != "pinned_command":
@@ -129,6 +148,12 @@ async def _report(db, owner, lane):
         str(command), callback=workflow
     )
     return result.outcome if result.state == "done" else {"new_status": result.state}
+
+
+def _held_by(job):
+    context = job["context"]
+    context = json.loads(context) if isinstance(context, str) else context
+    return context[OPERATOR_PAUSE_HOLD_CONTEXT_KEY]["source"]
 
 
 async def _offered(db):
@@ -163,10 +188,14 @@ async def test_a_vm_whose_disk_may_go_with_it_is_not_replaced(
     owner, controller = await _running_job(db, monkeypatch, lane)
     before = await _vm(db, owner)
     _disk(monkeypatch, controller, disk)
+    ask = AsyncMock(side_effect=controller.vm_takes_its_disk)
+    controller.vm_takes_its_disk = ask
 
     with caplog.at_level(logging.WARNING):
         result = await _report(db, owner, lane)
 
+    # A controller that restarts does not answer for a moment.
+    assert ask.await_count == (1 if disk == "goes" else 3)
     assert controller.deletes == []
     assert controller.vm_present and controller.disk_present
     assert await _admissions(db, owner) == []
@@ -177,9 +206,80 @@ async def test_a_vm_whose_disk_may_go_with_it_is_not_replaced(
     # Only a person starts it again. The dispatcher would only find the same VM.
     assert str(owner) not in await _offered(db)
     job_dispatcher.trigger_dispatch.assert_not_called()
+    assert _held_by(job) == "workspace_recovery_unavailable"
+    # The page of the Job says why it waits, and what a person can do.
+    reason = job["error_message"]
+    assert "stopped answering" in reason and "Resume" in reason and "elet" in reason
+    assert ("can't tell" in reason) == (disk != "goes")
     [warning] = _warnings(caplog, str(owner))
-    assert "Resume" in warning and "elete" in warning
-    assert ("nobody says whether its disk" in warning) == (disk != "goes")
+    assert reason in warning
+
+
+@pytest.mark.asyncio
+@LANES
+async def test_an_answer_that_comes_late_counts(db, monkeypatch, lane):
+    owner, controller = await _running_job(db, monkeypatch, lane)
+    controller.vm_takes_its_disk = AsyncMock(side_effect=[None, OSError(), False])
+
+    await _report(db, owner, lane)
+
+    assert controller.deletes == [{"purge_disk": False}] and controller.disk_present
+    assert (await db.get_job(str(owner)))["error_message"] is None
+
+
+@pytest.mark.asyncio
+@LANES
+@pytest.mark.parametrize("disk", ["stays", "goes"])
+async def test_a_full_disk_says_so_and_gets_no_new_vm(
+    db, monkeypatch, caplog, lane, disk
+):
+    """The VM answers. Another one would get the same disk."""
+    owner, controller = await _running_job(db, monkeypatch, lane)
+    before = await _vm(db, owner)
+    _disk(monkeypatch, controller, disk)
+
+    with caplog.at_level(logging.WARNING):
+        result = await _report(db, owner, lane, FULL)
+
+    assert controller.deletes == [] and controller.vm_present
+    assert await _admissions(db, owner) == []
+    assert await _vm(db, owner) == before
+    assert result["new_status"] == "paused"
+    assert str(owner) not in await _offered(db)
+    job = await db.get_job(str(owner))
+    assert job["status"] == "paused"
+    assert _held_by(job) == "workspace_disk_full"
+    reason = job["error_message"]
+    assert "is full" in reason and "stopped answering" not in reason
+    assert "Resume alone does not help" in reason
+    [warning] = _warnings(caplog, str(owner))
+    assert reason in warning
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lane", ["pinned", "stateless"])
+@pytest.mark.parametrize("error", [LOST, FULL], ids=["silent", "full"])
+async def test_the_reason_goes_when_the_job_runs_again(db, monkeypatch, error, lane):
+    owner, controller = await _running_job(db, monkeypatch, lane)
+    controller.owns_disk = True
+    agent = (await db.get_job(str(owner)))["assigned_agent_id"]
+    await _report(db, owner, lane, error)
+    assert (await db.get_job(str(owner)))["error_message"]
+
+    assert await _resume(db, owner)
+    if lane == "stateless":
+        await _unchecked(
+            db,
+            "UPDATE run_queue SET state='queued',leased_by=NULL,leased_until=NULL "
+            "WHERE unit_id=$1",
+            owner,
+        )
+        assert await claim_worker_batch(db, pod_name="worker")
+    else:
+        assert await db.claim_job_for_agent(str(owner), str(agent))
+
+    job = await db.get_job(str(owner))
+    assert (job["status"], job["error_message"]) == ("processing", None)
 
 
 @pytest.mark.asyncio

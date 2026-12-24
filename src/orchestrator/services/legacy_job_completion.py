@@ -34,7 +34,12 @@ from orchestrator.services.vm_workspace_recovery_store import (
     completed_cleanup_outcome,
     complete_vm_cleanup_permit,
 )
-from shared.workspace_disk import WorkspaceTermination, WorkspaceVolumeGrowth
+from shared.workspace_disk import (
+    WORKSPACE_DISK_FULL_REASON,
+    WorkspaceDiskFullReport,
+    WorkspaceTermination,
+    WorkspaceVolumeGrowth,
+)
 
 
 CompletionCallback = Callable[..., Any]
@@ -44,6 +49,27 @@ _LEASE_REVOKING_STATUSES = {
     "failed": "job_failed",
     "cancelled": "job_cancelled",
 }
+
+
+#: What the page of a Job says that waits because of its VM.
+_DELETE_GIVES_UP = "Deleting the job gives the files up."
+VM_KEEPS_THE_FILES = (
+    "The VM of this job stopped answering. Its files are only on that VM, so SRW "
+    f"keeps it. Resume tries the same VM again. {_DELETE_GIVES_UP}"
+)
+VM_MAY_KEEP_THE_FILES = (
+    "The VM of this job stopped answering. SRW can't tell whether its files would "
+    "survive a new VM, so it keeps this one. Resume tries the same VM again. "
+    f"{_DELETE_GIVES_UP}"
+)
+VM_DISK_FULL = (
+    "The disk of this job's VM is full. Open the job's IDE and free space, then "
+    f"resume the job. Resume alone does not help. {_DELETE_GIVES_UP}"
+)
+#: The waits before each question whether the disk of a silent VM goes with it. A
+#: controller that restarts does not answer for a moment. An agent waits 60 s for
+#: the answer to its report, and each question can take 10 s.
+VM_DISK_ANSWER_PAUSES_S = (0, 2, 5)
 
 
 def _string_or_none(value: Any) -> str | None:
@@ -1033,9 +1059,10 @@ async def complete_job_legacy(
 
             # --- VM recovery (legacy path) ------------------------------------
             # VM finalization is explicitly outside this Gate-3 milestone. Keep
-            # the historical duplicate guard and best-effort retirement. Publish
-            # its pause before external I/O so an already-cancelled job cannot
-            # enter recovery. This branch remains unjournaled.
+            # the historical duplicate guard and best-effort retirement. The
+            # question about the disk only reads, so it comes before the pause.
+            # The pause comes before anything is stopped, so an already-cancelled
+            # job cannot enter recovery. This branch remains unjournaled.
             vm_ctx = _get_vm_context(job)
             if vm_ctx and vm_ctx.get("recovering"):
                 logger.info(
@@ -1049,31 +1076,29 @@ async def complete_job_legacy(
                 }
 
             async def _hold_with_its_vm(
-                takes_disk: bool | None, failure: Exception | None
+                source: str, reason: str, failure: Exception | None = None
             ) -> dict[str, Any]:
                 """Pause the Job until a person resumes it, and delete nothing.
 
                 One write: paused without the hold it is started again at once,
-                on the VM that does not answer.
+                on the same VM.
                 """
                 if not await postgres_db.pause_job(
                     job_id,
                     operator_hold=True,
-                    hold_source="workspace_recovery_unavailable",
+                    hold_source=source,
+                    reason=reason,
                     completion_commands_enabled=COMPLETION_COMMANDS_ENABLED,
                 ):
                     await _raise_completion_control_race()
                 logger.warning(
-                    "Job %s is paused and its VM stays: the VM does not answer, and "
-                    + (
-                        "its disk would go with it. Resume tries it again; Delete "
-                        "gives the files up"
-                        if takes_disk
-                        else "nobody says whether its disk would go with it. Resume "
-                        "tries it again; Delete gives the files up. If this lasts, "
-                        "the VM controller may be older than this orchestrator"
-                    ),
+                    "Job %s is paused and its VM stays: %s%s",
                     job_id,
+                    reason,
+                    " If this lasts, the VM controller may be older than this "
+                    "orchestrator."
+                    if reason == VM_MAY_KEEP_THE_FILES
+                    else "",
                     exc_info=failure,
                 )
                 return {
@@ -1084,22 +1109,37 @@ async def complete_job_legacy(
                 }
 
             async def _recover_vm_workspace() -> dict[str, Any]:
+                if vm_ctx and WorkspaceDiskFullReport.from_error(error) is not None:
+                    # This VM answers, and another one would get the same disk.
+                    return await _hold_with_its_vm(
+                        WORKSPACE_DISK_FULL_REASON, VM_DISK_FULL
+                    )
                 if vm_ctx:
                     # Asked before the first write. Nothing has saved this VM, so
                     # it is replaced only when its disk stays for the next one.
-                    takes_disk, failure = None, None
-                    try:
-                        identity = await vm_provisioner.capture_vm_teardown_identity(
-                            job_id,
-                            entity_type="job",
-                        )
-                        takes_disk = await vm_provisioner.vm_takes_its_disk(
-                            job_id, identity
-                        )
-                    except Exception as exc:
-                        failure = exc
+                    for pause in VM_DISK_ANSWER_PAUSES_S:
+                        takes_disk, failure = None, None
+                        await asyncio.sleep(pause)
+                        try:
+                            identity = (
+                                await vm_provisioner.capture_vm_teardown_identity(
+                                    job_id,
+                                    entity_type="job",
+                                )
+                            )
+                            takes_disk = await vm_provisioner.vm_takes_its_disk(
+                                job_id, identity
+                            )
+                        except Exception as exc:
+                            failure = exc
+                        if takes_disk is not None:
+                            break
                     if takes_disk is not False:
-                        return await _hold_with_its_vm(takes_disk, failure)
+                        return await _hold_with_its_vm(
+                            "workspace_recovery_unavailable",
+                            VM_KEEPS_THE_FILES if takes_disk else VM_MAY_KEEP_THE_FILES,
+                            failure,
+                        )
                 logger.warning(
                     f"Job {job_id}: workspace unavailable — attempting VM recovery"
                 )

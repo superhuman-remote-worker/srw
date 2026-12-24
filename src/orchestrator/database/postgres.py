@@ -8006,6 +8006,7 @@ class PostgresDB:
         operator_hold: bool = False,
         paused_by: str | None = None,
         hold_source: str = "public_pause",
+        reason: str | None = None,
     ) -> bool:
         """Pause a running job. Clears assigned_agent_id so the agent is freed.
 
@@ -8014,7 +8015,8 @@ class PostgresDB:
         release). ``operator_hold`` is the public pause: the same write stamps
         the durable operator pause hold, so the job stays paused until an
         explicit resume lifts it (see ``shared/operator_pause_hold.py``).
-        ``hold_source`` names another cause of the same hold.
+        ``hold_source`` names another cause of the same hold, and ``reason`` is
+        what the Job's page says about it until the Job runs again.
 
         Args:
             job_id: Job UUID as string
@@ -8050,6 +8052,9 @@ class PostgresDB:
                 )
                 + ", true),"
             )
+        if reason is not None:
+            values.append(reason)
+            hold_set += f"error_message = ${len(values)}::text,"
 
         async with self.acquire() as conn:
             if not completion_commands_enabled:
