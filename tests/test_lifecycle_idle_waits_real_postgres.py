@@ -1,8 +1,8 @@
 """The lifecycle tick's idle hook against a real database.
 
 ``WorkspaceInstanceManager.reconcile_idle_waits`` reconciles the listed job
-workspaces (switch on, no volume) and every job that holds a container idle
-episode, each in its own transaction. The reaper's shared-child guard
+workspaces (switch on) and every job that holds a container idle episode, each
+in its own transaction. The reaper's shared-child guard
 (``_live_shared_child_exists``) runs its query here too.
 """
 
@@ -144,13 +144,23 @@ async def test_switch_off_without_an_episode_changes_no_row(db, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_a_workspace_with_a_volume_gets_no_episode(db):
+async def test_a_workspace_with_a_volume_enters_only_with_the_switch_on(
+    db, monkeypatch
+):
     job_id = await waiting_job(db, "pending_review")
     before = await stamp(db, job_id)
-
     hook = manager(db)
+
+    monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", "false")
     assert await hook.reconcile_idle_waits([listed(job_id, volume=True)]) == NOTHING
     assert await stamp(db, job_id) == before
+
+    monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", "true")
+    assert await hook.reconcile_idle_waits([listed(job_id, volume=True)]) == {
+        **NOTHING,
+        "entered": 1,
+    }
+    assert (await stamp(db, job_id))[1]["wait_kind"] == "human_review"
 
 
 @pytest.mark.asyncio

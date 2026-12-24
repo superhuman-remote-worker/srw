@@ -2,8 +2,9 @@
 
 Before the release reads anything from a job's Pod it writes a record under
 ``jobs.context.idle_release``: the wait, the idle episode and its revision,
-the Pod (its UID) the release was decided for, and the host key the job's
-binding named then, which nothing connects with (:class:`IdleReleaseRecord`).
+the Pod (its UID) the release was decided for, the volume claim that Pod was
+made on, if any, and the host key the job's binding named then, which nothing
+connects with (:class:`IdleReleaseRecord`).
 Every later step goes on only while the record, the job's status and the
 idle revision are what they were (:func:`idle_release_authority`). A release
 ends one of two ways, dropped (:func:`abandon_idle_release`) or released
@@ -51,6 +52,7 @@ from shared.container_idle_wait import (
     container_job_runtime_identity,
     container_job_wait_kind,
 )
+from shared.workspace_disk import volume_uid_from_backing
 from shared.workspace_idle_policy import IdlePolicyError, read_episode
 from shared.workspace_idle_store import apply_idle_transition_on_conn
 
@@ -66,6 +68,9 @@ IDLE_RELEASE_PHASES = (
     "settling",
     "released",
 )
+# The phases of a release whose files stay on a volume: nothing is captured, so
+# nothing is verified.
+_PHASES_ON_A_VOLUME = ("recorded", "quiesced", "settling", "released")
 IDLE_RELEASE_STALE_SECONDS = 900
 
 _REASON_MAX_CHARS = 200
@@ -85,6 +90,11 @@ class IdleReleaseRecord:
     release was recorded. It is kept so that stored records keep parsing;
     nothing connects with it. The release pins the key that its own
     attestation of the record's Pod reads.
+
+    ``pvc_uid`` is the volume claim the Pod keeps its files on; None for a
+    Pod whose home folder goes with it. It decides what the release does:
+    with a claim nothing is captured or verified, and ``settling`` follows
+    ``quiesced``.
     """
 
     release_id: str
@@ -96,6 +106,7 @@ class IdleReleaseRecord:
     workspace_generation: str
     ssh_host_key_fingerprint: str
     recorded_at: str  # ISO 8601, UTC
+    pvc_uid: str | None = None  # the volume claim of the Pod
 
 
 _RECORD_FIELDS = tuple(field.name for field in fields(IdleReleaseRecord))
@@ -135,9 +146,11 @@ def idle_release_from_context(context: dict) -> IdleReleaseRecord | None:
 
     None when ``context`` holds no ``idle_release``, or a value that does not
     parse as a record (not an object, a field missing or of the wrong type,
-    an unknown phase, an unreadable ``recorded_at``). Such a value counts as
-    no open release: the pre-filter does not offer the job for it and
-    :func:`record_idle_release` replaces it.
+    an unknown phase, an unreadable ``recorded_at``). Only ``pvc_uid`` may be
+    missing: records of a Pod without a volume, and those written before the
+    field existed, have none. Such a value counts as no open release: the
+    pre-filter does not offer the job for it and :func:`record_idle_release`
+    replaces it.
     """
     if not isinstance(context, dict):
         return None
@@ -147,7 +160,9 @@ def idle_release_from_context(context: dict) -> IdleReleaseRecord | None:
     values = {}
     for name in _RECORD_FIELDS:
         value = document.get(name)
-        if name == "episode_revision":
+        if name == "pvc_uid" and value is None:
+            pass
+        elif name == "episode_revision":
             if type(value) is not int:
                 return None
         elif not isinstance(value, str) or not value:
@@ -203,6 +218,60 @@ def idle_release_snapshot(context: dict) -> dict:
         return {}
     snapshot = context[IDLE_RELEASE_KEY].get("snapshot")
     return dict(snapshot) if isinstance(snapshot, dict) else {}
+
+
+def released_files_are_kept(context: dict) -> bool:
+    """What the job's stored release leaves its files to is still there.
+
+    A release on a volume left them there (``pvc_uid``). Any other left them
+    to the archive it verified, and the job's snapshot record still has to be
+    ``available`` and name that archive: another capture may have replaced it
+    after the verify.
+    """
+    record = idle_release_from_context(context)
+    if record is None:
+        return False
+    if record.pvc_uid is not None:
+        return True
+    snapshot = context.get("snapshot")
+    verified = idle_release_snapshot(context).get("checksum_sha256")
+    return (
+        isinstance(snapshot, dict)
+        and snapshot.get("status") == "available"
+        and isinstance(verified, str)
+        and bool(verified)
+        and snapshot.get("checksum_sha256") == verified
+    )
+
+
+async def job_volume_claim_on_conn(
+    conn, *, job_id: UUID, runtime_incarnation: str, context: dict
+) -> str | None:
+    """The UID of the volume claim the job's Pod ``runtime_incarnation`` keeps
+    its files on, as the job's records name it; None for a Pod without one.
+
+    The claim the Pod's own creation recorded, else the one of the job's
+    binding. Only a fresh creation writes the binding: after a person let a
+    job go on without its lost volume, the binding still names the lost one.
+    A wake asks for the claim by the same record
+    (``PostgresDB.get_job_workspace_claim``).
+    """
+    recorded = await conn.fetchval(
+        "SELECT pvc_uid::text FROM managed_repository_workspace_creation_reservations "
+        "WHERE owner_kind='job' AND owner_id=$1 AND scope='workspace_container' "
+        "AND runtime_incarnation=$2 AND pvc_uid IS NOT NULL "
+        "ORDER BY reservation_generation DESC LIMIT 1",
+        job_id,
+        UUID(runtime_incarnation),
+    )
+    if recorded is not None:
+        return recorded
+    binding = context.get("_workspace_binding")
+    return (
+        volume_uid_from_backing(binding.get("backing_id"))
+        if isinstance(binding, dict)
+        else None
+    )
 
 
 def idle_release_settle_admitted(context: dict) -> bool:
@@ -385,6 +454,12 @@ async def record_idle_release(
             workspace_generation=identity.runtime_generation,
             ssh_host_key_fingerprint=fingerprint,
             recorded_at=_iso_utc(facts.now),
+            pvc_uid=await job_volume_claim_on_conn(
+                conn,
+                job_id=job_uuid,
+                runtime_incarnation=identity.runtime_uid,
+                context=context,
+            ),
         )
         await conn.execute(
             "UPDATE jobs SET context=jsonb_set(context,'{idle_release}',$2::jsonb) "
@@ -537,9 +612,10 @@ async def advance_idle_release(
     """Move the record to the next phase, adding ``detail``'s keys to it.
 
     Writes only when the stored record is ``release_id``'s and ``phase`` is
-    the one that directly follows its stored phase in
-    :data:`IDLE_RELEASE_PHASES`: no phase can be skipped, so a record in
-    ``settling`` went through ``verified``. Returns whether the row changed.
+    the one that directly follows its stored phase: no phase can be skipped,
+    so a record in ``settling`` went through ``verified``. Only a record that
+    names a volume claim (``pvc_uid``) has no ``captured`` and ``verified``:
+    ``settling`` follows ``quiesced`` there. Returns whether the row changed.
     ``verified`` needs ``detail["snapshot"]["checksum_sha256"]`` (the
     verified snapshot's SHA-256), which the settle's database fence compares
     with the job's current snapshot; no other phase takes a ``snapshot``, so
@@ -573,17 +649,25 @@ async def advance_idle_release(
              WHERE id = $1
                AND jsonb_typeof(context->'idle_release') = 'object'
                AND context->'idle_release'->>'release_id' = $2
-               AND array_position($4::text[], context->'idle_release'->>'phase') + 1
-                   = array_position($4::text[], $5::text)
+               AND context->'idle_release'->>'phase' = CASE
+                   WHEN jsonb_typeof(context->'idle_release'->'pvc_uid') = 'string'
+                   THEN $4::text ELSE $5::text END
             RETURNING id
             """,
             job_uuid,
             str(release_id),
             json.dumps(detail),
-            list(IDLE_RELEASE_PHASES),
-            phase,
+            _phase_before(phase, _PHASES_ON_A_VOLUME),
+            _phase_before(phase, IDLE_RELEASE_PHASES),
         )
     return changed is not None
+
+
+def _phase_before(phase: str, order: tuple[str, ...]) -> str | None:
+    """The phase ``phase`` directly follows in ``order``; None for the first
+    one and for a phase that ``order`` does not have, which nothing equals."""
+    place = order.index(phase) if phase in order else 0
+    return order[place - 1] if place else None
 
 
 async def abandon_idle_release(
@@ -663,6 +747,7 @@ async def finish_idle_release(
     release_id: str,
     snapshot: dict,
     durations_ms: dict[str, int],
+    archive_replaced: bool = False,
 ) -> None:
     """Mark the release done and end the idle episode of its Pod.
 
@@ -675,6 +760,12 @@ async def finish_idle_release(
     ones; a stored key it does not pass (the snapshot written at
     ``verified``) is kept. Nothing happens when the stored record is not
     ``release_id``'s or is already ``released``.
+
+    ``archive_replaced``: another capture replaced the archive this release
+    verified (:func:`released_files_are_kept` is False). The Pod is gone, so
+    the release is still over, with the reason ``snapshot_changed``, but its
+    record is removed instead of kept as ``released``: a wake must not ask the
+    store for a checksum that no longer exists.
     """
     job_uuid = _job_uuid(job_id)
     snapshot = snapshot if isinstance(snapshot, dict) else {}
@@ -705,10 +796,18 @@ async def finish_idle_release(
         last = {
             **released,
             "outcome": "released",
-            "reason": "ok",
+            "reason": "snapshot_changed" if archive_replaced else "ok",
             "finished_at": _iso_utc(now),
             "durations_ms": _durations(durations_ms),
         }
+        if archive_replaced:
+            await conn.execute(
+                "UPDATE jobs SET context=jsonb_set(context - 'idle_release',"
+                "'{last_idle_release}',$2::jsonb) WHERE id=$1",
+                job_uuid,
+                json.dumps(last),
+            )
+            return
         await conn.execute(
             "UPDATE jobs SET context=jsonb_set(jsonb_set(context,"
             "'{idle_release}',$2::jsonb),'{last_idle_release}',$3::jsonb) "
@@ -766,7 +865,7 @@ async def due_idle_release_job_ids(
     ``wait_seconds`` ago, leaving out a job with a live access lease, one
     whose last access (``max(COALESCE(closed_at, expires_at))`` over its
     leases) is less than ``wait_seconds`` ago, and one whose last release
-    was dropped less than ``wait_seconds`` ago. The ids come in three groups:
+    was dropped less than ``wait_seconds`` ago. The ids come in four groups:
 
     1. the jobs holding an open record (one that parses and whose phase is
        not ``released``), oldest record first, whatever their leases, so an
@@ -777,7 +876,12 @@ async def due_idle_release_job_ids(
        ``last_idle_release`` that was abandoned at or after the episode was
        entered), least recently dropped first, so a job whose release keeps
        being dropped never holds back one not yet tried, and such jobs take
-       their turns in rotation.
+       their turns in rotation;
+    4. the due jobs of groups 2 and 3 that have unfinished execution work
+       (:mod:`~orchestrator.services.workspace_sleep_gate`), in the same
+       order. :func:`record_idle_release` refuses them without a write, so
+       nothing else would move them back. They are still offered, and logged,
+       when a turn is left.
 
     Ties go by id; every time is the database's clock. One read-only
     statement without locks; ids that are not UUIDs are left out, and
@@ -806,7 +910,9 @@ async def due_idle_release_job_ids(
                    j.context->'last_idle_release'->>'finished_at' AS last_finished_at,
                    leases.live AS lease_live,
                    leases.last_access_at,
-                   c.now
+                   c.now,
+                   j.context,
+                   {unfinished_work_columns_sql("j.id")}
               FROM jobs j
              CROSS JOIN (SELECT clock_timestamp() AS now) c
              CROSS JOIN LATERAL (
@@ -823,7 +929,7 @@ async def due_idle_release_job_ids(
             list(given),
         )
     open_records: list[tuple[datetime, str, str]] = []
-    due: list[tuple[bool, datetime, str, str]] = []
+    due: list[tuple[bool, bool, datetime, str, str]] = []
     for row in rows:
         job_id = given[row["id"]]
         record = idle_release_from_context({IDLE_RELEASE_KEY: _decoded(row["record"])})
@@ -847,8 +953,15 @@ async def due_idle_release_job_ids(
                 continue
             if dropped_at is not None and dropped_at >= entered_at:
                 tried_at = dropped_at
+        context = _decoded(row["context"])
         due.append(
-            (tried_at is not None, tried_at or entered_at, str(row["id"]), job_id)
+            (
+                unfinished_work_in_row(row, context) is not None,
+                tried_at is not None,
+                tried_at or entered_at,
+                str(row["id"]),
+                job_id,
+            )
         )
     return [job_id for *_, job_id in sorted(open_records) + sorted(due)]
 
@@ -869,6 +982,8 @@ __all__ = [
     "idle_release_settle_admitted",
     "idle_release_snapshot",
     "idle_release_stopped_by_open_work",
+    "job_volume_claim_on_conn",
     "open_release_of_current_pod",
     "record_idle_release",
+    "released_files_are_kept",
 ]

@@ -416,8 +416,11 @@ def world(monkeypatch):
         }
         return True
 
-    async def finish_idle_release(pool, *, job_id, release_id, snapshot, durations_ms):
+    async def finish_idle_release(
+        pool, *, job_id, release_id, snapshot, durations_ms, archive_replaced=False
+    ):
         world.calls.append("finish")
+        assert archive_replaced is False
         world.finished.append((dict(snapshot), dict(durations_ms)))
         if world.finish_error is not None:
             raise world.finish_error
@@ -479,12 +482,13 @@ def test_switch_off_skips_before_any_read(world, monkeypatch):
     assert "idle_release" not in world.context
 
 
-def test_unavailable_store_skips_before_any_read(world):
+def test_unavailable_store_skips_a_job_without_a_volume(world):
     service = service_for(world)
     service._snapshot_service.available = False
     outcome = run(service.release_job(JOB_ID))
     assert outcome == ReleaseOutcome("skipped", "store_unavailable")
-    assert world.calls == [] and world.reads == 0
+    # One read of the row, to learn that its files are on no volume.
+    assert world.calls == [] and world.reads == 1
     assert "idle_release" not in world.context
 
 
@@ -739,7 +743,7 @@ def _attestation_breaks(world):
     world.attest_error = RuntimeError("Kubernetes exec transport is unavailable")
 
 
-def _a_volume(world):
+def _a_claim_nobody_recorded(world):
     world.identity = replace(world.identity, pvc_uid=str(uuid4()))
 
 
@@ -937,7 +941,12 @@ ABANDON_CASES = {
         AFTER_IDENTITY,
         set(),
     ),
-    "has_volume": (_a_volume, "has_volume", AFTER_IDENTITY, set()),
+    "identity_changed_claim": (
+        _a_claim_nobody_recorded,
+        "identity_changed",
+        AFTER_IDENTITY,
+        set(),
+    ),
     "person_acted_before_quiesce": (
         _person_before_quiesce,
         "person_acted",
@@ -1293,6 +1302,7 @@ OLD = IDLE_RELEASE_STALE_SECONDS + 60
 def _settling(world, *, age=0.0, workspace_status="ready", status=None, intent=None):
     world.store_record(a_record(phase="settling", age_seconds=age))
     world.context["idle_release"]["snapshot"] = dict(VERIFIED)
+    world.context["snapshot"] = {"status": "available", **VERIFIED}
     world.set_workspace(status=workspace_status)
     if status is not None:
         world.status = status

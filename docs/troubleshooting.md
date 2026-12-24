@@ -658,9 +658,9 @@ is on, a Job has waited for a review, a reply or a Resume longer than
 `orchestrator.containerIdleRelease.waitMinutes`, or a Session has waited for
 its person that long, and its workspace pod is still there.
 
-**Cause.** Some workspaces are never released: a Job's with a volume
-(`workspace.pvcEnabled`), a VM workspace, a pinned Session, a legacy commissioned officer or
-conference Session, a Session whose page is open in a browser, and a Session
+**Cause.** Some workspaces are never released: a VM workspace, a pinned
+Session, a legacy commissioned officer or conference Session, a Session whose
+page is open in a browser, and a Session
 with follow-ups that still wait to be sent. There is no log line for such
 follow-ups, and no time limit: the Session stays awake until they are sent or
 removed. For the others the orchestrator logs each try:
@@ -674,14 +674,14 @@ The lines read `Idle release of job <id>: <result> (<reason>)` and
 
 | Reason | Means |
 |---|---|
-| `has_volume` | The Job's workspace has a volume. |
+| `identity_changed` | The Job's pod or its volume is not the one the release was decided for. The workspace keeps its pod. |
 | `pod_not_live` | The Session's pod is gone or not ready, or its volume is not the one the Session is bound to. |
 | `access_lease` | An IDE or SSH connection to the workspace is open. |
 | `warm` | The wait is not over yet. It starts again when the last IDE or SSH connection ends. |
 | `backoff` | An earlier try failed; the next one comes a wait period later. |
 | `shared_child` | A sub-job that shares the Job's pod runs. |
 | `too_large` | A Session's home folder is larger than `s3.snapshotMaxSizeGb`. A warning names both sizes. |
-| `store_unavailable` | The snapshot store is not configured, or has not answered since the orchestrator started. |
+| `store_unavailable` | The snapshot store is not configured, or has not answered since the orchestrator started. A workspace on a volume does not need it. |
 | `store_unreachable` | The snapshot store did not answer the check before the release, or answered with an error. For a Job the warning `Snapshot store did not answer for job …` names the error. |
 | `uploads_pending` | A cloud folder of a Session has not confirmed that its files are uploaded: it still uploads, or its client does not answer. A warning says so once per wait. |
 | `uploads_unanswered` | The Session's workspace could not be asked whether its cloud folders are uploaded. A warning says so once per wait; the line before it names the error. |

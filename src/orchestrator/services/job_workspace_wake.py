@@ -57,8 +57,8 @@ from orchestrator.services.container_idle_release_store import (
     finish_idle_release,
     idle_release_age_seconds,
     idle_release_from_context,
-    idle_release_snapshot,
     open_release_of_current_pod,
+    released_files_are_kept,
 )
 from orchestrator.services.container_idle_settings import (
     container_restore_max_attempts,
@@ -328,21 +328,21 @@ async def _settle_open_release(
         and workspace.get(WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY) is True
     ):
         # The release deleted the Pod; only its last write is missing. When
-        # another capture replaced the archive after the release's verify,
-        # the record stays, and the restore runs without an expected checksum.
-        if _snapshot_is_the_released_archive(context):
-            logger.info(
-                "Wake of job %s finishes release %s, whose last write is missing",
-                job_id,
-                record.release_id,
-            )
-            await finish_idle_release(
-                store,
-                job_id=job_id,
-                release_id=record.release_id,
-                snapshot={},
-                durations_ms={},
-            )
+        # another capture replaced the archive after the release's verify, its
+        # record goes, and the restore runs without an expected checksum.
+        logger.info(
+            "Wake of job %s finishes release %s, whose last write is missing",
+            job_id,
+            record.release_id,
+        )
+        await finish_idle_release(
+            store,
+            job_id=job_id,
+            release_id=record.release_id,
+            snapshot={},
+            durations_ms={},
+            archive_replaced=not released_files_are_kept(context),
+        )
         return None
     if status != "ready":
         return None
@@ -376,20 +376,6 @@ async def _settle_open_release(
         )
         return None
     return WakeResult(WakeState.RELEASING)
-
-
-def _snapshot_is_the_released_archive(context: dict) -> bool:
-    """The job's snapshot record is ``available`` and names the archive the
-    release verified."""
-    snapshot = context.get("snapshot")
-    verified = idle_release_snapshot(context).get("checksum_sha256")
-    return (
-        isinstance(snapshot, dict)
-        and snapshot.get("status") == "available"
-        and isinstance(verified, str)
-        and bool(verified)
-        and snapshot.get("checksum_sha256") == verified
-    )
 
 
 async def _restore(job_id: str, dependencies: Any, *, inline: bool) -> WakeResult:

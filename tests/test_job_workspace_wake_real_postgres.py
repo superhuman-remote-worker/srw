@@ -716,15 +716,16 @@ async def test_wake_finishes_a_release_whose_last_write_is_missing(
     [call] = extract.calls
     # No "kept" notice was armed before the restore.
     assert call["workspace_restore"] is None
+    # The release is over either way: this restore was the last to need its
+    # record, and the job can be released again.
+    assert "idle_release" not in context
+    last = context["last_idle_release"]
+    assert (last["outcome"], last["release_id"]) == ("released", lost[0])
     if archive == "the_released_one":
-        assert context["last_idle_release"]["outcome"] == "released"
-        assert context["last_idle_release"]["release_id"] == lost[0]
-        # The finished record was this restore's; its success removed it.
-        assert "idle_release" not in context
+        assert last["reason"] == "ok"
         assert call["expected_checksum_sha256"] == checksum
     else:
-        assert context["idle_release"]["phase"] == "settling"
-        assert "last_idle_release" not in context
+        assert last["reason"] == "snapshot_changed"
         assert call["expected_checksum_sha256"] is None
 
 
@@ -3056,21 +3057,16 @@ def a_claim(w, uid):
     )
 
 
-async def volume_job(db, monkeypatch, *, lane="pinned"):
-    """A job asleep whose files are on its volume claim ``w.claim``.
+def volumes_on(w, monkeypatch):
+    """Volumes are on, and the fake cluster makes claims and Services.
 
-    ``released_job`` with that claim in the fake cluster, in the job's
-    binding and in the settled suspension the wake starts from. Volumes are
-    on. The new Pod is attested by the provisioner's own reads (Pod, claim,
+    A new Pod is attested by the provisioner's own reads (Pod, claim,
     Service); only the exec that prints its host key is faked. Every claim
     the cluster is asked to make is in ``w.new_claims``.
     """
-    w = await released_job(db, monkeypatch)
-    await db.execute("UPDATE jobs SET execution_lane=$2 WHERE id=$1", w.job_id, lane)
     p, resources = w.provisioner, w.cluster.resources
     p._pvc_enabled = True
-    w.claim, w.new_claims = str(uuid4()), []
-    resources["pvc"] = a_claim(w, w.claim)
+    w.new_claims = []
 
     def create_claim(*, body, **_):
         if "pvc" in resources:
@@ -3089,6 +3085,21 @@ async def volume_job(db, monkeypatch, *, lane="pinned"):
     p._core_api.create_namespaced_service.side_effect = create_service
     del p._trusted_pod_ssh_identity  # the provisioner's own
     monkeypatch.setattr(provisioner_module, "k8s_stream", object())
+
+
+async def volume_job(db, monkeypatch, *, lane="pinned"):
+    """A job asleep whose files are on its volume claim ``w.claim``.
+
+    ``released_job`` with that claim in the fake cluster
+    (:func:`volumes_on`), in the job's binding and in the settled suspension
+    the wake starts from.
+    """
+    w = await released_job(db, monkeypatch)
+    await db.execute("UPDATE jobs SET execution_lane=$2 WHERE id=$1", w.job_id, lane)
+    w.claim = str(uuid4())
+    w.cluster.resources["pvc"] = a_claim(w, w.claim)
+    volumes_on(w, monkeypatch)
+    p = w.provisioner
     await write_past_the_guards(
         db,
         "UPDATE jobs SET context=jsonb_set(context,"
@@ -3579,3 +3590,101 @@ async def test_an_accepted_loss_ends_with_the_workspace_it_was_accepted_for(
         == (w.restore.created[-1])
     )
     assert "volume_loss_accepted" not in context["workspace_restore"]
+
+
+# --- A job whose own release put it to sleep on its volume -----------------
+
+
+async def running_volume_job(db, monkeypatch, *, lane="pinned"):
+    """A waiting job on a live Pod whose files are on the claim ``w.claim``."""
+    w = await waiting_pod_job(db, volume=True, lane=lane)
+    w.cluster.resources["pvc"] = a_claim(w, w.claim)
+    return w
+
+
+@pytest.mark.asyncio
+@VOLUME_LANES
+async def test_a_job_released_on_its_volume_wakes_on_the_claim_of_its_record(
+    db, monkeypatch, lane
+):
+    """Twice: the second release finds the claim in the wake's own creation."""
+    w = await running_volume_job(db, monkeypatch, lane=lane)
+    extract, asleep_on = FakeExtract(db), []
+    for turn in range(2):
+        monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", "true")
+        assert await w.service.release_job(str(w.job_id)) == ReleaseOutcome(
+            "released", "ok"
+        )
+        context = await context_of(db, w)
+        assert context["idle_release"]["phase"] == "released"
+        asleep_on.append(context["idle_release"]["pvc_uid"])
+        assert "pod" not in w.cluster.resources
+        # What the wake looks for is what the release recorded.
+        looked_for = await db.get_job_workspace_claim(
+            str(w.job_id),
+            runtime_incarnation=context["workspace_container"]["_runtime_incarnation"],
+        )
+        assert looked_for == w.claim
+        # The switch decides who falls asleep, never who wakes.
+        monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED")
+        if turn == 0:
+            w.restore = restorable(w, monkeypatch)
+            terminates_when_deleted(w)
+            volumes_on(w, monkeypatch)
+        service = suspension_for(db, w, extract)
+
+        assert await wake(db, w, service, inline=True) == WakeResult(WakeState.WAKING)
+
+        assert_awake(await context_of(db, w), w, source="volume")
+        assert "idle_release" not in await context_of(db, w)
+        assert await wake(db, w, service) == WakeResult(WakeState.READY)
+        monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", "true")
+        assert await reconcile(db, w.job_id) == "entered"
+        await asyncio.sleep(ELAPSED)
+    assert asleep_on == [w.claim, w.claim]
+    assert w.cluster.resources["pvc"].metadata.uid == w.claim
+    # One volume for all of it, and no archive was made or unpacked.
+    assert w.new_claims == [] and extract.calls == []
+    assert w.snapshots.captures == [] and w.snapshots.verifies == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("old_archive", [False, True], ids=["none", "an-old-archive"])
+async def test_a_wake_finishes_a_volume_release_whose_last_write_is_missing(
+    db, monkeypatch, old_archive
+):
+    w = await running_volume_job(db, monkeypatch)
+    if old_archive:
+        # From before the job had a volume. It is never unpacked over it.
+        await db.merge_snapshot_context(
+            str(w.job_id), {"status": "available", "checksum_sha256": "a" * 64}
+        )
+    real_finish = release_module.finish_idle_release
+
+    async def lost(pool, **kwargs):
+        raise ConnectionError("orchestrator died before the last write")
+
+    monkeypatch.setattr(release_module, "finish_idle_release", lost)
+    assert await w.service.release_job(str(w.job_id)) == ReleaseOutcome(
+        "skipped", "settle_pending"
+    )
+    monkeypatch.setattr(release_module, "finish_idle_release", real_finish)
+    monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED")
+    before = await context_of(db, w)
+    assert before["idle_release"]["phase"] == "settling"
+    assert before["workspace_container"]["status"] == "suspended"
+    w.restore = restorable(w, monkeypatch)
+    volumes_on(w, monkeypatch)
+    extract = FakeExtract(db)
+
+    assert await wake(db, w, suspension_for(db, w, extract), inline=True) == WakeResult(
+        WakeState.WAKING
+    )
+
+    context = await context_of(db, w)
+    assert_awake(context, w, source="volume")
+    assert "idle_release" not in context
+    last = context["last_idle_release"]
+    assert (last["outcome"], last["reason"]) == ("released", "ok")
+    assert last["release_id"] == before["idle_release"]["release_id"]
+    assert w.new_claims == [] and extract.calls == []

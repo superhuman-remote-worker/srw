@@ -1255,6 +1255,104 @@ async def test_advance_takes_a_snapshot_only_at_verified(db):
     assert stored["snapshot"] == SNAPSHOT
 
 
+CLAIM = "8f0f1c52-6a5e-4d3e-9d6b-2f5f6d1b7a01"
+
+
+@pytest.mark.asyncio
+async def test_a_phase_can_be_skipped_only_with_a_claim(db):
+    async def advance(job_id, record, phase):
+        return await advance_idle_release(
+            db,
+            job_id=job_id,
+            release_id=record.release_id,
+            phase=phase,
+            detail={"snapshot": SNAPSHOT} if phase == "verified" else None,
+        )
+
+    # Without a claim no phase is skipped.
+    job_id, record = await recorded_job(db)
+    assert record.pvc_uid is None
+    assert not await advance(job_id, record, "settling")
+    assert await advance(job_id, record, "quiesced")
+    assert not await advance(job_id, record, "settling")
+    assert not await advance(job_id, record, "verified")
+
+    # With one nothing is captured: `settling` follows `quiesced`, and only it.
+    job_id = await eligible_job(db)
+    await put_on_the_claim(db, job_id, CLAIM)
+    record = await record_idle_release(db, job_id=str(job_id), wait_seconds=1)
+    assert isinstance(record, IdleReleaseRecord) and record.pvc_uid == CLAIM
+    assert not await advance(job_id, record, "settling")
+    assert await advance(job_id, record, "quiesced")
+    assert not await advance(job_id, record, "quiesced")
+    assert not await advance(job_id, record, "captured")
+    assert not await advance(job_id, record, "verified")
+    assert await advance(job_id, record, "settling")
+    assert not await advance(job_id, record, "settling")
+    stored = (await job_row(db, job_id))["context"]["idle_release"]
+    assert stored == {**asdict(record), "phase": "settling"}
+
+
+async def put_on_the_claim(db, job_id, claim):
+    """The job's binding names the volume claim ``claim``."""
+    await write_past_the_guards(
+        db,
+        "UPDATE jobs SET context=jsonb_set(context,"
+        "'{_workspace_binding,backing_id}',to_jsonb($2::text)) WHERE id=$1",
+        job_id,
+        f"k8s-pvc:agent-workspaces:{claim}",
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_record_from_before_the_claim_was_kept_still_parses(db):
+    _job_id, record = await recorded_job(db)
+    older = without(asdict(record), "pvc_uid")
+    assert idle_release_from_context({"idle_release": older}) == record
+    for value in ("", 7, {}):
+        assert (
+            idle_release_from_context({"idle_release": {**older, "pvc_uid": value}})
+            is None
+        )
+
+
+@pytest.mark.asyncio
+async def test_jobs_with_unfinished_work_do_not_take_every_turn(db, caplog):
+    """Completion commands are off, and a command of each of three jobs was
+    left over. They wait longest, and were never tried: a release refuses
+    them without a write. A fourth job that can sleep comes first."""
+    stuck = []
+    for _ in range(3):
+        job_id = await entered_job(db)
+        await add_command(db, job_id, "parked")
+        stuck.append(str(job_id))
+    await asyncio.sleep(0.01)
+    fourth = str(await eligible_job(db))
+
+    due = await due_idle_release_job_ids(db, job_ids=[*stuck, fourth], wait_seconds=1)
+
+    # They stay on offer, oldest wait first, and the log names them.
+    assert due == [fourth, *stuck]
+    caplog.set_level(logging.INFO, logger=STORE_LOGGER)
+    assert isinstance(
+        await record_idle_release(db, job_id=due[0], wait_seconds=1),
+        IdleReleaseRecord,
+    )
+    assert (
+        await record_idle_release(db, job_id=due[1], wait_seconds=1)
+        == "completion_open"
+    )
+    assert any(due[1] in r.getMessage() for r in caplog.records)
+
+    # Once its work is finished a job has its place again.
+    await remove_work(db, UUID(stuck[2]))
+    assert await due_idle_release_job_ids(db, job_ids=stuck, wait_seconds=1) == [
+        stuck[2],
+        stuck[0],
+        stuck[1],
+    ]
+
+
 # --- idle_release_age_seconds ---------------------------------------------
 
 

@@ -4347,6 +4347,75 @@ async def test_idle_reap_can_replay_exact_committed_cleanup_after_owner_changes(
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("switch", ["true", "false"], ids=["switch-on", "switch-off"])
+@pytest.mark.parametrize("child_is", ["created", "resumed"])
+async def test_idle_reap_asks_again_for_a_child_on_the_pod(
+    db, monkeypatch, child_is, switch
+):
+    """The reaper asks for a child when it lists the Pods. One that starts
+    between that and the admission runs on the Pod the admission would let go."""
+    from unittest.mock import MagicMock
+
+    from orchestrator.services.lifecycle import WorkspaceInstanceManager
+    from tests.test_container_idle_release_store_real_postgres import (
+        INHERITS,
+        insert_job,
+    )
+
+    monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", switch)
+    owner, runtime_uid, _, _ = await _create_settled_authoritative_runtime(
+        db, owner_kind="job", scope="workspace_container"
+    )
+    await db.execute("UPDATE jobs SET status='pending_review' WHERE id=$1", owner)
+    child = None
+    if child_is == "resumed":
+        child = await insert_job(
+            db, parent_id=owner, context=INHERITS, status="completed"
+        )
+    reaper = WorkspaceInstanceManager(MagicMock(), None, None, db)
+    assert await reaper._live_shared_child_exists(str(owner), None) is False
+
+    if child is None:
+        child = await insert_job(
+            db, parent_id=owner, context=INHERITS, status="processing"
+        )
+    else:
+        await db.execute("UPDATE jobs SET status='processing' WHERE id=$1", child)
+    kwargs = {
+        "owner_kind": "job",
+        "scope": "workspace_container",
+        "runtime_incarnation": runtime_uid,
+        "target_disposition": "deleted",
+        "reclaim_shared_resources": False,
+        "admission_source": "automatic",
+        "automatic_admission_enabled": True,
+        "require_idle_owner": True,
+    }
+    before = await _owner_writes(db, owner)
+    assert before[2] == 0
+    assert (
+        await db.prepare_managed_repository_workspace_cleanup_intent(
+            str(owner), **kwargs
+        )
+        is None
+    )
+    assert await _owner_writes(db, owner) == before
+
+    # Once the child is finished the timer takes the Pod as before, and one
+    # that starts later does not take back what was admitted.
+    await db.execute("UPDATE jobs SET status='completed' WHERE id=$1", child)
+    admitted = await db.prepare_managed_repository_workspace_cleanup_intent(
+        str(owner), **kwargs
+    )
+    assert admitted is not None and admitted["resource_policy"] == "preserve"
+    await db.execute("UPDATE jobs SET status='processing' WHERE id=$1", child)
+    replay = await db.prepare_managed_repository_workspace_cleanup_intent(
+        str(owner), **kwargs
+    )
+    assert replay is not None and replay["id"] == admitted["id"]
+
+
 # --- The settle of a job's idle release -------------------------------------
 #
 # Each job here waits on a ready Pod and carries a release record written by

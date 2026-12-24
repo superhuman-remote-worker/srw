@@ -242,6 +242,7 @@ from orchestrator.services.cloud_staging.source_identity import (
     ProtectedMountSourceIdentity,
 )
 from shared.container_idle_wait import (
+    automatic_cleanup_refuses,
     container_job_runtime_identity,
     container_job_wait_kind,
 )
@@ -259,7 +260,6 @@ from shared.worker_execution_hold import (
 from shared.operator_pause_hold import (
     HELD_FEEDBACK_REASON,
     OPERATOR_PAUSE_HOLD_CONTEXT_KEY,
-    OPERATOR_PAUSE_HOLD_VERSION,
     appended_queued_feedback_sql,
     error_message_without_hold_sql,
     operator_pause_held_ancestor_sql,
@@ -288,7 +288,8 @@ from shared.workspace_disk import (
 )
 from orchestrator.services.container_idle_release_store import (
     idle_release_from_context,
-    idle_release_snapshot,
+    job_volume_claim_on_conn,
+    released_files_are_kept,
 )
 from orchestrator.services.workspace_access_leases import live_access_lease_sql
 from orchestrator.services.workspace_sleep_gate import (
@@ -23909,15 +23910,21 @@ class PostgresDB:
         Under the owner row lock, before anything is written, the intent is
         refused (``None``, nothing written, no older intent replayed) unless
         the owner is a job whose ``context.idle_release`` is that release, in
-        phase ``settling``, for this Pod and this revision, with the verified
-        snapshot's SHA-256; the job's current snapshot record
-        (``context.snapshot``) is ``available`` with that same SHA-256;
+        phase ``settling``, for this Pod and this revision; the volume claim it
+        names is still the one of the job's Pod or, when it names none, the
+        job's current snapshot record (``context.snapshot``) is ``available``
+        with the SHA-256 the release verified;
         ``workspace_idle_revision`` is still that revision; the job's status
         is the record's ``wait_status``, no agent is assigned and it still
         waits for a person; its ready Pod is the record's; no access lease
         is live; none of the job's execution work is unfinished; and no child
         that is not finished runs on the Pod (``workspace_sleep_gate``).  A
         missing owner row and a stale-predecessor call are refused as well.
+
+        ``require_idle_owner`` is a cleanup nobody asked for (the reaper's, and
+        that settle).  When the job works or will without a person
+        (``automatic_cleanup_refuses``), or a child that is not finished runs
+        on its Pod, it is refused; only an earlier intent of it is replayed.
         """
 
         if owner_kind not in {"job", "thread"} or scope not in {
@@ -24191,7 +24198,9 @@ class PostgresDB:
                         or owner["assigned_agent_id"] is not None
                     ):
                         return None
-                    # The verified snapshot is still the job's current one.
+                    # What keeps the files is still there: the claim the
+                    # record names or, without one, the verified snapshot, as
+                    # the job's current one.
                     # SnapshotService writes every capture outcome into
                     # context.snapshot under the capture's own token and
                     # keeps the last checksum when a later capture fails or
@@ -24200,16 +24209,15 @@ class PostgresDB:
                     # this settle is refused; a later capture that failed or
                     # stopped hands back "available" only while the store's
                     # archive is still the earlier one.
-                    verified_checksum = idle_release_snapshot(state).get(
-                        "checksum_sha256"
-                    )
-                    current_snapshot = state.get("snapshot")
-                    if (
-                        not isinstance(verified_checksum, str)
-                        or not verified_checksum
-                        or not isinstance(current_snapshot, dict)
-                        or current_snapshot.get("status") != "available"
-                        or current_snapshot.get("checksum_sha256") != verified_checksum
+                    if not released_files_are_kept(state) or (
+                        release.pvc_uid is not None
+                        and release.pvc_uid
+                        != await job_volume_claim_on_conn(
+                            conn,
+                            job_id=owner_uuid,
+                            runtime_incarnation=expected_runtime,
+                            context=state,
+                        )
                     ):
                         return None
                     # At least what idle_release_authority checks: the job
@@ -24246,38 +24254,15 @@ class PostgresDB:
                         return None
 
                 if require_idle_owner and owner is not None and not stale_predecessor:
-                    status = str(owner["owner_status"])
-                    pause = state.get(OPERATOR_PAUSE_HOLD_CONTEXT_KEY)
-                    public_pause = (
-                        isinstance(pause, dict)
-                        and type(pause.get("version")) is int
-                        and pause["version"] == OPERATOR_PAUSE_HOLD_VERSION
-                        and pause.get("source") == "public_pause"
-                        and isinstance(pause.get("hold_id"), str)
-                        and bool(pause["hold_id"])
-                        and WORKER_EXECUTION_HOLD_KEY not in state
-                    )
-                    if (
-                        status
-                        not in {
-                            "paused",
-                            "pending_review",
-                            "reviewing",
-                            "waiting_for_reply",
-                            "completed",
-                            "failed",
-                            "cancelled",
-                        }
-                        or (
-                            status not in {"completed", "failed", "cancelled"}
-                            and owner["assigned_agent_id"] is not None
-                        )
-                        or (
-                            status == "paused"
-                            and owner["assigned_agent_id"] is None
-                            and owner["freeze_data"] is None
-                            and not public_pause
-                        )
+                    # The child in a statement of its own after the row lock:
+                    # the reaper asked for one only when it listed the Pods.
+                    if automatic_cleanup_refuses(
+                        status=str(owner["owner_status"]),
+                        assigned_agent_id=owner["assigned_agent_id"],
+                        freeze_data=owner["freeze_data"],
+                        context=state,
+                    ) or await shared_child_exists_on_conn(
+                        conn, job_id=owner_uuid, context=state
                     ):
                         # Only replay an exact committed intent. A stale idle
                         # selection cannot fence restore work, cancel creation,

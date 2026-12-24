@@ -250,10 +250,8 @@ def public_pause_hold_current(context: dict) -> bool:
     command outcome is not a wait for a person, unlike
     :func:`operator_pause_hold_present`, which any shape satisfies.
 
-    The idle-owner check of the cleanup admission in
-    ``PostgresDB.prepare_managed_repository_workspace_cleanup_intent``
-    carries this same rule inline, ported unchanged from its source commit;
-    it is to be folded into this function when that branch merges.
+    The idle wait and the automatic cleanup of a job's workspace both ask this
+    (:mod:`shared.container_idle_wait`).
     """
     if not isinstance(context, dict) or WORKER_EXECUTION_HOLD_KEY in context:
         return False
