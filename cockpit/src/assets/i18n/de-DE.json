@@ -962,7 +962,7 @@
         "content": "Telefonat nach dem Gespräch beendet",
         "connection_lost": "Verbindung verloren",
         "recorder_lost": "Gesprächsaufzeichnung getrennt",
-        "idle": "Niemand hat gesprochen",
+        "idle": "Beendet, weil niemand mehr sprach",
         "voice_failed": "Die Stimme ist ausgefallen"
       },
       "connector": "Connector",

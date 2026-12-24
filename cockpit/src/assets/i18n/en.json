@@ -962,7 +962,7 @@
         "content": "Call ended after the conversation",
         "connection_lost": "Connection lost",
         "recorder_lost": "Call recorder disconnected",
-        "idle": "Nobody spoke",
+        "idle": "Ended because nobody spoke any more",
         "voice_failed": "The voice failed"
       },
       "connector": "Connector",
