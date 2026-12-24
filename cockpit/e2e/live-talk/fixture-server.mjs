@@ -8,7 +8,8 @@
  *
  * It mocks what the Automations page, the Jobs list and the shell read, the
  * route that starts a talk (`POST /api/automations/{id}/live-sessions`) and
- * the voice gateway's audio socket (fake-gateway.mjs). `/__e2e/alone` is a bare
+ * the voice gateway's audio socket (fake-gateway.mjs). The stored voices and
+ * the routes that change them are in fake-voices.mjs. `/__e2e/alone` is a bare
  * page with nothing but the client file, as another page would copy it.
  *
  * Any `/api` path this file does not answer is a 500 and is recorded: the
@@ -22,6 +23,7 @@ import {extname, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import ts from 'typescript';
 import {FakeGateway} from './fake-gateway.mjs';
+import {FakeVoices, PIPELINE_MODEL} from './fake-voices.mjs';
 
 const COCKPIT_ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const DIST_ROOT = process.env['LIVE_TALK_E2E_DIST']
@@ -81,16 +83,23 @@ if (!existsSync(resolve(DIST_ROOT, 'index.html'))) {
  * @property {string} [name]    the live automation's name
  * @property {{status: number, detail: object}} [refusal]  the start's answer instead of a talk
  * @property {number} [closeHelloWith]  a close code the gateway answers the hello with
+ * @property {boolean} [noVoices]   nobody has made a voice yet
+ * @property {boolean} [noGateway]  no voice of the gateway is installed
+ * @property {{status: number, detail: unknown}} [refuseSave]  the answer to saving a voice or an automation
  */
 const gateway = new FakeGateway();
+let voices = new FakeVoices();
 let state = freshState();
 
 function freshState(scenario = {}) {
   gateway.reset({refuse: scenario.closeHelloWith ?? null});
+  voices = new FakeVoices({none: scenario.noVoices});
   return {
     scenario,
     /** Every start: its automation, body and Idempotency-Key. */
     starts: [],
+    /** Every change a page asked for: `{request, body}`. */
+    saved: [],
     /** Every /api request this file had no answer for: `METHOD /path`. */
     unmatched: [],
   };
@@ -204,6 +213,20 @@ async function answerApi(req, res, method, pathname, query) {
     const {refusal} = state.scenario;
     return refusal ? json(res, refusal.status, {detail: refusal.detail}) : json(res, 201, newTalk());
   }
+  // ---- the voices, and the automation that names one ----
+  const body = method === 'GET' ? null : await readJson(req);
+  if (body) state.saved.push({request: `${method} ${pathname}`, body});
+  const {refuseSave} = state.scenario;
+  if (refuseSave && body && method !== 'DELETE') return json(res, refuseSave.status, {detail: refuseSave.detail});
+  const answer = voices.answer(method, pathname, query, body);
+  if (answer) return json(res, ...answer);
+  const automation = automations().find(({id}) => pathname === `/api/automations/${id}`);
+  if (automation && (method === 'GET' || method === 'PATCH')) {
+    return json(res, 200, {
+      ...automation, ...body,
+      voice_if_none: {from: 'line', name: 'marin', model: 'gpt-live-1.1', problem: null},
+    });
+  }
   if (method !== 'GET') return false;
 
   switch (pathname) {
@@ -222,6 +245,8 @@ async function answerApi(req, res, method, pathname, query) {
       return json(res, 200, [LINE]);
     case `/api/datasources/${LINE_ID}`:
       return json(res, 200, LINE);
+    case '/api/resources': // The workspace templates to choose from.
+      return json(res, 200, {resources: []});
     case '/api/projects':
       return json(res, 200, [PROJECT]);
     case `/api/projects/${PROJECT_ID}`:
@@ -290,6 +315,10 @@ async function answerApi(req, res, method, pathname, query) {
       return json(res, 200, {
         groups: [{group: 'Hotel', provider: 'hotel', configured: true, models: ['hotel-chat']}], auxiliary_models: [], vision_models: [], whisper_models: [], tts_models: [], embedding_models: [],
         search_models: [], fetch_models: [], configured_providers: ['hotel'],
+        live_voice_models: [
+          {id: 'gpt-live-1.1', label: 'GPT-Live 1.1', configured: true},
+          ...(state.scenario.noGateway ? [] : [{id: PIPELINE_MODEL, label: 'Hotel evening (German and English, on our own machine)', configured: true}]),
+        ],
       });
     case '/api/voice/capabilities':
       return json(res, 200, {tts: false, stt: false});
@@ -348,7 +377,8 @@ const EVENTS = [
 function automations() {
   const row = (n, name, more) => ({
     id: `aaaaaaaa-0000-4000-8000-00000000000${n}`, owner_id: USER_ID, project_id: null, name, description: null,
-    trigger_type: 'live', trigger_connector_id: LINE_ID, job_shape: null, cron_expr: null, timezone: 'UTC',
+    trigger_type: 'live', trigger_connector_id: LINE_ID,
+    job_shape: {primary_connector: 'reception', execution: {connectors: {reception: {ref: {uid: LINE_ID}}}}}, cron_expr: null, timezone: 'UTC',
     catchup_window_seconds: 0, event_filter: null, enabled: true, expert: 'worker', expert_id: null, prompt: 'Help.',
     config_override: {}, autonomy: 'full', priority: 5, max_chain_depth: 3, max_fires_per_day: 100,
     fires_today_count: 0, fires_today_date: null, next_run_at: null, last_scheduled_at: null, last_dispatched_at: null,
@@ -359,7 +389,7 @@ function automations() {
     row(1, state.scenario.name ?? 'Front desk'),
     row(2, 'Workshop', {live_start: {available: false, offer_required: true}}),
     row(3, 'Night desk', {enabled: false}),
-    row(4, 'Morning report', {trigger_type: 'cron', trigger_connector_id: null, cron_expr: '0 6 * * *', live_start: undefined}),
+    row(4, 'Morning report', {trigger_type: 'cron', trigger_connector_id: null, job_shape: null, cron_expr: '0 6 * * *', live_start: undefined}),
   ];
 }
 

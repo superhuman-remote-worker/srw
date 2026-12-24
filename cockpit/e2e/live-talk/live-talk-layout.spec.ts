@@ -1,5 +1,5 @@
 import type {Page} from '@playwright/test';
-import {bar, call, callButton, expect, gateway, inBar, open, test} from './harness';
+import {bar, call, callButton, expect, gateway, inBar, open, picture, test} from './harness';
 
 /**
  * The bar of a running talk at the sizes and in the languages it must hold,
@@ -27,21 +27,6 @@ const LINES = [
   ['user', 'Six would be perfect. The booking runs under Donaudampfschifffahrtsgesellschaftskapitän.'],
   ['assistant', 'Done: a table for two at six.'],
 ];
-
-async function picture(page: Page, name: string): Promise<void> {
-  const directory = process.env['LIVE_TALK_CAPTURE'];
-  if (!directory) return;
-  // Not in the middle of a fade from one page or state to the next.
-  await page.evaluate(() =>
-    Promise.all(
-      document
-        .getAnimations()
-        .filter((animation) => Number.isFinite(animation.effect?.getComputedTiming().endTime))
-        .map((animation) => animation.finished.catch(() => null)),
-    ),
-  );
-  await page.screenshot({path: `${directory}/${test.info().project.name.replace('layout-', '')}-${name}.png`});
-}
 
 /** Everything in the bar is on the screen, nothing lies over another, and the page keeps the rest. */
 async function assertLayout(page: Page, state: string): Promise<void> {

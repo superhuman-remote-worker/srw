@@ -154,6 +154,25 @@ export const routes: Routes = [
       import('./views/workspaces/workspace-template-editor.component').then((m) => m.WorkspaceTemplateEditorComponent),
     canActivate: [authGuard],
   },
+  // The voices a live job speaks with, the sixth Customize tab.
+  {
+    path: 'voice-pipelines',
+    loadComponent: () =>
+      import('./views/voice-pipelines/voice-pipelines-page.component').then((m) => m.VoicePipelinesPageComponent),
+    canActivate: [authGuard],
+  },
+  {
+    path: 'voice-pipelines/new',
+    loadComponent: () =>
+      import('./views/voice-pipelines/voice-pipeline-editor.component').then((m) => m.VoicePipelineEditorComponent),
+    canActivate: [authGuard],
+  },
+  {
+    path: 'voice-pipelines/:uid',
+    loadComponent: () =>
+      import('./views/voice-pipelines/voice-pipeline-editor.component').then((m) => m.VoicePipelineEditorComponent),
+    canActivate: [authGuard],
+  },
   // Automations loads on demand: the schedule editor is the only screen that
   // needs cronstrue + cron-parser, and both are CommonJS, so keeping the route
   // eager taxed every page load with a cron library it would never call.

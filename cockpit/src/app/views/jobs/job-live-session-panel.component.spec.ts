@@ -237,7 +237,16 @@ describe('JobLiveSessionPanelComponent / JobLiveSessionCardComponent', () => {
     const talk = session({ from_number: null, to_number: null, place: 'Lobby display' });
     const { root } = mount([], talk);
     expect(root.querySelector('h3')?.textContent).toBe('Lobby display');
-    expect(root.querySelector('.session-route')?.textContent?.trim()).toBe('Incoming');
+    expect(root.querySelector('.session-route')?.textContent?.trim()).toBe('Started from a page');
+    expect(root.querySelector('.direction-icon')?.textContent?.trim()).toBe('web');
+  });
+
+  it.each([
+    [undefined, session()],
+    ['Voice: Evening voice', session({ voice: { name: 'Evening voice' } })],
+  ])('names the voice only when the server says it: %s', (words, initial) => {
+    const { root } = mount([], initial);
+    expect(root.querySelector('.session-voice')?.textContent?.replace(/\s+/g, ' ').trim()).toBe(words);
   });
 
   it('has a heading without a number and without a place', () => {

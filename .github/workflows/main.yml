@@ -2353,6 +2353,7 @@ jobs:
           tests/test_voice_gateway_places.py tests/test_voice_gateway_meeting.py
           tests/test_voice_gateway_config.py tests/test_voice_gateway_asterisk_render.py
           tests/test_voice_gateway_asterisk_media.py tests/test_voice_gateway_asterisk_source.py
+          tests/test_voice_gateway_browser_talk_gate.py
 
   # SRW's voice gateway (local phone lines): its pipeline tests first, then
   # the image; the release chart pins its digest.

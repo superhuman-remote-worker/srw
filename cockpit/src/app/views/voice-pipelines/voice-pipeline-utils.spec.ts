@@ -1,0 +1,136 @@
+import {describe, expect, it} from 'vitest';
+import {readFileSync} from 'node:fs';
+import {MAX_VOICE_TEXT, VoiceDocument, isGptLive} from '../../core/models/voice.model';
+import {VoiceFormValue, copyOf, emptyVoice, fieldRefusal, fromVoice, resourceName, toVoice, voicesOf, withKind} from './voice-pipeline-utils';
+
+const STORED: VoiceDocument = {
+  apiVersion: 'srw/v1alpha1', kind: 'Expert',
+  metadata: {
+    name: 'front-desk', scope: {kind: 'Project', name: 'p-1'}, tags: ['evening'],
+    annotations: {'srw.io/display-name': 'Front desk', 'srw.io/description': 'Evenings', 'srw.io/color': '#112233'},
+  },
+  spec: {
+    runtime: {
+      adapter: 'srw/v1',
+      config: {config: {driver: 'live', live: {
+        prompt: 'Speak warmly.',
+        engine: {model: 'gpt-live-1.1', voice: 'marin', voice_label: 'Marin, calm', speech_eagerness: 'low'},
+      }}},
+    },
+  },
+};
+const engine = (doc: VoiceDocument) => doc.spec.runtime.config.config.live.engine;
+
+describe('a voice as a form', () => {
+  it('reads a stored voice and writes the same document back', () => {
+    expect(toVoice(fromVoice(STORED), STORED)).toEqual(STORED);
+  });
+
+  it('changes only what the form holds and keeps the rest of the document', () => {
+    const doc = toVoice({...fromVoice(STORED), displayName: ' Night desk ', prompt: '  '}, STORED);
+    expect(doc.metadata).toEqual({...STORED.metadata, annotations: {...STORED.metadata.annotations, 'srw.io/display-name': 'Night desk'}});
+    expect(doc.spec.runtime.config.config.live).toEqual({engine: engine(STORED)});
+    expect(STORED.metadata.annotations!['srw.io/display-name']).toBe('Front desk');
+  });
+
+  it('writes a new voice as a live expert named after what a person typed', () => {
+    const value: VoiceFormValue = {...emptyVoice({kind: 'Account', name: 'me'}), displayName: 'Straße & Café, abends', kind: 'gpt-live'};
+    value.engines['gpt-live'] = {model: 'gpt-live-1.1', voice: ' ', voice_label: '', speech_eagerness: undefined};
+    expect(toVoice(value)).toEqual({
+      apiVersion: 'srw/v1alpha1', kind: 'Expert',
+      metadata: {name: 'strasse-cafe-abends', scope: {kind: 'Account', name: 'me'}, annotations: {'srw.io/display-name': 'Straße & Café, abends'}},
+      spec: {runtime: {adapter: 'srw/v1', config: {config: {driver: 'live', live: {engine: {model: 'gpt-live-1.1'}}}}}},
+    });
+  });
+
+  it('keeps the values of the other kind, and stores only the chosen one', () => {
+    const value = fromVoice(STORED);
+    expect(value.kind).toBe('gpt-live');
+    const switched: VoiceFormValue = {...value, kind: 'pipeline', engines: {...value.engines, pipeline: {model: 'cascade-gpu'}}};
+    expect(engine(toVoice(switched, STORED))).toEqual({model: 'cascade-gpu'});
+    expect(engine(toVoice({...switched, kind: 'gpt-live'}, STORED))).toEqual(engine(STORED));
+  });
+
+  it('keeps what a voice of the gateway carries although the form does not show it', () => {
+    const doc = structuredClone(STORED);
+    doc.spec.runtime.config.config.live.engine = {model: 'cascade-gpu', voice: 'thorsten'};
+    const value = fromVoice(doc);
+    expect(value.kind).toBe('pipeline');
+    expect(toVoice(value, doc)).toEqual(doc);
+  });
+
+  it('copies a voice into the own ones under a new name', () => {
+    const copy = copyOf(STORED, 'Front desk (copy)');
+    expect(copy).toMatchObject({displayName: 'Front desk (copy)', prompt: 'Speak warmly.', scope: {kind: 'Account', name: 'me'}});
+    expect(toVoice(copy).metadata.name).toBe('front-desk-copy');
+  });
+});
+
+describe('the two kinds', () => {
+  const row = (id: string) => ({id, label: id.toUpperCase(), configured: true});
+  const both = [row('cascade-gpu'), row('gpt-live-1.1'), row('cascade-cpu')];
+
+  it('tell GPT-Live from the voices of the gateway', () => {
+    expect(voicesOf('gpt-live', both).map((m) => m.id)).toEqual(['gpt-live-1.1']);
+    expect(voicesOf('pipeline', both).map((m) => m.id)).toEqual(['cascade-gpu', 'cascade-cpu']);
+  });
+
+  it('take the only model there is, and leave a choice among several open', () => {
+    const value = emptyVoice({kind: 'Account', name: 'me'});
+    expect(withKind(value, 'gpt-live', both)).toEqual({kind: 'gpt-live', engines: {pipeline: {}, 'gpt-live': {model: 'gpt-live-1.1'}}});
+    expect(withKind(value, 'pipeline', both)).toEqual({kind: 'pipeline', engines: {pipeline: {}, 'gpt-live': {}}});
+  });
+
+  it('keep what stood there before', () => {
+    const value = fromVoice(STORED);
+    expect(withKind({...value, engines: {...value.engines, 'gpt-live': {model: 'gpt-live-1'}}}, 'gpt-live', both).engines['gpt-live'])
+      .toEqual({model: 'gpt-live-1'});
+  });
+});
+
+describe('resourceName', () => {
+  it.each([
+    ['Grüße, Zürich!', 'grusse-zurich'],
+    ['  --Front   desk-- ', 'front-desk'],
+    ['7 to 9', '7-to-9'],
+    [`${'a'.repeat(62)} b`, 'a'.repeat(62)],
+  ])('makes of %j a name the server takes', (typed, name) => {
+    expect(resourceName(typed)).toBe(name);
+  });
+
+  it('finds a name for letters it cannot write, each time another', () => {
+    const [one, two] = [resourceName('日本語'), resourceName('日本語')];
+    expect(one).toMatch(/^voice-[0-9a-f]{8}$/);
+    expect(two).not.toBe(one);
+  });
+});
+
+describe('fieldRefusal', () => {
+  it.each([
+    ['live.prompt: 12 characters too long. All texts share 48000.', {field: 'prompt', message: '12 characters too long. All texts share 48000.'}],
+    ['live.engine.model: name the live voice model the voice speaks with', {field: 'model', message: 'name the live voice model the voice speaks with'}],
+    ['live.engine.voice: expected a name', {field: 'voice', message: 'expected a name'}],
+    ['live.engine.voice_label: expected a name', {field: 'voice_label', message: 'expected a name'}],
+    ['live.engine.speech_eagerness: one of low, medium, high', {field: 'speech_eagerness', message: 'one of low, medium, high'}],
+    ['live.greeting: belongs to the live job', null],
+    ['Something else: went wrong', null],
+  ])('puts %j where it belongs', (detail, expected) => {
+    expect(fieldRefusal(detail)).toEqual(expected);
+  });
+});
+
+describe('what the server says too', () => {
+  const python = readFileSync('../src/orchestrator/services/live/instructions.py', 'utf8');
+
+  it('counts to the same number', () => {
+    const [, tokens, each] = /^MAX_INSTRUCTION_CHARS = ([\d_]+) \* (\d+)$/m.exec(python)!;
+    expect(MAX_VOICE_TEXT).toBe(Number(tokens.replace(/_/g, '')) * Number(each));
+  });
+
+  it('knows GPT-Live by the same beginning of a name', () => {
+    const [, prefix] = /^GPT_LIVE_MODEL_PREFIX = "([^"]+)"$/m.exec(python)!;
+    expect(isGptLive(` ${prefix.toUpperCase()}-9`)).toBe(true);
+    expect(isGptLive(`my-${prefix}`)).toBe(false);
+    expect(isGptLive(null)).toBe(false);
+  });
+});

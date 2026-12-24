@@ -251,7 +251,9 @@ class TestValidateConfig:
     @pytest.mark.asyncio
     async def test_a_create_without_config_is_refused(self):
         error = await _refused(None)
-        assert error.status_code == 400 and "live voice model" in error.detail
+        assert error.status_code == 400
+        # The type's own title: a page can call the line too.
+        assert error.detail == "A voice line needs a live voice model"
 
     @pytest.mark.asyncio
     async def test_an_update_without_config_keeps_the_stored_one(self):
@@ -266,7 +268,8 @@ class TestValidateConfig:
         error = await _refused(
             {"model": "gpt-live-1"}, connection_url="sip:line@example.test"
         )
-        assert error.status_code == 400 and "no URL" in error.detail
+        assert error.status_code == 400
+        assert error.detail == "A voice line connector has no URL"
 
 
 class TestValidateTheEngineHost:

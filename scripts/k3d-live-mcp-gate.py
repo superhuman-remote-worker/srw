@@ -43,7 +43,12 @@ measure before and after a change of SRW.
 
   .venv/bin/python scripts/k3d-live-mcp-gate.py                     # the plan
   .venv/bin/python scripts/k3d-live-mcp-gate.py --run \\
-      --confirm LOCAL-K3D-DISPOSABLE --advertise-host 172.18.0.1    # everything
+      --confirm LOCAL-K3D-DISPOSABLE --advertise-host 192.168.1.20  # everything
+
+``--advertise-host`` is an address of this machine that the phone line's pod may
+reach. An installation refuses drivers' pods its cluster and node ranges, with
+k3d usually Docker's 172.16.0.0/12 too, so the gateway of k3d's Docker network
+is not one of them; an address in the local network is.
 
 Before and after a change, then side by side (reads two files, no cluster):
 
@@ -66,20 +71,13 @@ import asyncio
 import base64
 import contextlib
 import importlib.util
-import ipaddress
 import json
-import math
-import re
 import secrets
-import ssl
-import statistics
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 import uuid
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -95,10 +93,24 @@ from mcp.types import ToolAnnotations  # noqa: E402
 
 from tests._fake_gpt_live import FakeGptLive  # noqa: E402
 
-CONTEXT = "k3d-srw"
-NAMESPACE = "srw"
-LOCAL_CONFIRMATION = "LOCAL-K3D-DISPOSABLE"
-BASE_URL = "https://localhost"
+
+def _shared() -> Any:
+    script = Path(__file__).with_name("k3d_live_gate.py")
+    spec = importlib.util.spec_from_file_location("k3d_live_gate", script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+base = _shared()
+LOCAL_CONFIRMATION = base.LOCAL_CONFIRMATION
+BASE_URL = base.BASE_URL
+WORDS, DELETE_PATHS = base.WORDS, base.DELETE_PATHS
+JOB_ENDED, JOB_ENDED_WELL = base.JOB_ENDED, base.JOB_ENDED_WELL
+ENABLED_MODELS_SQL = base.ENABLED_MODELS_SQL
+new_label, holds, spread = base.new_words, base.holds, base.spread
+line_ready_sql, sql_literal = base.line_ready_sql, base.sql_literal
+
 PHASES = {
     "control": "a talk without the connector: no label in it, no call at the server",
     "lookup": "the answer holds the label, also after the thing was moved",
@@ -122,13 +134,6 @@ POD_EVENT = "srw_"
 #: The names a job's request gives its server (agent/connectors/mcp.py).
 JOB_META_KEY = "srw.io/job-id"
 LIVE_SESSION_META_KEY = "srw.io/live-session-id"
-JOB_ENDED_WELL = ("completed", "pending_review")
-JOB_ENDED = (*JOB_ENDED_WELL, "failed", "cancelled")
-
-_GATE_ID = re.compile(r"^lmg-[0-9a-f]{8}$")
-_MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:-]{0,99}$")
-_LABEL = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
-
 ITEMS = (
     "ladder",
     "projector",
@@ -161,17 +166,6 @@ ITEMS = (
     "tile cutter",
     "rope",
 )
-#: Plain words: a model writes them the same way every time, which it does not
-#: do with numbers on a phone line ("four two", "42", "4-2").
-WORDS = (
-    "amber anchor apricot badger bamboo barley beacon birch bramble bronze "
-    "cactus canyon cedar cherry cobalt comet copper coral cotton crane "
-    "dahlia desert dolphin dragon ember falcon feather fennel fjord flint "
-    "garnet ginger glacier granite hazel heron indigo island ivory jasmine "
-    "juniper lantern lavender lemon lilac lobster magnet mango maple marble "
-    "meadow mustard nutmeg olive orchid otter pebble pepper plum quartz "
-    "raven saffron sparrow velvet walnut willow"
-).split()
 
 
 # ---------------------------------------------------------------------------
@@ -181,37 +175,20 @@ WORDS = (
 
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    p.add_argument("--context", default=CONTEXT)
-    p.add_argument("--namespace", default=NAMESPACE)
-    p.add_argument("--run", action="store_true", help="touch the cluster")
-    p.add_argument("--confirm", default="", help=f"must be {LOCAL_CONFIRMATION}")
-    p.add_argument(
-        "--advertise-host",
-        default="",
-        help="this machine's private address that k3d's pods reach, such as the "
-        "gateway of k3d's Docker network",
-    )
+    base.add_arguments(p, prefix="lmg")
+    p.add_argument("--advertise-host", default="", help=base.ADVERTISE_HOST_HELP)
     p.add_argument("--engine-port", type=int, default=18450)
-    p.add_argument("--mcp-port", type=int, default=18451)
-    p.add_argument(
-        "--model", default="DeepSeek-V4.1-Flash", help="the job's chat model"
-    )
+    p.add_argument("--mcp-port", type=int, default=18461)
     p.add_argument(
         "--protocol",
         choices=("current", "sessions"),
         default="current",
         help="the MCP protocol the server speaks",
     )
-    p.add_argument(
-        "--only", default="", help="phases to run, comma-separated (default: all)"
-    )
     p.add_argument("--questions", type=int, default=20)
     p.add_argument(
         "--pause", type=float, default=3.0, help="seconds between two questions"
     )
-    p.add_argument("--answer-timeout", type=float, default=120.0)
-    p.add_argument("--attach-timeout", type=float, default=240.0)
-    p.add_argument("--finish-timeout", type=float, default=600.0)
     p.add_argument("--label", default="run", help="names the measurement")
     p.add_argument("--out", default="", help="write the measurement to this file")
     p.add_argument(
@@ -220,58 +197,24 @@ def parser() -> argparse.ArgumentParser:
         metavar=("BEFORE", "AFTER"),
         help="only print two measurements side by side",
     )
-    p.add_argument("--admin-user", default="test")
-    p.add_argument("--admin-password", default="srw-k3d-dev-test")
-    p.add_argument("--gate-id", default="")
-    p.add_argument(
-        "--sweep",
-        action="store_true",
-        help="only remove what the run named by --gate-id left behind",
-    )
     return p
 
 
-def private_address(value: str) -> bool:
-    """An IPv4 address this machine may listen on without being public."""
-    try:
-        address = ipaddress.IPv4Address(value)
-    except ValueError:
-        return False
-    return address.is_private and not (
-        address.is_loopback or address.is_unspecified or address.is_link_local
-    )
-
-
 def chosen_phases(only: str) -> list[str]:
-    """The phases to run, in the plan's order; ValueError for an unknown one."""
-    names = [name.strip() for name in only.split(",") if name.strip()]
-    unknown = sorted(set(names) - set(PHASES))
-    if unknown:
-        raise ValueError(f"unknown phase: {', '.join(unknown)}")
-    return [name for name in PHASES if not names or name in names]
+    return base.chosen(PHASES, only)
 
 
 def refusal(args: argparse.Namespace) -> str | None:
     """Why this invocation is outside the local, disposable boundary."""
-    if args.context != CONTEXT or args.namespace != NAMESPACE:
-        return f"only the context {CONTEXT} and the namespace {NAMESPACE} are allowed"
-    if args.run != (args.confirm == LOCAL_CONFIRMATION):
-        return f"--run needs --confirm {LOCAL_CONFIRMATION}, and only together"
-    if args.gate_id and not _GATE_ID.match(args.gate_id):
-        return "--gate-id looks like lmg-<8 hex digits>"
-    if args.sweep and not (args.run and args.gate_id):
-        return "--sweep removes things: it needs --run, --confirm and --gate-id"
-    if not _MODEL.match(args.model):
-        return "--model is not a model id"
-    if not _LABEL.match(args.label):
+    problem = base.refusal(args)
+    if problem:
+        return problem
+    if not base.LABEL.match(args.label):
         return "--label is letters, digits, dots, dashes and underscores"
     if not 1 <= args.questions <= len(ITEMS):
         return f"--questions is 1 to {len(ITEMS)}: each thing is asked for once"
-    if (
-        args.pause < 0
-        or min(args.answer_timeout, args.attach_timeout, args.finish_timeout) <= 0
-    ):
-        return "the time limits are positive numbers of seconds"
+    if args.pause < 0:
+        return "--pause is a number of seconds"
     ports = (args.engine_port, args.mcp_port)
     if ports[0] == ports[1] or not all(1024 <= port <= 65535 for port in ports):
         return "--engine-port and --mcp-port are two different ports from 1024 on"
@@ -279,29 +222,14 @@ def refusal(args: argparse.Namespace) -> str | None:
         chosen_phases(args.only)
     except ValueError as error:
         return f"--only: {error}"
-    if args.run and not args.sweep and not private_address(args.advertise_host):
-        return (
-            "--advertise-host is a private IPv4 address of this machine that the "
-            "cluster's pods reach (the gateway of k3d's Docker network)"
-        )
+    if args.run and not args.sweep and not base.private_address(args.advertise_host):
+        return f"--advertise-host is {base.ADVERTISE_HOST_HELP}"
     return None
 
 
 # ---------------------------------------------------------------------------
 # The storeroom: what the MCP server knows
 # ---------------------------------------------------------------------------
-
-
-def new_label() -> str:
-    """Three random words; one chance in about 290,000 to guess them."""
-    return " ".join(secrets.SystemRandom().sample(WORDS, 3))
-
-
-def holds(text: str, label: str) -> bool:
-    """Whether ``text`` gives ``label``: its words in order, whatever the
-    model put between them ("amber, falcon and coral")."""
-    words = (re.escape(word) for word in label.lower().split())
-    return re.search(r"\b.*?\b".join(words), text.lower(), re.DOTALL) is not None
 
 
 @dataclass
@@ -615,22 +543,6 @@ class Asked:
         )
 
 
-def percentile(values: Sequence[float], share: float) -> float:
-    """The nearest-rank percentile: a value that was really measured."""
-    ordered = sorted(values)
-    return ordered[max(0, math.ceil(share * len(ordered)) - 1)]
-
-
-def spread(values: Sequence[float]) -> dict[str, float] | None:
-    if not values:
-        return None
-    return {
-        "median": round(statistics.median(values), 2),
-        "p90": round(percentile(values, 0.9), 2),
-        "longest": round(max(values), 2),
-    }
-
-
 def measurement(
     asked: Sequence[Asked], *, label: str, model: str, protocol: str, gate_id: str
 ) -> dict[str, Any]:
@@ -716,31 +628,6 @@ class Talk:
 # ---------------------------------------------------------------------------
 
 
-def sql_literal(value: Any) -> str:
-    text = str(value)
-    if "\x00" in text:
-        raise ValueError("NUL in a SQL literal")
-    return "'" + text.replace("'", "''") + "'"
-
-
-#: The enabled chat models, by the id a job takes (not the label).
-ENABLED_MODELS_SQL = (
-    "SELECT model_id FROM models WHERE enabled AND 'chat' = ANY(capabilities) "
-    "ORDER BY model_id;\n"
-)
-
-
-def line_ready_sql(connector_id: str) -> str:
-    """Counts the phone line's ready pods, as the hand-over looks for one
-    (orchestrator/services/live/pods.py)."""
-    return (
-        "SELECT count(*) FROM connector_driver_identities "
-        f"WHERE connector_id = {sql_literal(connector_id)} AND revoked_at IS NULL "
-        "AND removed_at IS NULL AND replaced_at IS NULL AND ready_at IS NOT NULL "
-        "AND credential_generation IS NOT NULL AND image_digest IS NOT NULL;\n"
-    )
-
-
 def session_sql(provider_id: str) -> str:
     return (
         "SELECT id, status, coalesce(job_id::text,''), "
@@ -776,7 +663,8 @@ def fixtures_sql(gate_id: str) -> str:
         f"SELECT 'automation', id FROM automations WHERE name = {name};\n"
         "SELECT 'job', id FROM jobs WHERE project_id IN "
         f"(SELECT id FROM projects WHERE name = {name});\n"
-        f"SELECT 'connector', id FROM datasources WHERE name LIKE {like};\n"
+        f"SELECT 'connector', id FROM datasources WHERE name LIKE {like} "
+        "AND type IN ('gpt_live_sip', 'mcp');\n"  # the project's own go with it
         f"SELECT 'model', id FROM models WHERE model_id = {name};\n"
         f"SELECT 'endpoint', id FROM llm_endpoints WHERE label = {name};\n"
         f"SELECT 'project', id FROM projects WHERE name = {name};\n"
@@ -803,32 +691,22 @@ def key_in_audit_sql(key: str, job_ids: Sequence[str]) -> str:
     )
 
 
-#: Deleting a fixture through the API, by its kind in :func:`fixtures_sql`.
-DELETE_PATHS = {
-    "automation": "/api/automations/{}",
-    "job": "/api/jobs/{}",
-    "connector": "/api/datasources/{}",
-    "model": "/api/admin/providers/models/{}",
-    "endpoint": "/api/admin/providers/endpoints/{}",
-    "project": "/api/projects/{}",
-}
-
-
 # ---------------------------------------------------------------------------
 # The gate
 # ---------------------------------------------------------------------------
 
 
-class Gate:
+class Gate(base.LiveGate):
+    phases = PHASES
+
     def __init__(self, args: argparse.Namespace) -> None:
-        self.args = args
-        self.gate_id = args.gate_id or "lmg-" + secrets.token_hex(4)
-        self.kubectl = ("kubectl", "--context", CONTEXT, "--namespace", NAMESPACE)
-        self.engine_key = "sk-gate-" + secrets.token_urlsafe(24)
-        self.mcp_key = "gate-" + secrets.token_urlsafe(24)
+        super().__init__(args)
+        self.engine_key = self.new_key("sk-gate-")
+        self.mcp_key = self.new_key("gate-")
         self.webhook_secret = (
             "whsec_" + base64.b64encode(secrets.token_bytes(24)).decode()
         )
+        self.keys.append(self.webhook_secret)
         self.room = Storeroom()
         self.mcp = SERVERS[args.protocol](
             self.room, args.advertise_host, args.mcp_port, self.mcp_key
@@ -836,116 +714,33 @@ class Gate:
         self.engine = TimedGptLive(
             api_key=self.engine_key, host=args.advertise_host, port=args.engine_port
         )
-        self.failed: list[str] = []
-        self.jobs: list[str] = []
-        self.started_at = time.time()
         self.connectors: dict[str, str] = {}
         self.automation = ""
-        self._token = ""
-        self._tls = ssl.create_default_context()
-        self._tls.check_hostname = False
-        self._tls.verify_mode = ssl.CERT_NONE
 
-    # -- plumbing ----------------------------------------------------------
-
-    def scrub(self, text: str) -> str:
-        for secret in (
-            self.engine_key,
-            self.mcp_key,
-            self.webhook_secret,
-            self._token,
-        ):
-            if secret:
-                text = text.replace(secret, "<key>")
-        return text
-
-    def check(self, name: str, ok: Any, detail: Any = "") -> bool:
-        """Print one check; the detail only explains one that failed."""
-        print(f"  {'PASS' if ok else 'FAIL'}  {name}")
-        if not ok:
-            self.failed.append(name)
-            if detail != "":
-                print(f"        {self.scrub(str(detail))[:600]}")
-        return bool(ok)
-
-    def _psql(self, sql: str, *, audit: bool = False) -> str:
-        pod, user, database = (
-            ("srw-auditdb-0", "srw", "srw_audit")
-            if audit
-            else ("srw-postgres-0", "srw", "srw")
-        )
-        done = subprocess.run(
-            [*self.kubectl, "exec", "-i", pod, "--"]
-            + ["psql", "-U", user, "-d", database, "-qAt", "-v", "ON_ERROR_STOP=1"],
-            input=sql,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        if done.returncode:
-            raise RuntimeError("psql failed: " + self.scrub(done.stderr.strip()))
-        return done.stdout.strip()
-
-    async def psql(self, sql: str, *, audit: bool = False) -> str:
-        # In a thread: the fake engine and the MCP server share this loop.
-        return await asyncio.to_thread(self._psql, sql, audit=audit)
-
-    def _login(self) -> str:
-        script = Path(__file__).with_name("k3d_gate_oauth.py")
-        spec = importlib.util.spec_from_file_location("k3d_gate_oauth", script)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        return module.access_token(
-            self.args.admin_user, self.args.admin_password, kubectl=self.kubectl
+    def headline(self) -> str:
+        return (
+            f"live MCP gate {self.gate_id}: model {self.args.model}, "
+            f"protocol {self.args.protocol}"
         )
 
-    def _call(self, method: str, path: str, body: Any = None) -> tuple[int, Any]:
-        for fresh in (False, True):
-            if fresh or not self._token:
-                self._token = self._login()
-            request = urllib.request.Request(
-                BASE_URL + path,
-                data=json.dumps(body).encode() if body is not None else None,
-                method=method,
-                headers={
-                    "Authorization": f"Bearer {self._token}",
-                    "Content-Type": "application/json",
-                },
-            )
-            try:
-                with urllib.request.urlopen(
-                    request, context=self._tls, timeout=90
-                ) as response:
-                    raw, status = response.read(), response.status
-            except urllib.error.HTTPError as error:
-                raw, status = error.read(), error.code
-            # A long run outlives its login.
-            if status != 401 or fresh:
-                break
-        try:
-            return status, json.loads(raw) if raw else None
-        except ValueError:
-            return status, raw.decode(errors="replace")[:300]
+    def fixtures_sql(self) -> str:
+        return fixtures_sql(self.gate_id)
 
-    async def call(self, method: str, path: str, body: Any = None) -> tuple[int, Any]:
-        return await asyncio.to_thread(self._call, method, path, body)
+    async def start(self) -> None:
+        await self.engine.start()
+        await self.mcp.start()
 
-    async def create(self, what: str, path: str, body: Any) -> str:
-        """Create one fixture; the run cannot go on without it."""
-        status, row = await self.call("POST", path, body)
-        if status not in (200, 201) or not isinstance(row, dict) or not row.get("id"):
-            raise RuntimeError(f"creating {what} failed: HTTP {status} {row}")
-        return str(row["id"])
+    async def stop(self) -> None:
+        with contextlib.suppress(Exception):
+            await self.mcp.stop()
+        with contextlib.suppress(Exception):
+            await self.engine.stop()
 
     # -- fixtures ----------------------------------------------------------
 
     async def preflight(self) -> None:
-        enabled = (await self.psql(ENABLED_MODELS_SQL)).splitlines()
-        if self.args.model not in enabled:
-            raise RuntimeError(
-                f"--model {self.args.model} is not an enabled chat model of this "
-                f"cluster. Enabled: {', '.join(enabled) or 'none'}"
-            )
+        await super().preflight()
+        await self.check_driver_reach(self.args.advertise_host)
         # From a pod, without a key: both servers answer 401 when it reaches them.
         for what, url in (
             ("the fake engine", self.engine.api_base + "/live/sessions"),
@@ -957,26 +752,6 @@ class Gate:
                     f"a pod does not reach {what} at {url}: {status or 'no answer'}. "
                     "Check --advertise-host and this machine's firewall."
                 )
-
-    def _status_from_a_pod(self, url: str) -> str:
-        program = (
-            "import sys, urllib.error, urllib.request\n"
-            "try:\n"
-            "    r = urllib.request.Request(sys.argv[1], data=b'{}')\n"
-            "    print(urllib.request.urlopen(r, timeout=5).status)\n"
-            "except urllib.error.HTTPError as e:\n"
-            "    print(e.code)\n"
-            "except Exception as e:\n"
-            "    print(type(e).__name__, e)\n"
-        )
-        done = subprocess.run(
-            [*self.kubectl, "exec", "deploy/srw-orchestrator", "-c", "orchestrator"]
-            + ["--", "python", "-c", program, url],
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        return done.stdout.strip() or done.stderr.strip()[-200:]
 
     def shape(self, *, storeroom: bool) -> dict[str, Any]:
         """The automation's connectors, with or without the MCP server."""
@@ -990,19 +765,16 @@ class Gate:
         }
 
     async def setup(self) -> None:
-        status, me = await self.call("GET", "/api/auth/me")
-        user_id = (me.get("user") or {}).get("id") if isinstance(me, dict) else None
-        if not user_id:
-            raise RuntimeError(f"the admin's own record was not read: HTTP {status}")
+        user_id = await self.own_user_id()
         name = self.gate_id
         project = await self.create(
             "the project", "/api/projects", {"name": name, "user_id": user_id}
         )
-        status, row = await self.call(
-            "PATCH", f"/api/projects/{project}", {"network_tier": "home-allowed"}
+        await self.change(
+            "the project's network",
+            f"/api/projects/{project}",
+            {"network_tier": "home-allowed"},
         )
-        if status != 200:
-            raise RuntimeError(f"the project's network was refused: {status} {row}")
         endpoint = await self.create(
             "the engine's endpoint",
             "/api/admin/providers/endpoints",
@@ -1069,40 +841,20 @@ class Gate:
             },
         )
 
-        async def ready() -> bool:
-            sql = line_ready_sql(self.connectors[LINE_ALIAS])
-            return await self.psql(sql) != "0"
-
-        # A new line's pod starts by itself; a call before that is lost.
-        if not await self.poll(ready, self.args.attach_timeout, interval=2):
-            raise RuntimeError(
-                f"the phone line's pod was not ready in "
-                f"{self.args.attach_timeout:.0f} s. Is the driver on "
-                "(connectors.drivers.gptLiveSip), and may the project's network "
-                "reach this machine?"
-            )
+        await self.line_ready(
+            self.connectors[LINE_ALIAS],
+            "Is the driver on (connectors.drivers.gptLiveSip), and may the "
+            "project's network reach this machine?",
+        )
 
     async def attach_storeroom(self, attached: bool) -> None:
-        status, row = await self.call(
-            "PATCH",
+        await self.change(
+            "the automation",
             f"/api/automations/{self.automation}",
             {"job_shape": self.shape(storeroom=attached)},
         )
-        if status != 200:
-            raise RuntimeError(f"changing the automation failed: {status} {row}")
 
     # -- a talk ------------------------------------------------------------
-
-    async def poll(
-        self, read: Callable[[], Any], timeout: float, interval: float = 1.0
-    ) -> Any:
-        """``await read()`` until it gives something, or None."""
-        deadline = time.monotonic() + timeout
-        while True:
-            value = await read()
-            if value or time.monotonic() >= deadline:
-                return value or None
-            await asyncio.sleep(interval)
 
     async def session_row(self, provider_id: str) -> list[str]:
         row = await self.psql(session_sql(provider_id))
@@ -1135,6 +887,8 @@ class Gate:
 
         async def attached() -> list[str] | None:
             row = await self.session_row(provider_id)
+            if row and row[2] and not row[3]:
+                await self.raise_if_stuck(row[2])
             return row if row and row[2] and row[3] else None
 
         row = await self.poll(attached, self.args.attach_timeout)
@@ -1173,10 +927,13 @@ class Gate:
             )
 
         with contextlib.suppress(asyncio.TimeoutError):
-            await self.engine.wait_until(
-                talk.provider_id,
-                lambda s: answer(s) is not None or s.status == "closed",
-                timeout=self.args.answer_timeout,
+            await self.unless_stuck(
+                talk.job_id,
+                self.engine.wait_until(
+                    talk.provider_id,
+                    lambda s: answer(s) is not None or s.status == "closed",
+                    timeout=self.args.answer_timeout,
+                ),
             )
         session = self.engine.session(talk.provider_id)
         result.lines = lines_since(session.commands, asked)
@@ -1193,7 +950,9 @@ class Gate:
         async def answered() -> str:
             return await self.psql(job_answer_sql(talk.session_id, result.delegation))
 
-        row = await self.poll(answered, self.args.answer_timeout)
+        row = await self.unless_stuck(
+            talk.job_id, self.poll(answered, self.args.answer_timeout)
+        )
         result.lines = lines_since(
             self.engine.session(talk.provider_id).commands, asked
         )
@@ -1211,26 +970,17 @@ class Gate:
             session.usage_seconds = round(time.monotonic() - talk.started, 1)
             await self.engine.remote_hangup(talk.provider_id)
 
-    async def job_status(self, job_id: str) -> str:
-        return await self.psql(
-            f"SELECT status FROM jobs WHERE id = {sql_literal(job_id)};\n"
-        )
-
     async def finish(self, talk: Talk) -> None:
         """Hang up and see the talk and its job end as they should."""
         await self.hang_up(talk)
 
-        async def ended() -> str | None:
-            status = await self.job_status(talk.job_id)
-            return status if status in JOB_ENDED else None
-
-        status = await self.poll(ended, self.args.finish_timeout, interval=3)
+        status = await self.job_ends(talk.job_id)
         row = await self.session_row(talk.provider_id)
         self.check("the talk ended", row[1:2] == ["ended"], row)
         self.check(
             "its job ended well",
             status in JOB_ENDED_WELL,
-            f"job {talk.job_id}: {status or await self.job_status(talk.job_id)}",
+            f"job {talk.job_id}: {status}",
         )
 
     # -- phases ------------------------------------------------------------
@@ -1335,7 +1085,9 @@ class Gate:
         self.room.hold()
         try:
             await self.begin(talk, item, self.question(item))
-            running = await self.room.asked(self.args.answer_timeout)
+            running = await self.unless_stuck(
+                talk.job_id, self.room.asked(self.args.answer_timeout)
+            )
             self.check("the tool runs", running)
             await self.hang_up(talk)
             await asyncio.sleep(3)
@@ -1399,106 +1151,18 @@ class Gate:
                 logs.stderr.strip()[-300:] or "the key is in the log",
             )
 
-    # -- cleanup -----------------------------------------------------------
+    # -- around the phases -------------------------------------------------
 
-    async def leftovers(self) -> list[tuple[str, str]]:
-        rows = (await self.psql(fixtures_sql(self.gate_id))).splitlines()
-        return [(kind, id_) for kind, id_ in (row.split("|") for row in rows)]
-
-    async def cleanup(self) -> None:
+    async def end_talks(self) -> None:
+        self.room.release()
         for provider_id, session in list(self.engine.sessions.items()):
             if session.status not in ("closed", "rejected"):
                 with contextlib.suppress(Exception):
                     await self.engine.remote_hangup(provider_id)
-        for kind, id_ in await self.leftovers():
-            # One that fails must not keep the others: what is left is
-            # counted below.
-            try:
-                if kind == "job":
-                    await self._end_job(id_)
-                status, row = await self.call("DELETE", DELETE_PATHS[kind].format(id_))
-                problem = f"HTTP {status} {row}"
-                if status in (200, 202, 204, 404):
-                    continue
-            except Exception as error:  # noqa: BLE001
-                problem = f"{type(error).__name__}: {error}"
-            print(f"        delete {kind} {id_}: {self.scrub(problem)[:300]}")
 
-        async def nothing_left() -> bool:
-            # A project may be deleted in steps after its DELETE returned.
-            return not await self.leftovers()
-
-        gone = await self.poll(nothing_left, 120, interval=5)
-        self.check(
-            "nothing of the run is left",
-            gone,
-            f"{await self.leftovers()}; later: --gate-id {self.gate_id} --sweep",
-        )
-
-    async def _end_job(self, job_id: str) -> None:
-        if await self.job_status(job_id) in JOB_ENDED:
-            return
-        await self.call("PUT", f"/api/jobs/{job_id}/cancel")
-
-        async def ended() -> bool:
-            return await self.job_status(job_id) in JOB_ENDED
-
-        await self.poll(ended, 180, interval=3)
-
-    # -- the run -----------------------------------------------------------
-
-    async def phase(self, name: str) -> None:
-        """One phase. A failure in it does not stop the later ones."""
-        print(f"{name}:")
-        try:
-            if name not in ("control", "secrets"):
-                await self.attach_storeroom(True)
-            await getattr(self, name)()
-        except Exception as error:  # noqa: BLE001 - reported, then the next one
-            self.check(
-                f"{name} ran to its end", False, f"{type(error).__name__}: {error}"
-            )
-
-    async def run(self) -> int:
-        # Each check is printed when it is done, also into a file or a pipe.
-        if hasattr(sys.stdout, "reconfigure"):
-            sys.stdout.reconfigure(line_buffering=True)
-        print(
-            f"live MCP gate {self.gate_id}: model {self.args.model}, "
-            f"protocol {self.args.protocol}"
-        )
-        try:
-            if not self.args.sweep:
-                await self.engine.start()
-                await self.mcp.start()
-                await self.preflight()
-                await self.setup()
-                for name in chosen_phases(self.args.only):
-                    await self.phase(name)
-        except Exception as error:  # noqa: BLE001 - reported, then cleaned up
-            self.check("the run got through", False, f"{type(error).__name__}: {error}")
-        finally:
-            print("cleanup:")
-            self.room.release()
-            try:
-                await self.cleanup()
-            except Exception as error:  # noqa: BLE001 - the servers still stop
-                self.check(
-                    "cleanup",
-                    False,
-                    f"{type(error).__name__}: {error}; later: "
-                    f"--gate-id {self.gate_id} --sweep",
-                )
-            finally:
-                with contextlib.suppress(Exception):
-                    await self.mcp.stop()
-                with contextlib.suppress(Exception):
-                    await self.engine.stop()
-        if self.failed:
-            print(f"FAILED: {len(self.failed)} check(s): " + "; ".join(self.failed))
-            return 1
-        print("PASSED")
-        return 0
+    async def prepare(self, name: str) -> None:
+        if name not in ("control", "secrets"):
+            await self.attach_storeroom(True)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1514,16 +1178,7 @@ def main(argv: list[str] | None = None) -> int:
         print("refused: " + problem, file=sys.stderr)
         return 2
     if not args.run:
-        print(
-            "live MCP gate (dry run; nothing is touched). "
-            f"Context {CONTEXT}, namespace {NAMESPACE}."
-        )
-        for name in chosen_phases(args.only):
-            print(f"  - {name}: {PHASES[name]}")
-        print("  - cleanup: delete what the run created")
-        print(
-            f"Run it with: --run --confirm {LOCAL_CONFIRMATION} --advertise-host <address>"
-        )
+        base.dry_run("live MCP gate", PHASES, args.only, "--advertise-host <address>")
         return 0
 
     async def run() -> int:
