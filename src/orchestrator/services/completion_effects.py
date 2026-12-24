@@ -416,6 +416,15 @@ async def run_completion_workspace_teardown(
                 await _complete_destructive_cleanup(cleanup, outcome.disposition)
             return FreedJobVM(outcome.disposition, outcome)
 
+        async def _archive_workspace() -> list[str]:
+            """The archive route. A VM that is still to be saved is no failure:
+            no clean-up is open for it, and somebody else tries again."""
+            try:
+                return list(await _archive_and_cleanup_workspace(job_id))
+            except JobVMSaveDue as due:
+                logger.info("VM of ended job %s is kept: %s", job_id, due)
+                return [*due.actions, VM_SAVE_IS_DUE]
+
         async def _capture_kubernetes_teardown_detail() -> dict[str, Any]:
             captured = await container_provisioner.capture_terminal_workspace_identity(
                 WorkspaceOwner.job(job_id)
@@ -492,9 +501,8 @@ async def run_completion_workspace_teardown(
                 )
                 is True
             )
-            if restore_pending or only_the_archive_has_the_vm(current_job):
+            if restore_pending:
                 # The idle snapshot is the last whole copy; this Pod is only partly restored.
-                # Or the archive holds the VM that this Job went on in.
                 snapshot_kwargs: dict[str, Any] = {
                     "require_snapshot": False,
                     "capture_snapshot": False,
@@ -506,6 +514,9 @@ async def run_completion_workspace_teardown(
                     "terminal_snapshot_generation": snapshot_generation,
                     "terminal_snapshot_created_at": snapshot_created_at,
                 }
+                if only_the_archive_has_the_vm(current_job):
+                    # Beside the archive of the VM that this Job went on in.
+                    snapshot_kwargs["history_only"] = True
             released = await container_provisioner.release_workspace(
                 WorkspaceOwner.job(job_id),
                 teardown_identity=teardown_identity,
@@ -763,7 +774,7 @@ async def run_completion_workspace_teardown(
                 if effect_runner is None and routes_terminal_vm_to_archive(legacy_job):
                     # Archive already admits exact VM authority. A broad legacy
                     # owner claim here would block that normal admission.
-                    cleanup_actions = await _archive_and_cleanup_workspace(job_id)
+                    cleanup_actions = await _archive_workspace()
                     return {
                         "actions": list(cleanup_actions),
                         "teardown_disposition": "completed",
@@ -793,13 +804,10 @@ async def run_completion_workspace_teardown(
                         raise RuntimeError("legacy VM cleanup supersession changed")
                     # Logical supersession never proves physical completion.
                     # The ordinary exact parent still owns archive/stop/release.
-                    cleanup_actions = await _archive_and_cleanup_workspace(job_id)
+                    cleanup_actions = await _archive_workspace()
                 elif replayed is None:
-                    cleanup_actions = await _archive_and_cleanup_workspace(job_id)
+                    cleanup_actions = await _archive_workspace()
                     await _complete_destructive_cleanup(cleanup, "completed")
-        except JobVMSaveDue as due:
-            logger.info("VM of ended job %s is kept: %s", job_id, due)
-            cleanup_actions = [VM_SAVE_IS_DUE]
         except Exception as exc:
             logger.warning(
                 "Workspace cleanup failed for job %s (non-blocking): %s",

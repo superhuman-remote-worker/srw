@@ -291,6 +291,7 @@ async def test_vm_ide_delete_stands_down_for_workspace_recovery(
     svc._vm_provisioner.release_vm_captured = AsyncMock()
     svc._vm_provisioner.delete_vm = AsyncMock(return_value=True)
     recovery_store = MagicMock()
+    recovery_store.db.get_job = AsyncMock(return_value={"context": {}})
     recovery_store.acquire_cleanup_permit = AsyncMock(
         return_value=SimpleNamespace(
             allowed=False,

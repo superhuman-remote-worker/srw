@@ -23,7 +23,7 @@ import json
 import logging
 import os
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -32,6 +32,7 @@ from uuid import UUID, uuid4
 from orchestrator.services.ssh_helpers import orchestrator_can_reach
 from orchestrator.services.vm_workspace_recovery_store import (
     _REAPABLE_JOB_STATUSES,
+    CHILD_USES_VM,
     acquire_vm_cleanup_permit,
     complete_vm_cleanup_permit,
     completed_cleanup_outcome,
@@ -173,11 +174,17 @@ def _of_this_end(context: Mapping[str, Any], digest: Any) -> bool:
 
 
 def save_tries(context: Mapping[str, Any]) -> int:
-    """Failed saves of this ended Job. Those from before its end do not count."""
+    """Failed saves of this ended Job. Those from before its end do not count.
+
+    A save that began counts from the start, so that one whose process died is
+    not forgotten. While it can still run it is left out: nobody may give the VM
+    up under it.
+    """
     vm = _object(context.get("vm"))
     if not _of_this_end(context, vm.get("snapshot_attempts_claim")):
         return 0
-    return int(vm.get("snapshot_attempts") or 0)
+    runs = vm.get("save_under_way") and time.time() < save_retry_at(context)
+    return int(vm.get("snapshot_attempts") or 0) - bool(runs)
 
 
 def save_retry_at(context: Mapping[str, Any]) -> float:
@@ -243,14 +250,26 @@ def failed_save(tries: int, claim: str | None, *, now: float) -> dict[str, Any]:
         "snapshot_attempts": tries + 1,
         "snapshot_attempts_claim": claim or "none",
         "save_retry_at": now + 60 * min(2 ** min(tries, 10), 360),
+        "save_under_way": None,
     }
 
 
-def save_under_way(tries: int, claim: str | None, *, now: float) -> dict[str, Any]:
+def save_under_way(
+    tries: int, claim: str | None, *, now: float, limit: float = END_SAVE_TIMEOUT_S
+) -> dict[str, Any]:
     """The same record while a save at the end of the Job runs."""
-    return failed_save(tries - 1, claim, now=now) | {
-        "save_retry_at": now + END_SAVE_TIMEOUT_S
+    return failed_save(tries, claim, now=now) | {
+        "save_retry_at": now + limit,
+        "save_under_way": True,
     }
+
+
+#: And after one that succeeded.
+SAVE_SUCCEEDED = {
+    "snapshot_attempts": 0,
+    "save_retry_at": None,
+    "save_under_way": None,
+}
 
 
 def max_save_tries() -> int:
@@ -379,6 +398,30 @@ async def save_job_vm(
     return True
 
 
+async def save_is_there(
+    db: Any, snapshots: Any, *, job_id: str, generation: str
+) -> bool:
+    """Whether the store still has the archive that the mark of the save names.
+    If not, the mark goes: the VM is not saved.
+
+    For whoever is about to delete the disk, because afterwards that archive is
+    all there is. Raises when the store gives no clear answer.
+    """
+    job = await db.get_job(job_id)
+    context = _object((job or {}).get("context"))
+    if not _object(_object(context.get("vm")).get(FINAL_SAVE_KEY)).get("saved_at"):
+        return False
+    size = _object(context.get("snapshot")).get("size_compressed_bytes")
+    if await snapshots.snapshot_is_stored(job_id, size=size):
+        return True
+    logger.info("The store does not have the save of the VM of job %s", job_id)
+    if not await db.merge_vm_context_if_provision_generation(
+        job_id, generation, {FINAL_SAVE_KEY: None}
+    ):
+        raise RuntimeError("the record of the save could not be taken back")
+    return False
+
+
 async def admit_job_disk_purge(
     recovery_store: Any, *, job_id: str, identity: Any
 ) -> tuple[Any, bool]:
@@ -463,7 +506,10 @@ class JobVMSaveDue(RuntimeError):
 
     No clean-up is open, so Resume, Delete and the next report of the Job are
     free. The reaper (pinned) or the minute pass (stateless) tries again.
+    ``actions``: what the end of the Job did before it came to the VM.
     """
+
+    actions: Sequence[str] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -518,6 +564,30 @@ class _End:
             **asked,
         )
 
+    async def later(self, before: Mapping[str, Any], why: str) -> JobVMSaveDue:
+        """The usual pause for something that is no failed save. ``before`` is
+        the record of when this end began, so a try since then does not count."""
+        tries = save_tries(before)
+        pause = failed_save(tries, claim_digest(before), now=time.time())
+        await self.note(pause | {"snapshot_attempts": tries})
+        return JobVMSaveDue(why)
+
+    async def save_is_there(self) -> bool:
+        """See :func:`save_is_there`. Without a clear answer the VM stays."""
+        if not store_is_configured(self.snapshots):
+            return False
+        try:
+            return await save_is_there(
+                self.db,
+                self.snapshots,
+                job_id=self.job_id,
+                generation=self.identity.provision_generation,
+            )
+        except Exception as exc:
+            raise JobVMSaveDue(
+                f"the store does not say whether it has the save: {exc!r}"
+            ) from exc
+
     async def disk_can_stay(self, context: Mapping[str, Any]) -> bool:
         """Whether this VM can go without its disk.
 
@@ -526,11 +596,11 @@ class _End:
         """
         try:
             takes = await self.provisioner.vm_takes_its_disk(self.job_id, self.identity)
-        except Exception:
-            logger.warning(
-                "Disk of the VM of ended job %s could not be asked for",
+        except Exception as exc:
+            logger.info(
+                "Disk of the VM of ended job %s could not be asked for: %r",
                 self.job_id,
-                exc_info=True,
+                exc,
             )
             takes = None
         if takes is False:
@@ -579,21 +649,23 @@ class _End:
                 == "matched"
             )
 
+        saved = False
         try:
             async with asyncio.timeout(END_SAVE_TIMEOUT_S):
-                if await save_job_vm(
+                saved = await save_job_vm(
                     self.db,
                     self.snapshots,
                     job_id=self.job_id,
                     identity=self.identity,
                     still_current=still_current,
-                ):
-                    await self.note({"snapshot_attempts": 0, "save_retry_at": None})
-                    return True
-        except Exception:
-            logger.warning(
-                "Save of the VM of ended job %s failed", self.job_id, exc_info=True
-            )
+                )
+        except Exception as exc:
+            # The warning comes once: when it is given up, or the VM must stay.
+            logger.info("Save of the VM of ended job %s failed: %r", self.job_id, exc)
+        if saved:
+            await self.note(SAVE_SUCCEEDED)
+            if await self.save_is_there():
+                return True
         await self.note(failed_save(tries, claim, now=time.time()))
         if await given_up(tries + 1):
             return False
@@ -615,7 +687,8 @@ async def free_ended_job_vm(
     The save runs without an open clean-up. When it fails, nothing is deleted
     and :class:`JobVMSaveDue` is raised; after ``max_save_tries`` the VM goes and
     its disk stays, until a person deletes the Job. A clean-up that is open
-    already is finished as what it is, unless the Job went on since.
+    already is finished as what it is, unless the Job went on since. While a
+    child still works in the VM nothing is saved, counted or deleted.
 
     ``by_person``: a person deletes the Job for good, so nothing is saved, and a
     VM whose guest does not answer is stopped from outside.
@@ -655,12 +728,21 @@ async def free_ended_job_vm(
             if keep_disk and not await end.disk_can_stay(context):
                 raise JobVMSaveDue("another workspace of the job is to be saved first")
             keep = keep_disk
+            if not keep:
+                await end.save_is_there()
     cleanup = await end.admit(purge_disk=not keep, by_person=by_person)
     if not cleanup.allowed and cleanup.reason == "disk_not_saved":
         keep = not await end.save()
         cleanup = await end.admit(purge_disk=not keep)
     if not cleanup.allowed:
-        if cleanup.reason in {"disk_not_saved", "job_not_ended", "job_not_reapable"}:
+        if cleanup.reason == CHILD_USES_VM:
+            raise await end.later(context, "a child of the job still works in it")
+        if not by_person and cleanup.reason in {
+            "disk_not_saved",
+            "job_not_ended",
+            "job_not_reapable",
+            "active_workspace_access",
+        }:
             raise JobVMSaveDue("the job or its files went on: " + cleanup.reason)
         raise RuntimeError("job VM cleanup held for workspace recovery")
     context = await end.context()

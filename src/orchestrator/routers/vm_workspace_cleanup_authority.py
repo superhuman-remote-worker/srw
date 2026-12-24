@@ -11,6 +11,7 @@ from uuid import UUID
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
+from orchestrator.services.job_vm_final_save import save_is_there
 from orchestrator.services.vm_lifecycle_auth import (
     AUTH_FIELD,
     configured_secret,
@@ -129,7 +130,23 @@ async def acquire(request: Request) -> JSONResponse:
                 "source": source,
             }
         )
-        permit = await _store_factory().acquire_cleanup_permit(
+        store = _store_factory()
+        # Without a parent nobody here decided about the disk: the controller
+        # sweeps disks that have had no VM for long.
+        swept = (
+            owner_kind == "job"
+            and source == "controller_rootdisk_delete"
+            and payload.get("parent_cleanup") is None
+        )
+        if swept and _snapshot_store is not None and _snapshot_store_configured():
+            # No clear answer of the store: 503 below, and the disk stays.
+            await save_is_there(
+                store.db,
+                _snapshot_store(),
+                job_id=str(owner_id),
+                generation=generation,
+            )
+        permit = await store.acquire_cleanup_permit(
             owner_kind=owner_kind,
             owner_id=owner_id,
             pvc_uid=pvc_uid,
@@ -146,13 +163,11 @@ async def acquire(request: Request) -> JSONResponse:
                     "expected_vm_uid": payload.get("expected_vm_uid"),
                 }
                 if payload.get("parent_cleanup") is not None
-                # Without a parent nobody here decided about the disk: the
-                # controller sweeps disks that have had no VM for long.
                 else {
                     "purges_job_disk": True,
                     "store_configured": _snapshot_store_configured(),
                 }
-                if owner_kind == "job" and source == "controller_rootdisk_delete"
+                if swept
                 else {}
             ),
         )

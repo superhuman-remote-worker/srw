@@ -58,6 +58,7 @@ from orchestrator.services.vm_thread_legacy_absence import (
     settle_legacy_failed_vm_absence,
 )
 from orchestrator.services.job_vm_final_save import (
+    JobVMSaveDue,
     admit_job_disk_purge,
     free_ended_job_vm,
     only_the_archive_has_the_vm,
@@ -4067,16 +4068,17 @@ async def _release_job_container(
                     teardown_identity=teardown_identity,
                     strict=True,
                     # The idle snapshot is the last whole copy; this Pod is
-                    # only partly restored. Or the archive holds the VM that
-                    # the job went on in. Otherwise the job's processes
+                    # only partly restored. Otherwise the job's processes
                     # are stopped and the snapshot is strict, with one
-                    # non-strict second try.
+                    # non-strict second try. It goes beside the archive that
+                    # holds the VM the job went on in, never over it.
                     **(
                         {"capture_snapshot": False, "require_snapshot": False}
-                        if restore_pending or vm_archive
+                        if restore_pending
                         else {
                             "strict_terminal_snapshot": True,
                             "non_strict_retry": True,
+                            **({"history_only": True} if vm_archive else {}),
                         }
                     ),
                 )
@@ -4154,6 +4156,8 @@ async def archive_and_cleanup_workspace(
     if len(failures) > 1:
         raise RuntimeError("; ".join(map(str, failures))) from failures[-1]
     if failures:
+        if isinstance(failures[0], JobVMSaveDue):
+            failures[0].actions = actions
         raise failures[0]
 
     return actions

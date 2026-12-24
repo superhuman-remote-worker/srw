@@ -348,7 +348,11 @@ def _build(db, controller, *, commands=False, during_save=None):
     manager = VMInstanceManager(
         controller,
         None,
-        SimpleNamespace(is_available=True, capture_vm_snapshot=capture),
+        SimpleNamespace(
+            is_available=True,
+            capture_vm_snapshot=capture,
+            snapshot_is_stored=AsyncMock(return_value=True),
+        ),
         db,
         completion_commands_enabled=commands,
         completion_router=AsyncMock() if commands else None,

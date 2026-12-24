@@ -194,7 +194,7 @@ def _store() -> MagicMock:
 
 
 async def _capture_into(
-    record: _SnapshotRecord, *, process=None, authority=None, s3=None
+    record: _SnapshotRecord, *, process=None, authority=None, s3=None, **asked
 ) -> tuple[bool, SnapshotService]:
     """One non-strict Pod capture of job ``job-token`` with the real upload:
     the SSH child ``process`` (one that sends ``b"archive"`` by default), the
@@ -222,6 +222,7 @@ async def _capture_into(
             22,
             source_type="pod",
             capture_authority=authority,
+            **asked,
         )
     return captured, service
 
@@ -2765,3 +2766,64 @@ async def test_only_a_store_that_is_not_configured_has_no_terminal_snapshot_unas
     else:
         assert await ask() is False
     service._s3_check.head_object.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("archive", "manifest", "size", "stored"),
+    (
+        (4096, True, 4096, True),
+        # A record of long ago names no size.
+        (4096, True, None, True),
+        (4095, True, 4096, False),
+        (None, True, 4096, False),
+        (4096, False, 4096, False),
+        (ConnectionError("no route to host"), True, 4096, None),
+    ),
+)
+async def test_whether_the_current_snapshot_is_stored(archive, manifest, size, stored):
+    def answer(*, Bucket, Key):
+        assert Bucket == "snapshots"
+        there = {"jobs/job-1/env.tar.zst": archive, "jobs/job-1/manifest.json": 9}[Key]
+        if isinstance(there, Exception):
+            raise there
+        if there is None or (Key.endswith("manifest.json") and not manifest):
+            raise ClientError({"Error": {"Code": "404"}}, "HeadObject")
+        return {"ContentLength": there}
+
+    service = _asked_store(answer)
+
+    if stored is None:
+        with pytest.raises(ConnectionError):
+            await service.snapshot_is_stored("job-1", size=size)
+    else:
+        assert await service.snapshot_is_stored("job-1", size=size) is stored
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fails", (None, "tar", "upload", "authority"))
+async def test_a_snapshot_beside_the_current_one_changes_nothing_of_it(fails) -> None:
+    """The current snapshot of a Job is of its VM; this one is of the container
+    that the Job had before."""
+    record = _SnapshotRecord(EARLIER_SNAPSHOT)
+    s3 = _store()
+    if fails == "upload":
+        s3.upload_file.side_effect = OSError("staging upload broke")
+
+    captured, _ = await _capture_into(
+        record,
+        s3=s3,
+        process=_capture_process(stdout=[], returncode=255) if fails == "tar" else None,
+        authority=AsyncMock(side_effect=[True, True, True, False, False, False])
+        if fails == "authority"
+        else None,
+        history_only=True,
+    )
+
+    assert captured is (fails is None)
+    assert record.writes == []
+    assert record.record == EARLIER_SNAPSHOT
+    written = [call.args[2] for call in s3.copy.call_args_list]
+    written += [call.kwargs["Key"] for call in s3.put_object.call_args_list]
+    assert len(written) == (2 if fails is None else 0)
+    assert all(key.startswith("jobs/job-token/history/") for key in written)

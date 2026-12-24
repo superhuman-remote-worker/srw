@@ -961,6 +961,7 @@ class SnapshotService:
         publication_authority: Optional[SnapshotCaptureAuthority] = None,
         capture_token: Optional[str] = None,
         previously_available: bool = False,
+        history_only: bool = False,
     ) -> bool:
         """Upload a snapshot tarball + manifest to S3.
 
@@ -983,6 +984,9 @@ class SnapshotService:
         this capture's. ``previously_available`` is what the capture saw
         before its ``capturing``; the earlier snapshot is handed back only
         while the canonical archive has not been replaced.
+
+        ``history_only``: only the ``history/`` generation is written. The
+        canonical archive and the entity's record stay as they are.
 
         Args:
             job_id: Job or thread UUID.
@@ -1007,6 +1011,8 @@ class SnapshotService:
                 publication_authority, entity_type=entity_type, entity_id=job_id
             ):
                 error = None
+            if history_only:
+                return False
             if error is not None or capture_token is not None:
                 await self._record_capture_failure(
                     job_id,
@@ -1169,17 +1175,18 @@ class SnapshotService:
                     Body=manifest_bytes,
                     ContentType="application/json",
                 )
-                canonical_replaced = True
-                await _joined_blocking_call(
-                    self._s3.copy, copy_source, self._bucket, canonical_key
-                )
-                await _joined_blocking_call(
-                    self._s3.put_object,
-                    Bucket=self._bucket,
-                    Key=f"{prefix}/manifest.json",
-                    Body=manifest_bytes,
-                    ContentType="application/json",
-                )
+                if not history_only:
+                    canonical_replaced = True
+                    await _joined_blocking_call(
+                        self._s3.copy, copy_source, self._bucket, canonical_key
+                    )
+                    await _joined_blocking_call(
+                        self._s3.put_object,
+                        Bucket=self._bucket,
+                        Key=f"{prefix}/manifest.json",
+                        Body=manifest_bytes,
+                        ContentType="application/json",
+                    )
             finally:
                 # Staging is single-use scaffolding: gone whether promote
                 # succeeded or failed. On the failure path this also
@@ -1207,6 +1214,10 @@ class SnapshotService:
             # authority changed during S3 settlement.
             if publication_authority is not None and not await publication_authority():
                 return await record_failure(None)
+
+            if history_only:
+                logger.info("Snapshot stored as %s", history_prefix)
+                return True
 
             # Update entity context
             outcome = {
@@ -1527,6 +1538,7 @@ class SnapshotService:
         terminal_created_at: Optional[str] = None,
         expected_runtime_incarnation: Optional[str] = None,
         capture_authority: Optional[SnapshotCaptureAuthority] = None,
+        history_only: bool = False,
     ) -> bool:
         """Capture a VM environment snapshot via SSH tar and upload to S3.
 
@@ -1541,6 +1553,8 @@ class SnapshotService:
             source_type: "vm" or "pod".
             agent_config: Agent config name for manifest.
             entity_type: S3 prefix namespace ("jobs" or "threads").
+            history_only: Store it beside the entity's current snapshot, which
+                is of something else. Nothing is written to its record.
 
         Returns:
             True if capture + upload succeeded.
@@ -1577,6 +1591,7 @@ class SnapshotService:
                 entity_type=entity_type,
                 expected_runtime_incarnation=expected_runtime_incarnation,
                 expected_host_key_fingerprint=expected_host_key_fingerprint,
+                history_only=history_only,
             )
             if reconciled:
                 return True
@@ -1590,7 +1605,7 @@ class SnapshotService:
                 entity_type.rstrip("s"),
                 job_id,
             )
-            if await _may_record_failure(
+            if not history_only and await _may_record_failure(
                 capture_authority, entity_type=entity_type, entity_id=job_id
             ):
                 await self._set_snapshot_context(
@@ -1618,14 +1633,15 @@ class SnapshotService:
                 ssh_host,
                 ssh_port,
             )
-            await self._set_snapshot_context(
-                job_id,
-                {
-                    "status": "capture_skipped",
-                    "error": "unroutable tailnet target from orchestrator",
-                },
-                entity_type=entity_type,
-            )
+            if not history_only:
+                await self._set_snapshot_context(
+                    job_id,
+                    {
+                        "status": "capture_skipped",
+                        "error": "unroutable tailnet target from orchestrator",
+                    },
+                    entity_type=entity_type,
+                )
             return False
 
         # Remembered before "capturing" overwrites it: a re-capture that
@@ -1647,8 +1663,19 @@ class SnapshotService:
         # did not land stops the capture before the SSH read: its outcome
         # could not be written, and the store must not change under a record
         # that still names the earlier archive.
-        capture_token = uuid.uuid4().hex
-        if not await self._set_snapshot_context(
+        capture_token = None if history_only else uuid.uuid4().hex
+
+        async def record_failure(error: str) -> None:
+            if not history_only:
+                await self._record_capture_failure(
+                    job_id,
+                    error,
+                    entity_type=entity_type,
+                    previously_available=had_available_snapshot,
+                    capture_token=capture_token,
+                )
+
+        if not history_only and not await self._set_snapshot_context(
             job_id,
             {
                 "status": "capturing",
@@ -1808,13 +1835,7 @@ class SnapshotService:
             # Run SSH tar → local file
             max_size = _snapshot_archive_max_bytes()
             if capture_authority is not None and not await capture_authority():
-                await self._record_capture_failure(
-                    job_id,
-                    CAPTURE_STOPPED_ERROR,
-                    entity_type=entity_type,
-                    previously_available=had_available_snapshot,
-                    capture_token=capture_token,
-                )
+                await record_failure(CAPTURE_STOPPED_ERROR)
                 return False
             process = await create_owned_subprocess_exec(
                 *ssh_cmd,
@@ -1857,14 +1878,10 @@ class SnapshotService:
                             entity_type=entity_type,
                             entity_id=job_id,
                         )
-                        await self._record_capture_failure(
-                            job_id,
+                        await record_failure(
                             CAPTURE_STOPPED_ERROR
                             if stopped
-                            else "Snapshot exceeds size limit",
-                            entity_type=entity_type,
-                            previously_available=had_available_snapshot,
-                            capture_token=capture_token,
+                            else "Snapshot exceeds size limit"
                         )
                         return False
                     # In a worker thread: a write to a busy disk can block for
@@ -1925,13 +1942,7 @@ class SnapshotService:
                 stopped = not await _may_record_failure(
                     capture_authority, entity_type=entity_type, entity_id=job_id
                 )
-                await self._record_capture_failure(
-                    job_id,
-                    CAPTURE_STOPPED_ERROR if stopped else failure,
-                    entity_type=entity_type,
-                    previously_available=had_available_snapshot,
-                    capture_token=capture_token,
-                )
+                await record_failure(CAPTURE_STOPPED_ERROR if stopped else failure)
                 return False
             if strict_terminal:
                 if total_bytes == 0:
@@ -2034,6 +2045,7 @@ class SnapshotService:
                 publication_authority=capture_authority,
                 capture_token=capture_token,
                 previously_available=had_available_snapshot,
+                **({"history_only": True} if history_only else {}),
             )
             # Record the work-marker (turn count at capture) into the workspace
             # context so the lifecycle reaper's is_dirty can tell whether new
@@ -2061,13 +2073,7 @@ class SnapshotService:
             stopped = not await _may_record_failure(
                 capture_authority, entity_type=entity_type, entity_id=job_id
             )
-            await self._record_capture_failure(
-                job_id,
-                CAPTURE_STOPPED_ERROR if stopped else _failure_text(e),
-                entity_type=entity_type,
-                previously_available=had_available_snapshot,
-                capture_token=capture_token,
-            )
+            await record_failure(CAPTURE_STOPPED_ERROR if stopped else _failure_text(e))
             return False
         finally:
 
@@ -2326,22 +2332,39 @@ class SnapshotService:
         the last object of its history pair. One small request on the
         store-check client, no proof that the archive is good. A store that is
         not configured has none; one that gives no answer raises."""
+        name = _terminal_generation_name(terminal_generation)
+        key = f"{entity_type}/{owner_id}/history/{name}/manifest.json"
+        return await self._ask_for_object(key) is not None
+
+    async def snapshot_is_stored(
+        self, owner_id: str, *, size: int | None, entity_type: str = "jobs"
+    ) -> bool:
+        """Whether the store has the current snapshot: its manifest and its
+        archive, this with ``size`` bytes if that is known. Two small requests on
+        the store-check client, no proof that the archive is good. A store that
+        is not configured has none; one that gives no answer raises."""
+        prefix = f"{entity_type}/{owner_id}"
+        archive = await self._ask_for_object(f"{prefix}/env.tar.zst")
+        return (
+            archive is not None
+            and (not size or archive.get("ContentLength") == size)
+            and await self._ask_for_object(f"{prefix}/manifest.json") is not None
+        )
+
+    async def _ask_for_object(self, key: str) -> dict[str, Any] | None:
+        """The head of one object, or None when the store does not have it."""
         if self.needs_reprobe:
             raise SnapshotStoreUnreachable("the store has not answered its probe")
         if not self._available:
-            return False
-        name = _terminal_generation_name(terminal_generation)
+            return None
         try:
-            await _joined_blocking_call(
-                self._check_client().head_object,
-                Bucket=self._bucket,
-                Key=f"{entity_type}/{owner_id}/history/{name}/manifest.json",
+            return await _joined_blocking_call(
+                self._check_client().head_object, Bucket=self._bucket, Key=key
             )
         except ClientError as exc:
             if _snapshot_object_missing(exc):
-                return False
+                return None
             raise
-        return True
 
     async def reconcile_terminal_snapshot_generation(
         self,
@@ -2351,6 +2374,7 @@ class SnapshotService:
         entity_type: str = "jobs",
         expected_runtime_incarnation: str,
         expected_host_key_fingerprint: object,
+        history_only: bool = False,
     ) -> tuple[bool, str]:
         """Prove one command-keyed strict snapshot and repair its canonical alias.
 
@@ -2358,7 +2382,8 @@ class SnapshotService:
         exist, the manifest must name the exact completion command/runtime/SSH
         key, and the archived bytes must match its digest.  A one-object crash
         residue is reported as ``partial`` so the finalizer retries capture; a
-        complete pair is safely copied over the ordinary canonical read keys.
+        complete pair is safely copied over the ordinary canonical read keys,
+        unless it is ``history_only``.
         """
 
         if not self._available:
@@ -2438,6 +2463,8 @@ class SnapshotService:
             return False, f"probe error: {exc}"
         if observed_digest != digest:
             return False, "partial: sha256 mismatch"
+        if history_only:
+            return True, "complete"
 
         # History is authoritative.  Repair a crash between history promotion
         # and the two ordinary canonical writes before teardown is authorized.

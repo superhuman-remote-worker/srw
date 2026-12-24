@@ -347,6 +347,8 @@ _REAPABLE_JOB_STATUSES = _ENDED_JOB_STATUSES | {
     "reviewing",
     "waiting_for_reply",
 }
+#: Why the VM of an ended Job may not go: a child that runs works in it.
+CHILD_USES_VM = "child_uses_vm"
 # The process stop of a clean-up has begun. It is claimed under the owner's row
 # lock before anything is sent, so another status proves that nothing was.
 RETIRING_VM_STATUSES = frozenset({"retiring_process_zero", "deleting", "deleted"})
@@ -2457,6 +2459,16 @@ class VMWorkspaceRecoveryStore:
             return False
 
     @staticmethod
+    async def _child_uses_job_vm(conn: Any, job_id: UUID) -> bool:
+        """Whether a child that has not ended works in the VM of this locked Job."""
+        from orchestrator.services.job_vm_final_save import OTHER_WRITERS_SQL
+
+        others = await conn.fetchval(
+            f"SELECT {OTHER_WRITERS_SQL} FROM jobs WHERE id=$1", job_id
+        )
+        return bool((_json(others) or {}).get("running"))
+
+    @staticmethod
     async def _unsaved_job_disk(
         conn: Any, job_id: UUID, *, store_configured: bool
     ) -> str | None:
@@ -2528,8 +2540,9 @@ class VMWorkspaceRecoveryStore:
         A ``lifecycle_vm_*`` source acts on a listing that is minutes old once a
         save has run, so the locked owner is read again: a Job that runs or is
         about to, and a Session that has not ended, keep their VM. With
-        ``ended_owner_only`` (a purge of the disk) the Job must have ended; that
-        is asked for every source.
+        ``ended_owner_only`` (the end of a Job, or a purge of its disk) the Job
+        must have ended, and no child may work in its VM any more; that is asked
+        for every source.
 
         ``purges_job_disk``: this clean-up deletes the disk of a Job and is not
         a person's delete. A new one is refused until the files are proven
@@ -2909,6 +2922,12 @@ class VMWorkspaceRecoveryStore:
                 ),
                 request_id=admitted_request_id,
             )
+        if (
+            owner_kind == "job"
+            and ended_owner_only
+            and await self._child_uses_job_vm(conn, owner_id)
+        ):
+            return CleanupPermit(allowed=False, reason=CHILD_USES_VM)
         active_cleanup = await conn.fetchrow(
             "SELECT id FROM vm_workspace_cleanup_admissions "
             "WHERE ((owner_kind=$1 AND owner_id=$2) "

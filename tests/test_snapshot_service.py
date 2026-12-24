@@ -1006,6 +1006,37 @@ class TestTerminalSnapshotGeneration:
         assert json.loads(fake_s3.store[f"{prefix}/manifest.json"]) == manifest
 
     @pytest.mark.asyncio
+    async def test_a_generation_beside_the_current_snapshot_is_not_promoted(
+        self, fake_svc, fake_s3
+    ):
+        prefix = "jobs/job-1"
+        history = f"{prefix}/history/completion-{self.GENERATION}"
+        payload = b"of-the-container"
+        current = {
+            f"{prefix}/env.tar.zst": b"of-the-vm",
+            f"{prefix}/manifest.json": b'{"of": "the vm"}',
+        }
+        fake_s3.store.update(current)
+        fake_s3.store[f"{history}/env.tar.zst"] = payload
+        fake_s3.store[f"{history}/manifest.json"] = json.dumps(
+            self._manifest(payload)
+        ).encode()
+        fake_svc._streaming_sha256_from_s3 = MagicMock(
+            return_value=hashlib.sha256(payload).hexdigest()
+        )
+
+        ok, state = await fake_svc.reconcile_terminal_snapshot_generation(
+            "job-1",
+            terminal_generation=self.GENERATION,
+            expected_runtime_incarnation=self.RUNTIME,
+            expected_host_key_fingerprint=self.FINGERPRINT,
+            history_only=True,
+        )
+
+        assert (ok, state) == (True, "complete")
+        assert {key: fake_s3.store[key] for key in current} == current
+
+    @pytest.mark.asyncio
     async def test_one_object_generation_is_partial_and_never_promoted(
         self, fake_svc, fake_s3
     ):

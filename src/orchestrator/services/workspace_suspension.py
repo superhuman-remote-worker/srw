@@ -1555,7 +1555,6 @@ class WorkspaceSuspensionService:
         ssh_host = lease.identity.ssh_host
         ssh_port = lease.identity.ssh_port
         fingerprint = lease.identity.ssh_host_key_fingerprint
-        disk_survives_teardown = vm_persistent_rootdisk_enabled()
         remote_io_closed = False
         try:
             async with lease:
@@ -1698,6 +1697,9 @@ class WorkspaceSuspensionService:
                 "_suspend_remote_io_closed": str(lease.receipt["id"]),
             }
 
+            # A disk that stands alone got only the ordinary save, or none.
+            keep_disk = disk_stays or vm_persistent_rootdisk_enabled()
+
             if self._vm_provisioner and self._vm_provisioner.is_available:
                 cleanup = await acquire_vm_cleanup_permit(
                     self._workspace_recovery_store,
@@ -1705,7 +1707,7 @@ class WorkspaceSuspensionService:
                     owner_id=job_id,
                     identity=vm_identity,
                     source="job_workspace_suspension",
-                    purge_disk=not disk_survives_teardown,
+                    purge_disk=not keep_disk,
                 )
                 if not cleanup.allowed:
                     raise RuntimeError("VM suspension held for workspace recovery")
@@ -1716,7 +1718,7 @@ class WorkspaceSuspensionService:
                     outcome = await self._vm_provisioner.release_vm_captured(
                         job_id,
                         vm_identity,
-                        purge_disk=not disk_survives_teardown,
+                        purge_disk=not keep_disk,
                         capture_snapshot=False,
                         entity_type="job",
                         **vm_cleanup_kwargs(cleanup),
@@ -1742,7 +1744,7 @@ class WorkspaceSuspensionService:
                     raise RuntimeError(
                         "VM suspension process-zero retirement is incomplete"
                     )
-                if disk_survives_teardown:
+                if keep_disk:
                     # A VM from before the setting took its own disk with it.
                     went = await self._vm_provisioner.rootdisk_went_with_vm(
                         "job", job_id

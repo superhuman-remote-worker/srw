@@ -13253,6 +13253,7 @@ class ContainerProvisioner:
         capture_snapshot: bool = True,
         strict_terminal_snapshot: bool = False,
         non_strict_retry: bool = False,
+        history_only: bool = False,
         terminal_snapshot_generation: str | None = None,
         terminal_snapshot_created_at: str | None = None,
         strict: bool = False,
@@ -13282,6 +13283,9 @@ class ContainerProvisioner:
             non_strict_retry: With a captured identity, after a finished stop
                 of a job's processes, take one non-strict capture when the
                 strict one fails and no snapshot is required.
+            history_only: With a captured identity: the snapshot goes beside the
+                current one, which is of another workspace of the same owner.
+                When it is tried and fails, nothing is released.
             exact_absence_timeout_seconds: Maximum time to prove the exact Pod
                 UID absent after Kubernetes accepts a strict delete. Existing
                 callers retain the historical 30-second bound; captured S36
@@ -13332,6 +13336,7 @@ class ContainerProvisioner:
                     strict=strict,
                     exact_absence_timeout_seconds=exact_absence_timeout_seconds,
                     non_strict_retry=non_strict_retry,
+                    history_only=history_only,
                     job_end_hold=job_end_hold,
                 )
             finally:
@@ -13654,6 +13659,7 @@ class ContainerProvisioner:
         strict: bool,
         exact_absence_timeout_seconds: float,
         non_strict_retry: bool = False,
+        history_only: bool = False,
         job_end_hold: JobEndSnapshotHold | None = None,
     ) -> bool:
         """Release only the Kubernetes objects captured in an S36 intent."""
@@ -13692,6 +13698,7 @@ class ContainerProvisioner:
                 entity_type=("threads" if owner.kind == "session" else "jobs"),
                 expected_runtime_incarnation=identity.pod_uid,
                 expected_host_key_fingerprint=(identity.ssh_host_key_fingerprint),
+                **({"history_only": True} if history_only else {}),
             )
         if identity.pod_uid is None:
             if (
@@ -13750,6 +13757,8 @@ class ContainerProvisioner:
                     }
                     if strict_terminal_snapshot:
                         capture_kwargs["strict_terminal"] = True
+                    if history_only:
+                        capture_kwargs["history_only"] = True
                     if terminal_snapshot_generation is not None:
                         capture_kwargs.update(
                             {
@@ -13828,7 +13837,7 @@ class ContainerProvisioner:
                             "once without the repositories",
                             owner.id,
                         )
-                    if not captured and require_snapshot:
+                    if not captured and (require_snapshot or history_only):
                         return False
                     snapshot_captured = snapshot_captured or captured
                 elif require_snapshot and not snapshot_captured:

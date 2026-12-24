@@ -4164,13 +4164,14 @@ class TestThreadTierIsExplicit:
 @pytest.mark.parametrize("owner", ["job", "thread"])
 @pytest.mark.parametrize("says", ["goes", "unknown", "raises", "stays"])
 @pytest.mark.parametrize("saved", [True, False])
+@pytest.mark.parametrize("setting", [True, False], ids=["lasting", "not_lasting"])
 async def test_a_suspend_never_takes_the_only_copy_of_the_files(
-    monkeypatch, caplog, owner, says, saved
+    monkeypatch, caplog, owner, says, saved, setting
 ):
-    """The setting says nothing about a VM that was made before it: that one
-    takes its disk along, whatever the delete says. The ordinary save leaves
-    out ``repos/`` and the Git objects, so only the whole one is enough."""
-    monkeypatch.setenv("VM_PERSISTENT_ROOTDISK", "true")
+    """The setting says nothing about a VM that was made under the other one,
+    whether its disk goes with it or stands alone. The ordinary save leaves out
+    ``repos/`` and the Git objects, so only the whole one is enough."""
+    monkeypatch.setenv("VM_PERSISTENT_ROOTDISK", str(setting).lower())
     monkeypatch.setenv("VM_REMOTE_OPERATION_PROTOCOL_ENABLED", "true")
     svc, vm_prov = make_vm_service(**({"host": "100.64.1.9"} if owner == "job" else {}))
     vm_prov.vm_takes_its_disk = AsyncMock(
@@ -4198,8 +4199,12 @@ async def test_a_suspend_never_takes_the_only_copy_of_the_files(
 
     assert done is (saved or says == "stays")
     if done:
-        delete.assert_awaited_once_with("an-owner", purge_disk=False)
-        assert merge.await_args.args[2]["status"] == "suspended"
+        # Without the setting nobody wants the disk of a Job that is saved whole.
+        purged = owner == "job" and not setting and says != "stays"
+        delete.assert_awaited_once_with("an-owner", purge_disk=purged)
+        record = merge.await_args.args[2]
+        assert record["status"] == "suspended"
+        assert record.get("rootdisk") == (None if purged else "kept")
     else:
         delete.assert_not_awaited()
         assert merge.await_args.args[2] == {

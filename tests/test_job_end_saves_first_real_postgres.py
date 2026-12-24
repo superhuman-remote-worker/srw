@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -26,6 +27,7 @@ from orchestrator.services.completion_effects import (
     run_completion_workspace_teardown,
 )
 from orchestrator.services.completion_finalizer import CompletionFinalizer
+from orchestrator.services.vm_provisioner import STOP_WITHOUT_GUEST_SETTLE_S
 from orchestrator.services.vm_workspace_recovery_store import (
     VMWorkspaceRecoveryStore,
 )
@@ -36,6 +38,8 @@ from tests.test_job_vm_final_save_real_postgres import (
     _controls,
     _delete_by_person,
     _ended_job,
+    _lease,
+    _save,
     _start,
     _ticks,
 )
@@ -46,8 +50,8 @@ from tests.test_vm_lifecycle_cleanup_real_postgres import (
     _run_again,
     _set_status,
     _set_vm,
+    _time_passes,
     _vm,
-    _warnings,
     _schema_applied,  # noqa: F401
     controller_settings,  # noqa: F401
     db,  # noqa: F401
@@ -72,7 +76,7 @@ class Containers:
     def __init__(self, db):
         self.db = db
         self.works = True
-        self.released: list[bool] = []
+        self.released: list[bool | str] = []
 
     async def replay_terminal_workspace_cleanup(self, *_args, **_kwargs):
         return None
@@ -90,11 +94,13 @@ class Containers:
     async def classify_workspace_teardown_identity(self, *_args):
         return "retry_pending"
 
-    async def release_workspace(self, owner, *, capture_snapshot=True, **_kwargs):
+    async def release_workspace(
+        self, owner, *, capture_snapshot=True, history_only=False, **_kwargs
+    ):
         if not self.works:
             return False
-        self.released.append(capture_snapshot)
-        if capture_snapshot:
+        self.released.append("history" if history_only else capture_snapshot)
+        if capture_snapshot and not history_only:
             await self.db.merge_snapshot_context(
                 str(owner.id),
                 {
@@ -158,10 +164,9 @@ async def _command(db, owner):
     return command
 
 
-async def _finalize(db, owner, controller, command, containers=None):
-    """The real finalizer, with nothing but the workspace teardown to do."""
+def _effects(db, controller, containers):
     archive = _archive_route(db, controller, containers)
-    dependencies = CompletionEffectDependencies(
+    return CompletionEffectDependencies(
         store=db,
         container_provisioner=containers,
         vm_provisioner=controller,
@@ -172,6 +177,11 @@ async def _finalize(db, owner, controller, command, containers=None):
         logger=logging.getLogger(__name__),
         recovery_store=VMWorkspaceRecoveryStore(db),
     )
+
+
+async def _finalize(db, owner, controller, command, containers=None):
+    """The real finalizer, with nothing but the workspace teardown to do."""
+    dependencies = _effects(db, controller, containers)
 
     async def workflow(runner):
         return await run_completion_workspace_teardown(
@@ -246,6 +256,53 @@ async def _cancelled_child(db, owner):
         owner,
         parent,
     )
+
+
+async def _again(db, owner, controller, reconciler):
+    """The next pass of whoever tries again: the reaper for a pinned Job, the
+    minute pass for a stateless one."""
+    lane = await db.fetchval("SELECT execution_lane FROM jobs WHERE id=$1", owner)
+    if lane == "pinned":
+        await _ticks(db, owner, reconciler, 1)
+    else:
+        await _minutes_pass(db, owner)
+        await _controls(db, controller).reconcile_terminal_vm_cleanups()
+
+
+async def _critic(db, owner):
+    """A child that works in the VM of this Job, under a claim of its own."""
+    return await db.fetchval(
+        "INSERT INTO jobs(description,status,execution_lane,parent_job_id,context) "
+        "VALUES('critic','processing','pinned',$1,$2::jsonb) RETURNING id",
+        owner,
+        json.dumps(
+            {
+                "inherits_parent_workspace": True,
+                job_vm_final_save.WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY: {
+                    "agent_id": "critic"
+                },
+            }
+        ),
+    )
+
+
+async def _four_failed(db, owner, controller, store):
+    """The next failed save of this end is the fifth."""
+    store.works = False
+    for _ in range(4):
+        await _end(db, owner, controller, "archive")
+        await _set_vm(db, owner, save_retry_at=0)
+    assert store.saves == ["strict"] * 4
+
+
+def _loud(caplog):
+    """What the log says louder than INFO, or with a traceback."""
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.name.startswith("orchestrator")
+        and (record.levelno >= logging.WARNING or record.exc_info)
+    ]
 
 
 async def _minutes_pass(db, owner):
@@ -439,23 +496,42 @@ async def test_the_minute_pass_leaves_a_job_whose_end_is_not_done(db, busy):
 
 
 @pytest.mark.asyncio
+async def test_a_paused_job_is_not_offered(db):
+    """It would take one of the four places of the pass."""
+    owner, _identity, controller = await _ended_job(db)
+    await _to_stateless(db, owner)
+    _manager, _reconciler, store = _start(db, controller)
+    store.works = False
+    await _end(db, owner, controller, "archive")
+    retry_at = (await _vm(db, owner))["save_retry_at"]
+    assert retry_at > time.time()
+    await _minutes_pass(db, owner)
+    assert [str(owner)] == [
+        job["id"] for job in await db.list_terminal_vm_cleanup_jobs()
+    ]
+
+    await _set_vm(db, owner, save_retry_at=retry_at)
+
+    assert await db.list_terminal_vm_cleanup_jobs() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raises", [False, True], ids=["false", "raises"])
 @pytest.mark.parametrize("lane", ["stateless", "pinned"])
-async def test_five_failed_tries_keep_the_disk(db, caplog, lane):
+async def test_five_failed_tries_keep_the_disk(db, caplog, lane, raises):
     owner, _identity, controller = await _ended_job(db)
     if lane == "stateless":
         await _to_stateless(db, owner)
     _manager, reconciler, store = _start(db, controller)
     store.works = False
-    background = _controls(db, controller).reconcile_terminal_vm_cleanups
+    if raises:
+        store.strict = OSError("connection lost")
 
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.INFO):
         assert await _end(db, owner, controller, "archive") == ["vm kept, save is due"]
+        assert _loud(caplog) == []
         for tries in range(2, 9):
-            if lane == "stateless":
-                await _minutes_pass(db, owner)
-                await background()
-            else:
-                await _ticks(db, owner, reconciler, 1)
+            await _again(db, owner, controller, reconciler)
             assert controller.vm_present or tries >= 5
 
     assert store.saves == ["strict"] * 5
@@ -464,7 +540,8 @@ async def test_five_failed_tries_keep_the_disk(db, caplog, lane):
     vm = await _vm(db, owner)
     assert (vm["status"], vm["rootdisk"]) == ("deleted", "kept")
     assert await _admissions(db, owner) == [(RELEASE, "completed")]
-    assert len(_warnings(caplog, str(owner))) == 1
+    [kept] = _loud(caplog)
+    assert str(owner) in kept
 
 
 @pytest.mark.asyncio
@@ -490,8 +567,8 @@ async def test_a_disk_that_would_go_with_its_vm_keeps_the_vm(db, caplog, answer,
     assert await _admissions(db, owner) == []
     # It is tried again, also after the fifth.
     assert store.saves == ["strict"] * 8
-    [named] = _warnings(caplog, "its files could not be saved")
-    assert str(owner) in named
+    [named] = _loud(caplog)
+    assert str(owner) in named and "its files could not be saved" in named
     assert ("delete the Job to free the VM" in named) is (answer == "takes_it")
 
     # A save that succeeds later frees both.
@@ -606,7 +683,32 @@ async def test_the_container_does_not_replace_the_only_copy_of_the_vm(db):
         "k8s workspace released"
     ]
 
-    assert containers.released == [False]
+    # Its own files are still saved, beside that one.
+    assert containers.released == ["history"]
+    assert (await _context(db, owner))["snapshot"]["source_type"] == "vm"
+
+
+@pytest.mark.asyncio
+async def test_the_completion_command_does_not_replace_it_either(db):
+    owner, controller, store, containers = await _upgraded(db)
+    _manager, reconciler, store = _start(db, controller)
+    await _ticks(db, owner, reconciler, 1)
+    containers.works = False
+    command = await _command(db, owner)
+
+    # The container stays while its files cannot be saved.
+    assert (await _finalize(db, owner, controller, command, containers)).state != "done"
+    containers.works = True
+    await db.execute(
+        "UPDATE job_completion_commands SET run_after=now() WHERE id=$1", command
+    )
+    await db.execute(
+        "UPDATE completion_effects SET run_after=now() WHERE producer_id=$1", command
+    )
+    result = await _finalize(db, owner, controller, command, containers)
+
+    assert result.outcome["actions"] == ["k8s workspace released"]
+    assert containers.released == ["history"]
     assert (await _context(db, owner))["snapshot"]["source_type"] == "vm"
 
 
@@ -682,6 +784,57 @@ async def test_a_crash_at(db, monkeypatch, crash):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lane", ["stateless", "pinned"])
+async def test_a_save_that_a_crash_cut_off_counts(db, lane):
+    """A save that kills the orchestrator each time must come to an end."""
+    owner, _identity, controller = await _ended_job(db)
+    if lane == "stateless":
+        await _to_stateless(db, owner)
+    _manager, reconciler, store = _start(db, controller)
+
+    async def killed():
+        raise Killed
+
+    store.during = killed
+    for tries in range(1, 6):
+        with pytest.raises(Killed):
+            await _end(db, owner, controller, "archive")
+        assert store.saves == ["strict"] * tries
+        # Its time is not over: it may still run.
+        assert job_vm_final_save.save_tries(await _context(db, owner)) == tries - 1
+        await _set_vm(db, owner, save_retry_at=0)
+    await _again(db, owner, controller, reconciler)
+
+    assert store.saves == ["strict"] * 5
+    assert controller.deletes == [{"purge_disk": False}] and controller.disk_present
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("who", ["end", "reaper"])
+async def test_nobody_gives_up_while_the_last_save_runs(db, who):
+    owner, _identity, controller = await _ended_job(db)
+    _manager, reconciler, store = _start(db, controller)
+    await _four_failed(db, owner, controller, store)
+    store.works = True
+
+    async def another_replica():
+        store.during = None
+        if who == "reaper":
+            await reconciler.tick()
+        else:
+            assert await _end(db, owner, controller, "archive") == [
+                "vm kept, save is due"
+            ]
+        assert controller.deletes == []
+
+    store.during = another_replica
+
+    assert await _end(db, owner, controller, "archive") == ["vm released"]
+
+    assert controller.deletes == [{"purge_disk": True}]
+
+
+@pytest.mark.asyncio
 async def test_a_keep_left_open_is_finished_by_the_minute_pass(db, monkeypatch):
     """Also of a cancelled Job, whose Resume waits for it."""
     owner, _identity, controller = await _ended_job(db, "cancelled")
@@ -751,12 +904,217 @@ async def test_a_purge_that_s36_of_the_version_before_admitted_goes_on(db):
     assert not controller.disk_present
 
 
+# --- somebody else in the VM -------------------------------------------------
+
+
+@pytest.mark.asyncio
+@ROUTES
+@pytest.mark.parametrize("lane", ["stateless", "pinned"])
+@pytest.mark.parametrize("saves", [True, False], ids=["saves", "save_fails"])
+async def test_a_running_child_keeps_its_vm(db, caplog, route, lane, saves):
+    owner, _identity, controller = await _ended_job(db)
+    if lane == "stateless":
+        await _to_stateless(db, owner)
+    _manager, reconciler, store = _start(db, controller)
+    store.works = saves
+    critic = await _critic(db, owner)
+
+    with caplog.at_level(logging.INFO):
+        assert await _end(db, owner, controller, route) == ["vm kept, save is due"]
+        assert (await _vm(db, owner))["save_retry_at"] > time.time()
+        # Also after more passes than there are tries.
+        for _ in range(6):
+            await _again(db, owner, controller, reconciler)
+
+    assert store.saves == [] and controller.deletes == []
+    assert await _admissions(db, owner) == []
+    assert job_vm_final_save.save_tries(await _context(db, owner)) == 0
+    assert _loud(caplog) == []
+
+    await db.execute("UPDATE jobs SET status='completed' WHERE id=$1", critic)
+    for _ in range(1 if saves else 5):
+        await _again(db, owner, controller, reconciler)
+    if lane == "pinned":
+        # It saves in one pass and deletes in the next.
+        await _again(db, owner, controller, reconciler)
+    assert store.saves == ["strict"] * (1 if saves else 5)
+    assert controller.deletes == [{"purge_disk": saves}]
+
+
+@pytest.mark.asyncio
+@ROUTES
+@pytest.mark.parametrize("saves", [True, False], ids=["saves", "fifth_fails"])
+async def test_a_child_that_starts_during_the_save_keeps_its_vm(db, route, saves):
+    owner, _identity, controller = await _ended_job(db)
+    _manager, reconciler, store = _start(db, controller)
+    await _four_failed(db, owner, controller, store)
+    store.works = saves
+    critics = []
+
+    async def starts():
+        store.during = None
+        critics.append(await _critic(db, owner))
+
+    store.during = starts
+
+    assert await _end(db, owner, controller, route) == ["vm kept, save is due"]
+
+    assert store.saves == ["strict"] * 5 and controller.deletes == []
+    assert await _open_admissions(db, owner) == []
+    assert job_vm_final_save.save_tries(await _context(db, owner)) == 4
+    await db.execute("UPDATE jobs SET status='completed' WHERE id=$1", critics[0])
+    await _set_vm(db, owner, save_retry_at=0)
+    await _end(db, owner, controller, "archive")
+    assert store.saves == ["strict"] * 6
+    assert controller.deletes == [{"purge_disk": saves}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lane", ["stateless", "pinned"])
+async def test_without_a_store_a_running_child_keeps_its_vm_too(db, lane):
+    owner, _identity, controller = await _ended_job(db)
+    if lane == "stateless":
+        await _to_stateless(db, owner)
+    controller.connect(db)
+    critic = await _critic(db, owner)
+
+    assert await _end(db, owner, controller, "archive") == ["vm kept, save is due"]
+
+    assert controller.vm_present
+    await db.execute("UPDATE jobs SET status='completed' WHERE id=$1", critic)
+    assert await _end(db, owner, controller, "archive") == ["vm released"]
+
+
+@pytest.mark.asyncio
+@ROUTES
+async def test_an_open_ide_is_no_error(db, caplog, route):
+    owner, identity, controller = await _ended_job(db)
+    await _to_stateless(db, owner)
+    _manager, _reconciler, store = _start(db, controller)
+    await _lease(db, owner, identity, closed="NULL")
+    background = _controls(db, controller).reconcile_terminal_vm_cleanups
+
+    with caplog.at_level(logging.INFO):
+        assert await _end(db, owner, controller, route) == ["vm kept, save is due"]
+        await _minutes_pass(db, owner)
+        assert await background() == 0
+
+    assert _loud(caplog) == []
+    assert controller.vm_present and await _admissions(db, owner) == []
+    assert store.saves == []
+    await db.execute("UPDATE vm_idle_access_leases SET closed_at=clock_timestamp()")
+    await _minutes_pass(db, owner)
+    assert await background() == 1
+    assert store.saves == ["strict"] and not controller.disk_present
+
+
+@pytest.mark.asyncio
+async def test_commands_off_the_container_goes_and_the_vm_waits_for_the_child(db):
+    owner, controller, store, containers = await _upgraded(db)
+    _manager, reconciler, store = _start(db, controller)
+    critic = await _critic(db, owner)
+
+    output = await run_completion_workspace_teardown(
+        str(owner), None, dependencies=_effects(db, controller, containers)
+    )
+
+    assert output == {
+        "actions": ["k8s workspace released", "vm kept, save is due"],
+        "teardown_disposition": "completed",
+    }
+    # Its clean-up of the whole workspace would hold everything after it.
+    assert await _admissions(db, owner) == [
+        ("completion_workspace_teardown", "completed")
+    ]
+    await db.execute("UPDATE jobs SET status='completed' WHERE id=$1", critic)
+    for _ in range(2):
+        await _again(db, owner, controller, reconciler)
+    assert store.saves == ["strict"]
+    assert controller.deletes == [{"purge_disk": True}]
+
+
+# --- the store is asked ------------------------------------------------------
+
+
+async def _saved(db, owner, controller, store):
+    """Saved, and the process ended before the clean-up."""
+    assert await _save(db, owner, controller, store)
+    assert store.saves == ["strict"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("who", ["archive", "s36", "reaper"])
+async def test_an_archive_that_is_gone_is_made_again(db, who):
+    owner, _identity, controller = await _ended_job(db)
+    _manager, reconciler, store = _start(db, controller)
+    await _saved(db, owner, controller, store)
+    store.stored = False
+
+    async def uploaded():
+        store.stored = True
+
+    store.during = uploaded
+    if who == "reaper":
+        for _ in range(3):
+            await _ticks(db, owner, reconciler, 1)
+    else:
+        assert await _end(db, owner, controller, who) == ["vm released"]
+
+    assert store.saves == ["strict"] * 2
+    assert controller.deletes == [{"purge_disk": True}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("who", ["archive", "s36", "reaper"])
+async def test_without_a_clear_answer_of_the_store_the_vm_waits(db, caplog, who):
+    owner, _identity, controller = await _ended_job(db)
+    _manager, reconciler, store = _start(db, controller)
+    await _saved(db, owner, controller, store)
+    store.stored = OSError("connection lost")
+
+    async def end():
+        if who == "reaper":
+            await _ticks(db, owner, reconciler, 1)
+        else:
+            return await _end(db, owner, controller, who)
+
+    with caplog.at_level(logging.INFO):
+        for _ in range(6):
+            assert await end() in (None, ["vm kept, save is due"])
+
+    assert controller.vm_present and await _admissions(db, owner) == []
+    assert store.saves == ["strict"] and _loud(caplog) == []
+    assert job_vm_final_save.save_tries(await _context(db, owner)) == 0
+    # Nothing is saved again: the archive was there all the time.
+    store.stored = True
+    await end()
+    assert store.saves == ["strict"]
+    assert controller.deletes == [{"purge_disk": True}]
+
+
+@pytest.mark.asyncio
+async def test_a_save_that_the_store_does_not_have_has_failed(db):
+    owner, _identity, controller = await _ended_job(db)
+    _manager, _reconciler, store = _start(db, controller)
+    store.stored = False
+
+    for _ in range(5):
+        assert controller.deletes == []
+        await _end(db, owner, controller, "archive")
+        if controller.vm_present:
+            await _set_vm(db, owner, save_retry_at=0)
+
+    assert store.saves == ["strict"] * 5
+    assert controller.deletes == [{"purge_disk": False}] and controller.disk_present
+
+
 # --- a Job that goes on ------------------------------------------------------
 
 
 @pytest.mark.asyncio
 @ROUTES
-async def test_a_resume_during_the_save_keeps_the_vm(db, route):
+@pytest.mark.parametrize("save", ["works", "fifth_failed"])
+async def test_a_resume_during_the_save_keeps_the_vm(db, route, save):
     owner, _identity, controller = await _ended_job(db, "failed")
     _manager, _reconciler, store = _start(db, controller)
 
@@ -764,7 +1122,11 @@ async def test_a_resume_during_the_save_keeps_the_vm(db, route):
         await _resume_ended(db, owner, "failed")
 
     # Commands on, a Resume waits for the command that ends the Job.
-    store.after = resumed
+    if save == "works":
+        store.after = resumed
+    else:
+        await _four_failed(db, owner, controller, store)
+        store.during = resumed
 
     assert await _end(db, owner, controller, route) == ["vm kept, save is due"]
 
@@ -821,6 +1183,61 @@ async def test_a_resume_takes_a_refused_delete_back(db):
     assert await _end(db, owner, controller, "archive") == ["vm kept, save is due"]
 
     assert controller.disk_present
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sent", ["stop_from_outside", "delete_of_the_disk"])
+async def test_a_purge_that_was_sent_is_not_taken_back(db, monkeypatch, sent):
+    """A Resume does not undo a Delete that has begun: the record of the VM says
+    that it retires, so nobody can work in it any more. The next end of the Job
+    finishes the Delete."""
+    owner, identity, controller = await _ended_job(db, "failed")
+    _manager, _reconciler, store = _start(db, controller)
+    if sent == "stop_from_outside":
+        monkeypatch.setattr(
+            vm_provisioner_module,
+            "retire_managed_repository_processes",
+            AsyncMock(return_value=False),
+        )
+        with pytest.raises(HTTPException) as refused:
+            await _delete_by_person(db, controller, owner)
+        assert refused.value.detail["code"] == "vm_stop_unproven"
+        assert controller.deletes == [{"purge_disk": False}]
+        assert (await _vm(db, owner))["status"] == "retiring_process_zero"
+    else:
+        release = controller.release_vm_captured
+        controller.release_vm_captured = AsyncMock(side_effect=RuntimeError("lost"))
+        with pytest.raises(HTTPException):
+            await _delete_by_person(db, controller, owner)
+        controller.release_vm_captured = release
+        # The controller asks for it before it deletes the disk.
+        await db.execute(
+            "INSERT INTO vm_workspace_cleanup_admissions "
+            "(id,owner_kind,owner_id,pvc_uid,source,request_id,intent_digest,"
+            "parent_admission_id) SELECT gen_random_uuid(),'job',$1,$2::uuid,"
+            "'controller_rootdisk_delete',gen_random_uuid(),'sha256:child',id "
+            "FROM vm_workspace_cleanup_admissions WHERE owner_id=$1 AND source=$3",
+            owner,
+            identity["pvc_uid"],
+            RELEASE,
+        )
+    await _resume_ended(db, owner, "failed")
+    await _set_status(db, owner, "failed")
+    recovery = VMWorkspaceRecoveryStore(db)
+    captured = await controller.capture_vm_teardown_identity(str(owner))
+
+    assert not await recovery.withdraw_unsent_job_terminal_purge(
+        str(owner), captured, store_configured=True
+    )
+
+    assert await _open_admissions(db, owner) == [(RELEASE, None)]
+    if sent == "stop_from_outside":
+        with pytest.raises(RuntimeError, match="retry_pending"):
+            await _end(db, owner, controller, "archive")
+        await _time_passes(db, owner, STOP_WITHOUT_GUEST_SETTLE_S)
+        assert await _end(db, owner, controller, "archive") == ["vm released"]
+        assert store.saves == []
+        assert controller.deletes == [{"purge_disk": False}, {"purge_disk": True}]
 
 
 @pytest.mark.asyncio

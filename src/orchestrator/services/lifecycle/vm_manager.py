@@ -43,15 +43,18 @@ from orchestrator.services.completion_lifecycle import (
 from orchestrator.services.blocking_effect import joined_blocking_call
 from orchestrator.services.job_vm_final_save import (
     OTHER_WRITERS_SQL,
+    SAVE_SUCCEEDED,
     claim_digest,
     failed_save,
     failed_waiting_save,
     failed_whole_save,
     job_disk_decision,
     job_vm_is_saved,
+    save_is_there,
     save_job_vm,
     save_retry_at,
     save_tries,
+    save_under_way,
     unsaved_reported,
     unsaved_was_reported,
     waiting_save_state,
@@ -1103,6 +1106,19 @@ class VMInstanceManager:
             if whole and not ended_job:
                 self._whole_saves_left -= 1
                 self._whole_saved_at[str(bound)] = self._clock()
+            if whole and ended_job:
+                # As the end of the Job does: a crash is not forgotten, and only
+                # one of the two saves at a time.
+                await self._db.merge_vm_context_if_provision_generation(
+                    bound,
+                    identity.provision_generation,
+                    save_under_way(
+                        inst.metadata.get("snapshot_attempts") or 0,
+                        inst.metadata.get("claim_digest"),
+                        now=time.time(),
+                        limit=LIFECYCLE_EXTERNAL_TIMEOUT_SECONDS,
+                    ),
+                )
             if whole:
                 try:
                     async with asyncio.timeout(LIFECYCLE_EXTERNAL_TIMEOUT_SECONDS):
@@ -1113,9 +1129,14 @@ class VMInstanceManager:
                             identity=identity,
                             still_current=capture_authority,
                         )
-                except Exception:
+                except Exception as exc:
                     # Also a failed save: the ordinary one below may still work.
-                    logger.exception("Whole save failed for VM of job %s", bound)
+                    if ended_job:
+                        logger.info(
+                            "Save of the VM of ended job %s failed: %r", bound, exc
+                        )
+                    else:
+                        logger.exception("Whole save failed for VM of job %s", bound)
             # An ended Job's disk goes with this save, so it must be the whole
             # one. The others keep their disk, and an ordinary save is enough.
             if not ok and not ended_job:
@@ -1167,7 +1188,7 @@ class VMInstanceManager:
                         await self._db.merge_vm_context_if_provision_generation(
                             bound,
                             identity.provision_generation,
-                            {"snapshot_attempts": 0},
+                            SAVE_SUCCEEDED if ended_job else {"snapshot_attempts": 0},
                         )
                 except Exception:
                     logger.exception("Failed to reset attempts for VM %s", inst.id)
@@ -1947,6 +1968,26 @@ class VMInstanceManager:
                 )
                 if isinstance(permit, LifecycleActionPermit):
                     permit.skip("retained_terminal_rootdisk", settled=True)
+                return None
+
+        if purge_disk and owner_kind == "job" and self._store_configured():
+            # Afterwards the archive is all there is.
+            try:
+                await save_is_there(
+                    self._db,
+                    self._snapshot,
+                    job_id=owner_id,
+                    generation=identity.provision_generation,
+                )
+            except Exception as exc:
+                logger.info(
+                    "VM of job %s stays: the store does not say whether it has the "
+                    "save: %r",
+                    owner_id,
+                    exc,
+                )
+                if isinstance(permit, LifecycleActionPermit):
+                    permit.skip("snapshot_store_unclear", settled=True)
                 return None
 
         parsed_owner_id, parsed_pvc_uid, request_id, resource_intent = (

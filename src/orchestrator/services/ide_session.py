@@ -45,6 +45,10 @@ from orchestrator.services.container_provisioner import (
     WorkspaceRuntimeAuthorityError,
 )
 from orchestrator.services.ide_proxy import contain_ide_status_for, contained_ide_status
+from orchestrator.services.job_vm_final_save import (
+    save_is_there,
+    store_is_configured,
+)
 from orchestrator.services.job_workspace_restore_record import (
     IDE_RESTORE_KEY,
     WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY,
@@ -3485,6 +3489,14 @@ class IdeSessionService:
                 identity = await self._vm_provisioner.capture_vm_teardown_identity(
                     job_id, entity_type="job"
                 )
+                configured = store_is_configured(self._snapshot_service)
+                if configured:
+                    await save_is_there(
+                        self._workspace_recovery_store.db,
+                        self._snapshot_service,
+                        job_id=job_id,
+                        generation=identity.provision_generation,
+                    )
                 permit = await acquire_vm_cleanup_permit(
                     self._workspace_recovery_store,
                     owner_kind="job",
@@ -3493,13 +3505,7 @@ class IdeSessionService:
                     source="ide_session_vm_delete",
                     purge_disk=True,
                     purges_job_disk=True,
-                    store_configured=bool(
-                        self._snapshot_service is not None
-                        and (
-                            self._snapshot_service.is_available
-                            or self._snapshot_service.needs_reprobe
-                        )
-                    ),
+                    store_configured=configured,
                 )
                 if not permit.allowed:
                     return False

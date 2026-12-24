@@ -9375,6 +9375,31 @@ class TestWorkspaceNamedResourceAuthority:
         assert job_end_quiesce.calls == []
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("saved", (True, False))
+    async def test_a_capture_beside_the_current_snapshot_must_work_before_the_release(
+        self, job_end_quiesce, saved
+    ):
+        """The current snapshot is of the VM that the job went on in, so this
+        container has the only copy of its own files."""
+        p, identity = self._live_release(capture=AsyncMock(return_value=saved))
+
+        released = await p.release_workspace(
+            self.JOB_OWNER,
+            teardown_identity=identity,
+            strict=True,
+            strict_terminal_snapshot=True,
+            non_strict_retry=True,
+            history_only=True,
+        )
+
+        assert released is saved
+        captures = p._snapshot_service.capture_vm_snapshot.await_args_list
+        assert [call.kwargs["history_only"] for call in captures] == [True] * (
+            1 if saved else 2
+        )
+        assert p.reconcile_workspace_cleanup_intent.await_count == saved
+
+    @pytest.mark.asyncio
     async def test_no_retry_without_the_flag(self, job_end_quiesce):
         p, identity = self._live_release(capture=AsyncMock(side_effect=[False, True]))
 

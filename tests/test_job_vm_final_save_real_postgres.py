@@ -77,7 +77,8 @@ class Store:
     ``works`` is what a save answers. ``strict=False``: only the strict one
     fails, an error: it raises that. ``during`` runs while a save runs, ``after``
     when it has written its record. ``strict_of`` names the Jobs of the strict
-    saves.
+    saves. ``stored`` is what it says when it is asked for the archive of a save,
+    an error: it raises that.
     """
 
     is_available = True
@@ -91,6 +92,13 @@ class Store:
         self.after = None
         self.saves: list[str] = []
         self.strict_of: list[str] = []
+        self.stored = True
+
+    async def snapshot_is_stored(self, _owner_id, *, size):
+        assert size == 4096
+        if isinstance(self.stored, Exception):
+            raise self.stored
+        return self.stored
 
     async def capture_vm_snapshot(self, **kwargs):
         kind = "strict" if kwargs.get("strict_terminal") else "ordinary"
@@ -112,6 +120,7 @@ class Store:
                 "status": "available",
                 "source_type": "vm",
                 "phase_number": None,
+                "size_compressed_bytes": 4096,
                 "created_at": datetime.now(timezone.utc).isoformat(),
             },
         )
@@ -542,11 +551,12 @@ async def test_files_changed_after_the_save_are_not_covered_by_it(db, who):
             who == "child",
         )
 
-    assert await _ask(db, owner, identity) == "disk_not_saved"
-    assert await _save(db, owner, controller, store)
+    runs = who == "running_critic"
     assert await _ask(db, owner, identity) == (
-        "disk_not_saved" if who == "running_critic" else None
+        "child_uses_vm" if runs else "disk_not_saved"
     )
+    assert await _save(db, owner, controller, store)
+    assert await _ask(db, owner, identity) == ("child_uses_vm" if runs else None)
 
 
 @pytest.mark.asyncio
@@ -1342,7 +1352,17 @@ async def test_an_unsent_purge_does_not_hold_a_silent_vm_with_nothing_to_save(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "what",
-    ["unsaved", "saved", "waiting", "no_store", "released", "vm_gate", "session"],
+    [
+        "unsaved",
+        "saved",
+        "gone",
+        "unclear",
+        "waiting",
+        "no_store",
+        "released",
+        "vm_gate",
+        "session",
+    ],
 )
 async def test_the_controllers_own_clean_up_asks_for_the_proof(db, monkeypatch, what):
     """``VM_ROOTDISK_GC_ENABLED``: it takes every disk that had no VM for days."""
@@ -1351,8 +1371,10 @@ async def test_the_controllers_own_clean_up_asks_for_the_proof(db, monkeypatch, 
 
     owner, identity, controller = await _ended_job(db)
     _manager, _reconciler, store = _start(db, controller)
-    if what == "saved":
+    if what in {"saved", "gone", "unclear"}:
         assert await _save(db, owner, controller, store)
+        # Whether the store still has the archive.
+        store.stored = {"gone": False, "unclear": ConnectionError()}.get(what, True)
     elif what == "waiting":
         assert await _save(db, owner, controller, store)
         await _set_status(db, owner, "pending_review")
@@ -1405,7 +1427,12 @@ async def test_the_controllers_own_clean_up_asks_for_the_proof(db, monkeypatch, 
         ).body
     )
 
-    refused = {"unsaved": "disk_not_saved", "waiting": "job_not_ended"}
+    refused = {
+        "unsaved": "disk_not_saved",
+        "gone": "disk_not_saved",
+        "unclear": "cleanup authority unavailable",
+        "waiting": "job_not_ended",
+    }
     assert answer["reason"] == refused.get(what)
     assert answer["allowed"] is (what not in refused)
 
@@ -1424,6 +1451,13 @@ async def test_the_ide_does_not_purge_an_unsaved_disk(db):
     assert not await ide._delete_ide_vm(str(owner), "ide-vm")
     assert controller.deletes == []
     assert await _all_admissions(db, owner) == []
+
+    for gone in (ConnectionError(), False):
+        assert await _save(db, owner, controller, store)
+        store.stored = gone
+        assert not await ide._delete_ide_vm(str(owner), "ide-vm")
+        assert controller.deletes == []
+    store.stored = True
 
     assert await _save(db, owner, controller, store)
     assert await ide._delete_ide_vm(str(owner), "ide-vm")
