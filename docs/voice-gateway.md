@@ -419,6 +419,9 @@ sources:
 max_sessions: 10           # optional: talks and calls at once in this gateway
 ```
 
+The chart writes this file; its value for `max_sessions` is
+`voiceGateway.maxSessions`.
+
 `source:` with a single entry still works. A socket entry has these keys:
 
 | Key | Default | Meaning |
@@ -450,6 +453,10 @@ profiles that name the same `base_url` share its places, and the smallest number
 counts. When no place is free, a phone caller hears the busy tone and a new talk
 gets `409 busy`; no job starts. With several profiles the gateway may learn only
 at the accept which one a talk uses, and refuses it then.
+
+Each connector that is called runs in a pod of its own, and an installation runs
+ten of those at once (`connectors.servicePods.maxInstallation`). With more lines
+than that in use, raise it.
 
 ## Privacy
 
