@@ -1212,10 +1212,30 @@ class WorkspaceSuspensionService:
             return False
         return outcome.settled
 
+    async def _disk_stays_without_vm(
+        self, owner_id: str, identity: VMTeardownIdentity
+    ) -> bool:
+        """Whether the disk of exactly this VM surely stays when the VM goes.
+
+        The setting says it only for new VMs: one from before it takes its disk
+        along, whatever the delete says. No answer is a no.
+        """
+        try:
+            takes = await self._vm_provisioner.vm_takes_its_disk(owner_id, identity)
+        except Exception:
+            logger.info(
+                "Nobody says whether the disk of the VM of %s stays without it",
+                owner_id,
+                exc_info=True,
+            )
+            return False
+        return takes is False
+
     async def suspend_workspace(self, job_id: str) -> bool:
         """Capture snapshot to S3, then tear down the workspace.
 
-        VM workspaces retain the existing snapshot → delete flow. Kubernetes
+        VM workspaces retain the existing snapshot → delete flow. A VM whose
+        disk goes with it needs the whole save first, or it stays. Kubernetes
         capture is temporarily refused before I/O because no durable
         pre-delete capture authority exists yet.
 
@@ -1405,6 +1425,7 @@ class WorkspaceSuspensionService:
                         exc_info=True,
                     )
 
+                disk_stays = await self._disk_stays_without_vm(job_id, vm_identity)
                 ok = await self._snapshot_service.capture_vm_snapshot(
                     job_id=job_id,
                     ssh_host=ssh_host,
@@ -1412,6 +1433,7 @@ class WorkspaceSuspensionService:
                     source_type="vm",
                     expected_host_key_fingerprint=fingerprint,
                     capture_authority=snapshot_authority,
+                    strict_terminal=not disk_stays,
                 )
                 if await capture_target() is None:
                     raise VMRemoteOperationLeaseLost(
@@ -1435,14 +1457,15 @@ class WorkspaceSuspensionService:
                         "VM suspension could not close subsequent remote I/O"
                     )
 
-            # Same reasoning as the thread path below: with a persistent
-            # rootdisk the disk carries the workspace across the teardown, so a
-            # capture that can never succeed for a VM stops being a
-            # precondition. A pod has no disk to keep and stays fail-closed.
+            # Same reasoning as the thread path below: a disk that stays
+            # carries the workspace across the teardown, so a capture that can
+            # never succeed for a VM stops being a precondition. A pod has no
+            # disk to keep and stays fail-closed.
             if not ok:
-                if not disk_survives_teardown:
+                if not disk_stays:
                     logger.warning(
-                        "Snapshot capture failed for job %s — keeping workspace alive",
+                        "Snapshot capture failed for job %s — keeping workspace "
+                        "alive: its disk may go with the VM",
                         job_id,
                     )
                     await self._db.merge_vm_context_if_provision_generation(
@@ -2920,7 +2943,7 @@ class WorkspaceSuspensionService:
         async def snapshot_authority() -> bool:
             return await capture_target() is not None
 
-        async def capture_snapshot() -> bool:
+        async def capture_snapshot(*, whole: bool) -> bool:
             return await self._snapshot_service.capture_vm_snapshot(
                 job_id=thread_id,
                 ssh_host=ssh_host,
@@ -2929,6 +2952,7 @@ class WorkspaceSuspensionService:
                 entity_type="threads",
                 expected_host_key_fingerprint=fingerprint,
                 capture_authority=snapshot_authority,
+                strict_terminal=whole,
             )
 
         try:
@@ -2966,7 +2990,8 @@ class WorkspaceSuspensionService:
                     raise VMRemoteOperationLeaseLost(
                         "thread VM suspension target changed before snapshot"
                     )
-                ok = await capture_snapshot()
+                disk_stays = await self._disk_stays_without_vm(thread_id, vm_identity)
+                ok = await capture_snapshot(whole=not disk_stays)
                 if await capture_target() is None:
                     raise VMRemoteOperationLeaseLost(
                         "VM authority changed during thread suspension snapshot"
@@ -2979,20 +3004,19 @@ class WorkspaceSuspensionService:
                     raise VMRemoteOperationLeaseLost(
                         "thread VM suspension could not close subsequent remote I/O"
                     )
-            # With a persistent rootdisk the VM's disk outlives the VM, so the
-            # snapshot stops being the only copy of the workspace and stops
-            # being a precondition for tearing down. That matters because for a
-            # VM the capture can never succeed from here: it SSHes from the
-            # orchestrator, and a VM workspace is only reachable over the
-            # tailnet the orchestrator has no route to. Fail-closed on a gate
-            # that always fails is why VM sessions never suspended at all.
-            # A pod has no disk to keep, so it stays fail-closed.
-            disk_survives_teardown = vm_persistent_rootdisk_enabled()
-
+            # A disk that outlives its VM makes the snapshot no longer the only
+            # copy of the workspace, nor a precondition for tearing down. That
+            # matters because for a VM on another cluster the capture can never
+            # succeed from here: it SSHes from the orchestrator, and such a VM
+            # is only reachable over the tailnet the orchestrator has no route
+            # to. Fail-closed on a gate that always fails is why VM sessions
+            # never suspended at all. A pod has no disk to keep, and a VM that
+            # takes its disk along keeps nothing, so both stay fail-closed.
             if not ok:
-                if not disk_survives_teardown:
+                if not disk_stays:
                     logger.warning(
-                        "Snapshot capture failed for thread %s — keeping workspace alive",
+                        "Snapshot capture failed for thread %s — keeping workspace "
+                        "alive: its disk may go with the VM",
                         thread_id,
                     )
                     await self._db.merge_thread_vm_context_if_provision_generation(

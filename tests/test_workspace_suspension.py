@@ -47,6 +47,7 @@ from orchestrator.services.workspace_lifecycle import WorkspaceOwner  # noqa: E4
 from orchestrator.services.vm_provisioner import (  # noqa: E402
     VMTeardownIdentity,
     VMTeardownResult,
+    vm_persistent_rootdisk_enabled,
 )
 
 
@@ -3826,6 +3827,10 @@ def make_vm_service(*, host="100.64.0.235", port=22):
     vm_prov.attest_workspace_runtime = AsyncMock(return_value=attestation)
     vm_prov.revalidate_vm_teardown_identity = AsyncMock(return_value="matched")
     vm_prov.rootdisk_went_with_vm = AsyncMock(return_value=False)
+    # As the real one answers for a VM made under the setting of now.
+    vm_prov.vm_takes_its_disk = AsyncMock(
+        side_effect=lambda *_: not vm_persistent_rootdisk_enabled()
+    )
 
     async def release_vm_captured(
         owner_id,
@@ -4102,6 +4107,60 @@ class TestThreadTierIsExplicit:
             {"status": "suspending", "_suspend_remote_io_closed": None},
             {"status": "ready", "_suspend_remote_io_closed": None},
         ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner", ["job", "thread"])
+@pytest.mark.parametrize("says", ["goes", "unknown", "raises", "stays"])
+@pytest.mark.parametrize("saved", [True, False])
+async def test_a_suspend_never_takes_the_only_copy_of_the_files(
+    monkeypatch, caplog, owner, says, saved
+):
+    """The setting says nothing about a VM that was made before it: that one
+    takes its disk along, whatever the delete says. The ordinary save leaves
+    out ``repos/`` and the Git objects, so only the whole one is enough."""
+    monkeypatch.setenv("VM_PERSISTENT_ROOTDISK", "true")
+    monkeypatch.setenv("VM_REMOTE_OPERATION_PROTOCOL_ENABLED", "true")
+    svc, vm_prov = make_vm_service(**({"host": "100.64.1.9"} if owner == "job" else {}))
+    vm_prov.vm_takes_its_disk = AsyncMock(
+        **(
+            {"side_effect": RuntimeError("no answer")}
+            if says == "raises"
+            else {"return_value": {"goes": True, "stays": False}.get(says)}
+        )
+    )
+
+    save = svc._snapshot_service.capture_vm_snapshot = AsyncMock(return_value=saved)
+    if owner == "job":
+        svc._db.get_job = AsyncMock(
+            return_value=TestVmJobSuspendRidesThePersistentRootdisk()._vm_job()
+        )
+        suspend, delete = svc.suspend_workspace, vm_prov.delete_vm
+        merge = svc._db.merge_vm_context_if_provision_generation
+    else:
+        svc._db.get_thread = AsyncMock(return_value=make_vm_thread())
+        suspend, delete = svc.suspend_thread_workspace, vm_prov.delete_thread_vm
+        merge = svc._db.merge_thread_vm_context_if_provision_generation
+
+    with caplog.at_level("INFO"):
+        done = await suspend("an-owner")
+
+    assert done is (saved or says == "stays")
+    if done:
+        delete.assert_awaited_once_with("an-owner", purge_disk=False)
+        assert merge.await_args.args[2]["status"] == "suspended"
+    else:
+        delete.assert_not_awaited()
+        assert merge.await_args.args[2] == {
+            "status": "ready",
+            "_suspend_remote_io_closed": None,
+        }
+        [warning] = [r for r in caplog.records if r.levelname == "WARNING"]
+        assert "keeping workspace alive" in warning.getMessage()
+    assert save.await_args.kwargs.get("strict_terminal", False) is (says != "stays")
+    vm_prov.vm_takes_its_disk.assert_awaited_once_with(
+        "an-owner", vm_prov.capture_vm_teardown_identity.return_value
+    )
 
 
 class TestVmSuspendRidesThePersistentRootdisk:
