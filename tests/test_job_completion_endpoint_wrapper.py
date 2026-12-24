@@ -65,6 +65,12 @@ class _AllowCleanupStore:
     async def acquire_cleanup_permit(self, **_kwargs):
         return SimpleNamespace(allowed=True)
 
+    # Nothing was admitted for these owners before.
+    cleanup_was_admitted = AsyncMock(return_value=False)
+    open_job_terminal_keep = AsyncMock(return_value=False)
+    open_job_terminal_purge = AsyncMock(return_value=None)
+    withdraw_unsent_job_terminal_purge = AsyncMock(return_value=False)
+
 
 def _assert_dispatch_triggered_once(dispatch: MagicMock) -> None:
     """``trigger_dispatch`` ran once with nothing but its bound dependencies."""
@@ -2594,6 +2600,7 @@ async def test_flagged_vm_teardown_captures_replays_and_archives_exact_identity(
         ssh_host="100.64.0.8",
         ssh_port=22,
         purge_disk=True,
+        capture_snapshot=False,
     )
     legacy_cleanup.assert_not_awaited()
 
@@ -2610,7 +2617,14 @@ async def test_vm_identity_mismatch_supersedes_only_s36_effect(
     generation = "00000000-0000-4000-8000-000000000001"
     host_key = "SHA256:" + ("A" * 43)
     job = _route_job()
-    job["context"] = {"vm": {"status": "ready"}}
+    job["context"] = {
+        "vm": {
+            "status": "ready",
+            "provision_generation": generation,
+            "ssh_host": "100.64.0.8",
+            "ssh_port": 22,
+        }
+    }
     database = _RouteDB(job)
     runner = _RecordingRunner()
     runner.intents["workspace_archive_teardown"] = {
@@ -2650,6 +2664,7 @@ async def test_vm_identity_mismatch_supersedes_only_s36_effect(
         ssh_host="100.64.0.8",
         ssh_port=22,
         purge_disk=True,
+        capture_snapshot=False,
     )
 
 
@@ -2730,6 +2745,7 @@ async def test_hybrid_vm_and_kubernetes_s36_captures_and_releases_both(
         "vm": {
             "status": "ready",
             "provisioner": "kubevirt",
+            "provision_generation": generation,
             "ssh_host": "100.64.0.8",
             "ssh_port": 22,
             "ssh_host_key_fingerprint": host_key,
@@ -2740,9 +2756,7 @@ async def test_hybrid_vm_and_kubernetes_s36_captures_and_releases_both(
     cleanup_requests: list[UUID] = []
     active_cleanup: UUID | None = None
 
-    class SequentialCleanupStore:
-        _synthetic_legacy_only = True
-
+    class SequentialCleanupStore(_AllowCleanupStore):
         async def acquire_cleanup_permit(self, **kwargs):
             nonlocal active_cleanup
             request_id = kwargs["request_id"]
@@ -2811,7 +2825,7 @@ async def test_hybrid_vm_and_kubernetes_s36_captures_and_releases_both(
         first
         == replay
         == {
-            "actions": ["vm released", "k8s workspace released"],
+            "actions": ["k8s workspace released", "vm released"],
             "teardown_disposition": "completed",
         }
     )
@@ -2835,7 +2849,8 @@ async def test_hybrid_vm_and_kubernetes_s36_captures_and_releases_both(
         "snapshot_generation": COMMAND_ID,
         "snapshot_created_at": intent["kubernetes"]["snapshot_created_at"],
     }
-    assert release_order == ["vm", "kubernetes"]
+    # Both archives have one name; the later work is in the VM.
+    assert release_order == ["kubernetes", "vm"]
     assert len(cleanup_requests) == 2
     assert cleanup_requests[0] != cleanup_requests[1]
     assert active_cleanup is None
@@ -2869,6 +2884,7 @@ async def test_hybrid_s36_replacement_supersedes_and_preserves_other_names(
         "vm": {
             "status": "ready",
             "provisioner": "kubevirt",
+            "provision_generation": generation,
             "ssh_host": "100.64.0.8",
             "ssh_port": 22,
             "ssh_host_key_fingerprint": host_key,

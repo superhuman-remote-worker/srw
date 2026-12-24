@@ -2658,6 +2658,11 @@ class VMProvisioner:
             == "completed"
         )
 
+    @property
+    def snapshot_service(self) -> Any | None:
+        """The store that the saves of these VMs go to, if there is one."""
+        return self._snapshot_service
+
     async def vm_takes_its_disk(
         self, job_id: str, identity: VMTeardownIdentity
     ) -> bool | None:

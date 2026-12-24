@@ -7066,6 +7066,11 @@ class PostgresDB:
         use the normal snapshot and purge policy. A pending parent admission
         stays nominated even after context.vm changes to ``deleting``. A
         completed exact parent also remains nominated until its marker clears.
+
+        A stateless Job that ended and still has its VM is nominated without any
+        of these: its end was cut off, or the save of the VM failed and is due
+        again. Its worker and its completion are done, so they need no files any
+        more. The VM of a pinned one belongs to the reaper.
         """
         cursor = UUID(after_id) if after_id is not None else None
         async with self.acquire() as conn:
@@ -7104,6 +7109,23 @@ class PostgresDB:
                             WHERE a.owner_kind='job' AND a.owner_id=j.id
                               AND a.source='job_terminal_vm_release'
                               AND a.completed_at IS NULL
+                        )
+                        OR (
+                            j.execution_lane='stateless'
+                            AND j.context->'vm'->>'vm_uid' IS NOT NULL
+                            AND COALESCE(j.context->'vm'->>'status','') NOT IN
+                                ('deleted','deleting','suspended','suspending')
+                            AND j.updated_at < now() - interval '2 minutes'
+                            AND COALESCE((j.context->'vm'->>'save_retry_at')::float8,0)
+                                <= extract(epoch FROM now())
+                            AND NOT EXISTS (
+                                SELECT 1 FROM run_queue q WHERE q.unit_id=j.id
+                                  AND q.unit_kind='worker_batch' AND q.state<>'done'
+                            )
+                            AND NOT EXISTS (
+                                SELECT 1 FROM job_completion_sweep_exclusions c
+                                WHERE c.job_id=j.id
+                            )
                         )
                       )
                       AND (
@@ -7520,7 +7542,8 @@ class PostgresDB:
             ):
                 # Permanent Delete defers prune only for a linked retaining parent.
                 return False
-            expected_owner, expected_pvc, request_id, digest, _ = (
+            # Its purge, or the keep of a disk whose files could not be saved.
+            expected = [
                 vm_cleanup_request_identity(
                     owner_kind="job",
                     owner_id=owner_id,
@@ -7530,9 +7553,11 @@ class PostgresDB:
                         rootdisk_pvc_uid=pvc_uid,
                     ),
                     source="job_terminal_vm_release",
-                    purge_disk=True,
+                    purge_disk=purge_disk,
                 )
-            )
+                for purge_disk in (True, False)
+            ]
+            expected_owner, expected_pvc, request_id = expected[0][:3]
             parents = await conn.fetch(
                 "SELECT owner_id,pvc_uid,request_id,intent_digest,"
                 "parent_admission_id FROM vm_workspace_cleanup_admissions "
@@ -7553,7 +7578,7 @@ class PostgresDB:
                 and parents[0]["owner_id"] == expected_owner
                 and parents[0]["pvc_uid"] == expected_pvc
                 and parents[0]["request_id"] == request_id
-                and parents[0]["intent_digest"] == digest
+                and parents[0]["intent_digest"] in {entry[3] for entry in expected}
                 and parents[0]["parent_admission_id"] is None
             )
 
@@ -39231,6 +39256,12 @@ class PostgresDB:
             "WHERE a.job_id=jobs.id AND a.policy_version=4 AND NOT "
             "public.vm_job_cancel_retention_discharged(a.cleanup_admission_id))"
         )
+        # The clean-up of this end of the Job has not begun, or it was refused:
+        # the next end asks anew.
+        cleanup_drop = (
+            " - CASE WHEN context->'_job_terminal_vm_cleanup'->>'admission_id' IS NULL"
+            " THEN '_job_terminal_vm_cleanup' ELSE '' END #- '{vm,deleted_by_person}'"
+        )
         context_base = "COALESCE(context, '{}'::jsonb)"
         hold_guard = ""
         if lift_operator_pause_hold is not None:
@@ -39260,7 +39291,7 @@ class PostgresDB:
         return await conn.fetchrow(
             f"""
             UPDATE jobs
-               SET context = ({context_base}{drop_decision}{control_drop})
+               SET context = ({context_base}{drop_decision}{control_drop}{cleanup_drop})
                              || $2::jsonb
                              || CASE
                                     WHEN freeze_data IS NULL THEN '{{}}'::jsonb

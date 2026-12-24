@@ -57,6 +57,8 @@ from orchestrator.services.vm_thread_legacy_absence import (
 )
 from orchestrator.services.job_vm_final_save import (
     admit_job_disk_purge,
+    free_ended_job_vm,
+    only_the_archive_has_the_vm,
     purge_job_vm_disk,
 )
 from orchestrator.services.vm_provisioner import VMTeardownUnproven
@@ -3589,6 +3591,448 @@ async def _end_thread_flow_owned(
         ) from exc
 
 
+async def _release_retained_job_vm(
+    job_id: str,
+    vm_ctx: Mapping[str, Any],
+    identity: Any,
+    retaining: Any | None,
+    *,
+    marked: bool,
+    by_person: bool,
+    dependencies: ThreadRetirementDependencies,
+) -> None:
+    """Release a VM whose disk has an owner of its own, and keep that disk.
+
+    ``retaining`` is the typed admission of a Cancel, a retained Resume or a
+    retained workspace. Without it the durable storage reservation keeps the disk.
+    """
+    postgres_db = dependencies.store
+    vm_provisioner = dependencies.vm_provisioner
+    recovery_store = dependencies.recovery_store
+    if by_person:
+        # What the reaper only planned must not hold this one.
+        await recovery_store.withdraw_unsent_job_vm_delete(job_id, identity)
+    cleanup = retaining
+    if cleanup is None:
+        cleanup = await acquire_vm_cleanup_permit(
+            recovery_store,
+            owner_kind="job",
+            owner_id=job_id,
+            identity=identity,
+            source="job_terminal_vm_release",
+            purge_disk=False,
+        )
+    if not cleanup.allowed:
+        raise RuntimeError("job VM cleanup held for workspace recovery")
+    if marked and not await postgres_db.bind_terminal_vm_cleanup_admission(
+        job_id,
+        expected_generation=identity.provision_generation,
+        admission_id=cleanup.admission_id,
+        pvc_uid=identity.rootdisk_pvc_uid,
+    ):
+        raise RuntimeError("terminal Job VM cleanup admission changed")
+    outcome = None
+    disposition = completed_cleanup_outcome(cleanup)
+    if disposition is None:
+        outcome = await vm_provisioner.release_vm_captured(
+            job_id,
+            identity,
+            ssh_host=vm_ctx.get("ssh_host"),
+            ssh_port=vm_ctx.get("ssh_port"),
+            purge_disk=False,
+            **({"capture_snapshot": False} if retaining is not None else {}),
+            **({"stop_without_guest": True} if by_person else {}),
+            **vm_cleanup_kwargs(cleanup),
+        )
+        disposition = outcome.disposition
+        if disposition in {"completed", "identity_superseded"}:
+            await complete_vm_cleanup_permit(
+                recovery_store,
+                cleanup,
+                outcome=disposition,
+                provisioner=vm_provisioner,
+            )
+    if disposition != "completed":
+        raise VMTeardownUnproven(str(disposition), outcome)
+
+
+async def _release_job_vm(
+    job: Mapping[str, Any],
+    raw_context: Any,
+    *,
+    by_person: bool,
+    keep_disk: bool,
+    dependencies: ThreadRetirementDependencies,
+) -> list[str]:
+    """Release the VM of an ended Job, and its disk under the Job's policy.
+
+    ``keep_disk``: see ``free_ended_job_vm``.
+    """
+    entity_id = str(job["id"])
+    postgres_db = dependencies.store
+    vm_provisioner = dependencies.vm_provisioner
+    recovery_store = dependencies.recovery_store
+    _get_vm_context = dependencies.get_vm_context
+    _vm_needs_release = dependencies.vm_needs_release
+    actions: list[str] = []
+
+    vm_ctx = _get_vm_context(job)
+    terminal_marker = (
+        raw_context.get("_job_terminal_vm_cleanup")
+        if isinstance(raw_context, dict)
+        else None
+    )
+    pinned_ready_cancel = bool(
+        job.get("status") == "cancelled"
+        and job.get("execution_lane") == "pinned"
+        and isinstance(terminal_marker, dict)
+        and terminal_marker.get("retention_policy") == 4
+    )
+    if pinned_ready_cancel and (
+        not isinstance(vm_ctx, dict) or vm_ctx.get("workspace_storage") is not None
+    ):
+        raise RuntimeError("pinned Ready Cancel retention identity remains held")
+
+    never_issued_terminal = False
+    if (
+        job.get("status") == "cancelled"
+        and isinstance(raw_context, dict)
+        and raw_context.get("_vm_job_retained_resume") is not None
+    ):
+        from orchestrator.services.vm_job_retained_resume import (
+            settle_retained_no_compute,
+        )
+
+        absent = await settle_retained_no_compute(postgres_db, entity_id)
+        if absent is False:
+            raise RuntimeError("retained VM Resume terminal remains held")
+        if absent is True:
+            never_issued_terminal = True
+            actions.append("retained vm Resume source absent")
+    if (
+        not never_issued_terminal
+        and job.get("status") == "cancelled"
+        and job.get("execution_lane") == "stateless"
+        and isinstance(raw_context, dict)
+        and raw_context.get("_stateless_cancel_cleanup_pending") is True
+        and isinstance(vm_ctx, dict)
+        and vm_ctx.get("status") == "waiting_creation_configuration"
+        and vm_ctx.get("preparation_request") is None
+        and vm_ctx.get("vm_uid") is None
+        and vm_ctx.get("rootdisk_pvc_uid") is None
+    ):
+        # No controller probe can prove this pre-configuration negative.
+        # The store commits the exact source and parent under the normal
+        # recovery locks; any ambiguity leaves the Cancel marker intact.
+        await recovery_store.settle_never_issued_job_terminal(
+            entity_id,
+            provision_generation=vm_ctx.get("provision_generation"),
+        )
+        never_issued_terminal = True
+        actions.append("never-issued vm generation settled")
+
+    # A controller may have stopped the VM and marked its context deleting
+    # before the parent admission/compute charge committed. Replay that
+    # same exact terminal admission until authenticated absence settles it.
+    pending_terminal_vm_cleanup = False
+    if vm_ctx and not never_issued_terminal and not _vm_needs_release(vm_ctx):
+        async with postgres_db.acquire() as conn:
+            pending_terminal_vm_cleanup = bool(
+                await conn.fetchval(
+                    "SELECT EXISTS(SELECT 1 FROM vm_workspace_cleanup_admissions "
+                    "WHERE owner_kind='job' AND owner_id=$1::uuid "
+                    "AND source='job_terminal_vm_release' "
+                    "AND pvc_uid::text IS NOT DISTINCT FROM $2::text "
+                    "AND completed_at IS NULL)",
+                    entity_id,
+                    vm_ctx.get("rootdisk_pvc_uid"),
+                )
+            )
+
+    if not never_issued_terminal and (
+        _vm_needs_release(vm_ctx) or pending_terminal_vm_cleanup
+    ):
+        if vm_provisioner.lifecycle_available:
+            teardown_identity = await vm_provisioner.capture_vm_teardown_identity(
+                entity_id
+            )
+            retaining = None
+            if pinned_ready_cancel or (
+                (
+                    job.get("status") == "cancelled"
+                    or raw_context.get("_vm_job_retained_resume") is not None
+                )
+                and job.get("execution_lane") == "stateless"
+                and not job.get("parent_job_id")
+                and vm_ctx.get("workspace_storage") is None
+            ):
+                from orchestrator.services.vm_job_retained_resume import (
+                    acquire_retained_terminal_cleanup,
+                )
+
+                retaining = await acquire_retained_terminal_cleanup(
+                    recovery_store,
+                    vm_provisioner,
+                    job_id=entity_id,
+                    identity=teardown_identity,
+                )
+                if retaining is not None and not retaining.allowed:
+                    raise RuntimeError("job VM cancel retention remains held")
+                if pinned_ready_cancel and retaining is None:
+                    raise RuntimeError("pinned Ready Cancel retention remains held")
+            if (
+                retaining is None
+                and vm_ctx.get("workspace_storage") is not None
+                # The context is a hint; only the durable reservation can
+                # authorize keeping this rootdisk after terminal compute.
+                and await vm_provisioner._storage_context(entity_id) is None
+            ):
+                raise RuntimeError("VM retained storage authority is unavailable")
+            from orchestrator.services.vm_idle_lifecycle import (
+                retained_terminal_rootdisk,
+            )
+
+            if await retained_terminal_rootdisk(
+                postgres_db,
+                job_id=entity_id,
+                generation=teardown_identity.provision_generation,
+                pvc_uid=teardown_identity.rootdisk_pvc_uid,
+            ):
+                raise RuntimeError(
+                    "terminal VM rootdisk belongs to idle review release"
+                )
+            if retaining is None and vm_ctx.get("workspace_storage") is None:
+                freed = await free_ended_job_vm(
+                    postgres_db,
+                    recovery_store,
+                    vm_provisioner,
+                    job_id=entity_id,
+                    identity=teardown_identity,
+                    by_person=by_person,
+                    keep_disk=keep_disk,
+                )
+                if freed.disposition != "completed":
+                    raise VMTeardownUnproven(freed.disposition, freed.outcome)
+                actions.append(
+                    "vm compute released; rootdisk retained"
+                    if freed.disk_kept
+                    else "vm released"
+                )
+            else:
+                await _release_retained_job_vm(
+                    entity_id,
+                    vm_ctx,
+                    teardown_identity,
+                    retaining,
+                    marked=isinstance(raw_context, dict)
+                    and raw_context.get("_job_terminal_vm_cleanup") is not None,
+                    by_person=by_person,
+                    dependencies=dependencies,
+                )
+                actions.append(
+                    "vm compute released; rootdisk retained"
+                    if retaining is not None
+                    else "vm released"
+                )
+
+    if (
+        job.get("execution_lane") == "stateless"
+        and raw_context.get("_stateless_delete_pending") is True
+        and raw_context.get("_vm_job_retained_resume") is not None
+        and isinstance(terminal_marker, dict)
+    ):
+        # Delete may reach a completed retained continuation before the
+        # ordinary approval reaper. Close only that bound, settled compute
+        # permit before purging its disk and retiring the audit owner.
+        if not await postgres_db.complete_terminal_vm_cleanup_marker(
+            entity_id,
+            expected_generation=terminal_marker.get("provision_generation"),
+        ):
+            raise RuntimeError("retained VM Delete terminal marker remains held")
+
+    if (
+        job.get("execution_lane") == "stateless"
+        and raw_context.get("_stateless_delete_pending") is True
+    ) or (
+        job.get("execution_lane") == "pinned"
+        and raw_context.get("_pinned_retained_delete_pending") is True
+    ):
+        from orchestrator.services.vm_job_retained_disk_purge import (
+            acquire_job_retained_disk_purge,
+            execute_job_retained_disk_purge,
+        )
+
+        from orchestrator.services.vm_job_retained_resume import (
+            complete_retained_cancel,
+            retained_delete_identity,
+        )
+
+        if raw_context.get("_vm_job_retained_resume") is not None:
+            if not await complete_retained_cancel(
+                postgres_db, entity_id, clear_pending=False
+            ):
+                raise RuntimeError("retained VM Delete terminal remains held")
+        identity = (
+            await vm_provisioner.capture_vm_teardown_identity(entity_id)
+            if job.get("execution_lane") == "pinned"
+            else await retained_delete_identity(postgres_db, entity_id)
+        )
+        if identity is None and vm_ctx:
+            identity = await vm_provisioner.capture_vm_teardown_identity(entity_id)
+        purge = (
+            None
+            if identity is None
+            else await acquire_job_retained_disk_purge(
+                recovery_store, job_id=entity_id, identity=identity
+            )
+        )
+        if job.get("execution_lane") == "pinned" and purge is None:
+            raise RuntimeError("pinned Ready retained disk Delete remains held")
+        if purge is not None:
+            await execute_job_retained_disk_purge(
+                recovery_store,
+                vm_provisioner,
+                job_id=entity_id,
+                identity=identity,
+                permit=purge,
+            )
+            actions.append("retained vm rootdisk permanently deleted")
+
+    if by_person and vm_ctx and vm_provisioner.lifecycle_available:
+        # Also a disk whose VM is gone, saved or not. The clean-up above may
+        # have kept it a moment ago.
+        vm_ctx = _get_vm_context(await postgres_db.get_job(entity_id) or {})
+        if (
+            vm_ctx.get("rootdisk") == "kept"
+            and not _vm_needs_release(vm_ctx)
+            and vm_ctx.get("workspace_storage") is None
+        ):
+            identity = await vm_provisioner.capture_vm_teardown_identity(entity_id)
+            permit, retained = await admit_job_disk_purge(
+                recovery_store, job_id=entity_id, identity=identity
+            )
+            if not permit.allowed:
+                raise RuntimeError("kept Job VM rootdisk purge remains held")
+            disposition = await purge_job_vm_disk(
+                recovery_store,
+                vm_provisioner,
+                job_id=entity_id,
+                identity=identity,
+                permit=permit,
+                retained=retained,
+            )
+            if disposition != "completed":
+                raise RuntimeError(
+                    "kept Job VM rootdisk purge remains " + str(disposition)
+                )
+            actions.append("kept vm rootdisk permanently deleted")
+    return actions
+
+
+async def _release_job_container(
+    entity_id: str,
+    job: Mapping[str, Any],
+    *,
+    dependencies: ThreadRetirementDependencies,
+) -> list[str]:
+    """Release the workspace container of an ended Job, saved first."""
+    ws_ctx = dependencies.get_container_context(job)
+    container_provisioner = dependencies.container_provisioner
+    docker_provisioner = dependencies.docker_provisioner
+    actions: list[str] = []
+
+    if (
+        ws_ctx
+        and set(ws_ctx) <= {"error", "status"}
+        and isinstance(ws_ctx.get("error"), str)
+    ):
+        # The cluster refused the Pod, so the Job holds only that error and
+        # its creation (with any PVC) waits for the sweep. Settle it here;
+        # the reconciliation proves the Pod absent first. A PVC it just
+        # deleted can stay Terminating for a moment, so try a few times.
+        for attempt in range(3):
+            if attempt:
+                await asyncio.sleep(2)
+            cancelled = (
+                await container_provisioner.request_workspace_creation_cancellation(
+                    WorkspaceOwner.job(entity_id),
+                    target_disposition="deleted",
+                    reclaim_shared_resources=True,
+                )
+            )
+            if (
+                cancelled is None
+                or cancelled.get("reconciliation_outcome") == "aborted"
+            ):
+                break
+        if cancelled is not None:
+            if cancelled.get("reconciliation_outcome") != "aborted":
+                raise RuntimeError(
+                    "Refused Kubernetes workspace creation is still settling"
+                )
+            actions.append("refused k8s workspace creation settled")
+
+    # Workspace container cleanup (snapshot + delete)
+    if ws_ctx and ws_ctx.get("status") not in (
+        "deleted",
+        "deleting",
+        "released",
+        None,
+    ):
+        if ws_ctx.get("provisioner") == "docker":
+            released = await docker_provisioner.release_workspace(entity_id)
+            if not released:
+                raise RuntimeError(
+                    "Docker workspace authority retirement is incomplete"
+                )
+            actions.append("docker workspace authority retired")
+        else:
+            owner = WorkspaceOwner.job(entity_id)
+            runtime = ws_ctx.get(WORKSPACE_RUNTIME_INCARNATION_KEY)
+            replay = (
+                await container_provisioner.replay_terminal_workspace_cleanup(
+                    owner, expected_runtime_incarnation=str(runtime)
+                )
+                if runtime is not None
+                else None
+            )
+            if replay is not None:
+                released = replay.settled
+            else:
+                teardown_identity = (
+                    await container_provisioner.capture_terminal_workspace_identity(
+                        owner
+                    )
+                )
+                # ``ws_ctx`` is the job's row as this teardown read it.
+                restore_pending = (
+                    ws_ctx.get(WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY) is True
+                )
+                vm_archive = only_the_archive_has_the_vm(job)
+                released = await container_provisioner.release_workspace(
+                    owner,
+                    teardown_identity=teardown_identity,
+                    strict=True,
+                    # The idle snapshot is the last whole copy; this Pod is
+                    # only partly restored. Or the archive holds the VM that
+                    # the job went on in. Otherwise the job's processes
+                    # are stopped and the snapshot is strict, with one
+                    # non-strict second try.
+                    **(
+                        {"capture_snapshot": False, "require_snapshot": False}
+                        if restore_pending or vm_archive
+                        else {
+                            "strict_terminal_snapshot": True,
+                            "non_strict_retry": True,
+                        }
+                    ),
+                )
+            if not released:
+                raise RuntimeError("Kubernetes workspace exact teardown is incomplete")
+            actions.append("k8s workspace released")
+    return actions
+
+
 async def archive_and_cleanup_workspace(
     entity_id: str,
     entity_type: str = "jobs",
@@ -3745,416 +4189,30 @@ async def archive_and_cleanup_workspace(
             # wide credential retirement or compute deletion.
             actions.append("inherited workspace retained by root owner")
             return actions
-        ws_ctx = _get_container_context(job)
-        vm_ctx = _get_vm_context(job)
-        terminal_marker = (
-            raw_context.get("_job_terminal_vm_cleanup")
-            if isinstance(raw_context, dict)
-            else None
-        )
-        pinned_ready_cancel = bool(
-            job.get("status") == "cancelled"
-            and job.get("execution_lane") == "pinned"
-            and isinstance(terminal_marker, dict)
-            and terminal_marker.get("retention_policy") == 4
-        )
-        if pinned_ready_cancel and (
-            not isinstance(vm_ctx, dict) or vm_ctx.get("workspace_storage") is not None
-        ):
-            raise RuntimeError("pinned Ready Cancel retention identity remains held")
-
-        never_issued_terminal = False
-        if (
-            job.get("status") == "cancelled"
-            and isinstance(raw_context, dict)
-            and raw_context.get("_vm_job_retained_resume") is not None
-        ):
-            from orchestrator.services.vm_job_retained_resume import (
-                settle_retained_no_compute,
+        # The old container of an upgraded Job goes first and the VM last. Both
+        # archives have the same name, and the later work is in the VM: the
+        # upgrade copies nothing. Each side gets a try of its own.
+        failures: list[Exception] = []
+        try:
+            actions += await _release_job_container(
+                entity_id, job, dependencies=dependencies
             )
-
-            absent = await settle_retained_no_compute(postgres_db, entity_id)
-            if absent is False:
-                raise RuntimeError("retained VM Resume terminal remains held")
-            if absent is True:
-                never_issued_terminal = True
-                actions.append("retained vm Resume source absent")
-        if (
-            not never_issued_terminal
-            and job.get("status") == "cancelled"
-            and job.get("execution_lane") == "stateless"
-            and isinstance(raw_context, dict)
-            and raw_context.get("_stateless_cancel_cleanup_pending") is True
-            and isinstance(vm_ctx, dict)
-            and vm_ctx.get("status") == "waiting_creation_configuration"
-            and vm_ctx.get("preparation_request") is None
-            and vm_ctx.get("vm_uid") is None
-            and vm_ctx.get("rootdisk_pvc_uid") is None
-        ):
-            # No controller probe can prove this pre-configuration negative.
-            # The store commits the exact source and parent under the normal
-            # recovery locks; any ambiguity leaves the Cancel marker intact.
-            await recovery_store.settle_never_issued_job_terminal(
-                entity_id,
-                provision_generation=vm_ctx.get("provision_generation"),
+        except Exception as exc:
+            failures.append(exc)
+        try:
+            actions += await _release_job_vm(
+                {**job, "id": entity_id},
+                raw_context,
+                by_person=by_person,
+                keep_disk=bool(failures) and not by_person,
+                dependencies=dependencies,
             )
-            never_issued_terminal = True
-            actions.append("never-issued vm generation settled")
-
-        # A controller may have stopped the VM and marked its context deleting
-        # before the parent admission/compute charge committed. Replay that
-        # same exact terminal admission until authenticated absence settles it.
-        pending_terminal_vm_cleanup = False
-        if vm_ctx and not never_issued_terminal and not _vm_needs_release(vm_ctx):
-            async with postgres_db.acquire() as conn:
-                pending_terminal_vm_cleanup = bool(
-                    await conn.fetchval(
-                        "SELECT EXISTS(SELECT 1 FROM vm_workspace_cleanup_admissions "
-                        "WHERE owner_kind='job' AND owner_id=$1::uuid "
-                        "AND source='job_terminal_vm_release' "
-                        "AND pvc_uid::text IS NOT DISTINCT FROM $2::text "
-                        "AND completed_at IS NULL)",
-                        entity_id,
-                        vm_ctx.get("rootdisk_pvc_uid"),
-                    )
-                )
-
-        # VM cleanup (snapshot + delete)
-        if not never_issued_terminal and (
-            _vm_needs_release(vm_ctx) or pending_terminal_vm_cleanup
-        ):
-            if vm_provisioner.lifecycle_available:
-                teardown_identity = await vm_provisioner.capture_vm_teardown_identity(
-                    entity_id
-                )
-                retaining = None
-                if pinned_ready_cancel or (
-                    (
-                        job.get("status") == "cancelled"
-                        or raw_context.get("_vm_job_retained_resume") is not None
-                    )
-                    and job.get("execution_lane") == "stateless"
-                    and not job.get("parent_job_id")
-                    and vm_ctx.get("workspace_storage") is None
-                ):
-                    from orchestrator.services.vm_job_retained_resume import (
-                        acquire_retained_terminal_cleanup,
-                    )
-
-                    retaining = await acquire_retained_terminal_cleanup(
-                        recovery_store,
-                        vm_provisioner,
-                        job_id=entity_id,
-                        identity=teardown_identity,
-                    )
-                    if retaining is not None and not retaining.allowed:
-                        raise RuntimeError("job VM cancel retention remains held")
-                    if pinned_ready_cancel and retaining is None:
-                        raise RuntimeError("pinned Ready Cancel retention remains held")
-                purge_disk = True
-                if retaining is not None:
-                    purge_disk = False
-                elif vm_ctx.get("workspace_storage") is not None:
-                    # The context is a hint; only the durable reservation can
-                    # authorize keeping this rootdisk after terminal compute.
-                    if await vm_provisioner._storage_context(entity_id) is None:
-                        raise RuntimeError(
-                            "VM retained storage authority is unavailable"
-                        )
-                    purge_disk = False
-                from orchestrator.services.vm_idle_lifecycle import (
-                    retained_terminal_rootdisk,
-                )
-
-                if await retained_terminal_rootdisk(
-                    postgres_db,
-                    job_id=entity_id,
-                    generation=teardown_identity.provision_generation,
-                    pvc_uid=teardown_identity.rootdisk_pvc_uid,
-                ):
-                    raise RuntimeError(
-                        "terminal VM rootdisk belongs to idle review release"
-                    )
-                if by_person:
-                    # What the reaper only planned must not hold this one.
-                    await recovery_store.withdraw_unsent_job_vm_delete(
-                        entity_id, teardown_identity
-                    )
-                # The reaper gave this VM up and stopped in between. Its keep
-                # is finished as a keep, whatever a purge would be allowed.
-                keep_open = (
-                    purge_disk
-                    and await recovery_store.open_job_terminal_keep(
-                        entity_id, teardown_identity
-                    )
-                    is True
-                )
-                if keep_open:
-                    purge_disk = False
-                cleanup = retaining
-                if cleanup is None:
-                    cleanup = await acquire_vm_cleanup_permit(
-                        recovery_store,
-                        owner_kind="job",
-                        owner_id=entity_id,
-                        identity=teardown_identity,
-                        source="job_terminal_vm_release",
-                        purge_disk=purge_disk,
-                    )
-                if not cleanup.allowed:
-                    raise RuntimeError("job VM cleanup held for workspace recovery")
-                marker = (
-                    raw_context.get("_job_terminal_vm_cleanup")
-                    if isinstance(raw_context, dict)
-                    else None
-                )
-                if (
-                    marker is not None
-                    and not await postgres_db.bind_terminal_vm_cleanup_admission(
-                        entity_id,
-                        expected_generation=teardown_identity.provision_generation,
-                        admission_id=cleanup.admission_id,
-                        pvc_uid=teardown_identity.rootdisk_pvc_uid,
-                    )
-                ):
-                    raise RuntimeError("terminal Job VM cleanup admission changed")
-                outcome = None
-                disposition = completed_cleanup_outcome(cleanup)
-                if disposition is None:
-                    outcome = await vm_provisioner.release_vm_captured(
-                        entity_id,
-                        teardown_identity,
-                        ssh_host=vm_ctx.get("ssh_host"),
-                        ssh_port=vm_ctx.get("ssh_port"),
-                        purge_disk=purge_disk,
-                        **(
-                            {"capture_snapshot": False}
-                            if retaining is not None or keep_open
-                            else {}
-                        ),
-                        **(
-                            {"stop_without_guest": True}
-                            if by_person or keep_open
-                            else {}
-                        ),
-                        **({"record_deleted_status": False} if keep_open else {}),
-                        **vm_cleanup_kwargs(cleanup),
-                    )
-                    disposition = outcome.disposition
-                    if keep_open and disposition == "completed":
-                        # Before the clean-up is closed: nothing else names a
-                        # disk that was kept.
-                        went = await vm_provisioner.rootdisk_went_with_vm(
-                            "job", entity_id
-                        )
-                        noted = (
-                            await postgres_db.merge_vm_context_if_provision_generation(
-                                entity_id,
-                                teardown_identity.provision_generation,
-                                {
-                                    "status": "deleted",
-                                    "rootdisk": None if went else "kept",
-                                },
-                            )
-                        )
-                        if not noted:
-                            raise RuntimeError("kept Job VM rootdisk was not recorded")
-                    if disposition in {"completed", "identity_superseded"}:
-                        await complete_vm_cleanup_permit(
-                            recovery_store,
-                            cleanup,
-                            outcome=disposition,
-                            provisioner=vm_provisioner,
-                        )
-                if disposition != "completed":
-                    raise VMTeardownUnproven(str(disposition), outcome)
-                actions.append(
-                    "vm compute released; rootdisk retained"
-                    if retaining is not None or keep_open
-                    else "vm released"
-                )
-
-        if (
-            job.get("execution_lane") == "stateless"
-            and raw_context.get("_stateless_delete_pending") is True
-            and raw_context.get("_vm_job_retained_resume") is not None
-            and isinstance(terminal_marker, dict)
-        ):
-            # Delete may reach a completed retained continuation before the
-            # ordinary approval reaper. Close only that bound, settled compute
-            # permit before purging its disk and retiring the audit owner.
-            if not await postgres_db.complete_terminal_vm_cleanup_marker(
-                entity_id,
-                expected_generation=terminal_marker.get("provision_generation"),
-            ):
-                raise RuntimeError("retained VM Delete terminal marker remains held")
-
-        if (
-            job.get("execution_lane") == "stateless"
-            and raw_context.get("_stateless_delete_pending") is True
-        ) or (
-            job.get("execution_lane") == "pinned"
-            and raw_context.get("_pinned_retained_delete_pending") is True
-        ):
-            from orchestrator.services.vm_job_retained_disk_purge import (
-                acquire_job_retained_disk_purge,
-                execute_job_retained_disk_purge,
-            )
-
-            from orchestrator.services.vm_job_retained_resume import (
-                complete_retained_cancel,
-                retained_delete_identity,
-            )
-
-            if raw_context.get("_vm_job_retained_resume") is not None:
-                if not await complete_retained_cancel(
-                    postgres_db, entity_id, clear_pending=False
-                ):
-                    raise RuntimeError("retained VM Delete terminal remains held")
-            identity = (
-                await vm_provisioner.capture_vm_teardown_identity(entity_id)
-                if job.get("execution_lane") == "pinned"
-                else await retained_delete_identity(postgres_db, entity_id)
-            )
-            if identity is None and vm_ctx:
-                identity = await vm_provisioner.capture_vm_teardown_identity(entity_id)
-            purge = (
-                None
-                if identity is None
-                else await acquire_job_retained_disk_purge(
-                    recovery_store, job_id=entity_id, identity=identity
-                )
-            )
-            if job.get("execution_lane") == "pinned" and purge is None:
-                raise RuntimeError("pinned Ready retained disk Delete remains held")
-            if purge is not None:
-                await execute_job_retained_disk_purge(
-                    recovery_store,
-                    vm_provisioner,
-                    job_id=entity_id,
-                    identity=identity,
-                    permit=purge,
-                )
-                actions.append("retained vm rootdisk permanently deleted")
-
-        if by_person and vm_ctx and vm_provisioner.lifecycle_available:
-            # Also a disk whose VM is gone, saved or not. The clean-up above may
-            # have kept it a moment ago.
-            vm_ctx = _get_vm_context(await postgres_db.get_job(entity_id) or {})
-            if (
-                vm_ctx.get("rootdisk") == "kept"
-                and not _vm_needs_release(vm_ctx)
-                and vm_ctx.get("workspace_storage") is None
-            ):
-                identity = await vm_provisioner.capture_vm_teardown_identity(entity_id)
-                permit, retained = await admit_job_disk_purge(
-                    recovery_store, job_id=entity_id, identity=identity
-                )
-                if not permit.allowed:
-                    raise RuntimeError("kept Job VM rootdisk purge remains held")
-                disposition = await purge_job_vm_disk(
-                    recovery_store,
-                    vm_provisioner,
-                    job_id=entity_id,
-                    identity=identity,
-                    permit=permit,
-                    retained=retained,
-                )
-                if disposition != "completed":
-                    raise RuntimeError(
-                        "kept Job VM rootdisk purge remains " + str(disposition)
-                    )
-                actions.append("kept vm rootdisk permanently deleted")
-
-        if (
-            ws_ctx
-            and set(ws_ctx) <= {"error", "status"}
-            and isinstance(ws_ctx.get("error"), str)
-        ):
-            # The cluster refused the Pod, so the Job holds only that error and
-            # its creation (with any PVC) waits for the sweep. Settle it here;
-            # the reconciliation proves the Pod absent first. A PVC it just
-            # deleted can stay Terminating for a moment, so try a few times.
-            for attempt in range(3):
-                if attempt:
-                    await asyncio.sleep(2)
-                cancelled = (
-                    await container_provisioner.request_workspace_creation_cancellation(
-                        WorkspaceOwner.job(entity_id),
-                        target_disposition="deleted",
-                        reclaim_shared_resources=True,
-                    )
-                )
-                if (
-                    cancelled is None
-                    or cancelled.get("reconciliation_outcome") == "aborted"
-                ):
-                    break
-            if cancelled is not None:
-                if cancelled.get("reconciliation_outcome") != "aborted":
-                    raise RuntimeError(
-                        "Refused Kubernetes workspace creation is still settling"
-                    )
-                actions.append("refused k8s workspace creation settled")
-
-        # Workspace container cleanup (snapshot + delete)
-        if ws_ctx and ws_ctx.get("status") not in (
-            "deleted",
-            "deleting",
-            "released",
-            None,
-        ):
-            if ws_ctx.get("provisioner") == "docker":
-                released = await docker_provisioner.release_workspace(entity_id)
-                if not released:
-                    raise RuntimeError(
-                        "Docker workspace authority retirement is incomplete"
-                    )
-                actions.append("docker workspace authority retired")
-            else:
-                owner = WorkspaceOwner.job(entity_id)
-                runtime = ws_ctx.get(WORKSPACE_RUNTIME_INCARNATION_KEY)
-                replay = (
-                    await container_provisioner.replay_terminal_workspace_cleanup(
-                        owner, expected_runtime_incarnation=str(runtime)
-                    )
-                    if runtime is not None
-                    else None
-                )
-                if replay is not None:
-                    released = replay.settled
-                else:
-                    teardown_identity = (
-                        await container_provisioner.capture_terminal_workspace_identity(
-                            owner
-                        )
-                    )
-                    # ``ws_ctx`` is the job's row as this teardown read it.
-                    restore_pending = (
-                        ws_ctx.get(WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY) is True
-                    )
-                    released = await container_provisioner.release_workspace(
-                        owner,
-                        teardown_identity=teardown_identity,
-                        strict=True,
-                        # The idle snapshot is the last whole copy; this Pod is
-                        # only partly restored. Otherwise the job's processes
-                        # are stopped and the snapshot is strict, with one
-                        # non-strict second try.
-                        **(
-                            {"capture_snapshot": False, "require_snapshot": False}
-                            if restore_pending
-                            else {
-                                "strict_terminal_snapshot": True,
-                                "non_strict_retry": True,
-                            }
-                        ),
-                    )
-                if not released:
-                    raise RuntimeError(
-                        "Kubernetes workspace exact teardown is incomplete"
-                    )
-                actions.append("k8s workspace released")
+        except Exception as exc:
+            failures.append(exc)
+        if len(failures) > 1:
+            raise RuntimeError("; ".join(map(str, failures))) from failures[-1]
+        if failures:
+            raise failures[0]
 
     return actions
 

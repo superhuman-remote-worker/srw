@@ -29,6 +29,7 @@ from orchestrator.services.manifest_runtime_ownership import (
     uses_srw_runtime,
 )
 from orchestrator.services.job_mutation_target import PinnedJobMutationTarget
+from orchestrator.services.job_vm_final_save import JobVMSaveDue
 from orchestrator.services.vm_provisioner import VMTeardownUnproven
 from orchestrator.services.vm_workspace_policy import vm_needs_release
 from orchestrator.services.completion_teardown_replay import (
@@ -399,6 +400,8 @@ class JobControlOperations:
                 ):
                     return 0
                 return 1
+        except JobVMSaveDue as due:
+            d.logger.info("VM of ended job %s is kept: %s", job_id, due)
         except Exception:
             d.logger.exception("Terminal Job VM cleanup remains pending for %s", job_id)
         return 0
@@ -800,6 +803,9 @@ class JobControlOperations:
             try:
                 await d.archive_and_cleanup_workspace(str(child["id"]))
                 return True
+            except JobVMSaveDue:
+                # The child does not run any more; its VM is saved later.
+                return True
             except Exception as exc:
                 d.logger.warning(
                     "Workspace cleanup failed for child %s: %s", child["id"], exc
@@ -983,6 +989,14 @@ class JobControlOperations:
                 job_id,
             )
 
+    async def _archive_cancelled(self, job_id: str) -> None:
+        """A VM whose save is due holds up neither the Cancel nor a Resume after
+        it: the minute pass saves it later."""
+        try:
+            await self.dependencies.archive_and_cleanup_workspace(job_id)
+        except JobVMSaveDue as due:
+            self.dependencies.logger.info("VM of ended job %s is kept: %s", job_id, due)
+
     async def wait_for_stateless_cancel_settle(
         self,
         job_id: str,
@@ -1019,7 +1033,7 @@ class JobControlOperations:
                                     await quiesce_parent(job_id)
                                 ) is True
                             if prior_vm_cleanup:
-                                await d.archive_and_cleanup_workspace(job_id)
+                                await self._archive_cancelled(job_id)
                             prior_completion_cleanup = False
                             select_completion = getattr(
                                 d.store, "cancelled_container_completion_replay", None
@@ -1048,7 +1062,7 @@ class JobControlOperations:
                                     not prior_vm_cleanup
                                     and not prior_completion_cleanup
                                 ):
-                                    await d.archive_and_cleanup_workspace(job_id)
+                                    await self._archive_cancelled(job_id)
                             except Exception as exc:
                                 d.logger.warning(
                                     "Workspace cleanup failed for cancelled stateless job %s: %s",

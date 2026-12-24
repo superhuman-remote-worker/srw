@@ -10,6 +10,10 @@ from shared.vm_creation_retry import canonical_request_digest
 from shared.vm_creation_issuance import canonical_configuration_digest
 
 
+#: The clean-up may not go on yet; saving the VM first can change that.
+SAVE_FIRST_REASONS = frozenset({"disk_not_saved", "job_not_ended"})
+
+
 def _document(value):
     return json.loads(value) if isinstance(value, str) else value
 
@@ -56,12 +60,24 @@ def pure_terminal_vm(job):
     )
 
 
-async def supersede_unissued_legacy_completion(recovery_store, *, owner_id, identity):
+async def supersede_unissued_legacy_completion(
+    recovery_store,
+    *,
+    owner_id,
+    identity,
+    purge_disk=True,
+    ended_owner_only=False,
+    purges_job_disk=False,
+    store_configured=True,
+):
     """Close only a logical no-effect claim and admit its successor atomically.
 
     The outcome names the deterministic successor request, preserving the old
     immutable intent. It is not a stop receipt or resource release. Every refusal
     rolls back the supersession; no database lock spans external I/O.
+
+    The successor keeps or purges the disk as the caller asks, under the caller's
+    questions. When only these refuse it, the error names their reason.
     """
     from orchestrator.services.completion_teardown_replay import (
         legacy_completion_cleanup_identity,
@@ -80,13 +96,31 @@ async def supersede_unissued_legacy_completion(recovery_store, *, owner_id, iden
         owner_id=owner,
         identity=identity,
         source="job_terminal_vm_release",
-        purge_disk=True,
+        purge_disk=purge_disk,
     )
     outcome = "superseded_before_issue:" + str(next_request)
 
     def require(ok):
         if not ok:
             raise ResourceAdmissionError("legacy_vm_completion_supersession_unproven")
+
+    async def admit_successor(conn):
+        permit = await acquire_vm_cleanup_permit(
+            recovery_store,
+            owner_kind="job",
+            owner_id=owner,
+            identity=identity,
+            source="job_terminal_vm_release",
+            purge_disk=purge_disk,
+            ended_owner_only=ended_owner_only,
+            purges_job_disk=purges_job_disk,
+            store_configured=store_configured,
+            _conn=conn,
+        )
+        if permit.reason in SAVE_FIRST_REASONS:
+            raise ResourceAdmissionError(permit.reason)
+        require(permit.allowed)
+        return permit
 
     async with recovery_store.db.acquire() as conn, conn.transaction():
         await conn.execute(
@@ -198,17 +232,7 @@ async def supersede_unissued_legacy_completion(recovery_store, *, owner_id, iden
                 and successor["intent_digest"] == next_digest
                 and successor["parent_admission_id"] is None
             )
-            permit = await acquire_vm_cleanup_permit(
-                recovery_store,
-                owner_kind="job",
-                owner_id=owner,
-                identity=identity,
-                source="job_terminal_vm_release",
-                purge_disk=True,
-                _conn=conn,
-            )
-            require(permit.allowed)
-            return permit
+            return await admit_successor(conn)
         require(
             not await conn.fetchval(
                 "SELECT EXISTS(SELECT 1 FROM managed_repository_process_zero_receipts "
@@ -243,19 +267,9 @@ async def supersede_unissued_legacy_completion(recovery_store, *, owner_id, iden
                 parent["id"],
                 outcome,
             )
-        permit = await acquire_vm_cleanup_permit(
-            recovery_store,
-            owner_kind="job",
-            owner_id=owner,
-            identity=identity,
-            source="job_terminal_vm_release",
-            purge_disk=True,
-            _conn=conn,
-        )
-        require(permit.allowed)
-        # prepare_vm_cleanup_resource above rechecks identity and current policy,
+        # prepare_vm_cleanup_resource in there rechecks identity and current policy,
         # charges teardown and rejects all access/recovery/retained authority.
-        return permit
+        return await admit_successor(conn)
 
 
 def superseded_legacy_completion_matches(permit, *, job_id, vm):

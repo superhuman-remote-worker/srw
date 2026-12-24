@@ -810,7 +810,12 @@ async def test_execute_proves_worker_sentinel_before_terminal_vm_teardown(
                     assert not args
                     return True
                 assert "storage_disposition='retention_unknown'" in query
-                assert tuple(map(str, args)) == (job_id, new_gen, pvc_uid)
+                assert tuple(map(str, args)) == (
+                    job_id,
+                    new_gen,
+                    pvc_uid,
+                    "disk_goes_with_vm",
+                )
                 return None
 
             async def owner_lock(query, *args):
@@ -842,10 +847,19 @@ async def test_execute_proves_worker_sentinel_before_terminal_vm_teardown(
                     )
                 ),
                 complete_cleanup_permit=AsyncMock(),
+                cleanup_was_admitted=AsyncMock(return_value=False),
+                open_job_terminal_keep=AsyncMock(return_value=False),
+                open_job_terminal_purge=AsyncMock(return_value=None),
+                withdraw_unsent_job_terminal_purge=AsyncMock(return_value=False),
             )
             dependencies = CompletionEffectDependencies(
                 store=SimpleNamespace(
-                    get_job=AsyncMock(return_value={}), acquire=acquire
+                    get_job=AsyncMock(
+                        return_value={
+                            "context": {"vm": {"provision_generation": new_gen}}
+                        }
+                    ),
+                    acquire=acquire,
                 ),
                 container_provisioner=SimpleNamespace(),
                 vm_provisioner=SimpleNamespace(release_vm_captured=release_vm),

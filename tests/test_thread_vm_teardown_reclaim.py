@@ -45,6 +45,8 @@ def _allow_cleanup_store():
             return_value=SimpleNamespace(allowed=True, admission_id=None)
         ),
         open_job_terminal_keep=AsyncMock(return_value=False),
+        open_job_terminal_purge=AsyncMock(return_value=None),
+        withdraw_unsent_job_terminal_purge=AsyncMock(return_value=False),
     )
 
 
@@ -185,14 +187,21 @@ class TestThreadVmReleasedOnTeardown:
 
 async def _cleanup_job(status):
     """Run the real cleanup for a job whose VM sits at ``status``."""
-    context = (
-        {"vm": {"status": status, "ssh_host": "vm-job", "ssh_port": 30022}}
-        if status is not None
-        else {}
-    )
     identity = SimpleNamespace(
         provision_generation="8d6f28f4-cc40-4adc-9ad3-343831f7874d",
         rootdisk_pvc_uid="8d6f28f4-cc40-4adc-9ad3-343831f7874e",
+    )
+    context = (
+        {
+            "vm": {
+                "status": status,
+                "ssh_host": "vm-job",
+                "ssh_port": 30022,
+                "provision_generation": identity.provision_generation,
+            }
+        }
+        if status is not None
+        else {}
     )
     conn = SimpleNamespace(fetchval=AsyncMock(return_value=False))
 

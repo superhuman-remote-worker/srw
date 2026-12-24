@@ -5,6 +5,9 @@ person's and wants to delete such a disk. It is asked again under the Job's row
 lock where the clean-up is admitted
 (``VMWorkspaceRecoveryStore.acquire_cleanup_permit_on_conn``).
 
+:func:`free_ended_job_vm` is the end of a Job: it saves first and purges after.
+The reaper does the same for pinned Jobs in passes of its own.
+
 The proof is a mark in the VM's own record, ``context.vm.final_save``, written
 by :func:`save_job_vm` for a strict save that began while the Job did not run.
 It names what could have changed the files since: the Job's last claim, the
@@ -14,13 +17,19 @@ later claim, and any later access by a person, makes it worthless.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
+import logging
+import os
+import time
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID, uuid4
 
+from orchestrator.services.ssh_helpers import orchestrator_can_reach
 from orchestrator.services.vm_workspace_recovery_store import (
     _REAPABLE_JOB_STATUSES,
     acquire_vm_cleanup_permit,
@@ -30,7 +39,13 @@ from orchestrator.services.vm_workspace_recovery_store import (
 )
 from shared.workspace_contract import WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY
 
+logger = logging.getLogger(__name__)
+
 FINAL_SAVE_KEY = "final_save"
+
+#: How long the save at the end of a Job may take. Whoever else would save the
+#: same VM waits that long for it.
+END_SAVE_TIMEOUT_S = 600.0
 
 _VM_NAME = (
     "COALESCE({0}.context->'vm'->>'vm_name',{0}.context->'vm'->>'name',"
@@ -112,6 +127,24 @@ def job_vm_is_saved(context: Mapping[str, Any], others: Any = None) -> bool:
         and mark.get("others") == _digest(others.get("claims") or [])
         and not others.get("running")
         and (access_until is None or access_until < (mark.get("began_at") or 0))
+    )
+
+
+def only_the_archive_has_the_vm(job: Mapping[str, Any] | None) -> bool:
+    """Whether the work of this Job's VM is in its archive and nowhere else.
+
+    The archive of the container that an upgraded Job began in has the same name,
+    so it must not be made any more.
+    """
+    context = _object((job or {}).get("context"))
+    vm = _object(context.get("vm"))
+    mark, snapshot = _object(vm.get(FINAL_SAVE_KEY)), _object(context.get("snapshot"))
+    return (
+        vm.get("status") == "deleted"
+        and vm.get("rootdisk") != "kept"
+        and _is_whole_vm_save(snapshot)
+        and mark.get("saved_at") == snapshot["created_at"]
+        and mark.get("claim") == claim_digest(context)
     )
 
 
@@ -211,6 +244,34 @@ def failed_save(tries: int, claim: str | None, *, now: float) -> dict[str, Any]:
         "snapshot_attempts_claim": claim or "none",
         "save_retry_at": now + 60 * min(2 ** min(tries, 10), 360),
     }
+
+
+def save_under_way(tries: int, claim: str | None, *, now: float) -> dict[str, Any]:
+    """The same record while a save at the end of the Job runs."""
+    return failed_save(tries - 1, claim, now=now) | {
+        "save_retry_at": now + END_SAVE_TIMEOUT_S
+    }
+
+
+def max_save_tries() -> int:
+    """After how many failed saves an ended Job's VM goes and its disk stays."""
+    try:
+        return int(os.environ.get("WORKSPACE_SNAPSHOT_MAX_ATTEMPTS", "5"))
+    except ValueError:
+        return 5
+
+
+def store_is_configured(snapshots: Any) -> bool:
+    """A store that is down for now is configured; a save has only failed."""
+    return snapshots is not None and bool(
+        getattr(snapshots, "is_available", False)
+        or getattr(snapshots, "needs_reprobe", False)
+    )
+
+
+def given_up_by_person(context: Mapping[str, Any]) -> bool:
+    """Whether a person's Delete of this end of the Job gave its files up."""
+    return _of_this_end(context, _object(context.get("vm")).get("deleted_by_person"))
 
 
 async def _idle_job(
@@ -395,3 +456,283 @@ async def purge_job_vm_disk(
             recovery_store, permit, outcome=disposition, provisioner=provisioner
         )
     return disposition
+
+
+class JobVMSaveDue(RuntimeError):
+    """The VM of an ended Job stays for now: its files are not proven saved.
+
+    No clean-up is open, so Resume, Delete and the next report of the Job are
+    free. The reaper (pinned) or the minute pass (stateless) tries again.
+    """
+
+
+@dataclass(frozen=True, slots=True)
+class FreedJobVM:
+    """How the release of an ended Job's VM went."""
+
+    disposition: str
+    #: What the provisioner said, when it was asked.
+    outcome: Any = None
+    disk_kept: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _End:
+    """One end of a Job: the VM that is left, and who acts on it."""
+
+    db: Any
+    recovery_store: Any
+    provisioner: Any
+    job_id: str
+    identity: Any
+
+    @property
+    def snapshots(self) -> Any:
+        return getattr(self.provisioner, "snapshot_service", None)
+
+    async def context(self) -> dict[str, Any]:
+        job = await self.db.get_job(self.job_id)
+        return _object((job or {}).get("context"))
+
+    async def note(self, updates: Mapping[str, Any]) -> bool:
+        """Only in the record of this VM: a newer one keeps its own."""
+        return await self.db.merge_vm_context_if_provision_generation(
+            self.job_id, self.identity.provision_generation, dict(updates)
+        )
+
+    async def admit(self, *, purge_disk: bool, by_person: bool = False) -> Any:
+        asked = {}
+        if not by_person:
+            asked = {
+                "ended_owner_only": True,
+                "purges_job_disk": purge_disk,
+                "store_configured": store_is_configured(self.snapshots),
+            }
+        return await acquire_vm_cleanup_permit(
+            self.recovery_store,
+            owner_kind="job",
+            owner_id=self.job_id,
+            identity=self.identity,
+            source="job_terminal_vm_release",
+            purge_disk=purge_disk,
+            **asked,
+        )
+
+    async def disk_can_stay(self, context: Mapping[str, Any]) -> bool:
+        """Whether this VM can go without its disk.
+
+        One that takes its disk along, or of which nobody says that it does not,
+        runs on until a save succeeds or a person deletes the Job.
+        """
+        try:
+            takes = await self.provisioner.vm_takes_its_disk(self.job_id, self.identity)
+        except Exception:
+            logger.warning(
+                "Disk of the VM of ended job %s could not be asked for",
+                self.job_id,
+                exc_info=True,
+            )
+            takes = None
+        if takes is False:
+            return True
+        if not unsaved_was_reported(context):
+            # The reaper says the same of a pinned Job.
+            logger.warning(
+                "VM of ended job %s stays: its files could not be saved and "
+                + (
+                    "its disk would go with it. It is tried again; delete the Job "
+                    "to free the VM"
+                    if takes
+                    else "nobody says whether its disk would go with it. It is "
+                    "tried again"
+                ),
+                self.job_id,
+            )
+            await self.note(unsaved_reported(claim_digest(context)))
+        return False
+
+    async def save(self) -> bool:
+        """One strict save. False: given up, the VM goes and its disk stays."""
+        context = await self.context()
+        claim, tries = claim_digest(context), save_tries(context)
+        host = getattr(self.identity, "ssh_host", None)
+
+        async def given_up(tries: int) -> bool:
+            no_route = bool(host) and not orchestrator_can_reach(host)
+            if tries < max_save_tries() and not no_route:
+                return False
+            return await self.disk_can_stay(context)
+
+        if await given_up(tries):
+            return False
+        now = time.time()
+        if now < save_retry_at(context):
+            raise JobVMSaveDue("the next save of the VM is not due yet")
+        # Meanwhile nobody else starts one: only the newest save counts.
+        await self.note(save_under_way(tries, claim, now=now))
+
+        async def still_current() -> bool:
+            return (
+                await self.provisioner.revalidate_vm_teardown_identity(
+                    self.job_id, self.identity, entity_type="job"
+                )
+                == "matched"
+            )
+
+        try:
+            async with asyncio.timeout(END_SAVE_TIMEOUT_S):
+                if await save_job_vm(
+                    self.db,
+                    self.snapshots,
+                    job_id=self.job_id,
+                    identity=self.identity,
+                    still_current=still_current,
+                ):
+                    await self.note({"snapshot_attempts": 0, "save_retry_at": None})
+                    return True
+        except Exception:
+            logger.warning(
+                "Save of the VM of ended job %s failed", self.job_id, exc_info=True
+            )
+        await self.note(failed_save(tries, claim, now=time.time()))
+        if await given_up(tries + 1):
+            return False
+        raise JobVMSaveDue("the files of the VM could not be saved")
+
+
+async def free_ended_job_vm(
+    db: Any,
+    recovery_store: Any,
+    provisioner: Any,
+    *,
+    job_id: str,
+    identity: Any,
+    by_person: bool = False,
+    keep_disk: bool = False,
+) -> FreedJobVM:
+    """Release the VM of an ended Job: save it, then purge its disk.
+
+    The save runs without an open clean-up. When it fails, nothing is deleted
+    and :class:`JobVMSaveDue` is raised; after ``max_save_tries`` the VM goes and
+    its disk stays, until a person deletes the Job. A clean-up that is open
+    already is finished as what it is, unless the Job went on since.
+
+    ``by_person``: a person deletes the Job for good, so nothing is saved, and a
+    VM whose guest does not answer is stopped from outside.
+
+    ``keep_disk``: another workspace of the Job is still to be saved. Its archive
+    will replace the one of this VM, so the disk stays whatever was saved.
+    """
+    end = _End(db, recovery_store, provisioner, job_id, identity)
+    context = await end.context()
+    vm = _object(context.get("vm"))
+    if (
+        vm.get("provision_generation") == identity.provision_generation
+        and vm.get("status") == "deleted"
+        and not by_person
+        and not await recovery_store.open_job_terminal_keep(job_id, identity)
+        and await recovery_store.open_job_terminal_purge(job_id, identity) is None
+    ):
+        # Done before, here or by the reaper.
+        return FreedJobVM("completed", disk_kept=vm.get("rootdisk") == "kept")
+    if by_person:
+        # What the reaper only planned must not hold this one.
+        await recovery_store.withdraw_unsent_job_vm_delete(job_id, identity)
+    # A keep that was left open is finished as a keep, whatever a purge would be
+    # allowed: both have one request ID.
+    keep = await recovery_store.open_job_terminal_keep(job_id, identity) is True
+    keep_disk = keep_disk and store_is_configured(end.snapshots)
+    if not keep and not by_person:
+        await recovery_store.withdraw_unsent_job_terminal_purge(
+            job_id,
+            identity,
+            store_configured=store_is_configured(end.snapshots),
+            decided_anew=keep_disk,
+        )
+        if await recovery_store.open_job_terminal_purge(job_id, identity) is None:
+            if vm.get("provision_generation") != identity.provision_generation:
+                return FreedJobVM("identity_superseded")
+            if keep_disk and not await end.disk_can_stay(context):
+                raise JobVMSaveDue("another workspace of the job is to be saved first")
+            keep = keep_disk
+    cleanup = await end.admit(purge_disk=not keep, by_person=by_person)
+    if not cleanup.allowed and cleanup.reason == "disk_not_saved":
+        keep = not await end.save()
+        cleanup = await end.admit(purge_disk=not keep)
+    if not cleanup.allowed:
+        if cleanup.reason in {"disk_not_saved", "job_not_ended", "job_not_reapable"}:
+            raise JobVMSaveDue("the job or its files went on: " + cleanup.reason)
+        raise RuntimeError("job VM cleanup held for workspace recovery")
+    context = await end.context()
+    if context.get(
+        "_job_terminal_vm_cleanup"
+    ) is not None and not await db.bind_terminal_vm_cleanup_admission(
+        job_id,
+        expected_generation=identity.provision_generation,
+        admission_id=cleanup.admission_id,
+        pvc_uid=identity.rootdisk_pvc_uid,
+    ):
+        raise RuntimeError("terminal Job VM cleanup admission changed")
+    if by_person and not keep:
+        # The background finishes this Delete if it is not done now.
+        await end.note({"deleted_by_person": claim_digest(context) or "none"})
+    return await _release_admitted_vm(
+        end, cleanup, context, keep=keep, by_person=by_person, saved_elsewhere=keep_disk
+    )
+
+
+async def _release_admitted_vm(
+    end: _End,
+    cleanup: Any,
+    context: Mapping[str, Any],
+    *,
+    keep: bool,
+    by_person: bool,
+    saved_elsewhere: bool,
+) -> FreedJobVM:
+    vm = _object(context.get("vm"))
+    outcome, disposition = None, completed_cleanup_outcome(cleanup)
+    kept = keep
+    if disposition is None:
+        outcome = await end.provisioner.release_vm_captured(
+            end.job_id,
+            end.identity,
+            ssh_host=vm.get("ssh_host"),
+            ssh_port=vm.get("ssh_port"),
+            purge_disk=not keep,
+            capture_snapshot=False,
+            **({"stop_without_guest": True} if by_person or keep else {}),
+            **({"record_deleted_status": False} if keep else {}),
+            **vm_cleanup_kwargs(cleanup),
+        )
+        disposition = outcome.disposition
+        if keep and disposition == "completed":
+            # Before the clean-up is closed: nothing else names a disk that was
+            # kept.
+            kept = not await end.provisioner.rootdisk_went_with_vm("job", end.job_id)
+            claim = claim_digest(context)
+            if not await end.note(
+                {
+                    "status": "deleted",
+                    "rootdisk": "kept" if kept else None,
+                    **unsaved_reported(claim),
+                    **({FINAL_SAVE_KEY: None} if saved_elsewhere else {}),
+                }
+            ):
+                raise RuntimeError("kept Job VM rootdisk was not recorded")
+            if kept and not unsaved_was_reported(context):
+                logger.warning(
+                    "Rootdisk of ended job %s is kept: it is not proven that its "
+                    "files were saved. Delete the Job to free it",
+                    end.job_id,
+                )
+    if disposition == "completed" or (
+        outcome is not None and disposition == "identity_superseded"
+    ):
+        await complete_vm_cleanup_permit(
+            end.recovery_store,
+            cleanup,
+            outcome=disposition,
+            provisioner=end.provisioner,
+        )
+    return FreedJobVM(str(disposition), outcome, disk_kept=kept)

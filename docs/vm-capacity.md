@@ -251,6 +251,12 @@ The snapshot of a VM holds `/home/agent-host/` and `/usr/local/`, without
 `node_modules`, caches and files that look like credentials. Files in `/opt`,
 `/srv`, `/etc` or `/root` are not in the snapshot and go with the disk.
 
+When a Job ends, its disk goes only after such a snapshot was saved. If saving
+fails, the VM and its disk stay and the save is tried again. After the last try
+the VM is deleted and the disk is kept; a VM that would take its disk with it
+stays. Deleting the Job deletes the disk without a snapshot, and so does the end
+of a Job on an installation without a snapshot store.
+
 Roll out the updated VM Controller and its namespaced VM/Pod-finalizer patch
 permissions before the Orchestrator with migrations 0333 and 0334. Older or
 rerouted controllers cannot supply the required proof. When cleanup stays held,

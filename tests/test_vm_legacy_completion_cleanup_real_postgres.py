@@ -124,6 +124,50 @@ async def test_stuck_legacy_parent_transfers_to_exact_cleanup_without_physical_c
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("purge_disk", [True, False], ids=["purge", "keep"])
+async def test_the_old_claim_does_not_take_an_unsaved_disk(db, purge_disk):
+    """The purge is refused for its files and moves nothing. The keep goes on."""
+    state = await failed_ready(db)
+    owner = UUID(state["job_id"])
+    await db.execute(
+        "UPDATE jobs SET context=context||"
+        '\'{"_workspace_dispatch_authority":{"version":1}}\' WHERE id=$1',
+        owner,
+    )
+
+    permit = await acquire_vm_cleanup_permit(
+        state["recovery"],
+        owner_kind="job",
+        owner_id=state["job_id"],
+        identity=state["identity"],
+        source="job_terminal_vm_release",
+        purge_disk=purge_disk,
+        ended_owner_only=True,
+        purges_job_disk=purge_disk,
+    )
+
+    old = await db.fetchrow(
+        "SELECT completed_at,outcome FROM vm_workspace_cleanup_admissions WHERE id=$1",
+        state["legacy"].admission_id,
+    )
+    if purge_disk:
+        assert (permit.allowed, permit.reason) == (False, "disk_not_saved")
+        assert old["completed_at"] is None
+        assert (
+            await db.fetchval(
+                "SELECT count(*) FROM vm_workspace_cleanup_admissions "
+                "WHERE owner_id=$1 AND source='job_terminal_vm_release'",
+                owner,
+            )
+            == 0
+        )
+    else:
+        assert permit.allowed, permit.reason
+        assert permit.parent_cleanup["intent"]["purge_disk"] is False
+        assert old["outcome"].startswith("superseded_before_issue:")
+
+
+@pytest.mark.asyncio
 async def test_stuck_legacy_parent_is_nominated_for_native_terminal_replay(db):
     state = await failed_ready(db)
     rows = await db.list_terminal_vm_cleanup_jobs()

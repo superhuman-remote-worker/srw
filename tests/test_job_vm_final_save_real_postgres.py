@@ -122,8 +122,8 @@ class Store:
 
 def _start(db, controller, *, commands=False, reachable=True):
     """A manager as a freshly started orchestrator has it."""
-    controller.connect(db)
     store = Store(db)
+    controller.connect(db, store)
     manager = VMInstanceManager(
         controller,
         None,
@@ -1807,18 +1807,21 @@ def test_the_older_check_knows_the_claim_of_both_lanes():
 # --- every place that can purge ----------------------------------------------
 
 ASKED = "asks for the proof"
-LATER = "asks for the proof from Task 5.11b on"
 PERSON = "a person deletes for good"
 REPEATS = "computes or repeats a purge that was admitted elsewhere"
+OLD = "goes on with a purge that the version before Task 5.11 admitted"
 CARRIES_OUT = "does what an admission of its caller says"
 SESSION = "the disk of a Session"
 OTHER = "no disk with files of an ended Job"
 
 PURGES = {
     "completion_effects.run_completion_workspace_teardown"
-    "._archive_and_teardown_workspace._release_captured_vm": LATER,
+    "._archive_and_teardown_workspace._release_captured_vm": OLD,
     "ide_session.IdeSessionService._delete_ide_vm": ASKED,
+    "job_vm_final_save._End.admit": ASKED,
+    "job_vm_final_save._release_admitted_vm": CARRIES_OUT,
     "job_vm_final_save.admit_job_disk_purge": PERSON,
+    "job_vm_final_save.free_ended_job_vm": ASKED,
     "job_vm_final_save.purge_job_vm_disk": PERSON,
     "pinned_retirement.PinnedRetirementOperations._admit_vm_cleanup": SESSION,
     "pinned_retirement.PinnedRetirementOperations"
@@ -1829,7 +1832,7 @@ PURGES = {
     "._recover_captured_sandbox_process_zero": SESSION,
     "pinned_retirement.PinnedRetirementOperations._settle_vm_creation_source": SESSION,
     "postgres.PostgresDB.quiesce_cancelled_stateless_vm_parent": REPEATS,
-    "thread_retirement.archive_and_cleanup_workspace": LATER,
+    "thread_retirement.archive_and_cleanup_workspace": SESSION,
     "vm_job_cancel_retention._ready_purge_replay_on_conn": REPEATS,
     "vm_job_cancel_retention.acquire_cancel_retention": REPEATS,
     "vm_job_cancel_retention.initial_ready_retention_candidate": REPEATS,
@@ -1838,7 +1841,9 @@ PURGES = {
     "vm_job_retained_disk_purge.execute_job_retained_disk_purge": PERSON,
     "vm_job_retained_disk_purge.read_current_retained_purge": REPEATS,
     "vm_job_retained_resume.read_current_ready_preflight": REPEATS,
-    "vm_legacy_completion_cleanup.supersede_unissued_legacy_completion": LATER,
+    "vm_legacy_completion_cleanup.supersede_unissued_legacy_completion": CARRIES_OUT,
+    "vm_legacy_completion_cleanup.supersede_unissued_legacy_completion"
+    ".admit_successor": CARRIES_OUT,
     "vm_legacy_completion_cleanup.superseded_legacy_completion_matches": REPEATS,
     "vm_manager.VMInstanceManager._admit_destructive_cleanup": ASKED,
     "vm_manager.VMInstanceManager._delete_in_scope": ASKED,
@@ -1868,13 +1873,19 @@ PURGES = {
     "vm_upgrade_abort_cleanup.release_aborted_upgrade_vm": SESSION,
     "vm_upgrade_abort_cleanup.upgrade_abort_purged_disk": SESSION,
     "vm_workspace_recovery_store.VMWorkspaceRecoveryStore"
+    "._open_job_terminal_release": REPEATS,
+    "vm_workspace_recovery_store.VMWorkspaceRecoveryStore"
+    ".open_job_terminal_purge": REPEATS,
+    "vm_workspace_recovery_store.VMWorkspaceRecoveryStore"
     ".open_lifecycle_vm_delete": REPEATS,
     "vm_workspace_recovery_store.VMWorkspaceRecoveryStore"
     ".resume_open_lifecycle_vm_delete": REPEATS,
     # The controller never got an order for this VM.
     "vm_workspace_recovery_store.VMWorkspaceRecoveryStore"
     ".settle_never_issued_job_terminal": OTHER,
-    # Takes a clean-up back, and deletes nothing.
+    # They take a clean-up back, and delete nothing.
+    "vm_workspace_recovery_store.VMWorkspaceRecoveryStore"
+    ".withdraw_unsent_job_terminal_purge": OTHER,
     "vm_workspace_recovery_store.VMWorkspaceRecoveryStore"
     ".withdraw_unsent_job_vm_delete": OTHER,
     "vm_workspace_recovery_store"

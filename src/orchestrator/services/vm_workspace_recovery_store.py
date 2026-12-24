@@ -12,6 +12,8 @@ from datetime import datetime
 from typing import Any, Awaitable, Callable, Mapping
 from uuid import UUID, uuid4, uuid5, NAMESPACE_URL
 
+import asyncpg
+
 from orchestrator.services.vm_workspace_recovery_telemetry import (
     VMWorkspaceRecoveryTelemetry,
     workspace_recovery_telemetry,
@@ -592,11 +594,12 @@ async def acquire_vm_cleanup_permit(
         _conn is None
         and owner_kind == "job"
         and source == "job_terminal_vm_release"
-        and purge_disk is True
+        and (purge_disk is True or ended_owner_only)
         and not permit.allowed
         and permit.reason == "workspace_cleanup_already_admitted"
     ):
         from orchestrator.services.vm_legacy_completion_cleanup import (
+            SAVE_FIRST_REASONS,
             supersede_unissued_legacy_completion,
         )
 
@@ -605,8 +608,14 @@ async def acquire_vm_cleanup_permit(
                 recovery_store,
                 owner_id=canonical_owner,
                 identity=identity,
+                purge_disk=purge_disk,
+                ended_owner_only=ended_owner_only,
+                purges_job_disk=purges_job_disk,
+                store_configured=store_configured,
             )
-        except (ResourceAdmissionError, ValueError, TypeError):
+        except (ResourceAdmissionError, ValueError, TypeError) as exc:
+            if str(exc) in SAVE_FIRST_REASONS:
+                return CleanupPermit(allowed=False, reason=str(exc))
             return permit
     bound = bind_vm_cleanup_permit(
         permit,
@@ -1965,7 +1974,9 @@ class VMWorkspaceRecoveryStore:
         store_configured: bool = True,
         decided_anew: bool = False,
     ) -> bool:
-        """Take back an admitted lifecycle delete that was never sent.
+        """Take back an admitted lifecycle delete that was never sent. Or the
+        purge at the end of a Job (``job_terminal_vm_release``) under the same
+        conditions, unless a person's Delete of this end asked for it.
 
         Its owner went on: it runs again, or it only waits while the record is
         a purge. An open record blocks access to the VM and every other
@@ -1986,14 +1997,15 @@ class VMWorkspaceRecoveryStore:
         """
         async with self.db.acquire() as conn, conn.transaction():
             selected = await conn.fetchrow(
-                "SELECT owner_kind,owner_id,pvc_uid FROM "
-                "vm_workspace_cleanup_admissions WHERE id=$1 "
-                "AND source='lifecycle_vm_delete' AND parent_admission_id IS NULL "
-                "AND completed_at IS NULL",
+                "SELECT owner_kind,owner_id,pvc_uid,source FROM "
+                "vm_workspace_cleanup_admissions WHERE id=$1 AND source IN "
+                "('lifecycle_vm_delete','job_terminal_vm_release') "
+                "AND parent_admission_id IS NULL AND completed_at IS NULL",
                 admission_id,
             )
             if selected is None:
                 return False
+            end_of_job = selected["source"] == "job_terminal_vm_release"
             owner_kind, owner_id = selected["owner_kind"], selected["owner_id"]
             # The lock order of admission: owner, disk, owner row, admission.
             await conn.execute(
@@ -2007,7 +2019,7 @@ class VMWorkspaceRecoveryStore:
                 )
             owner = await conn.fetchrow(
                 "SELECT status::text AS status,assigned_agent_id,freeze_data,"
-                "context->'vm' AS vm FROM jobs WHERE id=$1 FOR UPDATE"
+                "context->'vm' AS vm,context FROM jobs WHERE id=$1 FOR UPDATE"
                 if owner_kind == "job"
                 else "SELECT status::text AS status,metadata->'vm' AS vm "
                 "FROM threads WHERE id=$1 FOR UPDATE",
@@ -2036,7 +2048,12 @@ class VMWorkspaceRecoveryStore:
             if not isinstance(vm, dict) or vm.get("status") in RETIRING_VM_STATUSES:
                 return False
             outside = vm.get("stop_without_guest")
-            if (
+            if end_of_job:
+                from orchestrator.services.job_vm_final_save import given_up_by_person
+
+                if given_up_by_person(_json(owner["context"]) or {}):
+                    return False
+            elif (
                 (ended_job or decided_anew)
                 and isinstance(outside, dict)
                 and outside.get("generation") == vm.get("provision_generation")
@@ -2052,6 +2069,15 @@ class VMWorkspaceRecoveryStore:
                 ended_job or decided_anew,
             ):
                 return False
+            if end_of_job:
+                # The next clean-up of this end is bound to the marker anew.
+                await conn.execute(
+                    "UPDATE jobs SET context=context "
+                    "#- '{_job_terminal_vm_cleanup,admission_id}' WHERE id=$1 AND "
+                    "context->'_job_terminal_vm_cleanup'->>'admission_id'=$2",
+                    owner_id,
+                    str(admission_id),
+                )
             return bool(
                 await conn.fetchval(
                     "DELETE FROM vm_workspace_cleanup_admissions "
@@ -2268,30 +2294,80 @@ class VMWorkspaceRecoveryStore:
         )
         return True
 
+    async def cleanup_was_admitted(
+        self, *, owner_kind: str, owner_id: UUID, request_id: UUID
+    ) -> bool:
+        """Whether this request was admitted before, open or completed."""
+        async with self.db.acquire() as conn:
+            return await conn.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM vm_workspace_cleanup_admissions "
+                "WHERE owner_kind=$1 AND owner_id=$2 AND request_id=$3)",
+                owner_kind,
+                owner_id,
+                request_id,
+            )
+
     async def open_job_terminal_keep(self, job_id: str, identity: Any) -> bool:
         """An open ``job_terminal_vm_release`` of exactly this VM keeps its disk.
 
         A keep and a purge have the same request ID; only the recorded intent
         tells them apart. Asking for the other one is refused.
         """
+        return (
+            await self._open_job_terminal_release(job_id, identity, purge_disk=False)
+            is not None
+        )
+
+    async def open_job_terminal_purge(self, job_id: str, identity: Any) -> UUID | None:
+        """The open ``job_terminal_vm_release`` that takes the disk of this VM."""
+        return await self._open_job_terminal_release(job_id, identity, purge_disk=True)
+
+    async def _open_job_terminal_release(
+        self, job_id: str, identity: Any, *, purge_disk: bool
+    ) -> UUID | None:
         owner_id, _pvc_uid, request_id, intent_digest, _ = vm_cleanup_request_identity(
             owner_kind="job",
             owner_id=job_id,
             identity=identity,
             source="job_terminal_vm_release",
-            purge_disk=False,
+            purge_disk=purge_disk,
         )
         async with self.db.acquire() as conn:
-            return bool(
-                await conn.fetchval(
-                    "SELECT EXISTS(SELECT 1 FROM vm_workspace_cleanup_admissions "
-                    "WHERE owner_kind='job' AND owner_id=$1 AND request_id=$2 "
-                    "AND intent_digest=$3 AND completed_at IS NULL)",
-                    owner_id,
-                    request_id,
-                    intent_digest,
-                )
+            return await conn.fetchval(
+                "SELECT id FROM vm_workspace_cleanup_admissions "
+                "WHERE owner_kind='job' AND owner_id=$1 AND request_id=$2 "
+                "AND intent_digest=$3 AND completed_at IS NULL",
+                owner_id,
+                request_id,
+                intent_digest,
             )
+
+    async def withdraw_unsent_job_terminal_purge(
+        self,
+        job_id: str,
+        identity: Any,
+        *,
+        store_configured: bool,
+        decided_anew: bool = False,
+    ) -> bool:
+        """Take back the open purge of the end of this Job when it may not go on.
+
+        It was granted before the Job went on, by a Delete that was refused, or by
+        a version that did not ask for the proof.
+        """
+        admission_id = await self.open_job_terminal_purge(job_id, identity)
+        if admission_id is None:
+            return False
+        try:
+            return await self.withdraw_unsent_lifecycle_vm_delete(
+                admission_id,
+                purge_disk=True,
+                store_configured=store_configured,
+                decided_anew=decided_anew,
+            )
+        except asyncpg.ForeignKeyViolationError:
+            # The stop of the VM is recorded for it, so it was sent.
+            return False
 
     @staticmethod
     async def _unsaved_job_disk(
