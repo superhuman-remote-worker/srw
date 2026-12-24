@@ -610,25 +610,29 @@ async def saved_final_save_job_ids(pool: Any) -> list[str]:
 
 
 async def drop_final_save_on_conn(
-    conn: Any, *, job_id: str, pvc_uid: str | None = None
+    conn: Any, *, job_id: str, pvc_uid: str | None = None, only_ended: bool = False
 ) -> bool:
     dropped = await conn.fetchval(
         "UPDATE jobs SET context=context - $2::text WHERE id=$1 AND context ? $2::text "
-        "AND ($3::text IS NULL OR context->$2::text->>'pvc_uid'=$3) RETURNING id",
+        "AND ($3::text IS NULL OR context->$2::text->>'pvc_uid'=$3) "
+        "AND ($4::text[] IS NULL OR status::text = ANY($4)) RETURNING id",
         UUID(job_id),
         FINAL_SAVE_KEY,
         pvc_uid,
+        sorted(ENDED_JOB_STATUSES) if only_ended else None,
     )
     return dropped is not None
 
 
 async def drop_final_save(
-    pool: Any, *, job_id: str, pvc_uid: str | None = None
+    pool: Any, *, job_id: str, pvc_uid: str | None = None, only_ended: bool = False
 ) -> bool:
     """Remove the record, or only one of the claim ``pvc_uid``: that claim is
-    gone. False when there is none."""
+    gone. ``only_ended``: not when the Job goes on. False when nothing went."""
     async with pool.acquire() as conn:
-        return await drop_final_save_on_conn(conn, job_id=job_id, pvc_uid=pvc_uid)
+        return await drop_final_save_on_conn(
+            conn, job_id=job_id, pvc_uid=pvc_uid, only_ended=only_ended
+        )
 
 
 async def last_pod_on_claim(pool: Any, *, job_id: str, pvc_uid: str) -> str | None:

@@ -142,6 +142,7 @@ from orchestrator.services.job_final_save import (
     final_save_begins,
     final_save_from_context,
     forget_final_save,
+    json_object,
     last_pod_on_claim,
     lock_job,
     prove_and_record_final_save,
@@ -10540,7 +10541,12 @@ class ContainerProvisioner:
                         return False
         if pvc_uid is not None and not await self._job_claim_is_gone(owner, pvc_uid):
             return False
-        await drop_final_save(self._db, job_id=owner.id)
+        await drop_final_save(self._db, job_id=owner.id, only_ended=not without_save)
+        job = await self._db.get_job(owner.id)
+        if final_save_from_context((job or {}).get("context")) is not None:
+            # Resumed meanwhile: its next start tells that the claim is gone
+            # (:meth:`_wait_for_the_save_of`).
+            return False
         if pvc_uid is not None:
             logger.info(
                 "Volume claim %s of ended job %s deleted: %s",
@@ -10758,10 +10764,13 @@ class ContainerProvisioner:
     async def _wait_for_the_save_of(self, owner: WorkspaceOwner) -> None:
         """Before the first Pod of a job that was resumed: the Pod that saves
         its volume leaves it. No other can come, because the job goes on. While
-        it is there the job waits (``WorkspaceVolumeInUse``)."""
+        it is there the job waits (``WorkspaceVolumeInUse``), and also while
+        its volume is being deleted. Once that is gone, the job starts with an
+        empty home, and its agent is told."""
 
         job = await self._db.get_job(owner.id)
-        if final_save_from_context((job or {}).get("context")) is None:
+        save = final_save_from_context((job or {}).get("context"))
+        if save is None:
             return
         if not await self.remove_job_save_pod(owner):
             logger.warning(
@@ -10774,6 +10783,51 @@ class ContainerProvisioner:
                 f"Pod {_job_save_pod_name(owner)} still holds the volume of job "
                 f"{owner.id}"
             )
+        name = _pvc_name_for(owner)
+        try:
+            claim = await self._bounded_kubernetes_call(
+                self._core_api.read_namespaced_persistent_volume_claim,
+                name=name,
+                namespace=self._namespace,
+            )
+            if claim.metadata.deletion_timestamp is None:
+                return
+            why = "is being deleted"
+        except Exception as error:
+            why = f"could not be read ({type(error).__name__})"
+            if getattr(error, "status", None) == 404:
+                why = None
+        if why is not None:
+            logger.warning(
+                "Job %s waits for its workspace: volume claim %s %s",
+                owner.id,
+                name,
+                why,
+            )
+            raise WorkspaceVolumeInUse(f"volume claim {name} {why}")
+        logger.warning(
+            "Volume claim %s of job %s is gone, its files were %s; the job starts "
+            "with an empty home",
+            name,
+            owner.id,
+            "saved" if save.state == "saved" else "not saved",
+        )
+        # The Resume did not know that, and put the record of the old Pod aside.
+        context = json_object(job.get("context"))
+        await arm_git_rebuild_notice(
+            self._db,
+            job={
+                **job,
+                "id": owner.id,
+                "context": {
+                    "workspace_container": context.get("last_workspace_container"),
+                    **context,
+                },
+            },
+            path="ContainerProvisioner._wait_for_the_save_of",
+            volume_lost=True,
+        )
+        await drop_final_save(self._db, job_id=owner.id, pvc_uid=save.pvc_uid)
 
     async def _remove_job_save_pod_guarded(self, owner: WorkspaceOwner) -> bool:
         """:meth:`remove_job_save_pod` for who holds the owner's guard."""
