@@ -648,6 +648,31 @@ async def test_an_answer_the_first_voice_could_not_say_is_said_once(monkeypatch)
 
 
 @pytest.mark.asyncio
+async def test_handovers_that_never_went_out_do_not_go_over(monkeypatch):
+    # A confused model hands the answered request on again and again. A voice
+    # that reads those calls in the talk does the same.
+    async with two_voices(monkeypatch) as talk:
+        await talk.begin(talk.push)
+        await talk.greeted()
+        talk.first.llm_replies = [("delegate", "Zimmer 47?")] * 4
+        await talk.speak()
+        await talk.until(lambda: FILLER in talk.said())
+        await talk.quiet()
+        talk.backup.llm_replies = [BACKUP_REPLY]
+        (request,) = talk.requests()
+        await talk.append("commentary", "Zimmer 47: frei, 129 Euro.", request)
+        await talk.until(lambda: BACKUP_REPLY in talk.said())
+        seen = talk.backup.last_asked()
+        calls = [call for m in seen for call in m.get("tool_calls") or ()]
+        assert len(calls) == 1 and len([m for m in seen if m["role"] == "tool"]) == 1
+        told = json.dumps(seen, ensure_ascii=False)
+        assert told.count("Zimmer 47: frei, 129 Euro.") == 1
+        assert "Not handed over again" not in told
+        assert talk.requests() == [request]
+        assert talk.switches()[0]["param"] == "llm"
+
+
+@pytest.mark.asyncio
 async def test_the_wait_for_the_back_office_goes_on_in_the_backup(monkeypatch):
     async with two_voices(monkeypatch) as talk:
         talk.push["backup"] |= {
@@ -810,6 +835,24 @@ async def test_instructions_the_first_voice_has_no_room_for(monkeypatch):
         (switch,) = talk.switches()
         assert switch["param"] == "llm"
         assert switch["message"].startswith("talking model: no room for the instr")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("part", ["hand_over", "take_over"])
+async def test_a_switch_that_breaks_ends_the_talk(monkeypatch, part):
+    # Never an open line on which nobody speaks.
+    def broken(self, *args):
+        raise RuntimeError(f"cannot go on with {KEY}")
+
+    async with two_voices(monkeypatch) as talk:
+        monkeypatch.setattr(engine_module.CascadeEngine, part, broken)
+        await talk.begin(talk.push)
+        await talk.greeted()
+        talk.first.always["llm"] = 401
+        await talk.speak()
+        assert await talk.closed() == "voice_failed"
+        await talk.until(lambda: "voice_failed" in talk.errors())
+        assert talk.errors()[-1] == "voice_failed"
 
 
 async def _hang_up(talk: TwoVoiceTalk) -> None:
