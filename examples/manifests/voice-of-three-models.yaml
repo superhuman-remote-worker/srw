@@ -1,0 +1,40 @@
+# A voice put together from three models: one hears, one talks, one speaks
+# (docs/api.md § A voice of three models). It needs a line of the voice gateway.
+#
+#   srw apply -f examples/manifests/voice-of-three-models.yaml
+#
+# Each `model` is a row of this installation's model catalog (Admin → Models),
+# with the capability whisper, chat or tts. Its address and key stay there and
+# are never written here. A setting that is left out has its default; the settings
+# of `stt` and `tts` belong to the format the model's server speaks, here
+# ElevenLabs' for the voice.
+apiVersion: srw/v1alpha1
+kind: Expert
+metadata:
+  name: front-desk-voice
+  scope: {kind: Account, name: personal}
+spec:
+  runtime:
+    adapter: srw/v1
+    config:
+      config:
+        driver: live
+        live:
+          engine:
+            language: en
+            stt:
+              model: whisper-large-v3-turbo-voice
+              settings: {prompt: "Seaview, half board, late check-out."}
+            llm:
+              model: gemma-4-12b-it-voice
+              thinking: "off"
+              temperature: 0.3
+              max_output_tokens: 300
+            tts:
+              model: eleven_v4_turbo
+              voice: 21m00Tcm4TlvDq8ikWAM
+              voice_label: Rachel
+              settings: {stability: 0.5}
+            filler: One moment, I'll look that up.
+            turn: {smart_turn_stop_secs: 2.0}
+          prompt: Speak calmly. One short sentence at a time.

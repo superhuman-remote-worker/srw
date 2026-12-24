@@ -515,7 +515,6 @@ class CascadeEngine:
             on_failure=self._failed,
             on_answer=self._worked,
         )
-        tts.tell_breaks = self.stand_in is not None
         self.output = output = CallOutput(
             audio,
             params,

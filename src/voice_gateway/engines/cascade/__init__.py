@@ -21,6 +21,7 @@ from voice_gateway.engines.cascade.settings import (
     parse_settings,
     pushed_settings,
 )
+from voice_gateway.engines.cascade.stored import stored
 from voice_gateway.errors import ConfigError
 
 __all__ = [
@@ -63,6 +64,10 @@ class CascadeFactory:
     @property
     def name(self) -> str:
         return self.settings.name
+
+    def about(self, defaults: PipelineDefaults) -> dict:
+        """What is behind it, for a page that shows or copies it."""
+        return stored(self.settings, defaults)
 
     def preload(self) -> None:
         preload()

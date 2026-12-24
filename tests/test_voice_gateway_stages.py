@@ -42,6 +42,7 @@ from voice_gateway.engines.cascade.prompt import (  # noqa: E402
 )
 from voice_gateway.engines.cascade.services import (  # noqa: E402
     PHRASES,
+    PhraseCache,
     voice_identity,
 )
 from voice_gateway.engines.cascade.settings import (  # noqa: E402
@@ -773,6 +774,56 @@ async def test_a_question_without_a_word_in_reply_is_a_failed_turn(talk, faults)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply, heard_of_it",
+    [
+        ("Im ersten Stock ist noch ein ruhiges Zimmer zum Garten frei.", "Im …"),
+        # Not even its first word was heard: then it is not in the talk at all.
+        ("Selbstverständlich ist noch ein ruhiges Zimmer frei.", None),
+    ],
+)
+async def test_a_sentence_that_broke_off_counts_as_far_as_it_was_heard(
+    talk, faults, reply, heard_of_it
+):
+    await talk.greet()
+    faults.faults["tts"] = ["cut"]  # 0.4 s of its sound, then the server is gone
+    faults.llm_replies = [reply, "Gern."]
+    await talk.ask()
+    await talk.until(lambda: talk.errors())
+    await talk.quiet()
+    await talk.ask("Wie bitte?")
+    await talk.until(lambda: len(faults.llm_requests) == 2)
+    assert talk.errors() == [("stage_failed", "speech: cut off")]
+    messages = faults.llm_requests[-1]["messages"][1:]
+    said = [m["content"] for m in messages if m["role"] == "assistant"]
+    # The model must not refer to what the caller never heard.
+    told = " ".join(" ".join(said).split())
+    expected = ["Guten Tag, hier ist das Hotel.", heard_of_it, FAILED_TURN["de"]]
+    assert told == " ".join(part for part in expected if part)
+
+
+@pytest.mark.asyncio
+async def test_a_tap_on_a_sentence_that_broke_off_counts_no_more_of_it(talk, faults):
+    # Its length is not known: the sound that came is not the whole of it.
+    await talk.greet()
+    faults.faults["tts"] = ["cut"]
+    faults.llm_replies = [
+        "Im ersten Stock ist noch ein ruhiges Zimmer zum Garten frei.",
+        "Gern.",
+    ]
+    await talk.ask()
+    await talk.until(lambda: talk.errors())
+    assert talk.engine.output.audible()
+    await talk.engine.interrupt(talk.session)
+    await talk.quiet()
+    await talk.ask("Wie bitte?")
+    await talk.until(lambda: len(faults.llm_requests) == 2)
+    messages = faults.llm_requests[-1]["messages"][1:]
+    said = " ".join(m["content"] for m in messages if m["role"] == "assistant")
+    assert "Stock" not in said and "Zimmer" not in said
+
+
+@pytest.mark.asyncio
 async def test_a_good_turn_between_two_failures_starts_the_count_again(talk, faults):
     await talk.greet()
     for number in (1, 2):
@@ -1143,8 +1194,8 @@ async def test_only_sentences_known_beforehand_are_kept(talk, faults):
     await talk.quiet()
     # The same short reply twice is made twice, and is not in the store.
     assert faults.tts_inputs.count("Zimmer sieben, Frau Beispiel.") == 2
-    kept = {text for _, text in PHRASES._entries}
-    assert kept == {
+    (kept,) = PHRASES._voices.values()  # one voice spoke
+    assert set(kept) == {
         "Guten Tag, hier ist das Hotel.",
         cascade.FILLER,
         "Einen Moment, ich frage nach.",
@@ -1160,7 +1211,55 @@ async def test_without_the_store_a_talk_still_has_its_sentences(faults, tmp_path
         await talk.ask()
         assert await talk.closed() == "voice_failed"
         assert pitches(talk.port) == [GOODBYE, GOODBYE_2]
-        assert not PHRASES._entries
+        assert not PHRASES._voices
+
+
+def test_a_busy_voice_leaves_the_others_their_phrases():
+    store = PhraseCache()
+    store.put(("quiet", cascade.FILLER), b"quiet voice")
+    for number in range(500):  # a greeting with another name for each caller
+        store.put(("busy", f"Guten Tag, Gast {number}."), bytes(1000))
+        store.get(("busy", "Guten Tag, Gast 0."))  # said in every talk
+    assert store.get(("quiet", cascade.FILLER)) == b"quiet voice"
+    assert store.get(("busy", "Guten Tag, Gast 0.")) == bytes(1000)
+    assert store.get(("busy", "Guten Tag, Gast 499.")) == bytes(1000)
+    assert store.get(("busy", "Guten Tag, Gast 1.")) is None
+    assert len(store._voices["busy"]) == store.max_per_voice
+    # The same words of two voices are two sounds.
+    assert store.get(("busy", cascade.FILLER)) is None
+
+
+def test_the_store_has_a_limit_in_bytes_for_all_voices():
+    store = PhraseCache(max_bytes=10_000)
+    for voice in "abc":
+        for text in ("one", "two"):
+            store.put((voice, text), bytes(1500))
+    assert store.size == 9000
+    store.get(("a", "one"))  # "b" is now the one that spoke longest ago
+    store.put(("c", "three"), bytes(2000))
+    assert store.size == 9500
+    assert store.get(("b", "one")) is None and store.get(("b", "two"))
+    # The same phrase again takes the place of the old one.
+    store.put(("c", "three"), bytes(1000))
+    assert store.size == 8500
+    # A sound that fills the store alone is not kept, and pushes nothing out.
+    store.put(("a", "endless"), bytes(10_001))
+    assert store.get(("a", "endless")) is None and store.size == 8500
+    # A voice without any sound left is gone.
+    store.put(("d", "one"), bytes(9500))
+    assert list(store._voices) == ["d"] and store.size == 9500
+    store.clear()
+    assert store.size == 0 and store.get(("d", "one")) is None
+
+
+def test_a_voice_has_room_for_all_its_own_sentences(tmp_path):
+    """The most a profile can have by default, and a greeting beside them."""
+    for language in ("de", "en"):
+        settings = cascade.parse_settings(
+            "p", {**_german("http://voice.example/v1", tmp_path), "language": language}
+        )
+        own = cascade.CascadeEngine(settings)._phrases
+        assert len(own) + 5 <= PHRASES.max_per_voice
 
 
 # -- the formats, as a server sees them and as the caller hears them ----------
