@@ -1,6 +1,7 @@
 /** Stored voices (experts with `driver: live`), as `/api/experts?driver=live`
  *  lists them and `/api/manifests/apply` stores them.
  *  Fields: `src/shared/runtime/live/live_block.py`. */
+import type {LiveTalkTransport} from '../audio/live-talk-client';
 import {ResourceDocument, ResourceItem, ResourceScope} from './workspace-template.model';
 
 export type SpeechEagerness = 'low' | 'medium' | 'high';
@@ -52,6 +53,18 @@ export interface VoiceDocument extends ResourceDocument {
 }
 
 export type VoiceItem = ResourceItem<VoiceDocument>;
+
+/** The block of a voice: what a test of it needs, stored or not. */
+export type VoiceLive = VoiceDocument['spec']['runtime']['config']['config']['live'];
+
+/** `POST /api/experts/voice-tests/talk`. */
+export interface VoiceTalkStart {
+  transport: LiveTalkTransport;
+  /** How long the stand-in for the agent waits with its answer. */
+  delay_s: number;
+  /** The server ends the talk after this. */
+  max_duration_s: number;
+}
 
 /** The characters all texts of a talk share, SRW's rules included
  *  (`services/live/instructions.py::MAX_INSTRUCTION_CHARS`). */

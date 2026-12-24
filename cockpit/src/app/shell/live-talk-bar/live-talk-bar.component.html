@@ -35,7 +35,7 @@
         talk.phase === 'talking' ? ('liveTalk.connected' | transloco) : live.active() ? (status() | transloco) : talk.outcome
       }}</span>
       <div class="controls">
-        @if (talk.phase === 'talking' || timeline().length) {
+        @if (talk.automationId && (talk.phase === 'talking' || timeline().length)) {
           <app-icon-button
             class="transcript-toggle"
             [ariaLabel]="(transcriptOpen() ? 'liveTalk.hideTranscript' : 'liveTalk.showTranscript') | transloco"
@@ -77,6 +77,11 @@
           @if (talk.jobId) {
             <a class="job-link" [routerLink]="['/jobs', talk.jobId]" (click)="transcriptOpen.set(false)">{{ 'liveTalk.openJob' | transloco }}</a>
           }
+          @if (talk.phase === 'failed' && talk.automationId) {
+            <app-button class="again" variant="primary" size="sm" (clicked)="live.again()">
+              {{ 'liveTalk.again' | transloco }}
+            </app-button>
+          }
           <app-button class="close" variant="secondary" size="sm" (clicked)="live.dismiss()">
             {{ 'liveTalk.close' | transloco }}
           </app-button>
@@ -90,8 +95,8 @@
       </p>
     }
     <!-- Before the first word, and with the transcript from then on. -->
-    @if (live.active() && !timeline().length && !panelShown()) {
-      <p class="note">{{ 'liveTalk.notice' | transloco }}</p>
+    @if (live.active() && !live.lines().length && !panelShown()) {
+      <p class="note">{{ notice() | transloco }}</p>
     }
     @if (panelShown()) {
       <div class="panel">

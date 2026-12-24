@@ -4015,6 +4015,47 @@
       "loadFailed": "Diese Stimme konnte nicht geladen werden.",
       "saveFailed": "Diese Stimme konnte nicht gespeichert werden.",
       "deleteFailed": "Diese Stimme konnte nicht gelöscht werden."
+    },
+    "talk": {
+      "title": "Mit ihr sprechen",
+      "hint": "Sprechen Sie mit der Stimme, wie sie in diesem Formular steht, gespeichert oder nicht. Es startet kein Job: Fragt die Stimme den Agenten, kommt eine vorbereitete Antwort zurück. Die Sekunden gehen wie bei jedem Gespräch auf Ihr Konto.",
+      "name": "Test dieser Stimme",
+      "start": "Gespräch starten",
+      "again": "Noch einmal sprechen",
+      "notice": "Sie sprechen mit einem KI-Assistenten. Das ist ein Test: Es startet kein Job, und nichts Gesagtes wird gespeichert.",
+      "changed": "Das Formular hat sich seit Beginn dieses Gesprächs geändert. Starten Sie ein neues, um es zu hören.",
+      "empty": "Sagen Sie etwas. Unter jeder Antwort steht, wie lange sie gebraucht hat.",
+      "first": "Erster Ton nach {{time}} s",
+      "answer": "Antwort nach {{time}} s, davon {{wait}} s Wartezeit des Tests",
+      "asked": "Hat den Agenten gefragt",
+      "alone": "Hat selbst geantwortet",
+      "why": "Warum?",
+      "stage": {
+        "turn": "Bis klar war, dass Sie fertig sind",
+        "hearing": "davon: die Wörter erkennen",
+        "model": "Sprechendes Modell, bis zu den ersten Wörtern",
+        "voice": "Sprachausgabe, bis zum ersten Ton",
+        "page": "Dazu: diese Seite und Ihr Lautsprecher"
+      },
+      "seconds": "{{time}} s",
+      "measuredHere": "GPT-Live sagt nicht, worauf eine Antwort gewartet hat. Diese Seite hat die Zeiten selbst gemessen, auf etwa eine Zehntelsekunde genau.",
+      "ended": {
+        "expired": "Der Test hat seine längste Dauer erreicht. Starten Sie einen neuen, um weiterzusprechen.",
+        "close_requested": "SRW hat den Test beendet.",
+        "test_ended": "Der Test ist beendet, weil ein Anruf die Stimme gebraucht hat."
+      },
+      "failed": {
+        "not_accepted": "Das Voice-Gateway hat das Gespräch nicht angenommen. Versuchen Sie es gleich noch einmal.",
+        "transport_unknown": "Diese Stimme verbindet sich auf eine Weise, die dieses Cockpit nicht kennt. Laden Sie die Seite neu und versuchen Sie es noch einmal."
+      },
+      "refused": {
+        "test_running": "Auf diesem Voice-Gateway läuft schon ein Test. Versuchen Sie es danach noch einmal; er dauert höchstens fünf Minuten.",
+        "no_voice_tests": "Dieses Voice-Gateway kann noch keine Stimme ausprobieren. Ein Administrator muss es aktualisieren.",
+        "no_pipeline": "Kein Voice-Gateway hier kann mit drei selbst gewählten Modellen sprechen. Ein Administrator muss es aktualisieren.",
+        "no_live_voice_model": "Das Modell der Stimme fehlt, ist ausgeschaltet oder hat keinen Schlüssel. Ein Administrator kann es unter Admin → Modelle prüfen.",
+        "offer_required": "Diese Stimme braucht ein neueres Cockpit. Laden Sie die Seite neu und versuchen Sie es noch einmal.",
+        "webrtc_unavailable": "Mit dieser Stimme lässt sich nicht aus einer Seite sprechen: Ihr Anbieter ließe die Seite die Anweisungen der Stimme ändern."
+      }
     }
   },
   "cloudRoot": {
@@ -6544,6 +6585,7 @@
     "interrupt": "Unterbrechen",
     "end": "Beenden",
     "cancel": "Abbrechen",
+    "again": "Noch einmal versuchen",
     "showTranscript": "Transkript zeigen",
     "hideTranscript": "Transkript schließen",
     "transcriptEmpty": "Noch wurde nichts gesagt.",

@@ -51,6 +51,7 @@ describe('LiveTalkBarComponent', () => {
       interrupt: vi.fn(),
       toggleMute: vi.fn(),
       dismiss: vi.fn(),
+      again: vi.fn(),
     };
     TestBed.configureTestingModule({
       imports: [
@@ -243,6 +244,28 @@ describe('LiveTalkBarComponent', () => {
     expect(part('.job-link')).toBeNull();
     expect(part('.transcript-toggle')).toBeNull();
     expect(part('section')!.dataset['phase']).toBe('failed');
+  });
+
+  it('offers to try again when a call did not come about', () => {
+    const { live, part, tap, fixture } = mount(talk({ phase: 'failed', jobId: null, startedAt: null, outcome: 'x' }));
+    tap('.again');
+    expect(live.again).toHaveBeenCalledOnce();
+    for (const other of [talk({ phase: 'ended', outcome: 'x' }), talk({ phase: 'failed', automationId: null, jobId: null })]) {
+      live.talk.set(other);
+      fixture.detectChanges();
+      expect(part('.again')).toBeNull();
+    }
+  });
+
+  it("a voice's test: it says that nothing is kept, and leaves the words to the form", () => {
+    const { live, fixture, part, text } = mount(talk({ automationId: null, jobId: null, name: 'Test of this voice' }));
+    expect(text('.note')).toBe(en.voicePipelines.talk.notice);
+    expect(text('.name')).toBe('Test of this voice');
+    expect(part('.mute')).not.toBeNull();
+    live.lines.set([{ id: '1', speaker: 'assistant', text: 'Hello.', final: true }]);
+    fixture.detectChanges();
+    expect(part('.note')).toBeNull();
+    expect(part('.transcript-toggle')).toBeNull();
   });
 
   it('the ring follows the one whose turn it is', () => {
