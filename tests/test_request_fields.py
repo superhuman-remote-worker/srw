@@ -35,6 +35,7 @@ from shared.runtime.core.loader import (
     deep_merge,
     inherit_parent_llm,
 )
+from agent.subagents.child import overlay_live_llm
 
 # A value that stands nowhere else in the code, so a passing test can only
 # have got it from the row.
@@ -317,6 +318,20 @@ class TestConfigs:
         assert entry["request_fields"] == WIRE
         inherit_parent_llm(entry, {"model": "b"})
         assert "request_fields" not in entry
+
+
+class TestLiveModelOfAHelper:
+    """A helper agent that inherits the model takes over the parent's live one."""
+
+    def test_the_live_rows_fields_come_along(self):
+        child = LLMConfig(model="m-fast", request_fields=None)
+        live = LLMConfig(model="m-fast", request_fields=WIRE)
+        assert overlay_live_llm(child, live).request_fields == WIRE
+
+    def test_a_switched_parent_takes_the_old_rows_fields_away(self):
+        child = LLMConfig(model="m-fast", request_fields=WIRE)
+        live = LLMConfig(model="other", request_fields=None)
+        assert overlay_live_llm(child, live).request_fields is None
 
 
 # ---------------------------------------------------------------------------
