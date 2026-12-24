@@ -50,6 +50,27 @@ ordinary TCP and verified TLS. Clipping fixtures were generated directly from
   events (without call text): `greeting_sent` (`after_accept_ms`, `started`),
   `greeting_retry_sent`, `greeting_retry_skipped` (`assistant_spoke` or
   `sideband_changed`), and `greeting_skipped` (`already_sent`).
+- A question before the job is there: the journal keeps it, and the job reads it
+  there and answers it when it joins. Until then `no_job_fallback_s` (default 8,
+  1..120) is when the voice first says something about an open question, and
+  after how long it may say the next thing. What it says depends on the job:
+  - It is on its way: the handoff's `waiting_instruction`, as an instructions
+    append with the question's delegation id (`srw_waiting_{session}_{delegation}`,
+    journal kind `instruction`), once, in a pause of at least a second. It settles
+    nothing: the question stays open, and the caller may ask other things.
+  - It is over, or not there 90 seconds after the talk began: `texts.fallback`,
+    as commentary (`srw_fallback_{session}_{delegation}`, journal kind
+    `fallback`). This settles the question. The job does not answer it in the talk
+    any more, and its report names it as a follow-up. A job that has a workspace
+    to start joined after 39 to 60 seconds in our tests; 90 is half as long again.
+  - The lease's answer (every 10 seconds) says whether the job is over:
+    `job_over`. An older orchestrator does not send it, and sends no
+    `waiting_instruction` either: then the fallback comes after
+    `no_job_fallback_s`, as before.
+  - One sentence concerns all questions that are open. It has the id of the latest;
+    for a fallback the journal has a row for each (`said_with` names the latest).
+  - After an adoption the new process does not know the questions asked before and
+    says nothing about them. The job still answers them.
 - The quiet-line nudge: once the voice has spoken, if nothing happens on the
   line for `idle_nudge_ms` (default 8000; 0 turns it off) while no delegation
   waits for its answer, the driver sends the handoff's `idle_instruction` as
@@ -58,9 +79,10 @@ ordinary TCP and verified TLS. Clipping fixtures were generated directly from
   happens" means a transcript delta of either side (GPT-Live streams both with
   the audio), a delegation, or an append. A commentary or thinking append for a
   delegation settles it, the no-job fallback included; an instructions append
-  does not. At most `idle_nudge_max` nudges (default 2, 0..5) go out until the
-  caller speaks again. Both are optional `connector.config` keys; an empty
-  `idle_instruction` (an older orchestrator) sends nothing. Log event:
+  does not, so nobody is asked whether they are still there while a question
+  waits for the job. At most `idle_nudge_max` nudges (default 2, 0..5) go out
+  until the caller speaks again. Both are optional `connector.config` keys; an
+  empty `idle_instruction` (an older orchestrator) sends nothing. Log event:
   `idle_nudge_sent` (`nudge`, the count since the caller last spoke).
 - The end after silence: with `idle_hangup_s` set (0..600; default 0, never),
   the driver hangs up once nothing has happened on the line for that long and

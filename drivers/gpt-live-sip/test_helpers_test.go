@@ -218,6 +218,7 @@ type fixture struct {
 	expires                                                time.Time
 	introspects, credentials, adoptions, accepts, attaches int
 	owned                                                  bool
+	jobOver                                                bool
 	engineStatus, attachStatus, credentialStatus           int
 	credentialTTL                                          int
 	ackMode                                                string
@@ -292,7 +293,7 @@ func (f *fixture) exchangeHandler(w http.ResponseWriter, r *http.Request) {
 		f.adoptions++
 		reply(w, 200, map[string]any{"sessions": f.adoptSessions})
 	case strings.HasSuffix(r.URL.Path, "/lease"):
-		reply(w, 200, map[string]any{"owned": f.owned, "lease_until": f.clock.Now().Add(30 * time.Second)})
+		reply(w, 200, map[string]any{"owned": f.owned, "lease_until": f.clock.Now().Add(30 * time.Second), "job_over": f.jobOver})
 	case strings.HasSuffix(r.URL.Path, "/events"):
 		if f.journalFailures > 0 {
 			f.journalFailures--

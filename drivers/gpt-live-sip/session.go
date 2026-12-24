@@ -31,8 +31,11 @@ type handoff struct {
 	} `json:"accept"`
 	Greeting string `json:"greeting_instruction"`
 	// What the quiet-line watch sends (empty: no nudge).
-	Idle  string `json:"idle_instruction"`
-	Texts struct {
+	Idle string `json:"idle_instruction"`
+	// What is said about a question while the job is still on its way (empty,
+	// from an older orchestrator: the fallback, as for a job that never comes).
+	Waiting string `json:"waiting_instruction"`
+	Texts   struct {
 		Fallback string `json:"fallback"`
 	} `json:"texts"`
 	Limits struct {
@@ -159,8 +162,13 @@ type session struct {
 	lastActivity time.Time
 	wsSince      time.Time
 	answered     map[string]bool
-	nudges       int
-	nudgeSeq     int
+	// What the monitor knows about a job that has not joined yet: whether it is
+	// over (the lease's answer), and when the voice said about which question
+	// that it takes longer.
+	jobOver  bool
+	told     map[string]time.Time
+	nudges   int
+	nudgeSeq int
 	// A page talk's session.close: its event id, and the sideband and the time
 	// it was last sent (closeTalk).
 	closeID string
@@ -171,7 +179,7 @@ type session struct {
 func newSession(d *driver, h handoff) *session {
 	ctx, cancel := context.WithCancel(d.ctx)
 	leaseCtx, leaseCancel := context.WithCancel(d.ctx)
-	return &session{d: d, h: h, ctx: ctx, cancel: cancel, leaseCtx: leaseCtx, leaseCancel: leaseCancel, initialized: make(chan struct{}), done: make(chan struct{}), view: statusView{SessionID: h.SessionID, ProviderID: h.ProviderID, JobID: h.JobID, Status: "initializing"}, sent: map[string]bool{}, delegations: map[string]time.Time{}, pending: map[string]pendingAppend{}, subscribers: map[chan event]bool{}, greetWake: make(chan struct{}, 1), answered: map[string]bool{}}
+	return &session{d: d, h: h, ctx: ctx, cancel: cancel, leaseCtx: leaseCtx, leaseCancel: leaseCancel, initialized: make(chan struct{}), done: make(chan struct{}), view: statusView{SessionID: h.SessionID, ProviderID: h.ProviderID, JobID: h.JobID, Status: "initializing"}, sent: map[string]bool{}, delegations: map[string]time.Time{}, pending: map[string]pendingAppend{}, subscribers: map[chan event]bool{}, greetWake: make(chan struct{}, 1), answered: map[string]bool{}, told: map[string]time.Time{}}
 }
 func (s *session) wakeGreeter() {
 	select {
@@ -465,7 +473,7 @@ func (s *session) sendRecorder(w *websocket, kind, content, delegation, id strin
 		s.mu.Unlock()
 		return errUnavailable
 	}
-	if s.sent[id] || strings.TrimSpace(content) == "" || kind == "commentary" && s.view.AttachedAt != nil {
+	if s.sent[id] || strings.TrimSpace(content) == "" || delegation != "" && s.view.AttachedAt != nil {
 		s.mu.Unlock()
 		return nil
 	}
@@ -664,15 +672,7 @@ func (s *session) monitor() {
 		if w != nil && !idle && s.nudgeDue(now) {
 			nudgeID = "srw_idle_" + s.h.SessionID + "_" + strconv.Itoa(s.nudgeSeq+1)
 		}
-		pending := []string{}
-		if s.view.AttachedAt == nil && w != nil {
-			for _, id := range s.delegationOrder {
-				at := s.delegations[id]
-				if now.Sub(at) >= time.Duration(*s.h.Limits.Fallback)*time.Second {
-					pending = append(pending, id)
-				}
-			}
-		}
+		early, coming := s.earlyQuestions(now)
 		s.mu.Unlock()
 		if hangup {
 			s.hangUp(maxID, "max_duration", nil)
@@ -683,16 +683,90 @@ func (s *session) monitor() {
 		if again != "" {
 			s.closeTalk(again)
 		}
-		for _, id := range pending {
-			if s.sendRecorder(w, "commentary", s.h.Texts.Fallback, id, "srw_fallback_"+s.h.SessionID+"_"+id) != nil {
-				w.close()
-				break
-			}
+		if len(early) > 0 && s.speakOfEarlyQuestions(w, early, coming) != nil {
+			w.close()
 		}
 		if nudgeID != "" {
 			s.nudge(w, nudgeID)
 		}
 	}
+}
+
+// jobWait is how long after the talk began the job may take to join before the
+// driver stops counting on it. A job that has a workspace to start joined after
+// 39 to 60 s in our tests; this is half as long again.
+const jobWait = 90 * time.Second
+
+// lineFree is how long nobody must have spoken before the driver says that an
+// answer takes longer. GPT-Live follows an instruction at once, also in the
+// middle of a sentence, and whoever goes on talking is not waiting in silence.
+const lineFree = time.Second
+
+// earlyQuestions returns, under s.mu, the open questions the voice has to say
+// something about now, because the job that answers them has not joined, and
+// whether the job is still on its way (coming). While it is, the voice says
+// once that the answer takes longer and the questions stay open: the job reads
+// them in the journal when it joins. After that, for a job that is over or
+// takes longer than jobWait, it says the fallback, which settles them.
+// Something is due no_job_fallback_s after a question, and as long after the
+// last word about it. It then concerns every open question.
+func (s *session) earlyQuestions(now time.Time) (open []string, coming bool) {
+	if s.ws == nil || s.view.AttachedAt != nil {
+		return nil, false
+	}
+	coming = strings.TrimSpace(s.h.Waiting) != "" && !s.jobOver && now.Sub(*s.view.AcceptedAt) < jobWait
+	due := false
+	for _, id := range s.delegationOrder {
+		if s.answered[id] {
+			continue
+		}
+		open = append(open, id)
+		since, told := s.told[id]
+		if !told {
+			since = s.delegations[id]
+		}
+		if now.Sub(since) >= time.Duration(*s.h.Limits.Fallback)*time.Second && !(coming && told) {
+			due = true
+		}
+	}
+	if !due || coming && now.Sub(s.lastActivity) < lineFree {
+		return nil, coming
+	}
+	return open, coming
+}
+
+// speakOfEarlyQuestions says one sentence about all of them, under the id of
+// the latest. The journal says of each that it was given up: the job reads
+// there which ones the person was told not to wait for.
+func (s *session) speakOfEarlyQuestions(w *websocket, open []string, coming bool) error {
+	last := open[len(open)-1]
+	kind, content, prefix := "commentary", s.h.Texts.Fallback, "srw_fallback_"+s.h.SessionID+"_"
+	if coming {
+		kind, content, prefix = "instructions", s.h.Waiting, "srw_waiting_"+s.h.SessionID+"_"
+	}
+	if err := s.sendRecorder(w, kind, content, last, prefix+last); err != nil {
+		if err == errUnavailable {
+			return nil
+		}
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.sent[prefix+last] {
+		return nil // the job joined in between, or there is no text
+	}
+	for _, id := range open {
+		if coming {
+			s.told[id] = s.d.clock.Now()
+			continue
+		}
+		s.answered[id] = true
+		if !s.sent[prefix+id] {
+			s.sent[prefix+id] = true
+			s.journal.row(map[string]any{"event_id": prefix + id, "kind": "fallback", "speaker": "recorder", "text": content, "delegation_id": id, "payload": map[string]any{"said_with": last}})
+		}
+	}
+	return nil
 }
 
 // hangUp ends the call at the engine and journals why. still, when given, is
@@ -841,7 +915,7 @@ func (s *session) renew() {
 			budget = remaining
 		}
 		ctx, cancel := context.WithTimeout(s.leaseCtx, budget)
-		owned, newUntil, err := s.d.x.claim(ctx, s.h.SessionID, false)
+		owned, newUntil, over, err := s.d.x.claim(ctx, s.h.SessionID, false)
 		cancel()
 		if s.leaseCtx.Err() != nil {
 			return
@@ -852,7 +926,7 @@ func (s *session) renew() {
 		}
 		if err == nil {
 			s.mu.Lock()
-			s.leaseUntil = newUntil
+			s.leaseUntil, s.jobOver = newUntil, over
 			s.mu.Unlock()
 		}
 	}

@@ -126,7 +126,7 @@ func (d *driver) accept(s *session) {
 	// Admission, including exchange calls, shares one 12-second budget.
 	ctx, cancel := context.WithTimeout(d.ctx, 12*time.Second)
 	defer cancel()
-	owned, until, err := d.x.claim(ctx, s.h.SessionID, false)
+	owned, until, over, err := d.x.claim(ctx, s.h.SessionID, false)
 	if err != nil || !owned {
 		s.initHTTP = 409
 		s.initCode = "not_owner"
@@ -142,7 +142,7 @@ func (d *driver) accept(s *session) {
 	}
 	s.mu.Lock()
 	s.owned = true
-	s.leaseUntil = until
+	s.leaseUntil, s.jobOver = until, over
 	s.journal = newJournal(d.x, s.h.SessionID)
 	s.mu.Unlock()
 	c, err := d.x.getCredential(ctx)
@@ -226,7 +226,7 @@ func (d *driver) adopt() {
 		func() {
 			defer d.admissions.Done()
 			defer close(s.initialized)
-			owned, until, err := d.x.claim(d.ctx, h.SessionID, false)
+			owned, until, over, err := d.x.claim(d.ctx, h.SessionID, false)
 			if err != nil || !owned {
 				d.remove(s)
 				s.cancel()
@@ -236,7 +236,7 @@ func (d *driver) adopt() {
 			}
 			s.mu.Lock()
 			s.owned = true
-			s.leaseUntil = until
+			s.leaseUntil, s.jobOver = until, over
 			s.view.Status = "active"
 			s.view.AcceptedAt = &a.AcceptedAt
 			s.view.AttachedAt = a.AttachedAt
