@@ -62,12 +62,12 @@ import {VoiceEditorNavigationState} from './voice-pipeline-editor.component';
                     @if (voice.description) { <small class="desc">{{ voice.description }}</small> }
                     @if (viewport.isMobile()) {
                       <small class="desc">{{ madeOf(voice) }}</small>
-                      @if (voice.scope; as scope) { <small class="desc">{{ scopeLabel(scope) }}</small> }
+                      @if (whose(voice); as whose) { <small class="desc">{{ whose }}</small> }
                     }
                   </td>
                   @if (!viewport.isMobile()) {
                     <td>{{ madeOf(voice) }}</td>
-                    <td>@if (voice.scope; as scope) { {{ scopeLabel(scope) }} }</td>
+                    <td>{{ whose(voice) }}</td>
                   }
                   <td class="actions-col">
                     @if (viewport.isMobile()) {
@@ -123,7 +123,7 @@ export class VoicePipelinesListComponent implements OnInit {
   private readonly users = inject(UserService);
   private readonly models = inject(ModelService);
   protected readonly viewport = inject(ViewportService);
-  protected readonly scopeLabel: (scope: ResourceScope) => string = injectScopeOptions(() => undefined).label;
+  private readonly scopeLabel: (scope: ResourceScope) => string = injectScopeOptions(() => undefined).label;
 
   /** Null until they are read. */
   readonly voices = signal<Voice[] | null>(null);
@@ -155,6 +155,12 @@ export class VoicePipelinesListComponent implements OnInit {
     const models = hasStages(engine) ? VOICE_STAGES.map((stage) => engine[stage]?.model) : [(engine as Partial<VoiceEngine> | null)?.model];
     const {voice, voice_label} = (hasStages(engine) ? engine.tts : engine as Partial<VoiceEngine> | null) ?? {};
     return [...models.map((model) => model && (this.modelLabels().get(model) ?? model)), voice_label || voice].filter(Boolean).join(' · ');
+  }
+
+  /** Where it stands, and that everybody may use it where its place does not say so. */
+  whose({scope, is_global}: Voice): string {
+    if (!scope) return '';
+    return this.scopeLabel(scope) + (is_global && scope.kind !== 'Catalog' ? ` · ${this.transloco.translate('voicePipelines.list.shared')}` : '');
   }
 
   create(): void {

@@ -23,6 +23,7 @@ from agent.subagents.live import _CALL_GONE
 from orchestrator.application import live as live_composition
 from orchestrator.services.live import direct as direct_talk
 from orchestrator.services.live import retire
+from orchestrator.services.live.ledger import usage_event
 from orchestrator.services.live.instructions import (
     GPT_LIVE_IDLE_INSTRUCTION,
     WAITING_INSTRUCTION,
@@ -41,6 +42,8 @@ from tests.test_live_start_postgres import (  # noqa: F401 (fixtures)
 )
 
 MODEL = "gpt-live-1.1"
+#: The same voice in another version; no line here has it.
+OTHER = "gpt-live-1.2"
 KEY = "sk-direct-key-5T"
 #: The visitor's address stands nowhere else.
 ADDRESS = "203.0.113.77"
@@ -57,25 +60,30 @@ async def direct(desk):  # noqa: F811
     off: such a talk needs none."""
     engine = await FakeGptLive(api_key=KEY).start()
 
-    async def model(api_base: str) -> None:
-        previous = await desk.db.find_model_by_model_id(MODEL)
+    async def model(
+        api_base: str, model_id: str = MODEL, endpoint_id: str | None = None
+    ) -> str:
+        previous = await desk.db.find_model_by_model_id(model_id)
         if previous is not None:
             await desk.db.delete_model(str(previous["id"]))
-        endpoint = await desk.db.create_system_llm_endpoint(
-            f"openai-{uuid4().hex[:8]}", api_base, KEY, "y-5T"
-        )
+        if endpoint_id is None:
+            endpoint = await desk.db.create_system_llm_endpoint(
+                f"openai-{uuid4().hex[:8]}", api_base, KEY, "y-5T"
+            )
+            endpoint_id = str(endpoint["id"])
         await desk.db.create_model(
             provider_kind="endpoint",
-            provider_ref=str(endpoint["id"]),
-            model_id=MODEL,
+            provider_ref=endpoint_id,
+            model_id=model_id,
             display_label="GPT-Live",
             capabilities=["live_voice"],
             family="default",
             params_json={"adapter": "openai-live"},
             enabled=True,
         )
+        return endpoint_id
 
-    await model(engine.api_base)
+    place = await model(engine.api_base)
     desk.app.state.resources.settings.live_audio_socket_enabled = False
     connector = await desk.line(MODEL)
     automation = await desk.new_automation(connector)
@@ -93,6 +101,7 @@ async def direct(desk):  # noqa: F811
             "automation": automation,
             "start": start,
             "model": model,
+            "place": place,
         }
     )
     await engine.stop()
@@ -243,6 +252,79 @@ class TestStart:
         assert "offer" not in json.dumps(desk.gateway.creates)
         assert ADDRESS not in caplog.text
         assert await _found_in_the_database(desk.db, ADDRESS) == []
+
+
+class TestAVoiceWithAnotherVersion:
+    """The line has one version of GPT-Live and the job's voice names another."""
+
+    async def _automation(self, direct) -> str:
+        line = await direct.line(MODEL)  # one automation a line
+        return await direct.new_automation(
+            line,
+            job_shape={
+                "execution": {"connectors": {"line": {"ref": {"uid": line}}}},
+                "workspace": None,
+                "primary_connector": "line",
+                "voice": {
+                    "inline": {
+                        "runtime": {
+                            "adapter": "srw/v1",
+                            "config": {
+                                "config": {
+                                    "driver": "live",
+                                    "live": {"engine": {"model": OTHER}},
+                                }
+                            },
+                        }
+                    }
+                },
+            },
+        )
+
+    @pytest.mark.asyncio
+    async def test_it_speaks_where_the_lines_model_stands(self, direct):
+        await direct.model(direct.engine.api_base, OTHER, direct.place)
+        response = await direct.start(await self._automation(direct))
+        assert response.status_code == 201, response.text
+        [create] = direct.engine.page_creates
+        assert create["session"]["model"] == OTHER
+        assert direct.pod.handoffs[-1]["model"] == OTHER
+        session = await direct.store.get(response.json()["session_id"])
+        assert (session["model"], session["handoff"]["model"]) == (OTHER, OTHER)
+        # The cost row names the model that spoke.
+        assert usage_event({**session, "usage_seconds": 60}, None).resource == OTHER
+
+    @pytest.mark.asyncio
+    async def test_it_is_not_mistaken_for_the_lines_own(self, direct):
+        """The installation's two voices follow the same rule: the primary speaks
+        in its version, and the line's version is a backup that can help."""
+        await direct.model(direct.engine.api_base, OTHER, direct.place)
+        direct.engine.unknown_models = {OTHER}
+        await direct.db.set_default_llm_model("live_voice", OTHER)
+        await direct.db.set_default_llm_model("live_voice_fallback", MODEL)
+        try:
+            response = await direct.start()
+        finally:
+            await direct.db.set_default_llm_model("live_voice", None)
+            await direct.db.set_default_llm_model("live_voice_fallback", None)
+        assert response.status_code == 201, response.text
+        asked = [create["session"]["model"] for create in direct.engine.page_creates]
+        assert asked == [OTHER, MODEL]
+        session = await direct.store.get(response.json()["session_id"])
+        assert session["model"] == direct.pod.handoffs[-1]["model"] == MODEL
+
+    @pytest.mark.asyncio
+    async def test_it_is_refused_where_the_lines_key_does_not_belong(self, direct):
+        await direct.model(direct.engine.api_base, OTHER)
+        refused = await direct.start(await self._automation(direct))
+        assert (refused.status_code, _code(refused)) == (409, "voice_refused")
+        text = refused.json()["detail"]["message"]
+        assert repr(OTHER) in text and repr(MODEL) in text
+        for model in (MODEL, OTHER):
+            row = await direct.db.resolve_catalog_model(model, capability="live_voice")
+            assert repr(row["endpoint_label"]) in text
+        assert vars(await direct.made()) == {"jobs": 0, "sessions": 0, "fires": 0}
+        assert direct.engine.page_creates == [] and direct.pod.handoffs == []
 
 
 class TestRefusedBeforeAJobExists:

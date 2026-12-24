@@ -52,6 +52,8 @@ from tests.test_live_start_postgres import (  # noqa: F401 (fixtures)
 )
 
 GPT = "gpt-live-1"
+#: No line has this version.
+OTHER_GPT = "gpt-live-1.2"
 SECOND = "workshop-voice"
 #: Stand nowhere else.
 CALM = "Speak calmly and use the word 'indeed' 4T1."
@@ -833,6 +835,79 @@ class TestAnExpertThatIsNotThere:
         detail = refused.json()["detail"]
         assert detail.startswith(f"Unknown expert {self.UNKNOWN!r}")
         assert ".yaml" not in detail
+
+
+class TestAnotherVersionOfGptLive:
+    """OpenAI has fixed a call's model before SRW gets the call: the line's
+    speaks, whatever the voice names, and that is said."""
+
+    async def _line_and_voice(self, room, *, elsewhere: bool = False) -> tuple:
+        gpt = await room.db.find_model_by_model_id(GPT)
+        await _catalog(
+            room.desk,
+            OTHER_GPT,
+            endpoint=await _elsewhere(room.desk) if elsewhere else gpt["provider_ref"],
+        )
+        row = await room.stored(_voice(model=OTHER_GPT), display_name="Night 6P")
+        return await room.desk.line(GPT), str(row["id"])
+
+    @pytest.mark.asyncio
+    async def test_a_calls_job_says_who_speaks(self, room):
+        line, voice = await self._line_and_voice(room)
+        answer = await room.ask(connector=line, voice=voice)
+        assert answer.status_code == 200, answer.text
+        [warning] = answer.json()["voice_warnings"]
+        assert "'Night 6P'" in warning
+        assert warning.index(repr(OTHER_GPT)) < warning.index(repr(GPT))
+        job = SimpleNamespace(json=lambda: {"job_id": answer.json()["id"]})
+        assert await _notes(room, job) == [warning]
+        assert room.desk.pod.handoffs[-1]["model"] == GPT
+        told = await room.desk.client.get(
+            f"/api/jobs/{answer.json()['id']}/live-sessions", headers=room.owner
+        )
+        [session] = told.json()["sessions"]
+        assert session["model"] == GPT
+
+        same = await room.ask(connector=line, voice=_inline(_voice(model=GPT)))
+        assert same.status_code == 200 and "voice_warnings" not in same.json()
+        job = SimpleNamespace(json=lambda: {"job_id": same.json()["id"]})
+        assert await _notes(room, job) == []
+
+    @pytest.mark.parametrize("elsewhere", [False, True])
+    @pytest.mark.asyncio
+    async def test_a_save_and_a_read_of_an_automation_say_it(self, room, elsewhere):
+        line, voice = await self._line_and_voice(room, elsewhere=elsewhere)
+        made = await room.automation(connector=line, voice=voice)
+        assert made.status_code == 201, made.text
+        at = f"/api/automations/{made.json()['id']}"
+        read = await room.desk.client.get(at, headers=room.owner)
+        for answer in (made.json(), read.json()):
+            call, *page = answer["voice_warnings"]
+            assert "'Night 6P'" in call and repr(GPT) in call
+            # What the start of a talk from a page would answer.
+            assert len(page) == elsewhere
+            assert all("'elsewhere-" in text for text in page)
+        for model, own_line in ((GPT, await room.desk.line(GPT)), (SECOND, None)):
+            fits = await room.automation(
+                connector=own_line, voice=_inline(_voice(model=model))
+            )
+            assert fits.status_code == 201, fits.text
+            assert "voice_warnings" not in fits.json()
+
+    @pytest.mark.asyncio
+    async def test_a_call_that_an_automation_takes_leaves_it_in_its_job(self, room):
+        line, voice = await self._line_and_voice(room)
+        made = (await room.automation(connector=line, voice=voice)).json()
+        await room.ring(made)
+        async with room.db.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT s.model, s.job_id FROM live_sessions s WHERE connector_id = $1",
+                UUID(line),
+            )
+        assert row["model"] == GPT
+        job = SimpleNamespace(json=lambda: {"job_id": str(row["job_id"])})
+        [note] = await _notes(room, job)
+        assert repr(OTHER_GPT) in note
 
 
 class TestAPageStartsATalk:

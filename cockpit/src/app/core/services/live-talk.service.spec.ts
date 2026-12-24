@@ -466,14 +466,30 @@ describe('LiveTalkService', () => {
       }
     });
 
-    it('does not end the next one', async () => {
-      await open();
-      talks.end();
+    it('does not end the talk after it', async () => {
       vi.useFakeTimers();
-      await vi.advanceTimersByTimeAsync(301_000);
-      vi.useRealTimers();
-      await talking();
-      expect(talks.active()).toBe(true);
+      try {
+        const connect = async () => {
+          await vi.advanceTimersByTimeAsync(1);
+          const socket = FakeSocket.all.at(-1)!;
+          socket.open();
+          socket.say(READY);
+          await vi.advanceTimersByTimeAsync(1);
+        };
+        void talks.tryVoice(LIVE, 'x');
+        await vi.advanceTimersByTimeAsync(1);
+        tryRequest().flush({ ...TEST, transport: STARTED.transport });
+        await connect();
+        talks.end();
+        void talks.call(FRONT_DESK);
+        await vi.advanceTimersByTimeAsync(1);
+        startRequest().flush(STARTED);
+        await connect();
+        await vi.advanceTimersByTimeAsync(301_000);
+        expect(talks.talk()).toMatchObject({ phase: 'talking', automationId: 'auto-1' });
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('says that a call needed the voice', async () => {

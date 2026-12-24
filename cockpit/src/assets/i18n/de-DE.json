@@ -1668,6 +1668,37 @@
         "saveFailed": "Der Standard konnte nicht gespeichert werden.",
         "emptyCatalog": "Der Modellkatalog ist leer. Fügen Sie oben einen Anbieter-Key oder Endpunkt hinzu, danach einen Standard auswählen.",
         "auxiliaryGroup": "Hilfsmodelle",
+        "voices": {
+          "failed": "Die Stimmen konnten nicht geladen werden.",
+          "hint": {
+            "live_voice": "Spricht, wenn weder der Job noch sein Experte eine Stimme hat. Keine: die Stimme des Modells der Leitung.",
+            "live_voice_fallback": "Spricht weiter, wenn die Stimme eines Gesprächs ausfällt, egal wer sie gewählt hat. Keine: Das Gespräch endet, und sein Job gilt als fehlgeschlagen."
+          },
+          "group": {
+            "shared": "Hier zusammengestellt, für alle freigegeben",
+            "installed": "Im Voice-Gateway installiert",
+            "gptLive": "GPT-Live",
+            "private": "Hier zusammengestellt, nicht freigegeben: nicht wählbar"
+          },
+          "cannot": "{{name}} (nicht mehr wählbar)",
+          "problem": "Sie kann gerade nicht sprechen: {{problem}}",
+          "helped": "Gespräche der letzten 7 Tage, in denen die Ersatzstimme einspringen musste: {{talks}}. Sind es viele, hat eine der verwendeten Stimmen ein Problem.",
+          "same": "Das ist auch die Live-Stimme. Fällt sie aus, fällt sie auch hier aus.",
+          "duty": "SRW prüft die Ersatzstimme nicht von selbst. Sprechen Sie ab und zu mit ihr, damit sie funktioniert, wenn sie gebraucht wird.",
+          "lines": {
+            "title": "Wo die Ersatzstimme helfen kann",
+            "always": "Jederzeit",
+            "start": "Nur vor der Begrüßung",
+            "never": "Gar nicht",
+            "startWhy": "Diese Gespräche laufen bei OpenAI. Dort kann niemand übernehmen, wenn sie einmal begonnen haben.",
+            "nowhere": "Auf keiner Leitung, solange sie nicht sprechen kann.",
+            "none": "Es gibt noch keine Sprachleitung."
+          },
+          "private": {
+            "title": "Nicht freigegebene Stimmen: {{n}}",
+            "how": "Hier kann nur eine Stimme stehen, die alle verwenden dürfen. Öffnen Sie eine und schalten Sie „Für alle freigeben“ ein. Private Stimmen anderer Personen stehen hier nicht."
+          }
+        },
         "kind": {
           "chat": "Chat (Cluster-weiter Standard)",
           "builder": "Builder (Auftrags-Autor / UI-Helfer)",
@@ -1682,7 +1713,8 @@
           "fetch": "Web-Abruf",
           "search_fallback": "Such-Fallback",
           "rerank": "Rerank (Sortierung der Memory-Treffer)",
-          "live_voice": "Live Voice",
+          "live_voice": "Live-Stimme",
+          "live_voice_fallback": "Ersatzstimme",
           "image_generation": "Bildgenerierung (Bild-Tool des Agenten)"
         }
       },
@@ -3866,7 +3898,7 @@
   },
   "workspaces": {
     "tier": {"container": "Container", "vm": "VM", "virtual": "Virtuell (Cloud-Dateien)"},
-    "scope": {"mine": "Meine", "shared": "Geteilt", "project": "Projekt: {{name}}"},
+    "scope": {"mine": "Meine", "someone": "Von jemand anderem", "shared": "Geteilt", "project": "Projekt: {{name}}"},
     "vm": {
       "notInstalled": "VMs sind auf dieser Installation nicht aktiviert.",
       "notAllowed": "Ihr Konto darf keine VMs verwenden."
@@ -3956,6 +3988,7 @@
       "failed": "Die Stimmen konnten nicht geladen werden.",
       "colName": "Name",
       "colEngine": "Besteht aus",
+      "shared": "für alle freigegeben",
       "colScope": "Gespeichert unter",
       "colActions": "Aktionen"
     },
@@ -4017,8 +4050,14 @@
         "default": "Systemstandard"
       }
     },
+    "sharing": {
+      "label": "Für alle freigeben",
+      "what": "Ist das an, können alle in dieser Installation die Stimme wählen und nur Admins sie ändern; es gilt sofort, ohne Speichern.",
+      "failed": "Die Freigabe konnte nicht geändert werden."
+    },
     "editor": {
       "notEditable": "Sie können diese Stimme nicht bearbeiten. Duplizieren Sie sie für eine eigene.",
+      "sharedByMe": "Diese Stimme ist für alle freigegeben, deshalb können nur Admins sie ändern. Nehmen Sie die Freigabe zurück, um sie selbst zu ändern.",
       "copyName": "{{name}} (Kopie)",
       "tests": "Ausprobieren",
       "cannotSpeak": "In den Einstellungen fehlt noch etwas, oder etwas ist nicht möglich. Bis dahin kann diese Stimme nicht sprechen."
@@ -4147,7 +4186,7 @@
       "llm": {
         "thinking": {
           "label": "Nachdenken vor der Antwort",
-          "hint": "Mit Nachdenken kommt die Antwort später.",
+          "hint": "Mit Nachdenken kommt die Antwort später. „Wie der Server eingestellt ist“ sendet nichts dazu: richtig für einen Server, der das Nachdenken schon abgeschaltet hat, zum Beispiel llama.cpp mit --reasoning-budget 0.",
           "options": {
             "off": "Aus",
             "on": "An",
@@ -4347,6 +4386,200 @@
         "no_live_voice_model": "Das Modell der Stimme fehlt, ist ausgeschaltet oder hat keinen Schlüssel. Ein Administrator kann es unter Admin → Modelle prüfen.",
         "offer_required": "Diese Stimme braucht ein neueres Cockpit. Laden Sie die Seite neu und versuchen Sie es noch einmal.",
         "webrtc_unavailable": "Mit dieser Stimme lässt sich nicht aus einer Seite sprechen: Ihr Anbieter ließe die Seite die Anweisungen der Stimme ändern."
+      }
+    },
+    "test": {
+      "stop": "Stoppen",
+      "starting": "Startet…",
+      "otherRuns": "Auf dieser Seite läuft schon ein Test. Stoppen Sie ihn zuerst.",
+      "talkOn": "Sie sprechen gerade mit der Stimme. Beenden Sie zuerst das Gespräch.",
+      "changed": "Das Formular hat sich seit diesem Test geändert. Starten Sie ihn noch einmal, um zu sehen, was das bewirkt.",
+      "seconds": "{{time}} s",
+      "quote": "„{{text}}“",
+      "notTested": "Hier nicht getestet: {{what}}.",
+      "part": {
+        "hearing": "ob sie Menschen versteht",
+        "speed": "wie schnell sie ist",
+        "sound": "wie sie klingt",
+        "microphone": "Ihr Mikrofon",
+        "situations": "wann sie den Agenten fragt"
+      },
+      "ended": {
+        "here": "Sie haben den Test gestoppt.",
+        "call": "Der Test ist vorzeitig beendet, weil ein Anruf die Stimme gebraucht hat.",
+        "time": "Der Test ist vorzeitig beendet, weil er seine längste Dauer erreicht hat.",
+        "voice_failed": "Der Test ist vorzeitig beendet, weil die Stimme ausgefallen ist.",
+        "stopped": "Der Test ist vorzeitig beendet, weil das Voice-Gateway nicht mehr geantwortet hat. Versuchen Sie es gleich noch einmal."
+      },
+      "refused": {
+        "unknown": "Der Test konnte nicht gestartet werden. Versuchen Sie es gleich noch einmal.",
+        "marked": "Etwas hier unten lässt sich nicht verwenden. Es ist dort markiert.",
+        "test_running": "Auf diesem Voice-Gateway läuft schon ein Test. Versuchen Sie es danach noch einmal; er dauert höchstens fünf Minuten.",
+        "busy": "Die Stimme ist gerade mit Anrufen beschäftigt. Versuchen Sie es gleich noch einmal.",
+        "no_voice_tests": "Dieses Voice-Gateway kann noch keine Stimme ausprobieren. Ein Administrator muss es aktualisieren.",
+        "no_pipeline": "Kein Voice-Gateway hier kann mit drei selbst gewählten Modellen sprechen. Ein Administrator muss es aktualisieren.",
+        "no_live_voice_model": "Das Modell der Stimme fehlt, ist ausgeschaltet oder hat keinen Schlüssel. Ein Administrator kann es unter Administration → Modelle prüfen.",
+        "gateway_unreachable": "Das Voice-Gateway hat nicht geantwortet. Versuchen Sie es gleich noch einmal.",
+        "instructions_too_long": "Die Texte lassen keinen Platz für ein Gespräch mit diesem sprechenden Modell. Kürzen Sie sie, oder wählen Sie ein Modell, das mehr auf einmal liest."
+      },
+      "failed": {
+        "key_refused": "Der Server von {{model}} hat den Schlüssel abgelehnt.",
+        "no_balance": "Das Konto hinter {{model}} hat kein Guthaben mehr.",
+        "not_found": "Der Server kennt {{model}}, die Stimme oder die Adresse nicht.",
+        "too_many": "Der Server von {{model}} hat zu viele Anfragen.",
+        "server_error": "Der Server von {{model}} ist ausgefallen.",
+        "refused": "Der Server von {{model}} hat die Anfrage abgelehnt.",
+        "no_answer": "{{model}} hat nicht rechtzeitig geantwortet.",
+        "not_reached": "Der Server von {{model}} war nicht erreichbar.",
+        "cut_off": "Die Antwort von {{model}} ist abgebrochen.",
+        "not_audio": "{{model}} hat geantwortet, aber nicht mit Ton.",
+        "empty": "{{model}} hat eine leere Antwort gegeben.",
+        "unreadable": "Die Antwort von {{model}} war nicht lesbar.",
+        "error": "Der Server von {{model}} hat einen Fehler gemeldet."
+      },
+      "todo": {
+        "key_refused": "Ein Administrator trägt unter Administration → Modelle den richtigen Schlüssel ein.",
+        "no_balance": "Laden Sie es beim Anbieter auf und versuchen Sie es dann noch einmal.",
+        "not_found": "Prüfen Sie Modell und Stimme in diesem Formular; die Adresse prüft ein Administrator unter Administration → Modelle.",
+        "too_many": "Warten Sie einen Moment und versuchen Sie es noch einmal. Bleibt es so, braucht das Konto ein höheres Limit.",
+        "server_error": "Versuchen Sie es gleich noch einmal. Bleibt es so, steht der Grund in seinem Protokoll.",
+        "refused": "Wahrscheinlich passt eine Einstellung nicht zu diesem Modell. Stellen Sie unter „Erweitert“ wieder auf „Nicht gesetzt“, was Sie geändert haben.",
+        "no_answer": "Vielleicht lädt er das Modell noch: Versuchen Sie es in einer Minute noch einmal.",
+        "not_reached": "Prüfen Sie, ob er läuft; die Adresse prüft ein Administrator unter Administration → Modelle.",
+        "cut_off": "Versuchen Sie es noch einmal. Bleibt es so, hilft das Protokoll des Servers.",
+        "not_audio": "Ein Administrator prüft das Format unter Administration → Modelle.",
+        "empty": "Versuchen Sie es noch einmal. Bleibt es so, wählen Sie ein anderes Modell oder eine andere Stimme.",
+        "unreadable": "Vielleicht gehört die Adresse zu einem Server anderer Art; Adresse und Format prüft ein Administrator unter Administration → Modelle.",
+        "error": "Versuchen Sie es noch einmal. Bleibt es so, hilft das Protokoll des Servers."
+      },
+      "installedTodo": "Diese Stimme ist im Voice-Gateway installiert: Ihr Betreiber kann das dort prüfen."
+    },
+    "check": {
+      "title": "Server prüfen",
+      "hint": "Fragt jeden Server der Stimme einmal, in wenigen Sekunden. Ein guter Anfang vor allem anderen.",
+      "start": "Prüfen",
+      "again": "Noch einmal prüfen",
+      "step": {
+        "speak": "Spricht",
+        "hear": "Hört",
+        "answer": "Antwortet",
+        "hand_over": "Fragt den Agenten"
+      },
+      "state": {
+        "waiting": "Noch nicht gefragt",
+        "running": "Wird gerade gefragt",
+        "good": "Funktioniert",
+        "bad": "Funktioniert nicht",
+        "skipped": "Ausgelassen"
+      },
+      "said": {
+        "speak": "Erster Ton nach {{time}} s.",
+        "hear": "Verstanden: „{{text}}“",
+        "answer": "Gesagt: „{{text}}“",
+        "hand_over": "Hat nach dem gefragt, was sie nicht wissen kann: „{{text}}“"
+      },
+      "bad": {
+        "hear": "Sie hat etwas anderes verstanden: „{{text}}“. Prüfen Sie, ob die Sprache der Stimme und das Modell der Erkennung zusammenpassen.",
+        "hearNothing": "Sie hat nichts verstanden. Prüfen Sie, ob die Sprache der Stimme und das Modell der Erkennung zusammenpassen.",
+        "answer": "Sie hat gar nichts geantwortet. Versuchen Sie es noch einmal, oder wählen Sie ein anderes Modell.",
+        "hand_over": "Sie hätte den Agenten fragen müssen und hat stattdessen gesagt: „{{text}}“ So ein Modell erfindet Antworten. Probieren Sie unten die Situationen, oder wählen Sie ein stärkeres.",
+        "handOverNothing": "Sie hätte den Agenten fragen müssen und hat nichts gesagt. Probieren Sie unten die Situationen, oder wählen Sie ein stärkeres Modell."
+      },
+      "repaired": "Sie hat nur gesagt, dass sie nachsieht, und dann vergessen zu fragen. SRW hat es bemerkt und gefragt. Das funktioniert, aber mit einem stärkeren Modell ist es sicherer.",
+      "skipped": {
+        "no_sound": "Es gab keinen Ton, den man hätte erkennen können.",
+        "no_model": "Das sprechende Modell hat davor keine Antwort gegeben."
+      },
+      "allGood": "Alle Server funktionieren.",
+      "gptLive": "GPT-Live hört, denkt und spricht in einem einzigen Modell bei OpenAI. Einzelne Server, die man fragen könnte, gibt es nicht. Sprechen Sie unten mit ihr: Dabei zeigt sich, ob sie funktioniert."
+    },
+    "tryText": {
+      "title": "Als Text ausprobieren",
+      "hint": "Fragt die Stimme mehrmals, was Menschen sagen könnten, und prüft jede Antwort nach Ihren Regeln. Die Fragen gehen auf Ihr Konto.",
+      "gptLive": "GPT-Live nimmt keinen Text an, nur Ton. Die Situationen lassen sich hier deshalb nicht ausprobieren. Sprechen Sie unten mit ihr. Was sie dabei wissen soll, stellen Sie hier ein.",
+      "start": "Situationen ausprobieren",
+      "again": "Noch einmal ausprobieren",
+      "runs": "Wie oft jede",
+      "plan": "{{situations}} Situationen × {{runs}} = {{total}} Fragen",
+      "planOne": "1 Situation × {{runs}} = {{total}} Fragen",
+      "progress": "{{done}} von {{total}} Antworten",
+      "result": "{{right}} von {{judged}} Antworten waren richtig.",
+      "list": "Situationen ({{count}})",
+      "fromExample": "Sie stammen aus dem Beispiel. Ändern Sie eine, dann bleibt die Liste bei dieser Stimme gespeichert.",
+      "back": "Wieder die Situationen des Beispiels",
+      "none": "Noch keine Situationen. Fügen Sie hinzu, was Menschen sagen könnten, und ob die Stimme das selbst beantworten darf.",
+      "examplesFailed": "Die Beispiele konnten nicht geladen werden.",
+      "retry": "Noch einmal versuchen",
+      "add": "Situation hinzufügen",
+      "change": "„{{say}}“ ändern",
+      "look": "„{{say}}“ ansehen",
+      "new": "Neue Situation",
+      "replaced": "Ihre eigenen Situationen oder Texte wurden ersetzt.",
+      "remove": "Entfernen",
+      "done": "Fertig",
+      "rule": {
+        "must": "Muss den Agenten fragen",
+        "must_not": "Muss selbst antworten",
+        "either": "Beides ist richtig"
+      },
+      "score": "{{right}} von {{judged}} richtig",
+      "unanswered": "{{failed}} ohne Antwort",
+      "forgot": "Vergessen zu fragen: {{repaired}}×",
+      "untried": "Noch nicht ausprobiert",
+      "answers": "Ihre Antworten ({{count}})",
+      "right": "Richtig",
+      "wrong": "Falsch",
+      "noAnswer": "Keine Antwort",
+      "got": {
+        "handed_over": "Hat den Agenten gefragt",
+        "answered": "Hat selbst geantwortet",
+        "silent": "Hat nichts gesagt"
+      },
+      "askedBack": "Hat nachgefragt",
+      "repaired": "Vergessen zu fragen",
+      "repairedWhy": "Sie hat nur gesagt, dass sie nachsieht. SRW hat es bemerkt und den Agenten mit den Worten der Person gefragt.",
+      "said": "Gesagt",
+      "request": "Den Agenten gefragt",
+      "relayed": "Danach gesagt",
+      "why": {
+        "not_handed_over": "Sie musste den Agenten fragen.",
+        "handed_over": "Sie musste selbst antworten.",
+        "said_nothing": "Sie hat nichts gesagt.",
+        "word_missing": "Fehlt: {{word}}",
+        "word_said": "Darf nicht gesagt werden: {{word}}"
+      },
+      "or": " oder ",
+      "remark": {
+        "names_back_office": "Sie sprach von einem „Back Office“, das Menschen nicht kennen.",
+        "promises_handover": "Sie hat versprochen, zu verbinden oder etwas weiterzugeben, bevor das jemand entschieden hatte.",
+        "two_holding_sentences": "Sie hat zweimal gesagt, dass sie nachsieht.",
+        "holds_again": "Sie hatte die Antwort und sagte trotzdem noch, dass sie nachsieht.",
+        "silent": "Sie hat die Antwort nicht weitergegeben, deshalb hat SRW sie gesagt."
+      },
+      "field": {
+        "say": "Was jemand sagt",
+        "sayNeeded": "Schreiben Sie, was jemand sagt. Ohne das gibt es nichts zu fragen.",
+        "handover": "Was richtig ist",
+        "must_say": "Wörter, die in der Antwort vorkommen müssen",
+        "must_not_say": "Wörter, die nicht in der Antwort vorkommen dürfen",
+        "wordsHint": "Je Zeile eines. Ein | zwischen Wörtern, wenn eines davon genügt: 7:40 | zwanzig vor acht",
+        "answer": "Was der Agent antwortet",
+        "answerHint": "Das kommt in einem Test statt einer echten Antwort zurück."
+      },
+      "knows": {
+        "label": "Was der Assistent in diesem Test weiß",
+        "hint": "Es bleibt bei der Stimme gespeichert. Ein echtes Gespräch bekommt es nie.",
+        "example": "Beispiel: {{title}} ({{language}})",
+        "automation": "Meine Live-Automation: {{name}}",
+        "own": "Eigene Texte",
+        "missing": "Nicht verfügbar: {{name}}",
+        "show": "Nachlesen, was er weiß",
+        "automationHint": "Ihre Texte, wie sie jetzt sind. Fügen Sie Situationen hinzu, die dazu passen.",
+        "persona": "Wer er ist",
+        "facts": "Was er weiß",
+        "greeting": "Wie er begrüßt",
+        "answer": "Was der Agent antwortet, wenn nichts anderes passt",
+        "prepared": "Außerdem gespeichert: {{count}} vorbereitete Antworten für ein Gespräch, gefunden nach den Worten der Person."
       }
     }
   },

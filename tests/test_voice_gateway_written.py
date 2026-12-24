@@ -13,11 +13,12 @@ import logging
 import pytest
 import pytest_asyncio
 from aiohttp import web
-from loguru import logger as pipecat_logger
 
 from tests._voice_venv import need_pipecat
 
 need_pipecat()
+
+from loguru import logger as pipecat_logger  # noqa: E402
 
 from tests import test_voice_gateway_cascade as cascade  # noqa: E402
 from tests.test_voice_gateway_cascade import INSTRUCTIONS, Call, tone  # noqa: E402
@@ -101,6 +102,59 @@ async def test_it_sends_what_a_talk_sends(fakes, talks, said, role):
     assert written[0] == real[0]
     assert without_ids(written[1]) == real[1]
     assert fakes.prewarms[1] == fakes.prewarms[0]
+
+
+@pytest.mark.asyncio
+async def test_a_forgotten_handover_is_made_as_in_a_talk(fakes, talks):
+    """The model says it is checking, in a sentence of this voice, and calls
+    nothing: the same request and the same second question as in a talk."""
+    own = {
+        "checking_phrases": ["Da sehe ich eben nach."],
+        "person_phrases": ["Ich hole jemanden."],
+    }
+    said = "Das weiß ich nicht. Da sehe ich eben nach."
+    fakes.stt_texts = [ASKED]
+    fakes.llm_replies = [said, "Ja, Zimmer 47."] * 2 + ["Ich hole jemanden.", "Gern."]
+    call = Call(fakes, fakes.base, **own)
+    await call.accept()
+    try:
+        await call.append("instructions", GREETING)
+        await call.until(lambda: call.transcripts("assistant"))
+        await call.quiet()
+        call.port.say(tone(1.0))
+        await call.until(lambda: call.index("session.delegation.created") >= 0)
+        await call.quiet()
+        delegation = call.events[call.index("session.delegation.created")]
+        await call.append(
+            "commentary", "Zimmer 47 ist frei.", delegation["delegation"]["id"]
+        )
+        await call.until(lambda: len(fakes.llm_requests) == 2)
+    finally:
+        await call.close()
+
+    talk = await talks(**own)
+    reply = await talk.ask(user(ASKED))
+    assert (reply.got, reply.request, reply.repaired) == ("handed_over", ASKED, True)
+    assert reply.said == said
+    assert await talk.relay(user(ASKED), reply, "Zimmer 47 ist frei.") == (
+        "Ja, Zimmer 47."
+    )
+    real, written = fakes.llm_requests[:2], fakes.llm_requests[2:]
+    number = real[1]["messages"][-1]["tool_call_id"]
+    assert len(reply.call["id"]) == len(number) == 9 and reply.call["id"].isalnum()
+    assert written[0] == real[0]
+    assert "Da sehe ich eben nach." in real[0]["messages"][0]["content"]
+    assert (
+        json.loads(json.dumps(written[1]).replace(reply.call["id"], number))
+        == (real[1])
+    )
+
+    # Who asks for a person is told so in the request, and only what the caller
+    # hears last counts.
+    person = await talk.ask(user("Ja, bitte."))
+    assert person.request == "Möchte mit einem Menschen sprechen: Ja, bitte."
+    kept = await talk.ask(user("Danke."))
+    assert (kept.got, kept.repaired) == ("answered", False)
 
 
 @pytest.mark.asyncio

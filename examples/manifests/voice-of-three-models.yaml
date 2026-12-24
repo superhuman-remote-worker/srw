@@ -27,7 +27,9 @@ spec:
               settings: {prompt: "Seaview, half board, late check-out."}
             llm:
               model: gemma-4-12b-it-voice
-              thinking: "off"
+              # Its server has thinking off already (llama.cpp with
+              # --reasoning-budget 0). Leave this out for other models: "off".
+              thinking: server
               temperature: 0.3
               max_output_tokens: 300
             tts:

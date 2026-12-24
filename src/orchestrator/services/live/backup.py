@@ -46,13 +46,15 @@ def with_voice(agent: Mapping[str, Any], voice: Voice) -> Mapping[str, Any]:
     return {**agent, "subagents": {**block, "roster": roster}}
 
 
-def same_voice(line_model: str, one: LiveVoice, other: LiveVoice) -> bool:
+def same_voice(
+    line_model: str, one: LiveVoice, other: LiveVoice, *, from_page: bool = False
+) -> bool:
     """Whether both would sound and fail the same on this line."""
     if one.own is not None or other.own is not None:
         return one.own == other.own
-    model = talk_model(line_model, one)
+    model = talk_model(line_model, one, from_page=from_page)
     return (
-        model == talk_model(line_model, other)
+        model == talk_model(line_model, other, from_page=from_page)
         and one.voice == other.voice
         and (not is_gpt_live(model) or one.speech_eagerness == other.speech_eagerness)
     )

@@ -48,6 +48,7 @@ from orchestrator.services.expert_catalog_contracts import (
     PrefetchRosterRefs,
 )
 from orchestrator.services.live.own_voices import expert_voice_warnings
+from orchestrator.services.live.voice_sharing import refuse_sharing
 from orchestrator.services.live.voices import (
     is_voice_expert,
     known_as,
@@ -335,6 +336,13 @@ class ExpertAuthoringService:
         The stored ``tags`` always carry the role (``tags ∪ {expert_type}``, U1)."""
         from shared.runtime.core.expert_resolution import with_role_tag
 
+        await refuse_sharing(
+            self.store,
+            None,
+            wanted=body.is_global,
+            stays_voice=is_live(body.config),
+            user=user,
+        )
         if body.config:
             refuse_hidden_values(body.config, field="config")
             body.config = self.catalog.validate_expert_fragment(body.config)
@@ -361,6 +369,7 @@ class ExpertAuthoringService:
                 tags=with_role_tag(body.expert_type, body.tags),
                 config=body.config,
                 prompts=body.prompts,
+                **({"is_global": True} if body.is_global else {}),
             )
         except HTTPException:
             raise
@@ -393,6 +402,17 @@ class ExpertAuthoringService:
             raise HTTPException(
                 status_code=403, detail="Only the owner may edit this expert"
             )
+        await refuse_sharing(
+            self.store,
+            existing,
+            wanted=body.is_global,
+            stays_voice=(
+                is_voice_expert(existing)
+                if body.config is None
+                else is_live(body.config)
+            ),
+            user=user,
+        )
         if body.config is not None:
             # The editor loads the source, which hides what a header or a URL
             # carries, and saves the whole fragment.
@@ -427,6 +447,8 @@ class ExpertAuthoringService:
             )
         await write_policy.enforce_save(body.config or {}, user=user)
         fields = body.model_dump(exclude_unset=True)
+        if fields.get("is_global", False) is None:
+            del fields["is_global"]
         if "tags" in fields:
             # tags ∪ {role}: the row's role tag survives every tag edit (U1 B.4).
             from shared.runtime.core.expert_resolution import with_role_tag
@@ -609,7 +631,8 @@ class ExpertAuthoringService:
         write_policy: ExpertWritePolicy,
     ) -> dict[str, Any]:
         """Create an owned expert from a posted bundle (decision 27). Same validation
-        as create; fork-on-import (name collision -> suffix)."""
+        as create; fork-on-import (name collision -> suffix). It is private,
+        whatever the bundle says."""
         from shared.runtime.core.expert_resolution import with_role_tag
 
         if body.config:

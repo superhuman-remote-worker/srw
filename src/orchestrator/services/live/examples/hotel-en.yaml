@@ -4,7 +4,7 @@ language: en
 test:
   knows:
     greeting: "Hotel Lakeview, good day. I am the AI assistant at the front desk. How can I help you?"
-    persona: |
+    persona: >
       You are the friendly voice at the front desk of Hotel Lakeview, a small hotel
       with 24 rooms by a lake. You speak English.
     facts: |

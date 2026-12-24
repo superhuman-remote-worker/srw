@@ -139,7 +139,10 @@ LLM = {
     "thinking": {
         "enum": ["off", "on", "server"],
         "default": "off",
-        "description": "server: send nothing about it.",
+        "description": (
+            "server: send nothing about it. Right for a server that already has "
+            "thinking off, such as llama.cpp with `--reasoning-budget 0`."
+        ),
         **ADVANCED,
     },
     "temperature": _number(0, 2),

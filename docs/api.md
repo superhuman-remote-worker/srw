@@ -618,6 +618,12 @@ You name the voice in one of three places, always with the same two values:
   allowed its model, and the model of the line whoever speaks on it. GPT-Live speaks
   only on a line at OpenAI, and an installed voice only on a line of the gateway it
   is installed in.
+- A voice may name another version of GPT-Live than its line. A talk from a page
+  has the voice's version, if that model stands at the same provider as the line's
+  (a talk uses the line's key). A phone call has the line's version: OpenAI has
+  fixed it before SRW gets the call. `voice_warnings` says so in the answer to the
+  job and in every read of the automation, and the job keeps it as a note
+  (`context.live_session.notes`).
 - Persona, facts, `voice_prompt` and `prompt` share 48,000 characters with SRW's
   own rules for the voice.
 
@@ -657,6 +663,14 @@ is `409`, and `detail.blockers` lists them (`type` is `automation`, `expert` or
 `default`). For the same reason an expert in use cannot be turned into a voice, or a
 voice into an ordinary expert.
 
+An admin can share a voice with everybody, with the switch **Share with everybody** in
+its form (Customize → Voice pipelines) or here: `PUT /api/experts/{id}` with
+`{"is_global": true}`, or the same field when it is created. Everybody can choose it
+then, and only an admin can change it. Its owner can take it back with `false`, unless
+it is a default voice or other people's automations or experts name it; the `409` lists
+them in `detail.blockers`. Every other kind of expert, and a voice that should stand in
+the shared catalog, is shared with a manifest (`scope: {kind: Catalog, name: shared}`).
+
 #### When a voice fails
 
 An admin can set two voices for the whole installation, in Admin → Defaults or here:
@@ -674,12 +688,12 @@ curl -X PUT "https://api.example.com/api/admin/providers/defaults/live_voice_fal
 
 Name a stored voice with `expert` or a live voice model with `model`; `{"model": ""}`
 clears the setting. A voice that not everybody can use is refused: it must be shared
-with everybody, and none of its models may be restricted.
+with everybody (`is_global`), and none of its models may be restricted.
 `GET /api/admin/providers/defaults/live-voices` says who the two are, in `problem` why
 one of them cannot speak now, and in `backup_helped_7_days` how many talks the backup
 had to help. The backup also has `lines`, every line of the installation with `helps`:
-`always`, `start` (before the greeting only, at OpenAI) or `never`, with the reason in
-`problem`.
+`always`, `start` (before the greeting only, at OpenAI) or `never`. `problem` has the
+reason, or says that it helps only phone calls or only talks from a page.
 
 The backup speaks with its own `prompt` and with the same persona, facts, greeting and
 `voice_prompt` of the job. It takes over
@@ -724,7 +738,7 @@ live:
   engine:
     language: en
     stt: {model: whisper-large-v3-turbo-voice, settings: {prompt: "Seaview, half board."}}
-    llm: {model: gemma-4-12b-it-voice, thinking: "off", temperature: 0.3, max_output_tokens: 300}
+    llm: {model: gemma-4-12b-it-voice, thinking: server, temperature: 0.3, max_output_tokens: 300}
     tts: {model: eleven_v4_turbo, voice: 21m00Tcm4TlvDq8ikWAM, voice_label: Rachel, settings: {stability: 0.5}}
   prompt: Speak calmly. One short sentence at a time.
 ```
@@ -732,7 +746,7 @@ live:
 | Key | Meaning |
 |---|---|
 | `stt.model` | Hears. Capability `whisper`. `stt.settings` belong to the format its server speaks: `prompt`, `keywords`, `temperature`, or at ElevenLabs `keyterms`, `no_verbatim`, `temperature`. |
-| `llm.model` | Talks. Capability `chat`. `thinking` is `off` (default), `on`, or `server`, which sends nothing about it. `temperature`, `top_p`, `top_k` and `max_output_tokens` (300) are sent in the names the model's server expects. A model that takes tools only in OpenAI's Responses format is refused. |
+| `llm.model` | Talks. Capability `chat`. `thinking` is `off` (default), `on`, or `server`, which sends nothing about it. `server` is right for a server that already has thinking off, such as llama.cpp with `--reasoning-budget 0`: some models do worse when they are told twice. `temperature`, `top_p`, `top_k` and `max_output_tokens` (300) are sent in the names the model's server expects. A model that takes tools only in OpenAI's Responses format is refused. |
 | `tts.model` | Speaks. Capability `tts`. `voice` is the voice's name there, at ElevenLabs its ID. `tts.settings`: `speed`, `instructions`, or at ElevenLabs `stability`, `similarity_boost`, `speed`, `style` and more. |
 | `language`, `turn`, `barge_in`, `checking_phrases`, `person_phrases`, `filler`, `hold_phrases`, `failed_turn` … | How the talk is held, as in a [profile of the gateway](voice-gateway.md#configure). |
 
@@ -745,7 +759,10 @@ model `note_role` and `prewarm`, for a speaking model `response_format` and
 - **A setting outside its range, or one the format does not have, is refused when
   you save.** The message starts with the field:
   `live.engine.tts.settings.speed: must be a number from 0.7 to 1.2`.
-- **A setting this one model does not take is not sent, and the job says so.**
+- **A setting this one model does not take is not sent, and the job says so.** The
+  row can name more of them in `live_voice.not_taken`, as the request calls them:
+  `["chat_template_kwargs"]` keeps the switch for thinking from a server that has it
+  off already.
 - **The job keeps every setting its talk ran with**, defaults included. Read
   `GET /api/jobs/{id}?include=resolved_config`: `engine` in the live entry of
   `subagents.roster`, and beside it `engine_not_sent`, the paths of the settings

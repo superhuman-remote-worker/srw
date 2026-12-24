@@ -183,6 +183,7 @@ class QuickCheck:
             "got": reply.got,
             "said": reply.said,
             "request": reply.request,
+            "repaired": reply.repaired,
         }
 
     async def _ask(self, text: str):

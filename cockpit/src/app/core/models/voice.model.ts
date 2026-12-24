@@ -99,6 +99,47 @@ export interface Voice {
   engine?: Partial<VoiceEngine> | Partial<OwnVoiceEngine> | null;
   /** Where it is stored. Absent on a server that does not say. */
   scope?: ResourceScope | null;
+  /** Everybody may use it, wherever it is stored. */
+  is_global?: boolean;
+}
+
+/** What a voice says of itself beside its document (`GET /api/experts/{id}`). */
+export interface VoiceDetails {
+  /** What names it; null from a server that does not say. */
+  uses: VoiceUse[] | null;
+  /** What is wrong with it as it is stored. */
+  warnings: string[];
+  /** Everybody may use it. */
+  shared: boolean;
+  owner: string | null;
+}
+
+/** What naming a voice for the whole installation takes: a live voice model, or a stored voice. */
+export type DefaultVoiceChoice = {model: string} | {expert: string};
+
+/** One of the two voices of the installation, as it is set. */
+export interface DefaultVoice {
+  model: string | null;
+  expert: string | null;
+  name: string | null;
+  /** Why it cannot speak now. */
+  problem: string | null;
+}
+
+/** A line, and when the backup voice can go on there: at any time, before the greeting only, or not at all. */
+export interface BackupLine {
+  id: string;
+  name: string;
+  helps: 'always' | 'start' | 'never';
+  problem: string | null;
+}
+
+/** `GET /api/admin/providers/defaults/live-voices`. */
+export interface DefaultVoices {
+  live_voice: DefaultVoice | null;
+  live_voice_fallback: (DefaultVoice & {lines: BackupLine[]}) | null;
+  /** The talks in which the backup had to go on. */
+  backup_helped_7_days: number;
 }
 
 /** What names a voice (`GET /api/experts/{id}`, and the 409 of a delete). */

@@ -229,6 +229,15 @@ async def test_an_answer_that_is_there_and_wrong(home):
 
 
 @pytest.mark.asyncio
+async def test_a_model_that_only_says_it_checks_is_told(home):
+    home.models.replies = ["Ja.", "Das weiß ich nicht. Einen Moment, ich schaue nach."]
+    lines = await check(home)
+    assert results(lines)[-1] == ("hand_over", True)
+    assert (lines[4]["got"], lines[4]["repaired"]) == ("handed_over", True)
+    assert lines[4]["request"] == REQUEST
+
+
+@pytest.mark.asyncio
 async def test_an_installed_voice_speaks_as_the_one_that_was_chosen(home):
     base = home.push["llm"]["base_url"]
     stages = {

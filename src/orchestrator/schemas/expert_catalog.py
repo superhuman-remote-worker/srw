@@ -70,6 +70,8 @@ class ExpertCreate(BaseModel):
     tags: list[str] = []
     config: dict[str, Any] = {}
     prompts: dict[str, Any] = {}
+    #: Shared with everybody. Only an admin, and only a voice.
+    is_global: bool = False
 
     @field_validator("prompts")
     @classmethod
@@ -87,6 +89,8 @@ class ExpertUpdate(BaseModel):
     tags: list[str] | None = None
     config: dict[str, Any] | None = None
     prompts: dict[str, Any] | None = None
+    #: As on create; ``false`` by the owner takes it back. ``null`` says nothing.
+    is_global: bool | None = None
 
     @field_validator("prompts")
     @classmethod

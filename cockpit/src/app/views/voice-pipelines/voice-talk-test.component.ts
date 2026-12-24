@@ -54,7 +54,7 @@ const STAGES = [['turn', 'turnMs'], ['hearing', 'hearingMs'], ['model', 'modelMs
           <span class="answer">{{ 'voicePipelines.talk.answer' | transloco: {time: seconds(turn.answerMs), wait: wait()} }}</span>
         }
         @if (stages(turn); as stages) {
-          <details>
+          <details (toggle)="$any($event.target).scrollIntoView({block: 'nearest'})">
             <summary>{{ 'voicePipelines.talk.why' | transloco }}</summary>
             <dl>
               @for (stage of stages; track stage.name) {

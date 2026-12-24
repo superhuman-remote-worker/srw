@@ -16,6 +16,8 @@ from orchestrator.services.live.voice_models import (
     ELEVENLABS_KEY_ENV,
     VoiceRefused,
     own_voice,
+    stage_server,
+    talking_settings,
 )
 from shared.live_voice import build_push, check_engine, finished_engine
 from shared.runtime.core.model_access import MODEL_DENIED_KEY
@@ -192,3 +194,36 @@ class TestSettings:
         engine = engine_with(ELEVEN, "tts", voice="b3rta-2")
         own = await resolved(ELEVEN, engine=engine)
         assert own.engine["tts"]["voice"] == "b3rta-2"
+
+    @pytest.mark.asyncio
+    async def test_what_the_talking_models_row_does_not_take(self):
+        """Some servers have thinking off already, and Gemma's template does
+        worse when the switch is in the request."""
+        gemma = {"model_id": "gemma-4-12b-it", "served_model_id": None}
+
+        async def asked(not_taken: list[str], **llm):
+            catalog = Catalog(ELEVEN["rows"])
+            params = {"live_voice": {"not_taken": not_taken}}
+            catalog.rows["llm"] |= {**gemma, "params_json": params}
+            engine = engine_with(ELEVEN, "llm", model="gemma-4-12b-it", **llm)
+            own = await resolved(ELEVEN, catalog=catalog, engine=engine)
+            shown = talking_settings(
+                catalog.rows["llm"], stage_server("llm", catalog.rows["llm"])
+            )
+            said = [name for name in own.not_sent if name.startswith("llm.")]
+            return own.request_fields, said, shown.not_sent
+
+        switch = "chat_template_kwargs"
+        fields, said, _shown = await asked([], thinking="off")
+        assert fields[switch] == {"enable_thinking": False} and said == []
+        for name in (switch, "thinking"):
+            fields, said, shown = await asked([name], thinking="off", temperature=0.2)
+            assert switch not in fields and fields["temperature"] == 0.2
+            assert said == ["llm.thinking"] and shown == ("thinking",)
+        # Nothing is said of it when the voice says nothing itself.
+        _fields, said, _shown = await asked([switch], thinking="server")
+        assert said == []
+        fields, said, shown = await asked(["temperature", "top_k"], temperature=0.2)
+        assert not {"temperature", "top_k"} & set(fields)
+        assert {"llm.temperature", "llm.top_k"} <= set(said)
+        assert {"temperature", "top_k"} <= set(shown)

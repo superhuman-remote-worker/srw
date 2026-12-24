@@ -292,11 +292,17 @@ def catalog_voice(row: Mapping[str, Any]) -> dict[str, str]:
     return {"voice": voice.strip()} if named else {}
 
 
+def _setting_of(name: str) -> str:
+    """The voice's name for the setting that a request field carries."""
+    return _DECIDED_BY_ROW.get(OWN_SETTING.get(name, ""), name)
+
+
 def _asked(
     llm: Mapping[str, Any], row: Mapping[str, Any], server: Mapping[str, Any]
 ) -> ChatRequest:
     """The talking model's settings as request fields. A field its row sets
-    itself wins, whatever name it has there (``shared.request_fields``)."""
+    itself wins, whatever name it has there (``shared.request_fields``), and one the
+    row says it does not take (``live_voice.not_taken``) is not sent."""
     route = {
         "provider": _catalog_row_to_meta(dict(row)).provider,
         "base_url": server["base_url"],
@@ -313,12 +319,20 @@ def _asked(
     decided = [
         _DECIDED_BY_ROW[setting] for setting in _DECIDED_BY_ROW if setting in by_row
     ]
+    fields = {
+        name: value
+        for name, value in asked.fields.items()
+        if OWN_SETTING.get(name) not in by_row
+    }
+    # The gateway leaves these fields out as well; here the person is told.
+    refused = set(server.get("not_taken") or ())
+    left = {name for name in fields if {name, OWN_SETTING.get(name)} & refused}
+    fields = {name: value for name, value in fields.items() if name not in left}
+    decided += sorted(
+        {_setting_of(name) for name in left} - {_setting_of(name) for name in fields}
+    )
     return ChatRequest(
-        fields={
-            name: value
-            for name, value in asked.fields.items()
-            if OWN_SETTING.get(name) not in by_row
-        },
+        fields=fields,
         settings=asked.settings,
         not_sent=tuple(
             dict.fromkeys(

@@ -69,6 +69,16 @@ describe('VoicePipelinesListComponent', () => {
     expect(create([row], admin).c.canDelete(row)).toBe(offered);
   });
 
+  it.each([
+    ['the own voice', voice(), 'workspaces.scope.mine'],
+    ['the own voice, shared', voice({is_global: true}), 'workspaces.scope.mine · voicePipelines.list.shared'],
+    ["somebody else's, shared", voice({scope: {kind: 'Account', name: 'u-2'}, is_global: true}), 'workspaces.scope.someone · voicePipelines.list.shared'],
+    ['one in the shared place', voice({scope: {kind: 'Catalog', name: 'shared'}, is_global: true}), 'workspaces.scope.shared'],
+    ['one of a server that does not say', voice({scope: null}), ''],
+  ])('says whose it is: %s', (_, row, words) => {
+    expect(create([row]).c.whose(row)).toBe(words);
+  });
+
   it('opens, copies and deletes a voice by its stored resource', () => {
     const {c, api, router} = create();
     c.open(voice());

@@ -113,6 +113,43 @@ def test_the_wording_with_a_handover(reply, faults):
         assert wording(reply, True) == faults
 
 
+#: What an operator lets a voice say while it checks: no pattern knows it.
+OWN = ("Augenblick, das haben wir gleich.", "Da hole ich jemanden.", "Gern.")
+
+
+@pytest.mark.parametrize(
+    "reply, faults",
+    [
+        ("Das weiß ich nicht. augenblick das haben wir gleich!", []),
+        (
+            "Natürlich, da hole ich jemanden. Augenblick, das haben wir gleich",
+            ["two_holding_sentences"],
+        ),
+        (
+            "Augenblick, das haben wir gleich. Ich prüfe das.",
+            ["two_holding_sentences"],
+        ),
+        # A part of another sentence is not the sentence.
+        ("Das mache ich gern. Ich prüfe es.", []),
+        ("Gern, einen Moment.", []),
+    ],
+)
+def test_the_wording_of_a_voice_with_sentences_of_its_own(reply, faults):
+    assert wording(reply, True, OWN) == faults
+
+
+def test_a_passed_on_answer_that_holds_in_the_voices_own_sentence():
+    assert relay_wording("Augenblick, das haben wir gleich.", OWN) == ["holds_again"]
+    assert relay_wording("Augenblick, das haben wir gleich.") == []
+    assert relay_wording("Zimmer 417 gern.", OWN) == []
+
+
+def test_a_handover_that_was_made_for_the_model_is_one():
+    made = Reply("One moment.", request="a room", repaired=True)
+    assert made.got == "handed_over" and not Reply("x", request="y").repaired
+    assert judge("must", made).right and not judge("must_not", made).right
+
+
 def test_the_wording_of_a_passed_on_answer():
     assert relay_wording("Zimmer 417 ist frei.") == []
     assert relay_wording(" ") == ["silent"]

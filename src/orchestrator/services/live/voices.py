@@ -384,11 +384,14 @@ async def check_engine(
     line_model: str | None,
     grants: Mapping[str, Any] | None,
     user: str = "the user this job runs as",
+    from_page: bool = False,
 ) -> UsableEngine:
     """The engine's models, or :class:`VoiceRefused` for one a talk on this line
     cannot run on. The key and the network target of a line belong to its own
     model, so the engine must stand where the line stands: another voice of the
-    same gateway, a voice of its own there, or GPT-Live on a GPT-Live line."""
+    same gateway, a voice of its own there, or GPT-Live on a GPT-Live line. A
+    phone call does not use another GPT-Live model than the line's, wherever that
+    stands; a talk ``from_page`` does (``instructions.talk_model``)."""
     if has_stages(engine):
         own = await own_voice(db, engine, label=label, grants=grants, user=user)
         if line_model and is_gpt_live(line_model):
@@ -412,11 +415,17 @@ async def check_engine(
                 "needs a line at OpenAI."
             )
         line = await db.resolve_catalog_model(line_model, capability="live_voice")
-        if line is not None and not is_gpt_live(model) and _place(line) != _place(row):
+        used = from_page or not is_gpt_live(model)
+        if line is not None and used and _place(line) != _place(row):
+            where = (
+                "stands at another provider than this line's model, whose key a talk "
+                "uses"
+                if is_gpt_live(model)
+                else "is installed in another voice gateway than this line's"
+            )
             raise VoiceRefused(
-                f"{label} is installed in another voice gateway than this line's: "
-                f"its model {model!r} stands at {row.get('endpoint_label')!r}, the "
-                f"line's {line_model!r} at {line.get('endpoint_label')!r}"
+                f"{label} {where}: its model {model!r} stands at {_called(row)!r}, "
+                f"the line's {line_model!r} at {_called(line)!r}"
             )
     return UsableEngine(default_voice=catalog_voice(row))
 
@@ -426,6 +435,11 @@ def _place(row: Mapping[str, Any]) -> tuple[Any, Any]:
     return row.get("provider_kind"), str(
         row.get("endpoint_id") or row.get("provider_ref") or ""
     )
+
+
+def _called(row: Mapping[str, Any]) -> str:
+    """The same for a person; a provider of SRW's own list has no label."""
+    return str(row.get("endpoint_label") or row.get("provider_ref") or "")
 
 
 __all__ = [

@@ -111,6 +111,15 @@ describe('the place of a turn whose words come later than its sound', () => {
     expect(talk.turns[0].line).toBe(2);
   });
 
+  it('is not what an earlier turn has answered', () => {
+    const talk = new TalkTurns(7000);
+    talk.soundedDirectly(5_640, 5_000, [ROOM]);
+    talk.soundedDirectly(9_300, 9_000, [ROOM, MOMENT]);
+    expect(talk.turns.map(({ line: place }) => place)).toEqual([0, null]);
+    talk.written([ROOM, MOMENT, THANKS]);
+    expect(talk.turns.map(({ line: place }) => place)).toEqual([0, 2]);
+  });
+
   it('does not take the next words when it never got any', () => {
     const talk = new TalkTurns(7000);
     talk.soundedDirectly(5_640, 5_000, [HELLO]);

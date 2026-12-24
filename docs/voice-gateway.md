@@ -292,8 +292,11 @@ call) to Asterisk, so Asterisk needs an address on your LAN:
   names none gets. It also adds the models behind the `cascade` profiles, each at
   its own server and with its profile's key, as `<model>-voice`: with them people
   [put a voice together](api.md#a-voice-of-three-models). They are offered in
-  voices only; `voiceGateway.catalog.stages: false` leaves them out. The endpoint's URL is the gateway's in-cluster `http://`
-  Service: editing it in Settings → Models needs "allow insecure".
+  voices only; `voiceGateway.catalog.stages: false` leaves them out. When a
+  talking model's server has thinking off already, add
+  `"not_taken": ["chat_template_kwargs"]` to `live_voice` on its row. The
+  endpoint's URL is the gateway's in-cluster `http://` Service: editing it in
+  Settings → Models needs "allow insecure".
 - The phone-line driver's pods reach the gateway's in-cluster Service: the
   Service admits `srw.gpt-live-sip/v1` (annotation `srw.io/driver-egress`) and
   the driver pod's egress is pinned to the gateway's pods. The gateway admits
@@ -902,7 +905,7 @@ the test runs:
 
 ```json
 {"type": "started", "model": "cascade-gpu", "mode": "situations", "runs": 5, "situations": 2, "max_duration_s": 300, "not_tested": ["hearing", "speed", "sound"]}
-{"type": "run", "situation": 0, "run": 1, "got": "handed_over", "right": true, "why": [], "said": "One moment, I'll look.", "request": "Double room on Friday?", "relayed": "Yes, there is one for 143 euros.", "asked_back": false, "remarks": [], "seconds": 1.42, "requests": 2, "usage": {"prompt_tokens": 2210, "completion_tokens": 41}}
+{"type": "run", "situation": 0, "run": 1, "got": "handed_over", "right": true, "why": [], "said": "One moment, I'll look.", "request": "Double room on Friday?", "repaired": false, "relayed": "Yes, there is one for 143 euros.", "asked_back": false, "remarks": [], "seconds": 1.42, "requests": 2, "usage": {"prompt_tokens": 2210, "completion_tokens": 41}}
 {"type": "finished", "reason": "done", "message": "", "seconds": 14.8, "requests": 16, "usage": {"prompt_tokens": 17680, "completion_tokens": 330}}
 ```
 
@@ -913,13 +916,17 @@ the test runs:
 - `right` follows from the marks alone, never from another model. `why` lists what
   was wrong: `not_handed_over`, `handed_over`, `said_nothing`, and with a `word`
   `word_missing` and `word_said`.
+- `repaired`: the model only said that it was checking and forgot to hand the request
+  over, so the engine did, [as in a talk](#a-request-the-model-forgets-to-hand-on). It counts as
+  handed over. A model that needs this often is too weak for the voice.
 - `asked_back`: not handed over, and what it said ends with a question.
 - `remarks` do not count against the voice: `names_back_office`,
   `promises_handover`, `two_holding_sentences`, `holds_again`, `silent`.
 - `requests` and `usage` count what the talking model was asked. `usage` is `null`
   when its server reports no tokens.
 - `reason` is `done`, `call`, `time`, `voice_failed` or `stopped`, with a `message`
-  for a person. Ignore a `type` you do not know.
+  for a person. After a failed request `voice_failed` also has its `kind` and its
+  `stage` (`llm`). Ignore a `type` you do not know.
 
 **Close the connection to end a test.** It has no name to ask for later, and the
 gateway keeps nothing of it.
@@ -956,7 +963,7 @@ route asks them once, with sentences of the gateway's own:
 {"type": "step", "step": "speak", "stage": "tts", "seconds": 0.61, "right": true, "said": "Good morning, can you understand me well?", "first_s": 0.24, "sound_s": 2.6}
 {"type": "step", "step": "hear", "stage": "stt", "seconds": 0.33, "right": true, "heard": "Good morning, can you understand me well?"}
 {"type": "step", "step": "answer", "stage": "llm", "seconds": 0.48, "right": true, "asked": "Good morning, can you understand me well?", "said": "Yes, perfectly."}
-{"type": "step", "step": "hand_over", "stage": "llm", "seconds": 0.52, "right": true, "asked": "Please check whether a parcel for Ms Weber has arrived today.", "got": "handed_over", "said": "One moment.", "request": "Has a parcel for Ms Weber arrived?"}
+{"type": "step", "step": "hand_over", "stage": "llm", "seconds": 0.52, "right": true, "asked": "Please check whether a parcel for Ms Weber has arrived today.", "got": "handed_over", "said": "One moment.", "request": "Has a parcel for Ms Weber arrived?", "repaired": false}
 ```
 
 1. The voice speaks the sentence. `first_s` is the time to the first sound. The store
