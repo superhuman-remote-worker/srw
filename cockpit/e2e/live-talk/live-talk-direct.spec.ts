@@ -21,6 +21,17 @@ const state = (page: Page) => bar(page).locator('.state');
 const heardIn = (browserName: string) =>
   test.skip(browserName === 'webkit', 'WebRTC sound is noise in WebKit on Linux');
 
+/**
+ * The last second of a sound has this pitch, now or soon. Chromium stretches what
+ * arrives by WebRTC now and then to keep its buffer, which moves a single measurement
+ * (3 to 6 Hz in 8 of 96). Sound at a wrong rate is off in every one.
+ */
+const expectPitch = (hz: number, hear: () => Promise<{samples: number[]; rate: number}>) =>
+  expect.poll(async () => {
+    const {samples, rate} = await hear();
+    return Math.abs(pitch(samples.slice(-rate), rate) - hz);
+  }).toBeLessThanOrEqual(2);
+
 test('a person calls a line with GPT-Live, is heard, hears the answer and hangs up', async ({page, browserName}) => {
   heardIn(browserName);
   const voice = await call(page);
@@ -28,16 +39,13 @@ test('a person calls a line with GPT-Live, is heard, hears the answer and hangs 
 
   // What the person says arrives, at its pitch.
   await expect.poll(async () => loudness((await voice.heard()).samples)).toBeGreaterThan(0.03);
-  await page.waitForTimeout(1000);
-  const speech = await voice.heard();
-  expect(Math.abs(pitch(speech.samples, speech.rate) - SPOKEN_HZ)).toBeLessThanOrEqual(2);
+  await expectPitch(SPOKEN_HZ, () => voice.heard());
 
   // The page itself notices that the voice speaks, asks the agent, and pauses.
   await expect(state(page)).toHaveText('Listening');
   await voice.speak(true);
   await expect(state(page)).toHaveText('Speaking');
-  const sound = await played(page, 1500);
-  expect(Math.abs(pitch(sound.samples.slice(-sound.rate), sound.rate) - VOICE_HZ)).toBeLessThanOrEqual(2);
+  await expectPitch(VOICE_HZ, () => played(page, 1500));
   await voice.say({type: 'session.input_transcript.delta', delta: 'Is breakfast'});
   await voice.say({type: 'session.input_transcript.delta', delta: ' still on?'});
   await voice.say({type: 'session.output_transcript.delta', delta: ' One moment.'});
