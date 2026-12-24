@@ -44,6 +44,7 @@ from orchestrator.services.vm_workspace_recovery_store import (
     acquire_vm_cleanup_permit,
 )
 from shared.pinned_vm_creation_retirement import (
+    CREATION_SOURCES,
     REPLACED_VM_KEY,
     RESERVATION_ABANDONED,
     failed_vm_generation,
@@ -69,17 +70,24 @@ LEGACY_VM_ABSENCE_SETTLE_DELAY_SECONDS = 2 * (
 
 LEGACY_VM_ABSENCE_CLEANUP_SOURCE = "legacy_thread_vm_absence"
 
-#: A creation reserves the disk that it takes over or makes anew, until its VM
-#: is there. After a creation that failed nobody ends that, and it would refuse
-#: every later creation and clean-up.
-CREATION_SOURCES = ("controller_rootdisk_adopt", "controller_failed_dv_recreate")
-
 #: Why a disk is not deleted: the failed creation did not make it.
 DISK_STAYS = "rootdisk_not_of_this_creation"
 
 #: The controller's answer for a disk that no creation is written on. It was
-#: made by a controller from before disks were marked.
+#: made by a controller from before disks were marked, by KubeVirt from the
+#: template of a VM, or by somebody else.
 DISK_UNMARKED = "unmarked"
+
+#: When a creation began, in the VM's record. A poll moves the first one.
+_STARTED = (
+    "provisioned_at",
+    "golden_wait_started_at",
+    "capacity_wait_started_at",
+    "headscale_wait_started_at",
+    "preparation_wait_started_at",
+)
+#: How far the clocks of the orchestrator and of Kubernetes may be apart.
+_CLOCKS_APART_S = 60
 
 # (thread, provision generation) -> monotonic time this process first saw the
 # failed marker. A marker is already failed when first seen, so every create
@@ -124,14 +132,22 @@ def legacy_failed_vm_marker_generation(thread: Mapping[str, Any]) -> str | None:
     return failed_vm_generation(_vm(thread))
 
 
-async def _refuses_the_delete(
-    conn: Any,
+def _made_since_the_start(vm: Mapping[str, Any], made_at: str | None) -> bool:
+    """Whether this creation can have made a disk that was made then."""
+    started = [vm[key] for key in _STARTED if type(vm.get(key)) in (int, float)]
+    if made_at is None or not started:
+        return False
+    made = datetime.fromisoformat(made_at).timestamp()
+    return made >= min(started) - _CLOCKS_APART_S
+
+
+def _refuses_the_delete(
     vm: Mapping[str, Any],
     *,
-    thread_id: str,
     generation: str,
     rootdisk_pvc_uid: str,
     made_by: str | None,
+    made_at: str | None,
 ) -> str | None:
     """Why this disk may not go, or None: the failed creation made it."""
     earlier = (vm.get(REPLACED_VM_KEY), vm.get("previous_rootdisk"))
@@ -147,16 +163,9 @@ async def _refuses_the_delete(
         return "rootdisk_maker_unknown"
     if made_by != DISK_UNMARKED or legacy_failed_vm_generation(vm) is None:
         return DISK_STAYS
-    # An unmarked disk is of this creation when there was none before it. Every
-    # earlier VM of a Session has a receipt, whatever its record says today.
-    earlier_vm = await conn.fetchval(
-        "SELECT EXISTS(SELECT 1 FROM managed_repository_process_zero_receipts "
-        "WHERE owner_kind='thread' AND owner_id=$1 AND scope='vm' "
-        "AND runtime_incarnation<>$2)",
-        UUID(thread_id),
-        generation,
-    )
-    return DISK_STAYS if earlier_vm else None
+    # The record names no VM before this one. The database may not know it either
+    # (it was restored, or somebody put the disk there), so its age decides.
+    return None if _made_since_the_start(vm, made_at) else DISK_STAYS
 
 
 async def _end_reservations_on_conn(conn: Any, thread_id: str) -> None:
@@ -183,10 +192,12 @@ async def admit_disk_of_absent_vm(
     rootdisk_pvc_uid: str,
     *,
     made_by: str | None,
+    made_at: str | None = None,
 ) -> CleanupPermit:
     """Permit the delete of the disk that a failed creation left behind.
 
-    ``made_by``: the creation that made the disk, as the controller says it.
+    ``made_by``, ``made_at``: the creation that made the disk and when, as the
+    controller says it.
     The Session's row is locked and read again: on a disk that this creation
     did not make there can be work, and it does not go this way
     (``DISK_STAYS``). The admission names no VM, also when a late one is there,
@@ -206,13 +217,12 @@ async def admit_disk_of_absent_vm(
             or legacy_failed_vm_marker_generation(dict(thread)) != generation
         ):
             return CleanupPermit(allowed=False, reason="vm_record_changed")
-        refused = await _refuses_the_delete(
-            conn,
+        refused = _refuses_the_delete(
             _vm(dict(thread)),
-            thread_id=thread_id,
             generation=generation,
             rootdisk_pvc_uid=rootdisk_pvc_uid,
             made_by=made_by,
+            made_at=made_at,
         )
         if refused is not None:
             return CleanupPermit(allowed=False, reason=refused)
@@ -233,15 +243,29 @@ async def admit_disk_of_absent_vm(
         )
 
 
-async def complete_clean_up_of_absent_vm(recovery_store: Any, thread_id: str) -> None:
+async def complete_clean_up_of_absent_vm(
+    recovery_store: Any, thread_id: str, generation: str
+) -> None:
     """The VM is proven gone, and its disk if it was to go: their clean-up is over.
 
-    By owner, not by disk: after a lost answer the disk has no UID any more.
+    By owner, not by disk: after a lost answer the disk has no UID any more. So
+    only while the record is still the one of this generation. Another proof was
+    faster otherwise, and what is open now is of the next creation.
     """
     from orchestrator.services.vm_thread_retained_resume import lock_owner_on_conn
 
     async with recovery_store.db.acquire() as conn, conn.transaction():
         await lock_owner_on_conn(conn, thread_id)
+        thread = await conn.fetchrow(
+            "SELECT execution_lane,runtime_retirement_token,metadata "
+            "FROM threads WHERE id=$1 FOR UPDATE",
+            UUID(thread_id),
+        )
+        if (
+            thread is None
+            or legacy_failed_vm_marker_generation(dict(thread)) != generation
+        ):
+            return
         await _end_reservations_on_conn(conn, thread_id)
         rows = await conn.fetch(
             "SELECT id FROM vm_workspace_cleanup_admissions "

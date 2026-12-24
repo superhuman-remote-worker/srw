@@ -163,10 +163,11 @@ async def ensure_session_workspace(
     # Checked BEFORE the backend arms because an UPGRADED thread still declares
     # its original backend ('virtual'/'sandbox' — the upgrade endpoints never
     # rewrite it), so the declared string cannot be allowed to hide the disk.
-    # Safe from the reconcile sweep: it selects status='active' threads only,
-    # and a suspended thread is 'suspended' — this fires from /prepare
-    # (reconnect) alone. Double-fire converges: restore sets vm.status=
-    # 'restoring' immediately, which this condition excludes.
+    # The reconcile sweep selects status='active' threads only, so a suspended
+    # one gets here from /prepare (reconnect) alone. An active one reads like
+    # this once its last creation is proven to have failed (just below), and
+    # then the sweep asks for its next VM too. Double-fire converges: restore
+    # sets vm.status='restoring' immediately, which this condition excludes.
     vm_ctx = _thread_metadata(thread).get("vm") or {}
     if pinned_authority is not None and vm_ctx.get("status") != "ready":
         from orchestrator.services.vm_thread_retained_resume import (

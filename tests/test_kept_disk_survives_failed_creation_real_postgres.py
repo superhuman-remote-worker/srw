@@ -9,6 +9,7 @@ Kubernetes is faked, and so is the controller while the first VM still runs.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from types import SimpleNamespace
 from uuid import UUID, uuid4
@@ -138,6 +139,16 @@ class Session(Hosting):
         )
         assert await self.db.get_thread(self.owner) is None
 
+    async def controller_goes_on(self):
+        """One pass of the loop of the controller, the first of a minute."""
+        self.controller._shutdown = asyncio.Event()
+
+        async def once():
+            self.controller._shutdown.set()
+
+        self.controller._workspace_preparation = lambda: SimpleNamespace(reconcile=once)
+        await self.controller._preparation_loop()
+
     def runs(self, vm, disk):
         """Its VM was made, on this disk."""
         assert (vm["status"], vm["rootdisk_pvc_uid"]) == ("created", disk)
@@ -241,6 +252,29 @@ async def test_it_can_be_deleted(db, monkeypatch, how, ended_first):
 
     assert session.disk_uid is None
     assert all(done for _s, done, _c in await session.clean_ups(session.owner))
+    await session.controller_goes_on()
+    assert not await session.controller._list_workspace_cleanup_carriers()
+
+
+@pytest.mark.asyncio
+async def test_the_note_of_a_creation_that_was_not_given_up_stays(db, monkeypatch):
+    session, _before = await _kept_by_the_reaper(db, monkeypatch)
+    session.breaks("vm")
+    await session.opens()
+
+    await session.controller_goes_on()
+    (note,) = await session.controller._list_workspace_cleanup_carriers()
+    assert note["source"] == "controller_rootdisk_adopt"
+
+    # Nor is one looked at while a creation works with it.
+    assert await session.prove(session.owner) == "proven"
+    async with session.controller._workspace_lifecycle(session.owner):
+        await asyncio.wait_for(
+            asyncio.create_task(session.controller_goes_on()), timeout=5
+        )
+    assert await session.controller._list_workspace_cleanup_carriers() == (note,)
+    await session.controller_goes_on()
+    assert not await session.controller._list_workspace_cleanup_carriers()
 
 
 @pytest.mark.asyncio
@@ -341,8 +375,6 @@ async def test_a_stop_of_the_orchestrator_in_between_changes_nothing(
 @pytest.mark.asyncio
 async def test_two_orchestrators_at_once(db, monkeypatch):
     """Both prove it, one puts the record back, and nobody touches the disk."""
-    import asyncio
-
     session, before = await _kept_by_the_reaper(db, monkeypatch)
     disk = session.disk_uid
     session.breaks("vm")
@@ -356,6 +388,31 @@ async def test_two_orchestrators_at_once(db, monkeypatch):
     assert "proven" in answers
     session.asleep(await session.record(), before)
     assert session.disk_uid == disk
+
+
+@pytest.mark.asyncio
+async def test_a_slow_proof_leaves_the_next_creation_its_disk(db, monkeypatch):
+    """The other orchestrator was faster, and the next VM is being made."""
+    session, _before = await _kept_by_the_reaper(db, monkeypatch)
+    session.breaks("vm")
+    await session.opens()
+    real = legacy.complete_clean_up_of_absent_vm
+
+    async def slow(*args):
+        monkeypatch.setattr(legacy, "complete_clean_up_of_absent_vm", real)
+        assert await session.prove(session.owner) == "proven"
+        await session.opens()
+        await real(*args)
+
+    monkeypatch.setattr(legacy, "complete_clean_up_of_absent_vm", slow)
+
+    assert await session.prove(session.owner) == "pending"
+
+    assert [
+        outcome
+        for source, outcome, _child in await session.clean_ups(session.owner)
+        if source == "controller_rootdisk_adopt"
+    ] == ["abandoned", None]
 
 
 # --- what a soft End says about the disk -------------------------------------

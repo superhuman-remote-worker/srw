@@ -313,7 +313,10 @@ class TestProveLegacyThreadVmAbsent:
         assert kwargs["expected_rootdisk_pvc_uid"] == DISK_UID
         assert kwargs["parent_cleanup"] == self.PARENT
         assert admission.admit.await_args.args[1:] == (THREAD, GENERATION, DISK_UID)
-        assert admission.admit.await_args.kwargs == {"made_by": GENERATION}
+        assert admission.admit.await_args.kwargs == {
+            "made_by": GENERATION,
+            "made_at": None,
+        }
         admission.complete.assert_awaited_once()
 
     @pytest.mark.asyncio

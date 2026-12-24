@@ -13,6 +13,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
@@ -110,6 +111,27 @@ class Namespace:
             owned_by=("VirtualMachineInstance", machine["metadata"]["uid"]),
         )
 
+    def make_vm_with_its_disk(self, owner, generation, *, found_since=None):
+        """As without persistent disks: KubeVirt makes the disk from the VM's
+        template, without our mark. One it finds, from ``found_since``, it takes
+        over."""
+        name = f"agent-vm-{owner}"
+        self.make_vm(owner, generation)
+        vm = self.objects["virtualmachines", name]
+        vm["metadata"]["creationTimestamp"] = "2026-12-24T08:00:00Z"
+        vm["spec"]["dataVolumeTemplates"] = [{"metadata": {"name": f"{name}-rootdisk"}}]
+        volume = self.objects["datavolumes", f"{name}-rootdisk"]["metadata"]
+        volume["annotations"] = {}
+        volume["creationTimestamp"] = found_since or "2026-12-24T08:00:01Z"
+        volume["ownerReferences"] = [
+            {
+                "kind": "VirtualMachine",
+                "name": name,
+                "uid": vm["metadata"]["uid"],
+                "controller": True,
+            }
+        ]
+
     def machines_stop(self):
         for key in [key for key in self.objects if key[0] == "pod"]:
             del self.objects[key]
@@ -138,6 +160,14 @@ class Namespace:
         self.deleted.append(kind)
         if kind == "virtualmachines":
             self.objects.pop(("virtualmachineinstances", name), None)
+            for found, disk in list(self.objects):
+                if found == "datavolumes" and any(
+                    owner["uid"] == uid
+                    for owner in self.objects[found, disk]["metadata"].get(
+                        "ownerReferences", ()
+                    )
+                ):
+                    self._delete(found, disk)
         elif kind == "datavolumes" and ("pvc", name) in self.objects:
             self._delete("pvc", name)
 
@@ -381,6 +411,51 @@ async def test_a_vm_that_appears_late_goes_with_its_disk(db, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("earlier", ["a_try_that_failed", "a_vm"])
+async def test_a_late_vm_of_a_second_try_goes_with_the_disk_of_its_template(
+    db, monkeypatch, earlier
+):
+    """The default installation: no disk outlives its VM, and none has a mark."""
+    monkeypatch.setattr(controller_module, "VM_PERSISTENT_ROOTDISK", False)
+    monkeypatch.setenv("VM_PERSISTENT_ROOTDISK", "false")
+    installation, thread_id, generation, _agent = await _never_made(
+        db, monkeypatch, "upgrade"
+    )
+    await _had_a_vm(db, thread_id)
+    if earlier == "a_vm":
+        before = {"status": "deleted", "vm_uid": str(uuid4()), "rootdisk": None}
+        await db.merge_thread_vm_context(thread_id, {"replaced_vm": before})
+    installation.cluster.make_vm_with_its_disk(thread_id, generation)
+
+    assert await installation.prove(thread_id) == "pending"
+    assert "virtualmachines" in installation.cluster.deleted
+    installation.cluster.machines_stop()
+    await installation.controller._reconcile_workspace_cleanup_carriers()
+    assert await installation.prove(thread_id) == "proven"
+
+    assert installation.cluster.disk(thread_id) is None
+    assert None not in [row[1] for row in await installation.clean_ups(thread_id)]
+    if earlier == "a_try_that_failed":
+        await _end(db, installation, thread_id, permanent=True)
+
+
+@pytest.mark.asyncio
+async def test_a_late_vm_that_took_an_older_disk_over_stays(db, monkeypatch):
+    """KubeVirt gives the disk to the VM, and it would go with it."""
+    installation, thread_id, generation, _agent = await _never_made(
+        db, monkeypatch, "upgrade"
+    )
+    installation.cluster.make_vm_with_its_disk(
+        thread_id, generation, found_since="2026-12-24T07:59:59Z"
+    )
+
+    assert await installation.prove(thread_id) == "pending"
+
+    assert installation.cluster.deleted == []
+    assert installation.cluster.disk(thread_id) is not None
+
+
+@pytest.mark.asyncio
 async def test_a_lost_answer_is_asked_for_again(db, monkeypatch):
     installation, thread_id, _generation, _agent = await _never_made(
         db, monkeypatch, "upgrade"
@@ -495,28 +570,37 @@ async def test_a_disk_with_work_on_it_never_goes_this_way(db, monkeypatch, work)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("mark", "earlier_vm", "outcome"),
+    ("mark", "made_after_s", "outcome"),
     [
-        ("of_an_older_controller", False, "goes"),
-        ("of_an_older_controller", True, "stays"),
-        ("of_another_creation", False, "stays"),
-        ("unreadable", False, "unclear"),
+        # Of a controller from before disks were marked.
+        ("none", 5, "goes"),
+        ("none", -50, "goes"),  # The clocks differ.
+        # Of a VM the database does not know: it was restored, or somebody put
+        # the disk there.
+        ("none", -90, "stays"),
+        ("none", None, "stays"),
+        ("of_another_creation", 5, "stays"),
+        ("unreadable", 5, "unclear"),
     ],
 )
+@pytest.mark.parametrize("polled", [False, True])
+@pytest.mark.parametrize("earlier_try", [False, True])
 async def test_whose_disk_it_is_when_the_record_names_no_vm(
-    db, monkeypatch, mark, earlier_vm, outcome
+    db, monkeypatch, mark, made_after_s, outcome, polled, earlier_try
 ):
     installation, thread_id, generation, _agent = await _never_made(
         db, monkeypatch, "upgrade"
     )
-    if earlier_vm:
-        await db.execute(
-            "INSERT INTO managed_repository_process_zero_receipts "
-            "(owner_kind,owner_id,scope,provisioner,runtime_incarnation) "
-            "VALUES ('thread',$1,'vm','vm',$2)",
-            UUID(thread_id),
-            str(uuid4()),
-        )
+    if earlier_try:
+        await _had_a_vm(db, thread_id)
+    started = datetime(2026, 12, 24, 8, tzinfo=timezone.utc)
+    await db.merge_thread_vm_context(
+        thread_id,
+        {
+            "provisioned_at": started.timestamp() + (1800 if polled else 0),
+            "golden_wait_started_at": started.timestamp() if polled else None,
+        },
+    )
     cluster = installation.cluster
     disk = cluster.disk(thread_id)["metadata"]["uid"]
     volume = cluster.objects["datavolumes", f"agent-vm-{thread_id}-rootdisk"]
@@ -525,6 +609,9 @@ async def test_whose_disk_it_is_when_the_record_names_no_vm(
         if mark == "of_another_creation"
         else {}
     )
+    if made_after_s is not None:
+        made = started + timedelta(seconds=made_after_s)
+        volume["metadata"]["creationTimestamp"] = made.strftime("%Y-%m-%dT%H:%M:%SZ")
     if mark == "unreadable":
         installation.controller._get_dv = AsyncMock(side_effect=TimeoutError)
 
@@ -541,6 +628,17 @@ async def test_whose_disk_it_is_when_the_record_names_no_vm(
     else:
         assert (answer, vm["status"]) == ("pending", "retiring_process_zero")
         assert installation.requests == ["GET"]
+
+
+async def _had_a_vm(db, thread_id):
+    """An earlier VM, or a try to make one, is proven gone."""
+    await db.execute(
+        "INSERT INTO managed_repository_process_zero_receipts "
+        "(owner_kind,owner_id,scope,provisioner,runtime_incarnation) "
+        "VALUES ('thread',$1,'vm','vm',$2)",
+        UUID(thread_id),
+        str(uuid4()),
+    )
 
 
 async def _process_zero(db, thread_id, generation):

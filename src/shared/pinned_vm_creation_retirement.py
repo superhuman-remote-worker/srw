@@ -49,6 +49,13 @@ def initial_vm_creation_retirement_source(context):
 #: this record is put back (``vm_thread_legacy_absence``).
 REPLACED_VM_KEY = "replaced_vm"
 
+#: A creation reserves the disk that it takes over or makes anew, until its VM
+#: is there. After a creation that failed nobody ends that, and it would refuse
+#: every later creation and clean-up.
+CREATION_SOURCES = frozenset(
+    {"controller_rootdisk_adopt", "controller_failed_dv_recreate"}
+)
+
 #: How a creation that is proven to have failed gives up the disk it reserved.
 #: The VM controller then drops its own note of the reservation.
 RESERVATION_ABANDONED = "abandoned"

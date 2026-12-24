@@ -152,6 +152,7 @@ class _VMTeardownProbe:
     # The creation that made the disk, or that it has no such mark. None: the
     # controller did not say.
     rootdisk_made_by: str | None = None
+    rootdisk_made_at: str | None = None
     # How the guest ended, as far as the controller saw it. Never a proof.
     guest_stop: GuestStop = "unknown"
 
@@ -1831,13 +1832,16 @@ class VMProvisioner:
             "launcher_node_removed": result.get("launcher_node_removed") is True,
         }
         made_by = result.get("rootdisk_made_by")
-        made_by = made_by if isinstance(made_by, str) else None
+        maker = {
+            "rootdisk_made_by": made_by if isinstance(made_by, str) else None,
+            "rootdisk_made_at": _kubernetes_time(result.get("rootdisk_made_at")),
+        }
         if status == "not_found":
             return _VMTeardownProbe(
                 "absent",
                 identity,
                 rootdisk_identity_known=rootdisk_known,
-                rootdisk_made_by=made_by,
+                **maker,
                 runtime_absence_known=result.get("runtime_absence_known") is True,
                 vmi_absent=result.get("vmi_absent") is True,
                 launcher_absent=result.get("launcher_absent") is True,
@@ -1852,7 +1856,7 @@ class VMProvisioner:
             "present",
             identity,
             rootdisk_identity_known=rootdisk_known,
-            rootdisk_made_by=made_by,
+            **maker,
             vmi_absent=result.get("vmi_absent") is True,
             launcher_absent=result.get("launcher_absent") is True,
             shutdown_grace_s=_whole_seconds(result.get("shutdown_grace_s")) or None,
@@ -4436,6 +4440,7 @@ class VMProvisioner:
                 generation,
                 disk,
                 made_by=before.rootdisk_made_by,
+                made_at=before.rootdisk_made_at,
             )
             stays = cleanup.reason == legacy_absence.DISK_STAYS
             if not cleanup.allowed and not stays:
@@ -4477,7 +4482,9 @@ class VMProvisioner:
             and after.identity.rootdisk_pvc_uid == (disk if stays else None)
         ):
             return None
-        await legacy_absence.complete_clean_up_of_absent_vm(store, thread_id)
+        await legacy_absence.complete_clean_up_of_absent_vm(
+            store, thread_id, generation
+        )
         return "stays" if stays else "gone"
 
     async def release_vm(

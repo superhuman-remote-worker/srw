@@ -32,6 +32,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 import hashlib
 import hmac
+import itertools
 import json
 import logging
 import os
@@ -64,7 +65,10 @@ from vm_controller.lifecycle_auth import (
     unsigned_payload,
     verify_payload,
 )
-from shared.pinned_vm_creation_retirement import RESERVATION_ABANDONED
+from shared.pinned_vm_creation_retirement import (
+    CREATION_SOURCES,
+    RESERVATION_ABANDONED,
+)
 from shared.vm_disk_size import quantity_bytes as _quantity_bytes, resolved_disk_size
 from shared.vm_disk_unusable import DISK_UNUSABLE, DISK_UNUSABLE_TEXT
 from shared.logging_format import RedactingTextLogFormatter
@@ -2575,12 +2579,16 @@ class VMController:
         return self._workspace_preparation_service
 
     async def _preparation_loop(self):
-        while not self._shutdown.is_set():
+        for pass_number in itertools.count():
+            if self._shutdown.is_set():
+                return
             try:
                 # Continue only admitted exact rootdisk deletes. Orphan discovery
-                # remains gated by VM_ROOTDISK_GC_ENABLED.
+                # remains gated by VM_ROOTDISK_GC_ENABLED. Once a minute, also the
+                # notes that no later creation drops, because its owner is deleted.
                 await self._reconcile_workspace_cleanup_carriers(
-                    sources=frozenset({"controller_rootdisk_delete"})
+                    sources=frozenset({"controller_rootdisk_delete"}),
+                    given_up=CREATION_SOURCES if pass_number % 12 == 0 else frozenset(),
                 )
             except Exception:
                 log.exception("Workspace cleanup permit reconciliation failed")
@@ -3815,7 +3823,7 @@ class VMController:
                 wait=False,
             )
             result["rootdisk_identity_known"] = rootdisk_known
-            result.update(await self._rootdisk_made_by(rootdisk, rootdisk_pvc_uid))
+            result.update(await self._rootdisk_made_by(rootdisk, rootdisk_pvc_uid, vm))
             # KubeVirt leaves this empty until the first VMI and keeps it from
             # then on (1.8.4, watch/vm/vm.go, updateStatus).
             result["ran_before"] = bool(status.get("runStrategy"))
@@ -5706,10 +5714,14 @@ class VMController:
                 return None
             raise
 
-    async def _rootdisk_made_by(self, name: str, pvc_uid: str | None) -> dict[str, str]:
+    async def _rootdisk_made_by(
+        self, name: str, pvc_uid: str | None, vm: Mapping[str, object] | None = None
+    ) -> dict[str, str]:
         """Which creation made this disk, for whoever may delete it only then.
 
         Empty when it is not known now: no DataVolume, or it cannot be read.
+        KubeVirt makes a disk from the template of ``vm`` without our mark. It is
+        of the creation of that VM, unless KubeVirt found it and took it over.
         """
         if pvc_uid is None:
             return {}
@@ -5721,9 +5733,23 @@ class VMController:
         if volume is None:
             return {}
         annotations = (volume.get("metadata") or {}).get("annotations") or {}
+        made_by = annotations.get(_PROVISION_GENERATION_ANNOTATION)
+        made_at = _created_at(volume)
+        if not made_by and vm is not None and made_at is not None:
+            vm_made_at = _created_at(vm)
+            if (
+                _object_value(_object_value(vm, "spec"), "dataVolumeTemplates")
+                and _owned_by(
+                    volume, kind="VirtualMachine", uid=_metadata_value(vm, "uid")
+                )
+                # The same clock, in the same spelling.
+                and vm_made_at is not None
+                and vm_made_at <= made_at
+            ):
+                made_by = _admitted_provision_generation(vm)
         return {
-            "rootdisk_made_by": annotations.get(_PROVISION_GENERATION_ANNOTATION)
-            or "unmarked"
+            "rootdisk_made_by": made_by or "unmarked",
+            **({"rootdisk_made_at": made_at} if made_at is not None else {}),
         }
 
     async def _exact_rootdisk_identity(
@@ -6180,11 +6206,30 @@ class VMController:
                 )
             return False
 
+    async def _drop_if_given_up(self, carrier: Mapping[str, object]) -> None:
+        """Drop the note of a reservation whose creation is proven to have failed."""
+        resumed = await self._resume_workspace_cleanup_reservation(carrier)
+        if resumed.get("completed_outcome") == RESERVATION_ABANDONED:
+            await self._delete_workspace_cleanup_carrier(carrier)
+
     async def _reconcile_workspace_cleanup_carriers(
-        self, *, sources: frozenset[str] | None = None
+        self,
+        *,
+        sources: frozenset[str] | None = None,
+        given_up: frozenset[str] = frozenset(),
     ) -> None:
-        for carrier in await self._list_workspace_cleanup_carriers(sources=sources):
+        """``given_up``: of these too, but only the note of one that was given up."""
+        for carrier in await self._list_workspace_cleanup_carriers(
+            sources=sources and sources | given_up
+        ):
             try:
+                if carrier["source"] in given_up:
+                    owner_id = str(carrier["owner_id"])
+                    # Not while a creation works with it.
+                    if not self._lifecycle_lock_for(owner_id).locked():
+                        async with self._workspace_lifecycle(owner_id):
+                            await self._drop_if_given_up(carrier)
+                    continue
                 await self._reconcile_workspace_cleanup_carrier(carrier)
             except Exception as exc:
                 log.warning(
@@ -6697,14 +6742,11 @@ class VMController:
                 if not await self._reconcile_workspace_cleanup_carrier(carrier):
                     raise RuntimeError("rootdisk deletion is still reconciling")
             elif (
-                carrier["source"]
-                in {"controller_rootdisk_adopt", "controller_failed_dv_recreate"}
+                carrier["source"] in CREATION_SOURCES
                 and carrier["provision_generation"] != provision_generation
             ):
-                # Of an earlier creation. It goes once that one was given up.
-                resumed = await self._resume_workspace_cleanup_reservation(carrier)
-                if resumed.get("completed_outcome") == RESERVATION_ABANDONED:
-                    await self._delete_workspace_cleanup_carrier(carrier)
+                # Of an earlier creation.
+                await self._drop_if_given_up(carrier)
         dv = await self._get_dv(name)
         phase = ((dv or {}).get("status") or {}).get("phase", "")
         dv_annotations = ((dv or {}).get("metadata") or {}).get("annotations") or {}
