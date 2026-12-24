@@ -92,8 +92,9 @@ export class VoiceDeleteDialogComponent {
         },
         error: (error: HttpErrorResponse) => {
           this.deleting.set(false);
-          const detail: unknown = error?.error?.detail;
-          this.error.set(typeof detail === 'string' ? detail : this.transloco.translate('voicePipelines.errors.deleteFailed'));
+          const detail = error?.error?.detail;
+          const reason: unknown = detail?.message ?? detail;
+          this.error.set(typeof reason === 'string' ? reason : this.transloco.translate('voicePipelines.errors.deleteFailed'));
           // Somebody may have chosen it in the meantime.
           this.readUses(voice).subscribe((uses) => this.uses.set(uses));
         },
