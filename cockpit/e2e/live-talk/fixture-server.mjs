@@ -109,6 +109,8 @@ function freshState(scenario = {}) {
     starts: [],
     /** Every change a page asked for: `{request, body}`. */
     saved: [],
+    /** What was asked for a talk with a voice from its form. */
+    tests: [],
     /** Every /api request this file had no answer for: `METHOD /path`. */
     unmatched: [],
   };
@@ -221,6 +223,13 @@ async function answerApi(req, res, method, pathname, query) {
     state.starts.push({automation: start[1], body: await readJson(req), key: req.headers['idempotency-key'] ?? null});
     const {refusal} = state.scenario;
     return refusal ? json(res, refusal.status, {detail: refusal.detail}) : json(res, 201, newTalk());
+  }
+  // A talk with a voice as its form has it: no job, and the gateway's own transport.
+  if (pathname === '/api/experts/voice-tests/talk' && method === 'POST') {
+    state.tests.push(await readJson(req));
+    const {refusal} = state.scenario;
+    if (refusal) return json(res, refusal.status, {detail: refusal.detail});
+    return json(res, 201, {transport: newTalk().transport, delay_s: 7, max_duration_s: 300});
   }
   // ---- the voices, and the automation that names one ----
   const body = method === 'GET' ? null : await readJson(req);

@@ -1,5 +1,4 @@
-import type {Page} from '@playwright/test';
-import {bar, call, callButton, expect, gateway, inBar, open, picture, test} from './harness';
+import {assertBar, bar, call, callButton, expect, gateway, inBar, open, picture, test} from './harness';
 
 /**
  * The bar of a running talk at the sizes and in the languages it must hold,
@@ -12,11 +11,11 @@ const LONG_NAME =
 const THEMES = {light: 'travertine', dark: 'senate'} as const;
 const WORDS = {
   'en-US': {
-    call: 'Call', end: 'End', interrupt: 'Interrupt', mute: 'Mute', cancel: 'Cancel', close: 'Close',
+    call: 'Call', again: 'Try again', end: 'End', interrupt: 'Interrupt', mute: 'Mute', cancel: 'Cancel', close: 'Close',
     transcript: 'Show transcript', assistant: 'AI assistant',
   },
   'de-DE': {
-    call: 'Anrufen', end: 'Beenden', interrupt: 'Unterbrechen', mute: 'Stummschalten', cancel: 'Abbrechen',
+    call: 'Anrufen', again: 'Noch einmal versuchen', end: 'Beenden', interrupt: 'Unterbrechen', mute: 'Stummschalten', cancel: 'Abbrechen',
     close: 'Schließen', transcript: 'Transkript zeigen', assistant: 'KI-Assistent',
   },
 };
@@ -27,50 +26,6 @@ const LINES = [
   ['user', 'Six would be perfect. The booking runs under Donaudampfschifffahrtsgesellschaftskapitän.'],
   ['assistant', 'Done: a table for two at six.'],
 ];
-
-/** Everything in the bar is on the screen, nothing lies over another, and the page keeps the rest. */
-async function assertLayout(page: Page, state: string): Promise<void> {
-  const viewport = page.viewportSize()!;
-  const found = await page.evaluate(() => {
-    const box = (element: Element) => {
-      const {left, right, top, bottom, width, height} = element.getBoundingClientRect();
-      return {name: element.textContent?.trim() || element.getAttribute('aria-label'), left, right, top, bottom, width, height};
-    };
-    const section = document.querySelector('app-live-talk-bar section')!;
-    return {
-      sideways: document.documentElement.scrollWidth - innerWidth,
-      bar: box(section.querySelector('.bar')!),
-      parts: [...section.querySelectorAll('.bar button, .bar a, .bar .name, .bar app-badge, .bar .status')].map(box),
-      buttons: [...section.querySelectorAll('.controls button')].map(box),
-      outcomeCut: [...section.querySelectorAll('.outcome, .note')].some((e) => e.scrollWidth > e.clientWidth + 1),
-      page: box(document.querySelector('.route-content')!),
-      section: box(section),
-    };
-  });
-  const at = `${state} at ${viewport.width}x${viewport.height}`;
-  expect(found.sideways, `${at}: the page scrolls sideways`).toBeLessThanOrEqual(0);
-  for (const part of found.parts) {
-    expect(part.left, `${at}: "${part.name}" is cut on the left`).toBeGreaterThanOrEqual(found.bar.left);
-    expect(part.right, `${at}: "${part.name}" is cut on the right`).toBeLessThanOrEqual(found.bar.right);
-    expect(part.bottom, `${at}: "${part.name}" leaves the bar`).toBeLessThanOrEqual(found.bar.bottom + 1);
-  }
-  for (const [i, a] of found.parts.entries()) {
-    for (const b of found.parts.slice(i + 1)) {
-      const over = Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1 && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1;
-      expect(over, `${at}: "${a.name}" lies over "${b.name}"`).toBe(false);
-    }
-  }
-  if (viewport.width <= 768) {
-    for (const button of found.buttons) {
-      expect(button.height, `${at}: "${button.name}" is too small for a finger`).toBeGreaterThanOrEqual(44);
-      expect(button.width, `${at}: "${button.name}" is too small for a finger`).toBeGreaterThanOrEqual(44);
-    }
-  }
-  expect(found.outcomeCut, `${at}: a sentence is cut`).toBe(false);
-  // The page starts under the bar and still ends at the bottom of the screen.
-  expect(found.page.top, `${at}: the bar covers the page`).toBeGreaterThanOrEqual(found.section.bottom - 1);
-  expect(Math.abs(found.page.bottom - viewport.height), `${at}: the page is pushed out`).toBeLessThanOrEqual(1);
-}
 
 for (const [look, theme] of Object.entries(THEMES)) {
   test(`a talk, ${look}`, async ({page}, {project}) => {
@@ -89,12 +44,12 @@ for (const [look, theme] of Object.entries(THEMES)) {
     await expect(inBar(page, words.cancel)).toBeVisible();
     await expect(bar(page).getByText(words.assistant, {exact: true})).toBeVisible();
     await expect(bar(page).locator('.note')).toBeVisible();
-    await assertLayout(page, 'connecting');
+    await assertBar(page, 'connecting');
     await picture(page, `${look}-2-connecting`);
 
     go();
     await expect(inBar(page, words.end)).toBeVisible();
-    await assertLayout(page, 'listening');
+    await assertBar(page, 'listening');
     await picture(page, `${look}-3-listening`);
 
     for (const [i, [speaker, text]] of LINES.entries()) {
@@ -105,7 +60,7 @@ for (const [look, theme] of Object.entries(THEMES)) {
     await gateway(page, {do: 'say', message: {type: 'error', code: 'stage_failed', message: 'x', fatal: false}});
     await expect(inBar(page, words.interrupt)).toBeEnabled();
     await expect(bar(page).locator('.problem')).toBeVisible();
-    await assertLayout(page, 'speaking');
+    await assertBar(page, 'speaking');
     await inBar(page, words.transcript).click();
     await expect(bar(page).locator('.transcript-bubble')).toHaveCount(4);
     const panel = (await bar(page).locator('.panel').boundingBox())!;
@@ -117,7 +72,7 @@ for (const [look, theme] of Object.entries(THEMES)) {
 
     await gateway(page, {do: 'finish', reason: 'voice_failed', code: 1011});
     await expect(inBar(page, words.close)).toBeVisible();
-    await assertLayout(page, 'ended');
+    await assertBar(page, 'ended');
     await picture(page, `${look}-5-ended`);
   });
 
@@ -130,7 +85,8 @@ for (const [look, theme] of Object.entries(THEMES)) {
     });
     await callButton(page, words.call).click();
     await expect(inBar(page, words.close)).toBeVisible();
-    await assertLayout(page, 'refused');
+    await expect(inBar(page, words.again)).toBeVisible();
+    await assertBar(page, 'refused');
     await picture(page, `${look}-6-refused`);
   });
 }
@@ -144,6 +100,6 @@ test('a muted talk on the page of its job', async ({page}, {project}) => {
   // The card of the call says what the transcript said; that got out of its way.
   await expect(page.locator('app-job-live-session-card')).toBeVisible();
   await expect(bar(page).locator('.panel')).toHaveCount(0);
-  await assertLayout(page, 'muted');
+  await assertBar(page, 'muted');
   await picture(page, 'light-7-muted-on-the-job');
 });

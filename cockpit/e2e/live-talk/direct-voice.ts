@@ -19,6 +19,8 @@ interface Voice {
   rate: number;
   states: string[];
 }
+/** How long the stand-in for the agent waits in a test here. */
+export const TEST_DELAY_S = 2;
 type VoicePage = Window & {voice: Voice};
 
 /** Answers an offer, in the voice's page. */
@@ -88,17 +90,19 @@ export class DirectVoice {
     const voice = new DirectVoice(page);
     // As the server does it: the same key is the same talk, with the same answer.
     const answers = new Map<string, Promise<string>>();
-    await caller.route('**/api/automations/*/live-sessions', async (route) => {
+    await caller.route(/\/api\/(automations\/[^/]+\/live-sessions|experts\/voice-tests\/talk)$/, async (route) => {
       const body = route.request().postDataJSON() as Record<string, unknown>;
       voice.starts.push(body);
-      const key = route.request().headers()['idempotency-key'];
+      const key = route.request().headers()['idempotency-key'] ?? `${voice.starts.length}`;
       if (!answers.has(key)) answers.set(key, page.evaluate(answer, {offer: String(body['offer']), hz: VOICE_HZ}));
       let sdp = await answers.get(key)!;
       if (voice.lost-- > 0) return route.abort('connectionaborted');
       if (voice.unreachable) sdp = sdp.replace(/^a=candidate.*\r\n/gm, '');
+      const transport = {type: 'webrtc', sdp: webkit ? withAddress(sdp) : sdp};
+      const test = route.request().url().includes('/voice-tests/');
       await route.fulfill({
         status: 201,
-        json: {job_id: JOB_ID, session_id: 'direct', transport: {type: 'webrtc', sdp: webkit ? withAddress(sdp) : sdp}},
+        json: test ? {transport, delay_s: TEST_DELAY_S, max_duration_s: 300} : {job_id: JOB_ID, session_id: 'direct', transport},
       });
     });
     await caller.bringToFront();

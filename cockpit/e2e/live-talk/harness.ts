@@ -46,6 +46,8 @@ export interface Talk {
 export interface FixtureState {
   starts: {automation: string; body: Record<string, unknown>; key: string | null}[];
   saved: {request: string; body: Record<string, unknown>}[];
+  /** What was asked for a talk with a voice from its form. */
+  tests: Record<string, unknown>[];
   unmatched: string[];
   talks: Talk[];
 }
@@ -81,6 +83,8 @@ export const test = base.extend<{allMocked: void}>({
 export {expect};
 
 interface Sounds {
+  /** How loud the person speaks, into a microphone that is made in the page. */
+  person?: GainNode;
   /** Every track `getUserMedia` handed out. */
   tracks: MediaStreamTrack[];
   /** What went to the loudspeaker, in the order it was played, and its rate. */
@@ -93,7 +97,7 @@ interface Sounds {
  * microphone is a sine made in the page: Firefox and WebKit have no switch
  * for a file.
  */
-function listen({hz}: {hz: number | null}): void {
+function listen({hz, silent}: {hz: number | null; silent: boolean}): void {
   const sounds: Sounds = {tracks: [], played: [], rate: 0};
   (window as unknown as {__sounds: Sounds}).__sounds = sounds;
 
@@ -114,7 +118,8 @@ function listen({hz}: {hz: number | null}): void {
       const context = new AudioContext();
       const tone = new OscillatorNode(context, {frequency: hz});
       const microphone = context.createMediaStreamDestination();
-      tone.connect(new GainNode(context, {gain: 0.5})).connect(microphone);
+      sounds.person = new GainNode(context, {gain: silent ? 0 : 0.5});
+      tone.connect(sounds.person).connect(microphone);
       tone.start();
       await context.resume();
       return microphone.stream;
@@ -128,6 +133,13 @@ function listen({hz}: {hz: number | null}): void {
     sounds.tracks.push(...stream.getTracks());
     return stream;
   };
+}
+
+/** The person speaks or is silent; only with `ownMicrophone`. */
+export function person(page: Page, speaks: boolean): Promise<void> {
+  return page.evaluate((gain) => {
+    (window as unknown as {__sounds: Sounds}).__sounds.person!.gain.value = gain;
+  }, speaks ? 0.5 : 0);
 }
 
 /** Every microphone the page opened, by whether it is still open. */
@@ -157,18 +169,64 @@ export async function played(page: Page, ms: number): Promise<{samples: number[]
 export const bar = (page: Page): Locator => page.locator('app-live-talk-bar section');
 export const inBar = (page: Page, name: string): Locator => bar(page).getByRole('button', {name, exact: true});
 
+/** Everything in the bar is on the screen, nothing lies over another, and the page keeps the rest. */
+export async function assertBar(page: Page, state: string): Promise<void> {
+  const viewport = page.viewportSize()!;
+  const found = await page.evaluate(() => {
+    const box = (element: Element) => {
+      const {left, right, top, bottom, width, height} = element.getBoundingClientRect();
+      return {name: element.textContent?.trim() || element.getAttribute('aria-label'), left, right, top, bottom, width, height};
+    };
+    const section = document.querySelector('app-live-talk-bar section')!;
+    return {
+      sideways: document.documentElement.scrollWidth - innerWidth,
+      bar: box(section.querySelector('.bar')!),
+      parts: [...section.querySelectorAll('.bar button, .bar a, .bar .name, .bar app-badge, .bar .status')].map(box),
+      buttons: [...section.querySelectorAll('.controls button')].map(box),
+      outcomeCut: [...section.querySelectorAll('.outcome, .note')].some((e) => e.scrollWidth > e.clientWidth + 1),
+      page: box(document.querySelector('.route-content')!),
+      section: box(section),
+    };
+  });
+  const at = `${state} at ${viewport.width}x${viewport.height}`;
+  expect(found.sideways, `${at}: the page scrolls sideways`).toBeLessThanOrEqual(0);
+  for (const part of found.parts) {
+    expect(part.left, `${at}: "${part.name}" is cut on the left`).toBeGreaterThanOrEqual(found.bar.left);
+    expect(part.right, `${at}: "${part.name}" is cut on the right`).toBeLessThanOrEqual(found.bar.right);
+    expect(part.bottom, `${at}: "${part.name}" leaves the bar`).toBeLessThanOrEqual(found.bar.bottom + 1);
+  }
+  for (const [i, a] of found.parts.entries()) {
+    for (const b of found.parts.slice(i + 1)) {
+      const over = Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1 && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1;
+      expect(over, `${at}: "${a.name}" lies over "${b.name}"`).toBe(false);
+    }
+  }
+  if (viewport.width <= 768) {
+    for (const button of found.buttons) {
+      expect(button.height, `${at}: "${button.name}" is too small for a finger`).toBeGreaterThanOrEqual(44);
+      expect(button.width, `${at}: "${button.name}" is too small for a finger`).toBeGreaterThanOrEqual(44);
+    }
+  }
+  expect(found.outcomeCut, `${at}: a sentence is cut`).toBe(false);
+  // The page starts under the bar and still ends at the bottom of the screen.
+  expect(found.page.top, `${at}: the bar covers the page`).toBeGreaterThanOrEqual(found.section.bottom - 1);
+  expect(Math.abs(found.page.bottom - viewport.height), `${at}: the page is pushed out`).toBeLessThanOrEqual(1);
+}
+
 export interface OpenOptions {
   scenario?: Scenario;
   theme?: 'travertine' | 'senate';
   path?: string;
+  /** The microphone is made in the page. Nobody speaks until `person` says so. */
+  ownMicrophone?: boolean;
 }
 
 /** Reset the fixture, prime the page and open it (the Automations page by default). */
 export async function open(page: Page, options: OpenOptions = {}): Promise<void> {
   await page.request.post('/__e2e/reset', {data: options.scenario ?? {}});
   await page.addInitScript((theme) => localStorage.setItem('cockpit:theme', theme), options.theme ?? 'travertine');
-  const own = page.context().browser()?.browserType().name() !== 'chromium';
-  await page.addInitScript(listen, {hz: own ? SPOKEN_HZ : null});
+  const own = options.ownMicrophone || page.context().browser()?.browserType().name() !== 'chromium';
+  await page.addInitScript(listen, {hz: own ? SPOKEN_HZ : null, silent: options.ownMicrophone === true});
   // A container without a network is offline to the browser, and the page would say so.
   await page.addInitScript(() => Object.defineProperty(Navigator.prototype, 'onLine', {get: () => true}));
   // domcontentloaded, not load: the shell holds event streams open.
