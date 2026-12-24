@@ -89,6 +89,9 @@ class LiveAdmissionDependencies:
     #: What the page that starts the talk tells the voice; browser_live_talk.md
     #: §4.1. Empty for every other way in.
     briefing: str = ""
+    #: A live automation fired. Only the server's own way in says so, never a
+    #: request: the ``automation_id`` in a job's context may come from one.
+    fired: bool = False
     #: A page waits for the answer of a live automation's start: a broken voice
     #: is refused, where a phone that rings gets a failed job.
     attended: bool = False
@@ -383,8 +386,6 @@ async def prepare_live_session(
     if named is None:
         return None
     alias, provider_session_id = named
-    # A reserved key only the server writes: a live automation fired.
-    fired = bool((command.context or {}).get("automation_id"))
     from orchestrator.schemas.execution_selection import ExecutionSelection
 
     one = ExecutionSelection(connectors={alias: command.execution.connectors[alias]})
@@ -407,8 +408,8 @@ async def prepare_live_session(
         briefing=dependencies.briefing,
         voice=command.voice,
         voice_prompt=command.voice_prompt or "",
-        fired=fired,
-        unattended=fired and not dependencies.attended,
+        fired=dependencies.fired,
+        unattended=dependencies.fired and not dependencies.attended,
     )
 
 

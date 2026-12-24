@@ -22,6 +22,7 @@ from orchestrator.application import live as live_composition
 from orchestrator.application.sessions import (
     thread_datasource_authorization_dependencies,
 )
+from orchestrator.security import access
 from orchestrator.services.live import pods, start
 from orchestrator.services.live.inbound import start_inbound
 from orchestrator.services.live.instructions import (
@@ -390,6 +391,25 @@ class TestAVoiceThatCannotSpeakHere:
         await _catalog(room.desk, SECOND, capabilities=["chat"])
         text = await room.refused(voice=str(row["id"]))
         assert row["name"] in text and "is no live voice model" in text
+
+    @pytest.mark.asyncio
+    async def test_a_request_cannot_pose_as_an_automation_that_fired(
+        self, room, monkeypatch
+    ):
+        """An automation's broken voice leaves a failed job. A request is refused,
+        whatever its body says, also one that carries the internal key: an
+        automation fires inside the server and never through this route."""
+        row = await room.stored(_voice())
+        made = (await room.automation(voice=str(row["id"]))).json()
+        await _catalog(room.desk, SECOND, enabled=False)
+        monkeypatch.setattr(access, "_INTERNAL_KEY", "inside")
+        monkeypatch.setenv("MCP_INTERNAL_KEY", "inside")
+        inside = {"X-Internal-Key": "inside", "X-MCP-User-Id": room.desk.owner}
+        for who in (None, inside):
+            text = await room.refused(
+                voice=str(row["id"]), context={"automation_id": made["id"]}, who=who
+            )
+            assert f"{SECOND!r} is switched off" in text
 
     @pytest.mark.asyncio
     async def test_its_model_is_not_open_to_the_user(self, room):

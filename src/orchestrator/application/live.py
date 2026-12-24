@@ -19,6 +19,7 @@ def live_admission_dependencies(
     *,
     session_origin: str = "api",
     briefing: str = "",
+    fired: bool = False,
     attended: bool = False,
 ) -> LiveAdmissionDependencies:
     """A live-session job's admission stage (§4.2)."""
@@ -30,6 +31,7 @@ def live_admission_dependencies(
         pods=LivePodClient(resources.postgres_db),
         session_origin=session_origin,
         briefing=briefing,
+        fired=fired,
         attended=attended,
     )
 
@@ -45,7 +47,9 @@ def live_inbound_dependencies(
         db=resources.postgres_db,
         pods=LivePodClient(resources.postgres_db),
         tasks=resources.live_tasks,
-        admit_as_owner=functools.partial(jobs_composition.create_bench_job, resources),
+        admit_as_owner=functools.partial(
+            jobs_composition.create_bench_job, resources, fired=True
+        ),
     )
 
 
