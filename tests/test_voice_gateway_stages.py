@@ -94,13 +94,17 @@ class Recorder(cascade.Fakes):
         pcm = tone(len(body["input"]) * 0.01, rate=24_000)
         if body["response_format"] == "pcm":
             return web.Response(body=pcm, content_type="audio/pcm")
-        out = BytesIO()
-        with wave.open(out, "wb") as wav:
-            wav.setnchannels(1)
-            wav.setsampwidth(2)
-            wav.setframerate(24_000)
-            wav.writeframes(pcm)
-        return web.Response(body=out.getvalue(), content_type="audio/wav")
+        return web.Response(body=as_wav(pcm, 24_000), content_type="audio/wav")
+
+
+def as_wav(pcm: bytes, rate: int) -> bytes:
+    out = BytesIO()
+    with wave.open(out, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(rate)
+        wav.writeframes(pcm)
+    return out.getvalue()
 
 
 def _headers(headers: list) -> list:
@@ -370,13 +374,27 @@ class Faults(cascade.Fakes):
             return self.faults[stage].pop(0)
         return self.always.get(stage)
 
+    async def start(self) -> str:
+        app = web.Application()
+        app.router.add_post("/v1/audio/transcriptions", self.transcriptions)
+        app.router.add_post("/v1/chat/completions", self.completions)
+        app.router.add_post("/v1/audio/speech", self.speech)
+        app.router.add_post("/v1/speech-to-text", self.elevenlabs_transcription)
+        app.router.add_post("/v1/text-to-speech/{voice}/stream", self.elevenlabs)
+        self.runner = web.AppRunner(app)
+        await self.runner.setup()
+        site = web.TCPSite(self.runner, "127.0.0.1", 0)
+        await site.start()
+        return f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}/v1"
+
     async def fail(self, stage: str, kind, request) -> web.StreamResponse:
         error = {"message": PROVIDER_TEXT, "code": "some_code"}
+        where = "detail" if "xi-api-key" in request.headers else "error"
         if isinstance(kind, int):
-            return web.json_response({"error": error}, status=kind)
+            return web.json_response({where: error}, status=kind)
         if kind == "no money":
             error["code"] = "insufficient_quota"
-            return web.json_response({"error": error}, status=429)
+            return web.json_response({where: error}, status=429)
         if kind == "no answer":
             await asyncio.wait_for(self.over.wait(), 30)
             return web.Response(status=500)
@@ -384,7 +402,7 @@ class Faults(cascade.Fakes):
             request.transport.close()
             return web.Response()
         if kind == "text":
-            return web.json_response({"error": error})
+            return web.json_response({where: error})
         kinds = {
             "stt": "application/json",
             "llm": "text/event-stream",
@@ -408,7 +426,9 @@ class Faults(cascade.Fakes):
             }
             await response.write(f"data: {json.dumps(chunk)}\n\n".encode())
         else:
-            await response.write(tone(0.4, rate=24_000, freq=REPLY))
+            asked = request.query.get("output_format", "pcm_24000")
+            rate = int(asked.removeprefix("pcm_"))
+            await response.write(tone(0.4, rate=rate, freq=REPLY))
         await asyncio.sleep(0.1)
         request.transport.close()
         return response
@@ -430,9 +450,12 @@ class Faults(cascade.Fakes):
         return await super().completions(request)
 
     async def speech(self, request):
-        text = (await request.json())["input"]
-        prepared = text in PITCH or text.startswith("Einen Moment, ich")
-        if prepared:
+        body = await request.json()
+        rate = body.get("rate", 24_000)
+        return await self.say(request, body["input"], rate, body["response_format"])
+
+    async def say(self, request, text: str, rate: int, wrapped: str = "pcm"):
+        if text in PITCH or text.startswith("Einen Moment, ich"):
             self.prepared_requests += 1
             kind = self.always.get("tts")
         else:
@@ -441,9 +464,38 @@ class Faults(cascade.Fakes):
         if kind:
             return await self.fail("tts", kind, request)
         pcm = tone(
-            len(text) * MS_PER_CHAR / 1000, rate=24_000, freq=PITCH.get(text, REPLY)
+            len(text) * MS_PER_CHAR / 1000, rate=rate, freq=PITCH.get(text, REPLY)
         )
+        if wrapped == "wav":
+            return web.Response(body=as_wav(pcm, rate), content_type="audio/wav")
         return web.Response(body=pcm, content_type="audio/pcm")
+
+    async def elevenlabs(self, request):
+        assert "Authorization" not in request.headers
+        body = await request.json()
+        self.elevenlabs_requests.append(
+            (request.path_qs, request.headers.get("xi-api-key"), body)
+        )
+        rate = int(request.query["output_format"].removeprefix("pcm_"))
+        return await self.say(request, body["text"], rate)
+
+    async def elevenlabs_transcription(self, request):
+        assert "Authorization" not in request.headers
+        self.stt_calls += 1
+        if kind := self.fault("stt"):
+            await request.read()
+            return await self.fail("stt", kind, request)
+        form = await request.post()
+        fields = [(k, v) for k, v in form.items() if k != "file"]
+        with wave.open(form["file"].file, "rb") as sound:
+            seconds = sound.getnframes() / sound.getframerate()
+        self.elevenlabs_requests.append(
+            (request.path_qs, request.headers.get("xi-api-key"), fields)
+        )
+        assert seconds >= 0.8
+        return web.json_response(
+            {"language_code": "deu", "text": self.stt_texts.pop(0), "words": []}
+        )
 
 
 class Talk(Call):
@@ -533,41 +585,86 @@ async def talk(faults, tmp_path):
 
 NAMES = {"stt": "recognition", "llm": "talking model", "tts": "speech"}
 STAGES = list(NAMES)
+#: Each stage in each of its formats.
+FORMATS = [
+    ("stt", "openai-transcriptions"),
+    ("stt", "elevenlabs"),
+    ("llm", "openai-chat"),
+    ("tts", "openai-speech"),
+    ("tts", "elevenlabs"),
+]
+
+
+async def side_by_side(tmp_path: Path, check, cases: list, overrides) -> None:
+    """One check for several cases at the same time, because a talk takes its
+    time: each with a talk and servers of its own. ``overrides(case)`` is the
+    talk's profile."""
+    PHRASES.clear()
+
+    async def one(number, case):
+        fakes = Faults()
+        fakes.base = await fakes.start()
+        folder = tmp_path / str(number)
+        folder.mkdir()
+        try:
+            async with talking(fakes, folder, **overrides(case)) as talk:
+                await check(talk, fakes, case)
+        except Exception as exc:
+            exc.add_note(f"case: {case}")
+            raise
+        finally:
+            fakes.over.set()
+            await asyncio.wait_for(fakes.runner.cleanup(), 10)
+
+    async with asyncio.TaskGroup() as group:
+        for number, case in enumerate(cases):
+            group.create_task(one(number, case))
+
+
+async def on_every_stage(tmp_path: Path, check) -> None:
+    async def of_stage(talk, faults, case):
+        await check(talk, faults, case[0])
+
+    await side_by_side(
+        tmp_path, of_stage, FORMATS, lambda case: {case[0]: {"api": case[1]}}
+    )
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stage", STAGES)
 @pytest.mark.parametrize("kind", [401, 403, 404, "no money"])
-async def test_a_failure_no_second_try_can_help_ends_the_talk(
-    talk, faults, stage, kind
-):
-    await talk.greet()
-    faults.always[stage] = kind
-    started = asyncio.get_running_loop().time()
-    await talk.ask()
-    assert await talk.closed() == "voice_failed"
-    status = 429 if kind == "no money" else kind
-    assert talk.errors() == [("voice_failed", f"{NAMES[stage]}: {status}")]
-    assert talk.events[-1]["type"] == "session.closed"
-    # The voice says once that the talk is over, whichever stage is gone.
-    assert pitches(talk.port) == [GOODBYE, GOODBYE_2]
-    assert asyncio.get_running_loop().time() - started < 6
+async def test_a_failure_no_second_try_can_help_ends_the_talk(tmp_path, kind):
+    async def check(talk, faults, stage):
+        await talk.greet()
+        faults.always[stage] = kind
+        started = asyncio.get_running_loop().time()
+        await talk.ask()
+        assert await talk.closed() == "voice_failed"
+        status = 429 if kind == "no money" else kind
+        assert talk.errors() == [("voice_failed", f"{NAMES[stage]}: {status}")]
+        assert talk.events[-1]["type"] == "session.closed"
+        # The voice says once that the talk is over, whichever stage is gone.
+        assert pitches(talk.port) == [GOODBYE, GOODBYE_2]
+        assert asyncio.get_running_loop().time() - started < 6
+
+    await on_every_stage(tmp_path, check)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stage", STAGES)
-async def test_the_same_stage_failing_twice_in_a_row_ends_the_talk(talk, faults, stage):
-    await talk.greet()
-    faults.always[stage] = 500
-    await talk.ask()
-    await talk.until(talk.errors)
-    await talk.quiet()
-    assert talk.errors() == [("stage_failed", f"{NAMES[stage]}: 500")]
-    assert pitches(talk.port) == [SORRY]
-    await talk.ask()
-    assert await talk.closed() == "voice_failed"
-    assert talk.errors()[1:] == [("voice_failed", f"{NAMES[stage]}: 500")]
-    assert pitches(talk.port) == [SORRY, GOODBYE, GOODBYE_2]
+async def test_the_same_stage_failing_twice_in_a_row_ends_the_talk(tmp_path):
+    async def check(talk, faults, stage):
+        await talk.greet()
+        faults.always[stage] = 500
+        await talk.ask()
+        await talk.until(talk.errors)
+        await talk.quiet()
+        assert talk.errors() == [("stage_failed", f"{NAMES[stage]}: 500")]
+        assert pitches(talk.port) == [SORRY]
+        await talk.ask()
+        assert await talk.closed() == "voice_failed"
+        assert talk.errors()[1:] == [("voice_failed", f"{NAMES[stage]}: 500")]
+        assert pitches(talk.port) == [SORRY, GOODBYE, GOODBYE_2]
+
+    await on_every_stage(tmp_path, check)
 
 
 @pytest.mark.asyncio
@@ -593,42 +690,42 @@ for told in TOLD.values():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stage", STAGES)
 @pytest.mark.parametrize(
     "kind", [429, 500, "no answer", "cut", "empty", "text", "gone"]
 )
-async def test_one_failed_turn_is_heard_and_the_next_one_works(
-    talk, faults, stage, kind
-):
-    await talk.greet()
-    faults.always[stage] = kind
-    started = asyncio.get_running_loop().time()
-    await talk.ask()
-    await talk.until(talk.errors)
-    # 0.8 s of question, the stage's second, the end of the turn.
-    assert asyncio.get_running_loop().time() - started < 3.5
-    del faults.always[stage]
-    await talk.quiet()
-    told = TOLD[stage].get(kind, kind)
-    assert talk.errors() == [("stage_failed", f"{NAMES[stage]}: {told}")]
-    # What came before the connection broke was said, and nothing else: a
-    # text or an error page never becomes sound.
-    begun = [REPLY] if kind == "cut" and stage != "stt" else []
-    assert pitches(talk.port) == [*begun, SORRY]
-    if stage == "tts" and begun:
-        assert 200 <= heard(talk.port)[0][1] <= 600
-    assert talk.session.state == "active"
+async def test_one_failed_turn_is_heard_and_the_next_one_works(tmp_path, kind):
+    async def check(talk, faults, stage):
+        await talk.greet()
+        faults.always[stage] = kind
+        started = asyncio.get_running_loop().time()
+        await talk.ask()
+        await talk.until(talk.errors)
+        # 0.8 s of question, the stage's second, the end of the turn.
+        assert asyncio.get_running_loop().time() - started < 3.5
+        del faults.always[stage]
+        await talk.quiet()
+        told = TOLD[stage].get(kind, kind)
+        assert talk.errors() == [("stage_failed", f"{NAMES[stage]}: {told}")]
+        # What came before the connection broke was said, and nothing else: a
+        # text or an error page never becomes sound.
+        begun = [REPLY] if kind == "cut" and stage != "stt" else []
+        assert pitches(talk.port) == [*begun, SORRY]
+        if stage == "tts" and begun:
+            assert 200 <= heard(talk.port)[0][1] <= 600
+        assert talk.session.state == "active"
 
-    faults.llm_replies = ["Ab fünfzehn Uhr können Sie einchecken."]
-    talk.port.heard.clear()
-    await talk.ask()
-    await talk.until(lambda: "einchecken" in "".join(talk.transcripts("assistant")))
-    await talk.quiet()
-    [(pitch, ms)] = heard(talk.port)
-    assert abs(pitch - REPLY) <= 10
-    expected = len("Ab fünfzehn Uhr können Sie einchecken.") * MS_PER_CHAR
-    assert abs(ms - expected) <= 200
-    assert len(talk.errors()) == 1
+        answer = "Ab fünfzehn Uhr können Sie einchecken."
+        faults.llm_replies = [answer]
+        talk.port.heard.clear()
+        await talk.ask()
+        await talk.until(lambda: "einchecken" in "".join(talk.transcripts("assistant")))
+        await talk.quiet()
+        [(pitch, ms)] = heard(talk.port)
+        assert abs(pitch - REPLY) <= 10
+        assert abs(ms - len(answer) * MS_PER_CHAR) <= 200
+        assert len(talk.errors()) == 1
+
+    await on_every_stage(tmp_path, check)
 
 
 @pytest.mark.asyncio
@@ -753,24 +850,26 @@ async def test_a_goodbye_that_is_cut_off_ends_the_talk_at_once(talk, faults, cut
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stage", STAGES)
 async def test_a_tap_while_the_failure_is_explained_leaves_the_talk_listening(
-    talk, faults, stage
+    tmp_path,
 ):
-    await talk.greet()
-    faults.always[stage] = 500
-    await talk.ask()
-    await talk.until(lambda: pitches(talk.port) == [SORRY])
-    del faults.always[stage]
-    await talk.engine.interrupt(talk.session)
-    played = talk.port.played_ms()
-    await asyncio.sleep(1.0)
-    assert talk.port.played_ms() <= played + 200
-    assert talk.engine._line_free() and talk.session._status == "listening"
-    faults.llm_replies = ["Ab fünfzehn Uhr."]
-    await talk.ask()
-    await talk.until(lambda: "Uhr" in "".join(talk.transcripts("assistant")[2:]))
-    assert talk.errors() == [("stage_failed", f"{NAMES[stage]}: 500")]
+    async def check(talk, faults, stage):
+        await talk.greet()
+        faults.always[stage] = 500
+        await talk.ask()
+        await talk.until(lambda: pitches(talk.port) == [SORRY])
+        del faults.always[stage]
+        await talk.engine.interrupt(talk.session)
+        played = talk.port.played_ms()
+        await asyncio.sleep(1.0)
+        assert talk.port.played_ms() <= played + 200
+        assert talk.engine._line_free() and talk.session._status == "listening"
+        faults.llm_replies = ["Ab fünfzehn Uhr."]
+        await talk.ask()
+        await talk.until(lambda: "Uhr" in "".join(talk.transcripts("assistant")[2:]))
+        assert talk.errors() == [("stage_failed", f"{NAMES[stage]}: 500")]
+
+    await on_every_stage(tmp_path, check)
 
 
 @pytest.mark.asyncio
@@ -946,3 +1045,112 @@ async def test_without_the_store_a_talk_still_has_its_sentences(faults, tmp_path
         assert await talk.closed() == "voice_failed"
         assert pitches(talk.port) == [GOODBYE, GOODBYE_2]
         assert not PHRASES._entries
+
+
+# -- the formats, as a server sees them and as the caller hears them ----------
+
+
+@pytest.mark.asyncio
+async def test_a_talk_with_elevenlabs_recognition_and_voice(faults, tmp_path):
+    stt = {
+        "api": "elevenlabs",
+        "model": "scribe_v3",
+        "extra_body": {"keyterms": ["Tretlager", "Seeblick"]},
+    }
+    tts = {
+        "api": "elevenlabs",
+        "model": "eleven_v4_turbo",
+        "voice": "voice/1",
+        "sample_rate": 22_050,
+        "speed": 0.9,
+        "extra_body": {"voice_settings": {"stability": 0.5}},
+    }
+    async with talking(faults, tmp_path, stt=stt, tts=tts) as talk:
+        await talk.greet()
+        assert pitches(talk.port) == []
+        del faults.elevenlabs_requests[:]
+        answer = "Das Zimmer Seeblick ist ab fünfzehn Uhr frei."
+        faults.llm_replies = [answer]
+        await talk.ask("Ist das Zimmer Seeblick frei?")
+        await talk.until(lambda: "frei" in "".join(talk.transcripts("assistant")))
+        await talk.quiet()
+        assert talk.transcripts("caller") == ["Ist das Zimmer Seeblick frei?"]
+        # Neither too fast nor too slow, at a rate that is not the gateway's.
+        [(pitch, ms)] = heard(talk.port)
+        assert abs(pitch - REPLY) <= 10
+        assert abs(ms - len(answer) * MS_PER_CHAR) <= 150
+    assert faults.elevenlabs_requests == [
+        (
+            "/v1/speech-to-text",
+            KEY,
+            [
+                ("model_id", "scribe_v3"),
+                ("language_code", "de"),
+                ("tag_audio_events", "false"),
+                ("keyterms", "Tretlager"),
+                ("keyterms", "Seeblick"),
+            ],
+        ),
+        (
+            "/v1/text-to-speech/voice%2F1/stream?output_format=pcm_22050",
+            KEY,
+            {
+                "text": answer,
+                "model_id": "eleven_v4_turbo",
+                "language_code": "de",
+                "voice_settings": {"stability": 0.5},
+            },
+        ),
+    ]
+    assert [m for m in talk.logs if "takes no speed" in m]
+
+
+@pytest.mark.asyncio
+async def test_the_voice_has_its_pitch_and_length_at_every_rate(tmp_path):
+    async def check(talk, faults, case):
+        await talk.append("instructions", cascade.GREETING)
+        await talk.until(lambda: talk.transcripts("assistant"))
+        await talk.quiet()
+        [(pitch, ms)] = heard(talk.port)
+        assert abs(pitch - REPLY) <= 10
+        whole = len("Guten Tag, hier ist das Hotel.") * MS_PER_CHAR
+        assert abs(talk.port.played_ms() - whole) <= 30
+
+    def profile(case):
+        api, kind, rate = case
+        stage = {"api": api, "response_format": kind}
+        if kind == "pcm":  # a WAV says its own rate
+            stage["sample_rate"] = rate
+        if api == "openai-speech":
+            stage["extra_body"] = {"rate": rate}  # what the fake sends
+        return {"tts": stage}
+
+    cases = [
+        ("openai-speech", "pcm", 24_000),
+        ("openai-speech", "pcm", 16_000),
+        ("openai-speech", "wav", 22_050),
+        ("openai-speech", "wav", 48_000),
+        ("elevenlabs", "pcm", 16_000),
+        ("elevenlabs", "pcm", 44_100),
+    ]
+    await side_by_side(tmp_path, check, cases, profile)
+
+
+@pytest.mark.asyncio
+async def test_a_talking_model_that_takes_other_fields(faults, tmp_path):
+    llm = {
+        "temperature": None,
+        "max_tokens": 200,
+        "max_tokens_field": "max_completion_tokens",
+        "extra_body": {"reasoning_effort": "none", "stream_options": None},
+    }
+    async with talking(faults, tmp_path, llm=llm) as talk:
+        await talk.until(lambda: faults.prewarms)
+        await talk.ask()
+        await talk.until(lambda: talk.transcripts("assistant"))
+    [prewarm], [turn] = faults.prewarms, faults.llm_requests
+    assert prewarm["max_completion_tokens"] == 1
+    assert turn["max_completion_tokens"] == 200
+    for body in (prewarm, turn):
+        assert body["reasoning_effort"] == "none"
+        assert not {"temperature", "max_tokens", "stream_options"} & body.keys()
