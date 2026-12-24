@@ -786,6 +786,47 @@ class TestRestoreWorkspace:
         assert complete.await_args.kwargs["success"] is True
 
     @pytest.mark.asyncio
+    async def test_a_pod_on_a_foreign_volume_is_never_handed_out(self, restore_record):
+        """The last look before the job goes on. The Pod's claim is neither
+        the job's own nor one a person asked for: held, and the Pod given
+        back."""
+        svc = make_service()
+        configure_job_restore(svc)
+        provisioner = svc._container_provisioner
+        claim, foreign = str(uuid4()), str(uuid4())
+        provisioner.get_settled_workspace_suspension.return_value["pvc_uid"] = claim
+        provisioner.saved_volume_state = AsyncMock(return_value="present")
+        attested = provisioner.attest_workspace_runtime.return_value
+        provisioner.attest_workspace_runtime.return_value = dataclass_replace(
+            attested, backing_id=f"k8s-pvc:test:{foreign}"
+        )
+        svc._extract_snapshot = AsyncMock(return_value=True)
+
+        assert await svc.restore_workspace("some-job-id") is False
+
+        restore_record.attempt.assert_awaited_once_with(
+            svc._db,
+            job_id="some-job-id",
+            error="workspace volume is gone",
+            max_attempts=1,
+        )
+        restore_record.success.assert_not_awaited()
+        provisioner.complete_workspace_restore_work.assert_not_awaited()
+        svc._extract_snapshot.assert_not_awaited()
+        prepared = provisioner.prepare_workspace_cleanup_intent.await_args.kwargs
+        assert prepared["target_disposition"] == "suspended"
+
+    @pytest.mark.asyncio
+    async def test_a_job_without_a_volume_needs_the_store(self):
+        svc = make_service(s3_available=False)
+        configure_job_restore(svc)
+
+        assert await svc.restore_workspace("some-job-id") is False
+
+        svc._container_provisioner.create_workspace.assert_not_awaited()
+        svc._container_provisioner.saved_volume_state.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_restore_pod_creation_fails(self):
         """If pod creation fails, status is set to failed."""
         svc = make_service()

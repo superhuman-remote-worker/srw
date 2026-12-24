@@ -57,17 +57,28 @@ from tests.test_job_workspace_wake_real_postgres import (
     ARCHIVE,
     ARCHIVE_SHA256,
     EXTRACT_FAILED,
+    GOES_ON_FROM_GIT,
     MARKER,
+    VOLUME_LANES,
+    VOLUME_MISSING,
     FakeExtract,
     _ManifestModel,
+    assert_awake,
+    assert_held_for_its_volume,
     assert_restored,
+    cancelled_and_deleted,
     context_of,
+    lose_the_claim,
+    no_dispatcher_error,  # noqa: F401
+    person_resumes,
     released_job,
     restorable,
     restore_reservations,
+    runs_again,
     step_past_the_restore_backoff,
     suspension_for,
     teardown_dependencies,
+    volume_job,
     wake,
 )
 
@@ -1679,3 +1690,141 @@ async def test_a_store_that_is_down_is_named(db, monkeypatch, tmp_path):
     assert extracted == [ARCHIVE]
     assert_restored(await context_of(db, w), w)
     assert len(await restore_reservations(db, w)) == 1
+
+
+# =============================================================================
+# A claim that goes after the wake began to use it
+# =============================================================================
+
+
+@pytest.mark.asyncio
+@VOLUME_LANES
+@pytest.mark.parametrize("then", ["goes_on_from_git", "cancelled_and_deleted"])
+async def test_a_claim_deleted_while_the_cluster_refused_the_wake_holds_the_job(
+    db,
+    monkeypatch,
+    tmp_path,
+    no_dispatcher_error,  # noqa: F811
+    lane,
+    then,
+):
+    w = await volume_job(db, monkeypatch, lane=lane)
+    extract = FakeExtract(db)
+    service = suspension_for(db, w, extract)
+    cluster = refuse_pod_creations(w)
+    await wake(db, w, service, inline=True)
+    [armed] = await restore_reservations(db, w)
+    assert armed["settled_at"] is None and str(armed["pvc_uid"]) == w.claim
+    restore = await restore_record(db, w)
+    assert (restore["last_error"], restore["held"]) == (NOT_CREATED, False)
+
+    lose_the_claim(w, "gone")
+    cluster.times = 0  # the cluster accepts again
+    assert await wake(db, w, service, inline=True) == WakeResult(
+        WakeState.HELD, VOLUME_MISSING
+    )
+    await assert_held_for_its_volume(db, w, attempts=2)
+
+    if then == "cancelled_and_deleted":
+        await cancelled_and_deleted(db, w, monkeypatch)
+        return
+    assert await person_resumes(db, tmp_path, monkeypatch, w) == GOES_ON_FROM_GIT
+    delivered = await runs_again(db, w, service, monkeypatch, lane)
+    [new_claim] = w.new_claims
+    assert new_claim != w.claim
+    assert_awake(delivered, w, source="git")
+    assert extract.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["gone", "deleting"])
+@pytest.mark.parametrize("pod", ["starting", "ready"])
+async def test_a_claim_deleted_under_the_new_pod_gives_that_pod_back(
+    db, monkeypatch, tmp_path, how, pod
+):
+    """The wake's Pod exists already when its claim goes. It can never be
+    used, and a claim being deleted waits for it: it is given back, and the
+    job is held. "Go on from Git" then starts from there."""
+    w = await volume_job(db, monkeypatch)
+    pods_keep_their_finalizer(w)
+    extract = FakeExtract(db)
+    service = suspension_for(db, w, extract)
+    if pod == "starting":
+        start_running = pods_start_slowly(w, monkeypatch)
+        await wake(db, w, service, inline=True)
+        start_running()
+    else:
+        cut = cut_creation(w, "ready")
+        waking = asyncio.create_task(wake(db, w, service, inline=True))
+        async with asyncio.timeout(20):
+            await cut.reached.wait()
+        waking.cancel()
+        await asyncio.gather(waking, return_exceptions=True)
+        cut.undo()
+    [lost] = w.restore.created
+    lose_the_claim(w, how)
+
+    real_delete = w.provisioner._core_api.delete_namespaced_pod.side_effect
+
+    def delete_and_stop(**kwargs):
+        real_delete(**kwargs)
+        stop_every_container(w.cluster.resources["pod"])
+
+    w.provisioner._core_api.delete_namespaced_pod.side_effect = delete_and_stop
+    assert await wake(db, w, service, inline=True) == WakeResult(
+        WakeState.HELD, VOLUME_MISSING
+    )
+
+    assert w.restore.deleted == [lost]
+    held = await restore_record(db, w)
+    await assert_held_for_its_volume(db, w, attempts=held["attempts"])
+    [retired] = await cleanup_intents_of(db, w, lost)
+    assert (retired["result_kind"], str(retired["pvc_uid"])) == ("settled", w.claim)
+
+    if how == "deleting":  # its last Pod is gone: the cluster lets it go
+        del w.cluster.resources["pvc"]
+    assert await person_resumes(db, tmp_path, monkeypatch, w) == GOES_ON_FROM_GIT
+    assert await wake(db, w, service, inline=True) == WakeResult(WakeState.WAKING)
+    assert_awake(await context_of(db, w), w, source="git")
+    assert len(w.new_claims) == 1 and extract.calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_claim_that_goes_as_the_creation_takes_it_is_never_made_new(
+    db, monkeypatch, tmp_path
+):
+    """The claim goes after the creation's first look at it: the creation only
+    reads it. The wake waits, and counts nothing, until no late answer to that
+    creation can arrive; then the job is held."""
+    w = await volume_job(db, monkeypatch)
+    api = w.provisioner._core_api.read_namespaced_persistent_volume_claim
+    answers, reads = api.side_effect, []
+
+    def goes_before_the_third_read(**kwargs):
+        reads.append(kwargs)
+        if len(reads) == 3:
+            lose_the_claim(w, "gone")
+        return answers(**kwargs)
+
+    api.side_effect = goes_before_the_third_read
+    service = suspension_for(db, w, FakeExtract(db))
+    await wake(db, w, service, inline=True)
+    assert "pvc" not in w.cluster.resources
+    assert (await restore_record(db, w))["attempts"] == 1
+
+    assert await wake(db, w, service, inline=True) == WakeResult(WakeState.WAKING)
+    record = await restore_record(db, w)
+    assert (record["attempts"], record["held"]) == (1, False)
+
+    # 90 s later, in the database's time.
+    await db.execute(
+        "UPDATE managed_repository_workspace_creation_reservations "
+        "SET external_effects=jsonb_set(external_effects,'{pvc,ambiguity_until}',"
+        "to_jsonb(now())) WHERE owner_kind='job' AND owner_id=$1",
+        w.job_id,
+    )
+    assert await wake(db, w, service, inline=True) == WakeResult(
+        WakeState.HELD, VOLUME_MISSING
+    )
+    await assert_held_for_its_volume(db, w, attempts=2)
+    assert w.restore.created == []

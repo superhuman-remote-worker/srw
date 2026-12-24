@@ -48,7 +48,11 @@ from orchestrator.services.job_workspace_restore_record import (
     RESTORE_POD_NOT_CREATED,
     RESTORE_POD_START_TIMED_OUT,
     RESTORE_STORE_UNAVAILABLE,
+    RESTORE_VOLUME_MISSING,
     WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY,
+    accepted_volume_loss,
+    bound_namespace,
+    claim_restored_from,
     record_restore_attempt,
     record_restore_success,
 )
@@ -399,6 +403,18 @@ def _cut_off_restore_operation_id(workspace: Any, creation: Any) -> str | None:
     return _restore_operation_id(creation)
 
 
+def _recorded_uid(record: Any, resource: str) -> str | None:
+    """The UID a cleanup or a creation recorded for ``resource``, or None."""
+    uid = record.get(resource) if isinstance(record, dict) else None
+    return str(uid) if uid is not None else None
+
+
+def _recorded_claim(record: Any) -> str | None:
+    """The volume claim of that cleanup or creation; None for a workspace
+    without a volume."""
+    return _recorded_uid(record, "pvc_uid")
+
+
 def _open_restore_runtime(creation: Any) -> str | None:
     """The Pod an open, uncancelled restore reservation has bound, or None."""
     if (
@@ -674,6 +690,13 @@ class WorkspaceSuspensionService:
             self._container_provisioner is not None
             and self._container_provisioner.is_available
         ) or (self._vm_provisioner is not None and self._vm_provisioner.is_available)
+
+    def _runs_containers(self) -> bool:
+        """Kubernetes is there: enough to wake a job on its volume."""
+        return (
+            self._container_provisioner is not None
+            and self._container_provisioner.is_available
+        )
 
     def _wakes_on_its_volume(self, thread: dict) -> bool:
         """A stateless Session whose home folder is on a volume, while
@@ -1020,7 +1043,7 @@ class WorkspaceSuspensionService:
         True when B's retirement was admitted. A failed read of the database
         raises; the retirement itself never does.
         """
-        if not self.is_enabled or not self._db:
+        if not (self.is_enabled or self._runs_containers()) or not self._db:
             return False
         job = await self._db.get_job(job_id)
         if not job:
@@ -1066,8 +1089,120 @@ class WorkspaceSuspensionService:
             owner, runtime_incarnation=runtime
         )
 
+    async def _hold_for_the_missing_volume(
+        self, job_id: str, *, context: dict[str, Any], claim: str
+    ) -> dict[str, Any]:
+        """Hold the job at once: only a person can go on without its files."""
+        record = await record_restore_attempt(
+            self._db, job_id=job_id, error=RESTORE_VOLUME_MISSING, max_attempts=1
+        )
+        previous = context.get(RESTORE_KEY)
+        told = (
+            isinstance(previous, dict)
+            and previous.get("last_error") == RESTORE_VOLUME_MISSING
+        )
+        logger.log(
+            logging.INFO if told else logging.WARNING,
+            "The wake of job %s is held: its files are on volume claim %s, and "
+            "the claim in the cluster is gone or is not the one this job used. "
+            "Resume of the job goes on from its Git repository, without them.",
+            job_id,
+            claim,
+        )
+        return record
+
+    async def _volume_lets_the_restore_go_on(
+        self,
+        owner: WorkspaceOwner,
+        *,
+        context: dict[str, Any],
+        claim: str,
+        creation: dict[str, Any] | None,
+    ) -> bool:
+        """Whether the wake of a job whose files are on ``claim`` goes on.
+
+        Asked on every call, before anything is reserved or created: a claim
+        can go while the wake waits for the cluster. The claim looked for is
+        the one the wake's creation already took, else ``claim``. A claim that
+        could not be checked waits, and counts nothing. When it is missing,
+        what the wake made with it is given back first (its open reservation
+        can never take another claim, and its Pod never becomes usable), and
+        then the job is held, unless a person accepted the loss of exactly
+        this claim: that wake goes on, with a new, empty claim.
+        """
+        workspace = context["workspace_container"]
+        asleep = workspace.get("status") == "suspended"
+        reserved = (
+            isinstance(creation, dict)
+            and creation.get("settled_at") is None
+            and creation.get("cancel_requested_at") is None
+        )
+        taken = _recorded_claim(creation) if reserved or not asleep else None
+        wanted = taken or claim
+        state = await self._container_provisioner.saved_volume_state(
+            owner, pvc_uid=wanted, namespace=bound_namespace(context, wanted)
+        )
+        if state == "present":
+            return True
+        if state != "missing":
+            logger.info(
+                "The volume claim %s of job %s could not be checked; its wake waits",
+                wanted,
+                owner.id,
+            )
+            return False
+        if await self._restore_creation_in_progress(owner.id):
+            return False
+        accepted = accepted_volume_loss(context) == wanted
+        if not asleep:
+            runtime = _captured_workspace_runtime(workspace)
+            if runtime is not None and await self._restore_pod_still_there(
+                owner, runtime
+            ):
+                await self._retire_unrestored_restore_pod(
+                    owner,
+                    runtime_incarnation=runtime,
+                    # Its claim cannot be read any more; the creation did.
+                    identity=WorkspaceTeardownIdentity(
+                        pod_uid=runtime,
+                        pvc_uid=wanted,
+                        service_uid=_recorded_uid(creation, "service_uid"),
+                        seed_configmap_uid=_recorded_uid(
+                            creation, "seed_configmap_uid"
+                        ),
+                    ),
+                )
+                if accepted:
+                    return False  # the next wake starts from its suspension
+        elif _open_restore_runtime(creation) is None and not (
+            accepted and reserved and taken is None
+        ):
+            cancelled = await self._container_provisioner.request_workspace_creation_cancellation(
+                owner,
+                target_disposition="suspended",
+                reclaim_shared_resources=False,
+                suspended_at=workspace.get("suspended_at"),
+                snapshot_restore_required=True,
+            )
+            if (
+                isinstance(cancelled, dict)
+                and cancelled.get("reconciliation_outcome") == "retryable"
+            ):
+                # A late answer to one of its writes can still arrive (90 s).
+                # Held only once nothing of the wake is open: the end of a job
+                # that is cancelled before that never finishes.
+                return False
+        if accepted:
+            return True
+        await self._hold_for_the_missing_volume(owner.id, context=context, claim=wanted)
+        return False
+
     async def _retire_unrestored_restore_pod(
-        self, owner: WorkspaceOwner, *, runtime_incarnation: str
+        self,
+        owner: WorkspaceOwner,
+        *,
+        runtime_incarnation: str,
+        identity: WorkspaceTeardownIdentity | None = None,
     ) -> bool:
         """Put restore Pod B, which failed to start, did not start by its
         restore start deadline, was lost, or whose restore was held at the
@@ -1087,6 +1222,9 @@ class WorkspaceSuspensionService:
         :meth:`_restore_pod_overdue_retirable`, and at a hold
         :meth:`_restore_pod_still_there`): the callers check.
 
+        ``identity`` names B's resources when they cannot be read any more (its
+        volume claim is gone); otherwise the cleanup reads them itself.
+
         True when the cleanup intent was admitted. Never raises. An admitted
         intent that does not finish within
         :data:`RESTORE_POD_RETIREMENT_TIMEOUT_SECONDS` (a B whose containers
@@ -1102,6 +1240,7 @@ class WorkspaceSuspensionService:
                 suspended_at=datetime.now(timezone.utc).isoformat(),
                 snapshot_restore_required=True,
                 admission_source="explicit",
+                **({"identity": identity} if identity is not None else {}),
             )
         except Exception:
             logger.exception(
@@ -1720,8 +1859,16 @@ class WorkspaceSuspensionService:
         (a creation that bound the Pod and stayed open, as after an image
         that cannot be pulled) at once; its cleanup then cancels the open
         reservation. A count below the limit keeps the Pod for the next try.
+
+        A K8s container whose files are on a volume (the suspension restored
+        names a claim) wakes on exactly that claim: nothing is asked of the
+        store, downloaded or unpacked, and the store may be off. A claim that
+        is not there holds the job at once ("workspace volume is gone",
+        :meth:`_volume_lets_the_restore_go_on`), until a person accepts its
+        loss: then the Pod gets a new, empty claim, and the agent is told its
+        workspace was rebuilt from Git.
         """
-        if not self.is_enabled or not self._db:
+        if not self._db or not (self.is_enabled or self._runs_containers()):
             return False
 
         job = await self._db.get_job(job_id)
@@ -1746,10 +1893,16 @@ class WorkspaceSuspensionService:
             )
             return False
 
+        if not ws_ctx and not self.is_enabled:
+            return False
         if not ws_ctx and vm_ctx:
             await self._db.merge_vm_context(job_id, {"status": "restoring"})
 
         restored_runtime: str | None = None
+        # The volume claim the job's files are on, and the one a person
+        # accepted to go on without. None: a workspace without a volume.
+        claim: str | None = None
+        accepted_loss: str | None = None
         expected_checksum: str | None = None
         restore_work: dict[str, Any] | None = None
         restore_claimant: str | None = None
@@ -1811,6 +1964,8 @@ class WorkspaceSuspensionService:
             )
 
             if restoring_vm:
+                if not self.is_enabled:
+                    return False
                 # VM: create a fresh VM
                 ok = await self._vm_provisioner.create_vm(job_id)
                 if not ok:
@@ -1875,6 +2030,7 @@ class WorkspaceSuspensionService:
                             operation_id=operation_id,
                         )
                     )
+                    claim = _recorded_claim(suspension)
                 else:
                     # A retry after process restart sees B, not retired A.  It
                     # continues B's restore when B's current projection names
@@ -1885,6 +2041,16 @@ class WorkspaceSuspensionService:
                         operation_kind="restore",
                     )
                     operation_id = _cut_off_restore_operation_id(ws_ctx, creation)
+                    claim = await claim_restored_from(
+                        self._db, job_id=job_id, creation=creation
+                    )
+                if claim is None:
+                    if not self.is_enabled:
+                        return False
+                elif not await self._volume_lets_the_restore_go_on(
+                    owner, context=ctx, claim=claim, creation=creation
+                ):
+                    return False
                 if operation_id is not None:
                     if await self._restore_creation_in_progress(job_id):
                         logger.info(
@@ -2034,19 +2200,21 @@ class WorkspaceSuspensionService:
                     )
                     return False
                 ssh_host = ws_ctx.get("pod_ip")
-                # The archive a release verified, when the job's released
-                # record leads to this restore (first read): its own
-                # suspension, or one of a restore's Pod that was put back to
-                # sleep before it held a restored home.
-                expected_checksum = _released_archive_checksum(
-                    ctx,
-                    restored_from=await self._released_restore_source(
-                        owner,
+                accepted_loss = accepted_volume_loss(current_ctx)
+                if claim is None:
+                    # The archive a release verified, when the job's released
+                    # record leads to this restore (first read): its own
+                    # suspension, or one of a restore's Pod that was put back
+                    # to sleep before it held a restored home.
+                    expected_checksum = _released_archive_checksum(
                         ctx,
-                        retired_runtime=retired_runtime,
-                        creation=creation,
-                    ),
-                )
+                        restored_from=await self._released_restore_source(
+                            owner,
+                            ctx,
+                            retired_runtime=retired_runtime,
+                            creation=creation,
+                        ),
+                    )
 
             if not restoring_vm:
                 restore_owner = WorkspaceOwner.job(job_id)
@@ -2155,43 +2323,57 @@ class WorkspaceSuspensionService:
                         await count(error_msg, held_pod=str(restored_runtime))
                         return False
 
-                    # Extract snapshot into the workspace. A failed extract is a
-                    # failed restore: the workspace is empty or half-populated.
-                    # B keeps its restore marker and the work stays unfinished.
-                    # At most snapshot_restore_concurrency() job restores of
-                    # this service download and extract at once.
-                    ssh_port = attestation.port
-                    store_reached = True
-                    async with self._restore_slots:
-                        try:
-                            extracted = await self._extract_snapshot(
-                                job_id,
-                                ssh_host,
-                                ssh_port=ssh_port,
-                                scoped_home=True,
-                                expected_host_key_fingerprint=(
-                                    attestation.ssh_host_key_fingerprint
-                                ),
-                                mutation_authority=mutation_authority,
-                                expected_checksum_sha256=expected_checksum,
-                                raise_store_unreachable=True,
-                            )
-                        except SnapshotStoreUnreachable as exc:
-                            logger.warning(
-                                "Snapshot store unreachable for job %s: %s",
-                                job_id,
-                                exc.__cause__ or exc,
-                            )
-                            store_reached = extracted = False
-                    if not extracted:
-                        error_msg = (
-                            "snapshot extraction failed on restore"
-                            if store_reached
-                            else RESTORE_STORE_UNAVAILABLE
+                    # A job on a volume has its files in the Pod already.
+                    mounted = volume_uid_from_backing(attestation.backing_id)
+                    if claim is not None and not (
+                        mounted is not None and claim in (mounted, accepted_loss)
+                    ):
+                        # Never handed out: neither the job's own volume nor
+                        # one a person asked for.
+                        await self._hold_for_the_missing_volume(
+                            job_id, context=ctx, claim=claim
                         )
-                        logger.error("%s (job %s)", error_msg, job_id)
-                        await count(error_msg, held_pod=str(restored_runtime))
+                        retire_runtime = str(restored_runtime)
                         return False
+
+                    if claim is None:
+                        # Extract snapshot into the workspace. A failed extract is a
+                        # failed restore: the workspace is empty or half-populated.
+                        # B keeps its restore marker and the work stays unfinished.
+                        # At most snapshot_restore_concurrency() job restores of
+                        # this service download and extract at once.
+                        ssh_port = attestation.port
+                        store_reached = True
+                        async with self._restore_slots:
+                            try:
+                                extracted = await self._extract_snapshot(
+                                    job_id,
+                                    ssh_host,
+                                    ssh_port=ssh_port,
+                                    scoped_home=True,
+                                    expected_host_key_fingerprint=(
+                                        attestation.ssh_host_key_fingerprint
+                                    ),
+                                    mutation_authority=mutation_authority,
+                                    expected_checksum_sha256=expected_checksum,
+                                    raise_store_unreachable=True,
+                                )
+                            except SnapshotStoreUnreachable as exc:
+                                logger.warning(
+                                    "Snapshot store unreachable for job %s: %s",
+                                    job_id,
+                                    exc.__cause__ or exc,
+                                )
+                                store_reached = extracted = False
+                        if not extracted:
+                            error_msg = (
+                                "snapshot extraction failed on restore"
+                                if store_reached
+                                else RESTORE_STORE_UNAVAILABLE
+                            )
+                            logger.error("%s (job %s)", error_msg, job_id)
+                            await count(error_msg, held_pod=str(restored_runtime))
+                            return False
 
                     # Re-attest the complete endpoint/key identity and re-lock
                     # the work token after the last byte, then retain the
@@ -2217,8 +2399,12 @@ class WorkspaceSuspensionService:
             ):
                 return False
             restore_work_finished = True
+            told: dict[str, str] = {}
+            if claim is not None:
+                own_volume = accepted_loss in (None, mounted)
+                told = {"source": "volume" if own_volume else "git"}
             try:
-                await record_restore_success(self._db, job_id=job_id)
+                await record_restore_success(self._db, job_id=job_id, **told)
             except Exception:
                 # B is restored and published ready; a lost bookkeeping write
                 # must not count it as a failed attempt.
@@ -2229,8 +2415,9 @@ class WorkspaceSuspensionService:
                 )
 
             logger.info(
-                "Workspace restored from S3 for job %s (ssh_host=%s)",
+                "Workspace restored for job %s (source=%s, ssh_host=%s)",
                 job_id,
+                told.get("source", "snapshot"),
                 ssh_host,
             )
             return True

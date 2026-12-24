@@ -27,6 +27,7 @@ from orchestrator.services.job_workspace_restore_record import (
     RESTORE_POD_NOT_CREATED,
     RESTORE_POD_START_TIMED_OUT,
     RESTORE_STORE_UNAVAILABLE,
+    RESTORE_VOLUME_MISSING,
     WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY,
 )
 from orchestrator.services.job_workspace_runtime import (
@@ -164,6 +165,8 @@ def _held_reason(last_error: Any) -> str:
     last_error = _text(last_error)
     if last_error == RESTORE_STORE_UNAVAILABLE:
         return "snapshot_store_unavailable"
+    if last_error == RESTORE_VOLUME_MISSING:
+        return "volume_missing"
     if last_error in _START_FAILED_ERRORS:
         return "workspace_start_failed"
     return "restore_failed"

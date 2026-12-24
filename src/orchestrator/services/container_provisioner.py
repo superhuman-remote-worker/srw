@@ -134,7 +134,12 @@ from orchestrator.services.managed_repository_process_retirement import (
 )
 from orchestrator.services.job_end_snapshot_hold import JobEndSnapshotHold
 from orchestrator.services.job_workspace_quiesce import quiesce_job_workspace
-from orchestrator.services.job_workspace_restore_record import arm_git_rebuild_notice
+from orchestrator.services.job_workspace_restore_record import (
+    accepted_volume_loss,
+    arm_git_rebuild_notice,
+    claim_restored_from,
+    drop_accepted_volume_loss,
+)
 from orchestrator.services.sandbox_workspace_settings import (
     SandboxImagePolicy,
     SandboxPodProfile,
@@ -3973,6 +3978,26 @@ class ContainerProvisioner:
                     return False
                 if retained["pvc_uid"] is not None:
                     expected_retained_pvc_uid = str(retained["pvc_uid"])
+            if _creation_reservation.get("operation_kind") == "restore":
+                # The files of a job that slept on a volume are only there: its
+                # restore takes back exactly that claim, or makes no Pod. Only
+                # a person's Resume accepts the loss of that claim.
+                saved_claim = await claim_restored_from(
+                    self._db, job_id=owner.id, creation=_creation_reservation
+                )
+                if saved_claim not in (None, accepted_volume_loss(previous_context)):
+                    if expected_retained_pvc_uid not in {None, saved_claim}:
+                        return False
+                    # Asked before the first write, so that a claim which is
+                    # gone leaves a reservation that is given back at once.
+                    if (
+                        await self.saved_volume_state(owner, pvc_uid=saved_claim)
+                        != "present"
+                    ):
+                        return False
+                    expected_retained_pvc_uid = saved_claim
+            elif accepted_volume_loss(previous_context) is not None:
+                await drop_accepted_volume_loss(self._db, job_id=owner.id)
             # Re-entry after publishing B retains its captured volume authority
             # in the exact reservation, even after A's receipt moved to history.
             captured_pvc = _creation_reservation.get("pvc_uid")
@@ -11780,20 +11805,29 @@ class ContainerProvisioner:
                         if getattr(error, "status", None) != 404:
                             raise
                     else:
-                        pvc_uid = self._require_stateless_pvc_identity(
-                            pvc,
-                            owner=owner,
-                            pvc_name=pvc_name,
-                            allow_any_storage_class=True,
-                        )
-                        if not await self._record_cancelled_creation_resource(
-                            owner,
-                            reservation,
-                            scope=scope,
-                            resource_kind="pvc",
-                            resource_uid=pvc_uid,
+                        # The creation recorded this exact claim before it
+                        # made the Pod. Somebody deletes it now, and it goes
+                        # only once the Pod is gone: nothing more to record.
+                        recorded = reservation.get("pvc_uid")
+                        if (
+                            recorded is None
+                            or str(pvc.metadata.uid) != str(recorded)
+                            or pvc.metadata.deletion_timestamp is None
                         ):
-                            return False
+                            pvc_uid = self._require_stateless_pvc_identity(
+                                pvc,
+                                owner=owner,
+                                pvc_name=pvc_name,
+                                allow_any_storage_class=True,
+                            )
+                            if not await self._record_cancelled_creation_resource(
+                                owner,
+                                reservation,
+                                scope=scope,
+                                resource_kind="pvc",
+                                resource_uid=pvc_uid,
+                            ):
+                                return False
                     try:
                         service = await self._bounded_kubernetes_call(
                             self._core_api.read_namespaced_service,

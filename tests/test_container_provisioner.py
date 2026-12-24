@@ -6655,27 +6655,47 @@ class TestCreateWorkspacePvc:
         arm.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_a_job_restore_whose_claim_is_gone_arms_no_git_notice(self, caplog):
-        # A restore extracts the job's snapshot and arms its own notice.
+    @pytest.mark.parametrize("accepted", [None, "another-claim", _TEST_RESOURCE_UID])
+    async def test_a_job_restore_makes_a_new_claim_only_for_an_accepted_loss(
+        self, caplog, accepted
+    ):
+        # A restore arms its own notice, whatever the volume setting says now.
         owner = WorkspaceOwner.job("abcdef123456-rest-uuid")
         p = self._provisioner(pvc_enabled=False)
         p._db = self._released_job_db()
         p._db.get_managed_repository_workspace_cleanup_intent_by_id = AsyncMock(
             return_value=_cleanup_intent(pvc_uid=_TEST_RESOURCE_UID)
         )
-        p._core_api = self._capture_core({}, {})
+        job = await p._db.get_job(owner.id)
+        job["context"]["workspace_restore"] = {"volume_loss_accepted": accepted}
+        p._db.get_job = AsyncMock(return_value=job)
+        pod_body, pvc_body = {}, {}
+        p._core_api = core = self._capture_core(pod_body, pvc_body)
+
+        def read_claim(**_kwargs):
+            if not pvc_body:
+                raise ApiException(status=404, reason="Not Found")
+            return _pvc_from_manifest(pvc_body)
+
+        core.read_namespaced_persistent_volume_claim = read_claim
         caplog.set_level(
             "WARNING", logger="orchestrator.services.container_provisioner"
         )
 
-        _created, arm = await self._create_watching_the_git_arm(
+        created, arm = await self._create_watching_the_git_arm(
             p, owner, operation_kind="restore", operation_id=_SAVED_SUSPENSION
         )
 
         assert p._db._creation_reservation["operation_kind"] == "restore"
+        arm.assert_not_awaited()
+        if accepted != _TEST_RESOURCE_UID:
+            assert created is False
+            assert (pod_body, pvc_body) == ({}, {})
+            assert self._new_claim_warnings(caplog) == []
+            return
         (warning,) = self._new_claim_warnings(caplog)
         assert f"job {owner.id}" in warning
-        arm.assert_not_awaited()
+        assert pvc_body["metadata"]["name"] == "pvc-workspace-abcdef123456"
 
     @pytest.mark.asyncio
     async def test_a_session_whose_claim_is_gone_arms_no_git_notice(self, caplog):

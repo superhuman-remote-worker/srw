@@ -215,6 +215,7 @@ def test_a_row_without_a_kubernetes_workspace_or_a_hold_never_resolves_a_contrac
     ("last_error", "reason_code"),
     [
         ("snapshot store unavailable", "snapshot_store_unavailable"),
+        ("workspace volume is gone", "volume_missing"),
         ("workspace pod was not created", "workspace_start_failed"),
         ("workspace pod failed to start", "workspace_start_failed"),
         ("workspace pod did not start in time", "workspace_start_failed"),

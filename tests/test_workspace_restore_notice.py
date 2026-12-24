@@ -1,6 +1,6 @@
 """The one-time notice an agent gets after its workspace was restored or kept.
 
-``shared.workspace_restore_notice`` holds the two texts and picks one from a
+``shared.workspace_restore_notice`` holds the texts and picks one from a
 job's ``context.workspace_restore``. The orchestrator side turns a pending
 notice into the two keys an agent reads and maps a delivery key the agent
 recorded back to its notice id.
@@ -21,6 +21,7 @@ from shared.workspace_restore_notice import (
     GIT_NOTICE,
     KEPT_NOTICE,
     RESTORED_NOTICE,
+    VOLUME_NOTICE,
     workspace_notice,
 )
 
@@ -42,6 +43,12 @@ def test_texts_are_verbatim():
         "shell tabs, IDE terminals and browser sessions were stopped. Start "
         "again what you still need."
     )
+    assert VOLUME_NOTICE == (
+        "Your workspace was asleep. The files in your home folder are as you "
+        "left them. Processes you started, shell tabs, browser sessions and "
+        "packages installed outside the home folder are gone. Start again "
+        "what you still need, and reinstall a package if a command is missing."
+    )
 
 
 def test_notice_selection():
@@ -59,6 +66,9 @@ def test_notice_selection():
     assert workspace_notice(
         {"notice_pending": True, "notice_id": NOTICE_ID, "source": "kept"}
     ) == (NOTICE_ID, KEPT_NOTICE)
+    assert workspace_notice(
+        {"notice_pending": True, "notice_id": NOTICE_ID, "source": "volume"}
+    ) == (NOTICE_ID, VOLUME_NOTICE)
 
 
 @pytest.mark.parametrize(

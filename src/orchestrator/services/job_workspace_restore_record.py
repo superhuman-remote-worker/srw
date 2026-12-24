@@ -12,14 +12,19 @@ container workspace and carries a one-time notice for the job's agent:
   ``last_error`` is a fixed string, never exception text; the job API tells
   some of them apart (:data:`RESTORE_STORE_UNAVAILABLE`,
   :data:`RESTORE_POD_NOT_CREATED`, :data:`RESTORE_POD_FAILED_TO_START`,
-  :data:`RESTORE_POD_START_TIMED_OUT`).
+  :data:`RESTORE_POD_START_TIMED_OUT`, :data:`RESTORE_VOLUME_MISSING`).
+- ``volume_loss_accepted``: the UID of the volume claim a person gave up when
+  they resumed a job held for :data:`RESTORE_VOLUME_MISSING`. Only that
+  claim's loss is accepted; the restore then makes a new, empty claim. The
+  next finished restore, or a new workspace, removes it.
 - ``notice_pending``, ``notice_id`` and ``source``: the agent is told once
-  that its workspace was restored from a snapshot (``source="snapshot"``),
-  that its processes were stopped while the files were kept
-  (``source="kept"``), or that it was rebuilt from the Git repository
-  (``source="git"``, :func:`arm_git_rebuild_notice`). ``restored_at`` is the
-  last successful restore; the public job carries it with its source
-  (:func:`workspace_restored_from`).
+  that its workspace was restored from a snapshot (``source="snapshot"``) or
+  came back on its own volume (``source="volume"``), that its processes were
+  stopped while the files were kept (``source="kept"``), or that it was
+  rebuilt from the Git repository (``source="git"``,
+  :func:`arm_git_rebuild_notice`, or a restore after an accepted volume loss).
+  ``restored_at`` is the last successful restore; the public job carries it
+  with its source (:func:`workspace_restored_from`).
 
 A failed restore is counted here and never marks the workspace ``failed``.
 
@@ -61,7 +66,7 @@ from uuid import UUID, uuid4
 
 from shared.git_restore_deprecation import log_git_restore
 from shared.job_steering import context_delivery_key
-from shared.workspace_disk import volume_kept_from_backing
+from shared.workspace_disk import volume_from_backing, volume_kept_from_backing
 from shared.workspace_restore_notice import (
     NOTICE_DELIVERY_KIND,
     NOTICE_ID_KEY,
@@ -85,6 +90,9 @@ WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY = "_snapshot_restore_required"
 
 #: ``last_error`` of a restore that could not reach the snapshot store.
 RESTORE_STORE_UNAVAILABLE = "snapshot store unavailable"
+#: ``last_error`` of a restore that did not find the volume claim the job's
+#: files are on. It is held at once: only a person can go on without them.
+RESTORE_VOLUME_MISSING = "workspace volume is gone"
 #: ``last_error`` of a restore whose new Pod was not created.
 RESTORE_POD_NOT_CREATED = "workspace pod was not created"
 #: ``last_error`` of a restore whose new Pod failed or went away.
@@ -273,12 +281,19 @@ async def record_kept_after_release(pool, *, job_id: str) -> None:
         await record_kept_after_release_on_conn(conn, job_id=job_id)
 
 
-async def reset_restore_hold(pool, *, job_id: str, key: str = RESTORE_KEY) -> bool:
+async def reset_restore_hold(
+    pool,
+    *,
+    job_id: str,
+    key: str = RESTORE_KEY,
+    accept_lost_volume: str | None = None,
+) -> bool:
     """Start counting failed restores again; True when the record was held.
 
     Sets ``attempts=0``, ``held=False`` and ``held_at=None`` on the record
     under ``key`` and keeps the rest. A job without that record is left as it
-    is (False).
+    is (False). ``accept_lost_volume`` is the UID of the volume claim a person
+    goes on without: it is stored as ``volume_loss_accepted``.
     """
     key = _record_key(key)
     try:
@@ -293,10 +308,77 @@ async def reset_restore_hold(pool, *, job_id: str, key: str = RESTORE_KEY) -> bo
         await _write_record(
             conn,
             job_uuid,
-            {**stored, "attempts": 0, "held": False, "held_at": None},
+            {
+                **stored,
+                "attempts": 0,
+                "held": False,
+                "held_at": None,
+                **(
+                    {"volume_loss_accepted": accept_lost_volume}
+                    if accept_lost_volume is not None
+                    else {}
+                ),
+            },
             key,
         )
         return stored.get("held") is True
+
+
+def accepted_volume_loss(context: Mapping[str, Any] | str | None) -> str | None:
+    """The UID of the volume claim a person accepted to go on without."""
+    restore = _context_mapping(context).get(RESTORE_KEY)
+    claim = (
+        restore.get("volume_loss_accepted") if isinstance(restore, Mapping) else None
+    )
+    return claim if isinstance(claim, str) and claim else None
+
+
+async def drop_accepted_volume_loss(pool, *, job_id: str) -> None:
+    """The job got a new workspace instead: the acceptance ends with the old
+    one, or a later wake on the new volume would be told as a rebuild from
+    Git."""
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE jobs SET context = "
+            "context #- '{workspace_restore,volume_loss_accepted}' WHERE id=$1",
+            _job_uuid(job_id),
+        )
+
+
+async def claim_restored_from(store, *, job_id: str, creation: Any) -> str | None:
+    """The UID of the volume claim a job's files were on when it fell asleep.
+
+    ``creation`` is the restore's reservation, whose claimant names the
+    suspension it starts from (``container-restore:<suspension id>``). None
+    when that workspace had no volume. A reservation that names no suspension
+    (it is being cancelled) answers with the claim it recorded itself.
+    """
+    if not isinstance(creation, Mapping):
+        return None
+    read = getattr(store, "get_managed_repository_workspace_cleanup_intent_by_id", None)
+    suspension = (
+        await read(
+            str(creation.get("claimed_by") or "").removeprefix("container-restore:"),
+            owner_id=job_id,
+            owner_kind="job",
+            scope="workspace_container",
+        )
+        if callable(read)
+        else None
+    )
+    saved = suspension if isinstance(suspension, Mapping) else creation
+    claim = saved.get("pvc_uid")
+    return str(claim) if claim is not None else None
+
+
+def bound_namespace(context: Mapping[str, Any] | str | None, claim: str) -> str | None:
+    """The namespace of the job's volume claim ``claim``, when its workspace is
+    bound to that claim; else None."""
+    binding = _context_mapping(context).get("_workspace_binding")
+    volume = volume_from_backing(
+        binding.get("backing_id") if isinstance(binding, Mapping) else None
+    )
+    return volume[0] if volume is not None and volume[1] == claim else None
 
 
 async def clear_restore_notice(pool, *, job_id: str, notice_id: str) -> bool:
@@ -451,8 +533,9 @@ def workspace_restored_from(
 
     ``(source, restored_at)`` of ``context.workspace_restore`` when its
     ``source`` is ``"snapshot"`` or ``"git"`` (``restored_at`` None when it
-    is not text); ``(None, None)`` for ``"kept"``, any other source, or no
-    record. ``context`` is a dict or the JSON text asyncpg can hand back.
+    is not text); ``(None, None)`` for ``"kept"`` and ``"volume"`` (the files
+    never left the volume), any other source, or no record. ``context`` is a
+    dict or the JSON text asyncpg can hand back.
     """
     restore = _context_mapping(context).get(RESTORE_KEY)
     if not isinstance(restore, Mapping):
@@ -510,10 +593,15 @@ __all__ = [
     "RESTORE_POD_NOT_CREATED",
     "RESTORE_POD_START_TIMED_OUT",
     "RESTORE_STORE_UNAVAILABLE",
+    "RESTORE_VOLUME_MISSING",
     "WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY",
+    "accepted_volume_loss",
     "arm_git_rebuild_notice",
+    "bound_namespace",
+    "claim_restored_from",
     "clear_restore_notice",
     "delivered_notice_ids",
+    "drop_accepted_volume_loss",
     "git_rebuild_expected",
     "pending_notice_fields",
     "read_restore_record",
