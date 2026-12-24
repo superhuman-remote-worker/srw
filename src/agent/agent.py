@@ -867,6 +867,7 @@ class UniversalAgent:
             resolve_citation_transport,
             served_model_from_env,
         )
+        from shared.request_fields import request_fields_from_env
         from shared.runtime.services.auxiliary import AuxiliaryLLM
 
         aux_cfg = self.config.auxiliary
@@ -896,6 +897,7 @@ class UniversalAgent:
                     model=citation_model,
                     provider=os.getenv(CITATION_PROVIDER_ENV_KEY) or None,
                     served_model=served_model_from_env("CITATION_LLM"),
+                    request_fields=request_fields_from_env("CITATION_LLM"),
                     base_url=transport.base_url,
                     api_key=transport.api_key,
                     # The endpoint's pinned certificate travels with its URL.

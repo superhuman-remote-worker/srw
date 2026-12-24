@@ -243,6 +243,32 @@
               [placeholder]="'automations.editor.expertDefault' | transloco"
               (changed)="updateEditor('model', $event)" />
           </label>
+          @if (ed.triggerType === 'live') {
+            <label class="field field--full" data-testid="automation-voice">
+              <span class="field-label">{{ 'automations.editor.voice' | transloco }}</span>
+              <app-select [value]="ed.voice" [disabled]="ed.readOnly" [invalid]="!!voiceErrors().voice"
+                (changed)="updateEditor('voice', $any($event))">
+                <option value="">
+                  @if (voiceIfNone()?.name; as name) { {{ 'automations.editor.voiceIfNone' | transloco: {name} }} }
+                  @else { {{ 'automations.editor.voiceNotChosen' | transloco }} }
+                </option>
+                @for (opt of voiceOptions(); track opt.value) { <option [value]="opt.value">{{ opt.label }}</option> }
+              </app-select>
+              @if (voiceErrors().voice; as refusal) {
+                <span class="field-error" role="alert" data-testid="automation-voice-refusal">{{ refusal }}</span>
+              } @else if (!ed.voice && voiceIfNone()?.problem) {
+                <span class="field-error" data-testid="automation-voice-note">{{ voiceIfNone()?.problem }}</span>
+              } @else if (voices() === 'failed') {
+                <span class="field-error" data-testid="automation-voice-note">{{ 'automations.editor.voicesFailed' | transloco }}</span>
+              } @else if (voices()?.length === 0) {
+                <span class="field-note" data-testid="automation-voice-note">{{ 'automations.editor.voicesNone' | transloco }}</span>
+              }
+            </label>
+            <app-voice-text-field class="field--full" [label]="'automations.editor.voiceKnows' | transloco"
+              [info]="'automations.editor.voiceKnowsInfo' | transloco" [placeholder]="'automations.editor.voiceKnowsPlaceholder' | transloco"
+              [value]="ed.voicePrompt" [rows]="5" [disabled]="ed.readOnly" [error]="voiceErrors().voice_prompt ?? ''"
+              (edited)="updateEditor('voicePrompt', $event)" />
+          }
           <div class="field field--full live-trigger">
               <span class="field-label">{{ (ed.triggerType === 'live' ? 'automations.editor.additionalConnectors' : 'automations.editor.connectors') | transloco }}</span>
               @if (ed.triggerType !== 'live') {
@@ -455,7 +481,17 @@
                     {{ 'liveTalk.call' | transloco }}
                   </app-button>
                 }
-                @if (changeable) {
+                @if (changeable && viewport.isMobile()) {
+                  <!-- A phone's row holds the switch and one action with words, in every language. -->
+                  <app-icon-button variant="ghost" [ariaLabel]="'automations.list.moreActions' | transloco"
+                    [appMenuTrigger]="rowMenu" menuPlacement="bottom-end"><app-icon size="sm">more_vert</app-icon></app-icon-button>
+                  <app-menu #rowMenu>
+                    <app-menu-item (activated)="openEditor(row)">{{ 'common.edit' | transloco }}</app-menu-item>
+                    @if (!row.officer) {
+                      <app-menu-item tone="danger" (activated)="remove(row)">{{ 'common.delete' | transloco }}</app-menu-item>
+                    }
+                  </app-menu>
+                } @else if (changeable) {
                   <app-button variant="ghost" size="sm" (clicked)="openEditor(row)">
                     <app-icon size="inherit">edit</app-icon>
                     {{ 'common.edit' | transloco }}

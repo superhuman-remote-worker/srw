@@ -2,7 +2,7 @@
   <header class="session-header">
     <div class="session-identity">
       <span class="material-symbols-outlined direction-icon" aria-hidden="true">
-        {{ session().direction === 'inbound' ? 'call_received' : 'call_made' }}
+        {{ session().place ? 'web' : session().direction === 'inbound' ? 'call_received' : 'call_made' }}
       </span>
       <div>
         <h3>{{ session().from_number || session().place || ('jobs.liveSessions.title' | transloco) }}</h3>
@@ -10,9 +10,12 @@
           {{ 'jobs.liveSessions.connector' | transloco }}:
           {{ connectorName() || session().connector_id }}
         </p>
+        @if (session().voice?.name; as voice) {
+          <p class="session-voice">{{ 'jobs.liveSessions.voice' | transloco: { name: voice } }}</p>
+        }
         <p class="session-route">
           <span class="direction-label">{{
-            'jobs.liveSessions.direction.' + session().direction | transloco
+            'jobs.liveSessions.direction.' + (session().place ? 'page' : session().direction) | transloco
           }}</span>
           @if (session().from_number || session().to_number) {
             <span>{{ session().from_number }}</span>

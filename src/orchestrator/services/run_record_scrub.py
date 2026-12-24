@@ -136,8 +136,12 @@ def _scrub(value: Any) -> Any:
 
 
 def scrub_for_record(value: Any) -> Any:
-    """A deep copy of ``value`` that may enter a run record (rules above)."""
-    return _scrub(redact_config_override(value))
+    """A deep copy of ``value`` that may enter a run record (rules above).
+
+    A catalog row's request fields stay in: a start's record says what that
+    start sent, also after the row was changed.
+    """
+    return _scrub(redact_config_override(value, keep_request_fields=True))
 
 
 def _pointer_token(key: Any) -> str:

@@ -169,7 +169,7 @@ describe('SidebarComponent rail view', () => {
 });
 
 describe('SidebarComponent primary rows', () => {
-  it.each(['/experts', '/experts/new', '/skills', '/skills/s-1/edit', '/datasources', '/contacts', '/workspaces', '/workspaces/new', '/workspaces/u-1'])(
+  it.each(['/experts', '/experts/new', '/skills', '/skills/s-1/edit', '/datasources', '/contacts', '/workspaces', '/workspaces/new', '/workspaces/u-1', '/voice-pipelines', '/voice-pipelines/u-1'])(
     'lights Customize on %s',
     (url) => {
       expect(create({url}).component.customizeActive()).toBe(true);
