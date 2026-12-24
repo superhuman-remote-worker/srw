@@ -17,6 +17,8 @@ export interface Scenario {
   name?: string;
   refusal?: {status: number; detail: Record<string, unknown>};
   closeHelloWith?: number;
+  /** The line's voice is reached directly (direct-voice.ts). */
+  offerRequired?: boolean;
   noVoices?: boolean;
   noGateway?: boolean;
   refuseSave?: {status: number; detail: unknown};

@@ -5,7 +5,7 @@ import { TranslocoService, TranslocoTestingModule } from '@jsverse/transloco';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import de from '../../../assets/i18n/de-DE.json';
 import en from '../../../assets/i18n/en.json';
-import { FakeAudio, FakeAudioOptions, FakeSocket } from '../audio/fixtures/live-audio.fixture';
+import { FakeAudio, FakeAudioOptions, FakePeer, FakeSocket } from '../audio/fixtures/live-audio.fixture';
 import { LiveTalkService } from './live-talk.service';
 
 const FRONT_DESK = { id: 'auto-1', name: 'Front desk' };
@@ -206,6 +206,66 @@ describe('LiveTalkService', () => {
     }
   });
 
+  describe('a line whose voice is reached directly', () => {
+    const GPT_LIVE = { ...FRONT_DESK, live_start: { available: true, offer_required: true } };
+    const ANSWERED = { ...STARTED, transport: { type: 'webrtc', sdp: 'v=0 answer of the voice' } };
+
+    it('gets the offer of this page with the start, and the talk is one like any other', async () => {
+      void talks.call(GPT_LIVE);
+      await settle();
+      const [peer] = FakePeer.all;
+      peer.gathered();
+      await settle();
+      const start = startRequest();
+      expect(start.request.body).toEqual({ place: 'Cockpit', offer: FakePeer.OFFER });
+      start.flush(ANSWERED);
+      await settle();
+      peer.open();
+      await settle();
+      expect(talks.talk()).toMatchObject({ phase: 'talking', jobId: 'job-1' });
+
+      peer.say({ type: 'session.input_transcript.delta', delta: 'Is the' });
+      peer.say({ type: 'session.input_transcript.delta', delta: ' pool open?' });
+      peer.say({ type: 'session.output_transcript.delta', delta: ' Yes.' });
+      expect(talks.lines().map((line) => line.text)).toEqual(['Is the pool open?', 'Yes.']);
+      window.dispatchEvent(new Event('pagehide'));
+      expect(peer.sent).toEqual([{ type: 'session.close' }]);
+      expect(talks.talk()).toMatchObject({ phase: 'ended', outcome: 'The talk has ended.' });
+    });
+
+    it('is found out by the refusal when this page does not know it yet', async () => {
+      void talks.call(FRONT_DESK);
+      await settle();
+      const first = startRequest();
+      expect(first.request.body).toEqual({ place: 'Cockpit' });
+      expect(FakePeer.all).toEqual([]);
+      first.flush({ detail: { code: 'offer_required', message: 'server' } }, { status: 409, statusText: 'no' });
+      await settle();
+      FakePeer.all[0].gathered();
+      await settle();
+      const second = startRequest();
+      expect(second.request.body).toEqual({ place: 'Cockpit', offer: FakePeer.OFFER });
+      expect(second.request.headers.get('Idempotency-Key')).toBe(first.request.headers.get('Idempotency-Key'));
+      second.flush({ detail: { code: 'offer_required', message: 'server' } }, { status: 409, statusText: 'no' });
+      await settle();
+      // Asked once more and not for ever.
+      expect(talks.talk()?.phase).toBe('failed');
+    });
+
+    it('says so when the voice is not reached', async () => {
+      void talks.call(GPT_LIVE);
+      await settle();
+      const [peer] = FakePeer.all;
+      peer.gathered();
+      await settle();
+      startRequest().flush(ANSWERED);
+      await settle();
+      peer.state('failed');
+      await settle();
+      expect(talks.talk()).toMatchObject({ phase: 'failed', jobId: 'job-1', outcome: 'The voice could not be reached.' });
+    });
+  });
+
   describe('a talk that does not come about', () => {
     async function refused(status: number, body: unknown): Promise<void> {
       void talks.call(FRONT_DESK);
@@ -224,7 +284,7 @@ describe('LiveTalkService', () => {
       [409, 'fire_limit', 'This automation has reached its daily limit.'],
       [409, 'automation_paused', 'This automation is paused.'],
       [409, 'audio_socket_off', 'Talks from the browser are off in this installation.'],
-      [409, 'offer_required', "This line's voice cannot be called from the browser yet."],
+      [501, 'webrtc_unavailable', "This line's voice cannot be called from the browser. An administrator may"],
       [403, 'model.not_allowed', "The line's voice model is not available"],
       [503, 'line_not_ready', 'The voice line is not ready yet.'],
       [502, 'gateway_failed', 'The voice gateway failed.'],

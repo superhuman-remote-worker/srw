@@ -285,8 +285,9 @@ class LiveSessionStart(BaseModel):
         None,
         max_length=65_536,
         description=(
-            "The page's WebRTC offer (SDP), for a line whose voice is GPT-Live "
-            "(live_start.offer_required). Other lines do not read it."
+            "The page's WebRTC offer (SDP) with its microphone in it, for a line "
+            "whose voice is GPT-Live (live_start.offer_required). It is passed on "
+            "to the voice's provider and kept nowhere. Other lines do not read it."
         ),
     )
 
@@ -1350,13 +1351,18 @@ async def start_live_session(
     for a few seconds, so open the microphone first. The start counts toward
     the automation's daily limit.
 
+    A line whose voice is GPT-Live has no gateway: the page sends the ``offer``
+    of its WebRTC connection and gets ``{"type": "webrtc", "sdp"}``, the
+    provider's answer to it. The sound goes straight to the provider.
+
     Send an ``Idempotency-Key`` to make a repeated request safe: the same key
     answers with the same job, and with the same ticket as long as no page has
-    connected.
+    connected (with the same ``sdp`` for half a minute, for the same ``offer``).
 
     Nothing is created when the answer is 409 (paused, limit reached, all lines
-    in use, a GPT-Live line that needs an ``offer``) or 503 (the line or its
-    voice gateway is not there). 502 with ``handoff_failed`` names the job that
+    in use, a GPT-Live line that needs an ``offer``), 501 (a GPT-Live line that
+    cannot be talked to from a page) or 503 (the line or its voice gateway is
+    not there). 502 with ``handoff_failed`` names the job that
     was created and whose talk could not start. Needs the rights of Run now
     and, with a personal access token, the scope ``live:start``.
     """

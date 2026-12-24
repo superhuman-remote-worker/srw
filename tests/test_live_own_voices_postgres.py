@@ -13,6 +13,7 @@ import asyncio
 import json
 import logging
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import aiohttp
@@ -23,6 +24,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from orchestrator.application import live as live_composition
+from orchestrator.services.live import direct
 from orchestrator.services.live import gateway as gateway_client
 from orchestrator.services.live.inbound import start_inbound
 from orchestrator.services.manifest_execution_snapshot import (
@@ -30,6 +32,7 @@ from orchestrator.services.manifest_execution_snapshot import (
     srw_snapshot_config,
 )
 from shared.runtime.live.webhook import IncomingCall
+from tests.test_live_direct_postgres import OFFER
 from tests.test_live_start_postgres import (  # noqa: F401 (fixtures)
     KEY,
     VOICE,
@@ -443,6 +446,39 @@ class TestATalkWithItsOwnModels:
         order = [r.path.rpartition("/")[2] for r in house.gateway.asked]
         assert order[-3:] == ["models", "pipeline", "accept"]
         assert house.models.asked("/v1/text-to-speech/alma-7/stream")
+
+    @pytest.mark.asyncio
+    async def test_a_pages_offer_takes_it_past_no_gateway(self, house, monkeypatch):
+        """A page may send its WebRTC offer with every start. Three own models
+        speak in the gateway: never by the way to the engine itself, and not at
+        all on a line at OpenAI."""
+        away = AsyncMock(side_effect=AssertionError("a talk at the engine"))
+        monkeypatch.setattr(direct.DirectTalk, "create", away)
+        page = await house.automation(_inline(engine()))
+        started = await house.desk.start(page, offer=OFFER)
+        assert started.status_code == 201, started.text
+        assert started.json()["transport"]["type"] == "websocket"
+        assert len(house.pushes()) == 1
+        await house.db.create_model(
+            provider_kind="system",
+            provider_ref="openai",
+            model_id=GPT,
+            display_label=GPT,
+            capabilities=["live_voice"],
+            family="default",
+            params_json=None,
+            enabled=True,
+        )
+        try:
+            line = await house.desk.line(GPT)
+            page = await house.automation(_inline(engine()), line)
+            refused = await house.desk.start(page, offer=OFFER)
+        finally:
+            row = await house.db.find_model_by_model_id(GPT)
+            await house.db.delete_model(str(row["id"]))
+        assert refused.status_code == 409, refused.text
+        assert "This line runs at OpenAI" in refused.json()["detail"]["message"]
+        assert len(house.pushes()) == 1 and away.await_count == 0
 
     @pytest.mark.asyncio
     async def test_two_copies_of_the_orchestrator_start_one_talk(self, house):

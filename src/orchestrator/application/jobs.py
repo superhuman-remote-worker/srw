@@ -99,6 +99,7 @@ from orchestrator.services.job_admission_workspace import (
     JobAdmissionWorkspaceDependencies,
 )
 from orchestrator.services.job_mutation_controls import JobCancelResponse
+from orchestrator.services.live.direct import DirectTalk
 
 logger = logging.getLogger(__name__)
 
@@ -740,13 +741,15 @@ async def create_bench_job(
     briefing: str = "",
     fired: bool = False,
     attended: bool = False,
+    direct: DirectTalk | None = None,
 ) -> dict[str, Any]:
     """Compose trusted in-process admission with deferred creator revalidation.
 
     ``briefing`` is what the page that starts a live job's talk tells its voice
     (``services/live/start.py``), ``fired`` says that a live automation starts
-    the job and ``attended`` that such a page waits for the answer. None is part
-    of the job request, so no other caller can name them.
+    the job, ``attended`` that such a page waits for the answer, and ``direct`` is
+    its own connection with the engine. None of them is part of the job request,
+    so no other caller can name them.
     """
     from functools import partial
 
@@ -786,6 +789,7 @@ async def create_bench_job(
                 briefing=briefing,
                 fired=fired,
                 attended=attended,
+                direct=direct,
             ),
         ),
     )

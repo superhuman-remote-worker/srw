@@ -34,8 +34,10 @@ from pipecat.transports.base_transport import TransportParams
 from voice_gateway.interfaces import SAMPLE_RATE, AudioPort
 
 BYTES_PER_MS = SAMPLE_RATE * 2 // 1000
+FRAME_MS = 20
+LEAD_IN_MS = 400
 #: Speaking rate used when a sentence's length is not known yet.
-_MS_PER_CHAR = 65.0
+MS_PER_CHAR = 65.0
 #: How long a sentence counts as on its way to the line before its audio
 #: starts (a TTS that never answers must not keep the line busy forever).
 _ANNOUNCED_SECS = 15.0
@@ -53,11 +55,22 @@ def transport_params() -> TransportParams:
 
 
 class CallInput(BaseInputTransport):
-    """Caller audio from the port, 16 kHz PCM16 in 20 ms frames."""
+    """Caller audio from the port, 16 kHz PCM16 in 20 ms frames. The detector
+    measures no loudness before it had ``LEAD_IN_MS`` of sound; with
+    ``lead_in`` it gets them as silence, so that it hears a caller who speaks
+    just as another voice takes over."""
 
-    def __init__(self, port: AudioPort, params: TransportParams, **kwargs):
+    def __init__(
+        self,
+        port: AudioPort,
+        params: TransportParams,
+        *,
+        lead_in: bool = False,
+        **kwargs,
+    ):
         super().__init__(params, **kwargs)
         self._port = port
+        self._lead_in = LEAD_IN_MS // FRAME_MS if lead_in else 0
         self._reader: asyncio.Task | None = None
 
     async def start(self, frame: StartFrame):
@@ -67,10 +80,15 @@ class CallInput(BaseInputTransport):
             self._reader = self.create_task(self._read(), "call-input")
 
     async def _read(self):
+        for _ in range(self._lead_in):
+            await self._push(bytes(FRAME_MS * BYTES_PER_MS))
         async for pcm in self._port.frames():
-            await self.push_audio_frame(
-                InputAudioRawFrame(audio=pcm, sample_rate=SAMPLE_RATE, num_channels=1)
-            )
+            await self._push(pcm)
+
+    async def _push(self, pcm: bytes) -> None:
+        await self.push_audio_frame(
+            InputAudioRawFrame(audio=pcm, sample_rate=SAMPLE_RATE, num_channels=1)
+        )
 
     async def _stop_reader(self):
         if self._reader is not None:
@@ -125,6 +143,8 @@ class CallOutput(BaseOutputTransport):
 
     async def start(self, frame: StartFrame):
         await super().start(frame)
+        # What the port played before this voice began (another one's words).
+        self._queued_ms = float(self._port.played_ms())
         await self.set_transport_ready(frame)
 
     def pending_ms(self) -> float:
@@ -177,20 +197,21 @@ class CallOutput(BaseOutputTransport):
         if isinstance(frame, InterruptionFrame):
             # Before the frame travels on: the assistant aggregator reads the
             # heard tail when it handles the same interruption.
-            self._heard_tail = self._cut()
+            self._heard_tail = self.cut()
         await super().process_frame(frame, direction)
         if isinstance(frame, InterruptionFrame):
             await self._port.flush()
             self._queued_ms = float(self._port.played_ms())
 
-    def _cut(self) -> str | None:
+    def cut(self) -> str | None:
+        """Drop what waits to be said; what was heard of the open sentence."""
         sentence, self._open = self._open, None
         self._announced.clear()
         if sentence is None or not self.audible():
             return None
         heard = self._port.played_ms() - sentence.start_ms
         total = (
-            self._sentence_ms(sentence.context_id) or len(sentence.text) * _MS_PER_CHAR
+            self._sentence_ms(sentence.context_id) or len(sentence.text) * MS_PER_CHAR
         )
         return heard_prefix(sentence.text, heard / total if total > 0 else 0.0)
 

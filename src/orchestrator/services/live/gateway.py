@@ -20,7 +20,8 @@ the same session to the job, its driver and the gateway.
 
 A gateway without pages answers 404 whatever the request holds, and a field it
 does not know changes nothing at one that has them. OpenAI's own endpoint never
-gets this request: a GPT-Live line is refused before (``services/live/start.py``).
+gets this request: a page's talk on a GPT-Live line has another
+(``services/live/direct.py``).
 
 ``"pipeline": true`` instead of ``model`` when the talk brings a voice of its own
 (docs/voice-gateway.md, "A voice of its own for a talk"). ``GET {api_base}/models``
@@ -34,7 +35,7 @@ nowhere else, no log, no row.
 
 ``POST {api_base}/live/sessions/{id}/hangup`` ends a talk whose job is deleted
 (``services/live/retire.py``). OpenAI has the same path, so it ends a phone call
-on a GPT-Live line as well.
+or a page's talk on a GPT-Live line as well.
 """
 
 from __future__ import annotations

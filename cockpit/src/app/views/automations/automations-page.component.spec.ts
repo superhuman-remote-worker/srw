@@ -1028,9 +1028,16 @@ describe('live automation rendering', () => {
       expect(liveTalks.call).toHaveBeenCalledExactlyOnceWith(line);
     });
 
+    it('calls a line whose voice is GPT-Live the same way', () => {
+      const direct = {...line, live_start: {available: true, offer_required: true}};
+      const {button, liveTalks} = row(direct);
+      button!.dispatchEvent(new CustomEvent('clicked'));
+      expect(liveTalks.call).toHaveBeenCalledExactlyOnceWith(direct);
+    });
+
     it.each([
       ['a line that takes no pages', {...line, live_start: {available: false, offer_required: false}}],
-      ['a line whose voice needs an offer', {...line, live_start: {available: false, offer_required: true}}],
+      ['a line whose voice cannot keep a page out', {...line, live_start: {available: false, offer_required: true}}],
       ['a server that does not say', {...line, live_start: undefined}],
       ['a scheduled automation', {...line, trigger_type: 'cron', cron_expr: '0 9 * * *'}],
     ])('has no Call on %s', (_, automation) => {

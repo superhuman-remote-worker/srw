@@ -1,15 +1,24 @@
 /**
  * The page's part of a live talk: opens the microphone, carries sound to and
- * from the voice gateway's audio socket, and passes on what the gateway says.
+ * from the voice, and passes on what is said about the talk.
  *
  * One file without dependencies. The Cockpit uses it, and a page elsewhere (a
  * wall display, a kiosk, a page inside a meeting bot) can copy it: it knows
- * neither Angular nor SRW's API. The contract it speaks is version 1 of the
- * audio socket, documented in docs/voice-gateway.md; the design is
- * knowledge-base/knowledge/features/browser_live_talk.md §4.2 and §4.3.
+ * neither Angular nor SRW's API.
+ *
+ * Sound travels in one of two ways, and the start's answer says which. Through
+ * the voice gateway it is version 1 of the audio socket, documented in
+ * docs/voice-gateway.md. A GPT-Live voice is reached directly over WebRTC; the
+ * start then needs this page's offer, and the page works out by itself what the
+ * gateway says otherwise: the state, and a voice that is to be quiet. The design
+ * is knowledge-base/knowledge/features/browser_live_talk.md §4.2, §4.3, §4.15.
  *
  *     const talk = new LiveTalkClient({
- *       start: () => fetch('/start-a-talk', {method: 'POST'}).then((r) => r.json()),
+ *       start: async (offer) => {
+ *         // `offer: await offer()` only for a line that wants one.
+ *         const answer = await fetch('/start-a-talk', {method: 'POST'});
+ *         return answer.json();
+ *       },
  *       onState: (state) => ...,        // listening, thinking, speaking
  *       onTranscript: (line) => ...,
  *       onEnd: (end) => ...,
@@ -38,13 +47,20 @@ const STALLED_MS = 5_000;
 const RUNNING_MS = 3_000;
 const READY_MS = 10_000;
 
+/** The direct way: how long the offer waits for the network's addresses. */
+const GATHER_MS = 1_500;
+/** The direct way: how long an end has to get across before the connection goes. */
+const LEAVE_MS = 15_000;
+/** The direct way: a voice as loud as this is heard, and quiet for this long it pauses. */
+const HEARD = 0.005;
+const PAUSE_MS = 600;
+
 /** What the start answers: how the sound travels. */
-export interface LiveTalkTransport {
-  type: string;
-  url: string;
-  version: number;
-  ticket: string;
-}
+export type LiveTalkTransport =
+  /** To the voice gateway's audio socket. */
+  | { type: 'websocket'; url: string; version: number; ticket: string }
+  /** Straight to the voice; `sdp` answers this page's offer. */
+  | { type: 'webrtc'; sdp: string };
 
 export type LiveTalkState = 'listening' | 'thinking' | 'speaking';
 
@@ -65,7 +81,8 @@ export interface LiveTalkEnd {
   /**
    * `ended_here` when this page ended it; else what the gateway's `closed` said
    * (`remote_hangup`, `expired`, ...), or `connection_lost`, `gateway_failed`
-   * and the like when the socket closed without a word.
+   * and the like when the socket closed without a word. A voice reached directly
+   * tells a page no reason: `unknown`.
    */
   reason: string;
   /** The last thing that failed in the talk, if anything did. */
@@ -73,7 +90,7 @@ export interface LiveTalkEnd {
 }
 
 export type LiveTalkErrorCode =
-  /** No AudioWorklet, WebSocket or microphone access: an old browser, or a page without HTTPS. */
+  /** No AudioWorklet, WebSocket, WebRTC or microphone access: an old browser, or a page without HTTPS. */
   | 'unsupported'
   | 'microphone_refused'
   | 'microphone_missing'
@@ -107,8 +124,10 @@ export interface LiveTalkOptions {
   /**
    * Starts the talk at the server and answers how to connect. Called only once
    * microphone and sound output work, so a page that cannot talk starts none.
+   * `offer` makes this page's WebRTC offer, for a line whose start wants one. It
+   * holds the network addresses of this device: send it, and keep it nowhere.
    */
-  start: () => Promise<{ transport: LiveTalkTransport }>;
+  start: (offer: () => Promise<string>) => Promise<{ transport: LiveTalkTransport }>;
   /** What the voice hears; absent = the microphone, opened and released here. */
   input?: MediaStream;
   /** For the microphone opened here. */
@@ -125,7 +144,7 @@ export interface LiveTalkOptions {
    * before the greeting does.
    */
   tone?: boolean;
-  /** Sound gathered before playing, against gaps on the way here. */
+  /** Sound gathered before playing, against gaps on the way here. WebRTC does that by itself. */
   bufferMs?: number;
   /** A name for the gateway's log. */
   client?: string;
@@ -153,10 +172,12 @@ export interface LiveTalkOptions {
  * converted here. A hidden page's timers stop, this does not: it is what drives
  * the sending.
  *
- * In:  ArrayBuffer (the voice's PCM16), 'flush', 'stop', {mute}.
+ * In:  ArrayBuffer (the voice's PCM16), 'flush', 'stop', {mute}; {direct} when
+ *      the voice comes in as sound, at the second input, and then {hush}.
  * Out: ArrayBuffer (20 ms of the microphone), {played, input, voice} every
  *      50 ms and when the voice's sound runs out, {flushed}. `played` and
  *      `flushed` count samples of the voice's sound that went to the output.
+ *      Directly: {input, voice, heard} every 50 ms, `heard` = also while hushed.
  */
 export const LIVE_TALK_WORKLET = /* js */ `
 const WIRE = ${WIRE_RATE}, FRAME = ${FRAME_SAMPLES}, REACH = 24, FINE = 256, FADE = 128;
@@ -221,15 +242,21 @@ class LiveTalk extends AudioWorkletProcessor {
     this.dropTo = -1;      // a flush under way: everything before it goes
     this.fade = 0;
     this.muted = false;
+    this.direct = false;
+    this.hush = false;
+    this.gain = 1;
     this.done = false;
     this.count = 0;
     this.input = 0;
     this.voice = 0;
+    this.heard = 0;
     this.port.onmessage = ({data}) => {
       if (data instanceof ArrayBuffer) this.down.write(new Int16Array(data), 1 / 32768);
       else if (data === 'flush') { this.dropTo = this.down.got; this.fade = this.playing ? FADE : 0; if (!this.fade) this.drop(); }
       else if (data === 'stop') this.done = true;
-      else this.muted = data.mute;
+      else if ('mute' in data) this.muted = data.mute;
+      else if ('hush' in data) this.hush = data.hush;
+      else this.direct = data.direct;
     };
   }
   played() { return Math.floor(Math.min(this.down.at, this.down.got)) - this.dropped; }
@@ -253,8 +280,9 @@ class LiveTalk extends AudioWorkletProcessor {
 
     // Nobody connected is silence too: the gateway ends a talk without sound.
     const input = heard && !this.muted ? heard : this.silence;
-    this.up.write(input.subarray(0, length), 1);
     for (let i = 0; i < length; i++) this.input += input[i] * input[i];
+    if (this.direct) return this.pass(inputs[1] && inputs[1][0], out);
+    this.up.write(input.subarray(0, length), 1);
     while (this.up.at + this.up.reach < this.up.got) {
       this.frame[this.filled++] = Math.max(-1, Math.min(1, this.up.read())) * 32767;
       if (this.filled === FRAME) {
@@ -289,6 +317,21 @@ class LiveTalk extends AudioWorkletProcessor {
     if (ranOut || this.count >= sampleRate / 20) this.report();
     return true;
   }
+  // The browser carries the sound both ways; what is left is the voice's volume.
+  pass(voice, out) {
+    for (let i = 0; i < out.length; i++) {
+      const sound = voice ? voice[i] : 0;
+      this.gain = Math.max(0, Math.min(1, this.gain + (this.hush ? -1 : 1) / FADE));
+      out[i] = sound * this.gain;
+      this.heard += sound * sound;
+      this.voice += out[i] * out[i];
+    }
+    this.count += out.length;
+    if (this.count < sampleRate / 20) return true;
+    this.port.postMessage({input: Math.sqrt(this.input / this.count), voice: Math.sqrt(this.voice / this.count), heard: Math.sqrt(this.heard / this.count)});
+    this.count = this.input = this.voice = this.heard = 0;
+    return true;
+  }
 }
 registerProcessor('live-talk', LiveTalk);
 `;
@@ -305,6 +348,7 @@ const STATES: readonly string[] = ['listening', 'thinking', 'speaking'];
 type WorkletMessage =
   | ArrayBuffer
   | { played: number; input: number; voice: number }
+  | { input: number; voice: number; heard: number }
   | { flushed: number };
 
 export class LiveTalkClient {
@@ -316,9 +360,14 @@ export class LiveTalkClient {
   /** Only the microphone opened here; a stream that was passed in stays the page's. */
   private microphone: MediaStream | null = null;
   private node: AudioWorkletNode | null = null;
-  private element: HTMLAudioElement | null = null;
+  private readonly elements: HTMLAudioElement[] = [];
   private transport: LiveTalkTransport | null = null;
   private socket: WebSocket | null = null;
+  /** The direct way, from the offer on. */
+  private line: DirectLine | null = null;
+  private offered: Promise<string> | null = null;
+  /** What the person says on the direct way. */
+  private sent: MediaStreamTrack[] = [];
   /** Lets go of whatever `start()` waits for when the talk is ended meanwhile. */
   private cancel: () => void = () => undefined;
   private readonly cancelled: Promise<never>;
@@ -328,6 +377,16 @@ export class LiveTalkClient {
   private playedMs = 0;
   private problem: LiveTalkProblem | null = null;
   private muted = false;
+
+  // What the page works out by itself on the direct way.
+  private state: LiveTalkState | null = null;
+  private sounding = false;
+  private quietMs = 0;
+  private hushed = false;
+  /** The voice asked the agent and has made no sound since. */
+  private asked = false;
+  private said: LiveTalkLine | null = null;
+  private away: ReturnType<typeof setTimeout> | undefined;
 
   constructor(private readonly options: LiveTalkOptions) {
     this.cancelled = new Promise((_, reject) => {
@@ -342,8 +401,9 @@ export class LiveTalkClient {
     this.phase = 'starting';
     try {
       await this.openSound();
-      this.transport = await this.startTalk();
-      await this.connect(this.transport);
+      const transport = (this.transport = await this.startTalk());
+      if (transport.type === 'webrtc') await this.connectDirectly(transport.sdp);
+      else await this.connect(transport);
     } catch (error) {
       this.release();
       throw error instanceof LiveTalkError ? error : new LiveTalkError('connection_failed', error);
@@ -354,18 +414,20 @@ export class LiveTalkClient {
   mute(on: boolean): void {
     this.muted = on;
     this.node?.port.postMessage({ mute: on });
+    for (const track of this.sent) track.enabled = !on;
   }
 
   /** The voice is to be quiet now. */
   interrupt(): void {
-    this.send({ type: 'interrupt' });
+    if (this.line) this.hush(this.sounding);
+    else this.send({ type: 'interrupt' });
   }
 
   /** Ends the talk, or gives up one that is still starting. */
   end(): void {
     if (this.phase === 'starting') {
       if (this.socket?.readyState === WebSocket.OPEN) this.send({ type: 'end' });
-      else if (this.transport) hangUp(this.transport, this.options.client);
+      else if (this.transport?.type === 'websocket') hangUp(this.transport, this.options.client);
       this.cancel();
       this.release();
     } else if (this.phase === 'talking') {
@@ -405,7 +467,7 @@ export class LiveTalkClient {
     }
 
     const node = (this.node = new AudioWorkletNode(context, 'live-talk', {
-      numberOfInputs: 1,
+      numberOfInputs: 2,
       numberOfOutputs: 1,
       outputChannelCount: [1],
       channelCount: 1,
@@ -416,14 +478,7 @@ export class LiveTalkClient {
     if (this.muted) node.port.postMessage({ mute: true });
     const first = new Promise<void>((resolve) => (this.heardSound = resolve));
     node.port.onmessage = ({ data }: MessageEvent<WorkletMessage>) => this.fromWorklet(data);
-    if (input) {
-      // Chromium gives a remote WebRTC track to Web Audio only while an
-      // element plays it as well.
-      this.element = new Audio();
-      this.element.muted = true;
-      this.element.srcObject = input;
-      void this.element.play().catch(() => undefined);
-    }
+    if (input) this.playMuted(input);
     context.createMediaStreamSource(stream).connect(node);
 
     if (output === 'loudspeaker') {
@@ -449,6 +504,18 @@ export class LiveTalkClient {
         void context.resume().catch(() => undefined);
       }
     };
+  }
+
+  /**
+   * Chromium gives a remote WebRTC track to Web Audio only while an element
+   * plays it as well.
+   */
+  private playMuted(stream: MediaStream): void {
+    const element = new Audio();
+    element.muted = true;
+    element.srcObject = stream;
+    void element.play().catch(() => undefined);
+    this.elements.push(element);
   }
 
   private async openMicrophone(): Promise<MediaStream> {
@@ -503,21 +570,79 @@ export class LiveTalkClient {
   private async startTalk(): Promise<LiveTalkTransport> {
     let transport: LiveTalkTransport;
     try {
-      const started = this.options.start().then((answer) => {
+      const offer = () => (this.offered ??= this.makeOffer());
+      const started = this.options.start(offer).then((answer) => {
         // Given up while the server was still at it: hang up at once, or the
         // line rings on for nobody and is busy for the next one.
-        if (this.phase === 'over') hangUp(answer.transport, this.options.client);
+        if (this.phase === 'over') {
+          if (answer.transport?.type === 'websocket') hangUp(answer.transport, this.options.client);
+          else if (answer.transport?.type === 'webrtc') this.line?.leave(answer.transport.sdp);
+        }
         return answer.transport;
       });
       transport = await this.unlessCancelled(started);
     } catch (error) {
       throw error instanceof LiveTalkError ? error : new LiveTalkError('start_failed', error);
     }
-    if (transport?.type !== 'websocket') throw new LiveTalkError('transport_unknown');
+    if (transport?.type === 'websocket') {
+      // The line goes through the gateway, so an offer was not needed.
+      this.line?.close();
+      this.line = null;
+    } else if (transport?.type !== 'webrtc' || !this.line) {
+      throw new LiveTalkError('transport_unknown');
+    }
     return transport;
   }
 
-  private async connect(transport: LiveTalkTransport): Promise<void> {
+  /** This page's half of a connection straight to the voice. */
+  private async makeOffer(): Promise<string> {
+    if (typeof RTCPeerConnection === 'undefined') throw new LiveTalkError('unsupported');
+    // A stream that was passed in stays as it is when this talk mutes or ends.
+    this.sent = this.microphone
+      ? this.microphone.getAudioTracks()
+      : (this.options.input?.getAudioTracks() ?? []).map((track) => track.clone());
+    for (const track of this.sent) track.enabled = !this.muted;
+    const line = (this.line = new DirectLine(this.sent));
+    line.peer.ontrack = ({ track, streams }) => {
+      if (!this.context || !this.node) return;
+      const voice = streams[0] ?? new MediaStream([track]);
+      this.playMuted(voice);
+      this.node.port.postMessage({ direct: true });
+      this.context.createMediaStreamSource(voice).connect(this.node, 0, 1);
+    };
+    return line.offer();
+  }
+
+  private async connectDirectly(answer: string): Promise<void> {
+    const { peer, events } = this.line!;
+    const open = new Promise<void>((resolve, reject) => {
+      const over = (reason: string) => {
+        this.finish(reason);
+        reject(new LiveTalkError('connection_failed'));
+      };
+      events.onopen = () => {
+        this.phase = 'talking';
+        resolve();
+        this.derive();
+      };
+      events.onmessage = ({ data }: MessageEvent<string>) => this.fromVoice(data);
+      // A voice that ends the talk closes the channel; its reason is no page's.
+      events.onclose = () => over('unknown');
+      peer.onconnectionstatechange = () => {
+        clearTimeout(this.away);
+        if (peer.connectionState === 'failed') over('connection_lost');
+        else if (peer.connectionState === 'closed') over('unknown');
+        else if (peer.connectionState === 'disconnected') {
+          this.away = setTimeout(() => this.finish('connection_lost'), STALLED_MS);
+        }
+      };
+    });
+    open.catch(() => undefined);
+    await this.unlessCancelled(peer.setRemoteDescription({ type: 'answer', sdp: answer }));
+    await this.within(READY_MS, open, 'connection_failed');
+  }
+
+  private async connect(transport: LiveTalkTransport & { type: 'websocket' }): Promise<void> {
     const socket = (this.socket = new WebSocket(transport.url));
     socket.binaryType = 'arraybuffer';
     const ready = new Promise<void>((resolve, reject) => {
@@ -589,10 +714,85 @@ export class LiveTalkClient {
     return message;
   }
 
+  /** One event of a voice that is reached directly; it sends a page only a few. */
+  private fromVoice(data: string): void {
+    const event = parse(data);
+    switch (event?.['type']) {
+      case 'session.input_transcript.delta':
+        this.say('user', event['delta']);
+        break;
+      case 'session.output_transcript.delta':
+        this.say('assistant', event['delta']);
+        break;
+      case 'session.delegation.created':
+        this.asked = true;
+        this.derive();
+        break;
+      case 'error': {
+        const { code, message } = (event['error'] ?? {}) as Record<string, unknown>;
+        this.failed({ code: String(code ?? ''), message: String(message ?? ''), fatal: false });
+        break;
+      }
+      default:
+        if (event) this.options.onMessage?.(event);
+    }
+  }
+
+  /** What one side says is one line until the other side speaks. */
+  private say(speaker: LiveTalkLine['speaker'], delta: unknown): void {
+    if (typeof delta !== 'string') return;
+    const last = this.said;
+    if (last?.speaker === speaker) {
+      this.said = { ...last, text: last.text + delta };
+    } else {
+      if (!delta.trim()) return;
+      if (last) this.options.onTranscript?.({ ...last, final: true });
+      const id = String(Number(last?.id ?? 0) + 1);
+      this.said = { id, speaker, text: delta.trimStart(), final: false };
+    }
+    this.options.onTranscript?.(this.said);
+  }
+
+  /** The next 50 ms of the voice: whether it speaks, and whether it paused. */
+  private follow(heard: number): void {
+    if (heard > HEARD) {
+      this.quietMs = 0;
+      if (!this.sounding) this.asked = false;
+      this.sounding = true;
+    } else {
+      this.quietMs += 50;
+      if (this.sounding && this.quietMs >= PAUSE_MS) {
+        this.sounding = false;
+        this.hush(false);
+      }
+    }
+    this.derive();
+  }
+
+  /** The voice has no command to stop, so it goes on unheard until it pauses. */
+  private hush(on: boolean): void {
+    if (this.hushed === on) return;
+    this.hushed = on;
+    this.node?.port.postMessage({ hush: on });
+    this.derive();
+  }
+
+  private derive(): void {
+    if (this.phase !== 'talking') return;
+    const audible = this.sounding && !this.hushed;
+    const state = audible ? 'speaking' : this.asked ? 'thinking' : 'listening';
+    if (state === this.state) return;
+    this.state = state;
+    this.options.onState?.(state);
+  }
+
   private fromWorklet(data: WorkletMessage): void {
     this.heardSound();
     if (data instanceof ArrayBuffer) {
       if (this.phase === 'talking') this.sendSound(data);
+    } else if ('heard' in data) {
+      this.options.onLevel?.({ input: data.input, voice: data.voice });
+      this.follow(data.heard);
     } else if ('flushed' in data) {
       this.playedMs = toMs(data.flushed);
       this.send({ type: 'flushed', played_ms: this.playedMs });
@@ -643,10 +843,13 @@ export class LiveTalkClient {
   /** Lets go of everything; safe to call twice. */
   private release(): void {
     this.phase = 'over';
+    clearTimeout(this.away);
+    this.line?.leave();
+    this.sent.forEach((track) => track.stop());
+    this.sent = [];
     stopTracks(this.microphone);
     this.microphone = null;
-    if (this.element) this.element.srcObject = null;
-    this.element = null;
+    for (const element of this.elements.splice(0)) element.srcObject = null;
     if (this.node) {
       this.node.port.onmessage = null;
       this.node.port.postMessage('stop');
@@ -679,13 +882,69 @@ export class LiveTalkClient {
   }
 }
 
+/**
+ * The page's connection straight to a voice. The page can say one thing on it,
+ * that the talk is over, and a closed connection says nothing: the voice would
+ * wait half a minute for the page to come back. So it outlives the talk until
+ * its end has got across.
+ */
+class DirectLine {
+  readonly peer = new RTCPeerConnection();
+  /** The name is the voice's. */
+  readonly events = this.peer.createDataChannel('oai-events');
+  private leaving: ReturnType<typeof setTimeout> | undefined;
+  private saidGoodbye = false;
+
+  constructor(tracks: MediaStreamTrack[]) {
+    for (const track of tracks) this.peer.addTrack(track);
+  }
+
+  /** The offer with this device's addresses, or without those that take too long. */
+  async offer(): Promise<string> {
+    const peer = this.peer;
+    await peer.setLocalDescription();
+    await new Promise<void>((resolve) => {
+      const done = () => peer.iceGatheringState === 'complete' && resolve();
+      peer.onicegatheringstatechange = done;
+      setTimeout(resolve, GATHER_MS);
+      done();
+    });
+    return peer.localDescription!.sdp;
+  }
+
+  /** Ends the talk at the voice, also one whose answer has come only now. */
+  leave(answer?: string): void {
+    const { peer, events } = this;
+    clearTimeout(this.leaving);
+    if (events.readyState === 'closed' || peer.connectionState === 'failed') return this.close();
+    this.leaving = setTimeout(() => this.close(), LEAVE_MS);
+    peer.ontrack = events.onmessage = null;
+    events.onclose = () => this.close();
+    peer.onconnectionstatechange = () => peer.connectionState === 'failed' && this.close();
+    events.onopen = () => this.sayGoodbye();
+    this.sayGoodbye();
+    if (answer) peer.setRemoteDescription({ type: 'answer', sdp: answer }).catch(() => this.close());
+  }
+
+  close(): void {
+    clearTimeout(this.leaving);
+    this.peer.onconnectionstatechange = this.events.onclose = this.events.onopen = null;
+    this.peer.close();
+  }
+
+  private sayGoodbye(): void {
+    if (this.saidGoodbye || this.events.readyState !== 'open') return;
+    this.saidGoodbye = true;
+    this.events.send(JSON.stringify({ type: 'session.close' }));
+  }
+}
+
 function hello(ticket: string, client: string | undefined): Record<string, unknown> {
   return { type: 'hello', version: LIVE_TALK_VERSION, ticket, ...(client ? { client } : {}) };
 }
 
 /** Takes up a talk only to end it. */
-function hangUp(transport: LiveTalkTransport, client: string | undefined): void {
-  if (transport?.type !== 'websocket') return;
+function hangUp(transport: LiveTalkTransport & { type: 'websocket' }, client: string | undefined): void {
   const socket = new WebSocket(transport.url);
   socket.onopen = () => {
     socket.send(JSON.stringify(hello(transport.ticket, client)));

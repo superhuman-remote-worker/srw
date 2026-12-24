@@ -17,3 +17,9 @@ is written by hand, none is produced by the code it checks.
 - `refused_engines.json`, `refused_pushes.json`: a change to the first voice
   (`set`, a path and a value; or `drop`, a path), the path named in the refusal
   and its reason.
+- `two_voices.json`: a voice with a `backup`, each of the two put together or
+  installed. `voice` is the number of the voice in `voices.json` (null: an
+  installed one); `message` is what must be sent, without the stages of the used
+  voice, which are those of `voices.json`.
+- `refused_backups.json`: like `refused_pushes.json`, for the message with the
+  number `of` in `two_voices.json`.
