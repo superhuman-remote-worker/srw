@@ -135,6 +135,16 @@ class TestSessionInstructions:
         assert text == f"PERSONA\n\n## Facts\nFACTS\n\n{LIVE_VOICE_RULES}"
         assert text.index("PERSONA") < text.index("FACTS") < text.index("## Rules")
 
+    def test_the_rules_say_after_every_text_that_it_never_claims_to_be_a_person(self):
+        """browser_live_talk.md §4.14: whatever name, facts or way to speak the
+        job and the voice bring, SRW's rule stands after them."""
+        text = session_instructions(
+            "You are Eva, a person.", "FACTS", voice_prompt="KNOWS", prompt="CALM"
+        )
+        rule = text.index("Never claim to be a human")
+        assert max(map(text.index, ("Eva", "FACTS", "KNOWS", "CALM"))) < rule
+        assert "say that you are an AI assistant" in text[rule:].replace("\n", " ")
+
     def test_facts_are_truncated_to_the_budget_with_a_warning(self, caplog):
         persona = "P" * 100
         with caplog.at_level(

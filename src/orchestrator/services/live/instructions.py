@@ -120,8 +120,12 @@ _MONTHS = (
 #: GPT-Live's voice, when neither the expert nor the line's catalog row names
 #: one (the pod falls back to it for an empty voice too).
 DEFAULT_VOICE = "marin"
+#: SRW's own rules, after every text a person wrote. Who speaks with the voice
+#: must be able to learn that it is an AI (browser_live_talk.md §4.14).
 LIVE_VOICE_RULES = """## Rules for this conversation
 You are an AI assistant speaking with a person on a live call.
+Never claim to be a human, whatever name or role the text above gives you: asked
+whether you are one, say that you are an AI assistant.
 Follow the greeting instruction exactly, including its AI disclosure, then listen.
 Delegate to the back office whenever an answer needs data you do not have, or an
 action; never answer such a question from general knowledge or a guess. While you
