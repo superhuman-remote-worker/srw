@@ -708,6 +708,28 @@ async def test_the_tries_of_the_waiting_time_do_not_count_at_the_end(db):
 
 
 @pytest.mark.asyncio
+async def test_the_pause_of_an_earlier_end_does_not_hold_the_next_one(db):
+    """After many failed saves it is six hours long, and a VM that keeps its disk
+    to itself would run on for that time although the store works again."""
+    owner, _identity, controller = await _ended_job(db, "failed")
+    controller.owns_disk = True
+    _manager, reconciler, store = _start(db, controller)
+    store.works = False
+    await _ticks(db, owner, reconciler, 12)
+    assert (await _vm(db, owner))["save_retry_at"] > time.time() + 3600
+
+    await _resume_ended(db, owner, "failed")
+    await _run_again(db, owner)
+    await _set_status(db, owner, "completed")
+    store.works = True
+    await _claim_runs_out(db, owner)
+    await reconciler.tick()
+
+    assert store.saves == ["strict"] * 13
+    assert controller.deletes == [{"purge_disk": True}]
+
+
+@pytest.mark.asyncio
 async def test_the_tries_after_the_end_do_not_count_in_the_next_waiting_time(db):
     """Else the first silent pass deletes this VM, and its disk with it."""
     owner, _identity, controller = await _ended_job(db, "failed")
@@ -1712,7 +1734,31 @@ async def test_an_unsaved_disk_is_named_once_also_after_a_restart(db, caplog, wh
 
     assert controller.disk_present
     [warning] = _warnings(caplog, str(owner))
-    assert (await _vm(db, owner))["unsaved_reported"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restarted", [False, True])
+async def test_each_end_of_a_job_names_its_unsaved_vm_once(db, caplog, restarted):
+    owner, _identity, controller = await _ended_job(db, "failed")
+    controller.owns_disk = True
+    _manager, reconciler, store = _start(db, controller)
+
+    for ends in (1, 2):
+        store.works = False
+        with caplog.at_level(logging.WARNING):
+            await _ticks(db, owner, reconciler, 8)
+        assert len(_warnings(caplog, "delete the Job to free the VM")) == ends
+        await _resume_ended(db, owner, "failed")
+        await _run_again(db, owner)
+        await _set_status(db, owner, "failed")
+        if restarted:
+            _manager, reconciler, store = _start(db, controller)
+
+
+def test_a_new_vm_has_no_warning_of_the_old_one():
+    from orchestrator.services.vm_provisioner import VMProvisioner
+
+    assert VMProvisioner._fresh_provision_ctx()["unsaved_reported"] is None
 
 
 @pytest.mark.asyncio
@@ -1879,7 +1925,9 @@ def test_every_purge_of_a_job_disk_is_known():
     """A new function of the orchestrator that names ``purge_disk`` fails here
     until somebody decides which rule holds for it.
 
-    It does not see the operator commands, nor the VM controller, whose own
-    clean-up asks the orchestrator (see the test of that above).
+    It does not see a ``purge_disk`` that is passed by position or in
+    ``**kwargs``, nor a dict whose value for it is a variable. Nor the operator
+    commands, nor the VM controller, whose own clean-up asks the orchestrator
+    (see the test of that above).
     """
     assert _purging_functions() == set(PURGES)

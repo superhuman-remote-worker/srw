@@ -50,7 +50,10 @@ from orchestrator.services.job_vm_final_save import (
     job_disk_decision,
     job_vm_is_saved,
     save_job_vm,
+    save_retry_at,
     save_tries,
+    unsaved_reported,
+    unsaved_was_reported,
     waiting_save_state,
 )
 from orchestrator.services.ssh_helpers import orchestrator_can_reach
@@ -239,8 +242,9 @@ class VMInstanceManager:
         self._clock = time.monotonic
         # Open clean-ups that need a person, each named once in the log.
         self._reported_admissions: set[UUID] = set()
-        # Ended Jobs whose VM or disk stays because it is not saved, likewise.
-        self._reported_unsaved: set[str] = set()
+        # Ended Jobs whose VM or disk stays because it is not saved, likewise,
+        # each with its last claim: another end is named again.
+        self._reported_unsaved: set[tuple[str, str | None]] = set()
         # The strict saves of Jobs that wait: how many this pass may still make,
         # and when each Job had its last one.
         self._whole_saves_left = _WHOLE_SAVES_PER_PASS
@@ -549,6 +553,7 @@ class VMInstanceManager:
                     "VM of ended job %s stays: its files could not be saved and its "
                     "disk would go with it. It is tried again; delete the Job to "
                     "free the VM",
+                    claim=inst.metadata.get("claim_digest"),
                     reported=inst.metadata.get("unsaved_reported"),
                 )
         if time.time() < (inst.metadata.get("save_retry_at") or 0):
@@ -582,19 +587,20 @@ class VMInstanceManager:
             return None
 
     async def _report_unsaved(
-        self, job_id: Any, message: str | None, *, reported: Any
+        self, job_id: Any, message: str | None, *, claim: str | None, reported: Any
     ) -> None:
-        """Name a Job's unsaved VM or disk once, and remember that in its record.
+        """Name a Job's unsaved VM or disk once for each end of the Job, and
+        remember that in its record.
 
         Without a message somebody else has named it already.
         """
-        if reported or str(job_id) in self._reported_unsaved:
+        if reported or (str(job_id), claim) in self._reported_unsaved:
             return
-        self._reported_unsaved.add(str(job_id))
+        self._reported_unsaved.add((str(job_id), claim))
         if message is not None:
             logger.warning(message, job_id)
         try:
-            await self._db.merge_vm_context(str(job_id), {"unsaved_reported": True})
+            await self._db.merge_vm_context(str(job_id), unsaved_reported(claim))
         except Exception:
             logger.exception("Could not note the warning about job %s", job_id)
 
@@ -771,7 +777,10 @@ class VMInstanceManager:
         if freed and self._is_ended_job(inst):
             # The reaper's own warning names it; the kept-disk sweep need not.
             await self._report_unsaved(
-                inst.bound_to, None, reported=inst.metadata.get("unsaved_reported")
+                inst.bound_to,
+                None,
+                claim=inst.metadata.get("claim_digest"),
+                reported=inst.metadata.get("unsaved_reported"),
             )
         return freed
 
@@ -1679,11 +1688,12 @@ class VMInstanceManager:
             job_id = row["id"] if isinstance(row, dict) else row.get("id")
             if not job_id:
                 continue
+            context = _coerce_jsonb(row.get("context"))
             # An admitted purge is finished: open, it holds Resume and Delete.
             if (
                 not row.get("purge_admitted")
                 and job_disk_decision(
-                    _coerce_jsonb(row.get("context")),
+                    context,
                     store_configured=self._store_configured(),
                     others=row.get("other_writers"),
                 )
@@ -1699,9 +1709,8 @@ class VMInstanceManager:
                         if row.get("delete_refused")
                         else "Delete the Job to free it"
                     ),
-                    reported=_coerce_jsonb(row.get("vm_context")).get(
-                        "unsaved_reported"
-                    ),
+                    claim=claim_digest(context),
+                    reported=unsaved_was_reported(context),
                 )
                 continue
             if self._completion_lifecycle is None:
@@ -2122,11 +2131,9 @@ class VMInstanceManager:
             ),
             "disk_saved": job_vm_is_saved(context, others),
             "snapshot_attempts": save_tries(context),
-            "save_retry_at": _coerce_jsonb(context.get("vm")).get("save_retry_at"),
+            "save_retry_at": save_retry_at(context),
             "claim_digest": claim_digest(context),
-            "unsaved_reported": _coerce_jsonb(context.get("vm")).get(
-                "unsaved_reported"
-            ),
+            "unsaved_reported": unsaved_was_reported(context),
             "terminal_marker": context.get("_job_terminal_vm_cleanup") is not None,
         }
 

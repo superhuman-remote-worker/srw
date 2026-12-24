@@ -5273,6 +5273,7 @@ class VMProvisioner:
         return {
             "snapshot_attempts": 0,
             "save_retry_at": None,
+            "unsaved_reported": None,
             "ssh_host": None,
             "ssh_port": None,
             "ssh_registration_id": None,

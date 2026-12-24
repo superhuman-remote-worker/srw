@@ -133,12 +133,36 @@ def job_disk_decision(
     return "purge" if never_used else "save"
 
 
+def _of_this_end(context: Mapping[str, Any], digest: Any) -> bool:
+    """Whether a note in the VM's record is from this end of the Job. What an
+    earlier one left there says nothing: the Job was claimed again since."""
+    return digest == (claim_digest(context) or "none")
+
+
 def save_tries(context: Mapping[str, Any]) -> int:
     """Failed saves of this ended Job. Those from before its end do not count."""
     vm = _object(context.get("vm"))
-    if vm.get("snapshot_attempts_claim") != (claim_digest(context) or "none"):
+    if not _of_this_end(context, vm.get("snapshot_attempts_claim")):
         return 0
     return int(vm.get("snapshot_attempts") or 0)
+
+
+def save_retry_at(context: Mapping[str, Any]) -> float:
+    """When this ended Job may be saved again (epoch seconds). 0: now."""
+    vm = _object(context.get("vm"))
+    if not _of_this_end(context, vm.get("snapshot_attempts_claim")):
+        return 0
+    return float(vm.get("save_retry_at") or 0)
+
+
+def unsaved_was_reported(context: Mapping[str, Any]) -> bool:
+    """Whether the log names the unsaved VM or disk of this end already."""
+    return _of_this_end(context, _object(context.get("vm")).get("unsaved_reported"))
+
+
+def unsaved_reported(claim: str | None) -> dict[str, Any]:
+    """What the warning about an unsaved VM or disk adds to the VM's record."""
+    return {"unsaved_reported": claim or "none"}
 
 
 def failed_waiting_save(tries: int) -> dict[str, Any]:
