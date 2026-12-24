@@ -2121,13 +2121,16 @@ class SubagentRuntime:
         reply_to: Optional[str],
         call_action: Optional[str],
     ) -> Dict[str, Any]:
-        driver = run.driver
-        if not isinstance(driver, LiveVoiceDriver) or not driver.running:
+        def session_ended() -> Dict[str, Any]:
             return {
                 "result": "session_ended",
                 **self._status_view(run),
                 "error": "the session is over; handle this as a follow-up",
             }
+
+        driver = run.driver
+        if not isinstance(driver, LiveVoiceDriver) or not driver.running:
+            return session_ended()
         if call_action not in (None, "", "transfer"):
             return {
                 "result": "invalid",
@@ -2138,8 +2141,11 @@ class SubagentRuntime:
             outcome = await driver.answer(str(reply_to).strip(), text)
         else:
             sent = await driver.instruct(text)
-            outcome = {"result": "steered" if sent else "error"}
-        if call_action == "transfer":
+            if not sent and driver.ended:
+                outcome = session_ended()
+            else:
+                outcome = {"result": "steered" if sent else "error"}
+        if call_action == "transfer" and outcome["result"] != "session_ended":
             outcome["transfer"] = await driver.transfer()
         await self._notify_changed()
         return {"handle": run.handle, **outcome}

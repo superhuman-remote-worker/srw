@@ -231,7 +231,8 @@ def test_the_note_route_lists_links_from_the_link_table():
             "fwd": True,
             "back": False,
             "title": "N2",
-            "note_type": "decision",
+            "note_type": "learning",
+            "derived_type": "decision",
         }
     ]
     conn = _conn(
@@ -250,6 +251,7 @@ def test_the_note_route_lists_links_from_the_link_table():
             "target": "n2",
             "target_title": "N2",
             "target_type": "decision",
+            "target_type_derived": True,
         }
     ]
     assert body["relationships_total"] == 1
@@ -538,7 +540,8 @@ def test_list_notes_filters_use_the_type_alias():
     assert response.status_code == 200
     assert response.json() == {"notes": [], "total": 0, "limit": 5, "offset": 0}
     count_sql = conn.fetchrow.await_args.args[0]
-    assert "note_type = $2" in count_sql
+    # The type the answer shows, which can come from the note's tag or folder.
+    assert "COALESCE(derived_type, note_type) = $2" in count_sql
     assert "status = $3" in count_sql
     assert "$4 = ANY(tags)" in count_sql
 

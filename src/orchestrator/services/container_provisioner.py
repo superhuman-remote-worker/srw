@@ -96,6 +96,11 @@ from orchestrator.services.cloud_mount_sidecar import (
     planless_record,
     recorded_plan_from_annotations,
 )
+from orchestrator.database.unsaved_workspace import (
+    SNAPSHOT_FAILED,
+    SNAPSHOT_STORE_UNAVAILABLE,
+    WORKSPACE_UNREACHABLE,
+)
 from orchestrator.services.in_pod_mount import (
     CREDENTIAL_KEY,
     PLAN_KEY,
@@ -1246,6 +1251,8 @@ class ContainerProvisioner:
         self._snapshot_service: Optional[Any] = None
         self._core_api: Optional[Any] = None
         self._k8s_available: bool = False
+        # The last logged reason a cleanup's capture was refused, per owner.
+        self._refused_cleanup_captures: dict[WorkspaceOwner, str] = {}
         self._in_cluster: bool = False
         self._namespace: str = os.environ.get(
             "WORKSPACE_NAMESPACE", "superhuman-remote-worker"
@@ -9187,8 +9194,19 @@ class ContainerProvisioner:
                     owner,
                     expected_runtime_incarnation=runtime,
                 )
-            except (WorkspaceRuntimeAuthorityError, ValueError):
+            except (WorkspaceRuntimeAuthorityError, ValueError) as exc:
+                # The next pass tries again. Say why once per reason: a
+                # refusal that does not heal would otherwise leave no trace.
+                if self._refused_cleanup_captures.get(owner) != str(exc):
+                    self._refused_cleanup_captures[owner] = str(exc)
+                    logger.warning(
+                        "Workspace cleanup of %s %s cannot start: %s",
+                        owner.kind,
+                        owner.id,
+                        exc,
+                    )
                 return claimed
+            self._refused_cleanup_captures.pop(owner, None)
         kind = "thread" if owner.kind == "session" else "job"
         read_claim = getattr(type(self._db), f"get_{kind}_workspace_claim", None)
         if callable(read_claim):
@@ -10546,7 +10564,7 @@ class ContainerProvisioner:
                 "Volume claim %s of ended job %s deleted: %s",
                 name,
                 owner.id,
-                "a person deleted the job" if without_save else "its files are saved",
+                "its files are given up" if without_save else "its files are saved",
             )
         return True
 
@@ -13778,10 +13796,17 @@ class ContainerProvisioner:
                         pvc_name=pvc_name,
                         allow_any_storage_class=True,
                     )
-                except WorkspaceRuntimeAuthorityError:
+                except WorkspaceRuntimeAuthorityError as exc:
                     # Another one than the owner's need not look like one of
                     # ours (a claim made from a snapshot has a data source).
-                    if not await self._claim_is_foreign(owner, claim):
+                    metadata = getattr(claim, "metadata", None)
+                    if metadata is None or not await self._claim_is_foreign(
+                        owner, claim
+                    ):
+                        if getattr(metadata, "deletion_timestamp", None) is not None:
+                            raise WorkspaceRuntimeAuthorityError(
+                                f"workspace volume claim {pvc_name} is being deleted"
+                            ) from exc
                         raise
                     pvc_uid = str(claim.metadata.uid)
                 annotations = getattr(claim.metadata, "annotations", None) or {}
@@ -13856,6 +13881,13 @@ class ContainerProvisioner:
             pvc_made_by=pvc_made_by,
             pvc_on_pod=pvc_uid is not None and not pod_absent,
         )
+
+    @property
+    def snapshot_store_configured(self) -> bool:
+        """Whether workspaces are saved here at all: a snapshot store is
+        configured, also while it does not answer."""
+
+        return store_is_configured(self._snapshot_service)
 
     async def capture_terminal_workspace_identity(
         self,
@@ -14011,6 +14043,7 @@ class ContainerProvisioner:
         teardown_identity: WorkspaceTeardownIdentity | None = None,
         exact_absence_timeout_seconds: float = 30.0,
         pinned_retirement: Mapping[str, Any] | None = None,
+        keep_unsaved: Callable[[str], Awaitable[bool]] | None = None,
     ) -> bool:
         """Snapshot a workspace to S3, then delete the pod (and, by default, its PVC).
 
@@ -14044,6 +14077,13 @@ class ContainerProvisioner:
             pinned_retirement: Exact Begin context and G/T for the pinned End
                 flow, which holds the thread advisory lock through settlement.
                 Uses pinned process-zero cleanup and best-effort snapshots.
+            keep_unsaved: With a captured identity of a live Pod, asked with
+                the reason when the snapshot this release was to take does not
+                exist in the end. True keeps the workspace: nothing is
+                deleted and the answer is False. Without it, or when it
+                answers False, a failed snapshot does not stop the release.
+                Never asked without a configured snapshot store, nor for a
+                workspace on a volume: that one keeps the files without the Pod.
 
         The headless Service is dropped either way: it is 409-idempotent to
         recreate on the next ``create_workspace``, so unlike the volume it costs
@@ -14089,6 +14129,7 @@ class ContainerProvisioner:
                     non_strict_retry=non_strict_retry,
                     history_only=history_only,
                     job_end_hold=job_end_hold,
+                    keep_unsaved=keep_unsaved,
                 )
             finally:
                 if job_end_hold is not None:
@@ -14412,8 +14453,30 @@ class ContainerProvisioner:
         non_strict_retry: bool = False,
         history_only: bool = False,
         job_end_hold: JobEndSnapshotHold | None = None,
+        keep_unsaved: Callable[[str], Awaitable[bool]] | None = None,
     ) -> bool:
         """Release only the Kubernetes objects captured in an S36 intent."""
+
+        if identity.pvc_uid is not None:
+            # The volume keeps the files until they are saved, without the Pod
+            # (``job_final_save``).
+            keep_unsaved = None
+
+        async def kept(reason: str) -> bool:
+            if keep_unsaved is None or not self.snapshot_store_configured:
+                return False
+            try:
+                return await keep_unsaved(reason)
+            except Exception:
+                # Whether the files may go could not be asked: they may not.
+                logger.exception(
+                    "The workspace of %s %s could not be marked as kept (%s); "
+                    "this release leaves it alone",
+                    owner.kind,
+                    owner.id,
+                    reason,
+                )
+                return True
 
         if (
             expected_runtime_incarnation is not None
@@ -14444,9 +14507,10 @@ class ContainerProvisioner:
                 or not identity.ssh_host_key_fingerprint
                 or terminal_snapshot_generation is None
                 or terminal_snapshot_created_at is None
-                or not self._snapshot_service
-                or not self._snapshot_service.is_available
             ):
+                return False
+            if not self._snapshot_service or not self._snapshot_service.is_available:
+                await kept(SNAPSHOT_STORE_UNAVAILABLE)
                 return False
             if job_end_hold is not None:
                 await job_end_hold.start()
@@ -14503,11 +14567,26 @@ class ContainerProvisioner:
                 ready = status.get("ready")
                 if identity.pod_ip is not None and pod_ip != identity.pod_ip:
                     return False
+                store_available = bool(
+                    self._snapshot_service and self._snapshot_service.is_available
+                )
+                # A job's end does not read a whole home folder twice for a
+                # store that refuses it: the workspace is kept and tried again.
+                store_refuses = (
+                    store_available
+                    and keep_unsaved is not None
+                    and not snapshot_captured
+                    and capture_snapshot
+                    and not await self._snapshot_service.store_accepts_writes(
+                        must_delete=False
+                    )
+                )
+                if store_refuses and await kept(SNAPSHOT_STORE_UNAVAILABLE):
+                    return False
                 if (
                     not snapshot_captured
                     and capture_snapshot
-                    and self._snapshot_service
-                    and self._snapshot_service.is_available
+                    and store_available
                     and pod_ip
                     and ready
                 ):
@@ -14603,6 +14682,7 @@ class ContainerProvisioner:
                                     owner.kind,
                                     owner.id,
                                 )
+                                await kept(SNAPSHOT_FAILED)
                                 return False
                             logger.exception(
                                 "Captured workspace snapshot failed for %s %s",
@@ -14622,11 +14702,13 @@ class ContainerProvisioner:
                     if not captured and history_only:
                         logger.warning(
                             "The container that job %s had before its VM could not "
-                            "be saved. The clean-up of ended jobs takes it, and only "
+                            "be saved. Without a volume it is kept and tried again; "
                             "a volume keeps its files until they are saved",
                             owner.id,
                         )
-                    if not captured and (require_snapshot or history_only):
+                    if not captured and (
+                        await kept(SNAPSHOT_FAILED) or require_snapshot or history_only
+                    ):
                         return False
                     snapshot_captured = snapshot_captured or captured
                     files_saved = (
@@ -14637,7 +14719,18 @@ class ContainerProvisioner:
                     )
                     if report.generation is not None:
                         saved_generation = report.generation
-                elif require_snapshot and not snapshot_captured:
+                elif (
+                    not snapshot_captured
+                    and (capture_snapshot or require_snapshot)
+                    and (
+                        await kept(
+                            WORKSPACE_UNREACHABLE
+                            if store_available
+                            else SNAPSHOT_STORE_UNAVAILABLE
+                        )
+                        or require_snapshot
+                    )
+                ):
                     return False
             elif require_snapshot and not snapshot_captured:
                 # A terminal/absent/replacement Pod can no longer produce the

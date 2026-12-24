@@ -73,6 +73,8 @@ class ProjectRepairState:
     heal_locks: dict[str, asyncio.Lock] = field(default_factory=dict)
     bg_repair_tasks: set[asyncio.Task] = field(default_factory=set)
     bg_repair_last: dict[str, float] = field(default_factory=dict)
+    #: When a failure of (repair, cause) was last logged as a warning.
+    bg_repair_warned: dict[tuple[str, str], float] = field(default_factory=dict)
     bg_repair_cooldown_s: float = BG_REPAIR_COOLDOWN_S
 
     async def drain(self) -> None:
@@ -123,7 +125,8 @@ def fire_background_repair(
     """Run ``coro`` as a fire-and-forget task, at most once per cooldown per key.
 
     Returns True if the task was scheduled, False if throttled (the coroutine
-    is closed so it never warns "never awaited").
+    is closed so it never warns "never awaited"). Nobody awaits the task, so
+    an error it raises ends here, as a warning (:func:`_warn_repair_failed`).
     """
     repair = dependencies.repair
     now = time.monotonic()
@@ -134,8 +137,44 @@ def fire_background_repair(
     repair.bg_repair_last[key] = now
     task = asyncio.create_task(coro)
     repair.bg_repair_tasks.add(task)
-    task.add_done_callback(repair.bg_repair_tasks.discard)
+
+    def done(finished: asyncio.Task[Any]) -> None:
+        repair.bg_repair_tasks.discard(finished)
+        if not finished.cancelled() and (error := finished.exception()) is not None:
+            _warn_repair_failed(key, error, dependencies=dependencies)
+
+    task.add_done_callback(done)
     return True
+
+
+def _warn_repair_failed(
+    key: str,
+    error: BaseException,
+    *,
+    dependencies: ProjectProvisioningDependencies,
+) -> None:
+    """Log a failed background repair, once per cooldown for the same cause.
+
+    A cloud that is down fails the repair of every user or project opened
+    meanwhile. The first failure is the warning; the others are debug lines.
+    Only an error that is not the cloud's own answer keeps its traceback.
+    """
+    repair = dependencies.repair
+    from_cloud = isinstance(error, CloudBackendError)
+    cause = f"{error.backend}:{error.kind}" if from_cloud else type(error).__name__
+    warned_key = (key.partition(":")[0], cause)
+    now = time.monotonic()
+    last = repair.bg_repair_warned.get(warned_key)
+    if last is not None and now - last < repair.bg_repair_cooldown_s:
+        dependencies.logger.debug("Background repair %s failed: %s", key, error)
+        return
+    repair.bg_repair_warned[warned_key] = now
+    dependencies.logger.warning(
+        "Background repair %s failed: %s",
+        key,
+        error,
+        exc_info=None if from_cloud else error,
+    )
 
 
 async def sync_project_member_to_groups(

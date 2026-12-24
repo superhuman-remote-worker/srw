@@ -628,6 +628,20 @@ engine, open the cluster's primary Pod instead
 not say what went wrong, open an issue with the log before you delete the
 record.
 
+## The log says "continuing without the audit store"
+
+**Symptom.** SRW works, but the activity of Jobs and Sessions cannot be read,
+and new work shows no cost.
+
+**Cause.** The audit database did not answer when the orchestrator started. The
+orchestrator waits five minutes for the bundled one and then starts without it,
+because SRW does not need it to work.
+
+**Fix.** Look at the database Pod: `kubectl -n srw describe pod srw-auditdb-0`.
+When it answers again, SRW reads from it within a minute. Usage and cost are
+recorded again only after a restart of the orchestrator:
+`kubectl -n srw rollout restart deploy/srw-orchestrator`.
+
 ## The log says an index "could not be built now"
 
 **Symptom.** The orchestrator starts, and its log has the warning
@@ -745,8 +759,9 @@ page is open is released after the page is closed.
 `Session …: … file(s) of the cloud folder "…" were never uploaded`.
 
 **Cause.** The folder's client in the workspace is gone, for example because
-the pod was replaced, or it was stopped after the folder was detached, and it
-had not uploaded these files yet. When the folder is retired (at the next
+the pod was replaced, or it was stopped after the folder was detached or
+because somebody ended the session without waiting for the uploads, and it had
+not uploaded these files yet. When the folder is retired (at the next
 message without it, or at End), they are moved to
 `unsent-cloud-files/<folder>-<time>/` in the session's home folder, with the
 same paths as in the cloud folder. The session itself is not held up.
@@ -1038,6 +1053,21 @@ again once the controller runs. If it stays so, the log of the orchestrator says
 a day (`is not deleted`). With `VM_MODE=off` nobody can ask the controller: switch VMs on,
 and delete the session then.
 
+## An approved Job does not start its next phase
+
+**Symptom.** A Job at the autonomy level `partial`, `guided` or `dependent` was
+approved after a phase while an older release ran. The next phase doesn't
+start: the Job pauses with `redispatch_livelock: three unchanged lease
+recoveries`, or it stops at the same review again.
+
+**Cause.** Older releases did not hand the approval of a phase to an agent that
+runs one job at a time, the default for jobs. An upgrade fixes this for every
+approval given after it, but an earlier approval was not recorded.
+
+**Fix.** Choose **Continue with feedback** once and write, for example, "The
+plan is approved, go on with the next phase." The Job works on that and stops
+for its review again; approving it then starts the next phase.
+
 ## A Job shows "Workspace start needs attention"
 
 **Symptom.** A Job whose workspace was asleep was resumed, or its IDE was
@@ -1059,8 +1089,9 @@ failure:
 | `volume_missing` | The volume claim that the Job's files are on is gone or is being deleted. |
 | `volume_replaced` | Another volume claim has the name of the Job's own, as after a restore from a backup. The files may be in it. |
 
-**Fix.** Remove the cause, then press **Resume**: it tries again. For
-`snapshot_store_unavailable`, check that the store answers from the
+**Fix.** Remove the cause, then press **Resume**: it tries again. A Job that
+still waits for a review has no plain Resume; approving it or continuing it
+with feedback tries again too. For `snapshot_store_unavailable`, check that the store answers from the
 orchestrator. For `workspace_start_failed`, after the attempt limit the Job's
 pod is gone, so look at the namespace's events, not at the pod:
 `kubectl -n srw get events --sort-by=.lastTimestamp` shows a full node, a
@@ -1089,6 +1120,59 @@ kubectl -n <workspace-namespace> delete pod <pod> --force --grace-period=0 --wai
 kubectl -n <workspace-namespace> patch pod <pod> -p '{"metadata":{"finalizers":null}}'
 ```
 
+## A finished Job shows "Files not saved"
+
+**Symptom.** A Job has ended, its panel shows **Files not saved**, and its
+workspace pod is still running. Resume answers that the files could not be
+saved yet.
+
+**Cause.** SRW could not store the last snapshot of the Job's home folder, so
+it keeps the workspace instead of deleting the only copy. Of a Job on a volume it
+keeps only the volume, and nothing here about the pod and **Resume** applies: see
+[The volume of an ended Job stays](#the-volume-of-an-ended-job-stays).
+[The chart guide](../helm/README.md#a-finished-job-whose-files-could-not-be-saved)
+says how often it tries again and for how long. `reason_code` in
+`workspace_lifecycle` names the kind of failure:
+
+| `reason_code` | Means |
+|---|---|
+| `snapshot_store_unavailable` | The snapshot store did not answer, or refused a small test object. |
+| `snapshot_failed` | Reading the files or storing them failed, for example because the home folder is larger than `s3.snapshotMaxSizeGb` or the store is full. `context.snapshot` in `GET /api/jobs/{id}` has the error. |
+| `workspace_unreachable` | The workspace pod does not answer. |
+
+**Fix.** Repair the cause. SRW saves the files at its next try, which can be a
+day away; pressing **Resume** on a failed or cancelled Job makes it try at
+once. Open the Job's IDE then and copy what you need before you resume the Job:
+a resumed Job starts again from its Git repository, without the saved files. To
+give the files up and go on at once, press **Resume** and choose **Resume
+without these files** (`srw resume JOB --discard-unsaved-files`). Deleting the
+Job deletes them too.
+If either says that the clean-up of the workspace is not finished
+(`Workspace cleanup is still pending`), the workspace runs but does not answer:
+SRW deletes it once it answers again or its containers have ended, because its
+processes may still use the Job's repository credentials.
+
+## Resume says the workspace is still being cleaned up
+
+**Symptom.** A Job failed or was cancelled, and **Resume** answers that the
+workspace of its last run is still being cleaned up
+(`workspace_cleanup_in_progress`).
+
+**Cause.** SRW saves the Job's files and deletes its workspace pod before the
+Job can start again with a new one. That takes a minute or a few, longer for a
+large home folder. When the orchestrator restarted in between, its background
+clean-up takes over about ten minutes later.
+
+**Fix.** Press **Resume** again. If the answer stays the same for more than
+half an hour, look at the pod: `kubectl -n srw get pod -l srw/job-id=JOB_ID -o wide`.
+A pod that runs but does not answer is deleted only once it answers again or
+its containers have ended, because its processes may still use the Job's
+repository credentials; the usual cause is a node that is down.
+
+A Job that was resumed during its clean-up by an older version of SRW stays
+**Paused** and never starts. Press **Resume** once: it takes the status its
+last run ended with, its clean-up starts again, and the next **Resume** works.
+
 ## The IDE says it opened from the Git repository
 
 **Symptom.** The IDE of a Job that has ended shows **Opened from the Git
@@ -1102,13 +1186,16 @@ what the Job's Git repository holds:
   workspace from its Git repository.
 - The Job has no volume and was approved on the default lane while its workspace
   ran. Approve does not take a final snapshot there yet.
-- The snapshot at the Job's end failed, for example because the snapshot
-  store did not answer or the home folder was larger than
-  `s3.snapshotMaxSizeGb`. For a Job on a volume it is tried again: see
+- The snapshot at the Job's end failed, for example because the home folder was
+  larger than `s3.snapshotMaxSizeGb`. The kept workspace of a Job without a
+  volume was then deleted at the end of its time (see
+  [above](#a-finished-job-shows-files-not-saved)); for a Job on a volume the
+  save is tried again: see
   [The volume of an ended Job stays](#the-volume-of-an-ended-job-stays).
-- The snapshot is older than the period an admin set for ended Jobs in the
-  Cockpit, or, without one, than `s3.snapshotRetentionDays` (90 by default;
-  `0` keeps snapshots for ever), and was removed.
+- The Job ended longer ago than the period an admin set for ended Jobs in the
+  Cockpit, or, without one, than `s3.snapshotRetentionDays` (90 by default; `0`
+  keeps snapshots for ever), and its snapshot was removed. The Job's panel shows
+  the date beforehand, as **Files kept until**.
 - The Job's volume was deleted or lost while the Job waited, and its workspace
   got a new, empty one.
 
@@ -1120,7 +1207,7 @@ while the Job still waits for its review, before you approve it.
 
 **Symptom.** A Job on a volume (`workspace.pvcEnabled`) has completed, failed or was
 cancelled, and its volume claim `pvc-workspace-<first 12 characters of the Job's id>`
-is still there.
+is still there. After a failed save the Job's panel shows **Files not saved**.
 
 **Cause.** SRW deletes the volume only after the Job's files are in the snapshot
 store. For a minute or so that is normal, and longer while other Jobs are saved: two

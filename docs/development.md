@@ -64,6 +64,8 @@ For an environment matching the deployed orchestrator or controller, use the
 [role dependency locks](../requirements/README.md), including their Python and
 platform targets. The combined Python 3.12 developer/test environment above uses
 the declarations and shared constraints; it does not combine the role locks.
+CI audits the locks themselves for known vulnerabilities; the same README says how
+to run a lock update and what the audit does not see.
 
 PDF processing also needs Poppler:
 
@@ -227,10 +229,21 @@ Existing agent pods retain the image and imported code with which they started.
 End the disposable session or job and create another when validating an agent
 image change.
 
+Tilt sometimes misses an edit, most often in the agent image, and still shows
+`srw` as green. The resource `running-source` compares the tree with what runs
+and turns red with the names of the files that did not arrive. You can run the
+same check by hand:
+
+```bash
+scripts/check-running-source.py
+```
+
+To repair it, write one of the named files again with the same bytes. Do not use
+`tilt trigger srw`: it uninstalls the release first.
+
 Common commands:
 
 ```bash
-tilt trigger srw-agent
 tilt args -- --port 10351
 tilt down
 ```
@@ -468,6 +481,46 @@ installer against that build. It runs on every push to `main`, and on
 with the Python tests. The k3d gate runs nowhere in CI; run it locally. On
 `main`, `build-cli` builds the archives and the `srw-cli` image for the
 release.
+
+### Mail connector recovery on local k3d
+
+Use the `k3d-srw` context with a healthy Tilt release in `srw`. Check the
+agent image and orchestrator together after a change to mail submission,
+delivery records, or retry handling. A job may land on an existing worker
+after a successful Helm upgrade. Compare the running job pods with the
+image configured for new workers before doing a model rehearsal.
+
+```bash
+kubectl --context k3d-srw -n srw exec deploy/srw-orchestrator -c orchestrator -- printenv PERSISTENT_AGENT_IMAGE
+kubectl --context k3d-srw -n srw get pods -l srw/purpose=job --field-selector=status.phase=Running -o custom-columns=NAME:.metadata.name,IMAGE:.spec.containers[0].image
+```
+
+Drain outdated workers through the normal lifecycle before testing. Wait
+for active work to finish. For the interruption test, the first command
+prints the plan.
+
+```bash
+python scripts/k3d-email-connector-gate.py
+python scripts/k3d-email-connector-gate.py --run --confirm LOCAL-K3D-DISPOSABLE
+```
+
+The test calls `email_send` in disposable pods running the deployed agent
+image. It creates a synthetic user, a leased job and a connector. Mail stays
+inside a local TLS SMTP sink and Dovecot. No model or provider account is
+needed. The test removes its fixtures on exit.
+
+The sink accepts a message before the test deletes the sending pod. The
+replacement repeats the same tool call. Check for one SMTP acceptance and
+one submission row in each case.
+
+| What the server filed | Expected result on retry |
+|---|---|
+| One Sent copy | `sent` |
+| No Sent copy | `unknown` |
+
+An unknown result requires a provider check before any manual resend.
+The test covers recovery within one run. A different job or changed message
+creates a separate submission.
 
 ### VM base reuse in CI
 

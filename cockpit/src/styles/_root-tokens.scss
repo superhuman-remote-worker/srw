@@ -20,8 +20,8 @@
   --radius-full: 999px;   // pill / functional circles
 
   // --- Typography families ---
-  // Inter + JetBrains Mono are loaded via index.html alongside Cinzel; the
-  // system stack stays as a fallback for first paint and offline.
+  // Inter + JetBrains Mono come from _fonts.scss alongside Cinzel; the system
+  // stack stays as a fallback for first paint.
   --font-family-base:
     'Inter',
     -apple-system,
@@ -35,7 +35,7 @@
   // Display family defaults to the base; the two active themes bind it to
   // Cinzel (read only by the rail brand block, the chat hero title and the
   // vexillum lettering) via
-  // _roman-accents.scss. Loaded in cockpit/src/index.html.
+  // _roman-accents.scss. Loaded in _fonts.scss.
   --font-family-display: var(--font-family-base);
   --font-family-mono:
     'JetBrains Mono',

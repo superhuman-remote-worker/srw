@@ -23,9 +23,12 @@ from typing_extensions import NotRequired, TypedDict
 from shared.operator_pause_hold import operator_pause_hold_present
 from shared.pinned_vm_creation_retirement import vm_was_only_wanted
 from orchestrator.database.postgres import (
+    JobCheckpointPruneBlocked,
     JobCheckpointPruneNotReady,
     JobVMAuditNotReady,
 )
+from orchestrator.security.access import user_may_delete_job
+from orchestrator.services.container_provisioner import WorkspaceRuntimeAuthorityError
 from orchestrator.services.manifest_runtime_ownership import (
     require_srw_runtime,
     uses_srw_runtime,
@@ -64,6 +67,14 @@ def _harness_lacks_pause(capabilities: Mapping[str, Any]) -> bool:
     if "pause" in capabilities:
         return capabilities["pause"] is not True
     return "jobs" in capabilities
+
+
+def _incomplete_retirement_detail(exc: Exception) -> str:
+    """Delete's 503 text, with the reason when the workspace itself refused."""
+    detail = "Workspace authority retirement is incomplete"
+    if isinstance(exc, WorkspaceRuntimeAuthorityError):
+        return f"{detail}: {exc}"
+    return detail
 
 
 _TEARDOWN_TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled"})
@@ -177,9 +188,7 @@ def _workspace_not_released(job_id: str, exc: Exception) -> HTTPException:
                 "message": _VM_STOP_UNPROVEN_MESSAGE.format(wait=wait),
             },
         )
-    return HTTPException(
-        status_code=503, detail="Workspace authority retirement is incomplete"
-    )
+    return HTTPException(status_code=503, detail=_incomplete_retirement_detail(exc))
 
 
 def _container_workspace_context(job: Mapping[str, Any]) -> dict[str, Any]:
@@ -540,16 +549,7 @@ class JobControlOperations:
         self, caller: dict[str, Any], job: dict[str, Any]
     ) -> None:
         """Enforce the destructive owner/project-owner/admin gate."""
-        if caller.get("is_admin"):
-            return
-        is_job_owner = str(job.get("user_id") or "") == str(caller["id"])
-        is_project_owner = False
-        if not is_job_owner and job.get("project_id"):
-            role = await self.dependencies.store.get_user_role_in_project(
-                str(job["project_id"]), str(caller["id"])
-            )
-            is_project_owner = role == "owner"
-        if not (is_job_owner or is_project_owner):
+        if not await user_may_delete_job(caller, self.dependencies.store, job):
             raise HTTPException(
                 status_code=403,
                 detail=(
@@ -740,10 +740,12 @@ class JobControlOperations:
                 try:
                     history_complete = await reclaim(job_id)
                 except asyncio.TimeoutError:
-                    # Its workspace lock is held elsewhere; nothing is deleted.
+                    # Its workspace lock is held elsewhere, or the database
+                    # was too slow; nothing is deleted.
                     d.logger.warning(
                         "The workspace history of job %s is not complete: "
-                        "its workspace lock was not acquired in time",
+                        "its workspace lock, the lock's database connection "
+                        "or a statement timed out",
                         job_id,
                     )
                     history_complete = False
@@ -882,6 +884,14 @@ class JobControlOperations:
             raise HTTPException(
                 status_code=exc.status,
                 detail={"code": exc.code, "message": exc.message},
+            ) from exc
+        except JobCheckpointPruneBlocked as exc:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code": "job_workspace_releasing",
+                    "message": _RELEASING_WORKSPACE_DELETE_MESSAGE,
+                },
             ) from exc
         except JobVMAuditNotReady as exc:
             raise HTTPException(
@@ -1512,6 +1522,14 @@ class JobControlOperations:
                     job_id,
                     exc,
                 )
+                if pinned_cancel_committed:
+                    # The job is cancelled. The lifecycle reconciler releases
+                    # the workspace of a finished job, and the checkpoint
+                    # retention pass prunes its thread, without a second
+                    # Cancel.
+                    job["status"] = "cancelled"
+                    await self._finish_cancel(job_id, job)
+                    return {"status": "cancelled", "cleanup_pending": True}
                 raise HTTPException(
                     status_code=503,
                     detail="Workspace authority retirement is incomplete",

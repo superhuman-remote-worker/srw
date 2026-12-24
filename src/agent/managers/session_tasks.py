@@ -1,9 +1,10 @@
-"""Durable task manager for persistent interactive sessions.
+"""Durable manager of the agent's own task list, for a session or a job.
 
-Unlike the phase-based TodoManager (used by worker jobs), this manager has no
-phase tracking or workspace integration.  PostgreSQL is authoritative when a
-thread/database handle is supplied; the small local list is only the hydrated
-view used for tool formatting and frontend broadcasts.
+Unlike the phase-based TodoManager (used by jobs that plan in phases), this
+manager has no phase tracking or workspace integration.  PostgreSQL is
+authoritative when an owner and a database handle are supplied; the small
+local list is only the hydrated view used for tool formatting and frontend
+broadcasts.
 """
 
 import logging
@@ -16,7 +17,7 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class SessionTask:
-    """A single session task."""
+    """A single task."""
 
     id: str
     description: str
@@ -41,7 +42,7 @@ class SessionTask:
 
     @classmethod
     def from_row(cls, row: Dict[str, Any]) -> "SessionTask":
-        """Build the public task shape from a migration-0133 row."""
+        """Build the public task shape from a stored row."""
 
         created_at = row.get("created_at")
         if isinstance(created_at, str):
@@ -66,12 +67,27 @@ class SessionTaskManager:
     def __init__(self, *, thread_id: str | None = None, postgres: Any = None):
         self.thread_id = thread_id
         self.postgres = postgres
+        self._owner = f"thread={thread_id}"
         self._tasks: List[SessionTask] = []
         self._next_id = 1
 
     @property
     def durable(self) -> bool:
         return bool(self.thread_id and self.postgres is not None)
+
+    async def _load_rows(self) -> List[Dict[str, Any]]:
+        return await self.postgres.list_session_tasks(self.thread_id)
+
+    async def _create_row(self, description: str, priority: str) -> Dict[str, Any]:
+        return await self.postgres.create_session_task(
+            self.thread_id, description, priority
+        )
+
+    async def _start_row(self, number: int) -> Optional[Dict[str, Any]]:
+        return await self.postgres.start_session_task(self.thread_id, number)
+
+    async def _complete_row(self, number: int, notes: str) -> Optional[Dict[str, Any]]:
+        return await self.postgres.complete_session_task(self.thread_id, number, notes)
 
     @staticmethod
     def _task_number(task_id: str) -> int | None:
@@ -98,17 +114,17 @@ class SessionTaskManager:
         return task
 
     async def hydrate(self) -> None:
-        """Replace the cache with durable thread state on every attach."""
+        """Replace the cache with the stored list on every attach."""
 
         if not self.durable:
             return
-        rows = await self.postgres.list_session_tasks(self.thread_id)
+        rows = await self._load_rows()
         self._tasks = [SessionTask.from_row(dict(row)) for row in rows]
         numbers = [self._task_number(task.id) or 0 for task in self._tasks]
         self._next_id = max(numbers, default=0) + 1
         logger.info(
-            "Restored SessionTaskManager: thread=%s tasks=%d next_id=%d",
-            self.thread_id,
+            "Restored task list: %s tasks=%d next_id=%d",
+            self._owner,
             len(self._tasks),
             self._next_id,
         )
@@ -117,11 +133,7 @@ class SessionTaskManager:
         """Add a task durably before returning its tool result."""
 
         if self.durable:
-            row = await self.postgres.create_session_task(
-                self.thread_id,
-                description,
-                priority,
-            )
+            row = await self._create_row(description, priority)
             return self._replace(SessionTask.from_row(dict(row)))
         task = SessionTask(
             id=f"task_{self._next_id}",
@@ -139,7 +151,7 @@ class SessionTaskManager:
             number = self._task_number(task_id)
             if number is None:
                 return None
-            row = await self.postgres.start_session_task(self.thread_id, number)
+            row = await self._start_row(number)
             return self._replace(SessionTask.from_row(dict(row))) if row else None
         for task in self._tasks:
             if task.id == task_id and task.status == "pending":
@@ -154,11 +166,7 @@ class SessionTaskManager:
             number = self._task_number(task_id)
             if number is None:
                 return None
-            row = await self.postgres.complete_session_task(
-                self.thread_id,
-                number,
-                notes,
-            )
+            row = await self._complete_row(number, notes)
             return self._replace(SessionTask.from_row(dict(row))) if row else None
         for task in self._tasks:
             if task.id == task_id and task.status != "completed":
@@ -204,3 +212,28 @@ class SessionTaskManager:
             )
 
         return "\n".join(lines)
+
+
+class JobTaskManager(SessionTaskManager):
+    """The same list, kept by a job in ``job_tasks``."""
+
+    def __init__(self, *, job_id: str, postgres: Any):
+        super().__init__(postgres=postgres)
+        self.job_id = job_id
+        self._owner = f"job={job_id}"
+
+    @property
+    def durable(self) -> bool:
+        return True
+
+    async def _load_rows(self) -> List[Dict[str, Any]]:
+        return await self.postgres.list_job_tasks(self.job_id)
+
+    async def _create_row(self, description: str, priority: str) -> Dict[str, Any]:
+        return await self.postgres.create_job_task(self.job_id, description, priority)
+
+    async def _start_row(self, number: int) -> Optional[Dict[str, Any]]:
+        return await self.postgres.start_job_task(self.job_id, number)
+
+    async def _complete_row(self, number: int, notes: str) -> Optional[Dict[str, Any]]:
+        return await self.postgres.complete_job_task(self.job_id, number, notes)

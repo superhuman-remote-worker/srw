@@ -68,6 +68,11 @@ CONTAINER_SNAPSHOT_KEY = "container_snapshot"
 
 ENDED_JOB_STATUSES = frozenset({"completed", "failed", "cancelled"})
 
+#: For how many days a volume waits for its save before it goes with its files,
+#: like a workspace without a volume after ``workspace.unsavedKeepDays``. None:
+#: until they are saved, or a person deletes the Job.
+UNSAVED_VOLUME_KEEP_DAYS: int | None = None
+
 _FIRST_PAUSE_SECONDS = 60
 _LONGEST_PAUSE_SECONDS = 6 * 3600
 #: For what only an operator can change: an image that is not there, the limit.
@@ -596,6 +601,31 @@ async def next_due_final_save(
     return None if found is None else str(found)
 
 
+def kept_volume_until(since: str | None) -> str | None:
+    """When a volume that waits for its save since then goes without it."""
+    if since is None or UNSAVED_VOLUME_KEEP_DAYS is None:
+        return None
+    until = datetime.fromisoformat(since) + timedelta(days=UNSAVED_VOLUME_KEEP_DAYS)
+    return until.isoformat()
+
+
+async def given_up_final_save_job_ids(pool: Any) -> list[str]:
+    """The ended Jobs whose volume has waited :data:`UNSAVED_VOLUME_KEEP_DAYS`."""
+    if UNSAVED_VOLUME_KEEP_DAYS is None:
+        return []
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT id FROM jobs WHERE context ? $1 AND context->$1->>'state'='due' "
+            "AND status::text = ANY($2::text[]) "
+            "AND (context->$1->>'since')::timestamptz "
+            "<= clock_timestamp() - make_interval(days => $3) ORDER BY id",
+            FINAL_SAVE_KEY,
+            sorted(ENDED_JOB_STATUSES),
+            UNSAVED_VOLUME_KEEP_DAYS,
+        )
+    return [str(row["id"]) for row in rows]
+
+
 async def saved_final_save_job_ids(pool: Any) -> list[str]:
     """The ended Jobs whose files are saved and whose claim, or only the
     record, is still to go."""
@@ -792,6 +822,11 @@ class JobFinalSaveService:
             save = final_save_from_context((job or {}).get("context"))
             if job_id not in self._running and save and save.state == "saved":
                 await self._let_go(WorkspaceOwner.job(job_id), save)
+        for job_id in await given_up_final_save_job_ids(self._db):
+            if job_id not in self._running:
+                await self._provisioner.reclaim_kept_job_volume(
+                    WorkspaceOwner.job(job_id), without_save=True
+                )
 
     async def _tell(self) -> None:
         if time.monotonic() < self._waiting_is_told_at:

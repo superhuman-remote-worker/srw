@@ -28,6 +28,7 @@ from orchestrator.services.job_result import agent_is_unsure
 from orchestrator.services.notification_service import RecordResult
 from shared.content_redaction import sanitize_data, sanitize_text
 from shared.runtime.core.loader import canonical_config_name
+from shared.task_status import could_not_do
 
 logger = logging.getLogger(__name__)
 
@@ -97,10 +98,12 @@ def format_freeze_notification(
         summary = freeze_data.get("summary", "No summary provided")
         deliverables = freeze_data.get("deliverables", [])
         # The agent's own estimate is never shown as a number: a high one says
-        # nothing about the result. Only its doubt is worth a sentence.
+        # nothing about the result. Only its doubt is worth a sentence, unless
+        # it says that it could not do the task.
+        gave_up = could_not_do(freeze_data)
         doubt = (
             "**The agent itself is unsure about this result.**\n\n"
-            if agent_is_unsure(freeze_data.get("confidence"))
+            if agent_is_unsure(freeze_data.get("confidence")) and not gave_up
             else ""
         )
         deliverables_str = (
@@ -109,8 +112,12 @@ def format_freeze_notification(
             else "*(none listed)*"
         )
         subject = f"Job {short_id} completed — review required"
+        ended = "has completed and is awaiting review."
+        if gave_up:
+            subject = f"Job {short_id} could not do its task — review required"
+            ended = "says it could not do its task and is awaiting review."
         message_md = (
-            f"**Job `{short_id}`** (`{config_name}`) has completed and is awaiting review.\n\n"
+            f"**Job `{short_id}`** (`{config_name}`) {ended}\n\n"
             f"**Summary:** {summary}\n\n"
             f"{doubt}"
             f"**Deliverables:**\n{deliverables_str}"
@@ -162,7 +169,7 @@ def format_freeze_notification(
             f"**Attempts:** {attempt}\n"
             f"**Last error:** {str(summary)[:300]}\n\n"
             f"**Description:** {description}\n\n"
-            f"Check the model endpoint/provider (Admin → Models), then re-run."
+            f"Check the model endpoint/provider (Settings → Models), then re-run."
         )
 
     else:

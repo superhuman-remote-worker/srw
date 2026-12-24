@@ -33,24 +33,67 @@ OTHER_REF = {"ref": {"name": "night-line"}}
 CONNECTORS = {"telefon": LINE_REF, "notes": {"ref": {"name": "notes"}}}
 WORKSPACE = {"template": {"ref": {"name": "build-env"}}}
 
+PROJECT_ID = "44444444-4444-4444-8444-444444444444"
+OTHER_PROJECT_ID = "55555555-5555-4555-8555-555555555555"
+
+
+def _connector(connector_id: str, type_: str, name: str, **policy) -> dict[str, Any]:
+    """An owner's connector, available everywhere unless ``policy`` says less."""
+    return {
+        "id": connector_id,
+        "type": type_,
+        "name": name,
+        "created_by": OWNER_ID,
+        "scope_mode": "all",
+        "project_ids": [],
+        "policy_revision": 1,
+        **policy,
+    }
+
+
 _DATASOURCES = {
-    LINE_ID: {"id": LINE_ID, "type": "gpt_live_sip", "name": "reception"},
-    OTHER_LINE_ID: {"id": OTHER_LINE_ID, "type": "gpt_live_sip", "name": "night"},
-    GENERIC_ID: {"id": GENERIC_ID, "type": "generic", "name": "notes"},
+    LINE_ID: _connector(LINE_ID, "gpt_live_sip", "reception"),
+    OTHER_LINE_ID: _connector(OTHER_LINE_ID, "gpt_live_sip", "night"),
+    GENERIC_ID: _connector(GENERIC_ID, "generic", "notes"),
 }
 _BY_REF = {"reception": LINE_ID, "night-line": OTHER_LINE_ID, "notes": GENERIC_ID}
 
 
-def _store(*, holder: dict[str, Any] | None = None) -> MagicMock:
+def _store(
+    *,
+    holder: dict[str, Any] | None = None,
+    line: dict[str, Any] | None = None,
+    default_project_id: str | None = None,
+) -> MagicMock:
+    """``line`` is the policy of the connector ``LINE_ID``."""
+    datasources = dict(_DATASOURCES)
+    if line is not None:
+        datasources[LINE_ID] = {**datasources[LINE_ID], **line}
     db = MagicMock()
     db.create_automation = AsyncMock(return_value={"id": AUTOMATION_ID})
     db.update_automation = AsyncMock(return_value={"id": AUTOMATION_ID})
     db.live_automation_for_connector = AsyncMock(return_value=holder)
 
     async def get_datasource(datasource_id):
-        return _DATASOURCES.get(str(datasource_id))
+        return datasources.get(str(datasource_id))
+
+    async def get_datasource_policy_rows(datasource_ids):
+        return [datasources[i] for i in datasource_ids if i in datasources]
 
     db.get_datasource = AsyncMock(side_effect=get_datasource)
+    db.get_datasource_policy_rows = AsyncMock(side_effect=get_datasource_policy_rows)
+    db.get_user = AsyncMock(
+        return_value={
+            "id": OWNER_ID,
+            "is_admin": False,
+            "is_approved": True,
+            "default_project_id": default_project_id,
+        }
+    )
+    db.user_is_member_of_projects = AsyncMock(return_value=True)
+    db.get_project = AsyncMock(
+        side_effect=lambda project_id: {"id": project_id, "name": "Hotel"}
+    )
     return db
 
 
@@ -680,6 +723,180 @@ class TestPatch:
         db.live_automation_for_connector.assert_awaited_once_with(
             OTHER_LINE_ID, exclude_id=AUTOMATION_ID
         )
+        db.update_automation.assert_not_called()
+
+
+# =============================================================================
+# The line must be one the automation's jobs may use
+# =============================================================================
+
+ONLY_ANOTHER_PROJECT = {"scope_mode": "projects", "project_ids": [OTHER_PROJECT_ID]}
+THIS_PROJECT_TOO = {
+    "scope_mode": "projects",
+    "project_ids": [OTHER_PROJECT_ID, PROJECT_ID],
+}
+
+
+class TestTheLineIsAvailableInTheProject:
+    """Every call is admitted as a job of the automation's project, so a line
+    that project cannot use would refuse every call. Saving it enabled and
+    enabling it say so; a disabled automation answers no call and is not asked."""
+
+    @staticmethod
+    def _assert_names_the_line(caught) -> None:
+        assert caught.value.status_code == 422
+        assert "'reception'" in caught.value.detail
+        assert "'Hotel'" in caught.value.detail
+
+    @pytest.mark.asyncio
+    async def test_create_refuses_a_line_of_another_project(self, env):
+        db = _store(line=ONLY_ANOTHER_PROJECT)
+        with pytest.raises(HTTPException) as caught:
+            await mod.create_automation(
+                MagicMock(), _live_body(project_id=PROJECT_ID), dependencies=_deps(db)
+            )
+        self._assert_names_the_line(caught)
+        db.create_automation.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_disabled_automation_is_created_on_any_line(self, env):
+        db = _store(line=ONLY_ANOTHER_PROJECT)
+        await mod.create_automation(
+            MagicMock(),
+            _live_body(project_id=PROJECT_ID, enabled=False),
+            dependencies=_deps(db),
+        )
+        db.create_automation.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_create_takes_a_line_the_project_can_use(self, env):
+        db = _store(line=THIS_PROJECT_TOO)
+        await mod.create_automation(
+            MagicMock(), _live_body(project_id=PROJECT_ID), dependencies=_deps(db)
+        )
+        db.create_automation.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_without_a_project_the_owners_default_project_counts(self, env):
+        """Its jobs run there: a job request without a project does."""
+        db = _store(line=THIS_PROJECT_TOO, default_project_id=PROJECT_ID)
+        await mod.create_automation(MagicMock(), _live_body(), dependencies=_deps(db))
+        db.create_automation.assert_called_once()
+        assert env["resolved"][0][1]["project_id"] == PROJECT_ID
+
+        db = _store(line=ONLY_ANOTHER_PROJECT, default_project_id=PROJECT_ID)
+        with pytest.raises(HTTPException) as caught:
+            await mod.create_automation(
+                MagicMock(), _live_body(), dependencies=_deps(db)
+            )
+        self._assert_names_the_line(caught)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "stored, change",
+        [(True, {}), (True, {"enabled": True}), (False, {"enabled": True})],
+    )
+    async def test_a_patched_line_is_checked(self, env, monkeypatch, stored, change):
+        _row(monkeypatch, _live_row(project_id=PROJECT_ID, enabled=stored))
+        db = _store(line=ONLY_ANOTHER_PROJECT)
+        with pytest.raises(HTTPException) as caught:
+            await mod.update_automation(
+                MagicMock(),
+                AUTOMATION_ID,
+                mod.AutomationUpdate(
+                    job_shape={"execution": {"connectors": {"telefon": LINE_REF}}},
+                    **change,
+                ),
+                dependencies=_deps(db),
+            )
+        self._assert_names_the_line(caught)
+        db.update_automation.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "stored, change",
+        [
+            (True, {"enabled": False}),
+            (False, {"enabled": False, "name": "Desk"}),
+            (False, {"name": "Desk"}),
+        ],
+    )
+    async def test_the_editor_saves_it_disabled(self, env, monkeypatch, stored, change):
+        """The Cockpit's editor sends a live automation's whole shape with
+        every save, also to switch it off or to rename it."""
+        _row(monkeypatch, _live_row(project_id=PROJECT_ID, enabled=stored))
+        db = _store(line=ONLY_ANOTHER_PROJECT)
+        await mod.update_automation(
+            MagicMock(),
+            AUTOMATION_ID,
+            mod.AutomationUpdate(
+                job_shape={"execution": {"connectors": {"telefon": LINE_REF}}},
+                primary_connector="telefon",
+                **change,
+            ),
+            dependencies=_deps(db),
+        )
+        kwargs = db.update_automation.await_args.kwargs
+        assert kwargs["trigger_connector_id"] == LINE_ID
+        assert {key: kwargs[key] for key in change} == change
+
+    @pytest.mark.asyncio
+    async def test_enabling_checks_the_stored_line(self, env, monkeypatch):
+        """The connector's projects may have changed since the save."""
+        _row(monkeypatch, _live_row(project_id=PROJECT_ID))
+        db = _store(line=ONLY_ANOTHER_PROJECT)
+        with pytest.raises(HTTPException) as caught:
+            await mod.update_automation(
+                MagicMock(),
+                AUTOMATION_ID,
+                mod.AutomationUpdate(enabled=True),
+                dependencies=_deps(db),
+            )
+        self._assert_names_the_line(caught)
+        with pytest.raises(HTTPException) as caught:
+            await mod.resume_automation(
+                MagicMock(), AUTOMATION_ID, dependencies=_deps(db)
+            )
+        self._assert_names_the_line(caught)
+        db.update_automation.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("change", [{"enabled": False}, {"name": "Desk"}])
+    async def test_pausing_or_renaming_it_asks_nothing(self, env, monkeypatch, change):
+        _row(monkeypatch, _live_row(project_id=PROJECT_ID, enabled=True))
+        db = _store(line=ONLY_ANOTHER_PROJECT)
+        await mod.update_automation(
+            MagicMock(),
+            AUTOMATION_ID,
+            mod.AutomationUpdate(**change),
+            dependencies=_deps(db),
+        )
+        db.update_automation.assert_awaited_once_with(AUTOMATION_ID, **change)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("policy", [{}, ONLY_ANOTHER_PROJECT])
+    async def test_another_users_line_is_refused_without_its_name(self, env, policy):
+        db = _store(line={"created_by": HOLDER_ID, **policy})
+        with pytest.raises(HTTPException) as caught:
+            await mod.create_automation(
+                MagicMock(), _live_body(project_id=PROJECT_ID), dependencies=_deps(db)
+            )
+        assert caught.value.status_code == 403
+        assert caught.value.detail == (
+            "One or more selected connectors are unavailable"
+        )
+        db.create_automation.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_an_owner_who_left_the_project_is_refused(self, env, monkeypatch):
+        _row(monkeypatch, _live_row(project_id=PROJECT_ID))
+        db = _store(line=THIS_PROJECT_TOO)
+        db.user_is_member_of_projects = AsyncMock(return_value=False)
+        with pytest.raises(HTTPException) as caught:
+            await mod.resume_automation(
+                MagicMock(), AUTOMATION_ID, dependencies=_deps(db)
+            )
+        assert caught.value.status_code == 403
         db.update_automation.assert_not_called()
 
 

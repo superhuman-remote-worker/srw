@@ -272,7 +272,7 @@
     "status": 200,
     "body": {
       "status": "ok",
-      "message": "Connected to IMAP mailbox; verified 2 folder(s)"
+      "message": "IMAP sign-in and folders verified."
     },
     "probe_calls": [
       {
@@ -304,7 +304,7 @@
     "status": 200,
     "body": {
       "status": "ok",
-      "message": "Connected to IMAP mailbox; verified 2 folder(s); SMTP auth ok"
+      "message": "IMAP sign-in and folders verified. SMTP sign-in verified."
     },
     "probe_calls": [
       {
@@ -338,6 +338,7 @@
           10.0
         ]
       },
+      "smtp.ehlo",
       "smtp.starttls",
       "smtp.ehlo",
       {
@@ -350,7 +351,7 @@
     "status": 200,
     "body": {
       "status": "error",
-      "message": "IMAP connection to imap.example.test:993 failed: Connection refused"
+      "message": "IMAP connection failed. Check host, port, security and certificate settings."
     },
     "probe_calls": [
       {
@@ -366,7 +367,7 @@
     "status": 200,
     "body": {
       "status": "error",
-      "message": "IMAP login failed (check username/app password): [AUTHENTICATIONFAILED] Invalid credentials"
+      "message": "IMAP sign-in or mailbox access failed. Check credentials and permissions."
     },
     "probe_calls": [
       {
@@ -386,7 +387,7 @@
     "status": 200,
     "body": {
       "status": "error",
-      "message": "IMAP folder(s) not found: Support"
+      "message": "IMAP folder not found or inaccessible. Check the folder allowlist."
     },
     "probe_calls": [
       {
@@ -418,7 +419,7 @@
     "status": 200,
     "body": {
       "status": "error",
-      "message": "SMTP auth failed (check username/app password): (535, b'5.7.8 rejected')"
+      "message": "SMTP sign-in or mailbox access failed. Check credentials and permissions."
     },
     "probe_calls": [
       {
@@ -462,7 +463,7 @@
     "status": 200,
     "body": {
       "status": "error",
-      "message": "SMTP connection to smtp.example.test:465 failed: Connection unexpectedly closed"
+      "message": "SMTP sign-in or mailbox access failed. Check credentials and permissions."
     },
     "probe_calls": [
       {
@@ -514,7 +515,7 @@
     "status": 200,
     "body": {
       "status": "error",
-      "message": "access='send' requires an smtp block in credentials"
+      "message": "Missing SMTP settings"
     },
     "probe_calls": [
       {

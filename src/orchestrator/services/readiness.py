@@ -78,17 +78,22 @@ async def compute_readiness(db: Any) -> dict[str, Any]:
     """
     api_keys = await db.list_system_api_keys()
     endpoints = await db.list_system_llm_endpoints()
-    # Search/fetch providers share the endpoint table with model transports.
-    # Use catalog capabilities rather than labels (operators can rename them).
+    # Search/fetch/TTS services share the endpoint table with model transports.
+    # Use catalog rows rather than labels (operators can rename them).
     # A newly added endpoint without catalog rows still completes this first
     # setup step; model capabilities/defaults are checked separately below.
     research_only: set[str] = set()
     model_endpoints: set[str] = set()
     if endpoints and not api_keys:
+        # Local: provider_catalog imports this module.
+        from orchestrator.services.provider_catalog import endpoint_service_adapter
+
         for model in await db.list_models(provider_kind="endpoint"):
             ref = str(model["provider_ref"])
             caps = set(model.get("capabilities") or [])
-            if caps and caps <= {"search", "fetch", "live_voice", "image_generation"}:
+            if endpoint_service_adapter([model]) or (
+                caps and caps <= {"search", "fetch", "live_voice", "image_generation"}
+            ):
                 research_only.add(ref)
             else:
                 model_endpoints.add(ref)

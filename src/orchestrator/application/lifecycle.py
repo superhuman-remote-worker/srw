@@ -964,8 +964,8 @@ async def lifespan(app: FastAPI):
     if os.getenv("LLM_BASE_URL"):
         logger.error(
             "LLM_BASE_URL is set but no longer honoured. Self-hosted models "
-            "must now be configured via Admin → Providers (system endpoint) "
-            "+ Admin → Models (catalog row) or via "
+            "must now be configured via Settings → Models → Providers (system endpoint) "
+            "+ Settings → Models (catalog row) or via "
             "helm.llm.seed.systemEndpoints[]. Unset LLM_BASE_URL and seed "
             "the endpoint in helm to migrate. See "
             "https://docs.superhuman-remote-worker.com/models/."

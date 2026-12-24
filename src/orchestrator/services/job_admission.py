@@ -56,6 +56,13 @@ from orchestrator.services.job_admission_creation import (
     JobAdmissionCreationInputs,
     create_admitted_job,
 )
+from orchestrator.services.job_create_keys import (
+    JobCreateKey,
+    JobCreateKeyTaken,
+    earlier_job,
+    job_create_key,
+    request_body,
+)
 from orchestrator.services.live.admission import (
     CONTEXT_KEY as LIVE_CONTEXT_KEY,
     LiveAdmissionDependencies,
@@ -252,6 +259,20 @@ async def admit_job(
     dependencies: JobAdmissionDependencies,
 ) -> dict[str, Any]:
     """Create admitted work from an authenticated, marker-sanitized command."""
+    # What the caller sent, before the stages below fill the command in.
+    sent = request_body(command) if command.idempotency_key else None
+    create_key: JobCreateKey | None = None
+
+    async def earlier_answer() -> dict[str, Any] | None:
+        """The job another request with this key created, if there is one."""
+        if create_key is None:
+            return None
+        return await earlier_job(
+            dependencies.creation().store,
+            create_key,
+            redact_result=dependencies.redact_result,
+        )
+
     # Validate both HTTP and trusted in-process calls before readiness/scope.
     # Readiness and tool errors stay outside the historical 500 translation.
     command.config_override = dependencies.validate_tool_overrides(
@@ -270,6 +291,11 @@ async def admit_job(
             origin=origin,
             dependencies=dependencies.scope(),
         )
+        if sent is not None:
+            create_key = job_create_key(command, sent, scope)
+            earlier = await earlier_answer()
+            if earlier is not None:
+                return earlier
         config_dependencies = dependencies.config()
         config = await prepare_job_admission_config(
             command=command,
@@ -422,6 +448,7 @@ async def admit_job(
                 on_created=live.on_created if live is not None else None,
                 requested_network_tier=command.network_tier,
                 caller_is_admin=bool((scope.principal or {}).get("is_admin")),
+                create_key=create_key,
             ),
             dependencies=dependencies.creation(),
         )
@@ -444,7 +471,13 @@ async def admit_job(
         ) from exc
     except (NetworkTierRefused, InvalidNetworkSettings) as exc:
         raise network_http_error(exc) from None
-    except HTTPException:
+    except (JobCreateKeyTaken, HTTPException):
+        # The first request with this key committed while this one was on its
+        # way: its job may also be what this one was refused for (a ticket
+        # already claimed, a live session already bound).
+        earlier = await earlier_answer()
+        if earlier is not None:
+            return earlier
         raise
     except Exception as e:
         logger.exception("Failed to create job: %s", e)

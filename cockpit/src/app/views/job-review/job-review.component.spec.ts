@@ -2,13 +2,17 @@ import { CUSTOM_ELEMENTS_SCHEMA, signal, ɵresolveComponentResources } from '@an
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { Router } from '@angular/router';
 import { TranslocoPipe, TranslocoTestingModule } from '@jsverse/transloco';
+import { MARKED_EXTENSIONS, MarkdownComponent, SANITIZE, provideMarkdown } from 'ngx-markdown';
 import { of, Subject, throwError } from 'rxjs';
-import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import en from '../../../assets/i18n/en.json';
 import readyFixture from '../../core/models/fixtures/job-result.json';
 import problemFixture from '../../core/models/fixtures/job-result-problem.json';
 import type { JobResult } from '../../core/models/job-result.model';
+import { markdownLinkExtension } from '../../core/markdown/link-extension';
+import { sanitizeMarkdownHtml } from '../../core/markdown/markdown-sanitizer';
+import { WorkspaceFileLinkDirective } from '../../core/markdown/workspace-file-link.directive';
 import { Datasource, Job, PullRequestStatus } from '../../core/models/api.model';
 import { ApiService } from '../../core/services/api.service';
 import { CapabilitiesService } from '../../core/services/capabilities.service';
@@ -19,6 +23,7 @@ import { AppToastService } from '../../ui/toast';
 import { JobResultContentService } from './job-result-content.service';
 import {
   JobReviewComponent,
+  deliverableFilePath,
   pullRequestFromJob,
   repositoryBranchUrl,
   repositoryWebUrl,
@@ -216,6 +221,39 @@ describe('job-review delivery URL helpers', () => {
   });
 });
 
+/** jsdom's Blob has no `arrayBuffer()`. */
+function bytesOf(blob: Blob): Promise<number[]> {
+  return new Promise((resolve) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve([...new Uint8Array(reader.result as ArrayBuffer)]);
+    reader.readAsArrayBuffer(blob);
+  });
+}
+
+describe('deliverableFilePath', () => {
+  it.each([
+    ['output/report.docx', 'output/report.docx'],
+    ['./output/report.docx', 'output/report.docx'],
+    ['/output/report.docx', 'output/report.docx'],
+    ['repo/output/report.docx', 'output/report.docx'],
+    ['  output/Bericht für Köln.xlsx ', 'output/Bericht für Köln.xlsx'],
+  ])('reads %s as a file of the job repository', (deliverable, path) => {
+    expect(deliverableFilePath(deliverable)).toBe(path);
+  });
+
+  it.each([
+    'kb:decision-log',
+    'pr:Acme/WidgetShop',
+    'https://example.org/report',
+    'repos/WidgetShop/README.md',
+    'output/',
+    '../secrets.txt',
+    '',
+  ])('leaves %s as text', (deliverable) => {
+    expect(deliverableFilePath(deliverable)).toBeNull();
+  });
+});
+
 describe('JobReviewComponent delivery section', () => {
   let fixture: ComponentFixture<JobReviewComponent>;
   let api: Record<string, ReturnType<typeof vi.fn>>;
@@ -267,6 +305,7 @@ describe('JobReviewComponent delivery section', () => {
     api = {
       getJob: vi.fn().mockReturnValue(of(job)),
       getFrozenJobData: vi.fn().mockReturnValue(of(frozen)),
+      getRepoFile: vi.fn().mockReturnValue(of(null)),
       getJobResult: vi.fn().mockReturnValue(
         handedIn ? of(handedIn) : throwError(() => ({ status: 404 })),
       ),
@@ -313,13 +352,22 @@ describe('JobReviewComponent delivery section', () => {
         { provide: CapabilitiesService, useValue: { mayCompleteUnmergedPr: signal(mayCompleteUnmergedPr) } },
         { provide: AppToastService, useValue: toast },
         { provide: JobArtifactService, useValue: artifacts },
+        provideMarkdown({
+          markedExtensions: [
+            { provide: MARKED_EXTENSIONS, multi: true, useValue: markdownLinkExtension() },
+          ],
+          sanitize: { provide: SANITIZE, useValue: sanitizeMarkdownHtml },
+        }),
       ],
     });
     // Signal-input metadata on the design-system children is unavailable in
     // this Vitest JIT pipeline. Keep the real host template and translation
     // pipe, while treating its child elements as inert render containers.
     TestBed.overrideComponent(JobReviewComponent, {
-      set: { imports: [TranslocoPipe], schemas: [CUSTOM_ELEMENTS_SCHEMA] },
+      set: {
+        imports: [TranslocoPipe, MarkdownComponent, WorkspaceFileLinkDirective],
+        schemas: [CUSTOM_ELEMENTS_SCHEMA],
+      },
     });
     await TestBed.compileComponents();
     fixture = TestBed.createComponent(JobReviewComponent);
@@ -512,6 +560,18 @@ describe('JobReviewComponent delivery section', () => {
     expect(text).toContain('Blocked / undelivered');
     expect(text).not.toContain('Failed');
     expect(text).not.toContain('Completed');
+  });
+
+  it('says that a completed job never got its configured review', async () => {
+    const skipped = await render({}, null, undefined, {status: 'completed', review_skipped: true});
+    expect(skipped.querySelector('[data-testid="review-skipped"]')?.textContent?.trim()).toBe(
+      'Review skipped',
+    );
+    expect(skipped.textContent).toContain('That review never ran.');
+
+    TestBed.resetTestingModule();
+    const reviewed = await render({}, null, undefined, {status: 'completed', review_skipped: false});
+    expect(reviewed.querySelector('[data-testid="review-skipped"]')).toBeNull();
   });
 
   it('does not mislabel the connector default as the historical job delivery branch', async () => {
@@ -1160,6 +1220,290 @@ describe('JobReviewComponent delivery section', () => {
     expect(root.querySelector('.dock')).toBeNull();
   });
 
+  describe("the agent's own words", () => {
+    let saved: {download: string; blob: Blob}[];
+
+    beforeEach(() => {
+      saved = [];
+      let blob: Blob;
+      vi.spyOn(URL, 'createObjectURL').mockImplementation((value) => {
+        blob = value as Blob;
+        return 'blob:file';
+      });
+      vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (
+        this: HTMLAnchorElement,
+      ) {
+        saved.push({download: this.download, blob});
+      });
+    });
+
+    afterEach(() => vi.restoreAllMocks());
+
+    const link = (root: HTMLElement) =>
+      root.querySelector<HTMLButtonElement>('[data-testid="result-summary"] markdown button')!;
+
+    it('shows the summary and the notes as Markdown, without active content', async () => {
+      frozen = {
+        summary: '| City | Rooms |\n| --- | --- |\n| Bonn | 42 |\n\n<img src=x onerror=alert(1)>',
+        notes: 'Prices are **net**.',
+      };
+      const root = await render();
+      const summary = root.querySelector('[data-testid="result-summary"] markdown');
+
+      expect(summary?.querySelector('table td')?.textContent).toBe('Bonn');
+      expect(summary?.textContent).not.toContain('|');
+      expect(summary?.querySelector('[onerror]')).toBeNull();
+      expect(root.querySelector('[data-testid="result-notes"] markdown strong')?.textContent).toBe('net');
+    });
+
+    it('saves a file the summary links to', async () => {
+      frozen = {summary: 'See [the report](output/report.md).'};
+      const root = await render();
+      api['getRepoFile'].mockReturnValue(
+        of({path: 'output/report.md', content: '# Zimmer für Köln', encoding: 'utf-8', size: 17}),
+      );
+
+      link(root).click();
+      await fixture.whenStable();
+
+      expect(saved.map((file) => file.download)).toEqual(['report.md']);
+      expect(await bytesOf(saved[0].blob)).toEqual([...new TextEncoder().encode('# Zimmer für Köln')]);
+    });
+
+    it('saves a linked binary file with its own name and bytes', async () => {
+      frozen = {summary: 'See [the offer](repo/output/offer.docx).'};
+      const root = await render();
+      const bytes = [0x50, 0x4b, 0x03, 0x04, 0xff, 0x00];
+      api['getRepoFile'].mockReturnValue(of({
+        path: 'output/offer.docx',
+        content: btoa(String.fromCharCode(...bytes)),
+        encoding: 'base64',
+        size: bytes.length,
+      }));
+
+      link(root).click();
+      await fixture.whenStable();
+
+      expect(api['getRepoFile']).toHaveBeenCalledWith(JOB_ID, 'output/offer.docx');
+      expect(saved.map((file) => file.download)).toEqual(['offer.docx']);
+      expect(await bytesOf(saved[0].blob)).toEqual(bytes);
+      expect(toast.danger).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['a missing file', null],
+      ['a file the Git server sends without content', {path: 'output/big.zip', content: '', encoding: 'utf-8', size: 0}],
+    ])('says that %s could not be downloaded', async (_what, answer) => {
+      frozen = {summary: 'See [all of it](output/big.zip).'};
+      const root = await render();
+      api['getRepoFile'].mockReturnValue(of(answer));
+
+      link(root).click();
+      await fixture.whenStable();
+
+      expect(saved).toEqual([]);
+      expect(toast.danger).toHaveBeenCalledWith("output/big.zip couldn't be downloaded.");
+    });
+  });
+
+  describe('a task the agent could not do', () => {
+    const said = (root: HTMLElement) =>
+      [...root.querySelectorAll('[data-testid="task-not-done"]')].map((line) => line.textContent?.trim());
+
+    it('is a problem and said first, whatever the server makes of the files', async () => {
+      handedIn = readyFixture as JobResult;
+      frozen = {summary: 'No shell tool.', confidence: 0, task_status: 'could_not_do'};
+      const root = await render();
+      const verdict = root.querySelector('[data-testid="result-verdict"]');
+
+      expect(verdict?.getAttribute('data-state')).toBe('problem');
+      expect(verdict?.querySelector('.verdict-line')?.textContent?.trim()).toBe(en.jobReview.taskNotDone);
+      expect(said(root)).toEqual([en.jobReview.taskNotDone]);
+      expect(fixture.componentInstance.advice()).toBe('changes');
+    });
+
+    it('is said once when the server counts it too, and still after the review', async () => {
+      const known: JobResult = {
+        ...(readyFixture as JobResult),
+        verdict: {state: 'problem', reasons: [{code: 'could_not_do', count: 1}]},
+      };
+      handedIn = known;
+      frozen = {summary: 'No shell tool.', task_status: 'could_not_do'};
+      let root = await render();
+      expect(said(root)).toEqual([en.jobReview.taskNotDone]);
+      expect(root.textContent).not.toContain('could_not_do');
+
+      TestBed.resetTestingModule();
+      root = await render(undefined, OPEN_STATUS, undefined, {status: 'completed'});
+      expect(said(root)).toEqual([en.jobReview.taskNotDone]);
+      expect(root.textContent).not.toContain('could_not_do');
+    });
+
+    it('is said above the summary when there is no verdict to say it', async () => {
+      frozen = {summary: 'No shell tool.', task_status: 'could_not_do'};
+      const root = await render();
+      expect(said(root)).toEqual([en.jobReview.taskNotDone]);
+      expect(root.querySelector('[data-testid="result-summary"] [data-testid="task-not-done"]')).not.toBeNull();
+    });
+
+    it('is not said of an agent that is only unsure', async () => {
+      handedIn = readyFixture as JobResult;
+      frozen = {summary: 'Unsure about the result.', confidence: 0};
+      const root = await render();
+      expect(said(root)).toEqual([]);
+      expect(root.querySelector('[data-testid="result-verdict"]')?.getAttribute('data-state')).toBe('ready');
+    });
+  });
+
+  describe('a stop that goes on by an approval', () => {
+    const press = (root: HTMLElement, id: string) =>
+      root.querySelector(`[data-testid="${id}"]`)!.dispatchEvent(new CustomEvent('clicked'));
+
+    it('approves a finished phase with one click, and resumes only with feedback', async () => {
+      frozen = {summary: 'Plan', freeze_type: 'phase_boundary', phase_type: 'strategic', phase_number: 0};
+      const root = await render();
+      api['approveJob'].mockReturnValue(of({status: 'queued'}));
+      expect(root.querySelector('[data-testid="review-approve-phase"]')?.textContent?.trim()).toBe(
+        'Approve and continue',
+      );
+      fixture.componentInstance.continueWithFeedback();
+      expect(api['resumeJob']).not.toHaveBeenCalled();
+
+      press(root, 'review-approve-phase');
+      expect(api['approveJob']).toHaveBeenCalledExactlyOnceWith(JOB_ID, undefined, expect.objectContaining({announce: false}));
+      expect(api['resumeJob']).not.toHaveBeenCalled();
+      // The job is not complete, so the page does not say so.
+      expect(fixture.componentInstance.resultMessage()).toBe(en.jobReview.messages.continuing);
+    });
+
+    it('goes on without a VM by an approval: a Resume would need feedback', async () => {
+      frozen = {freeze_type: 'vm_upgrade_required', command: 'sudo true'};
+      const root = await render();
+      press(root, 'review-without-vm');
+      expect(api['approveJob']).toHaveBeenCalledOnce();
+      expect(api['resumeJob']).not.toHaveBeenCalled();
+      expect(fixture.componentInstance.resultMessage()).toBe(en.jobReview.messages.continuing);
+    });
+  });
+
+  describe('files that are not saved', () => {
+    const KEPT = {status: 'failed', workspace_lifecycle: {
+      state: 'unsaved', reason_code: 'snapshot_failed',
+      next_retry_at: '2026-12-25T10:00:00Z', kept_until: '2026-12-27T10:00:00Z',
+    }} as Partial<Job>;
+    const row = (root: HTMLElement, id: string) =>
+      root.querySelector(`[data-testid="${id}"]`)?.textContent?.replace(/\s+/g, ' ').trim();
+
+    /** The server's `409 workspace_files_not_saved`, until the files are given up. */
+    function refuseUnsaved(): void {
+      api['resumeJob'].mockImplementation((_id: string, _text: unknown, _agent: unknown, options: {unsaved: () => void; discard?: boolean}) => {
+        if (options.discard) return of({status: 'queued'});
+        options.unsaved();
+        return of(null);
+      });
+    }
+
+    it('are said beside the workspace, with the next try and the end', async () => {
+      const root = await render({}, null, undefined, KEPT);
+      const text = row(root, 'result-files-unsaved')!;
+      expect(text).toContain(en.jobs.lifecycle.state.unsaved);
+      expect(text).toContain(en.jobs.lifecycle.nextRetry);
+      expect(text).toContain('is deleted then');
+      expect(row(root, 'result-files-kept')).toBeUndefined();
+    });
+
+    it('have no date when the workspace is not deleted by itself', async () => {
+      const root = await render({}, null, undefined, {
+        ...KEPT, workspace_lifecycle: {state: 'unsaved', reason_code: 'snapshot_failed', kept_until: null},
+      });
+      const text = row(root, 'result-files-unsaved')!;
+      expect(text).toContain(en.jobs.lifecycle.keptForGood);
+      expect(text).not.toMatch(/\d/);
+    });
+
+    it('show until when saved files are kept, in a finished job', async () => {
+      const root = await render({}, null, undefined, {
+        status: 'completed', snapshot_kept_until: '2027-01-08T10:00:00Z',
+      });
+      expect(row(root, 'result-files-kept')).toContain(`${en.jobs.detail.filesKeptUntil}: `);
+      expect(row(root, 'result-files-unsaved')).toBeUndefined();
+    });
+
+    it('are given up only by someone who was asked', async () => {
+      await render({}, null, undefined, KEPT);
+      const page = fixture.componentInstance;
+      refuseUnsaved();
+
+      page.continueJob();
+      expect(page.unsavedResume()).not.toBeNull();
+      expect(page.isResuming()).toBe(false);
+      expect(page.resultMessage()).toBeNull();
+      expect(api['resumeJob'].mock.calls[0][3].discard).toBeUndefined();
+
+      page.keepUnsavedFiles();
+      expect(page.unsavedResume()).toBeNull();
+      expect(api['resumeJob']).toHaveBeenCalledTimes(1);
+
+      page.continueJob();
+      page.resumeWithoutUnsavedFiles();
+      page.resumeWithoutUnsavedFiles();
+      expect(api['resumeJob']).toHaveBeenCalledTimes(3);
+      expect(api['resumeJob'].mock.calls[2][3].discard).toBe(true);
+      expect(page.resultMessage()).toBe(en.jobReview.messages.continuing);
+    });
+
+    it('are asked about with the feedback kept, which is then sent', async () => {
+      await render({}, null, undefined, KEPT);
+      const page = fixture.componentInstance;
+      refuseUnsaved();
+      page.openFeedback();
+      page.feedbackText = 'Use the new logo.';
+
+      page.continueWithFeedback();
+      expect(page.feedbackOpen()).toBe(true);
+      expect(page.feedbackText).toBe('Use the new logo.');
+
+      page.resumeWithoutUnsavedFiles();
+      expect(api['resumeJob']).toHaveBeenLastCalledWith(
+        JOB_ID, 'Use the new logo.', undefined, expect.objectContaining({discard: true}),
+      );
+      expect(page.sentFeedback()).toBe('Use the new logo.');
+    });
+
+    it('read the job again when giving them up was refused', async () => {
+      await render({}, null, undefined, KEPT);
+      const page = fixture.componentInstance;
+      refuseUnsaved();
+      page.continueJob();
+      api['resumeJob'].mockImplementation((_id: string, _text: unknown, _agent: unknown, options: {refused: (why: string) => void}) => {
+        options.refused('It is being cleaned up.');
+        return of(null);
+      });
+      const reads = api['getJob'].mock.calls.length;
+      page.resumeWithoutUnsavedFiles();
+      expect(page.resultMessage()).toContain('It is being cleaned up.');
+      expect(api['getJob'].mock.calls.length).toBe(reads + 1);
+    });
+
+    it('never ask about a job that is no longer on the page', async () => {
+      await render({}, null, undefined, KEPT);
+      const page = fixture.componentInstance;
+      const answer = new Subject<null>();
+      let unsaved = () => {};
+      api['resumeJob'].mockImplementation((_id: string, _text: unknown, _agent: unknown, options: {unsaved: () => void}) => {
+        unsaved = options.unsaved;
+        return answer;
+      });
+      page.continueJob();
+      page.currentJobId.set('7b1f0c52-55e7-4f0e-9c57-0c3a4c1a2b3d');
+      await fixture.whenStable();
+      unsaved();
+      answer.next(null);
+      expect(page.unsavedResume()).toBeNull();
+      expect(toast.danger).toHaveBeenCalledWith(en.jobs.unsavedResume.title);
+    });
+  });
+
   describe('Open IDE takes the path of the tier the contract assigns', () => {
     const CONTAINER = {requested_backend: 'sandbox', assigned_backend: 'sandbox', effective_backend: null,
       state: 'waiting', failure: 'sandbox_runtime_not_ready'} as Job['workspace_contract'];
@@ -1278,6 +1622,63 @@ describe('JobReviewComponent delivery section', () => {
       } finally {
         vi.useRealTimers();
         opened.mockRestore();
+      }
+    });
+
+    it.each(['vm', 'pod', 'gitea'])(
+      'keeps waiting while a new IDE Pod is not there yet (%s), then opens it',
+      async snapshot_type => {
+        await render(undefined, OPEN_STATUS, CONTAINER, {workspace_lifecycle: null});
+        // After an expired IDE session the server answers `available`, with
+        // the source it restores from, until the new Pod exists.
+        const starting = of({status: 'available', snapshot_type});
+        api['getIdeSession']
+          .mockReturnValueOnce(starting).mockReturnValueOnce(starting)
+          .mockReturnValueOnce(starting).mockReturnValueOnce(starting)
+          .mockReturnValue(of({status: 'active', code_server_url: 'u'}));
+        api['startIdeSession'].mockReturnValue(of({status: 'restoring'}));
+        const opened = vi.spyOn(window, 'open').mockReturnValue(null);
+        vi.useFakeTimers();
+        try {
+          const page = fixture.componentInstance;
+          page.openIde();
+          vi.advanceTimersByTime(9000);
+          expect(page.ideLoading()).toBe(true);
+          vi.advanceTimersByTime(3000);
+          expect(opened).toHaveBeenCalledExactlyOnceWith('u', '_blank');
+          expect(api['startIdeSession']).toHaveBeenCalledExactlyOnceWith(JOB_ID);
+          expect(page.resultMessage()).toBeNull();
+        } finally {
+          vi.useRealTimers();
+          opened.mockRestore();
+        }
+      },
+    );
+
+    it('starts the IDE once more when the workspace fell asleep meanwhile, then gives up', async () => {
+      await render(undefined, OPEN_STATUS, CONTAINER, {workspace_lifecycle: null});
+      api['getIdeSession']
+        .mockReturnValueOnce(of({status: 'restoring'}))
+        .mockReturnValue(of({status: 'available', snapshot_type: 'workspace'}));
+      api['startIdeSession'].mockReturnValue(of({status: 'restoring'}));
+      vi.useFakeTimers();
+      try {
+        const page = fixture.componentInstance;
+        page.openIde();
+        vi.advanceTimersByTime(3000);
+        expect(api['startIdeSession']).toHaveBeenCalledExactlyOnceWith(JOB_ID);
+        expect(page.ideLoading()).toBe(true);
+        expect(page.resultMessage()).toBeNull();
+
+        vi.advanceTimersByTime(3000);
+        expect(api['startIdeSession']).toHaveBeenCalledTimes(1);
+        expect(page.ideLoading()).toBe(false);
+        expect(page.resultMessage()).toBe(en.jobs.lifecycle.wakeTimedOut);
+        expect(page.resultIsError()).toBe(true);
+        vi.advanceTimersByTime(60_000);
+        expect(api['getIdeSession']).toHaveBeenCalledTimes(3);
+      } finally {
+        vi.useRealTimers();
       }
     });
 

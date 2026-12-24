@@ -560,14 +560,16 @@ INHERIT_MODEL = "inherit"
 #: Marker on a materialised roster entry whose model came from the parent.
 ROSTER_INHERIT_MARKER = "_inherit_llm"
 #: The parent ``llm`` keys an inheriting entry copies: model identity plus the
-#: transport that reaches it (a per-model context window pinned by an admin
-#: travels with the model too — the family default would be the wrong window).
+#: transport that reaches it (a per-model context window or image limit pinned
+#: by an admin travels with the model too — the family default would be wrong).
 LLM_INHERITED_KEYS = (
     "model",
     "provider",
     "base_url",
     "api_key",
     "model_max_context_tokens",
+    "max_request_image_bytes",
+    "max_request_images",
     "served_model",
     "tls_pinned_cert",
 )
@@ -2229,6 +2231,16 @@ class LLMConfig:
     # See agent.core.native_compaction.
     compaction: Optional[Dict[str, Any]] = None
 
+    # What the images of ONE request may add up to: their bytes as sent
+    # (base64), and optionally their number. Every request carries the images
+    # of the whole conversation, and a server refuses a body over its limit;
+    # over the budget the oldest images go out as a text marker
+    # (agent.core.image_budget). Bytes: None = the default (25 MB), 0 = no
+    # limit. Number: None or 0 = no limit. From the family matrix, or a catalog
+    # row's params_json; an expert's or a job's ``llm`` value wins.
+    max_request_image_bytes: Optional[int] = None
+    max_request_images: Optional[int] = None
+
     # The one phase override that survived U1 (context compaction).
     summarization: Optional[PhaseLLMOverride] = None
 
@@ -2338,6 +2350,8 @@ class LLMConfig:
             tls_pinned_cert=tls_pinned_cert,
             replay_reasoning_content=self.replay_reasoning_content,
             compaction=self.compaction,
+            max_request_image_bytes=self.max_request_image_bytes,
+            max_request_images=self.max_request_images,
             # Phase overrides not inherited to resolved config
             summarization=None,
         )
@@ -2451,15 +2465,14 @@ class ToolsConfig:
     # loop's checkpoint critic (knowledge-base/knowledge/features/loop_campaign_scheduling.md).
     loop: List[str] = field(default_factory=list)
     # Registry categories that had no field until 2026-08-02, so a
-    # `tools.product_help:` / `tools.session_task:` key parsed and did nothing.
-    # Both are wholly `grant: "code"` (bound by the persistent-session floors
-    # at src/api/persistent_session.py), so `true` expands to [] and the fields
-    # grant nothing new — `load_tools` already binds their tools when named
-    # under any key, because it groups by registry metadata rather than by the
-    # key a name arrived under. Having the field makes the natural key work and
-    # makes the vocabulary agreement testable.
+    # `tools.product_help:` key parsed and did nothing. It is wholly
+    # `grant: "code"` (bound by the persistent-session floor in
+    # agent/api/persistent_session.py), so `true` expands to [] and the field
+    # grants nothing new.
     product_help: List[str] = field(default_factory=list)
-    session_task: List[str] = field(default_factory=list)
+    # The agent's own task list (task_add, task_complete, task_list); named
+    # `session_task` until 2026-12.
+    tasks: List[str] = field(default_factory=list)
     # The session's notes about its user (features/personal_memory.md §4.3).
     # Wholly `grant: "code"`: get_all_tool_names drops these names whatever
     # key lists them, and a session binds them from its stored grant alone.
@@ -2570,8 +2583,8 @@ class LimitsConfig:
     # masks tools, and the orchestrator has no job-duration ceiling. Hitting
     # it freezes with budget_exceeded, which is NOT in
     # AUTO_REDISPATCH_FREEZE_TYPES, so the job waits for review instead of
-    # looping. The count lives in the worker process, so on the stateless lane
-    # it starts again with every lease.
+    # looping. The count is checkpointed with the job
+    # (``job_tool_call_count``), so it holds across the worker's batches.
     max_tool_calls_per_job: int = 0
     # Act-ratio tripwire: consecutive tool actions touching ONLY process
     # artifacts (see process_artifact_patterns) before a "stop planning"
@@ -2927,10 +2940,14 @@ class AuxiliaryConfig:
     # pass is one bounded call (src/core/summarizer.py); a hung aux endpoint
     # costs at most this much per attempt, not a single shared 600s blob.
     summarization_call_timeout: float = 240.0
-    # Reasoning level of the dedicated aux model's summarization calls only;
-    # the other tasks keep the client's level. "off" = the family's off switch,
-    # else its lowest effort (resolve_reasoning_plan). None = the client's
-    # level. Reasoning does not make summaries more faithful and can add
+    # Reasoning level of the helper tasks (memory extraction, curation, titles,
+    # citation checks) on a dedicated aux model, delivered per family like the
+    # main model's llm.reasoning_level. None = send none, the provider's
+    # default applies. Without a dedicated model the main model's level counts.
+    reasoning_level: Optional[str] = "high"
+    # The same for the dedicated aux model's summarization calls, which have
+    # their own level. "off" = the family's off switch, else its lowest effort
+    # (resolve_reasoning_plan). None = `reasoning_level` above. Reasoning does not make summaries more faithful and can add
     # hallucinations (compaction refactor Q5,
     # knowledge-base/knowledge/issues/auxiliary_reasoning_level_not_configurable.md).
     # The summarization calls also use the family's sampling, not
@@ -3236,6 +3253,8 @@ def _parse_llm_config(llm_data: Dict[str, Any]) -> LLMConfig:
         tls_pinned_cert=llm_data.get("tls_pinned_cert"),
         replay_reasoning_content=llm_data.get("replay_reasoning_content"),
         compaction=llm_data.get("compaction"),
+        max_request_image_bytes=llm_data.get("max_request_image_bytes"),
+        max_request_images=llm_data.get("max_request_images"),
         summarization=_parse_phase_override(llm_data.get("summarization")),
     )
 
@@ -3571,6 +3590,9 @@ def _parse_auxiliary_config(data: Dict[str, Any]) -> AuxiliaryConfig:
         max_iterations=data.get("max_iterations", 15),
         timeout=data.get("timeout", 120.0),
         summarization_call_timeout=data.get("summarization_call_timeout", 240.0),
+        reasoning_level=_parse_reasoning_level_value(
+            data.get("reasoning_level", "high")
+        ),
         summarization_reasoning_level=_parse_reasoning_level_value(
             data.get("summarization_reasoning_level", "off")
         ),
@@ -3747,7 +3769,9 @@ def load_agent_config(
         catalog_authoring=tools_data.get("catalog_authoring", []),
         loop=tools_data.get("loop", []),
         product_help=tools_data.get("product_help", []),
-        session_task=tools_data.get("session_task", []),
+        # ``session_task`` is the group's old name (a stored config may
+        # still carry it; layers are rewritten in normalize_tool_policy).
+        tasks=tools_data.get("tasks", tools_data.get("session_task", [])),
         personal_memory=tools_data.get("personal_memory", []),
         past_sessions=tools_data.get("past_sessions", []),
     )
@@ -3895,6 +3919,7 @@ def load_agent_config(
         permission_mode=normalize_permission_mode(
             interactive_data.get("permission_mode", DEFAULT_PERMISSION_MODE)
         ),
+        narration_mode=interactive_data.get("narration_mode") or "auto",
         idle_timeout_minutes=interactive_data.get("idle_timeout_minutes", 30),
         proactive_visuals=interactive_data.get("proactive_visuals", True) is not False,
     )
@@ -4038,7 +4063,9 @@ def load_agent_config_from_dict(
         catalog_authoring=tools_data.get("catalog_authoring", []),
         loop=tools_data.get("loop", []),
         product_help=tools_data.get("product_help", []),
-        session_task=tools_data.get("session_task", []),
+        # ``session_task`` is the group's old name (a stored config may
+        # still carry it; layers are rewritten in normalize_tool_policy).
+        tasks=tools_data.get("tasks", tools_data.get("session_task", [])),
         personal_memory=tools_data.get("personal_memory", []),
         past_sessions=tools_data.get("past_sessions", []),
     )
@@ -4205,6 +4232,7 @@ def load_agent_config_from_dict(
         permission_mode=normalize_permission_mode(
             interactive_data.get("permission_mode", DEFAULT_PERMISSION_MODE)
         ),
+        narration_mode=interactive_data.get("narration_mode") or "auto",
         idle_timeout_minutes=interactive_data.get("idle_timeout_minutes", 30),
         proactive_visuals=interactive_data.get("proactive_visuals", True) is not False,
     )
@@ -4713,6 +4741,7 @@ def build_auxiliary_llm_config(
         served_model=aux.served_model,
         tls_pinned_cert=aux.tls_pinned_cert,
         temperature=aux.temperature,
+        reasoning_level=aux.reasoning_level,
         top_p=model_settings.get("top_p"),
         top_k=model_settings.get("top_k"),
         model_max_context_tokens=model_settings.get("model_max_context_tokens"),
@@ -6331,6 +6360,8 @@ def apply_no_phases(data: Dict[str, Any]) -> Dict[str, Any]:
 
     * ``tools.core`` loses the phase-procedure tools and gains ``job_complete``
       when it is missing; the order of the remaining names is kept.
+    * ``tools.tasks`` (the agent's own task list) gets its three tools when no
+      layer names the group. ``false`` or an empty list keeps it off.
     * ``instruction_files`` loses every binding of a phase-procedure skill
       (whatever its trigger) and every ``before_tool`` gate on a removed tool.
       The remaining ``phase_start:tactical`` entries move to
@@ -6349,6 +6380,7 @@ def apply_no_phases(data: Dict[str, Any]) -> Dict[str, Any]:
         PHASE_PROCEDURE_SKILLS,
         PHASE_PROCEDURE_TOOLS,
     )
+    from shared.tool_catalog.definitions import TASK_LIST_TOOL_NAMES
 
     job_complete = "job_complete"
     result = dict(data)
@@ -6371,6 +6403,7 @@ def apply_no_phases(data: Dict[str, Any]) -> Dict[str, Any]:
     if job_complete not in kept_tools:
         kept_tools.append(job_complete)
     tools["core"] = kept_tools
+    tools.setdefault("tasks", list(TASK_LIST_TOOL_NAMES))
     result["tools"] = tools
 
     bindings: List[Any] = [
@@ -7341,10 +7374,46 @@ def get_subagent_system_prompt(
     return with_current_date(rendered)
 
 
+# A condition of the bundled instruction files. All their template blocks test
+# the job's tools, so it tells a copy of one from a text of the person's own
+# that quotes some other template language.
+_BUNDLED_INSTRUCTION_BLOCK = re.compile(r"\{%[^%]*\bhas_(?:tool|shell)\b")
+
+
+def authored_instructions(config: AgentConfig, tool_names: List[str]) -> Optional[str]:
+    """The instructions of an expert stored as a row, or None without any.
+
+    The resolver puts the text with the expert's other prompts and names it in
+    ``_db_prompt_keys``; ``_resolved_instructions`` holds the text from disk.
+    It is served verbatim, with one exception: a copy of a bundled expert
+    stores that expert's template, so its blocks are resolved like the
+    original's (sandboxed and bounded, and the template sees only the tool
+    names). One that cannot be rendered is served as stored.
+    """
+    if "instructions" not in (config.extra.get("_db_prompt_keys") or ()):
+        return None
+    text = (config.extra.get("_resolved_prompts") or {}).get("instructions") or ""
+    if not text.strip():
+        return None
+    from_disk = (config.extra.get("_resolved_instructions") or {}).get("instructions")
+    if "{%" not in (from_disk or "") or not _BUNDLED_INSTRUCTION_BLOCK.search(text):
+        return text
+    origin = f"expert {getattr(config, 'agent_id', '?')!r} stored instructions"
+    try:
+        return render_instruction_content(text, tool_names, origin=origin)
+    except Exception as exc:
+        logger.warning(
+            "Serving the %s as stored, template blocks included: %s", origin, exc
+        )
+        return text
+
+
 def load_instructions(config: AgentConfig, model: str = "") -> str:
     """Load the instructions template for the agent.
 
     Uses InstructionMatrixResolver for model-aware instruction resolution.
+    The text of an expert stored as a row is not returned here; see
+    ``authored_instructions``.
 
     Args:
         config: Agent configuration
@@ -7493,10 +7562,28 @@ def load_auxiliary_prompt(
         model or config.llm.model, config.llm.reasoning_method
     )
     if method == "prompt":
-        level = config.llm.reasoning_level or "high"
-        template = f"Reasoning: {level}\n\n{template}"
+        level = _auxiliary_prompt_level(config, model)
+        if level:
+            template = f"Reasoning: {level}\n\n{template}"
 
     return template
+
+
+def _auxiliary_prompt_level(config: AgentConfig, model: str) -> Optional[str]:
+    """The level a helper task's prompt names, for a family that reads it there.
+
+    ``auxiliary.reasoning_level`` on a dedicated auxiliary model, clamped to
+    the family's levels as the client factories do for the others; ``None``
+    names none. Without a dedicated model the main model does the task, at its
+    own level.
+    """
+    if not config.auxiliary.model:
+        return config.llm.reasoning_level or "high"
+    level = config.auxiliary.reasoning_level
+    if level is None or level == "none":
+        return None
+    efforts = _supported_efforts(reasoning_capability(model))
+    return _clamp_reasoning_level("none" if level == "off" else level, efforts)
 
 
 @functools.lru_cache(maxsize=1)
@@ -8172,6 +8259,113 @@ def load_strategic_todos_template(
         )
 
 
+def empty_todo_template_message(filename: str) -> str:
+    """What an expert's author reads about a to-do template without a to-do."""
+    return (
+        f"{filename} has an empty to-do list (todos: []), which is not "
+        "supported. List at least one to-do, remove the file to use the "
+        "framework's list, or set phases: false in the expert's config for a "
+        "job without predefined to-dos."
+    )
+
+
+def _empty_todo_templates(asset_dir: Union[str, Path]) -> List[str]:
+    """The to-do templates in an expert's folder that list no to-do.
+
+    A template whose list depends on the job's tools (Jinja) is not judged
+    here; the job that gets nothing out of it says so in its log. The to-do
+    files of a job without phases follow a rule of their own (exactly one
+    to-do, else the framework's).
+    """
+    empty: List[str] = []
+    for path in sorted(Path(asset_dir).glob("*todos*.yaml")):
+        if path.name.startswith("direct_task_"):
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+            data = None if "{%" in text else yaml.safe_load(text)
+        except (OSError, UnicodeDecodeError, yaml.YAMLError):
+            continue  # an unreadable template fails where it is loaded
+        if isinstance(data, dict) and data.get("todos") == []:
+            empty.append(path.name)
+    return empty
+
+
+def unsupported_todo_template(
+    config_path: str,
+    asset_dir: Optional[Union[str, Path]],
+    fragments: Any = (),
+) -> Optional[str]:
+    """Why an expert's to-do templates cannot be used, or None when they can.
+
+    ``config_path`` is the expert's config file, or its base's; ``asset_dir``
+    is the folder its templates come from; ``fragments`` are config layers on
+    top (a stored expert's). An expert that does not plan in phases never uses
+    its to-do templates, so an empty one does no harm there.
+    """
+    empty = _empty_todo_templates(asset_dir) if asset_dir else []
+    if not empty:
+        return None
+    from shared.job_phases import PHASES_KEY, plans_in_phases
+
+    stated = [f for f in fragments if isinstance(f, dict) and PHASES_KEY in f]
+    config = stated[-1] if stated else load_and_merge_config(config_path)
+    return empty_todo_template_message(empty[0]) if plans_in_phases(config) else None
+
+
+def _instruction_todos_from_config(
+    instruction_type: str,
+    config: Optional["AgentConfig"],
+    tool_names: Optional[List[str]],
+) -> List[Dict[str, Any]]:
+    """One todo-list instruction (``<type>.yaml``) in TodoManager format.
+
+    Frozen content (``_resolved_instructions``) wins, then the expert's file,
+    then the framework template. ``[]`` when there is none, or when the one
+    there is lists no to-do: the caller then uses its built-in to-dos, and the
+    log says which of the two it was. An empty list is refused where an expert
+    is saved; here it only warns, so a stored expert keeps running.
+    """
+    deployment_dir = config._deployment_dir if config else None
+    model = config.llm.model if config else ""
+    resolved_content = None
+    if config:
+        resolved = config.extra.get("_resolved_instructions", {}) or {}
+        resolved_content = resolved.get(instruction_type)
+    filename = f"{instruction_type}.yaml"
+    try:
+        raw_todos = load_strategic_todos_template(
+            filename,
+            deployment_dir=deployment_dir,
+            model=model,
+            resolved_content=resolved_content,
+            tool_names=tool_names,
+        )
+    except FileNotFoundError:
+        logger.warning(
+            "%s not found; the built-in to-dos are used instead. Create "
+            "config/templates/%s or an expert override.",
+            filename,
+            filename,
+        )
+        return []
+    if not raw_todos:
+        logger.warning(
+            "Expert %r: %s The built-in to-dos are used instead.",
+            getattr(config, "agent_id", "?"),
+            empty_todo_template_message(filename),
+        )
+    return [
+        {
+            "id": f"todo_{t['id']}",
+            "content": t["content"],
+            "status": "pending",
+            "priority": "medium",
+        }
+        for t in raw_todos
+    ]
+
+
 def get_initial_strategic_todos_from_config(
     config: Optional["AgentConfig"] = None,
     tool_names: Optional[List[str]] = None,
@@ -8189,40 +8383,7 @@ def get_initial_strategic_todos_from_config(
         List of todo dicts ready for TodoManager.set_todos_from_list():
         [{"id": "todo_1", "content": "...", "status": "pending", "priority": "medium"}, ...]
     """
-    deployment_dir = config._deployment_dir if config else None
-    model = config.llm.model if config else ""
-
-    # Check for pre-resolved content
-    resolved_content = None
-    if config:
-        resolved = config.extra.get("_resolved_instructions", {})
-        resolved_content = resolved.get("strategic_todos_initial")
-
-    try:
-        raw_todos = load_strategic_todos_template(
-            "strategic_todos_initial.yaml",
-            deployment_dir=deployment_dir,
-            model=model,
-            resolved_content=resolved_content,
-            tool_names=tool_names,
-        )
-    except FileNotFoundError:
-        logger.warning(
-            "strategic_todos_initial.yaml not found, using empty list. "
-            "Create config/templates/strategic_todos_initial.yaml or deployment override."
-        )
-        return []
-
-    # Convert to TodoManager format
-    return [
-        {
-            "id": f"todo_{t['id']}",
-            "content": t["content"],
-            "status": "pending",
-            "priority": "medium",
-        }
-        for t in raw_todos
-    ]
+    return _instruction_todos_from_config("strategic_todos_initial", config, tool_names)
 
 
 def get_transition_strategic_todos_from_config(
@@ -8242,40 +8403,9 @@ def get_transition_strategic_todos_from_config(
         List of todo dicts ready for TodoManager.set_todos_from_list():
         [{"id": "todo_1", "content": "...", "status": "pending", "priority": "medium"}, ...]
     """
-    deployment_dir = config._deployment_dir if config else None
-    model = config.llm.model if config else ""
-
-    # Check for pre-resolved content
-    resolved_content = None
-    if config:
-        resolved = config.extra.get("_resolved_instructions", {})
-        resolved_content = resolved.get("strategic_todos_transition")
-
-    try:
-        raw_todos = load_strategic_todos_template(
-            "strategic_todos_transition.yaml",
-            deployment_dir=deployment_dir,
-            model=model,
-            resolved_content=resolved_content,
-            tool_names=tool_names,
-        )
-    except FileNotFoundError:
-        logger.warning(
-            "strategic_todos_transition.yaml not found, using empty list. "
-            "Create config/templates/strategic_todos_transition.yaml or deployment override."
-        )
-        return []
-
-    # Convert to TodoManager format
-    return [
-        {
-            "id": f"todo_{t['id']}",
-            "content": t["content"],
-            "status": "pending",
-            "priority": "medium",
-        }
-        for t in raw_todos
-    ]
+    return _instruction_todos_from_config(
+        "strategic_todos_transition", config, tool_names
+    )
 
 
 def get_resume_strategic_todos_from_config(
@@ -8295,81 +8425,7 @@ def get_resume_strategic_todos_from_config(
         List of todo dicts ready for TodoManager.set_todos_from_list():
         [{"id": "todo_1", "content": "...", "status": "pending", "priority": "medium"}, ...]
     """
-    deployment_dir = config._deployment_dir if config else None
-    model = config.llm.model if config else ""
-
-    # Check for pre-resolved content
-    resolved_content = None
-    if config:
-        resolved = config.extra.get("_resolved_instructions", {})
-        resolved_content = resolved.get("strategic_todos_resume")
-
-    try:
-        raw_todos = load_strategic_todos_template(
-            "strategic_todos_resume.yaml",
-            deployment_dir=deployment_dir,
-            model=model,
-            resolved_content=resolved_content,
-            tool_names=tool_names,
-        )
-    except FileNotFoundError:
-        logger.warning(
-            "strategic_todos_resume.yaml not found, using empty list. "
-            "Create config/templates/strategic_todos_resume.yaml or deployment override."
-        )
-        return []
-
-    # Convert to TodoManager format
-    return [
-        {
-            "id": f"todo_{t['id']}",
-            "content": t["content"],
-            "status": "pending",
-            "priority": "medium",
-        }
-        for t in raw_todos
-    ]
-
-
-def _instruction_todos_from_config(
-    instruction_type: str,
-    config: Optional["AgentConfig"],
-    tool_names: Optional[List[str]],
-) -> List[Dict[str, Any]]:
-    """One todo-list instruction (``<type>.yaml``) in TodoManager format.
-
-    Frozen content (``_resolved_instructions``) wins, then the expert's file,
-    then the framework template; ``[]`` when none exists.
-    """
-    deployment_dir = config._deployment_dir if config else None
-    model = config.llm.model if config else ""
-    resolved_content = None
-    if config:
-        resolved = config.extra.get("_resolved_instructions", {}) or {}
-        resolved_content = resolved.get(instruction_type)
-    try:
-        raw_todos = load_strategic_todos_template(
-            f"{instruction_type}.yaml",
-            deployment_dir=deployment_dir,
-            model=model,
-            resolved_content=resolved_content,
-            tool_names=tool_names,
-        )
-    except FileNotFoundError:
-        logger.warning(
-            f"{instruction_type}.yaml not found, using empty list. Create "
-            f"config/templates/{instruction_type}.yaml or an expert override."
-        )
-        return []
-    return [
-        {
-            "id": f"todo_{t['id']}",
-            "content": t["content"],
-            "status": "pending",
-            "priority": "medium",
-        }
-        for t in raw_todos
-    ]
+    return _instruction_todos_from_config("strategic_todos_resume", config, tool_names)
 
 
 def get_live_tactical_todos_from_config(

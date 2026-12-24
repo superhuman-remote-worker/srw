@@ -543,9 +543,8 @@ async def test_a_failing_query_raises_instead_of_reading_empty(pg_dsn):
         assert isinstance(raised.value.__cause__, asyncpg.UndefinedTableError)
         with pytest.raises(AuditReadError):
             await store.count_llm_calls_strict(uuid4(), since=_since())
-        # The lenient reader the debug views use reads the same failure as
-        # "no requests"; the record must never use it.
-        assert (await store.list_llm_requests(str(uuid4())))["entries"] == []
+        with pytest.raises(AuditReadError):
+            await store.list_llm_requests(str(uuid4()))
     finally:
         await store.disconnect()
 

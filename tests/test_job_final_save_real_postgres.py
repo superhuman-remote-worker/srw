@@ -26,10 +26,14 @@ from botocore.exceptions import ClientError
 from fastapi import HTTPException
 from kubernetes.client.exceptions import ApiException
 
+from orchestrator.database.unsaved_workspace import UNSAVED_WORKSPACE_KEY
 from orchestrator.schemas.job_create import JobCreate
 from orchestrator.services import container_provisioner as provisioner_module
 from orchestrator.services import job_final_save, thread_retirement
 from orchestrator.services.container_idle_release import ReleaseOutcome
+from orchestrator.services.container_lifecycle_view import (
+    container_job_lifecycle_view,
+)
 from orchestrator.services.job_final_save import JobFinalSaveService
 from orchestrator.services.job_workspace_quiesce import QuiesceResult
 from orchestrator.services.job_workspace_restore_record import git_rebuild_expected
@@ -569,6 +573,8 @@ async def test_the_volume_stays_when_the_save_fails(
     assert await cancel(db, w, await controls_of(db, w)) == {"status": "cancelled"}
 
     await assert_kept(db, w)
+    # The Pod is gone, so nobody has to give its files up before a Resume.
+    assert UNSAVED_WORKSPACE_KEY not in await context_of(db, w)
     assert "saved" not in w.events and "volume delete" not in w.events
     for _ in range(2):
         await sweep(w)
@@ -1395,6 +1401,11 @@ SAVE_FAILURES = {
 }
 
 
+async def lifecycle_shown(db, w):
+    """What the API says about the job's workspace."""
+    return container_job_lifecycle_view(await db.get_job(str(w.job_id)))
+
+
 def the_save_fails(w, monkeypatch, how):
     if how == "pod_never_ready":
         w.provisioner._wait_for_ready = AsyncMock(return_value=None)
@@ -1426,6 +1437,7 @@ async def test_a_failed_save_keeps_the_volume_and_backs_off(
     the_save_fails(w, monkeypatch, how)
     monkeypatch.setattr(job_final_save, "_PAUSE_OF_ALL_SECONDS", 0)
     service, pauses = service_of(db, w), []
+    assert await lifecycle_shown(db, w) is None
 
     with caplog.at_level(logging.INFO, logger=job_final_save.__name__):
         for attempt in range(1, 4):
@@ -1438,6 +1450,9 @@ async def test_a_failed_save_keeps_the_volume_and_backs_off(
             # It is not tried again before that.
             assert await a_round(service) == 0
             assert (await record_of(db, w)).attempts == attempt
+            shown = await lifecycle_shown(db, w)
+            assert (shown["state"], shown["kept_until"]) == ("unsaved", None)
+            assert datetime.fromisoformat(shown["next_retry_at"]) == next_at
             await the_pause_is_over(db, w)
 
     assert pauses == [pytest.approx(s, abs=5) for s in (60, 120, 240)]
@@ -2317,6 +2332,27 @@ async def test_a_save_that_goes_on_failing_is_told_once_a_day(db, monkeypatch, c
         "For 1 of them it was tried and failed. The oldest of these waits since "
         f"{since}: job {w.job_id} (its Pod could not be prepared: timeout)"
     )
+
+
+@pytest.mark.asyncio
+async def test_with_a_limit_a_volume_goes_without_its_save(db, monkeypatch):
+    w = await ended_asleep(db, monkeypatch)
+    the_save_fails(w, monkeypatch, "quiesce_refused")
+    service = service_of(db, w)
+    await service.save(str(w.job_id))
+    # Without one it stays however long it waits.
+    await a_day_passes(db, w, "since")
+    await service.tidy()
+    assert set(w.cluster.resources) == {"pvc"}
+
+    monkeypatch.setattr(job_final_save, "UNSAVED_VOLUME_KEEP_DAYS", 2)
+    await service.tidy()
+    assert set(w.cluster.resources) == {"pvc"}
+    await a_day_passes(db, w, "since")
+    await service.tidy()
+
+    assert w.cluster.resources == {}
+    assert "final_save" not in await context_of(db, w)
 
 
 @pytest.mark.asyncio

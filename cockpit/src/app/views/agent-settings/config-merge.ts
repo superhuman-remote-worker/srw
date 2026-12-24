@@ -67,3 +67,17 @@ export function omitKeys(
   }
   return out;
 }
+
+/** `config` without the `llm` keys `override` holds as `null`: null clears a
+ *  key, as in the server's merge. */
+export function clearNulledLlm(
+  config: Record<string, unknown>,
+  override: Record<string, unknown>,
+): Record<string, unknown> {
+  const cleared = Object.entries((override['llm'] ?? {}) as Record<string, unknown>)
+    .filter(([, value]) => value === null)
+    .map(([key]) => key);
+  if (!cleared.length) return config;
+  const llm = omitKeys((config['llm'] ?? {}) as Record<string, unknown>, cleared);
+  return Object.keys(llm).length ? {...config, llm} : omitKeys(config, ['llm']);
+}

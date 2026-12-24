@@ -1,7 +1,16 @@
-import {describe, expect, it} from 'vitest';
+import {TestBed} from '@angular/core/testing';
+import {HttpErrorResponse} from '@angular/common/http';
+import {Router} from '@angular/router';
+import {TranslocoService} from '@jsverse/transloco';
+import {of, throwError} from 'rxjs';
+import {describe, expect, it, vi} from 'vitest';
 
-import {sudoCommandLine} from './notification-detail.component';
+import {NotificationDetailComponent, sudoCommandLine} from './notification-detail.component';
 import {SudoRequestRow} from '../../core/models/notification.model';
+import {ActionCenterService} from '../../core/services/action-center.service';
+import {NotificationService} from '../../core/services/notification.service';
+import {SudoService} from '../../core/services/sudo.service';
+import de from '../../../assets/i18n/de-DE.json';
 
 /**
  * The sudo card must show the command line the gate evaluated.
@@ -66,5 +75,41 @@ describe('sudoCommandLine', () => {
 
   it('falls back to the arguments when the command is missing', () => {
     expect(sudoCommandLine(sudoRow({command: '', arguments: ['ls', '-la']}))).toBe('ls -la');
+  });
+});
+
+describe('a refused notification action', () => {
+  const translate = (key: string) =>
+    key.split('.').reduce<unknown>((node, part) => (node as Record<string, unknown> | undefined)?.[part], de) ?? key;
+
+  function errorAfter(detail: unknown): string | null {
+    const refusal = new HttpErrorResponse({status: 409, error: {detail}});
+    TestBed.resetTestingModule();
+    TestBed.configureTestingModule({providers: [
+      {provide: ActionCenterService, useValue: {act: () => throwError(() => refusal)}},
+      {provide: NotificationService, useValue: {getNotification: () => of(null)}},
+      {provide: SudoService, useValue: {loadRules: vi.fn()}},
+      {provide: Router, useValue: {navigateByUrl: vi.fn()}},
+      {provide: TranslocoService, useValue: {translate}},
+    ]});
+    TestBed.overrideComponent(NotificationDetailComponent, {set: {template: '', imports: []}});
+    const fixture = TestBed.createComponent(NotificationDetailComponent);
+    // Assigned rather than setInput(): this vitest pipeline drops signal inputs.
+    Object.assign(fixture.componentInstance, {
+      item: () => ({notification: {id: 'n-1', category: 'review_queue', source_ref: null}}),
+    });
+    fixture.detectChanges();
+    fixture.componentInstance.onAct({type: 'resume', params: {}});
+    return fixture.componentInstance.error();
+  }
+
+  it('says why a job cannot be resumed yet', () => {
+    expect(errorAfter({code: 'workspace_cleanup_in_progress', message: 'server text'}))
+      .toBe(translate('errors.code.workspace_cleanup_in_progress'));
+  });
+
+  it('shows a plain sentence as it is, and a general one without any', () => {
+    expect(errorAfter('This project is archived.')).toBe('This project is archived.');
+    expect(errorAfter(undefined)).toBe(translate('notifications.detail.actionFailed'));
   });
 });

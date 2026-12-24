@@ -2266,6 +2266,10 @@
         "workspaceCleanupReconciliationEnabled": {
           "type": "boolean"
         },
+        "uploadRetentionDays": {
+          "type": "integer",
+          "minimum": 0
+        },
         "workspaceSshKnownHosts": {
           "type": "string",
           "description": "OpenSSH known_hosts lines pinning external SSH hosts for workspace connector identities (connector drivers C1)."
@@ -3159,6 +3163,17 @@
         }
       }
     },
+    "email": {
+      "type": "object",
+      "properties": {
+        "smtp": {
+          "type": "object",
+          "properties": {
+            "timeoutSeconds": {"type": "integer", "minimum": 0}
+          }
+        }
+      }
+    },
     "workspace": {
       "type": "object",
       "additionalProperties": true,
@@ -3283,6 +3298,8 @@
           }
         },
         "imagePullTimeoutSeconds": {"type": "integer", "minimum": 60, "maximum": 3600},
+        "startRetries": {"type": "integer", "minimum": 0},
+        "unsavedKeepDays": {"type": "integer", "minimum": 0},
         "networkPolicy": {
           "type": "object",
           "properties": {

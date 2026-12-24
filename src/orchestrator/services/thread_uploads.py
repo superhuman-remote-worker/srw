@@ -421,11 +421,12 @@ class ZipExtractionRefused(Exception):
 #   shared across *every* zip in one upload request (MAX_FILES_PER_REQUEST
 #   payloads), not reset per archive. An earlier version of this module
 #   capped these per zip, which a full batch multiplies by 20 — ~6GB
-#   decompressed plus ~2GB still-referenced compressed payloads, ~24GB with
-#   MAX_CONCURRENT_VIRTUAL_UPLOADS=4 concurrent requests. Sized instead for
+#   decompressed a request, ~24GB with MAX_CONCURRENT_VIRTUAL_UPLOADS=4
+#   concurrent requests, on top of the compressed payloads
+#   (MAX_TOTAL_UPLOAD_BYTES a request). Sized instead for
 #   the *virtual* transport's real per-entry cost: RcloneObjectStore.put
 #   spawns one `rclone rcat` subprocess per key
-#   (src/core/backends/rclone.py:256), ~100ms observed. 100 entries is ~10s
+#   (src/shared/runtime/core/backends/rclone.py), ~100ms observed. 100 entries is ~10s
 #   of worst-case spawn time for the *whole request* — comfortably under a
 #   typical 30-60s proxy timeout, where 2,000 (~3.5 min) or a 20-zip batch
 #   at that rate (~1hr+) would die mid-write with the workspace partially

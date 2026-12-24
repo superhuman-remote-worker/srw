@@ -809,7 +809,8 @@
           "drafts_folder": "Drafts",
           "from_address": null,
           "recipient_allowlist": [],
-          "unattended_send": false
+          "unattended_send": false,
+          "connector_id": "d500000c-0000-0000-0000-00000000000c"
         }
       }
     ]
@@ -1494,7 +1495,8 @@
           "drafts_folder": "Drafts",
           "from_address": null,
           "recipient_allowlist": [],
-          "unattended_send": false
+          "unattended_send": false,
+          "connector_id": "d500000c-0000-0000-0000-00000000000c"
         }
       }
     ]
@@ -1530,7 +1532,8 @@
           "drafts_folder": "Drafts",
           "from_address": null,
           "recipient_allowlist": [],
-          "unattended_send": false
+          "unattended_send": false,
+          "connector_id": "d500000c-0000-0000-0000-00000000000c"
         }
       }
     ]
@@ -1566,7 +1569,8 @@
           "drafts_folder": "Drafts",
           "from_address": null,
           "recipient_allowlist": [],
-          "unattended_send": true
+          "unattended_send": true,
+          "connector_id": "d500000c-0000-0000-0000-00000000000c"
         }
       }
     ]
@@ -1607,7 +1611,7 @@
       }
     ]
   },
-  "email/second_mailbox_skipped": {
+  "email/two_mailboxes_forwarded": {
     "payload": [
       {
         "type": "email",
@@ -1641,10 +1645,40 @@
           "recipient_allowlist": [],
           "unattended_send": false
         }
+      },
+      {
+        "type": "email",
+        "name": "Sales inbox",
+        "description": "Customer support mailbox",
+        "connection_url": null,
+        "credentials": {
+          "backend": "imap_smtp",
+          "username": "support@example.test",
+          "password": "mail-secret",
+          "imap": {
+            "host": "imap.example.test",
+            "port": 993,
+            "security": "ssl"
+          },
+          "smtp": {
+            "host": "smtp.example.test",
+            "port": 465,
+            "security": "ssl"
+          }
+        },
+        "project_read_only": false,
+        "config": {
+          "access": "draft",
+          "folders": [
+            "INBOX",
+            "Support"
+          ],
+          "drafts_folder": "Drafts",
+          "from_address": "support@example.test",
+          "recipient_allowlist": [],
+          "unattended_send": false
+        }
       }
-    ],
-    "warnings": [
-      "Skipping additional email datasource 'Sales inbox': only one email datasource per job/session is supported"
     ]
   },
   "kb/config_needs_normalising": {

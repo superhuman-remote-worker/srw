@@ -166,6 +166,7 @@ def mail(
     smtp_error: Exception | None = None,
 ) -> Scenario:
     def install(monkeypatch, calls):
+        _probe_network(monkeypatch)
         imap_error = imaplib.IMAP4.error
 
         def imap_class(name):
@@ -173,12 +174,12 @@ def mail(
                 # The probe catches ``imaplib.IMAP4.error``; keep the real one.
                 error = imap_error
 
-                def __init__(self, host, port, timeout):
+                def __init__(self, host, port, timeout, **kwargs):
                     calls.append({f"imaplib.{name}": [host, port, timeout]})
                     if connect_error is not None:
                         raise connect_error
 
-                def starttls(self):
+                def starttls(self, **kwargs):
                     calls.append("imap.starttls")
 
                 def login(self, username, password):
@@ -199,10 +200,10 @@ def mail(
 
         def smtp_class(name):
             class Smtp:
-                def __init__(self, host, port, timeout):
+                def __init__(self, host, port, timeout, **kwargs):
                     calls.append({f"smtplib.{name}": [host, port, timeout]})
 
-                def starttls(self):
+                def starttls(self, **kwargs):
                     calls.append("smtp.starttls")
 
                 def ehlo(self):
@@ -230,7 +231,9 @@ def mail_probe_raises(error: Exception) -> Scenario:
     def install(monkeypatch, calls):
         from orchestrator.services.connector_drivers import mail
 
-        def probe(credentials, config):
+        _probe_network(monkeypatch)
+
+        def probe(credentials, config, **kwargs):
             calls.append("probe_email_connection")
             raise error
 
@@ -242,6 +245,8 @@ def mail_probe_raises(error: Exception) -> Scenario:
 #: What the probes' names resolve to (documentation range: public, so the
 #: address check passes on any project tier).
 PROBE_ADDRESSES = {
+    "imap.example.test": ("203.0.113.22",),
+    "smtp.example.test": ("203.0.113.23",),
     "api.github.com": ("203.0.113.20",),
     "git.example.test": ("203.0.113.21",),
 }

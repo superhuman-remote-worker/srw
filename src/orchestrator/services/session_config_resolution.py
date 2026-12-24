@@ -9,8 +9,9 @@ enforces.
 Layer order is the contract and is not reordered here:
 ``session_base`` -> account/system fallback (:func:`resolve_session_account_defaults`)
 -> DB expert (``metadata.expert_id``) -> project-expert link override -> thread
-``config_override`` -> credential injection. Sessions RE-RESOLVE on every
-(re)attach; there is no freeze.
+``config_override`` -> credential injection. A session with an execution
+snapshot gets that frozen config on every (re)attach; only a session from before
+snapshots re-resolves the layers.
 
 Properties moved unchanged:
 
@@ -71,6 +72,7 @@ from orchestrator.services.config_resolver import (
     inject_blob_credentials,
     resolve_config,
 )
+from orchestrator.services.dispatch_credentials import catalog_model_limits
 from orchestrator.services.grant_enforcement import (
     GrantDenied,
     strip_acknowledged_grants,
@@ -734,6 +736,9 @@ async def resolve_session_config(
                 grant_strip=_grant_strip,
                 db_refs=roster_refs,
                 skill_refs=skill_refs,
+                model_limits=await catalog_model_limits(
+                    base_defaults, project_overrides, expert_row=expert_row
+                ),
             )
         except SkillsResolutionError as exc:
             # A declared skill this person cannot get (expert_skills.md D3).

@@ -10,6 +10,9 @@ the lane switch (``stateless_vm_upgrade_handoff``, C2).
 
 from __future__ import annotations
 
+import asyncio
+import logging
+import posixpath
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -40,6 +43,11 @@ from shared.workspace_upgrade import (
     vm_upgrade_seed,
     workspace_upgrade_seed_from,
 )
+
+logger = logging.getLogger(__name__)
+
+#: How long an upgrade request waits for the number of files it will carry.
+FILE_COUNT_TIMEOUT_S = 5
 
 UPGRADE_TARGET_CHANGED = (
     "The upgrade's target changed while it was being prepared. Try the upgrade again."
@@ -118,6 +126,66 @@ async def resolve_upgrade_target(
     return "container"
 
 
+def _count_carried_files(spec: Mapping[str, Any], prefix: str) -> int | None:
+    from orchestrator.services.thread_uploads import MAX_FILE_SIZE
+    from shared.runtime.core.backends.rclone import RcloneObjectStore
+
+    store = RcloneObjectStore(
+        remote_type=str(spec["type"]),
+        config=spec.get("config") or {},
+        root=str(spec.get("root") or ""),
+        meta_timeout=FILE_COUNT_TIMEOUT_S,
+    )
+    try:
+        files = 0
+        for info in store.list(prefix):
+            name = info.key[len(prefix) :]
+            if name.startswith("cloud/"):
+                return None
+            if posixpath.basename(name) != ".keep" and info.size <= MAX_FILE_SIZE:
+                files += 1
+        return files
+    finally:
+        store.close()
+
+
+async def carried_file_count(
+    thread_id: str, *, backend: str | None, binding: Any
+) -> int | None:
+    """How many files an upgrade will copy, or None when that isn't known.
+
+    One listing of the old storage, by the rules of the agent's copy
+    (``agent.core.backends.seed``): neither the marker of an empty folder nor
+    a file over the copy limit is carried. A workspace with files under
+    ``cloud/`` has no number, because the copy leaves out the ones a folder of
+    the new workspace brings back. The number only informs the person who
+    waits, so no failure here stops the upgrade.
+    """
+    from orchestrator.services.virtual_workspace import virtual_workspace_rclone_spec
+    from orchestrator.services.workspace_binding import virtual_thread_backing_id
+
+    if backend == "none":
+        return 0
+    try:
+        spec = virtual_workspace_rclone_spec()
+        if backend != "virtual" or spec is None:
+            return None
+        if isinstance(binding, Mapping) and binding.get(
+            "backing_id"
+        ) != virtual_thread_backing_id(thread_id, spec):
+            return None
+        return await asyncio.to_thread(
+            _count_carried_files, spec, f"threads/{thread_id}/"
+        )
+    except Exception as exc:
+        logger.warning(
+            "Could not count the files of thread %s for its upgrade: %s",
+            thread_id,
+            exc,
+        )
+        return None
+
+
 async def prepare_stateless_container_upgrade(
     store: Any,
     thread: Mapping[str, Any],
@@ -159,6 +227,11 @@ async def prepare_stateless_container_upgrade(
     return {
         "upgrade_config": dict(record.get("upgrade_config") or {}),
         "upgrade_sources": record.get("upgrade_sources"),
+        "files": await carried_file_count(
+            str(thread["id"]),
+            backend=current,
+            binding=metadata_object(thread.get("metadata")).get("_workspace_binding"),
+        ),
     }
 
 
@@ -428,17 +501,27 @@ def workspace_upgrade_view(
     """The Session read's ``workspace_upgrade`` field (C1 container, C2 VM).
 
     An upgrade still running says when it was requested (``started_at``), so
-    the cockpit's upgrade card keeps counting across a reload.
+    the cockpit's upgrade card keeps counting across a reload, and how many
+    files it copies (``file_count``) when that was known at the start.
     """
     view = _workspace_upgrade_phase(thread, creation_view, latest_request)
+    if view is None or view["phase"] == "failed":
+        return view
     requested_at = latest_request.get("requested_at") if latest_request else None
-    if (
-        view is not None
-        and view["phase"] != "failed"
-        and isinstance(requested_at, datetime)
-    ):
+    if isinstance(requested_at, datetime):
         view["started_at"] = requested_at.isoformat()
+    files = _recorded_file_count(thread.get("metadata"))
+    if files is not None:
+        view["file_count"] = files
     return view
+
+
+def _recorded_file_count(metadata: Any) -> int | None:
+    """The number of files the running upgrade recorded with its copy source."""
+    marker = vm_upgrade_seed(metadata) or {}
+    source = workspace_upgrade_seed_from(metadata) or marker.get("source") or {}
+    files = source.get("files")
+    return files if type(files) is int and files >= 0 else None
 
 
 def _workspace_upgrade_phase(

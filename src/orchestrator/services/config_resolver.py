@@ -218,6 +218,7 @@ def resolve_config(
     grant_strip: Optional[Callable[[dict], dict]] = None,
     db_refs: Optional[dict] = None,
     skill_refs: Optional[dict] = None,
+    model_limits: Optional[dict] = None,
 ) -> dict:
     """Resolve the full agent config to a ``serialize_resolved_config``-shaped blob.
 
@@ -284,6 +285,10 @@ def resolve_config(
     preview) still gets ``tools.skills`` derived from the declaration (D4).
     Raises :class:`~shared.runtime.core.expert_skills.SkillsResolutionError`
     (a ``ValueError``) for a declared skill the runner cannot get.
+
+    ``model_limits`` holds the catalog's own limits per model id
+    (``dispatch_credentials.catalog_model_limits``). Those of the model the
+    layers settle on apply above its family's; an authored value wins.
     """
     if (
         expert_row
@@ -413,6 +418,24 @@ def resolve_config(
                 model_layer = "expert"
         data, prompts_override = build_expert_config(data, expert_row)
 
+    # The base's empty list is the disconnected default. Only an authored
+    # Expert list is a ceiling on what connector dispatch may add.
+    mail_ceiling = None
+    for authored in [
+        bundled_leaf,
+        *(
+            [expert_cfg, *expert_row.get("harness_config_layers", [])]
+            if expert_row
+            else []
+        ),
+    ]:
+        if (
+            isinstance(authored, dict)
+            and isinstance(authored.get("tools"), dict)
+            and "email" in authored["tools"]
+        ):
+            mail_ceiling = (data.get("tools") or {}).get("email")
+
     # Every remaining authored layer, normalised at birth. Layer-local
     # expansion is what lets deep_merge stay untouched: each layer is already
     # list[str] by the time it merges, so the existing "most specific layer
@@ -446,6 +469,11 @@ def resolve_config(
             if _names_model(layer):
                 model_layer = _source.split("-", 1)[0]
             data = deep_merge(data, layer)
+
+    if isinstance(mail_ceiling, list) and isinstance(data.get("tools"), dict):
+        from shared.datasource_policy import narrow_mail_tools
+
+        data["tools"] = narrow_mail_tools(data["tools"], {"email": mail_ceiling})
 
     # Infrastructure is selected independently of the Expert's private layers.
     # Keep the delivery format expected by the SRW harness, but never let an
@@ -558,6 +586,13 @@ def resolve_config(
 
     data = imply_skill_tool(data)
 
+    # Ahead of the roster, so a child on the parent's model gets its window too.
+    chat_model = (data.get("llm") or {}).get("model")
+    for key, value in ((model_limits or {}).get(chat_model) or {}).items():
+        if key not in explicit_llm_keys:
+            data["llm"][key] = value
+            explicit_llm_keys.add(key)
+
     # Roster materialisation: every `subagents.roster` entry becomes its fully
     # merged subagent-role config (pruning point 3 of 3 runs per entry inside).
     # The parent's llm is final here — an `inherit` entry copies the model the
@@ -613,6 +648,11 @@ def resolve_config(
 
     config = load_agent_config_from_dict(data, deployment_dir=deployment_dir)
     blob = serialize_resolved_config(config, model=config.llm.model)
+
+    if isinstance(mail_ceiling, list):
+        # A later live attachment replaces the connector-derived list.
+        # Carry the Expert's own limit separately, even when it is empty.
+        blob["agent"]["_expert_email_tools"] = mail_ceiling
 
     # Overlay the DB expert's prompt segments onto the resolved prompts so the
     # frozen blob matches what the render path emits: serialize_resolved_config

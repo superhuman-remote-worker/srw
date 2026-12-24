@@ -78,7 +78,7 @@ def reads(monkeypatch, generator_install):
     async def list_jobs(**_kwargs):
         return {"jobs": [dict(row) for row in rows], "total": len(rows)}
 
-    async def read_job(*, job_id, authorized_job, dependencies):
+    async def read_job(*, authorized_job, **_kwargs):
         return dict(authorized_job)
 
     async def approved(_request, _store):

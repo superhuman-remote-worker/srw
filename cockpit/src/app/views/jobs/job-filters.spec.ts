@@ -169,6 +169,12 @@ describe('parseJobFilters accepts both ParamMap shapes', () => {
 });
 
 describe('parseJobFilters discards invalid values (rule 3)', () => {
+  it('keeps waiting_for_reply and drops pending, which no job can have', () => {
+    expect(parseJobFilters({status: ['pending', 'waiting_for_reply']}).status).toEqual([
+      'waiting_for_reply',
+    ]);
+  });
+
   it('drops an unknown status and keeps the rest', () => {
     expect(parseJobFilters({status: ['failed', 'exploded', 'paused']}).status).toEqual([
       'failed',

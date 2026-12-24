@@ -88,6 +88,26 @@ describe('workspace upgrade progress', () => {
     expect(label('next')).toBe('chat.workspaceUpgrade.steps.startingWorkspace');
   });
 
+  it('the last step says that it connects and copies, with the number of files when known', () => {
+    const last = (files: number | null) => {
+      const { labelKey, labelParams } = upgradeProgressRows(
+        { ...startUpgradeProgress('sandbox', null, 0), files },
+        0,
+      )[2];
+      return { labelKey, labelParams };
+    };
+    const steps = 'chat.workspaceUpgrade.steps';
+    expect(last(null)).toEqual({ labelKey: `${steps}.connecting`, labelParams: undefined });
+    expect(last(55)).toEqual({ labelKey: `${steps}.connectingCount`, labelParams: { count: 55 } });
+    expect(last(0)).toEqual({ labelKey: `${steps}.connectingNoFiles`, labelParams: undefined });
+  });
+
+  it('a reload takes the number of files from the read', () => {
+    const view = { target_tier: 'sandbox', phase: 'provisioning' };
+    expect(resumeUpgradeProgress({ ...view, file_count: 55 }, 0)?.files).toBe(55);
+    expect(resumeUpgradeProgress(view, 0)?.files).toBeNull();
+  });
+
   it('titles the card by template, then by tier', () => {
     expect(upgradeCardTitle(startUpgradeProgress('next', 'vm-big', 0))).toEqual({
       key: 'chat.workspaceUpgrade.card.titleTemplate',

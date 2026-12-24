@@ -698,18 +698,23 @@ Copyright 2016-2021, Andrew Svetlov and aio-libs team
 | [@angular-devkit/core](https://www.npmjs.com/package/@angular-devkit/core) | 21.2.19 | MIT | ALLOW |
 | [@angular-devkit/schematics](https://www.npmjs.com/package/@angular-devkit/schematics) | 21.2.19 | MIT | ALLOW |
 | [@angular/cdk](https://www.npmjs.com/package/@angular/cdk) | 21.2.14 | MIT | ALLOW |
-| [@angular/common](https://www.npmjs.com/package/@angular/common) | 21.2.19 | MIT | ALLOW |
-| [@angular/compiler](https://www.npmjs.com/package/@angular/compiler) | 21.2.19 | MIT | ALLOW |
-| [@angular/core](https://www.npmjs.com/package/@angular/core) | 21.2.19 | MIT | ALLOW |
-| [@angular/forms](https://www.npmjs.com/package/@angular/forms) | 21.2.19 | MIT | ALLOW |
-| [@angular/platform-browser](https://www.npmjs.com/package/@angular/platform-browser) | 21.2.19 | MIT | ALLOW |
-| [@angular/platform-server](https://www.npmjs.com/package/@angular/platform-server) | 21.2.19 | MIT | ALLOW |
+| [@angular/common](https://www.npmjs.com/package/@angular/common) | 21.2.25 | MIT | ALLOW |
+| [@angular/compiler](https://www.npmjs.com/package/@angular/compiler) | 21.2.25 | MIT | ALLOW |
+| [@angular/core](https://www.npmjs.com/package/@angular/core) | 21.2.25 | MIT | ALLOW |
+| [@angular/forms](https://www.npmjs.com/package/@angular/forms) | 21.2.25 | MIT | ALLOW |
+| [@angular/platform-browser](https://www.npmjs.com/package/@angular/platform-browser) | 21.2.25 | MIT | ALLOW |
+| [@angular/platform-server](https://www.npmjs.com/package/@angular/platform-server) | 21.2.25 | MIT | ALLOW |
 | [@angular/pwa](https://www.npmjs.com/package/@angular/pwa) | 21.2.19 | MIT | ALLOW |
-| [@angular/router](https://www.npmjs.com/package/@angular/router) | 21.2.19 | MIT | ALLOW |
-| [@angular/service-worker](https://www.npmjs.com/package/@angular/service-worker) | 21.2.19 | MIT | ALLOW |
-| [@angular/ssr](https://www.npmjs.com/package/@angular/ssr) | 21.2.19 | MIT | ALLOW |
+| [@angular/router](https://www.npmjs.com/package/@angular/router) | 21.2.25 | MIT | ALLOW |
+| [@angular/service-worker](https://www.npmjs.com/package/@angular/service-worker) | 21.2.25 | MIT | ALLOW |
+| [@angular/ssr](https://www.npmjs.com/package/@angular/ssr) | 21.2.27 | MIT | ALLOW |
 | [@babel/code-frame](https://www.npmjs.com/package/@babel/code-frame) | 7.29.7 | MIT | ALLOW |
 | [@babel/helper-validator-identifier](https://www.npmjs.com/package/@babel/helper-validator-identifier) | 7.29.7 | MIT | ALLOW |
+| [@fontsource-variable/material-symbols-outlined](https://www.npmjs.com/package/@fontsource-variable/material-symbols-outlined) | 5.3.13 | OFL-1.1 | ALLOW |
+| [@fontsource/cinzel](https://www.npmjs.com/package/@fontsource/cinzel) | 5.3.1 | OFL-1.1 | ALLOW |
+| [@fontsource/cormorant-garamond](https://www.npmjs.com/package/@fontsource/cormorant-garamond) | 5.3.1 | OFL-1.1 | ALLOW |
+| [@fontsource/inter](https://www.npmjs.com/package/@fontsource/inter) | 5.3.2 | OFL-1.1 | ALLOW |
+| [@fontsource/jetbrains-mono](https://www.npmjs.com/package/@fontsource/jetbrains-mono) | 5.3.1 | OFL-1.1 | ALLOW |
 | [@jridgewell/sourcemap-codec](https://www.npmjs.com/package/@jridgewell/sourcemap-codec) | 1.5.5 | MIT | ALLOW |
 | [@jsverse/transloco](https://www.npmjs.com/package/@jsverse/transloco) | 8.4.0 | MIT | ALLOW |
 | [@jsverse/transloco-locale](https://www.npmjs.com/package/@jsverse/transloco-locale) | 8.4.0 | MIT | ALLOW |
@@ -725,7 +730,7 @@ Copyright 2016-2021, Andrew Svetlov and aio-libs team
 | [angular-split](https://www.npmjs.com/package/angular-split) | 20.0.0 | Apache-2.0 | ALLOW |
 | [ansi-regex](https://www.npmjs.com/package/ansi-regex) | 6.2.2 | MIT | ALLOW |
 | [argparse](https://www.npmjs.com/package/argparse) | 2.0.1 | Python-2.0 | ALLOW |
-| [body-parser](https://www.npmjs.com/package/body-parser) | 2.3.0 | MIT | ALLOW |
+| [body-parser](https://www.npmjs.com/package/body-parser) | 2.4.0 | MIT | ALLOW |
 | [bytes](https://www.npmjs.com/package/bytes) | 3.1.2 | MIT | ALLOW |
 | [call-bind-apply-helpers](https://www.npmjs.com/package/call-bind-apply-helpers) | 1.0.2 | MIT | ALLOW |
 | [call-bound](https://www.npmjs.com/package/call-bound) | 1.0.4 | MIT | ALLOW |
@@ -736,8 +741,9 @@ Copyright 2016-2021, Andrew Svetlov and aio-libs team
 | [clipboard](https://www.npmjs.com/package/clipboard) | 2.0.11 | MIT | ALLOW |
 | [commander](https://www.npmjs.com/package/commander) | 8.3.0 | MIT | ALLOW |
 | [content-disposition](https://www.npmjs.com/package/content-disposition) | 1.1.0 | MIT | ALLOW |
-| [content-type](https://www.npmjs.com/package/content-type) | 2.0.0 | MIT | ALLOW |
+| [content-type](https://www.npmjs.com/package/content-type) | 2.1.0 | MIT | ALLOW |
 | [content-type](https://www.npmjs.com/package/content-type) | 1.0.5 | MIT | ALLOW |
+| [content-type](https://www.npmjs.com/package/content-type) | 2.0.0 | MIT | ALLOW |
 | [cookie](https://www.npmjs.com/package/cookie) | 0.7.2 | MIT | ALLOW |
 | [cookie-signature](https://www.npmjs.com/package/cookie-signature) | 1.2.2 | MIT | ALLOW |
 | [cose-base](https://www.npmjs.com/package/cose-base) | 2.2.0 | MIT | ALLOW |
@@ -750,13 +756,12 @@ Copyright 2016-2021, Andrew Svetlov and aio-libs team
 | [delegate](https://www.npmjs.com/package/delegate) | 3.2.0 | MIT | ALLOW |
 | [depd](https://www.npmjs.com/package/depd) | 2.0.0 | MIT | ALLOW |
 | [dexie](https://www.npmjs.com/package/dexie) | 4.4.4 | Apache-2.0 | ALLOW |
-| [dompurify](https://www.npmjs.com/package/dompurify) | 3.4.13 | (MPL-2.0 OR Apache-2.0) | ALLOW |
-| [dompurify](https://www.npmjs.com/package/dompurify) | 3.2.7 | (MPL-2.0 OR Apache-2.0) | ALLOW |
+| [dompurify](https://www.npmjs.com/package/dompurify) | 3.5.1 | (MPL-2.0 OR Apache-2.0) | ALLOW |
 | [dunder-proto](https://www.npmjs.com/package/dunder-proto) | 1.0.1 | MIT | ALLOW |
 | [ee-first](https://www.npmjs.com/package/ee-first) | 1.1.1 | MIT | ALLOW |
 | [encodeurl](https://www.npmjs.com/package/encodeurl) | 2.0.0 | MIT | ALLOW |
 | [entities](https://www.npmjs.com/package/entities) | 6.0.1 | BSD-2-Clause | ALLOW |
-| [entities](https://www.npmjs.com/package/entities) | 8.0.0 | BSD-2-Clause | ALLOW |
+| [entities](https://www.npmjs.com/package/entities) | 9.0.0 | BSD-2-Clause | ALLOW |
 | [error-ex](https://www.npmjs.com/package/error-ex) | 1.3.4 | MIT | ALLOW |
 | [es-define-property](https://www.npmjs.com/package/es-define-property) | 1.0.1 | MIT | ALLOW |
 | [es-errors](https://www.npmjs.com/package/es-errors) | 1.3.0 | MIT | ALLOW |
@@ -765,7 +770,7 @@ Copyright 2016-2021, Andrew Svetlov and aio-libs team
 | [etag](https://www.npmjs.com/package/etag) | 1.8.1 | MIT | ALLOW |
 | [express](https://www.npmjs.com/package/express) | 5.2.1 | MIT | ALLOW |
 | [fast-deep-equal](https://www.npmjs.com/package/fast-deep-equal) | 3.1.3 | MIT | ALLOW |
-| [fast-uri](https://www.npmjs.com/package/fast-uri) | 3.1.5 | BSD-3-Clause | ALLOW |
+| [fast-uri](https://www.npmjs.com/package/fast-uri) | 3.1.7 | BSD-3-Clause | ALLOW |
 | [finalhandler](https://www.npmjs.com/package/finalhandler) | 2.1.1 | MIT | ALLOW |
 | [forwarded](https://www.npmjs.com/package/forwarded) | 0.2.0 | MIT | ALLOW |
 | [fresh](https://www.npmjs.com/package/fresh) | 2.0.0 | MIT | ALLOW |
@@ -787,7 +792,7 @@ Copyright 2016-2021, Andrew Svetlov and aio-libs team
 | [is-promise](https://www.npmjs.com/package/is-promise) | 4.0.0 | MIT | ALLOW |
 | [is-unicode-supported](https://www.npmjs.com/package/is-unicode-supported) | 2.1.0 | MIT | ALLOW |
 | [js-tokens](https://www.npmjs.com/package/js-tokens) | 4.0.0 | MIT | ALLOW |
-| [js-yaml](https://www.npmjs.com/package/js-yaml) | 4.3.1 | MIT | ALLOW |
+| [js-yaml](https://www.npmjs.com/package/js-yaml) | 4.3.2 | MIT | ALLOW |
 | [json-parse-even-better-errors](https://www.npmjs.com/package/json-parse-even-better-errors) | 2.3.1 | MIT | ALLOW |
 | [json-schema-traverse](https://www.npmjs.com/package/json-schema-traverse) | 1.0.0 | MIT | ALLOW |
 | [jsonc-parser](https://www.npmjs.com/package/jsonc-parser) | 3.3.1 | MIT | ALLOW |
@@ -816,7 +821,7 @@ Copyright 2016-2021, Andrew Svetlov and aio-libs team
 | [ora](https://www.npmjs.com/package/ora) | 9.3.0 | MIT | ALLOW |
 | [parent-module](https://www.npmjs.com/package/parent-module) | 1.0.1 | MIT | ALLOW |
 | [parse-json](https://www.npmjs.com/package/parse-json) | 5.2.0 | MIT | ALLOW |
-| [parse5](https://www.npmjs.com/package/parse5) | 8.0.1 | MIT | ALLOW |
+| [parse5](https://www.npmjs.com/package/parse5) | 8.1.1 | MIT | ALLOW |
 | [parse5-html-rewriting-stream](https://www.npmjs.com/package/parse5-html-rewriting-stream) | 8.0.0 | MIT | ALLOW |
 | [parse5-sax-parser](https://www.npmjs.com/package/parse5-sax-parser) | 8.0.0 | MIT | ALLOW |
 | [parseurl](https://www.npmjs.com/package/parseurl) | 1.3.3 | MIT | ALLOW |
@@ -825,8 +830,8 @@ Copyright 2016-2021, Andrew Svetlov and aio-libs team
 | [picocolors](https://www.npmjs.com/package/picocolors) | 1.1.1 | ISC | ALLOW |
 | [picomatch](https://www.npmjs.com/package/picomatch) | 4.0.5 | MIT | ALLOW |
 | [prismjs](https://www.npmjs.com/package/prismjs) | 1.30.0 | MIT | ALLOW |
-| [proxy-addr](https://www.npmjs.com/package/proxy-addr) | 2.0.7 | MIT | ALLOW |
-| [qs](https://www.npmjs.com/package/qs) | 6.15.3 | BSD-3-Clause | ALLOW |
+| [proxy-addr](https://www.npmjs.com/package/proxy-addr) | 2.0.8 | MIT | ALLOW |
+| [qs](https://www.npmjs.com/package/qs) | 6.16.1 | BSD-3-Clause | ALLOW |
 | [range-parser](https://www.npmjs.com/package/range-parser) | 1.3.0 | MIT | ALLOW |
 | [raw-body](https://www.npmjs.com/package/raw-body) | 3.0.2 | MIT | ALLOW |
 | [require-from-string](https://www.npmjs.com/package/require-from-string) | 2.0.2 | MIT | ALLOW |

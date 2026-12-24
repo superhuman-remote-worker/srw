@@ -26,10 +26,13 @@ import {
 function createFixture(options: {
   draft?: boolean;
   threadId?: string;
+  /** The URL's `?project=`. */
+  project?: string;
   thread?: Record<string, unknown>;
 } = {}): {
   component: ChatPageComponent;
   params: BehaviorSubject<ReturnType<typeof convertToParamMap>>;
+  queryParams: BehaviorSubject<ReturnType<typeof convertToParamMap>>;
   chat: {
     threadId: ReturnType<typeof signal<string | null>>;
     isConnected: ReturnType<typeof signal<boolean>>;
@@ -65,6 +68,7 @@ function createFixture(options: {
   const params = new BehaviorSubject(
     convertToParamMap(options.threadId ? {threadId: options.threadId} : {}),
   );
+  const queryParams = new BehaviorSubject(convertToParamMap(options.project ? {project: options.project} : {}));
   const chat = {
     threadId: signal<string | null>(null),
     deletedThreadId: signal<string | null>(null),
@@ -123,6 +127,7 @@ function createFixture(options: {
         useValue: {
           snapshot: {data: {draft: options.draft === true}},
           paramMap: params.asObservable(),
+          queryParamMap: queryParams.asObservable(),
         },
       },
       {provide: Router, useValue: router},
@@ -145,6 +150,7 @@ function createFixture(options: {
   return {
     component: TestBed.inject(ChatPageComponent),
     params,
+    queryParams,
     chat,
     canvas,
     viewport,
@@ -215,6 +221,9 @@ function childMessage(id: string, content: string): PersistentThreadMessage {
   };
 }
 
+// A closed Canvas is remembered per session on this device.
+beforeEach(() => window.localStorage.clear());
+
 describe('ChatPageComponent Canvas route selection', () => {
   afterEach(() => TestBed.resetTestingModule());
 
@@ -267,10 +276,23 @@ describe('ChatPageComponent Canvas route selection', () => {
     expect(canvas.selectThread).toHaveBeenCalledOnce();
     expect(canvas.selectThread).toHaveBeenCalledWith(null);
     expect(chat.enterDraftSession).toHaveBeenCalledOnce();
+    expect(chat.enterDraftSession).toHaveBeenCalledWith(null);
     expect(chat.connect).not.toHaveBeenCalled();
 
     params.next(convertToParamMap({threadId: 'ignored-on-draft-route'}));
     expect(canvas.selectThread).toHaveBeenCalledOnce();
+  });
+
+  it('opens a new chat in the project the URL names, again when it changes', () => {
+    const {component, queryParams, chat} = createFixture({draft: true, project: 'p-hotel'});
+    component.ngOnInit();
+    expect(chat.enterDraftSession.mock.calls).toEqual([['p-hotel']]);
+
+    // New chat in the rail, from this very page: the same component, no project.
+    queryParams.next(convertToParamMap({}));
+    // Any other parameter leaves the draft alone.
+    queryParams.next(convertToParamMap({utm: 'x'}));
+    expect(chat.enterDraftSession.mock.calls).toEqual([['p-hotel'], [null]]);
   });
 
   it('does not reconnect a ready session whose EventSource has not opened yet', () => {
@@ -327,6 +349,94 @@ describe('ChatPageComponent Canvas route selection', () => {
     expect(component.canvasOpen()).toBe(false);
 
     canvas.state.set(presentedState(3, 'output/other.md'));
+    TestBed.tick();
+    expect(component.canvasOpen()).toBe(true);
+  });
+
+  /** Enter the session's page as a fresh visit: new component, same device. */
+  const visit = (threadId: string, state: CanvasState) => {
+    TestBed.resetTestingModule();
+    const fixture = createFixture({threadId});
+    fixture.component.ngOnInit();
+    TestBed.tick();
+    fixture.canvas.state.set(state);
+    TestBed.tick();
+    return fixture;
+  };
+
+  it('keeps a closed Canvas closed when its state is reloaded through nothing', () => {
+    const {component, canvas} = visit('thread-1', presentedState(1));
+    component.closeCanvas();
+
+    canvas.state.set(null);
+    TestBed.tick();
+    canvas.state.set(presentedState(1));
+    TestBed.tick();
+
+    expect(component.canvasOpen()).toBe(false);
+  });
+
+  it('keeps a closed Canvas closed on the next visit and after a session switch', () => {
+    visit('thread-1', presentedState(1)).component.closeCanvas();
+
+    const {component, canvas, params} = visit('thread-1', presentedState(1));
+    expect(component.canvasOpen()).toBe(false);
+    expect(component.canvasPending()).toBe(false);
+
+    // Another session still opens its own Canvas, with the same file name.
+    canvas.state.set(null);
+    params.next(convertToParamMap({threadId: 'thread-2'}));
+    canvas.state.set(presentedState(1));
+    TestBed.tick();
+    expect(component.canvasOpen()).toBe(true);
+
+    canvas.state.set(null);
+    params.next(convertToParamMap({threadId: 'thread-1'}));
+    canvas.state.set(presentedState(1));
+    TestBed.tick();
+    expect(component.canvasOpen()).toBe(false);
+  });
+
+  it('opens another source on the next visit after a close', () => {
+    visit('thread-1', presentedState(1)).component.closeCanvas();
+    expect(visit('thread-1', presentedState(2, 'output/other.md')).component.canvasOpen()).toBe(true);
+  });
+
+  it('opens a closed source that is presented again after another one', () => {
+    const {component, canvas} = visit('thread-1', presentedState(1));
+    component.closeCanvas();
+    canvas.state.set(presentedState(2, 'output/other.md'));
+    TestBed.tick();
+    component.closeCanvas();
+    canvas.state.set(presentedState(3));
+    TestBed.tick();
+    expect(component.canvasOpen()).toBe(true);
+    expect(visit('thread-1', presentedState(3)).component.canvasOpen()).toBe(true);
+  });
+
+  it('opens the same source again when the other one was left open', () => {
+    const {component, canvas} = visit('thread-1', presentedState(1));
+    component.closeCanvas();
+    canvas.state.set(presentedState(2, 'output/other.md'));
+    TestBed.tick();
+    canvas.state.set(presentedState(3));
+    TestBed.tick();
+    expect(component.canvasOpen()).toBe(true);
+  });
+
+  it('forgets the close once the user opens the Canvas again', () => {
+    const {component} = visit('thread-1', presentedState(1));
+    component.closeCanvas();
+    component.openCanvas();
+    expect(visit('thread-1', presentedState(1)).component.canvasOpen()).toBe(true);
+  });
+
+  it('opens a source presented again after the Canvas was cleared', () => {
+    const {component, canvas} = visit('thread-1', presentedState(1));
+    component.closeCanvas();
+    canvas.state.set({...presentedState(2), source: null, status: 'cleared'});
+    TestBed.tick();
+    canvas.state.set(presentedState(3));
     TestBed.tick();
     expect(component.canvasOpen()).toBe(true);
   });

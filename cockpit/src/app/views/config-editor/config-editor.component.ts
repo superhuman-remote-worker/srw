@@ -35,7 +35,7 @@ interface SchemaNode {
 
 const SKIP_KEYS = new Set([
   '$schema', 'agent_id', 'display_name', 'description', 'icon', 'color', 'tags',
-  'tools', 'instruction_files', 'connections',
+  'tools', 'instruction_files', 'connections', 'skills',
 ]);
 
 function humanize(key: string): string {
@@ -521,7 +521,7 @@ function getNestedValue(obj: unknown, path: string): unknown {
 
     .form-range {
       flex: 1;
-      accent-color: var(--accent-color, var(--accent-color));
+      accent-color: var(--range-accent);
       cursor: pointer;
     }
 

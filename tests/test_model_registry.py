@@ -443,7 +443,7 @@ class TestUnknownModels:
         with pytest.raises(UnknownModelError) as exc_info:
             await resolve_model("never-heard-of")
         msg = str(exc_info.value)
-        assert "Admin → Models" in msg or "Admin -> Models" in msg
+        assert "Settings → Models" in msg or "Settings -> Models" in msg
         assert "system endpoint" in msg
 
     @pytest.mark.asyncio
@@ -611,3 +611,20 @@ class TestCatalogLookup:
             "model_id": "openrouter/openai/text-embedding-3-large",
             "capability": "embedding",
         }
+
+
+class TestMatrixSettings:
+    def test_every_family_setting_is_one_the_code_knows(self):
+        """A key nothing reads promises an effect it does not have: the loader
+        drops it. Gemma's repetition and frequency penalties were two."""
+        root = Path(__file__).resolve().parents[1]
+        matrix = yaml.safe_load((root / "config/model_config_matrix.yaml").read_text())
+        code = "\n".join(p.read_text() for p in (root / "src").rglob("*.py"))
+        unknown = {
+            (family, key)
+            for family, block in matrix.items()
+            if isinstance(block, dict)
+            for key in block.get("settings") or {}
+            if key not in code
+        }
+        assert unknown == set()

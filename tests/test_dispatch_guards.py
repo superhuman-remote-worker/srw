@@ -8,8 +8,13 @@ knowledge-history/done/preemption_before_first_checkpoint_replays_job_opening.md
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
+from unittest.mock import AsyncMock
+
+import asyncpg
 import pytest
 
+from orchestrator.database.postgres import PostgresDB
 from orchestrator.services.dispatch_guards import (
     VM_ATTENTION,
     VM_CAPACITY_POLL,
@@ -61,6 +66,50 @@ class TestResumeLaneApplies:
             assert not resume_lane_applies({"status": status}, has_checkpoint=True), (
                 status
             )
+
+
+class TestJobHasCheckpoint:
+    """The probe behind the lane choice (``PostgresDB.job_has_checkpoint``)."""
+
+    async def _probe(self, monkeypatch, error: Exception) -> bool:
+        monkeypatch.setenv("CHECKPOINTER_BACKEND", "postgres")
+        connection = AsyncMock()
+        connection.fetchval.side_effect = error
+
+        @asynccontextmanager
+        async def acquire():
+            yield connection
+
+        db = PostgresDB(connection_string="postgresql://unused")
+        monkeypatch.setattr(db, "acquire", acquire)
+        return await db.job_has_checkpoint("job-1")
+
+    @pytest.fixture(autouse=True)
+    def _one_database(self, monkeypatch):
+        for name in ("DB_URL", "USER", "PASSWORD", "HOST", "PORT", "DB"):
+            monkeypatch.delenv(f"CHECKPOINT_{name}", raising=False)
+
+    @pytest.mark.asyncio
+    async def test_a_missing_table_means_no_job_ever_ran(self, monkeypatch, caplog):
+        error = asyncpg.UndefinedTableError('relation "checkpoints" does not exist')
+
+        assert await self._probe(monkeypatch, error) is False
+        assert "probe failed" not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_a_missing_table_proves_nothing_about_a_dedicated_store(
+        self, monkeypatch
+    ):
+        monkeypatch.setenv("CHECKPOINT_DB_URL", "postgresql://elsewhere/checkpoints")
+        error = asyncpg.UndefinedTableError('relation "checkpoints" does not exist')
+
+        assert await self._probe(monkeypatch, error) is True
+
+    @pytest.mark.asyncio
+    async def test_any_other_error_still_assumes_a_checkpoint(self, monkeypatch):
+        error = asyncpg.InterfaceError("connection is closed")
+
+        assert await self._probe(monkeypatch, error) is True
 
 
 class TestPreemptionBlockedReason:

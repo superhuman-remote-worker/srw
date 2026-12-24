@@ -22,6 +22,8 @@ export function workspaceLifecycleReasonKey(reason: string): string {
   if (reason === 'disk_goes_with_vm') return 'jobs.lifecycle.reason.diskGoesWithVm';
   if (reason === 'execution_manifest_changed') return 'jobs.lifecycle.reason.settingsChanged';
   if (reason === 'job_admission_expired') return 'jobs.lifecycle.reason.timeLimitPassed';
+  if (reason === 'snapshot_failed') return 'jobs.lifecycle.reason.snapshotFailed';
+  if (reason === 'workspace_unreachable') return 'jobs.lifecycle.reason.workspaceUnreachable';
   return 'jobs.lifecycle.reason.attention';
 }
 

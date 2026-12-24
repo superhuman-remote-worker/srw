@@ -255,10 +255,11 @@ func TestRunSendsWhatWasAskedAndNothingElse(t *testing.T) {
 	if code != 0 || out != "job/"+jobID+" created\n" {
 		t.Fatalf("%d %q %s", code, out, errOut)
 	}
-	// Only the task, and the connector default the Cockpit's form uses.
+	// Only the task, the connector default the Cockpit's form uses, and the
+	// key that makes the request safe to repeat.
 	sent := (*created)[0]
 	delete(sent, "_query")
-	if len(sent) != 2 || sent["description"] != "Summarise the open issues" || sent["use_datasource_defaults"] != true {
+	if len(sent) != 3 || sent["idempotency_key"] == nil || sent["description"] != "Summarise the open issues" || sent["use_datasource_defaults"] != true {
 		t.Errorf("a bare run: %v", sent)
 	}
 
@@ -415,17 +416,119 @@ func TestRunWaitExitsByTheOutcomeAndPrintsTheIdFirst(t *testing.T) {
 	}
 }
 
-func TestALostAnswerToRunIsOutcomeUnknown(t *testing.T) {
+// lostCreations answers POST /api/jobs, but only from the request after the
+// first `lost` ones on; those are received and their answers are lost.
+func lostCreations(h *harness, lost int) *[]map[string]any {
+	sent := &[]map[string]any{}
+	h.handle("POST /api/jobs", func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		*sent = append(*sent, body)
+		if len(*sent) <= lost {
+			if connection, _, err := w.(http.Hijacker).Hijack(); err == nil {
+				connection.Close()
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": jobID})
+	})
+	return sent
+}
+
+func TestRunSendsANewKeyEachTime(t *testing.T) {
 	h := newHarness(t)
 	h.login()
-	h.handle("POST /api/jobs", func(w http.ResponseWriter, _ *http.Request) {
-		if connection, _, err := w.(http.Hijacker).Hijack(); err == nil {
-			connection.Close()
+	created := h.record("POST /api/jobs", 200, map[string]any{"id": jobID})
+	h.run("", "run", "Task")
+	h.run("", "run", "Task")
+	h.run("", "run", "Task", "--idempotency-key", "pipeline-7")
+	first, second := (*created)[0]["idempotency_key"], (*created)[1]["idempotency_key"]
+	if first == "" || first == nil || first == second || (*created)[2]["idempotency_key"] != "pipeline-7" {
+		t.Errorf("keys: %v %v %v", first, second, (*created)[2]["idempotency_key"])
+	}
+	for name, key := range map[string]string{"empty": "", "long": strings.Repeat("k", 129)} {
+		if _, errOut, code := h.run("", "run", "Task", "--idempotency-key", key); code != exit.Usage || !strings.Contains(errOut, "1 to 128") {
+			t.Errorf("%s key: %d %s", name, code, errOut)
 		}
-	})
+	}
+	if len(*created) != 3 {
+		t.Errorf("a refused key was sent: %v", *created)
+	}
+}
+
+func TestRunAsksAgainWithTheSameKeyWhenTheAnswerIsLost(t *testing.T) {
+	h := newHarness(t)
+	h.login()
+	h.record("GET /api/version", 200, map[string]any{"release_version": "9.9.9", "job_idempotency_key": true})
+	sent := lostCreations(h, 2)
+	out, errOut, code := h.run("", "run", "Task")
+	if code != exit.OK || out != "job/"+jobID+" created\n" {
+		t.Fatalf("%d %q %s", code, out, errOut)
+	}
+	want(t, errOut, "The answer did not arrive", "Asking again for the job")
+	if len(*sent) != 3 {
+		t.Fatalf("sent %d times", len(*sent))
+	}
+	for _, body := range *sent {
+		if body["idempotency_key"] != (*sent)[0]["idempotency_key"] || body["description"] != "Task" {
+			t.Errorf("another request was sent: %v", body)
+		}
+	}
+}
+
+func TestRunGivesUpWithTheKeyThatGetsTheJob(t *testing.T) {
+	h := newHarness(t)
+	h.login()
+	h.record("GET /api/version", 200, map[string]any{"release_version": "9.9.9", "job_idempotency_key": true})
+	sent := lostCreations(h, 99)
 	_, errOut, code := h.run("", "run", "Task")
-	if code != exit.Unknown || !strings.Contains(errOut, "srw get jobs") {
-		t.Errorf("%d %s", code, errOut)
+	if code != exit.Unknown || len(*sent) != 5 {
+		t.Fatalf("%d after %d tries: %s", code, len(*sent), errOut)
+	}
+	want(t, errOut, "--idempotency-key "+(*sent)[0]["idempotency_key"].(string), "srw get jobs")
+}
+
+// An older server ignores the key: sending the request again would start a
+// second job.
+func TestALostAnswerOfAnOlderServerIsOutcomeUnknown(t *testing.T) {
+	for name, version := range map[string]any{
+		"no version route": nil,
+		"no such feature":  map[string]any{"release_version": "0.6.1"},
+	} {
+		h := newHarness(t)
+		h.login()
+		if version != nil {
+			h.record("GET /api/version", 200, version)
+		} else {
+			h.record("GET /api/version", 404, map[string]any{"detail": "Not Found"})
+		}
+		sent := lostCreations(h, 1)
+		_, errOut, code := h.run("", "run", "Task")
+		if code != exit.Unknown || !strings.Contains(errOut, "srw get jobs") || len(*sent) != 1 {
+			t.Errorf("%s: %d after %d requests: %s", name, code, len(*sent), errOut)
+		}
+	}
+}
+
+// While the server restarts, something in front of it answers a 404 or a
+// page. That does not say the server is an older one.
+func TestRunWaitsForARestartingServerBeforeItAsksAgain(t *testing.T) {
+	h := newHarness(t)
+	h.login()
+	asked := 0
+	h.handle("GET /api/version", func(w http.ResponseWriter, _ *http.Request) {
+		if asked++; asked == 1 {
+			http.Error(w, "404 page not found", 404)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"release_version": "9.9.9", "job_idempotency_key": true}`))
+	})
+	sent := lostCreations(h, 1)
+	out, errOut, code := h.run("", "run", "Task")
+	if code != exit.OK || out != "job/"+jobID+" created\n" || asked != 2 || len(*sent) != 2 {
+		t.Errorf("%d %q after %d requests: %s", code, out, len(*sent), errOut)
 	}
 }
 
@@ -824,6 +927,25 @@ func TestResumeWithFeedbackAsksAgainWhileTheServerFinishesTheStop(t *testing.T) 
 	}
 }
 
+// A job in review is not resumed by accident: the refusal is shown at once.
+func TestResumeWithoutFeedbackAtAReviewSaysWhatIsMissing(t *testing.T) {
+	h := newHarness(t)
+	h.login()
+	progressOf(h, "pending_review")
+	asked := 0
+	h.handle("POST "+jobRoute("/resume"), func(w http.ResponseWriter, _ *http.Request) {
+		asked++
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(422)
+		w.Write([]byte(`{"detail":{"code":"feedback_required","message":"This job stopped for a review. Send feedback with the resume."}}`))
+	})
+	_, errOut, code := h.run("", "resume", jobID)
+	if code == exit.OK || asked != 1 {
+		t.Fatalf("%d after %d requests", code, asked)
+	}
+	want(t, errOut, "This job stopped for a review. Send feedback with the resume.")
+}
+
 func jobRow(id, status, title string, root bool) map[string]any {
 	return map[string]any{
 		"id": id, "status": status, "title": title, "description": "The task\nwith more", "expert_display_name": "Scholar",
@@ -871,7 +993,7 @@ func TestGetJobs(t *testing.T) {
 	}
 	h.stdoutTerminal = false
 	// One job: the server's object as JSON; in the table the names come
-	// from the list row, because the detail has neither.
+	// from the list row where the detail has none.
 	detail := jobRow(jobID, "completed", "One job", true)
 	delete(detail, "expert_display_name")
 	delete(detail, "project_name")
@@ -894,13 +1016,63 @@ func TestGetJobs(t *testing.T) {
 	}
 }
 
+// A job whose Expert is not a bundled one stores the framework root its
+// configuration extends. That names no Expert, so srw never prints it.
+func TestAJobsExpertIsNeverAFrameworkRoot(t *testing.T) {
+	h := newHarness(t)
+	h.login()
+	listsOf(h)
+	unnamed := func(config string) map[string]any {
+		job := jobRow(jobID, "completed", "Graph", true)
+		delete(job, "expert_display_name")
+		job["config_name"] = config
+		return job
+	}
+	expert := func(args ...string) string {
+		out, errOut, code := h.run("", append(args, "--no-headers")...)
+		if code != 0 {
+			t.Fatal(errOut)
+		}
+		return strings.Fields(out)[2]
+	}
+	for config, shown := range map[string]string{"worker_base": "-", "session_base": "-", "subagent_base": "-", "expert_base": "-", "default": "-", "defaults": "-", "scholar": "scholar"} {
+		h.record("GET /api/jobs", 200, map[string]any{"has_more": false, "jobs": []any{unnamed(config)}})
+		h.record("GET /api/jobs/"+jobID, 200, unnamed(config))
+		if got := expert("get", "jobs"); got != shown {
+			t.Errorf("the list shows %q for %s", got, config)
+		}
+		if got := expert("get", "job", jobID); got != shown {
+			t.Errorf("one job shows %q for %s", got, config)
+		}
+	}
+	// An inline Expert that only names itself: the list cannot name it, the
+	// job's own read does.
+	h.record("GET /api/jobs", 200, map[string]any{"has_more": false, "jobs": []any{unnamed("worker_base")}})
+	named := unnamed("worker_base")
+	named["expert_display_name"] = "Graph-builder"
+	h.record("GET /api/jobs/"+jobID, 200, named)
+	if out, _, _ := h.run("", "get", "job", jobID, "--no-headers"); strings.Join(strings.Fields(out), " ") != jobID+" completed Graph-builder website 2026-11-17T09:00:00Z Graph" {
+		t.Errorf("an inline Expert: %q", out)
+	}
+	for _, facet := range []string{"/progress", "/todos", "/frozen", "/completion-report"} {
+		h.record("GET "+jobRoute(facet), 200, map[string]any{})
+	}
+	out, _, _ := h.run("", "describe", "job", jobID)
+	want(t, out, "Expert:   Graph-builder", "Project:  website")
+	h.record("GET /api/jobs/"+jobID, 200, unnamed("worker_base"))
+	if out, _, _ := h.run("", "describe", "job", jobID); strings.Contains(out, "Expert:") {
+		t.Errorf("a job nothing names:\n%s", out)
+	}
+}
+
 func TestDescribeJob(t *testing.T) {
 	h := newHarness(t)
 	h.login()
 	h.record("GET /api/jobs/"+jobID, 200, map[string]any{"id": jobID, "title": "Summary", "description": "Summarise\nthe issues", "config_name": "scholar",
 		"execution_lane": "pinned", "phases": false, "network_tier": "no-internet", "network_tier_source": "project",
 		"created_at": "2026-11-17T09:00:00Z"})
-	h.record("GET "+jobRoute("/progress"), 200, map[string]any{"status": "paused", "state": "waiting", "reasons": []string{"paused by control plane"}, "held_by": "operator"})
+	h.record("GET "+jobRoute("/progress"), 200, map[string]any{"status": "paused", "state": "waiting", "reasons": []string{"paused by control plane"}, "held_by": "operator",
+		"tasks": []any{map[string]any{"id": "task_1", "description": "Group the issues", "status": "completed"}, map[string]any{"id": "task_2", "description": "Check the numbers", "status": "pending"}}})
 	h.record("GET "+jobRoute("/todos"), 200, map[string]any{"current": []any{map[string]any{"content": "Read the issues", "status": "completed"}, map[string]any{"content": "Write the summary", "status": "pending"}}, "archives": []any{1}})
 	h.record("GET "+jobRoute("/frozen"), 200, map[string]any{"summary": "Half done", "deliverables": []string{"output/summary.md"}})
 	// No completion report yet: a 404 that means "none".
@@ -912,12 +1084,13 @@ func TestDescribeJob(t *testing.T) {
 	want(t, out, "Job:              "+jobID, "Title:            Summary", "Status:           paused", "State:            waiting: paused by control plane",
 		"Held by:          operator", "Plans in phases:  no", "Network:          No internet (project default)",
 		"Expert:           scholar", "Task:\n  Summarise\n  the issues",
+		"The agent's task list:\n  [completed] Group the issues\n  [pending] Check the numbers",
 		"[completed] Read the issues", "[pending] Write the summary", "Archived to-do lists: 1", "summary: Half done", `deliverables: ["output/summary.md"]`)
 	if strings.Contains(out, "Completion report") {
 		t.Errorf("a missing report was printed:\n%s", out)
 	}
-	// The detail names neither the expert nor the project; the list row
-	// does. And a finished job's report repeats what it handed over, so that
+	// An older server's detail names neither the expert nor the project; the
+	// list row does. And a finished job's report repeats what it handed over, so that
 	// is printed once.
 	h.record("GET /api/jobs", 200, map[string]any{"has_more": false, "jobs": []any{map[string]any{"id": jobID, "expert_display_name": "Scholar", "project_name": "website"}}})
 	h.record("GET /api/jobs/"+jobID, 200, map[string]any{"id": jobID, "config_name": "scholar", "project_id": "bbbbbbbb-0000-4000-8000-000000000001"})
@@ -936,6 +1109,142 @@ func TestDescribeJob(t *testing.T) {
 	}
 	if _, _, code := h.run("", "describe", "expert", "x"); code != exit.Usage {
 		t.Errorf("describe of another kind: %d", code)
+	}
+}
+
+// A job whose workspace does not start keeps the status created, so describe
+// says why, and whether somebody has to act.
+func TestDescribeJobSaysWhyItsWorkspaceDoesNotStart(t *testing.T) {
+	for _, test := range []struct {
+		creation any
+		line     string
+	}{
+		{nil, ""},
+		{map[string]any{"state": "starting", "reason_code": "scheduled", "automatic_retries_left": 2}, "starting (scheduled)"},
+		{map[string]any{"state": "attention", "reason_code": "ssh_deadline", "automatic_retries": 1, "automatic_retries_left": 1},
+			"did not start: its SSH check was not finished in time (ssh_deadline); SRW starts it again by itself"},
+		{map[string]any{"state": "attention", "reason_code": "ssh_deadline", "automatic_retries": 2, "automatic_retries_left": 0},
+			"start it again with `srw resume job/" + jobID + "`"},
+		// An older server does not count its retries: it makes none.
+		{map[string]any{"state": "attention", "reason_code": "readiness_deadline"}, "start it again with `srw resume job/" + jobID + "`"},
+		{map[string]any{"state": "attention", "reason_code": "invalid_image", "automatic_retries_left": 0},
+			"did not start (invalid_image); a new start would fail the same way"},
+	} {
+		h := newHarness(t)
+		h.login()
+		h.record("GET /api/jobs/"+jobID, 200, map[string]any{"id": jobID, "workspace_creation": test.creation})
+		h.record("GET "+jobRoute("/progress"), 200, map[string]any{"status": "created", "state": "waiting"})
+		h.record("GET "+jobRoute("/todos"), 404, map[string]any{"detail": "none"})
+		h.record("GET "+jobRoute("/frozen"), 404, map[string]any{"detail": "none"})
+		h.record("GET "+jobRoute("/completion-report"), 404, map[string]any{"detail": "none"})
+		out, errOut, code := h.run("", "describe", "job", jobID)
+		if code != 0 {
+			t.Fatal(errOut)
+		}
+		if test.line == "" {
+			if strings.Contains(out, "Workspace:") {
+				t.Errorf("a workspace line without a start:\n%s", out)
+			}
+			continue
+		}
+		want(t, out, "Workspace:", test.line)
+	}
+}
+
+// A finished job whose files could not be saved resumes without them only when
+// the person says so.
+func TestResumeWithoutUnsavedFiles(t *testing.T) {
+	h := newHarness(t)
+	h.login()
+	refused := h.record("POST "+jobRoute("/resume"), 409, map[string]any{"detail": map[string]any{
+		"code": "workspace_files_not_saved", "message": "The files of this job's workspace could not be saved yet."}})
+	_, errOut, code := h.run("", "resume", jobID)
+	if _, sent := (*refused)[0]["discard_unsaved_files"]; code != exit.Conflict || sent {
+		t.Fatalf("code %d, body %v", code, (*refused)[0])
+	}
+	want(t, errOut, "could not be saved yet", "srw resume job/"+jobID+" --discard-unsaved-files")
+
+	resumed := h.record("POST "+jobRoute("/resume"), 200, map[string]any{"status": "queued"})
+	if _, errOut, code := h.run("", "resume", jobID, "--discard-unsaved-files", "--feedback", "Go on"); code != 0 {
+		t.Fatal(errOut)
+	}
+	if body := (*resumed)[0]; body["discard_unsaved_files"] != true || body["feedback"] != "Go on" {
+		t.Errorf("sent %v", body)
+	}
+}
+
+// A job that has just ended is refused until its workspace is cleaned up. The
+// server's sentence says what to do, and srw does not send the resume again.
+func TestResumeWhileTheLastWorkspaceIsCleanedUp(t *testing.T) {
+	h := newHarness(t)
+	h.login()
+	h.record("GET "+jobRoute("/progress"), 200, map[string]any{"status": "failed", "state": "failed"})
+	refused := h.record("POST "+jobRoute("/resume"), 409, map[string]any{"detail": map[string]any{
+		"code":    "workspace_cleanup_in_progress",
+		"message": "The workspace of this job's last run is still being cleaned up. Try again in a minute."}})
+	_, errOut, code := h.run("", "resume", jobID)
+	if code != exit.Conflict || len(*refused) != 1 {
+		t.Fatalf("code %d after %d requests: %s", code, len(*refused), errOut)
+	}
+	want(t, errOut, "still being cleaned up. Try again in a minute.")
+	if strings.Contains(errOut, "discard-unsaved-files") {
+		t.Errorf("offers to give files up that are being saved:\n%s", errOut)
+	}
+}
+
+func TestDescribeJobSaysUntilWhenItsFilesAreKept(t *testing.T) {
+	for _, until := range []any{nil, "2027-03-23T10:00:00+00:00"} {
+		h := newHarness(t)
+		h.login()
+		h.record("GET /api/jobs/"+jobID, 200, map[string]any{"id": jobID, "snapshot_kept_until": until})
+		h.record("GET "+jobRoute("/progress"), 200, map[string]any{"status": "completed", "state": "completed"})
+		h.record("GET "+jobRoute("/todos"), 404, map[string]any{"detail": "none"})
+		h.record("GET "+jobRoute("/frozen"), 404, map[string]any{"detail": "none"})
+		h.record("GET "+jobRoute("/completion-report"), 404, map[string]any{"detail": "none"})
+		out, errOut, code := h.run("", "describe", "job", jobID)
+		if code != 0 {
+			t.Fatal(errOut)
+		}
+		if until == nil && strings.Contains(out, "Files kept until") {
+			t.Errorf("a date for files that are not going away:\n%s", out)
+		}
+		if until != nil {
+			want(t, out, "Files kept until:", until.(string))
+		}
+	}
+}
+
+// A finished job keeps its workspace when its files could not be saved.
+func TestDescribeJobSaysThatItsFilesAreNotSaved(t *testing.T) {
+	for _, test := range []struct {
+		workspace any
+		line      string
+	}{
+		{nil, ""},
+		{map[string]any{"state": "suspended"}, ""},
+		{map[string]any{"state": "unsaved", "reason_code": "snapshot_failed", "kept_until": "2026-12-30T10:00:00+00:00", "next_retry_at": "2026-12-23T10:05:00+00:00"},
+			"kept, its files could not be saved (snapshot_failed); deleted at 2026-12-30T10:00:00+00:00; next try to save them at 2026-12-23T10:05:00+00:00"},
+		{map[string]any{"state": "unsaved", "reason_code": "workspace_unreachable", "kept_until": nil, "next_retry_at": nil},
+			"kept, its files could not be saved (workspace_unreachable); deleted with the job"},
+	} {
+		h := newHarness(t)
+		h.login()
+		h.record("GET /api/jobs/"+jobID, 200, map[string]any{"id": jobID, "workspace_lifecycle": test.workspace})
+		h.record("GET "+jobRoute("/progress"), 200, map[string]any{"status": "failed", "state": "failed"})
+		h.record("GET "+jobRoute("/todos"), 404, map[string]any{"detail": "none"})
+		h.record("GET "+jobRoute("/frozen"), 404, map[string]any{"detail": "none"})
+		h.record("GET "+jobRoute("/completion-report"), 404, map[string]any{"detail": "none"})
+		out, errOut, code := h.run("", "describe", "job", jobID)
+		if code != 0 {
+			t.Fatal(errOut)
+		}
+		if test.line == "" {
+			if strings.Contains(out, "Workspace:") {
+				t.Errorf("a workspace line without unsaved files:\n%s", out)
+			}
+			continue
+		}
+		want(t, out, "Workspace:", test.line)
 	}
 }
 

@@ -40,7 +40,7 @@ function create(
   const chat = {
     threadId: signal(opts.connectedThreadId ?? null),
     endSession: vi.fn().mockResolvedValue('done'),
-    endRefusal: signal<string | null>(null),
+    cloudUploadsLost: signal<unknown[]>([]),
     resumeSession: vi.fn().mockResolvedValue(undefined),
   };
   const sessions = {refresh: vi.fn().mockResolvedValue(undefined), removeLocal: vi.fn()};
@@ -165,6 +165,24 @@ describe('RailSessionMenuComponent', () => {
       expect(component.forceMessageKey()).toBe('sessions.confirmStorageReplaced');
     });
 
+    it('names the files that are not uploaded, then the ones a forced End lost', async () => {
+      const {component, http, toast} = create();
+      const folders = [{folder: 'docs', count: 1, files: ['a.txt']}];
+      http.delete.mockReturnValueOnce(
+        throwError(() => ({status: 409, error: {detail: {code: 'cloud_uploads_pending', folders}}})),
+      );
+      component.target.set(thread());
+      await component.end();
+      expect(component.forceMessageKey()).toBe('sessions.confirmEndUploads');
+      expect(component.pendingForce()?.files).toBe('docs/a.txt');
+      expect(toast.danger).not.toHaveBeenCalled();
+
+      http.delete.mockReturnValueOnce(of({status: 'ended', lost_uploads: folders}));
+      await component.confirmForce();
+      expect(http.delete).toHaveBeenLastCalledWith(`${environment.apiUrl}/persistent/threads/t1?force=true`);
+      expect(toast.warning).toHaveBeenCalledWith('sessions.uploads.lost', {duration: 0});
+    });
+
     it('reports the retirement fence as retryable, not as a failure', async () => {
       const {component, http, toast} = create();
       http.delete.mockReturnValueOnce(throwError(() => ({status: 503})));
@@ -172,22 +190,6 @@ describe('RailSessionMenuComponent', () => {
       await component.end();
       expect(toast.warning).toHaveBeenCalledWith('nav.sessionMenu.endRetryable');
       expect(toast.danger).not.toHaveBeenCalled();
-    });
-
-    it('shows the sentence of the API when files are still uploading', async () => {
-      const sentence = 'Files of the cloud folder are still uploading. Try again when they are done.';
-      const other = create();
-      other.http.delete.mockReturnValueOnce(throwError(() => ({status: 503, error: {detail: sentence}})));
-      other.component.target.set(thread());
-      await other.component.end();
-      expect(other.toast.warning).toHaveBeenCalledExactlyOnceWith(sentence);
-
-      const open = create({connectedThreadId: 't1'});
-      open.chat.endSession.mockResolvedValue('retryable');
-      open.chat.endRefusal.set(sentence);
-      open.component.target.set(thread());
-      await open.component.end();
-      expect(open.toast.warning).toHaveBeenCalledExactlyOnceWith(sentence);
     });
   });
 

@@ -33,9 +33,12 @@ src/orchestrator/services/cloud_staging/stage.py  _stream_authorized_tar  ssh  b
 src/orchestrator/services/cloud_staging/stage.py  _stream_authorized_tar  ssh  build_agent_ssh_cmd  ad317ba9f7ed  #1  vm-authority
 src/orchestrator/services/container_idle_release.py  ContainerIdleReleaseService._capture_job  remote-effect  self._snapshot_service.capture_vm_snapshot  20c4e4b5df29  #1  fresh-k8s-attestation
 src/orchestrator/services/container_idle_release.py  ContainerIdleReleaseService._capture_session  remote-effect  self._snapshot_service.capture_vm_snapshot  1904aa26f89d  #1  fresh-k8s-attestation
+src/orchestrator/services/container_idle_release.py  ContainerIdleReleaseService._fresh_release_does_not_fit  remote-effect  measure  10606fe5ff7c  #1  fresh-k8s-attestation
+src/orchestrator/services/container_idle_release.py  ContainerIdleReleaseService._release  remote-effect  quiesce_job_workspace  4b7c84f22547  #1  fresh-k8s-attestation
 src/orchestrator/services/container_provisioner.py  ContainerProvisioner._create_ide_pod_legacy  remote-effect  self._seed_workspace_state  cd45bd21d0c8  #1  fresh-k8s-attestation
 src/orchestrator/services/container_provisioner.py  ContainerProvisioner._create_pinned_workspace_legacy  remote-effect  self._seed_workspace_state  cd45bd21d0c8  #1  fresh-k8s-attestation
 src/orchestrator/services/container_provisioner.py  ContainerProvisioner._observe_container_startup_stage  ssh  wait_for_agent_ssh  7d63e924597b  #1  pinned-host-key
+src/orchestrator/services/container_provisioner.py  ContainerProvisioner._release_captured_workspace  remote-effect  quiesce_job_workspace  4b7c84f22547  #1  fresh-k8s-attestation
 src/orchestrator/services/container_provisioner.py  ContainerProvisioner._release_captured_workspace  remote-effect  self._snapshot_service.capture_vm_snapshot  8fbdf2e3ec4d  #1  fresh-k8s-attestation
 src/orchestrator/services/container_provisioner.py  ContainerProvisioner._release_captured_workspace  remote-effect  self._snapshot_service.reconcile_terminal_snapshot_generation  edc120b0c948  #1  fresh-k8s-attestation
 src/orchestrator/services/container_provisioner.py  ContainerProvisioner._release_pinned_retirement_workspace  remote-effect  self._snapshot_service.capture_vm_snapshot  295d0c16a879  #1  pinned-host-key
@@ -71,7 +74,9 @@ src/orchestrator/services/job_controls.py  JobControlOperations._capture_workspa
 src/orchestrator/services/job_controls.py  JobControlOperations._capture_workspace_snapshot_for_freeze  remote-effect  self.dependencies.snapshots.capture_vm_snapshot  cc065a54844d  #1  contained-k8s
 src/orchestrator/services/job_controls.py  JobControlOperations._resume_job_internal  remote-effect  self.dependencies.ide_sessions.restore_snapshot_for_resume  949910f05071  #1  fresh-k8s-attestation
 src/orchestrator/services/job_diagnostics.py  get_job_shell_state  http  client.post  bf6f92151082  #1  exact-runtime-recipient
+src/orchestrator/services/job_final_save.py  JobFinalSaveService._capture  remote-effect  quiesce_job_workspace  d053b7f01cab  #1  fresh-k8s-attestation
 src/orchestrator/services/job_final_save.py  JobFinalSaveService._capture  remote-effect  self._snapshots.capture_vm_snapshot  4f6843f950f3  #1  fresh-k8s-attestation
+src/orchestrator/services/job_final_save.py  JobFinalSaveService._not_captured  remote-effect  self._snapshots.measure_strict_home  a90968d81456  #1  fresh-k8s-attestation
 src/orchestrator/services/job_mutation_controls.py  JobControlOperations._signal  http  client.post  abb511b74512  #1  exact-runtime-recipient
 src/orchestrator/services/job_mutation_target.py  prepare_pinned_job_mutation_target  http  client.get  8c74982a3556  #1  read-only-probe
 src/orchestrator/services/job_vm_final_save.py  save_job_vm  remote-effect  snapshots.capture_vm_snapshot  4401a31ec57b  #1  vm-authority

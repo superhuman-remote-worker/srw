@@ -288,6 +288,35 @@ def _describe_zip_archive(local_path: Path, display_name: str, size: int) -> str
     return "\n".join(lines)
 
 
+def load_workspace_file(
+    context: ToolContext, path: str, *, max_bytes: int
+) -> tuple[str, bytes]:
+    """Resolve a file-tool path and read a bounded regular workspace file."""
+    workspace = context.workspace_manager
+    if workspace is None:
+        raise ValueError("A workspace is required")
+    relative = workspace.workspace_relative_path(path)
+    backend = workspace.backend
+    if not relative or any(ord(c) < 32 or ord(c) == 127 for c in relative):
+        raise ValueError("Invalid workspace path")
+    refusal = _cloud_cache_guard_for_path(context, relative)
+    if refusal:
+        raise ValueError(refusal)
+    if backend.path_has_symlink(relative) or not backend.is_file(relative):
+        raise ValueError("Expected a regular file without symbolic links")
+    size = backend.stat(relative)
+    if not 0 <= size <= max_bytes:
+        raise ValueError("File exceeds the remaining attachment limit")
+    data = backend.read_file(relative, binary=True)
+    if (
+        not isinstance(data, bytes)
+        or len(data) != size
+        or backend.path_has_symlink(relative)
+    ):
+        raise ValueError("File changed while being read")
+    return relative, data
+
+
 def save_workspace_file(
     context: ToolContext, path: str, data: bytes, *, overwrite: bool = False
 ) -> str:
@@ -955,7 +984,38 @@ def create_file_tools(context: ToolContext) -> List[Any]:
             logger.error(f"DOCX read error for {relative_path}: {e}")
             return f"Error reading Word document: {str(e)}"
 
+    def _frame_mail_reads(fn):
+        from functools import wraps
+        from shared.untrusted_content import fence_untrusted
+
+        @wraps(fn)
+        def framed(path, *args, **kwargs):
+            result = fn(path, *args, **kwargs)
+            try:
+                relative = workspace.workspace_relative_path(path)
+            except (ValueError, AttributeError):
+                relative = path
+            if isinstance(relative, str) and relative.startswith("emails/"):
+                if isinstance(result, str):
+                    return fence_untrusted(result, origin="email", strip_braces=False)
+                if isinstance(result, list):
+                    return [
+                        {
+                            **item,
+                            "text": fence_untrusted(
+                                item["text"], origin="email", strip_braces=False
+                            ),
+                        }
+                        if isinstance(item, dict) and isinstance(item.get("text"), str)
+                        else item
+                        for item in result
+                    ]
+            return result
+
+        return framed
+
     @tool
+    @_frame_mail_reads
     def read_file(
         path: str,
         offset: Optional[int] = None,

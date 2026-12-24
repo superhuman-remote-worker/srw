@@ -295,6 +295,51 @@ async def test_project_array_publishes_no_workspace_binding_or_ide_session(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("as_text", [False, True])
+async def test_detail_leaves_the_frozen_configuration_out_unless_asked(
+    reads_wire, as_text
+):
+    """It is most of the row. What a reader needs from it are own fields, and
+    they are the same with and without it."""
+    notice = {"slot": "llm", "skipped": "restricted", "used": "frozen-model"}
+    frozen = {
+        "agent": {
+            "display_name": "Graph builder",
+            "phases": True,
+            "llm": {"model": "frozen-model", "api_key": "synthetic-private"},
+            "_model_notices": [notice, "junk"],
+        }
+    }
+    reads_wire.state.job.update(
+        config_name="worker_base",
+        config_override={},
+        context={"expert_selection": {"source": "inline"}},
+        resolved_config=json.dumps(frozen) if as_text else frozen,
+    )
+
+    lean = await get(reads_wire, DETAIL)
+    full = await get(reads_wire, DETAIL, {"include": "resolved_config"})
+
+    assert lean.status_code == full.status_code == 200, lean.text + full.text
+    assert "synthetic-private" not in lean.text + full.text
+    complete = full.json()
+    sent = complete.pop("resolved_config")
+    sent = json.loads(sent) if as_text else sent
+    assert sent["agent"]["llm"] == {"model": "frozen-model"}
+    assert lean.json() == complete
+    assert complete["phases"] is True
+    assert complete["expert_display_name"] == "Graph builder"
+    assert complete["model"] == "frozen-model"
+    assert complete["admission_model_notices"] == [notice]
+
+
+@pytest.mark.asyncio
+async def test_detail_refuses_an_unknown_include(reads_wire):
+    response = await get(reads_wire, DETAIL, {"include": "everything"})
+    assert response.status_code == 422
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("available,count", [(False, None), (True, 0), (True, 9)])
 @pytest.mark.parametrize("as_text", [False, True])
 async def test_detail_audit_and_private_projection_preserve_jsonb_and_extensions(
@@ -390,6 +435,41 @@ async def test_detail_passes_the_exit_code_of_an_exited_job_container(reads_wire
 
 
 @pytest.mark.asyncio
+async def test_detail_of_a_finished_job_says_that_its_files_are_not_saved(reads_wire):
+    assert (await get(reads_wire, DETAIL)).json()["workspace_lifecycle"] is None
+    reads_wire.state.job["context"] = {
+        "workspace_container": {
+            "status": "retiring_process_zero",
+            "provisioner": "k8s",
+            "_runtime_incarnation": POD_UID,
+        },
+        "_unsaved_workspace": {
+            "runtime_incarnation": POD_UID,
+            "since": "2026-12-23T10:00:00+00:00",
+            "reason_code": "snapshot_failed",
+            "attempts": 1,
+            "next_try_at": "2026-12-23T10:05:00+00:00",
+            "kept_until": "2026-12-30T10:00:00+00:00",
+        },
+        "_workspace_start_retry": {"count": 1, "reservation_id": POD_UID},
+    }
+
+    response = await get(reads_wire, DETAIL)
+
+    assert response.status_code == 200
+    assert response.json()["workspace_lifecycle"] == {
+        "state": "unsaved",
+        "since": "2026-12-23T10:00:00+00:00",
+        "reason_code": "snapshot_failed",
+        "idle_expires_at": None,
+        "next_retry_at": "2026-12-23T10:05:00+00:00",
+        "kept_until": "2026-12-30T10:00:00+00:00",
+    }
+    # The Pod's identity stays private.
+    assert POD_UID not in response.text
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("status", ["processing", "completed"])
 async def test_detail_says_when_the_workspace_passed_its_network_check(
     reads_wire, status
@@ -411,6 +491,49 @@ async def test_detail_says_when_the_workspace_passed_its_network_check(
     denied = await get(reads_wire, DETAIL, authenticated=False)
     assert denied.status_code == 401
     reads_wire.db.container_workspace_network_checks.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_the_mcp_job_stats_show_the_total_the_server_sends(reads_wire):
+    from shared.orch_surface.formatters import format_job_stats
+
+    response = await get(reads_wire, STATS)
+    assert response.status_code == 200, response.text
+    text = format_job_stats(response.json())
+    assert text.startswith("Job Statistics (total: 3)\n")
+    assert "completed: 1" in text
+
+
+@pytest.mark.asyncio
+async def test_the_mcp_job_stats_list_every_status_that_has_jobs():
+    """The lines follow the server's answer, so their sum explains the total."""
+    from orchestrator.database.postgres import KNOWN_JOB_STATUSES, PostgresDB
+    from shared.orch_surface.formatters import format_job_stats
+
+    with_jobs = [s for s in KNOWN_JOB_STATUSES if s not in ("created", "failed")]
+    rows = [
+        {"status": status, "n": n}
+        for n, status in enumerate(
+            ["future_status", "blocked_undelivered", *reversed(with_jobs)], start=1
+        )
+    ]
+    conn = MagicMock(
+        fetch=AsyncMock(return_value=rows), fetchval=AsyncMock(return_value=55)
+    )
+    db = PostgresDB.__new__(PostgresDB)
+    db.acquire = MagicMock()
+    db.acquire.return_value.__aenter__ = AsyncMock(return_value=conn)
+    db.acquire.return_value.__aexit__ = AsyncMock(return_value=False)
+
+    stats = json.loads(json.dumps(await db.get_job_statistics()))
+    header, _, *lines = format_job_stats(stats).split("\n")
+
+    assert header == "Job Statistics (total: 55)"
+    n = {row["status"]: row["n"] for row in rows}
+    assert lines == [
+        f"  {status}: {n[status]}"
+        for status in (*with_jobs, "blocked_undelivered", "future_status")
+    ]
 
 
 @pytest.mark.asyncio

@@ -2642,8 +2642,8 @@ describe('PersistentChatService — SSE event dispatch', () => {
   });
 
   it('approveAll sends an explicit approval_id per entry', async () => {
-    // _resolve_pending_permission falls back to "most-recent-pending"
-    // when no id is given — with N gates open that resolves the WRONG one.
+    // Without an id _resolve_pending_permission decides only a gate that
+    // waits alone — with N gates open it decides nothing.
     const { service, es, mockHttp } = await setup();
     fireSseMessage(
       es,
@@ -7546,6 +7546,48 @@ describe('PersistentChatService — direct session WS (prepare + connection)', (
     expect(lifecycleEs).toBeUndefined();
   });
 
+  it('shows the error of a VM that failed for good and stops starting the session', async () => {
+    vi.useFakeTimers();
+    try {
+      const ctx = createService();
+      ctx.mockHttp.get.mockImplementation(
+        connectGetMock({ connectionResponses: [throwError(() => ({ status: 425 }))] }),
+      );
+      ctx.mockHttp.post.mockImplementation((url: string) =>
+        url.endsWith('/prepare')
+          ? throwError(() => ({
+              status: 409,
+              error: { detail: { code: 'session_vm_failed', message: 'x', vm_error: 'No space.' } },
+            }))
+          : of({}),
+      );
+
+      await ctx.service.connect('t-vm-failed');
+      await flushMicrotasks();
+      const prepares = () =>
+        ctx.mockHttp.post.mock.calls.filter((c: any) => String(c[0]).endsWith('/prepare')).length;
+
+      expect(ctx.service.error()).toBe('errors.sessions.vmFailed');
+      expect(ctx.service.vmFailure()).toBe('errors.sessions.vmFailed');
+      expect(ctx.service.isStartingSession()).toBe(false);
+      expect(prepares()).toBe(1);
+
+      // The event stream opens later; that must not wipe the error, and no
+      // timer asks for the session again.
+      ctx.sseInstances[0].readyState = 1;
+      ctx.sseInstances[0].onopen?.({} as Event);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(ctx.service.error()).toBe('errors.sessions.vmFailed');
+      expect(ctx.service.isStartingSession()).toBe(false);
+      expect(prepares()).toBeLessThanOrEqual(2);
+
+      ctx.service.disconnect();
+      expect(ctx.service.vmFailure()).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('a terminal SSE cancels a delayed 425 before it can POST prepare or restart control', async () => {
     vi.useFakeTimers();
     try {
@@ -9836,6 +9878,63 @@ describe('PersistentChatService — stateless End (busy, retryable, pending retr
     }
   });
 
+  const uploads = [{ folder: 'docs', count: 1, files: ['a.txt'] }];
+  const uploadsPending = () =>
+    throwError(() => ({
+      status: 409,
+      error: { detail: { code: 'cloud_uploads_pending', folders: uploads } },
+    }));
+
+  it('asks before giving up files that are not uploaded, and keeps their names', async () => {
+    const confirmSpy = vi.spyOn(globalThis, 'confirm').mockReturnValue(true);
+    try {
+      const ctx = createService();
+      ctx.mockHttp.get.mockImplementation(
+        sessionGetWithMeta(() => ({ execution_lane: 'stateless' })),
+      );
+      await ctx.service.connect('thread-uploads');
+      fireSseOpen(ctx.sseInstances[0]);
+      ctx.mockHttp.delete
+        .mockReturnValueOnce(uploadsPending())
+        .mockReturnValueOnce(of({ status: 'ended', lost_uploads: uploads }));
+
+      await expect(ctx.service.endSession()).resolves.toBe('done');
+
+      expect(confirmSpy).toHaveBeenCalledTimes(1);
+      expect(ctx.mockHttp.delete.mock.calls[1][0]).toContain('force=true');
+      expect(ctx.service.cloudUploadsLost()).toEqual(uploads);
+    } finally {
+      confirmSpy.mockRestore();
+    }
+  });
+
+  it('leaves the End to be retried when the person gives the uploads time', async () => {
+    const confirmSpy = vi.spyOn(globalThis, 'confirm').mockReturnValue(false);
+    try {
+      const ctx = createService();
+      let ended = false;
+      ctx.mockHttp.get.mockImplementation(
+        sessionGetWithMeta(() => ({
+          execution_lane: 'stateless',
+          ...(ended && { status: 'ended', metadata: { cloud_uploads_lost: { folders: uploads } } }),
+        })),
+      );
+      await ctx.service.connect('thread-uploads-wait');
+      fireSseOpen(ctx.sseInstances[0]);
+      ctx.mockHttp.delete.mockReturnValue(uploadsPending());
+      await expect(ctx.service.endSession()).resolves.toBe('retryable');
+      expect(ctx.mockHttp.delete).toHaveBeenCalledTimes(1);
+      expect(ctx.service.cloudUploadsLost()).toEqual([]);
+
+      // A session ended elsewhere shows them from the thread.
+      ended = true;
+      await ctx.service.endSession();
+      expect(ctx.service.cloudUploadsLost()).toEqual(uploads);
+    } finally {
+      confirmSpy.mockRestore();
+    }
+  });
+
   it('leaves a busy stateless session running, never retrying, when the user declines', async () => {
     const confirmSpy = vi.spyOn(globalThis, 'confirm').mockReturnValue(false);
     try {
@@ -9892,30 +9991,6 @@ describe('PersistentChatService — stateless End (busy, retryable, pending retr
     expect(ctx.service.retirementDisposition()).toBe('ended');
     expect(ctx.service.endRetryAvailable()).toBe(true);
     expect(ctx.sseInstances[0].close).not.toHaveBeenCalled();
-  });
-
-  it('hands on the sentence of the API only when files are still uploading', async () => {
-    const sentence = 'Files of the cloud folder are still uploading. Try again when they are done.';
-    const uploading = () => throwError(() => ({ status: 503, error: { detail: sentence } }));
-    const ctx = createService();
-    ctx.mockHttp.get.mockImplementation(
-      sessionGetWithMeta(() => ({ execution_lane: 'stateless' })),
-    );
-    await ctx.service.connect('thread-stateless-uploading');
-    fireSseOpen(ctx.sseInstances[0]);
-
-    ctx.mockHttp.delete.mockReturnValue(uploading());
-    await expect(ctx.service.endSession()).resolves.toBe('retryable');
-    expect(ctx.service.endRefusal()).toBe(sentence);
-
-    // Any other fence names a step of the server: the app says it in its words.
-    ctx.mockHttp.delete.mockReturnValue(retryableFence());
-    await expect(ctx.service.endSession()).resolves.toBe('retryable');
-    expect(ctx.service.endRefusal()).toBeNull();
-
-    ctx.mockHttp.delete.mockReturnValue(uploading());
-    await ctx.service.sendMessage('/done');
-    await vi.waitFor(() => expect(ctx.service.error()).toBe(sentence));
   });
 
   it('keeps a stateless session live when the fenced End had not started', async () => {
@@ -13980,6 +14055,25 @@ describe('PersistentChatService — control transport is declared, never inferre
     expect(ctx.service.workspaceUpgradeInProgress()).toBeNull();
     expect(ctx.service.workspaceUpgradeProgress()).toBeNull();
     expect(ctx.service.workspaceTier()).toBe('sandbox');
+  });
+
+  it('the card names the number of files as soon as a read has it, and keeps it', async () => {
+    const ctx = await socketlessSession(upgradeable);
+    ctx.mockHttp.post.mockReturnValue(of({ state: 'pending' }));
+    ctx.service.upgradeWorkspace('sandbox');
+    TestBed.tick();
+    expect(ctx.service.workspaceUpgradeProgress()?.files).toBeNull();
+
+    await reread(ctx, {
+      workspace_upgrade: { target_tier: 'sandbox', phase: 'provisioning', file_count: 55 },
+    });
+    expect(ctx.service.workspaceUpgradeProgress()).toEqual(
+      expect.objectContaining({ active: 'starting', files: 55 }),
+    );
+    await reread(ctx, { workspace_upgrade: { target_tier: 'sandbox', phase: 'copying' } });
+    expect(ctx.service.workspaceUpgradeProgress()).toEqual(
+      expect.objectContaining({ active: 'copying', files: 55 }),
+    );
   });
 
   it('after the done frame, a read that still says copying does not bring the card back', async () => {

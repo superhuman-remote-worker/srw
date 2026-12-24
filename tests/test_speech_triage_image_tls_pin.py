@@ -612,7 +612,7 @@ class TestImageTool:
         (generate_image,) = create_image_generation_tools(context)
         out = await generate_image.ainvoke({"prompt": "a cat", "n": 2})
         assert "(certificate)" in out
-        assert "re-trust it in Admin" in out and "do not retry" in out.lower()
+        assert "re-trust it in Settings" in out and "do not retry" in out.lower()
         assert ".." not in out
         store.release_image_generation.assert_awaited_once_with("thread", "t1", 2)
 
@@ -679,8 +679,10 @@ async def _inject_search(by_capability, config=None, fallback=None):
     ):
         out = await dc.inject_search_credentials(
             {} if config is None else config,
-            user_settings={}, user_id="u", resolved_keys={}, dependencies=deps,
-        )  # fmt: skip
+            user_id="u",
+            resolved_keys={},
+            dependencies=deps,
+        )
     return out, deps
 
 

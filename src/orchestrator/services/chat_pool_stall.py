@@ -127,7 +127,9 @@ class ChatPoolStallWatch:
         stalled = chat_pool_stalled(demand, threshold_s=threshold)
         if stalled:
             incident = stall_incident_key(demand)
-            if incident is not None and incident != self._notified_incident:
+            # One notice until the backlog clears. The key alone can't tell: it
+            # changes when the oldest turn's Session is deleted or ended.
+            if incident is not None and self._notified_incident is None:
                 # Remember the incident only once every admin row is written;
                 # a failed attempt is retried next tick (dedup key = idempotent).
                 try:

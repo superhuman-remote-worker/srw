@@ -743,6 +743,31 @@ async def test_the_record_holds_what_was_stored_and_no_secret(world, archiver):
     }
 
 
+@pytest.mark.parametrize("kind", ["job", "session"])
+async def test_run_record_includes_structured_mail_metadata(world, kind):
+    owner = await world.user()
+    if kind == "job":
+        run_id = await world.job(owner, None)
+        path = f"/api/jobs/{run_id}/run-record"
+        token = await world.token(owner, "jobs:read")
+    else:
+        run_id = await world.thread(owner, None)
+        path = f"/api/persistent/threads/{run_id}/run-record"
+        token = await world.token(owner, "chat:read")
+    await world.db.execute(
+        """INSERT INTO mail_submissions
+           (run_id,connector_id,digest,message_id,recipients,subject,attachments,state)
+           VALUES ($1,$2,'test','<a@example.test>','["buyer@example.test"]','Hello',
+                   '[{"name":"offer.pdf","size":10,"sha256":"abc"}]','sent')""",
+        run_id,
+        uuid4(),
+    )
+    (entry,) = envelope(await world.get(path, token))["record"]["mail"]
+    assert entry["recipients"] == ["buyer@example.test"]
+    assert entry["attachments"][0]["size"] == 10
+    assert "body" not in entry
+
+
 async def test_a_token_needs_the_scope_of_what_it_reads(world):
     owner = await world.user()
     job = await world.job(owner, None)

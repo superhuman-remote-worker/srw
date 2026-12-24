@@ -687,7 +687,7 @@ class TestListThreadsSessionGate:
         await db.list_threads(user_id="u1", project_id="p1", status="active")
         sql = _compact(conn.fetch.call_args[0][0])
         assert (
-            "WHERE kind = 'session' AND (user_id = $1 OR user_id IS NULL) "
+            "WHERE kind = 'session' AND user_id = $1 "
             "AND project_id = $2 AND status = $3" in sql
         )
         assert conn.fetch.call_args[0][1:] == ("u1", "p1", "active")

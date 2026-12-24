@@ -67,7 +67,10 @@
 
 .app-toast__message {
   flex: 1;
-  overflow-wrap: break-word;
+
+  // `anywhere`, not `break-word`: only this one lets the flex item get narrower
+  // than a long file name.
+  overflow-wrap: anywhere;
 }
 
 .app-toast__close {

@@ -7,7 +7,7 @@ retain persistence, credentials, provider I/O and candidate import ownership.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol, TYPE_CHECKING
@@ -34,6 +34,12 @@ from orchestrator.schemas.provider_catalog import (
     VALID_SYSTEM_API_KEY_PROVIDERS,
 )
 from shared.subscription_routing import is_subscription_endpoint
+from shared.hidden_credentials import (
+    HIDDEN_VALUE,
+    hide_transport_credentials,
+    take_out_hidden_values,
+)
+from orchestrator.security.config_redaction import restore_hidden_config_values
 from orchestrator.services.readiness import try_auto_pin_required_defaults
 
 if TYPE_CHECKING:
@@ -226,6 +232,18 @@ def _service_adapter(row: Mapping[str, Any]) -> str | None:
     return provider
 
 
+def endpoint_service_adapter(rows: Iterable[Mapping[str, Any]]) -> str | None:
+    """The adapter(s) serving every catalog row of an endpoint, or ``None``.
+
+    Such an endpoint is a service, not a model server: it has no ``/models``.
+    ``None`` when any row is a plain model or the endpoint has no rows yet.
+    """
+    adapters = [_service_adapter(row) for row in rows]
+    if not adapters or not all(adapters):
+        return None
+    return ", ".join(sorted({a for a in adapters if a}))
+
+
 def _pin_public(row: Mapping[str, Any]) -> dict[str, Any] | None:
     from orchestrator.services.endpoint_tls import pin_public
 
@@ -233,23 +251,30 @@ def _pin_public(row: Mapping[str, Any]) -> dict[str, Any] | None:
 
 
 def _serialize_endpoint(
-    row: dict[str, Any], *, manifest: dict[str, Any] | None = None
+    row: dict[str, Any],
+    *,
+    manifest: dict[str, Any] | None = None,
+    catalog_rows: Iterable[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     """Shape an endpoint row for the API response (key_prefix only, no full key).
 
     The ``models`` key is kept on the response shape for Cockpit
     compatibility but is always empty after the catalog flip — model
     offerings live in the admin-curated ``models`` table now. ``manifest``
-    (the ``helm.reconcile`` row) drives the Helm-managed annotation.
+    (the ``helm.reconcile`` row) drives the Helm-managed annotation, and
+    ``catalog_rows`` (rows of other endpoints are ignored) ``service_adapter``.
     """
     out = {
         "id": str(row["id"]),
         "label": row["label"],
-        "base_url": row["base_url"],
+        "base_url": hide_transport_credentials(row["base_url"]),
         "key_prefix": row.get("key_prefix"),
         # Stable routing marker. The cockpit branches on this, never on the
         # label — renaming an endpoint must not change how it is treated.
         "transport_kind": row.get("transport_kind"),
+        "service_adapter": endpoint_service_adapter(
+            r for r in catalog_rows if str(r.get("provider_ref")) == str(row["id"])
+        ),
         "created_at": row["created_at"].isoformat() if row.get("created_at") else None,
         "updated_at": row["updated_at"].isoformat() if row.get("updated_at") else None,
         "models": [],
@@ -423,7 +448,7 @@ class ProviderCatalogService:
                 status_code=400,
                 detail=(
                     f"Provider '{provider}' has no discovery source. "
-                    "Add models manually via Admin → Models."
+                    "Add models manually via Settings → Models."
                 ),
             )
         if not await self._discovery_enabled():
@@ -486,7 +511,11 @@ class ProviderCatalogService:
         """List system-scoped LLM endpoints with their models."""
         manifest = await self._reconcile_manifest()
         rows = await self.store.list_system_llm_endpoints()
-        return [_serialize_endpoint(r, manifest=manifest) for r in rows]
+        catalog_rows = await self.store.list_models(provider_kind="endpoint")
+        return [
+            _serialize_endpoint(r, manifest=manifest, catalog_rows=catalog_rows)
+            for r in rows
+        ]
 
     async def create_provider_endpoint(self, body: LlmEndpointCreate) -> dict[str, Any]:
         """Create a new system-scoped LLM endpoint (visible to every user)."""
@@ -510,12 +539,35 @@ class ProviderCatalogService:
         row["models"] = []
         return _serialize_endpoint(row, manifest=await self._reconcile_manifest())
 
+    async def _with_hidden_url_parts(self, endpoint_id: str, base_url: str) -> str:
+        """``base_url`` as it is to be stored. The edit form sends back what the
+        read showed, which hides a login or a key in the URL: the unchanged URL
+        is the stored one, and any other one needs them entered again."""
+        sent = {"base_url": base_url.strip()}
+        if take_out_hidden_values(sent)[1]:
+            row = await self.store.get_system_llm_endpoint(endpoint_id)
+            if row is not None:
+                stored = {"base_url": row["base_url"]}
+                sent = restore_hidden_config_values(sent, stored)
+            if take_out_hidden_values(sent)[1]:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"base_url holds {HIDDEN_VALUE!r} where its login or key "
+                        "belongs. Enter it again for the new URL."
+                    ),
+                )
+        return sent["base_url"]
+
     async def update_provider_endpoint(
         self, endpoint_id: str, body: LlmEndpointUpdate
     ) -> dict[str, Any]:
         base_url = None
         if body.base_url is not None:
-            base_url = _validate_llm_endpoint_url(body.base_url, body.allow_insecure)
+            base_url = _validate_llm_endpoint_url(
+                await self._with_hidden_url_parts(endpoint_id, body.base_url),
+                body.allow_insecure,
+            )
         key_prefix = body.api_key[:8] if body.api_key else None
 
         row = await self.store.update_system_llm_endpoint(
@@ -530,7 +582,13 @@ class ProviderCatalogService:
         if row is None:
             raise HTTPException(status_code=404, detail="System endpoint not found")
         row["models"] = []
-        return _serialize_endpoint(row, manifest=await self._reconcile_manifest())
+        return _serialize_endpoint(
+            row,
+            manifest=await self._reconcile_manifest(),
+            catalog_rows=await self.store.list_models(
+                provider_kind="endpoint", provider_ref=str(row["id"])
+            ),
+        )
 
     async def delete_provider_endpoint(self, endpoint_id: str) -> dict[str, str]:
         deleted = await self.store.delete_system_llm_endpoint(endpoint_id)
@@ -609,7 +667,9 @@ class ProviderCatalogService:
         if row is None:
             raise HTTPException(status_code=404, detail="System endpoint not found")
         row["models"] = []
-        return _serialize_endpoint(row, manifest=await self._reconcile_manifest())
+        return _serialize_endpoint(
+            row, manifest=await self._reconcile_manifest(), catalog_rows=rows
+        )
 
     async def remove_endpoint_certificate_pin(
         self,
@@ -631,7 +691,13 @@ class ProviderCatalogService:
                 status_code=404, detail="This endpoint has no pinned certificate."
             )
         row["models"] = []
-        return _serialize_endpoint(row, manifest=await self._reconcile_manifest())
+        return _serialize_endpoint(
+            row,
+            manifest=await self._reconcile_manifest(),
+            catalog_rows=await self.store.list_models(
+                provider_kind="endpoint", provider_ref=str(row["id"])
+            ),
+        )
 
     async def test_provider_endpoint(self, endpoint_id: str) -> dict[str, Any]:
         """Probe a system endpoint server-side.
@@ -641,7 +707,8 @@ class ProviderCatalogService:
         sent. Then ``GET {base_url}/models``, through the pin when there is
         one. A 404 there only means the server has no model list (TEI): an
         endpoint with an embedding or rerank row is then judged by one minimal
-        call of that capability instead.
+        call of that capability instead. A search, fetch or speech service has
+        none either; it is judged by its health route when it has one.
         """
         from orchestrator.services import endpoint_tls
 
@@ -661,6 +728,23 @@ class ProviderCatalogService:
         if not may_probe:
             return endpoint_tls.blocked_test_response(endpoint, tls or {})
         pin = endpoint_tls.probe_pin(endpoint)
+        adapter = endpoint_service_adapter(rows)
+        # An image provider names an adapter too, but it does list its models.
+        if adapter and not any(
+            "image_generation" in (row.get("capabilities") or ()) for row in rows
+        ):
+            from orchestrator.services.llm_endpoint_probe import probe_service_health
+
+            result = await probe_service_health(
+                label=endpoint["label"], base_url=endpoint["base_url"], adapter=adapter
+            )
+            return {
+                "ok": result.ok,
+                "status": result.status,
+                "error": result.error,
+                "probe_url": result.probe_url,
+                "tls": tls,
+            }
         result = await self.probe(
             base_url=endpoint["base_url"],
             api_key=endpoint.get("api_key"),
@@ -731,9 +815,8 @@ class ProviderCatalogService:
         catalog_rows = await self.store.list_models(
             provider_kind="endpoint", provider_ref=str(endpoint["id"])
         )
-        adapters = [_service_adapter(row) for row in catalog_rows]
-        if adapters and all(adapters):
-            names = ", ".join(sorted({a for a in adapters if a}))
+        names = endpoint_service_adapter(catalog_rows)
+        if names:
             return {
                 "subscription": False,
                 "ok": False,
@@ -893,10 +976,14 @@ class ProviderCatalogService:
             for r in await self.store.list_system_api_keys()
         ]
         endpoint_rows = await self.store.list_system_llm_endpoints()
-        endpoints = [_serialize_endpoint(r, manifest=manifest) for r in endpoint_rows]
+        catalog_rows = await self.store.list_models()
+        endpoints = [
+            _serialize_endpoint(r, manifest=manifest, catalog_rows=catalog_rows)
+            for r in endpoint_rows
+        ]
         label_by_id = {str(r["id"]): r["label"] for r in endpoint_rows}
         models = []
-        for row in await self.store.list_models():
+        for row in catalog_rows:
             anchor = (
                 label_by_id.get(str(row["provider_ref"]), str(row["provider_ref"]))
                 if row.get("provider_kind") == "endpoint"

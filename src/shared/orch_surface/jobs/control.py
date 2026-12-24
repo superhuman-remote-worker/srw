@@ -53,6 +53,7 @@ _SERVER_OWNED_CREATE_CONTEXT_KEYS = _SERVER_OWNED_OFFICER_CONTEXT_KEYS | {
     "deliverable_contract_provenance",
     "prior_deliverable_contract",
     "required_pr_repositories",
+    "approved_phase_boundary",
 }
 
 
@@ -66,7 +67,8 @@ async def approve_job(
 
     MUTATION: This marks the job as completed, writes job_completion.json,
     and deletes job_frozen.json. The job must be in 'pending_review' status.
-    This action cannot be undone.
+    This action cannot be undone. A job that stopped after a phase is not
+    completed: it goes on with the next phase.
 
     Args:
         job_id: Job UUID to approve
@@ -173,9 +175,13 @@ async def resume_job_with_feedback(
     or when the job had stopped on a model error).
     Use it when the plan itself is wrong; for a mid-run course correction use
     send_message_to_job (non-destructive, lands in the worker's next LLM turn
-    with urgent=true). Completed jobs and jobs terminalized as
-    blocked/undelivered cannot be resumed. If the originally assigned agent is
-    unavailable, the orchestrator auto-selects a ready agent.
+    with urgent=true). A job that stopped for a review needs the feedback; to
+    accept its work, or a finished phase, use approve_job. Completed jobs and
+    jobs terminalized as blocked/undelivered cannot be resumed. A job that has just failed or was
+    cancelled is refused with workspace_cleanup_in_progress until its workspace
+    is cleaned up: nothing has changed, try again in a minute. If the
+    originally assigned agent is unavailable, the orchestrator auto-selects a
+    ready agent.
 
     Args:
         job_id: Job UUID to resume
@@ -297,7 +303,11 @@ async def create_job(
             instead of retrying the same override.
         context: Additional context dictionary
         project_id: Project UUID to file the job under. Omit to use the
-            caller's own project lineage. Membership is validated
+            caller's own project lineage. Pass it when the work belongs to
+            another project than yours, for example because it is about that
+            project's files or follows up on one of its jobs: a job sees the
+            files, connectors and knowledge of the project it is filed under,
+            and of no other. Membership is validated
             server-side, so only projects the caller can access are accepted.
         priority: Dispatch priority from 0 (low) to 10 (high), default 5
         required_deliverables: Immutable deliverable contract — workspace-
@@ -575,9 +585,10 @@ async def send_message_to_job(
     delivers into the worker's next LLM turn WITHOUT destroying its
     context (guidance lane, ~≤60s + one turn; strategy
     ``guidance_next_turn``) — only a job with no live run gets resumed
-    to deliver an urgent message. Non-urgent replies are injected at the
-    next tactical→strategic phase boundary. To force a full re-plan
-    instead, use resume_job_with_feedback (destructive).
+    to deliver an urgent message. Non-urgent replies are queued until the
+    worker's next break, a finished to-do or a few minutes at the latest.
+    To force a full re-plan instead, use resume_job_with_feedback
+    (destructive).
 
     Args:
         job_id: Job UUID

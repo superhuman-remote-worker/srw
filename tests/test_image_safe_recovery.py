@@ -185,6 +185,15 @@ class TestShedImageMessages:
         assert isinstance(result[0].content, str)
         assert result[0].content.startswith("[image content elided")
 
+    def test_the_text_sent_with_an_uploaded_image_stays(self, mgr):
+        """An upload and its text are one message; only the image is shed."""
+        msgs = [_image_message("Is the total on this invoice right?")]
+        result, shed = mgr._shed_image_messages(msgs)
+        assert shed == 1
+        assert result[0].content.startswith("[image content elided")
+        assert "Is the total on this invoice right?" in result[0].content
+        assert _B64[:50] not in result[0].content
+
     def test_leaves_plain_human_and_tool_untouched(self, mgr):
         msgs = [
             HumanMessage(content="real user question"),

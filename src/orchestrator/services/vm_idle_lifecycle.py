@@ -21,6 +21,11 @@ from typing import Any, Literal, Mapping
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException
+from shared.operator_pause_hold import joined_queued_feedback
+from shared.phase_boundary_approval import (
+    phase_approval_context,
+    phase_approval_drop_sql,
+)
 from shared.pinned_job_delivery import stamp_pinned_resume_input_ids
 from shared.pinned_session_identity import PinnedJobRecipient
 from orchestrator.services.container_idle_settings import (
@@ -2614,28 +2619,37 @@ class VMIdleLifecycleStore:
                     owner_id,
                     ["vm", _ASKED_AGAIN],
                 )
-            merge = stamp_pinned_resume_input_ids(context_merge)
-            stored = context.get("queued_feedback")
-            if merge and stored:
-                # A delivery removes the text, so what is stored still waits for
-                # this wake: every text is kept, oldest first, and one sent
-                # twice is kept once.
-                text = merge.get("queued_feedback")
-                if not text or f"\n\n{stored}".endswith(f"\n\n{text}"):
-                    for key in (
-                        "queued_feedback",
-                        "queued_feedback_reason",
-                        "queued_feedback_delivery_id",
-                    ):
-                        merge.pop(key, None)
-                else:
-                    merge["queued_feedback"] = f"{stored}\n\n{text}"
-                    merge["queued_feedback_reason"] = (
-                        QUEUED_BEHIND_THE_WAKE_FEEDBACK_REASON
-                    )
-            if merge:
+            feedback = (context_merge or {}).get("queued_feedback")
+            queued = context.get("queued_feedback")
+            # Without feedback the merge is an approval, and an earlier Resume
+            # or its feedback decides what the job does.
+            if context_merge and (
+                feedback or not (operation["wake_execution_requested"] or queued)
+            ):
+                # On the stateless lane too: without an id the same text at a
+                # later stop counts as delivered already.
+                merge = stamp_pinned_resume_input_ids(context_merge)
+                if feedback and isinstance(queued, str) and queued:
+                    # Not delivered before the VM is up: joined, never replaced,
+                    # and once only when the same text comes again.
+                    joined = joined_queued_feedback(queued, feedback)
+                    if joined != queued:
+                        merge["queued_feedback"] = joined
+                        merge["queued_feedback_reason"] = (
+                            QUEUED_BEHIND_THE_WAKE_FEEDBACK_REASON
+                        )
+                    else:
+                        # What is stored keeps its reason and its id.
+                        for key in (
+                            "queued_feedback",
+                            "queued_feedback_reason",
+                            "queued_feedback_delivery_id",
+                        ):
+                            if key in context:
+                                merge.pop(key, None)
                 await conn.execute(
-                    "UPDATE jobs SET context=COALESCE(context,'{}'::jsonb) || $2::jsonb "
+                    "UPDATE jobs SET context=COALESCE(context,'{}'::jsonb)"
+                    f"{phase_approval_drop_sql(merge)} || $2::jsonb "
                     "WHERE id=$1",
                     owner_id,
                     json.dumps(merge),
@@ -3770,7 +3784,10 @@ class VMIdleLifecycleStore:
                         updated = await self.db._queue_job_for_resume_on_conn(
                             conn,
                             owner_id,
-                            None,
+                            phase_approval_context(job["freeze_data"])
+                            if approval_intent is not None
+                            and not _object(job["context"]).get("queued_feedback")
+                            else None,
                             void_completion_decision=True,
                             expected_status=job["status"],
                             completion_commands_enabled=True,

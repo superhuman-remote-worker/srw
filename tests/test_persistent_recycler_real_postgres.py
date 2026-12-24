@@ -9992,6 +9992,62 @@ async def test_job_wake_outbox_requires_durable_provider_admission(db):
 
 
 @pytest.mark.asyncio
+async def test_job_end_notice_waits_until_a_sleeping_pinned_session_is_back(db):
+    from orchestrator.services.session_wake import drain_pending_wakes
+
+    ids = await _seed(db, bind_agent=False, publish_agent_pod=False)
+    thread_id, job_id = uuid4(), uuid4()
+    async with db.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO threads "
+            "(id,user_id,project_id,status,execution_lane,config_name,metadata) "
+            "VALUES ($1,$2,$3,'suspended','pinned','base','{}'::jsonb)",
+            thread_id,
+            UUID(ids["user"]),
+            UUID(ids["project"]),
+        )
+        await conn.execute(
+            "INSERT INTO jobs "
+            "(id,description,status,user_id,project_id,created_by_thread_id,"
+            "wake_on_complete,wake_state) "
+            "VALUES ($1,'ended overnight','completed',$2,$3,$4,true,'pending')",
+            job_id,
+            UUID(ids["user"]),
+            UUID(ids["project"]),
+            thread_id,
+        )
+
+    async def outbox():
+        async with db.acquire() as conn:
+            return dict(
+                await conn.fetchrow(
+                    "SELECT wake_state, wake_attempts FROM jobs WHERE id=$1", job_id
+                )
+            )
+
+    async def notices():
+        async with db.acquire() as conn:
+            return await conn.fetch(
+                "SELECT m.content FROM thread_input_deliveries d "
+                "JOIN thread_messages m ON m.id=d.message_id WHERE d.thread_id=$1",
+                thread_id,
+            )
+
+    # One more sweep than SESSION_WAKE_MAX_ATTEMPTS.
+    for _ in range(9):
+        await drain_pending_wakes(db)
+    assert await outbox() == {"wake_state": "pending", "wake_attempts": 0}
+    assert await notices() == []
+
+    async with db.acquire() as conn:
+        await conn.execute("UPDATE threads SET status='active' WHERE id=$1", thread_id)
+    await drain_pending_wakes(db)
+    (notice,) = await notices()
+    assert "[JOB_FINISHED]" in notice["content"]
+    assert (await outbox())["wake_state"] == "pending"  # owed until a turn admits it
+
+
+@pytest.mark.asyncio
 async def test_pre_0174_claimers_fail_before_session_or_job_network_delivery(db):
     """The mixed-version fence is tied to each claim attempt, not old state."""
 

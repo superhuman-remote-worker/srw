@@ -1427,6 +1427,44 @@ async def test_bp07_repository_and_cloud_preflights_never_enter_breaker_history(
 
 
 @pytest.mark.asyncio
+async def test_breaker_history_says_which_failure_was_an_honest_no(db):
+    from orchestrator.services.officer_backlog import evaluate_breaker
+
+    seed = await _seed_post(db, count=2)
+    jobs = []
+    for index in (1, 2):
+        job = await admit_and_create_job(
+            db,
+            preparation=await _prepare(db, seed),
+            job_kwargs=_job_kwargs(f"Ticket {index}"),
+            ticket_note_id=f"ticket-{index}",
+            ticket_ready_at=READY_GENERATION + timedelta(seconds=index),
+            strict_provisioning=True,
+        )
+        jobs.append(str(job["id"]))
+
+    async def history(freeze: dict) -> list[dict]:
+        async with db.acquire() as conn:
+            await conn.execute(
+                "UPDATE jobs SET status = 'failed', freeze_data = $2::jsonb "
+                "WHERE id = ANY($1::uuid[])",
+                jobs,
+                json.dumps(freeze),
+            )
+        return await db.list_officer_distinct_terminal_outcomes(
+            [seed["thread_id"]], slot="line", limit=2
+        )
+
+    crashed = await history({"status": "job_completed"})
+    assert [row["task_status"] for row in crashed] == [None, None]
+    assert evaluate_breaker(crashed, {}, "line") is not None
+
+    honest = await history({"status": "failed", "task_status": "could_not_do"})
+    assert [row["task_status"] for row in honest] == ["could_not_do"] * 2
+    assert evaluate_breaker(honest, {}, "line") is None
+
+
+@pytest.mark.asyncio
 async def test_bp07_real_pg_faults_before_and_after_activation_are_recoverable(db):
     from orchestrator.services.officer_preflight import ensure_officer_job_activated
 

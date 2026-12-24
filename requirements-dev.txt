@@ -21,3 +21,6 @@ import-linter==2.13
 # The charts skill's chartkit layout warnings (tests/test_chartkit_layout_warnings.py);
 # the same pin as the workspace image (docker/workspace-office-requirements.txt).
 matplotlib==3.10.7
+
+# Loopback SMTP sink for native mail tests.
+aiosmtpd>=1.4.6,<2

@@ -14,6 +14,8 @@ export interface UpgradeProgress {
   tier: string;
   /** A named template, shown in the title instead of the tier. */
   template: string | null;
+  /** How many files move with the session; null when it is not known. */
+  files: number | null;
   active: UpgradeStep;
   /** When each step this tab saw became active (epoch ms). */
   starts: Partial<Record<UpgradeStep, number>>;
@@ -26,6 +28,7 @@ export interface UpgradeStepRow {
   state: 'done' | 'active' | 'todo';
   elapsedMs: number | null;
   labelKey: string;
+  labelParams?: Record<string, number>;
 }
 
 /** The phase fields of the Session read's `workspace_upgrade`. */
@@ -33,6 +36,7 @@ export interface UpgradePhaseView {
   target_tier: string;
   phase: string;
   started_at?: string | null;
+  file_count?: number | null;
 }
 
 export function startUpgradeProgress(
@@ -40,7 +44,14 @@ export function startUpgradeProgress(
   template: string | null,
   now: number,
 ): UpgradeProgress {
-  return { tier, template, active: 'requested', starts: { requested: now }, durations: {} };
+  return {
+    tier,
+    template,
+    files: null,
+    active: 'requested',
+    starts: { requested: now },
+    durations: {},
+  };
 }
 
 /** The step a server phase stands for; null for `failed` or anything unknown. */
@@ -63,6 +74,7 @@ export function resumeUpgradeProgress(
   return {
     tier: view.target_tier,
     template: null,
+    files: view.file_count ?? null,
     active: step,
     starts: { [step]: Number.isFinite(started) ? Math.min(started, now) : now },
     durations: {},
@@ -97,7 +109,7 @@ export function upgradeProgressRows(progress: UpgradeProgress, now: number): Upg
     } else if (state === 'active' && progress.starts[key] != null) {
       elapsedMs = Math.max(0, now - progress.starts[key]!);
     }
-    return { key, state, elapsedMs, labelKey: stepLabelKey(key, progress.tier) };
+    return { key, state, elapsedMs, ...stepLabel(key, progress) };
   });
 }
 
@@ -116,9 +128,20 @@ export function upgradeCardTitle(progress: UpgradeProgress): {
   return { key: 'chat.workspaceUpgrade.card.title' };
 }
 
-function stepLabelKey(step: UpgradeStep, tier: string): string {
-  if (step !== 'starting') return `chat.workspaceUpgrade.steps.${step}`;
-  if (tier === 'sandbox') return 'chat.workspaceUpgrade.steps.startingContainer';
-  if (tier === 'vm') return 'chat.workspaceUpgrade.steps.startingVm';
-  return 'chat.workspaceUpgrade.steps.startingWorkspace';
+function stepLabel(
+  step: UpgradeStep,
+  { tier, files }: UpgradeProgress,
+): Pick<UpgradeStepRow, 'labelKey' | 'labelParams'> {
+  const steps = 'chat.workspaceUpgrade.steps';
+  if (step === 'requested') return { labelKey: `${steps}.requested` };
+  if (step === 'copying') {
+    // The step begins when the workspace is ready, so it is the session
+    // connecting to it first and the copy, usually the shorter part, second.
+    if (files === null) return { labelKey: `${steps}.connecting` };
+    if (files === 0) return { labelKey: `${steps}.connectingNoFiles` };
+    return { labelKey: `${steps}.connectingCount`, labelParams: { count: files } };
+  }
+  if (tier === 'sandbox') return { labelKey: `${steps}.startingContainer` };
+  if (tier === 'vm') return { labelKey: `${steps}.startingVm` };
+  return { labelKey: `${steps}.startingWorkspace` };
 }

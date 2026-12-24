@@ -1,0 +1,82 @@
+/**
+ * Files of a session's cloud folders that were not uploaded when it ended.
+ *
+ * End waits for them: it answers `409 cloud_uploads_pending` with their names
+ * until they are uploaded, or until the person ends the session anyway
+ * (`force=true`). What a forced End went on without is in its answer
+ * (`lost_uploads`) and on the thread (`metadata.cloud_uploads_lost`).
+ */
+export interface CloudUploads {
+  /** The folder's name under `cloud/`. */
+  folder: string;
+  /** How many files; null when the folder could not say. */
+  count: number | null;
+  /** The first of their names, inside the folder. */
+  files: string[];
+}
+
+type Translate = (key: string, params?: Record<string, unknown>) => string;
+
+/** How many names a dialog or a toast lists before "and N more". */
+const SHOWN_FILES = 5;
+
+export function cloudUploadsFrom(value: unknown): CloudUploads[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((row): row is Record<string, unknown> => !!row && typeof row === 'object')
+    .map((row) => ({
+      folder: typeof row['folder'] === 'string' ? row['folder'] : '',
+      count: typeof row['count'] === 'number' ? row['count'] : null,
+      files: Array.isArray(row['files'])
+        ? row['files'].filter((name): name is string => typeof name === 'string')
+        : [],
+    }));
+}
+
+/** The files an End or Delete still waits for, or null for another error. */
+export function cloudUploadsPending(err: unknown): CloudUploads[] | null {
+  const failure = err as {
+    status?: unknown;
+    error?: { detail?: { code?: unknown; folders?: unknown } };
+  } | null;
+  if (failure?.status !== 409 || failure.error?.detail?.code !== 'cloud_uploads_pending') {
+    return null;
+  }
+  return cloudUploadsFrom(failure.error.detail.folders);
+}
+
+/** What to ask before an End or Delete that gives those files up. A folder
+ *  that gave no answer may have files or not: when none gave one, the question
+ *  names nothing. */
+export function cloudUploadsQuestionKey(action: 'end' | 'delete', folders: CloudUploads[]): string {
+  const known = folders.some(({ count, files }) => count !== null || files.length > 0);
+  if (action === 'end') {
+    return known ? 'sessions.confirmEndUploads' : 'sessions.confirmEndUploadsUnknown';
+  }
+  return known ? 'sessions.confirmDeleteUploads' : 'sessions.confirmDeleteUploadsUnknown';
+}
+
+/** What the last End of a thread did not upload, from its metadata. */
+export function cloudUploadsLost(metadata: unknown): CloudUploads[] {
+  const record = (metadata as { cloud_uploads_lost?: { folders?: unknown } } | null | undefined)
+    ?.cloud_uploads_lost;
+  return cloudUploadsFrom(record?.folders);
+}
+
+/** "docs/a.txt, docs/sub/b.txt and 3 more". */
+export function listCloudUploads(folders: CloudUploads[], translate: Translate): string {
+  const names: string[] = [];
+  let more = 0;
+  for (const { folder, count, files } of folders) {
+    const shown = files.slice(0, Math.max(0, SHOWN_FILES - names.length));
+    names.push(...shown.map((name) => (folder ? `${folder}/${name}` : name)));
+    if (count === null && !files.length) {
+      names.push(translate('sessions.uploads.unknownIn', { folder }));
+    } else {
+      more += Math.max(count ?? 0, files.length) - shown.length;
+    }
+  }
+  if (!names.length) return translate('sessions.uploads.files', { count: more });
+  const list = names.join(', ');
+  return more > 0 ? translate('sessions.uploads.andMore', { list, count: more }) : list;
+}

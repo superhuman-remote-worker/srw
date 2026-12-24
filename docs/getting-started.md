@@ -74,7 +74,7 @@ The ZIP contains:
 - **CPU architecture:** x86-64 (`linux/amd64`) nodes. SRW's images are built
   for amd64 only, so ARM hosts (arm64, such as a Raspberry Pi or AWS Graviton)
   cannot run them.
-- **On the machine you install from:** Bash, `kubectl`, Helm 3.12 or newer,
+- **On the machine you install from:** Bash, `kubectl`, Helm 3.12 or newer (Helm 4 too),
   `ssh-keygen` and `base64`.
 - **DNS and network:** with a domain, point a wildcard record `*.<domain>` and
   `<domain>` itself at the ingress. SRW serves Cockpit on `<domain>` and uses
@@ -196,7 +196,17 @@ what you typed goes with you into the new session. When the header is short
 of room, the button shows only its icon. On a running session, the same
 button opens the session's settings beside the conversation.
 
-Above the message box, the new chat shows your **legion**: what you have
+The line right above the message box names the **project** and the
+**workspace** the session will use. Change either one there. A chat opened from
+a project starts in that project: use **New chat** on the project's page, or
+**New chat** in the rail while the page is open. Any other new chat starts in
+the project of your last session, or in your only project besides the personal
+one. Without either, it starts in your personal project. **New Session** and
+**New Job** start with the same project. The assistant uses a shell, so its
+sessions start with a Container where your deployment offers one. If you have
+not connected your cloud, the line offers that too.
+
+Above that line, the new chat shows your **legion**: what you have
 running and standing by. Each project is a frame with one dot per officer
 at the top. Below them, each job, ordinary automation and session of yours
 has a dot in the colour of its model. A ring means it is working or waiting

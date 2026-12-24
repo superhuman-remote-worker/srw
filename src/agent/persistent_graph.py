@@ -56,6 +56,7 @@ from agent.core.context_injection import (
     max_memories_per_entry,
     plan_context_entries,
 )
+from agent.core.image_budget import ImageRetry, request_within_budget
 from agent.core.memory_summary import (
     conversation_memory_summary,
     memory_summary_enabled,
@@ -3264,6 +3265,7 @@ async def _execute_turn(
         archived_provider_attempts = 0
         published_provider_attempts = 0
         last_provider_metrics: Optional[dict] = None
+        image_retry = ImageRetry(context_manager)
 
         def _provider_input() -> List[BaseMessage]:
             """Return the repaired input, its context entries folded.
@@ -3283,6 +3285,9 @@ async def _execute_turn(
             # Typed context entries ride their carriers (D27).
             provider_messages = with_officer_memory(
                 fold_context_entries(provider_messages), officer_notes, turn_start=True
+            )
+            provider_messages = request_within_budget(
+                context_manager, provider_messages
             )
             provider_attempt_input = provider_messages
             provider_attempt_started_at = time.monotonic()
@@ -3544,13 +3549,27 @@ async def _execute_turn(
                             response_content or reasoning_streamed or reasoning_emitted
                         )
                         _max_attempts = _resolve_session_llm_max_attempts(config)
-                        if (
+                        # Refused over the size or number of its images: the
+                        # same request goes out once more with fewer, at once
+                        # and without using up an attempt. After a second
+                        # dropped connection the next attempt carries fewer.
+                        _refused_images = (
+                            not steered
+                            and _nothing_shown
+                            and image_retry.after(chunk_err, provider_attempt_input)
+                            == ImageRetry.REFUSED
+                        )
+                        if _refused_images or (
                             not steered
                             and _llm_attempt + 1 < _max_attempts
                             and _nothing_shown
                             and _is_retryable_llm_error(chunk_err)
                         ):
-                            _delay = _session_llm_retry_delay(_llm_attempt, chunk_err)
+                            _delay = (
+                                0.0
+                                if _refused_images
+                                else _session_llm_retry_delay(_llm_attempt, chunk_err)
+                            )
                             logger.warning(
                                 "Transient LLM stream error (attempt %d/%d), "
                                 "retrying in %.1fs: %s: %s",
@@ -3561,7 +3580,8 @@ async def _execute_turn(
                                 chunk_err,
                             )
                             await asyncio.sleep(_delay)
-                            _llm_attempt += 1
+                            if not _refused_images:
+                                _llm_attempt += 1
                             # Restart cleanly: drop partial stream state so the
                             # fresh attempt cannot merge with the dead one.
                             chunks = []
@@ -3812,7 +3832,14 @@ async def _execute_turn(
                     )
                     if not await _admit_provider_execution():
                         return _closed_result()
-                    response = await llm_with_tools.ainvoke(_provider_input())
+                    try:
+                        response = await llm_with_tools.ainvoke(_provider_input())
+                    except Exception as invoke_err:
+                        if not image_retry.after(invoke_err, provider_attempt_input):
+                            raise
+                        if not await _admit_provider_execution():
+                            return _closed_result()
+                        response = await llm_with_tools.ainvoke(_provider_input())
                     _complete_provider_attempt(response)
                     # Reasoning first: the non-streaming capture path parks it
                     # in additional_kwargs, so emit it before the answer text.
@@ -4267,6 +4294,7 @@ async def _execute_turn(
                 tc
                 for index, tc in enumerate(response.tool_calls)
                 if tc.get("name") in tool_map
+                and tc.get("name") != "email_send"
                 and not (_execute_delegation_batch and index >= _delegation_room)
             ]
             try:
@@ -4717,8 +4745,37 @@ async def _execute_turn(
             # consent nor refusal — never fabricate a decision the user did
             # not make (see
             # knowledge-history/done/supervised_parallel_gates_timeout_fabricates_denial.md).
+            gate_args, gate_id = tool_args, tool_call_id
+            if tool_name == "email_send" and getattr(
+                tool_context, "mail_preview", None
+            ):
+                from agent.tools.email.sending import digest
+
+                try:
+                    gate_args = await asyncio.to_thread(
+                        tool_context.mail_preview, **tool_args
+                    )
+                    gate_id = "mail-" + digest([tool_call_id, gate_args["digest"]])
+                except Exception as exc:
+                    error_result = f"Error preparing email review: {exc}"
+                    await callbacks.on_tool_start(tool_name, tool_args, tool_call_id)
+                    await callbacks.on_tool_result(
+                        tool_name, error_result, tool_call_id, is_error=True
+                    )
+                    messages.append(
+                        _adopt(
+                            _ensure_msg_id(
+                                ToolMessage(
+                                    content=error_result, tool_call_id=tool_call_id
+                                )
+                            )
+                        )
+                    )
+                    messages_added += 1
+                    await _persist(messages[-1])
+                    continue
             outcome = PermissionOutcome.coerce(
-                await callbacks.permission_check(tool_name, tool_args, tool_call_id)
+                await callbacks.permission_check(tool_name, gate_args, gate_id)
             )
 
             if outcome is PermissionOutcome.DECLINED:
@@ -4790,7 +4847,16 @@ async def _execute_turn(
             if callbacks.on_tool_execution_start is not None:
                 await callbacks.on_tool_execution_start(tool_name, tool_call_id)
             try:
-                result = await tool.ainvoke(tool_args)
+                if tool_name == "email_send" and gate_id != tool_call_id:
+                    from agent.tools.email.sending import reviewed_call
+
+                    token = reviewed_call.set(gate_id)
+                    try:
+                        result = await tool.ainvoke(tool_args)
+                    finally:
+                        reviewed_call.reset(token)
+                else:
+                    result = await tool.ainvoke(tool_args)
                 result_str = str(result) if result is not None else ""
                 is_error = _is_returned_error(result_str)
             except WorkspaceUnavailableError as e:

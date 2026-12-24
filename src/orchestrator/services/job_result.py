@@ -56,6 +56,7 @@ from shared.deliverable_contract import (
     KB_DELIVERABLE_PREFIX,
     PR_DELIVERABLE_PREFIX,
 )
+from shared.task_status import could_not_do
 
 logger = logging.getLogger(__name__)
 
@@ -111,12 +112,15 @@ def judge(
     review: dict[str, Any] | None,
     unsure: bool,
     has_pull_request: bool = False,
+    gave_up: bool = False,
 ) -> dict[str, Any]:
     """The verdict and every reason for it, strongest first.
 
     A deliverable that lives in an attached repository, a knowledge note or a
     pull request raises nothing: the page says where to look instead. A check
     the agent did not run raises nothing either; the page lists it.
+    ``gave_up`` is the agent's answer that it could not do the task: no other
+    fact makes such a result ready, and its low estimate says nothing more.
     """
 
     def count(items: Iterable[Mapping[str, Any]], **match: Any) -> int:
@@ -125,6 +129,7 @@ def judge(
     findings = (review or {}).get("open_findings") or []
     blocking = count(findings, blocking=True)
     problems = [
+        ("could_not_do", int(gave_up)),
         ("deliverable_missing", count(deliverables, status="missing")),
         ("deliverable_empty", count(deliverables, status="empty")),
         ("check_failed", count(checks, status="failed")),
@@ -134,7 +139,7 @@ def judge(
         ("deliverable_unchecked", count(deliverables, reason="storage_unavailable")),
         ("evidence_unavailable", count(evidence, status="unavailable")),
         ("review_findings", len(findings) - blocking),
-        ("agent_unsure", int(unsure)),
+        ("agent_unsure", int(unsure and not gave_up)),
         (
             "nothing_to_check",
             int(not (deliverables or evidence or checks or has_pull_request)),
@@ -587,6 +592,7 @@ async def build_job_result(
             review=review,
             unsure=agent_is_unsure(payload.get("confidence")),
             has_pull_request=isinstance(context.get("pull_request"), dict),
+            gave_up=could_not_do(payload),
         ),
         "summary": _prose(payload.get("summary")),
         "notes": _prose(payload.get("notes")),

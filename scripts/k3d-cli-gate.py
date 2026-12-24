@@ -105,7 +105,9 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--confirm", default="", help=f"must be {LOCAL_CONFIRMATION}")
     p.add_argument("--server", default="https://api.localhost")
     p.add_argument("--binary", default="", help="a built srw; built from cli/ if empty")
-    p.add_argument("--model", default="deepseek-flash", help="a cheap enabled model")
+    p.add_argument(
+        "--model", default="DeepSeek-V4.1-Flash", help="a cheap enabled model"
+    )
     p.add_argument("--user", default="kbsmoke-owner@example.invalid")
     p.add_argument("--admin", default="admin@localhost")
     p.add_argument("--gate-id", default="")
@@ -140,6 +142,23 @@ def refusal(args: argparse.Namespace) -> str | None:
     if args.sweep and not (args.run and args.gate_id):
         return "--sweep removes things: it needs --run, --confirm and --gate-id"
     return None
+
+
+#: The enabled chat models, by the id a job and a session take (not the label).
+ENABLED_MODELS_SQL = (
+    "SELECT model_id FROM models WHERE enabled AND 'chat' = ANY(capabilities) "
+    "ORDER BY model_id;\n"
+)
+
+
+def model_refusal(model: str, enabled: list[str]) -> str | None:
+    """Why the run cannot use this model; every job of it would fail."""
+    if model in enabled:
+        return None
+    return (
+        f"--model {model} is not an enabled chat model of this cluster. "
+        f"Enabled: {', '.join(enabled) or 'none'}"
+    )
 
 
 def mint_sql(gate_id: str, emails: dict[str, str], digests: dict[str, str]) -> str:
@@ -684,6 +703,12 @@ def main(argv: list[str] | None = None) -> int:
         (work / "home").mkdir()
         binary = Path(args.binary) if args.binary else build(work)
         gate = Gate(args, binary, work)
+        if not args.sweep:
+            enabled = gate.psql(ENABLED_MODELS_SQL).splitlines()
+            problem = model_refusal(args.model, enabled)
+            if problem:
+                print("refused: " + problem, file=sys.stderr)
+                return 2
         print(f"srw k3d gate {gate.gate_id} against {args.server}")
         digests = {
             name: hashlib.sha256(token.encode()).hexdigest()

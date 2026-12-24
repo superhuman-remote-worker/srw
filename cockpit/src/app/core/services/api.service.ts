@@ -404,6 +404,19 @@ export interface JobDecisionOptions {
   refused?: (reason: string) => void;
 }
 
+/**
+ * A finished job whose files could not be saved keeps its workspace, and a
+ * Resume is refused (`409 workspace_files_not_saved`).
+ */
+export interface JobResumeOptions extends JobDecisionOptions {
+  /** Called for that refusal alone, in place of `refused` and the toast, so
+   *  the caller can offer `discard`. */
+  unsaved?: () => void;
+  /** Delete the workspace with those files: the job starts again from its Git
+   *  repository. */
+  discard?: boolean;
+}
+
 @Injectable({ providedIn: 'root' })
 export class ApiService {
   private readonly http = inject(HttpClient);
@@ -2139,11 +2152,12 @@ export class ApiService {
     jobId: string,
     feedback?: string,
     agentId?: string,
-    options: JobDecisionOptions = {},
+    options: JobResumeOptions = {},
   ): Observable<{ status: string; job_id: string; agent_id: string } | null> {
-    const body: { feedback?: string; agent_id?: string } = {};
+    const body: { feedback?: string; agent_id?: string; discard_unsaved_files?: true } = {};
     if (feedback) body.feedback = feedback;
     if (agentId) body.agent_id = agentId;
+    if (options.discard) body.discard_unsaved_files = true;
 
     return this.http
       .post<{ status: string; job_id: string; agent_id: string }>(
@@ -2156,6 +2170,10 @@ export class ApiService {
         }),
         catchError((error) => {
           console.error(`Failed to resume job ${jobId}:`, error);
+          if (options.unsaved && error?.error?.detail?.code === 'workspace_files_not_saved') {
+            options.unsaved();
+            return of(null);
+          }
           this.refuse(this.errors.translate(error, 'errors.jobs.resumeFailed'), options);
           return of(null);
         }),

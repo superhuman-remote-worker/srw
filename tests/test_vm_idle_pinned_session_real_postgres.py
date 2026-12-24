@@ -2427,6 +2427,90 @@ async def test_pinned_thread_ide_explicit_access_and_read_only_poll(db, monkeypa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["releasing", "suspended"])
+async def test_pinned_thread_ide_poll_with_a_lease_ends_unless_a_wake_was_requested(
+    db, monkeypatch, phase
+):
+    from orchestrator.routers.thread_files import (
+        ThreadFilesDependencies,
+        get_thread_ide_status,
+    )
+
+    await db.execute("TRUNCATE vm_idle_access_leases, vm_idle_operations CASCADE")
+    thread_id, body, identity = await ready_pinned_thread(db, monkeypatch)
+    await update_thread_status(
+        str(thread_id),
+        body,
+        dependencies=SimpleNamespace(
+            db=db,
+            thread_accepts_runtime=lambda _row: True,
+        ),
+    )
+    episode = json.loads(
+        await db.fetchval(
+            "SELECT workspace_idle_episode FROM threads WHERE id=$1", thread_id
+        )
+    )
+    episode["episode_id"] = str(uuid4())
+    episode["entered_at"] = (
+        datetime.now(timezone.utc) - timedelta(minutes=16)
+    ).isoformat()
+    await db.execute(
+        "UPDATE threads SET workspace_idle_revision=2,"
+        "workspace_idle_episode=$2::jsonb WHERE id=$1",
+        thread_id,
+        json.dumps(episode),
+    )
+    idle = VMIdleLifecycleStore(db)
+    operation = await idle.admit_thread_release(
+        str(thread_id),
+        episode_id=episode["episode_id"],
+        revision=2,
+        identity=identity,
+        turn_quiescent=True,
+    )
+    assert operation is not None and operation["wake_requested"] is False
+    deps = ThreadFilesDependencies(
+        store=db,
+        container_provisioner=object(),
+        vm_provisioner=object(),
+        thread_workspace_backend=lambda *_: "vm",
+        require_stateless_workspace=lambda *_: "vm",
+        require_thread_owner=AsyncMock(
+            return_value=({"id": uuid4()}, await db.get_thread(str(thread_id)))
+        ),
+        vm_ide_transport=SimpleNamespace(probe=AsyncMock()),
+    )
+
+    async def poll(lease_id=None):
+        return await get_thread_ide_status(
+            str(thread_id), SimpleNamespace(), lease_id=lease_id, dependencies=deps
+        )
+
+    async def set_phase(value):
+        await db.execute(
+            "UPDATE vm_idle_operations SET phase=$2 WHERE id=$1",
+            operation["id"],
+            value,
+        )
+
+    await set_phase(phase)
+    # An old tab polls with the lease of an access that has ended.
+    ended = await poll(str(uuid4()))
+    assert ended["status"] == "unavailable"
+    assert ended["code"] == "ide_access_expired"
+    assert "workspace_lifecycle" in ended
+    assert (await poll())["status"] == "restoring"
+
+    # A wake is only admitted here while the release is still running.
+    await set_phase("releasing")
+    assert await idle.request_thread_wake(str(thread_id), execution_requested=False)
+    await set_phase(phase)
+    assert (await poll(str(uuid4())))["status"] == "restoring"
+    assert (await poll())["status"] == "restoring"
+
+
+@pytest.mark.asyncio
 async def test_pinned_thread_ide_start_runtime_swap_refuses_active_url(db, monkeypatch):
     from orchestrator.routers.thread_files import (
         ThreadFilesDependencies,

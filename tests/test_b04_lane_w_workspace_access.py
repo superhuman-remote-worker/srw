@@ -47,7 +47,7 @@ def wire(monkeypatch):
             raise HTTPException(status_code=401, detail="Authentication required")
         if state.job_access_error is not None:
             raise state.job_access_error
-        return USER, dict(state.job)
+        return state.user, dict(state.job)
 
     async def require_approved_user(request, store):
         events.append("approved")
@@ -76,6 +76,7 @@ def wire(monkeypatch):
         return state.repo
 
     state = SimpleNamespace(
+        user=USER,
         job={"id": JOB, "status": "processing", "context": {}, "user_id": USER["id"]},
         repo=("srw-job", "main"),
         approve_error=None,
@@ -92,6 +93,7 @@ def wire(monkeypatch):
             side_effect=lambda *_a, **_kw: state.transitioned
         ),
         get_user=AsyncMock(return_value=USER),
+        get_user_role_in_project=AsyncMock(return_value=None),
     )
     forge = SimpleNamespace(
         is_initialized=True,
@@ -264,6 +266,7 @@ class TestSnapshotRoutes:
 
     @pytest.mark.asyncio
     async def test_a_refused_delete_is_a_500_with_its_own_message(self, wire):
+        wire.state.job["status"] = "completed"
         wire.holder.snapshots.delete_snapshot = AsyncMock(return_value=False)
 
         response = await call(wire, "DELETE", f"/api/jobs/{JOB}/snapshot")
@@ -272,10 +275,46 @@ class TestSnapshotRoutes:
         assert response.json()["detail"] == "Failed to delete snapshot"
 
     @pytest.mark.asyncio
-    async def test_a_successful_delete_reports_the_job(self, wire):
+    @pytest.mark.parametrize("status", ["completed", "failed", "cancelled"])
+    async def test_a_successful_delete_reports_the_job(self, wire, status):
+        wire.state.job["status"] = status
+
         response = await call(wire, "DELETE", f"/api/jobs/{JOB}/snapshot")
 
+        assert response.status_code == 200
         assert response.json() == {"status": "deleted", "job_id": JOB}
+        wire.holder.snapshots.delete_snapshot.assert_awaited_once_with(JOB)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "status", ["created", "processing", "paused", "pending_review"]
+    )
+    async def test_an_unfinished_job_keeps_its_snapshots(self, wire, status):
+        # The snapshot can be the only copy of a waiting job's files.
+        wire.state.job["status"] = status
+
+        response = await call(wire, "DELETE", f"/api/jobs/{JOB}/snapshot")
+
+        assert response.status_code == 409
+        assert "not finished" in response.json()["detail"]
+        wire.holder.snapshots.delete_snapshot.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "role,is_admin,expected",
+        [("editor", False, 403), ("owner", False, 200), (None, True, 200)],
+    )
+    async def test_someone_elses_snapshots_need_the_rights_of_job_delete(
+        self, wire, role, is_admin, expected
+    ):
+        wire.state.user = dict(USER, is_admin=is_admin)
+        wire.state.job.update(status="completed", user_id="u-2", project_id="p-1")
+        wire.holder.store.get_user_role_in_project = AsyncMock(return_value=role)
+
+        response = await call(wire, "DELETE", f"/api/jobs/{JOB}/snapshot")
+
+        assert response.status_code == expected
+        assert wire.holder.snapshots.delete_snapshot.await_count == (expected == 200)
 
     @pytest.mark.asyncio
     async def test_pin_returns_the_new_value(self, wire):

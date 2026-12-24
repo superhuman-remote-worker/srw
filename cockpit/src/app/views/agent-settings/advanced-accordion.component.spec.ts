@@ -251,3 +251,156 @@ describe('AdvancedAccordionComponent — auxiliary model field', () => {
     expect(field.value).toBe('openrouter/anthropic/claude-sonnet-5.5');
   });
 });
+
+/**
+ * A New Job prefill (a changed expert, or a default expert that resolves after
+ * the user already picked) drops the picked reasoning level: levels do not
+ * carry over between model families. It says so, like the session form does.
+ * Rendered, so the assertions cover the notice and its text on screen.
+ */
+describe('AdvancedAccordionComponent — a reasoning pick lost to a prefill', () => {
+  beforeAll(async () => {
+    await ɵresolveComponentResources(() => Promise.resolve(''));
+  });
+
+  function mount() {
+    TestBed.resetTestingModule();
+    TestBed.configureTestingModule({
+      imports: [
+        AdvancedAccordionComponent,
+        TranslocoTestingModule.forRoot({
+          langs: {en},
+          translocoConfig: {availableLangs: ['en'], defaultLang: 'en'},
+        }),
+      ],
+      providers: [{provide: ModelService, useValue: {reasoningByModel: signal({})}}],
+    });
+    const fixture = TestBed.createComponent(AdvancedAccordionComponent);
+    // Signal inputs cannot be set through setInput() in this pipeline.
+    Object.defineProperty(fixture.componentInstance, 'flat', {value: () => true});
+    fixture.detectChanges();
+    const root = fixture.nativeElement as HTMLElement;
+    const component = fixture.componentInstance;
+    return {
+      component,
+      reset: () => root.querySelector<HTMLButtonElement>('.field-row .reset-btn')!,
+      prefill: (llm: Record<string, unknown>) => {
+        component.prefillFromConfig({llm});
+        fixture.detectChanges();
+      },
+      pick: (level: string) => {
+        component.onReasoningChange(level);
+        fixture.detectChanges();
+      },
+      render: () => fixture.detectChanges(),
+      notice: () => root.querySelector('.reasoning-reset-notice span')?.textContent?.trim() ?? null,
+    };
+  }
+
+  it('says that the pick did not carry over, and still resets it', () => {
+    const {component, prefill, pick, notice} = mount();
+    prefill({});
+    pick('high');
+    expect(notice()).toBeNull();
+
+    prefill({});
+
+    expect(component.reasoning()).toBeNull();
+    expect(notice()).toBe(en.agentSettings.model.reasoningResetNotice);
+  });
+
+  it('says so too when the next expert brings its own level', () => {
+    const {component, prefill, pick, notice} = mount();
+    pick('high');
+
+    prefill({reasoning_level: 'low'});
+
+    expect(component.reasoning()).toBe('low');
+    expect(notice()).toBe(en.agentSettings.model.reasoningResetNotice);
+  });
+
+  it('stays quiet when no pick was lost', () => {
+    const {component, prefill, pick, notice} = mount();
+    // A level an expert brought is not the user's pick.
+    prefill({reasoning_level: 'high'});
+    prefill({reasoning_level: 'low'});
+    expect(notice()).toBeNull();
+
+    // Opening the select while it shows no level picks nothing.
+    prefill({});
+    component.pinReasoning();
+    prefill({reasoning_level: 'low'});
+    expect(notice()).toBeNull();
+
+    // The next expert has the picked level.
+    pick('high');
+    prefill({reasoning_level: 'high'});
+    expect(notice()).toBeNull();
+
+    // The user reset the whole section; the prefill after it is part of that.
+    pick('medium');
+    component.resetAll();
+    prefill({reasoning_level: 'low'});
+    expect(notice()).toBeNull();
+  });
+
+  it('goes away with the next pick or reset, and stays through a second prefill', () => {
+    const {component, reset, prefill, pick, render, notice} = mount();
+    pick('high');
+    prefill({});
+    prefill({});
+    expect(notice()).not.toBeNull();
+
+    pick('low');
+    expect(notice()).toBeNull();
+
+    prefill({reasoning_level: 'medium'});
+    expect(notice()).not.toBeNull();
+    reset().click();
+    render();
+    expect(notice()).toBeNull();
+
+    pick('high');
+    prefill({reasoning_level: 'medium'});
+    expect(notice()).not.toBeNull();
+    // Opening the select confirms the level it shows. Called directly: like
+    // signal inputs, the directive's signal output is not wired up here.
+    component.pinReasoning();
+    render();
+    expect(notice()).toBeNull();
+  });
+});
+
+describe('AdvancedAccordionComponent — what an untouched inference field shows', () => {
+  function build(inputs: Record<string, unknown>) {
+    TestBed.resetTestingModule();
+    TestBed.configureTestingModule({
+      providers: [{provide: ModelService, useValue: {reasoningByModel: signal({
+        'claude-opus-5': {method: 'effort_enum', default: 'xhigh', options: ['low', 'high', 'xhigh']},
+        'minimax-m2': {method: 'none', default: null, options: []},
+      })}}],
+    });
+    const component = TestBed.runInInjectionContext(() => new AdvancedAccordionComponent());
+    for (const [name, value] of Object.entries({
+      settingsMatrix: {default: {temperature: 0}, 'claude-opus-5': {temperature: 1}},
+      config: {llm: {model: 'gpt-5.4', temperature: 0.2, top_k: 7, reasoning_level: 'high'}},
+      modelOverride: 'claude-opus-5',
+      ...inputs,
+    })) Object.defineProperty(component, name, {value: () => value});
+    return component;
+  }
+
+  it("the Expert's own values while they stand", () => {
+    const component = build({standingInference: {temperature: 0.2, top_k: 7, reasoning_level: 'high'}});
+    expect([component.resolvedTemp(), component.resolvedTopK(), component.resolvedReasoning()]).toEqual([0.2, 7, 'high']);
+  });
+
+  it("the model's own once a model change replaced them", () => {
+    const component = build({droppedInference: ['temperature', 'top_k']});
+    expect([component.resolvedTemp(), component.resolvedTopK(), component.resolvedReasoning()]).toEqual([1, null, 'xhigh']);
+  });
+
+  it('no level for a model without one', () => {
+    expect(build({modelOverride: 'minimax-m2'}).resolvedReasoning()).toBeNull();
+  });
+});

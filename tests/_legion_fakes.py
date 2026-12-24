@@ -286,6 +286,7 @@ class FakeLegionStore:
     projects: list[LegionProject] = field(default_factory=list)
     models: list[LegionModel] = field(default_factory=list)
     calls: list[tuple[str, Any]] = field(default_factory=list)
+    session_since: datetime | None = None
 
     def legion_snapshot(self):
         @asynccontextmanager
@@ -375,6 +376,7 @@ class FakeLegionStore:
         self, conn: Any, viewer: LegionViewer, *, since: datetime | None = None
     ) -> list[LegionSession]:
         self.calls.append(("sessions", viewer))
+        self.session_since = since
         return list(self.sessions)
 
     async def get_legion_officers(

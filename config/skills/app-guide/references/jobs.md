@@ -154,6 +154,11 @@ todos, archives, inputs, notes, and `output/` deliverables. A job without
 phases does its task directly, without `plan.md` or todos, and leaves its
 deliverables in `output/`. The exact files depend on the expert and task.
 
+The agent of a job without phases can keep a short list of its own steps. Open
+the job's row under **Jobs** to see it as **Task list**, up to date while the
+job runs. Not every job has one: the agent decides whether it needs a list, and
+the **Task List** tool group can be switched off.
+
 Use **View** for the durable job record. **Workspace** appears when a repository
 URL is available, and **IDE** appears only for eligible live, snapshotted, or
 repository-backed root jobs. Git commits and phase tags exist only when the
@@ -165,9 +170,11 @@ gain git merely because they are jobs.
 Reviews, agent messages, and permission requests appear in the **Inbox** and
 the relevant job view. Depending on the reason, you can:
 
-- **Approve** a finished result or **Continue** a phase-boundary check-in.
-- **Continue with feedback** to resume with corrections; failed and paused
-  jobs can also be resumed when their underlying blocker is resolved.
+- **Approve** a finished result, or **Approve and continue** when the job
+  stopped after a phase.
+- **Continue with feedback** to send a job in review back with corrections; it
+  needs the text. Failed and paused jobs can also be resumed without feedback
+  when their underlying blocker is resolved.
 - Reply to blocking agent messages.
 - Approve or deny the exact privileged command requested.
 - Approve a requested workspace/VM upgrade, or continue without it when that
@@ -183,8 +190,8 @@ workspace.
 ## Find and reuse the result
 
 - The review records the agent summary, confidence, and declared
-  deliverables. File deliverables live under `output/` only when the job had a
-  file-capable workspace.
+  deliverables; clicking a file there downloads it. File deliverables live
+  under `output/` only when the job had a file-capable workspace.
 - Citations are available when the agent used the citation system.
 - Project knowledge notes may be written when knowledge curation and its
   backing services are enabled; this is not guaranteed for every job.

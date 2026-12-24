@@ -13,12 +13,13 @@ from fastapi import HTTPException
 
 from orchestrator.services.job_mutation_controls import JobControlOperations
 from tests import test_non_pinned_workspace_lifecycle_real_postgres as lifecycle
+from tests._pg_majors import pg_dsn_on_both_majors
 from tests.test_vm_workspace_recovery_real_postgres import (
     checkpoint_row_counts,
     prepare_checkpoint_rows,
 )
 
-pg_dsn = lifecycle.pg_dsn
+pg_dsn = pg_dsn_on_both_majors
 _schema_applied = lifecycle._schema_applied
 db = lifecycle.db
 

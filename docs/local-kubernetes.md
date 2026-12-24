@@ -26,7 +26,7 @@ Install these tools on the host:
 
 - Docker Engine
 - kubectl
-- Helm 3.12 or newer
+- Helm 3.12 or newer, or Helm 4
 - k3d
 - mkcert (multi-host mode only)
 - OpenSSL
@@ -338,6 +338,30 @@ does not wait for it. Move it with `scripts/nextcloud-sqlite-to-postgres.py`
 `--run --confirm MIGRATE-NEXTCLOUD-srw`), or keep SQLite with
 `nextcloud.database.type: sqlite`. `scripts/k3d-nextcloud-perf-gate.py` times
 Nextcloud requests and session creates before and after.
+
+## Call the API from a script
+
+Create a token as `test` in the Cockpit under **Settings → API Keys**, with the
+scopes your script needs, and send it as a Bearer token:
+
+```bash
+SRW_TOKEN=ak_...
+curl -s -H "Authorization: Bearer $SRW_TOKEN" https://localhost/api/auth/me
+# single-origin mode, whose certificate is self-signed:
+curl -sk -H "Authorization: Bearer $SRW_TOKEN" https://localhost:8443/api/auth/me
+```
+
+The answer names the user and the token. In multi-host mode
+<https://api.localhost/> serves the same API. The [srw CLI](cli.md) takes the
+same token: `srw login --server https://localhost`.
+[Automate SRW with the API](api.md) describes the token scopes and the common
+requests.
+
+Do not ask Keycloak for a token with a username and password: the Cockpit's
+client refuses that grant, and the API refuses the tokens of Keycloak's
+built-in `admin-cli` client. The gates in `scripts/`, which cannot click
+through the Cockpit, log in through a Keycloak client of their own
+(`scripts/k3d_gate_oauth.py`).
 
 ## Fast development with Tilt
 

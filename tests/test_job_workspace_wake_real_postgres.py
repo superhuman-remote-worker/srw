@@ -34,6 +34,7 @@ import pytest
 from fastapi import HTTPException
 from kubernetes.client.exceptions import ApiException
 
+from orchestrator.schemas.job_controls import JobResumeRequest
 from orchestrator.services import container_idle_release as release_module
 from orchestrator.services import job_dispatcher as job_dispatcher_module
 from orchestrator.services import container_provisioner as provisioner_module
@@ -1104,12 +1105,15 @@ RETRYING = "Workspace could not be restored — trying again"
 
 
 async def resume(db, tmp_path, w, **kwargs):
-    """The real Resume, on the job's own row as the route loads it."""
+    """The real Resume with a note, on the job's own row as the route loads it."""
     from tests.test_job_control_operations import _operations
 
     operations = _operations(tmp_path, store=db, **kwargs)
     result = await operations.resume_job_internal(
-        str(w.job_id), user={"id": str(uuid4())}, job=await db.get_job(str(w.job_id))
+        str(w.job_id),
+        user={"id": str(uuid4())},
+        job=await db.get_job(str(w.job_id)),
+        request=JobResumeRequest(feedback=NOTE),
     )
     operations.dependencies.resume_job_on_agent.assert_not_awaited()
     return result
@@ -2132,16 +2136,8 @@ async def test_resume_of_a_held_job_cancelled_waits_for_the_cleanup_sweep(
         assert job_workspace_needs_wake(cancelled) is True
 
     # Before the sweep: refused as for a job asleep, and nothing is written.
-    assert await resume_refused(db, tmp_path, w) == (
-        409,
-        {
-            "code": "job_state_conflict",
-            "message": (
-                "The Job's workspace changed while this request ran. Reload the "
-                "Job and try again."
-            ),
-        },
-    )
+    status, detail = await resume_refused(db, tmp_path, w)
+    assert (status, detail["code"]) == (409, "workspace_cleanup_in_progress")
     row = await job_row(db, w.job_id)
     assert row["status"] == "cancelled"
     assert row["assigned_agent_id"] is None
@@ -2598,7 +2594,6 @@ def _context_of_row(job) -> dict:
 async def test_a_second_reply_to_a_held_job_keeps_the_first(
     db, monkeypatch, tmp_path, no_dispatcher_error, lane
 ):
-    from orchestrator.schemas.job_controls import JobResumeRequest
     from tests.test_job_control_operations import _operations
 
     monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "1")
@@ -2870,7 +2865,10 @@ async def test_resume_waiting_for_attestation_holds_the_batch_of_a_job_under_a_r
     )
 
     result = await operations.resume_job_internal(
-        str(w.job_id), user={"id": str(uuid4())}, job=job
+        str(w.job_id),
+        user={"id": str(uuid4())},
+        job=job,
+        request=JobResumeRequest(feedback=NOTE),
     )
 
     assert result == {

@@ -4,7 +4,7 @@ import asyncio
 from contextlib import asynccontextmanager
 import logging
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
 from fastapi import FastAPI
@@ -889,7 +889,12 @@ async def test_job_end_does_not_capture_a_pod_that_is_not_restored(restore_requi
     if restore_required:
         expected |= {"capture_snapshot": False, "require_snapshot": False}
     else:
-        expected |= {"strict_terminal_snapshot": True, "non_strict_retry": True}
+        expected |= {
+            "strict_terminal_snapshot": True,
+            "non_strict_retry": True,
+            "on_snapshot_captured": ANY,
+            "keep_unsaved": ANY,
+        }
     container.release_workspace.assert_awaited_once_with(
         WorkspaceOwner.job(JOB_ID), **expected
     )
@@ -899,7 +904,8 @@ async def test_job_end_does_not_capture_a_pod_that_is_not_restored(restore_requi
 @pytest.mark.parametrize("status", ["completed", "failed", "cancelled"])
 async def test_job_end_capture_is_strict(status):
     """Every end of a job takes the strict, quiesced capture, with one
-    non-strict second try (the provisioner runs both)."""
+    non-strict second try (the provisioner runs both), and keeps the workspace
+    when both fail."""
     from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 
     job = {
@@ -917,4 +923,6 @@ async def test_job_end_capture_is_strict(status):
         strict=True,
         strict_terminal_snapshot=True,
         non_strict_retry=True,
+        on_snapshot_captured=ANY,
+        keep_unsaved=ANY,
     )

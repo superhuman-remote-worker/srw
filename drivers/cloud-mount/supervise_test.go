@@ -333,6 +333,7 @@ func TestADrainThatRunsOutOfTimeSaysWhatIsLeft(t *testing.T) {
 	h := newHarness(t, plan)
 	h.mounts.set("/srw/cloud/project", true)
 	h.rc.pending[h.s.socket(plan.Mounts[0])] = []int{3}
+	writeMeta(t, filepath.Join(h.dir, "cache", "0"), "big.iso", true)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go h.s.worker(ctx, plan.Mounts[0])
@@ -341,7 +342,8 @@ func TestADrainThatRunsOutOfTimeSaysWhatIsLeft(t *testing.T) {
 	if complete || pending != 3 {
 		t.Fatalf("pending %d complete %v", pending, complete)
 	}
-	if ack := h.statusFile(t, 0).Drain; ack == nil || ack.State != "incomplete" || ack.Pending != 3 {
+	if ack := h.statusFile(t, 0).Drain; ack == nil || ack.State != "incomplete" || ack.Pending != 3 ||
+		len(ack.Files) != 1 || ack.Files[0] != "big.iso" {
 		t.Fatalf("ack %+v", ack)
 	}
 	// A mount that is restarting cannot say: unknown, not drained.
@@ -481,14 +483,29 @@ func writeMeta(t *testing.T, cache string, path string, dirty bool) {
 
 func TestDirtyEntriesCountsWhatTheCacheStillHasToUpload(t *testing.T) {
 	cache := t.TempDir()
-	if n, err := dirtyEntries(cache); err != nil || n != 0 {
+	if n, _, err := dirtyEntries(cache, ""); err != nil || n != 0 {
 		t.Fatalf("an empty cache: %d %v", n, err)
 	}
 	writeMeta(t, cache, "a.txt", true)
 	writeMeta(t, cache, "dir/b.txt", true)
 	writeMeta(t, cache, "dir/c.txt", false)
-	if n, err := dirtyEntries(cache); err != nil || n != 2 {
-		t.Fatalf("dirty %d %v", n, err)
+	n, names, err := dirtyEntries(cache, "")
+	if err != nil || n != 2 || strings.Join(names, " ") != "a.txt dir/b.txt" {
+		t.Fatalf("dirty %d %q %v", n, names, err)
+	}
+}
+
+func TestDirtyEntriesNamesFilesInsideTheMountedFolder(t *testing.T) {
+	cache := t.TempDir()
+	writeMeta(t, cache, "Projects/x/dir/b.txt", true)
+	if _, names, _ := dirtyEntries(cache, folderOf(Mount{Remote: "m0:Projects/x"})); len(names) != 1 || names[0] != "dir/b.txt" {
+		t.Fatalf("names %q", names)
+	}
+	for i := range listedFiles + 5 {
+		writeMeta(t, cache, fmt.Sprintf("many/%03d", i), true)
+	}
+	if n, names, _ := dirtyEntries(cache, ""); n != listedFiles+6 || len(names) != listedFiles {
+		t.Fatalf("%d counted, %d named", n, len(names))
 	}
 }
 
@@ -500,7 +517,8 @@ func TestAnUnavailableMountWithUploadsWaitingIsNotDrained(t *testing.T) {
 	if complete || pending != 1 {
 		t.Fatalf("a transient reason with an upload waiting: pending %d complete %v", pending, complete)
 	}
-	if ack := h.statusFile(t, 0).Drain; ack == nil || ack.State != "incomplete" || ack.Pending != 1 {
+	if ack := h.statusFile(t, 0).Drain; ack == nil || ack.State != "incomplete" || ack.Pending != 1 ||
+		len(ack.Files) != 1 || ack.Files[0] != "report.md" {
 		t.Fatalf("ack %+v", ack)
 	}
 	// Nothing waiting: drained, whatever the reason.
@@ -522,7 +540,7 @@ func TestUploadsBehindAPermanentReasonAreReportedLost(t *testing.T) {
 		t.Fatalf("a permanent reason cannot be retried: pending %d complete %v", pending, complete)
 	}
 	ack := h.statusFile(t, 0).Drain
-	if ack == nil || ack.State != "drained" || ack.Lost != 2 {
+	if ack == nil || ack.State != "drained" || ack.Lost != 2 || len(ack.Files) != 2 {
 		t.Fatalf("ack %+v", ack)
 	}
 	if h.s.lostUploads() != 2 {

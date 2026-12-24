@@ -220,7 +220,47 @@ def srw_snapshot_config(snapshot: dict) -> tuple[dict, dict]:
     policy = object_value(private.get("policy"))
     if not isinstance(blob.get("agent"), dict) or not policy:
         raise HTTPException(409, "The SRW execution snapshot is incomplete.")
+    if snapshot.get("work_kind") == "Session":
+        blob = {**blob, "agent": _with_session_task_list(blob["agent"])}
+        policy = _with_session_task_list(policy)
     return blob, policy
+
+
+def _with_session_task_list(fragment: dict) -> dict:
+    """A Session's stored config, with the task list it was created with.
+
+    Until ``tools.tasks`` became an ordinary group of the config, code gave
+    the three tools to every Session, whatever its config said. A generation
+    stored before that has no ``tasks`` key (at most an empty
+    ``session_task``, the group's old name), so the missing key means "had the
+    list", never "switched off". Decided here, on every read: the stored
+    generation stays as it is, and one stored since always has the key.
+    """
+    from shared.runtime.core.tool_policy import RENAMED_CATEGORIES
+    from shared.tool_catalog.definitions import TASK_LIST_TOOL_NAMES
+
+    tools = fragment.get("tools")
+    tools = tools if isinstance(tools, dict) else {}
+    if "tasks" in tools:
+        return fragment
+    kept = {key: value for key, value in tools.items() if key not in RENAMED_CATEGORIES}
+    return {**fragment, "tools": {**kept, "tasks": list(TASK_LIST_TOOL_NAMES)}}
+
+
+def job_delivery_override(blob: dict, policy: dict) -> dict:
+    """Prepare a fresh override for the connector tool builder.
+
+    A snapshot includes the base's disconnected email default. Only an
+    authored limit may keep the attached mailbox's tools out of the bundle.
+    """
+    override = dict(policy)
+    tools = policy.get("tools")
+    if isinstance(tools, dict) and tools.get("email") == []:
+        if "_expert_email_tools" not in blob.get("agent", {}):
+            override["tools"] = {
+                key: value for key, value in tools.items() if key != "email"
+            }
+    return override
 
 
 def apply_srw_delivery_bindings(
@@ -382,6 +422,7 @@ async def prepare_srw_snapshot(
     from orchestrator.services.config_resolver import resolve_config
     from orchestrator.services.dispatch_credentials import (
         DispatchCredentialDependencies,
+        catalog_model_limits,
         seed_registry_model_overrides,
     )
     from orchestrator.services.grant_enforcement import (
@@ -579,6 +620,9 @@ async def prepare_srw_snapshot(
             skills=skills,
             db_refs=refs,
             skill_refs=skill_refs,
+            model_limits=await catalog_model_limits(
+                defaults, project_override, expert_row=expert
+            ),
         )
     except RosterResolutionError as exc:
         # The fragments above passed one layer at a time; a merged roster
@@ -592,6 +636,12 @@ async def prepare_srw_snapshot(
     filter_bound_skills(blob)
     policy = capture["merged_fragment"]
     if work_kind == "Job":
+        # Save even an explicitly empty request list. The resolved list
+        # already includes any narrower Expert limit.
+        if "email" in ((requested or {}).get("tools") or {}):
+            blob["agent"]["_expert_email_tools"] = list(
+                (policy.get("tools") or {}).get("email") or []
+            )
         # A job's configuration never changes after admission, so where its
         # model came from is recorded once, for the job's readers. A session's
         # model can change with its settings; it gets no such record.

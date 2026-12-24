@@ -210,6 +210,7 @@ export function jobStatusTone(status: string): BadgeTone {
         case 'processing':
         case 'recovering_workspace':
         case 'pending_review':
+        case 'waiting_for_reply':
         case 'blocked_undelivered':
             return 'warning';
         case 'failed':

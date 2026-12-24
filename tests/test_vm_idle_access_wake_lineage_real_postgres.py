@@ -10,6 +10,7 @@ import pytest
 import asyncpg
 from fastapi import HTTPException
 
+from orchestrator.schemas.job_controls import JobResumeRequest
 from tests.test_vm_idle_lifecycle_real_postgres import (
     _schema,
     db as _db_fixture,
@@ -538,14 +539,14 @@ async def test_explicit_resume_after_access_ready_before_close_queues_once(
         str(owner),
         user={"id": "reviewer"},
         job=caller,
-        request=None,
+        request=JobResumeRequest(feedback="Use a shorter text."),
         req=None,
     )
     second = await controls.resume_job(
         str(owner),
         user={"id": "reviewer"},
         job=caller,
-        request=None,
+        request=JobResumeRequest(feedback="Use a shorter text."),
         req=None,
     )
     assert first["status"] == second["status"] == "waking"

@@ -19,11 +19,13 @@ from fastapi import HTTPException
 
 from orchestrator.services.completion import job_outcome
 from orchestrator.services.job_projection import (
+    admission_model_notices,
     effective_phases,
     expert_template_reference,
     is_expert_id,
     job_expert_display_name,
     job_model,
+    review_skipped,
 )
 from orchestrator.services.workspace_defaults_resolution import network_source
 
@@ -120,8 +122,14 @@ async def read_job(
     job_id: str,
     authorized_job: dict[str, Any],
     dependencies: JobReadDependencies,
+    include_resolved_config: bool = False,
 ) -> dict[str, Any]:
-    """Enrich the exact row returned by the caller's completed access check."""
+    """Enrich the exact row returned by the caller's completed access check.
+
+    ``resolved_config``, the job's frozen configuration, is most of the row
+    (hundreds of kilobytes) and only returned on request. What a reader of a
+    job needs from it are fields of their own.
+    """
     job = authorized_job
     try:
         if dependencies.audit_reader.is_available:
@@ -132,22 +140,29 @@ async def read_job(
         # the job plans in phases, the value admission wrote is the fallback.
         phases = effective_phases(job)
         outcome = job_outcome(job)
+        skipped_review = review_skipped(job)
         # Likewise what the job runs as: its Expert's name and its model.
         expert_name = await read_job_expert_name(job, dependencies)
         model, model_source = job_model(job)
+        model_notices = admission_model_notices(job)
         # The network the job was admitted with, and where it came from (the
         # server-owned workspace_sources record). Both are null for a job
         # admitted before jobs had a network of their own.
         network_tier_source = network_source(job.get("context"))
         result = dependencies.with_cloud_review_mode(dependencies.redact_job(job))
+        if not include_resolved_config:
+            # Only now, so the projection always works on the complete row.
+            result.pop("resolved_config", None)
         result["phases"] = phases
         # What the job ended with, for a job whose expert declares outcomes
         # (shared.declared_outcomes). Every other job's read has no such key.
         if outcome is not None:
             result["outcome"] = outcome
+        result["review_skipped"] = skipped_review
         result["expert_display_name"] = expert_name
         result["model"] = model
         result["model_source"] = model_source
+        result["admission_model_notices"] = model_notices
         result["network_tier"] = job.get("network_tier")
         result["network_tier_source"] = network_tier_source
         return result

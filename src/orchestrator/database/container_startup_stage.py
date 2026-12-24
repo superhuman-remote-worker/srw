@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from math import isfinite
-from typing import Any, Literal, Mapping, TypeAlias, TypedDict
+from typing import Any, Literal, Mapping, NotRequired, TypeAlias, TypedDict
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +70,9 @@ class WorkspaceCreationView(TypedDict):
     reason_code: str
     readiness_deadline_at: datetime | None
     exit_code: int | None
+    # A job's only (``workspace_start_retry.with_start_retries``).
+    automatic_retries: NotRequired[int]
+    automatic_retries_left: NotRequired[int]
 
 
 def public_workspace_creation_view(

@@ -676,14 +676,18 @@ describe('onRenameSession', () => {
  * Same .call() convention as onRenameSession above.
  */
 describe('disconnectAndLeave', () => {
-    function makeHost(endSession: () => Promise<unknown>, endRefusal: string | null = null) {
+    function makeHost(endSession: () => Promise<unknown>) {
         const isDisconnecting = signal(false);
         const navigate = vi.fn().mockResolvedValue(true);
         const danger = vi.fn();
         const warning = vi.fn();
         const host = {
             isDisconnecting,
-            chat: {endSession: vi.fn(endSession), endRefusal: () => endRefusal},
+            chat: {
+                endSession: vi.fn(endSession),
+                cloudUploadsLost: signal<unknown[]>([]),
+                describeUploads: () => 'docs/a.txt',
+            },
             router: {navigate},
             toast: {danger, warning},
             errors: {translate: (_e: unknown, fallback?: string) => fallback},
@@ -718,14 +722,6 @@ describe('disconnectAndLeave', () => {
         expect(isDisconnecting()).toBe(false);
     });
 
-    it('shows the sentence of the API when files are still uploading', async () => {
-        const {host, warning} = makeHost(() => Promise.resolve('retryable'), 'Files are still uploading.');
-
-        await PersistentChatComponent.prototype.disconnectAndLeave.call(host);
-
-        expect(warning).toHaveBeenCalledExactlyOnceWith('Files are still uploading.');
-    });
-
     it('leaves after an accepted End', async () => {
         const done = makeHost(() => Promise.resolve('done'));
         await PersistentChatComponent.prototype.disconnectAndLeave.call(done.host);
@@ -733,6 +729,14 @@ describe('disconnectAndLeave', () => {
         expect(done.danger).not.toHaveBeenCalled();
         expect(done.warning).not.toHaveBeenCalled();
 
+    });
+
+    it('names the files a forced End went on without', async () => {
+        const {host, warning, navigate} = makeHost(() => Promise.resolve('done'));
+        host.chat.cloudUploadsLost.set([{folder: 'docs', count: 1, files: ['a.txt']}]);
+        await PersistentChatComponent.prototype.disconnectAndLeave.call(host);
+        expect(warning).toHaveBeenCalledWith('sessions.uploads.lost', {duration: 0});
+        expect(navigate).toHaveBeenCalledWith(['/sessions']);
     });
 
     it.each([0, 409, 503, 500])('keeps failed End visible and retryable for HTTP %s', async (status) => {

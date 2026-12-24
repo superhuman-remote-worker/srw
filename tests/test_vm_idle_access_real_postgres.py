@@ -1021,6 +1021,69 @@ async def test_job_ide_actual_entrypoints_do_not_renew_on_status_poll(db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["releasing", "suspended"])
+async def test_job_ide_poll_with_a_lease_ends_unless_a_wake_was_requested(
+    db, monkeypatch, phase
+):
+    from orchestrator.routers.ide import IdeDependencies, get_ide_session
+    from orchestrator.services.vm_idle_access import VMIdleAccessStore
+    from orchestrator.services.vm_idle_lifecycle import VMIdleLifecycleStore
+
+    for key, value in {
+        "WORKSPACE_IDLE_RELEASE_ENABLED": "true",
+        "VM_CREATION_RETRY_ENABLED": "true",
+        "VM_REMOTE_OPERATION_PROTOCOL_ENABLED": "true",
+        "VM_MODE": "same-cluster",
+        "VM_PERSISTENT_ROOTDISK": "true",
+    }.items():
+        monkeypatch.setenv(key, value)
+    await db.execute("TRUNCATE vm_idle_access_leases, vm_idle_operations CASCADE")
+    owner, episode, identity = await seed_wait(db)
+    user = {"id": uuid4(), "is_approved": True}
+    gate = AsyncMock(return_value=(user, await db.get_job(str(owner))))
+    deps = IdeDependencies(
+        store=db,
+        ide_sessions=SimpleNamespace(),
+        ide_proxy=SimpleNamespace(_vm_provisioner=object()),
+        vm_ide_transport=SimpleNamespace(probe=AsyncMock()),
+        require_job_access=gate,
+        require_job_control=gate,
+    )
+
+    async def poll(lease_id=None):
+        return await get_ide_session(
+            SimpleNamespace(), str(owner), lease_id=lease_id, dependencies=deps
+        )
+
+    idle = VMIdleLifecycleStore(db)
+    operation = await idle.admit_release(
+        str(owner),
+        episode_id=episode.episode_id,
+        revision=episode.revision,
+        identity=identity,
+    )
+    assert operation and operation["wake_requested"] is False
+    await db.execute(
+        "UPDATE vm_idle_operations SET phase=$2 WHERE id=$1", operation["id"], phase
+    )
+
+    # An old tab polls with the lease of an access that has ended.
+    ended = await poll(str(uuid4()))
+    assert ended["status"] == "unavailable"
+    assert ended["code"] == "ide_access_expired"
+    assert (await poll())["status"] == "restoring"
+    after = await idle.get_open_for_owner(str(owner))
+    assert after["wake_requested"] is False and after["phase"] == phase
+
+    lease = await VMIdleAccessStore(db).request(
+        owner_kind="job", owner_id=str(owner), kind="ide", user_id=str(user["id"])
+    )
+    assert lease
+    assert (await poll(str(lease["id"])))["status"] == "restoring"
+    assert (await poll())["status"] == "restoring"
+
+
+@pytest.mark.asyncio
 async def test_vm_proxy_actual_route_requires_current_caller_lease(db):
     from fastapi import HTTPException
     from orchestrator.routers.ide import IdeDependencies, ide_proxy_http

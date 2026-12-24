@@ -8801,6 +8801,69 @@ class TestWorkspaceNamedResourceAuthority:
         )
 
     @pytest.mark.asyncio
+    async def test_a_cleanup_whose_volume_claim_is_being_deleted_says_so_once(
+        self, caplog
+    ):
+        # Someone deleted the claim of a running workspace by hand: the capture
+        # is refused on every pass, so the log has to say why, but only once.
+        import logging
+
+        from orchestrator.services.container_provisioner import (
+            WorkspaceRuntimeAuthorityError,
+        )
+
+        prepared = {"id": "intent", "claimed_by": None, "resources_captured_at": None}
+
+        class _PreparedDB:
+            async def prepare_managed_repository_workspace_cleanup_intent(
+                self, _owner_id, **_kwargs
+            ):
+                return dict(prepared)
+
+            async def claim_managed_repository_workspace_cleanup_intent(
+                self, _intent_id, **_kwargs
+            ):
+                return {**prepared, "claim_token": 1}
+
+            async def record_managed_repository_workspace_cleanup_resources(
+                self, _intent_id, **_kwargs
+            ):
+                raise AssertionError("a refused capture must record nothing")
+
+        p = self._provisioner()
+        p._db = _PreparedDB()
+        p.request_workspace_creation_cancellation = AsyncMock(return_value=None)
+        claim = f"pvc-ws-thread-{self.OWNER.id[:12]}"
+        p._core_api.read_namespaced_pod.return_value = (
+            TestStrictStatelessWorkspaceCreation._pod(pvc_name=claim)
+        )
+        p._core_api.read_namespaced_persistent_volume_claim.return_value = (
+            TestStrictStatelessWorkspaceCreation._claim(p, deleting=True)
+        )
+        p._core_api.read_namespaced_config_map.side_effect = type(
+            "_NotFound", (Exception,), {"status": 404}
+        )()
+
+        with caplog.at_level(
+            logging.WARNING, logger="orchestrator.services.container_provisioner"
+        ):
+            for _ in range(2):
+                intent = await p.prepare_workspace_cleanup_intent(
+                    self.OWNER,
+                    expected_runtime_incarnation=self.POD_UID,
+                    target_disposition="suspended",
+                    reclaim_shared_resources=False,
+                )
+                assert intent["resources_captured_at"] is None
+
+        reason = f"workspace volume claim {claim} is being deleted"
+        assert [record.getMessage() for record in caplog.records] == [
+            f"Workspace cleanup of session {self.OWNER.id} cannot start: {reason}"
+        ]
+        with pytest.raises(WorkspaceRuntimeAuthorityError, match=reason):
+            await p.capture_workspace_teardown_identity(self.OWNER)
+
+    @pytest.mark.asyncio
     async def test_s36_terminal_capture_combines_uid_and_ssh_attestations(self):
         from orchestrator.services.container_provisioner import (
             WorkspaceRuntimeAttestation,

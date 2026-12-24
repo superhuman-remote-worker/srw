@@ -26,8 +26,12 @@ The full reference for every endpoint is part of your installation. Open
 `<API address>/api/docs` for the interactive reference, `/api/redoc` for a
 read-only version, or download the OpenAPI document from `/api/openapi.json`.
 The **API documentation** link on the Automations page opens the same
-reference. The reference has no **Authorize** button yet, so use it to look up
-request and response shapes, and send the calls from your own tool.
+reference.
+
+To send calls from the interactive reference, choose **Authorize** and paste a
+token. While you are signed in to the Cockpit in the same browser, those calls
+run as you, with all your rights, whatever the token's scopes are. To see what
+a token may do, open the reference in a private window.
 
 ## Create a personal access token
 
@@ -46,6 +50,13 @@ Send the token in the `Authorization` header of every request:
 Authorization: Bearer ak_<your-token>
 ```
 
+If your installation uses a self-signed certificate, your tool has to trust it.
+Export the certificate from the browser, or ask your administrator for it, and
+name it in the call: `curl --cacert srw.pem …`,
+`verify=ssl.create_default_context(cafile="srw.pem")` with Python's `httpx`, or
+`NODE_EXTRA_CA_CERTS=srw.pem` in the environment of Node.js and n8n. Do not
+switch the check off: your token would go to whoever answers.
+
 A token acts as the user who created it and can reach only what that user
 can reach. If the user is suspended, their tokens stop working.
 
@@ -54,19 +65,22 @@ answer carries `credential`: `method` (`pat` for a token), the token's
 `token_name`, its `scopes` and `expires_at`. `GET /api/version` returns the
 installation's `release_version`, `source_revision`, the
 `manifest_api_versions` it accepts and, when set, the Cockpit's address as
-`cockpit_url`. Both routes work with any token.
+`cockpit_url`. `job_idempotency_key: true` there says that creating a job
+takes an [`idempotency_key`](#repeat-a-creation-safely). `GET /api/users/me/capabilities` returns what its owner may use
+(the resolved grants). These routes work with any token.
 
 **Rotate** creates a replacement token with the same name, scopes and expiry.
 The old token keeps working for 24 hours so you can switch your tool over.
+A token with the `admin` scope can be rotated only while you are an admin.
 **Revoke** stops a token immediately.
 
 ### Scopes
 
 | Scope | Allows |
 |---|---|
-| `jobs:read` | Listing and reading jobs and automations, including a job's run record and a project's run record export; reading your [legion](#your-legion); reading projects, experts, skills, connectors, models and manifests; validating, previewing and exporting manifests. |
+| `jobs:read` | Listing and reading jobs and automations, including a job's run record and a project's run record export; reading your [legion](#your-legion); reading projects, experts, skills, connectors, models and manifests; reading your own preferences, with your default models; validating, previewing and exporting manifests. |
 | `jobs:write` | Creating, renaming, pausing, resuming, cancelling, approving and deleting jobs; creating and changing automations. |
-| `chat:read` | Reading sessions, their message history and their run records; with `jobs:read`, your sessions in the legion. |
+| `chat:read` | Reading sessions, their message history and their run records; with `jobs:read`, your sessions in the legion and the archived model requests of your sessions. |
 | `chat:write` | Starting sessions and sending messages. |
 | `knowledge:read` | Searching knowledge, reading sources and citations. |
 | `knowledge:write` | Creating, changing and deleting knowledge notes and citations. |
@@ -128,8 +142,9 @@ The fields most integrations use:
 | `priority` | 0 to 10, default 5. |
 | `phases` | `true` or `false`: whether the job plans in phases. Without phases the job does its task directly and ends with `job_complete`; with phases it plans, works through todos in phases and reviews its result, for long work. Leave it out to use what the project default or the expert says, which is `false` unless one of them sets `phases`. A job that starts inside a live session (`live_session`) always plans in phases, so `false` is refused there. `GET /api/jobs` and `GET /api/jobs/{id}` return `phases` for each job (`null` for a job from before this setting and for one on a custom harness). |
 | `network_tier` | The network of the job's workspace: `no-internet`, `internet-only` or `home-allowed` (see [Network](#network)). Leave it out to use the project's default, then the installation's. |
-| `config_override` | Per-job settings. `{"autonomy": "review"}` stops the job for your review when it finishes; `"full"` completes it without stopping. |
+| `config_override` | Per-job settings. `{"autonomy": "review"}` stops the job for your review when it finishes; `"full"` completes it without stopping. A job at `"full"` whose agent says it could not do the task ends as `failed`, with the agent's reason in `error_message`. A header with a credential in `llm.extra_headers` reaches the model provider, and every read shows its value as `***`; send the value itself, a `***` is refused with `422`. |
 | `instructions` | Extra instructions for the agent. |
+| `idempotency_key` | 1 to 128 characters of your choice that make the request safe to send again (see [below](#repeat-a-creation-safely)). |
 
 The reference lists the remaining fields.
 
@@ -137,21 +152,40 @@ The job starts with status `created` and waits until an agent is free. It
 then moves to `processing` and ends as `completed`, `failed`, `cancelled`, or
 `pending_review` when it waits for your review.
 
+#### Repeat a creation safely
+
+A job can exist although your request timed out: SRW stores the job first and
+sets up its Git repository and workspace after that. Send an
+`idempotency_key` with every creation you may have to send again:
+
+- The first request with a key creates the job.
+- The same request with the same key gets that job, as it is now, instead of a
+  second one. This also works while the first request still runs.
+- The same key with a different body is refused with `409` and the code
+  `idempotency_key_reused`.
+- When the job was deleted in the meantime, the answer is `409` with
+  `idempotency_key_job_deleted`, and nothing starts again.
+- A request that was refused does not use up its key.
+
+Keys belong to the user, not to the token, and do not expire. Without a key
+every request creates a job. An installation that does not list
+`job_idempotency_key` in `GET /api/version` ignores the field.
+
 ### Follow and control a job
 
 | Request | Does |
 |---|---|
 | `GET /api/jobs` | Lists the jobs you can see. Filter with `status`, `origin` or `project_id` (each can repeat); `search` matches the task text, the name and the start of the ID. |
-| `GET /api/jobs/{id}` | Returns one job, including its `status`, its network (`network_tier`) and where that came from (`network_tier_source`, see [Network](#network)). |
+| `GET /api/jobs/{id}` | Returns one job, including its `status`, its network (`network_tier`) and where that came from (`network_tier_source`, see [Network](#network)). `model` and `model_source` name the model it runs on, `expert_display_name` its expert, and `admission_model_notices` the default models its creation skipped. `review_skipped` is `true` for a completed job that was set to be reviewed by a critic and never was, for example because it was approved by hand before a critic started. The complete configuration the job was admitted with, `resolved_config`, can be several hundred kilobytes and is left out; add `?include=resolved_config` to get it (without credentials). |
 | `GET /api/jobs/{id}/run-record` | Downloads the job's run record: its configuration, each start's software and connectors, and what the model received, as one JSON document with a digest. See [Reproducing a job](reproducing-a-job.md). |
-| `GET /api/jobs/{id}/progress` | Returns the job's progress and `status`. `held_by` is `null` unless the job waits for an explicit resume (for example after a pause); a `paused` job without it is picked up again by itself. |
+| `GET /api/jobs/{id}/progress` | Returns the job's progress and `status`. `held_by` is `null` unless the job waits for an explicit resume (for example after a pause); a `paused` job without it is picked up again by itself. `tasks` is the list of steps the agent keeps for itself (`id`, `description`, `status`, `priority`, `notes`, `created_at`, `completed_at`), current while the job runs and empty for a job that keeps none. |
 | `GET /api/jobs/{id}/result` | Returns what the job handed in and what the server found (see [Read the result](#read-the-result)). `404` until the agent has reported a result. |
 | `GET /api/jobs/{id}/result/items/{item_id}/content` | Downloads one deliverable or evidence file by its `id` in that answer. |
 | `PATCH /api/jobs/{id}` | Renames the job. Body: `{"title": "…"}`, at most 200 characters; `{"title": null}` removes the name. The task text (`description`) does not change. |
 | `PUT /api/jobs/{id}/pause` | Pauses the job. It stays paused until you resume it. |
-| `POST /api/jobs/{id}/resume` | Resumes a paused or failed job. Optional body: `{"feedback": "…"}`. A job that has not started yet (`created`) while its workspace is still starting is left as it is (`200`, the message says it has not started), and with `feedback` the answer is `409` `job_not_started`. If that workspace ran out of time starting, the call replaces it and the job starts on the same storage. If the job's VM could not be created, the server first checks that nothing of it is left. Shortly after the failure the answer can therefore be `409` with `vm_stop_unproven`: send the resume again after about three minutes. `409` with `vm_stop_needs_help` means that waiting does not help: an operator has to copy files out of the VM's disk and delete the VM first. While the job's VM is being replaced, or that VM or its disk is still being cleaned up or deleted, the answer is `409` and the job stays as it is; the message says why. The code `job_disk_delete_left_open` means that this version of the server cannot finish that delete. |
-| `POST /api/jobs/{id}/approve` | Approves a job in `pending_review`. Optional body: `{"notes": "…"}`. |
-| `PUT /api/jobs/{id}/cancel` | Cancels the job. |
+| `POST /api/jobs/{id}/resume` | Resumes a paused or failed job. Optional body: `{"feedback": "…"}`. A job that stopped for a review needs the feedback, in `pending_review` and also when it was cancelled at the review of a phase: without it the answer is `422` with the code `feedback_required` and nothing changes. To accept the work as it is, approve the job. A job that has not started yet (`created`) while its workspace is still starting is left as it is (`200`, the message says it has not started), and with `feedback` the answer is `409` `job_not_started`. If that workspace ran out of time starting, the call replaces it and the job starts on the same storage. If the job's VM could not be created, the server first checks that nothing of it is left. Shortly after the failure the answer can therefore be `409` with `vm_stop_unproven`: send the resume again after about three minutes. `409` with `vm_stop_needs_help` means that waiting does not help: an operator has to copy files out of the VM's disk and delete the VM first. While the job's VM is being replaced, or that VM or its disk is still being cleaned up or deleted, the answer is `409` and the job stays as it is; the message says why. The code `job_disk_delete_left_open` means that this version of the server cannot finish that delete. |
+| `POST /api/jobs/{id}/approve` | Approves a job in `pending_review`. A job that stopped after a phase goes on with the next one; any other job is completed. Optional body: `{"notes": "…"}`. |
+| `PUT /api/jobs/{id}/cancel` | Cancels the job. `"cleanup_pending": true` in the answer means the job is cancelled and its workspace is still being released in the background; there is no need to cancel again. |
 | `DELETE /api/jobs/{id}` | Deletes the job. Only its creator, the project owner or an admin can delete it. A job that still keeps its workspace container, such as one in `pending_review`, answers `409` with the code `job_workspace_kept` and deletes nothing: cancel it first. A job on a VM is deleted directly, together with its disk, also in `pending_review`. The server first checks whether such a delete can finish, and a refused one leaves the job as it was. `409` with `job_running` (an agent still works on the job) or `job_not_cancelled` (its VM still runs) means: cancel it first. `503` with `vm_in_use` means that an agent still works in its VM, that somebody has the VM open, that the end of the job is still being processed, or that the server is still stopping or repairing the VM: send the delete again in a minute. A job in the shared pool that still waits for its first VM is cancelled by the first delete, which answers `vm_in_use` too; the next one removes it. For about a minute after the cancel, while its workspace is released, a delete answers `503` with `job_workspace_releasing`; send it again then. `503` with `job_volume_changed` means that the volume claim of the job was changed by hand: the message names it, and an administrator has to correct or delete that claim. When the job's VM does not answer, the server stops it from outside and deletes its disk. The job stays until the stop is proven, which takes at least six minutes. Until then a delete answers `503` with `vm_stop_unproven`, and the message says how many minutes are left, or that the VM's node could not be checked. The server goes on by itself when the job has ended; a delete after that removes the job. A job that only waits (`paused`, for example) goes one step further with each delete, and is cancelled once its VM is gone. If its disk was kept, it is cancelled only together with the delete of the disk. A job whose disk is being deleted cannot be resumed (`409` with `job_disk_being_deleted`): send the delete again. `409` with `job_disk_delete_needs_update` means that this version of the server cannot delete a disk that was kept when a VM of the job was stopped, also when the job runs on another VM since. `409` with `job_vm_delete_needs_update` means that it cannot finish the delete of the job's VM. The VM was recorded without a resource charge; or the job runs in the shared pool and `orchestrator.vmJobCancelRetention` is off, or an earlier delete of its VM was not finished; or its disk was deleted before; or its first VM was never made, and the job failed or does not run in the shared pool. Delete the job again after an update of the server. A job whose VM could not be created can answer `503` with `vm_stop_unproven` too, shortly after the failure: send the delete again after about three minutes. `409` with `vm_stop_needs_help` means that waiting does not help: an operator has to start the VM once, or has to bring back the node it ran on or remove that node from the cluster, or has to copy files out of its disk and delete the VM. The message says which, and names the command. `409` with `vm_disk_unknown` means that a disk has the name of the job's disk, but the server has no record of it. The job is unchanged; the message names that disk, and an administrator has to look at it and delete it first. `503` with `vm_check_failed` means that the server could not check whether the VM and its disk are gone: send the delete again in a few minutes. |
 
 `GET /api/jobs/{id}` and the job list also carry `workspace_lifecycle`, the
@@ -178,12 +212,80 @@ administrator should look before the job is deleted; a resume answers `409`.
 The job keeps its own status in each of these states: a job in
 `pending_review` whose workspace is asleep is still in `pending_review`.
 
+A finished job reports `null` too, with one exception. When a job ends, SRW
+saves the files of its workspace and then deletes the workspace. If the files
+could not be saved, the workspace is kept and `workspace_lifecycle` says so
+until it is saved or deleted. For a job on a volume the volume is what is kept,
+its fields are the same, and the job can be resumed: it goes on with the files on
+the volume, and the `409` below does not apply:
+
+| Field | Means |
+|---|---|
+| `state` | `unsaved`. |
+| `since` | When saving it failed first. |
+| `reason_code` | Of the last try: `snapshot_failed`, `snapshot_store_unavailable` or `workspace_unreachable`. |
+| `next_retry_at` | When SRW tries to save it again, or `null` when no further try is planned. |
+| `kept_until` | When the workspace is deleted, saved or not ([`workspace.unsavedKeepDays`](../helm/README.md#a-finished-job-whose-files-could-not-be-saved), 7 days by default). `null` keeps it until the job is deleted; for a job on a volume it is always `null`. |
+
+The job's status does not change. While a failed or cancelled job is in this
+state, `POST /api/jobs/{id}/resume` answers `409` with
+`"code": "workspace_files_not_saved"` and makes the next try due at once, so
+resume it again a few minutes later. Once the files are saved, the job's IDE can
+open them; the resumed job itself starts again from its Git repository. To give
+the unsaved files up instead, send `{"discard_unsaved_files": true}` with the
+resume: the workspace is deleted with them. The answer is
+`409` "Workspace cleanup is still pending" while the deletion is not finished:
+repeat the resume then. A workspace that runs but does not answer is deleted
+only once it answers again or its containers have ended.
+`DELETE /api/jobs/{id}` deletes the workspace with the job.
+
+When a job fails or is cancelled, SRW saves the files of its workspace and
+deletes it. Until that is done, `POST /api/jobs/{id}/resume` answers `409` with
+`"code": "workspace_cleanup_in_progress"` and changes nothing: send the resume
+again a minute later. When the job's end was cut off, for example by a restart
+of the orchestrator, the background clean-up takes over about ten minutes
+later. If the answer stays the same for more than half an hour, an
+administrator has to check the workspace: one that runs but does not answer is
+deleted only once it answers again or its containers have ended.
+
+`GET /api/jobs/{id}` and the job list also carry `workspace_creation`, the
+start of the job's container workspace. It is `null` when no start is under
+way. A job whose workspace does not start keeps its status (`created`, or
+`paused` after a resume), so a client that waits for a job should read this
+field too:
+
+| Field | Means |
+|---|---|
+| `stage` | `scheduling` (the cluster looks for a node) or `readiness` (the pod has a node). |
+| `state` | `observing`, `waiting_capacity`, `starting`, or `attention` (the start stopped). |
+| `reason_code` | Why. With `attention`: `pull_deadline`, `readiness_deadline` or `ssh_deadline` (the workspace ran out of time), `invalid_image`, `invalid_configuration`, `container_exited`, `network_policy_unenforced` or `network_gate_unreachable`. |
+| `readiness_deadline_at` | Until when the pod must be ready, or `null` before it has a node. |
+| `exit_code` | The container's exit code with `container_exited`, else `null`. |
+| `automatic_retries` | How often SRW has already started this workspace again by itself. |
+| `automatic_retries_left` | How often it still will. |
+
+SRW replaces a workspace that ran out of time by itself, on the same storage,
+within about a minute and at most twice per start of the job
+([`workspace.startRetries`](../helm/README.md#container-startup-stage-rollout)).
+`attention` with `automatic_retries_left: 0` waits for you: after one of the
+three deadlines `POST /api/jobs/{id}/resume` starts the workspace again (and
+allows the automatic retries again); after any other reason a new start would
+fail the same way, so fix the cause or cancel the job. The `srw` CLI shows the
+same in `srw describe job`.
+
 `GET /api/jobs/{id}` and the job list also say where the job's workspace last
 came from. `workspace_restored_from` is `"snapshot"` when the workspace was
 brought back from its saved files, and `"git"` when it was rebuilt from the
 job's Git repository; files that were never committed are missing then.
 `workspace_restored_at` is the UTC time of that. Both are `null` for a job
 whose workspace was never brought back, or was kept as it was.
+
+`snapshot_kept_until`, on the same two, is the UTC time until which the saved
+files of a finished job are kept, so that its IDE can open them: 90 days after
+the job ended (`s3.snapshotRetentionDays`). A failed or cancelled job counts
+from its last change, and files that could only be saved later count from
+then. It is `null` for a job that is not finished, whose files are kept
+whatever their age, and for a job without saved files.
 
 `GET /api/jobs/{id}/ide`, the status of a job's Web IDE, carries
 `"git_fallback": true` when the IDE was opened from the Git repository and
@@ -222,7 +324,7 @@ the commit the job ended on; it does not take the agent's word for it.
 | Field | Meaning |
 |---|---|
 | `job_status` | The job's status now. The answer is always the last result the agent handed in. It is current while the status is `pending_review`, `reviewing` or `completed`; with any other status the job has gone back to work, failed or been cancelled since. |
-| `verdict` | `state` is `ready`, `look` (needs a closer look) or `problem` (something is missing or failed). `reasons` lists why, strongest first, as `{"code": …, "count": …}`. |
+| `verdict` | `state` is `ready`, `look` (needs a closer look) or `problem` (something is missing or failed, or the agent said that it could not do the task: `could_not_do`). `reasons` lists why, strongest first, as `{"code": …, "count": …}`. |
 | `summary`, `notes`, `outcome` | What the agent wrote, or `null`. |
 | `checks` | What the agent says it checked: `title`, `status` (`passed`, `failed`, `not_checked`), `detail`, and the `evidence_ids` of the files that show it. |
 | `deliverables` | Each named deliverable with its `status`: `found`, `empty`, `missing` or `not_checked`. For the last one `reason` says why: the file is in an attached repository (`in_repository`), it is a knowledge note or a pull request, or the job's repository could not be read (`storage_unavailable`). A `found` file over 25 MB has the reason `too_large`: it is there, but the content request answers `413`. A symbolic link does not count as a file. |
@@ -347,14 +449,14 @@ curl -sS -X POST "https://api.example.com/api/automations" \
 | Field | Meaning |
 |---|---|
 | `name` | Required. Up to 200 characters. |
-| `trigger_type` | `cron` (default): a schedule. `manual`: no schedule; the automation runs when you call `run-now`, which is how another system starts it. `live`: it answers live sessions on a connector. A `PATCH` can switch between `cron` and `manual`. |
+| `trigger_type` | `cron` (default): a schedule. `manual`: no schedule; the automation runs when you call `run-now`, which is how another system starts it. `live`: it answers live sessions on a connector, which must be available in the automation's project; otherwise enabling it, or saving it enabled, is refused with `422`. A `PATCH` can switch between `cron` and `manual`. |
 | `cron_expr` | Required for a schedule, refused for `manual`. A five-field cron expression, for example `0 8 * * MON`. An invalid expression returns `400`. |
 | `timezone` | IANA time zone for the schedule. Default `UTC`. |
 | `expert` | Required. A bundled expert name such as `scholar`. |
 | `expert_id` | To use an expert you created in the Cockpit, set `expert` to `worker_base` and `expert_id` to its ID. Other combinations are refused with `422`. |
 | `prompt` | Required. What each job should do. |
 | `autonomy` | `full`, `review` (default), `partial`, `guided` or `dependent`. |
-| `config_override` | Settings for each job the automation starts. `{"phases": true}` makes each job plan in phases, for long work; without the key each job follows its expert. A value that is neither true nor false is refused with `422`, and so is `false` on an automation that answers live sessions (`trigger_type: live`). |
+| `config_override` | Settings for each job the automation starts. `{"phases": true}` makes each job plan in phases, for long work; without the key each job follows its expert. A value that is neither true nor false is refused with `422`, and so is `false` on an automation that answers live sessions (`trigger_type: live`). Reads show a credential in `llm.extra_headers` as `***`; sent back unchanged, it keeps the stored value. |
 | `job_shape` | The connectors and the workspace of each job, for every trigger type: `{"execution": {"connectors": {"<alias>": {"ref": {"name": "…"}}}}, "workspace": …}`, written as on a [job request](#create-a-job). The connectors you name are the job's whole selection; without `execution` each job gets your default connectors. Leave `workspace` out for the project's default, or send `null` for no workspace. A connector you cannot use is refused with `422` when you save, and a run whose connectors you have lost since is not started (`last_status` says why). |
 | `project_id` | Runs the jobs in a project. You need at least the editor role on it. |
 | `network_tier` | The network of each job the automation starts (see [Network](#network)). Leave it out for the project's default at each run. It is checked when you save the automation and again each time it starts a job; a `PATCH` with `null` removes it. |
@@ -483,7 +585,7 @@ get what **Only my data** shows. Sessions are always your own.
 | Query parameter | Meaning |
 |---|---|
 | `dots` | 1 to 200, default 13: the most units listed per project. The rest are counted in the project's `more`. |
-| `frames` | The most projects in the answer. With more than that, it holds the first `frames` − 1, so that a client can draw a last frame for the rest. Leave it out for every project. |
+| `frames` | The most projects in the answer. With more than that, it holds the first `frames` − 1 (at least one), so that a client can draw a last frame for the rest. Leave it out for every project. |
 | `project` | A project's ID, or `none` for work without a project: only that project. A project you cannot see, or one with nothing in it, gives an empty `centuries`. |
 
 The answer:
@@ -584,9 +686,10 @@ This token needs `jobs:read` and `jobs:write`.
 |---|---|
 | `401` | The token is missing, malformed, revoked or expired. |
 | `403` | The token lacks the scope, or your user cannot access the job, project or automation. |
+| `403` with `CSRF check failed` | The call changes something and carried your Cockpit login instead of a token. Send the `Authorization` header; in the interactive reference, choose **Authorize** first. |
 | `404` | The resource does not exist or is not visible to you. |
 | `409` | The request conflicts with the current state, for example run-now on an automation whose project is archived. |
-| `422` | The body does not match the schema. The response names the field. |
+| `422` | The body does not match the schema. The response names the field, not the value you sent. |
 
 If an endpoint behaves differently from this page or the reference, please
 [open an issue](https://github.com/superhuman-remote-worker/srw/issues).

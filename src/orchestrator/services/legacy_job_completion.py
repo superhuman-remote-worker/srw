@@ -35,6 +35,7 @@ from orchestrator.services.vm_provisioning_cleanup import (
     replace_vm_mark,
     silent_vm_text,
 )
+from shared.task_status import could_not_do
 from shared.workspace_disk import (
     WORKSPACE_DISK_FULL_REASON,
     WorkspaceDiskFullReport,
@@ -1644,8 +1645,12 @@ async def complete_job_legacy(
         # server-created completion-report + deliverable-check entries plus
         # resolved worker-declared entries, pinned to the completion
         # revision — recorded in jobs.context.evidence_manifest. Best-effort:
-        # a manifest failure must never block a seal.
-        if new_status in ("completed", "pending_review", "reviewing"):
+        # a manifest failure must never block a seal. A job that failed
+        # because its agent said it could not do the task handed in a report
+        # as well: what stopped it, and what it left behind.
+        if new_status in ("completed", "pending_review", "reviewing") or (
+            new_status == "failed" and could_not_do(result.get("freeze_data"))
+        ):
 
             async def _record_evidence_manifest() -> dict[str, Any]:
                 from orchestrator.services.job_evidence import build_evidence_manifest

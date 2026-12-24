@@ -34,6 +34,7 @@ from agent.tools.core.completion_items import Checks, Evidence, checks_line
 from agent.tools.core.todo import close_last_pending_todo
 
 from shared.declared_outcomes import OUTCOME_KEY, declared_outcomes
+from shared.task_status import TASK_COULD_NOT_DO, TASK_DONE, TASK_STATUS_KEY
 from shared.tool_catalog.definitions import (
     JOB_TOOLS_METADATA as JOB_TOOLS_METADATA,
 )
@@ -59,9 +60,11 @@ _deliverable_problem_refused: set = set()
 
 # The arguments both descriptions of ``job_complete`` share.
 _JOB_COMPLETE_SHARED_ARGS = """\
+    task_status: "done" (default), or "could_not_do" when the task could not be
+        done. The summary then says what stopped you.
     confidence: Your own estimate that the task is done (0.0-1.0, default 1.0).
-        0.5 or less means you are not sure it is done, 0 that you could not do
-        it. A high value has no effect.
+        0.5 or less means you are not sure it is done.
+        A high value has no effect.
     notes: Optional notes about limitations, edge cases, or recommendations
     evidence: Optional files that show the result, of any type (screenshots,
         test output, a recording), as workspace paths with a short label.
@@ -101,7 +104,7 @@ Returns:
 JOB_COMPLETE_DESCRIPTION_WITHOUT_TODO_TOOL = f"""End the job and hand in its result.
 
 Call this when the task in the brief is done, or when it cannot be done (then
-say so in the summary). This call ends the job.
+set task_status and say why in the summary). This call ends the job.
 
 Args:
     summary: What was done, and anything that could not be done (2-5 sentences)
@@ -205,11 +208,13 @@ def create_job_tools(context: ToolContext) -> List[Any]:
         checks: Optional[List[Dict[str, Any]]] = None,
         tool_call_id: Optional[str] = None,
         outcome: Optional[str] = None,
+        task_status: str = TASK_DONE,
     ) -> str:
         """What ``job_complete`` does, for every variant of the tool.
 
         ``outcome`` is set only by the variant an expert with declared
-        outcomes gets (``shared.declared_outcomes``).
+        outcomes gets (``shared.declared_outcomes``). ``task_status`` is kept
+        only when it says the task could not be done (``shared.task_status``).
         """
         try:
             # A job without todo_complete closes its one task with this call:
@@ -327,11 +332,13 @@ def create_job_tools(context: ToolContext) -> List[Any]:
 
             validation_warnings: List[str] = []
             # The warnings that refuse the call once: the file is not there,
-            # or nothing is in it. A short file may be exactly what was asked.
+            # or nothing is in it.
             refusable: List[str] = []
             found_paths: List[str] = []
 
-            # Check that listed deliverables exist and are non-empty
+            # Check that listed deliverables exist and are not empty. How much
+            # a file must hold is the task's business: a one-line file can be
+            # the whole result.
             for deliverable in deliverables:
                 resolved, found = resolve_workspace_deliverable(workspace, deliverable)
                 if resolved and resolved.startswith(
@@ -348,7 +355,6 @@ def create_job_tools(context: ToolContext) -> List[Any]:
                     try:
                         content = workspace.read_file(resolved)
                         size, empty = len(content), not content.strip()
-                        short = len(content.strip()) < 50
                     except WorkspaceUnavailableError:
                         # Not a "bad deliverable" — the whole workspace is gone.
                         # Degrading it to a validation warning would report the
@@ -359,7 +365,7 @@ def create_job_tools(context: ToolContext) -> List[Any]:
                         # A binary deliverable (a SQLite database, an image, a
                         # PDF) is not text: read_file cannot decode it. Its
                         # byte size answers the same "exists and is not
-                        # trivial" question (bench run srw-claude-eff-02, M3
+                        # empty" question (bench run srw-claude-eff-02, M3
                         # output/shop.db, 2026-11-04).
                         try:
                             size = workspace.get_size(resolved)
@@ -368,7 +374,6 @@ def create_job_tools(context: ToolContext) -> List[Any]:
                         except Exception:
                             size = None
                         empty = size == 0
-                        short = size is not None and size < 50
                     if size is None:
                         # Our check failed, not the file: recorded, not refused.
                         validation_warnings.append(
@@ -377,10 +382,6 @@ def create_job_tools(context: ToolContext) -> List[Any]:
                     elif empty:
                         refusable.append(f"Deliverable '{deliverable}' is empty")
                         validation_warnings.append(refusable[-1])
-                    elif short:
-                        validation_warnings.append(
-                            f"Deliverable '{deliverable}' appears empty or trivial ({size} bytes)"
-                        )
 
             if refusable and context.job_id not in _deliverable_problem_refused:
                 # Refused once per job, whatever the confidence: a number that
@@ -393,10 +394,17 @@ def create_job_tools(context: ToolContext) -> List[Any]:
                     "ERROR: The job is NOT marked as complete, because of these "
                     f"listed deliverables:\n{problems}\n\n"
                     "Write the file, or correct the list: list only files that "
-                    "exist; an empty list is valid. If a file could not be "
-                    "produced, leave it out and say so in the summary. Then "
-                    "call job_complete again."
+                    "exist and are not empty; an empty list is valid. If a file "
+                    "could not be produced, leave it out and say so in the "
+                    "summary; do not write one only to have something to list. "
+                    "Then call job_complete again."
                 )
+
+            if task_status == TASK_COULD_NOT_DO:
+                # The number means "how sure the task is done". A model that
+                # leaves the default must not hand in a task it could not do
+                # with 100% beside it.
+                confidence = 0.0
 
             # Delivery: Markdown deliverables get footnote definitions for the
             # citation handles they use, and the report states which citations
@@ -420,6 +428,8 @@ def create_job_tools(context: ToolContext) -> List[Any]:
                 final_data["notes"] = notes
             if outcome is not None:
                 final_data[OUTCOME_KEY] = outcome
+            if task_status == TASK_COULD_NOT_DO:
+                final_data[TASK_STATUS_KEY] = TASK_COULD_NOT_DO
             if citation_delivery and citation_delivery["citations"]["total"]:
                 final_data["citations"] = citation_delivery["citations"]
             # E4: declared evidence rides the freeze into the completion
@@ -443,8 +453,11 @@ def create_job_tools(context: ToolContext) -> List[Any]:
                 from agent.api.orchestrator_client import CompletionDecisionError
 
                 # The outcome is sent only when the expert declares outcomes,
-                # so every other job's journal call is what it always was.
+                # the task status only when the task could not be done, so
+                # every other job's journal call is what it always was.
                 outcome_fields = {OUTCOME_KEY: outcome} if outcome is not None else {}
+                if TASK_STATUS_KEY in final_data:
+                    outcome_fields[TASK_STATUS_KEY] = final_data[TASK_STATUS_KEY]
                 try:
                     journal = await client.record_completion_decision(
                         job_id=context.job_id,
@@ -508,6 +521,8 @@ def create_job_tools(context: ToolContext) -> List[Any]:
             details += _citation_delivery_line(citation_delivery)
             if outcome is not None:
                 details += f"\nOutcome: {outcome}"
+            if task_status == TASK_COULD_NOT_DO:
+                details += "\nTask status: could not be done"
             if validation_warnings:
                 details += (
                     "\nDeliverable warnings (recorded in the completion report):\n"
@@ -553,6 +568,7 @@ def create_job_tools(context: ToolContext) -> List[Any]:
     async def job_complete(
         summary: str,
         deliverables: List[str],
+        task_status: Literal["done", "could_not_do"] = "done",
         confidence: float = 1.0,
         notes: Optional[str] = None,
         evidence: Evidence = None,
@@ -567,6 +583,7 @@ def create_job_tools(context: ToolContext) -> List[Any]:
             evidence,
             checks,
             tool_call_id,
+            task_status=task_status,
         )
 
     outcomes = declared_outcomes(getattr(context, "config", None))
@@ -619,6 +636,7 @@ def _job_complete_with_outcome(
         summary: str,
         deliverables: List[str],
         outcome: outcome_type,  # type: ignore[valid-type]
+        task_status: Literal["done", "could_not_do"] = "done",
         confidence: float = 1.0,
         notes: Optional[str] = None,
         evidence: Evidence = None,
@@ -634,6 +652,7 @@ def _job_complete_with_outcome(
             checks,
             tool_call_id,
             outcome=outcome,
+            task_status=task_status,
         )
 
     job_complete.metadata = {

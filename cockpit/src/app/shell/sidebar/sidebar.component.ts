@@ -122,8 +122,9 @@ function pathOf(url: string): string {
           @default {
             <div class="rail-primary">
               <!-- Always the draft landing, never a thread — see the April
-                   2026 hijack regression in coding_agent_ui_assessment.md §3. -->
-              <a class="rail-nav" routerLink="/" routerLinkActive="active"
+                   2026 hijack regression in coding_agent_ui_assessment.md §3.
+                   From a project's page, a new chat in that project. -->
+              <a class="rail-nav" routerLink="/" [queryParams]="newChatParams()" routerLinkActive="active"
                  [routerLinkActiveOptions]="exactPath">
                 <app-icon size="md">edit_square</app-icon>
                 <span class="rail-nav-label">{{ 'nav.newChat' | transloco }}</span>
@@ -777,6 +778,12 @@ export class SidebarComponent {
 
   private readonly currentPath = computed(() => pathOf(this.currentUrl()));
 
+  /** The project whose page is open, for New chat; null anywhere else. */
+  readonly newChatParams = computed(() => {
+    const project = /^\/projects\/([^/]+)/.exec(this.currentPath())?.[1];
+    return project ? {project: decodeURIComponent(project)} : null;
+  });
+
   readonly railView = computed(() => railViewFor(this.currentPath(), this.viewport.isMobile()));
 
   /** The Customize row stands for five pages and has no route of its own to
@@ -828,10 +835,13 @@ export class SidebarComponent {
         ],
       },
       {labelKey: 'settings.nav.groupAccess', items: access},
-      // A view, not a setting, for every user: placed last before
-      // Administration, so an admin finds it just above Usage (owner,
+      // Views, not settings, for every user: placed last before
+      // Administration, so an admin finds the legion just above it (owner,
       // 2026-12-08).
-      {labelKey: 'settings.nav.groupOverview', items: [{path: '/settings/legion', labelKey: 'settings.nav.legion'}]},
+      {labelKey: 'settings.nav.groupOverview', items: [
+        {path: '/settings/usage', labelKey: 'settings.nav.usage'},
+        {path: '/settings/legion', labelKey: 'settings.nav.legion'},
+      ]},
     ];
     if (this.userService.currentUser()?.is_admin) {
       groups.push({

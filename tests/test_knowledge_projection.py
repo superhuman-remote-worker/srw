@@ -103,17 +103,30 @@ def test_generic_connector_note_tolerates_unparseable_credentials():
     assert content == "## Connector: Broken"
 
 
-def test_repository_note_slugs_the_name_into_the_clone_path():
+@pytest.mark.parametrize(
+    "url,directory",
+    [
+        ("https://github.com/acme/Widgets.git", "Widgets"),
+        ("git@github.com:acme/widgets.git", "widgets"),
+        (None, "my-awesome-repo"),
+    ],
+)
+def test_repository_note_names_the_directory_the_clone_gets(url, directory):
+    from shared.datasource_policy import resolve_repo_clone_names
+
     ds = {
         "type": "repository",
         "name": "My Awesome Repo!!!",
+        "connection_url": url,
         "default_branch": "trunk",
     }
 
     content = subject.build_datasource_note_content(ds, drivers=DRIVERS)
 
+    assert resolve_repo_clone_names([ds]) == [directory]
     assert "## Repository: My Awesome Repo!!!" in content
-    assert "Cloned to `./repos/my-awesome-repo/`" in content
+    assert f"Cloned to `./repos/{directory}/`" in content
+    assert f"`cd repos/{directory} && git status`" in content
     assert "- Default branch: `trunk`" in content
 
 
@@ -131,6 +144,41 @@ def test_kb_note_states_the_release_read_only_rule_and_the_root():
     assert "Centrally indexed and read-only to agents in this release." in content
     assert "OKF root: `knowledge/`" in content
     assert "use the `kb_*` tools" in content
+
+
+def test_a_projects_own_kb_note_says_its_agents_can_write_to_it():
+    ds = {
+        "type": "kb",
+        "name": "Project knowledge",
+        "config": {"root_path": "", "native_project_id": PROJECT_ID},
+    }
+
+    content = subject.build_datasource_note_content(ds, drivers=DRIVERS)
+
+    assert "read-only to agents" not in content
+    assert "The project's own agents can write to it" in content
+
+
+@pytest.mark.parametrize(
+    "ds_type",
+    ["email", "mcp", "generic_file", "kubeconfig", "ssh_key", "webdav", "repository"],
+)
+def test_only_database_connectors_answer_database_questions(ds_type):
+    phrases = subject.datasource_retrieval_messages(
+        {"type": ds_type, "name": "Mine"}, drivers=DRIVERS
+    )
+
+    assert phrases
+    assert "database" not in " ".join(phrases)
+
+
+@pytest.mark.parametrize("ds_type", ["postgresql", "neo4j", "mongodb"])
+def test_database_connectors_answer_database_questions(ds_type):
+    phrases = subject.datasource_retrieval_messages(
+        {"type": ds_type, "name": "Mine"}, drivers=DRIVERS
+    )
+
+    assert "What databases are available?" in phrases
 
 
 @pytest.mark.parametrize(
@@ -201,7 +249,7 @@ def test_an_unknown_type_still_produces_a_minimal_note():
     )
     assert (
         subject.datasource_retrieval_messages(ds, drivers=DRIVERS)[0]
-        == "Odd database connection"
+        == "Odd connection"
     )
 
 

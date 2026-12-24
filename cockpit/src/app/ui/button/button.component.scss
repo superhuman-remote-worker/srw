@@ -139,7 +139,7 @@
     &[data-variant='#{$tone}'] {
       &[data-appearance='subtle'] {
         background: var(--#{$tone}-tint);
-        color: var(--#{$tone});
+        color: color-mix(in srgb, var(--#{$tone}) 60%, var(--text-primary));
         border-color: transparent;
 
         &:hover:not(:disabled) {

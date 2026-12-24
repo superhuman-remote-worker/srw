@@ -92,6 +92,8 @@ import {CitationsPanelComponent} from './citations-panel/citations-panel.compone
 import {CloudReviewDialogComponent} from '../job-diff-review/cloud-review-dialog.component';
 import {CloudReviewBannerComponent} from './cloud-review-banner/cloud-review-banner.component';
 import {CloudFoldersNoticeComponent} from './cloud-folders-notice/cloud-folders-notice.component';
+import {SessionCostComponent} from './session-cost/session-cost.component';
+import {DraftTargetComponent} from './draft-target/draft-target.component';
 import {McpQuestionCardComponent} from './mcp-question-card/mcp-question-card.component';
 import {SshConnectPanelComponent} from './ssh-connect-panel/ssh-connect-panel.component';
 import {ChatEmptyStateComponent, type DisplayedSuggestion} from './chat-empty-state/chat-empty-state.component';
@@ -250,6 +252,8 @@ const CATEGORY_NOUNS_ONE: Record<string, string> = {
     research: 'search',
     browser_direct: 'browser step',
     core: 'task',
+    tasks: 'task',
+    // The group's name in rows written before it became `tasks`.
     session_task: 'task',
     knowledge: 'KB op',
     citation: 'citation',
@@ -286,6 +290,7 @@ const CATEGORY_NOUNS: Record<string, string> = {
     research: 'searches',
     browser_direct: 'browser steps',
     core: 'tasks',
+    tasks: 'tasks',
     session_task: 'tasks',
     knowledge: 'KB ops',
     citation: 'citations',
@@ -327,6 +332,7 @@ const CATEGORY_LABELS: Record<string, string> = {
     research: 'Research & browsing',
     browser_direct: 'Browsing',
     core: 'Task management',
+    tasks: 'Task management',
     session_task: 'Task management',
     knowledge: 'Knowledge base',
     citation: 'Citations & sources',
@@ -1180,6 +1186,8 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
         CloudReviewDialogComponent,
         CloudReviewBannerComponent,
     CloudFoldersNoticeComponent,
+        DraftTargetComponent,
+        SessionCostComponent,
         McpQuestionCardComponent,
         SshConnectPanelComponent,
         ChatEmptyStateComponent,
@@ -1488,6 +1496,7 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
         [folders]="chat.cloudFolders()"
         [protectedCloud]="chat.cloudFoldersProtected()"
         [agentOutdated]="chat.cloudFoldersAgentOutdated()"
+        [lostUploads]="chat.cloudUploadsLost()"
         (showReview)="showCloudReview()"
       />
 
@@ -2239,7 +2248,19 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
                 <li class="permission-row">
                   <app-icon size="sm">{{ toolIcon(perm.tool) }}</app-icon>
                   <code class="permission-tool">{{ perm.tool }}</code>
-                  <code class="permission-args">{{ permissionArgs(perm) }}</code>
+                  @if (perm.tool === 'email_send' && perm.args['digest']) {
+                    <div class="permission-args" data-mail-review>
+                      <strong>{{ perm.args['subject'] }}</strong>
+                      <div>{{ perm.args['from'] }} → {{ perm.args['to'] }}</div>
+                      @if (perm.args['cc']) { <div>Cc · {{ perm.args['cc'] }}</div> }
+                      <p>{{ perm.args['body'] }}</p>
+                      @for (file of mailFiles(perm); track $index) {
+                        <div>📎 {{ file.name }} · {{ file.size }} B · SHA-256 <code>{{ file.sha256 }}</code></div>
+                      }
+                    </div>
+                  } @else {
+                    <code class="permission-args">{{ permissionArgs(perm) }}</code>
+                  }
                 </li>
                 @if (permissionNoteKey(perm.tool); as noteKey) {
                   <li class="permission-note">{{ noteKey | transloco }}</li>
@@ -2247,9 +2268,11 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
               }
             </ul>
             <div class="mile-actions">
-              <app-button variant="success" size="sm" (clicked)="chat.approveAll()">{{ permissionApproveKey(chat.pendingPermissions().length) | transloco }}</app-button>
+              <app-button variant="success" size="sm" (clicked)="chat.approveAll()">{{ (hasMailReview() ? 'datasources.form.emailApprove' : permissionApproveKey(chat.pendingPermissions().length)) | transloco }}</app-button>
+              @if (!hasMailReview()) {
               <app-button variant="info" size="sm" [title]="'chat.permission.autoAcceptHint' | transloco"
                           (clicked)="approveAndAutoAccept()">{{ 'chat.permission.autoAccept' | transloco }}</app-button>
+              }
               <app-button variant="danger" size="sm" (clicked)="chat.stop()">{{ 'chat.permission.stop' | transloco }}</app-button>
             </div>
           </div>
@@ -2323,7 +2346,7 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
                       } @else {
                         <app-icon size="lg" class="step-icon">{{ stepIcon(step.state) }}</app-icon>
                       }
-                      <span class="step-label">{{ step.labelKey | transloco }}</span>
+                      <span class="step-label">{{ step.labelKey | transloco: (step.labelParams ?? {}) }}</span>
                       <time class="step-time">{{ formatElapsed(step.elapsedMs) }}</time>
                     </div>
                   }
@@ -2493,6 +2516,9 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
            This block used to be removed entirely on 'ended', which stranded a
            half-typed message as unreadable, uneditable state. -->
       <div class="composer-wrap">
+        @if (chat.isDraftSession()) {
+          <app-draft-target />
+        }
         <app-session-followups (reviewDraft)="restoreFollowUp($event)" (edit)="editFollowUp($event)"
                                [editingId]="editing()?.id" [editDisabled]="!!recall() || voiceStripShown() || !canCompose()" />
         <div class="turn-strip" [class.has-turn]="showStop()">
@@ -2536,6 +2562,7 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
             }
           </div>
         }
+        <app-session-cost />
         </div>
         <div
           class="composer"
@@ -4734,7 +4761,9 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
             this.settingsRequested.emit(undefined);
         } else if (action === 'advanced') {
             saveDraft(this.composerDraftSlot(), this.inputText);
-            void this.router.navigate(['/sessions/new']);
+            // The form opens in the project this chat shows.
+            const project = this.chat.draftProjectId();
+            void this.router.navigate(['/sessions/new'], project ? {queryParams: {project}} : undefined);
         }
     }
 
@@ -5216,10 +5245,15 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
             // turn (`kept`), or cleanup has not finished and End is
             // the retry (`retryable`). Stay, with End usable again.
             if (outcome === 'retryable') {
-                this.toast.warning(this.chat.endRefusal() ?? this.transloco.translate('errors.sessions.endRetryable'));
+                this.toast.warning(this.transloco.translate('errors.sessions.endRetryable'));
             }
             this.isDisconnecting.set(false);
             return;
+        }
+        const lost = this.chat.cloudUploadsLost();
+        if (lost.length) {
+            const files = this.chat.describeUploads(lost);
+            this.toast.warning(this.transloco.translate('sessions.uploads.lost', {files}), {duration: 0});
         }
         // Leaving destroys this component, so clearing the flag is normally
         // moot — but a guard can refuse the navigation, and then the header
@@ -5682,6 +5716,14 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
     permissionTitleKey = permissionTitleKey;
     permissionApproveKey = permissionApproveKey;
     permissionNoteKey = permissionNoteKey;
+
+    hasMailReview(): boolean {
+        return this.chat.pendingPermissions().some(p => p.tool === 'email_send');
+    }
+
+    mailFiles(perm: PermissionRequest): {name: string; size: number; sha256: string}[] {
+        return Array.isArray(perm.args['attachments']) ? perm.args['attachments'] : [];
+    }
 
     permissionArgs(perm: PermissionRequest): string {
         return formatPermissionArgs(perm.args);

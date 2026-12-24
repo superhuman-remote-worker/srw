@@ -210,6 +210,21 @@ class TestKnowledgeNoteParsing:
     def test_heading_whitespace_run_is_linear(self) -> None:
         assert_fast(chunker._split_sections, "#" + " \t" * (HOSTILE // 2) + "x")
 
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "`" * HOSTILE,
+            "` " * (HOSTILE // 2),
+            "`a``b" * (HOSTILE // 5),
+            "~" * HOSTILE + "`",
+            "```\n" * (HOSTILE // 4),
+            " \t" * (HOSTILE // 2) + "x",
+            "1" * HOSTILE,
+        ],
+    )
+    def test_code_in_a_note_is_skipped_in_linear_time(self, body: str) -> None:
+        assert_fast(gardener._without_code, body)
+
     def test_unclosed_wikilink_openers_are_linear(self) -> None:
         # Each "[[" rescanned the tail for a closing "]]".
         assert_fast(gardener._WIKILINK_RE.search, "[[" * (HOSTILE // 2))

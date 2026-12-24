@@ -340,3 +340,87 @@ async def test_sweeper_wins_retry_then_client_preserves_exact_canonical_snapshot
     assert git["content"].count("ready_at:") == 1
     assert gitea.change_files.await_count == 2  # one injected fault, one commit
     assert ledger.projection_state == "synced"
+
+
+async def _set_blob(pool, project_id: uuid.UUID, blob_sha: str) -> None:
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE knowledge_index SET blob_sha = $2 WHERE project_id = $1",
+            project_id,
+            blob_sha,
+        )
+
+
+async def _indexed_blob(pool, project_id: uuid.UUID) -> str:
+    async with pool.acquire() as conn:
+        return await conn.fetchval(
+            "SELECT blob_sha FROM knowledge_index WHERE project_id = $1", project_id
+        )
+
+
+async def _cockpit_change(vector_pool, project_id, gitea, change: dict) -> None:
+    from orchestrator.routers.knowledge import update_knowledge_note
+    from orchestrator.schemas.knowledge import KnowledgeNoteUpdate
+
+    await update_knowledge_note(
+        MagicMock(),
+        str(project_id),
+        NOTE_ID,
+        KnowledgeNoteUpdate(**change),
+        dependencies=_knowledge_deps(
+            ledger=_Ledger(), vector_pool=vector_pool, gitea=gitea
+        ),
+    )
+
+
+async def _backlog_close(vector_pool, project_id, gitea, change: dict) -> None:
+    from orchestrator.services.project_backlog import close_backlog_ticket
+
+    assert await close_backlog_ticket(
+        vector_pool,
+        gitea,
+        str(project_id),
+        NOTE_ID,
+        change["status"],
+        postgres_db=_Ledger(),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("write", "change", "row_in_step", "follows"),
+    [
+        (_cockpit_change, {"status": "resolved"}, True, True),
+        (_backlog_close, {"status": "resolved"}, True, True),
+        # The row lags behind an outside edit: the reindexer must still see it.
+        (_cockpit_change, {"status": "resolved"}, False, False),
+        (_backlog_close, {"status": "resolved"}, False, False),
+        # Tags are part of the embedded text, so the note is due for a reindex.
+        (_cockpit_change, {"add_tags": ["roman"]}, True, False),
+    ],
+)
+async def test_a_status_change_moves_the_indexed_blob_with_the_file(
+    vector_pool, write, change, row_in_step, follows
+):
+    """kb_update sends the row's blob as its precondition; a stale one is
+    refused as "changed since you read it" until the next reindex."""
+    project_id = uuid.uuid4()
+    initial = (
+        f"---\nid: {NOTE_ID}\ntype: feature\nstatus: active\n"
+        "tags: [category:executor]\n---\n# BP-13\n"
+    )
+    await _seed_note(vector_pool, project_id, initial)
+    before = _blob_sha(initial if row_in_step else initial + "older\n")
+    await _set_blob(vector_pool, project_id, before)
+    gitea, git = _stateful_gitea(initial)
+
+    with patch(
+        "orchestrator.services.kb_materialize.resolve_kb_repo",
+        AsyncMock(return_value=_repo_ref()),
+    ):
+        await write(vector_pool, project_id, gitea, change)
+
+    assert git["content"] != initial
+    assert await _indexed_blob(vector_pool, project_id) == (
+        _blob_sha(git["content"]) if follows else before
+    )

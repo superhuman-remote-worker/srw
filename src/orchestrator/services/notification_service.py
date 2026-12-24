@@ -289,7 +289,9 @@ class NotificationService:
 
         # Server-declared params win over anything the client sends; the
         # client contributes only the collected input (feedback, reason, …).
-        merged = dict(params or {})
+        # What the action is about is the row's to say: a row that declares
+        # no request or job must not take one from the body.
+        merged = {k: v for k, v in (params or {}).items() if not k.endswith("_id")}
         merged.update(declared.get("params") or {})
         context = ActionContext(notification=row, user=user, params=merged, db=self._db)
         result = await handler(context)
@@ -336,10 +338,18 @@ class NotificationService:
         }
 
     async def mark_seen(
-        self, *, recipient_kind: str, recipient_id: str, ids: list[str]
+        self,
+        *,
+        recipient_kind: str,
+        recipient_id: str,
+        ids: list[str],
+        project_id: str | None = None,
     ) -> list[str]:
         stamped = await self._db.mark_notifications_seen(
-            recipient_kind=recipient_kind, recipient_id=recipient_id, ids=ids
+            recipient_kind=recipient_kind,
+            recipient_id=recipient_id,
+            ids=ids,
+            project_id=project_id,
         )
         for entry in stamped:
             seen_at = entry.get("seen_at")
@@ -438,6 +448,7 @@ class NotificationService:
         status: str = "all",
         source_kind: str | None = None,
         source_id: str | None = None,
+        project_id: str | None = None,
     ) -> dict[str, Any]:
         rows, next_before = await self._db.list_notifications_page(
             recipient_kind=recipient_kind,
@@ -448,9 +459,12 @@ class NotificationService:
             status=status,
             source_kind=source_kind,
             source_id=source_id,
+            project_id=project_id,
         )
         counts = await self._db.get_notification_counts(
-            recipient_kind=recipient_kind, recipient_id=recipient_id
+            recipient_kind=recipient_kind,
+            recipient_id=recipient_id,
+            project_id=project_id,
         )
         return {
             "items": [serialize_notification(r) for r in rows],
@@ -1298,7 +1312,7 @@ class NotificationService:
                     body=(
                         f"{runnable} chat message(s) have been waiting for "
                         f"{minutes} min and no chat executor is working on any "
-                        "of them. Open Admin › Capacity and check the "
+                        "of them. Open Settings › Capacity and check the "
                         "srw-agent-stateless pods."
                     ),
                     source_kind="chat_pool",
@@ -1387,7 +1401,7 @@ class NotificationService:
 
     async def _get_user_channels(self, user_id: str) -> dict[str, bool]:
         """Load user's channel preferences from settings JSONB."""
-        defaults = {"email": True, "cockpit": True}
+        defaults = {"email": True}
         if not self._db:
             return defaults
         try:

@@ -122,8 +122,14 @@ async def begin_stateless_session_workspace_upgrade(
     *,
     upgrade_config: Mapping[str, Any],
     upgrade_sources: Mapping[str, Any] | None,
+    files: int | None = None,
 ) -> dict[str, Any]:
-    """CAS one locked lite row into a pending container Session; return its metadata."""
+    """CAS one locked lite row into a pending container Session; return its metadata.
+
+    ``files``, when known, is how many files the copy will carry. It is kept
+    in ``seed_from``: the guards (0558) admit no other new key, and it ends
+    with the copy it describes.
+    """
 
     thread_id = UUID(str(thread["id"]))
     metadata = metadata_object(thread.get("metadata"))
@@ -164,6 +170,7 @@ async def begin_stateless_session_workspace_upgrade(
             "backend": backend,
             "prefix": f"threads/{thread_id}/",
             "binding": dict(binding) if isinstance(binding, dict) and binding else None,
+            **({"files": files} if files is not None else {}),
         },
     }
     try:

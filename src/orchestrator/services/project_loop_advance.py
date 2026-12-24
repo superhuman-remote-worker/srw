@@ -53,8 +53,21 @@ from orchestrator.services.project_loop_spawn import (
     writeback_loop_stage,
 )
 from orchestrator.services.session_wake import notify_officer
+from shared.runtime.services.knowledge_store import age_moving_notes
+from shared.task_status import could_not_do_reason
 
 logger = logging.getLogger(__name__)
+
+
+async def _reindex_after_ticket_close(
+    project_id: str, *, dependencies: ProjectLoopDependencies
+) -> None:
+    try:
+        await dependencies.reindex_project_kb(project_id)
+    except Exception:
+        logger.warning(
+            "kb_reindex after a ticket close failed (non-fatal)", exc_info=True
+        )
 
 
 async def spawn_campaign_member(
@@ -421,7 +434,16 @@ async def advance_planner_campaign(
                 ticket_status,
                 postgres_db=dependencies.store,
             )
-            if not closed:
+            if closed:
+                # The reindex the finishing job started may have read this
+                # ticket before the close and would write ``active`` back over
+                # it. This one waits for it and reads the closed file.
+                asyncio.create_task(
+                    _reindex_after_ticket_close(
+                        str(loop.get("project_id")), dependencies=dependencies
+                    )
+                )
+            else:
                 logger.warning(
                     "project loop %s: close_backlog_ticket reported failure "
                     "for ticket %s → %s — the durable (file) mirror did not "
@@ -572,24 +594,14 @@ async def rotate_loop_to_next_stage(
     # KB convergence (knowledge-base/knowledge/features/kb_convergence_ttl_reverification.md, F13): a
     # full cycle completed when the rotation wraps back to the first stage. Tick
     # the per-note cycle TTL down once; notes that reach <= 0 become the stale
-    # queue the next job's knowledge-assembler pass re-verifies. Mirrors
-    # KnowledgeStore.decrement_ttl (run inline — the orchestrator can't import
-    # src/). Non-fatal. A retried stage is NOT a wrap: ageing notes on the
+    # queue the next job's knowledge-assembler pass re-verifies.
+    # Non-fatal. A retried stage is NOT a wrap: ageing notes on the
     # strength of a cycle that never completed would re-verify them early.
     project_id_for_ttl = loop.get("project_id")
     if cycle_wrapped and project_id_for_ttl:
         try:
             async with dependencies.vector_store.acquire() as conn:
-                await conn.execute(
-                    """
-                    UPDATE knowledge_index
-                    SET remaining_cycles = remaining_cycles - 1
-                    WHERE project_id = $1::uuid
-                      AND remaining_cycles IS NOT NULL
-                      AND status = 'active'
-                    """,
-                    str(project_id_for_ttl),
-                )
+                await age_moving_notes(conn, str(project_id_for_ttl))
         except Exception:
             logger.exception(
                 "project loop %s: KB TTL decrement failed (non-fatal)", loop_id
@@ -694,7 +706,7 @@ async def prepare_atomic_project_loop_advance(
     statuses = await dependencies.store.get_loop_stage_member_statuses(stage_ids)
     expectation = LoopAdvanceExpectation.from_rows(loop, statuses)
     failed = bool(result.get("error")) or job.get("status") == "failed"
-    raw_error = result.get("error")
+    raw_error = result.get("error") or could_not_do_reason(result.get("freeze_data"))
     if isinstance(raw_error, Mapping):
         raw_error = raw_error.get("message") or str(dict(raw_error))
     member_error = (str(raw_error) if raw_error else "job failed") if failed else None
@@ -851,16 +863,7 @@ async def decrement_project_loop_kb_ttl_once(
                 str(project_id),
             )
             if inserted is not None:
-                await conn.execute(
-                    """
-                    UPDATE knowledge_index
-                    SET remaining_cycles = remaining_cycles - 1
-                    WHERE project_id = $1::uuid
-                      AND remaining_cycles IS NOT NULL
-                      AND status = 'active'
-                    """,
-                    str(project_id),
-                )
+                await age_moving_notes(conn, str(project_id))
                 return True
 
             # Separate statement takes a fresh READ COMMITTED snapshot after a
@@ -1498,7 +1501,7 @@ async def advance_loop_member(
     failed = bool(result.get("error")) or job.get("status") == "failed"
     # The agent's error may be a structured dict (e.g. the cooldown fail-fast);
     # loop last_error and the retro want the human message, not the dict.
-    _err = result.get("error")
+    _err = result.get("error") or could_not_do_reason(result.get("freeze_data"))
     if isinstance(_err, dict):
         _err = _err.get("message") or str(_err)
     member_error = (str(_err) if _err else "job failed") if failed else None

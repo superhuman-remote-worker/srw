@@ -1,0 +1,124 @@
+@use '../../../../styles/variables' as v;
+@use '../../../../styles/mixins' as m;
+
+:host {
+  display: block;
+  max-width: var(--chat-content-width);
+  margin: 0 auto;
+}
+
+/* One quiet line. A phone keeps it to one row, so the landing above still fits:
+   the reason and the offer's full words stay for a screen reader (the dialog
+   and the connectors page say them to everyone). The height is kept while the defaults
+   load, so the legion above is not folded twice. */
+.target {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: v.$space-xs v.$space-md;
+  min-height: 28px;
+  padding: 0 v.$space-xs v.$space-sm;
+  font-size: v.$font-size-xs;
+  color: var(--text-secondary);
+}
+
+.target__project {
+  display: inline-flex;
+  align-items: center;
+  gap: v.$space-xs;
+  min-width: 0;
+  max-width: 100%;
+
+  app-select {
+    min-width: 0;
+    max-width: 260px;
+  }
+}
+
+.target__workspace {
+  position: relative; /* holds its visually hidden words */
+  display: inline-flex;
+  align-items: center;
+  gap: v.$space-xs;
+  min-width: 0;
+  min-height: 28px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+
+  &:hover .target__text {
+    color: var(--text-primary);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 2px;
+    border-radius: var(--radius-control);
+  }
+}
+
+.target__text {
+  overflow-wrap: anywhere;
+  text-decoration: underline;
+  text-decoration-color: var(--border-color);
+  text-underline-offset: 3px;
+}
+
+.target__sr {
+  @include m.visually-hidden;
+}
+
+.target__short {
+  display: none;
+}
+
+.target__cloud {
+  position: relative;
+  color: var(--text-muted);
+  text-underline-offset: 3px;
+
+  &:hover {
+    color: var(--text-primary);
+  }
+}
+
+@media (max-width: v.$breakpoint-md) {
+  .target {
+    flex-wrap: nowrap;
+    gap: v.$space-sm;
+    padding-bottom: v.$space-xs;
+  }
+
+  .target__project {
+    flex: 0 1 auto;
+  }
+
+  .target__workspace,
+  .target__cloud {
+    display: inline-flex;
+    flex: 0 0 auto;
+    align-items: center;
+    max-width: 45%;
+    min-height: v.$touch-target-min;
+  }
+
+  .target__text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .target__why,
+  .target__full {
+    @include m.visually-hidden;
+  }
+
+  .target__short {
+    display: inline;
+    white-space: nowrap;
+  }
+}

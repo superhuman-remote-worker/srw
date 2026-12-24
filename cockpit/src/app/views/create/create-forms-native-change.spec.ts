@@ -13,6 +13,7 @@ import {ApiService} from '../../core/services/api.service';
 import {CapabilitiesService} from '../../core/services/capabilities.service';
 import {ErrorMessageService} from '../../core/services/error-message.service';
 import {ModelService} from '../../core/services/model.service';
+import {SessionListService} from '../../core/services/session-list.service';
 import {UserService} from '../../core/services/user.service';
 import {ViewportService} from '../../core/services/viewport.service';
 import {SessionCreateComponent} from '../session-create/session-create.component';
@@ -106,6 +107,7 @@ function providers(stubApi: ReturnType<typeof api>) {
     {provide: ActivatedRoute, useValue: {snapshot: {queryParamMap: convertToParamMap({})}}},
     {provide: Router, useValue: {navigate: vi.fn()}},
     {provide: UserService, useValue: {currentUserId: signal('user-1'), currentUser: signal(null)}},
+    {provide: SessionListService, useValue: {readOwn: () => of([])}},
     {provide: ErrorMessageService, useValue: {translate: (_e: unknown, k?: string) => k ?? ''}},
     {provide: ModelService, useValue: {load: vi.fn()}},
     {provide: ViewportService, useValue: {isMobile: signal(false)}},

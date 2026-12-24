@@ -402,10 +402,11 @@ async def test_real_postgres_cancel_retry_keeps_checkpoint_until_retirement_succ
     )
     async with _cancel_client(main, monkeypatch, db) as client:
         response = await client.put(f"/api/jobs/{job_id}/cancel")
-        assert response.status_code == 503
-        assert response.json() == {
-            "detail": "Workspace authority retirement is incomplete"
-        }
+        # The cancel is recorded, so it is answered as one; only the release
+        # of the workspace is still to come.
+        assert response.status_code == 200, response.json()
+        assert response.json() == {"status": "cancelled", "cleanup_pending": True}
+        subjob_completion_module.handle_scholar_completion.assert_awaited_once()
         assert (await db.get_job(job_id))["status"] == "cancelled"
         assert len(attempts) == 1
         assert await _checkpoint_count(db, job_id) == 1

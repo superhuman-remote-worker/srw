@@ -90,6 +90,20 @@ def _wal_rate() -> int | None:
     return rate or None
 
 
+def _log_pace(rate: float, explicit: int | None, pace: dict[str, float]) -> None:
+    """Log the pace a pass resolved: the first one, then each different one."""
+    # 0: the pass ended before it resolved a rate.
+    if rate <= 0 or pace.get("rate") == rate:
+        return
+    pace["rate"] = rate
+    logger.info(
+        "checkpoint retention: the prune aims to stay under %d WAL bytes per "
+        "second (%s)",
+        rate,
+        "CHECKPOINT_PRUNE_WAL_RATE_BYTES_S" if explicit else "automatic",
+    )
+
+
 def _log_pass(result: Any, history: dict[str, int] | None) -> None:
     for key, outcome in result.threads.items():
         if outcome.deleted <= 0 and outcome.drained:
@@ -157,6 +171,7 @@ async def retention_tick(
     *,
     leader: bool,
     history: dict[str, int] | None = None,
+    pace: dict[str, float] | None = None,
     keep_going: Callable[[], bool] | None = None,
 ) -> int:
     """Run one retention pass. Prunes only when ``leader`` is True (so the two HA
@@ -166,18 +181,22 @@ async def retention_tick(
     ``history`` maps each pass key (a thread ID, or ``"<thread ID>:delete"``
     for an ended job's delete mode) that the previous pass did not drain to
     its prunable bytes at that pass's first step; it is replaced with this
-    pass's undrained keys. ``keep_going`` is asked before each thread.
+    pass's undrained keys. ``pace`` keeps the last logged WAL rate between
+    passes. ``keep_going`` is asked before each thread.
     """
     if not leader:
         return 0
+    wal_rate = _wal_rate()
     result = await db.run_checkpoint_retention_pass(
         _keep_n(),
         batch_bytes=_batch_bytes(),
         pass_budget_s=_pass_budget_s(),
-        wal_rate_bytes_s=_wal_rate(),
+        wal_rate_bytes_s=wal_rate,
         stale_admission_after_s=_interval_s(),
         keep_going=keep_going,
     )
+    if pace is not None:
+        _log_pace(result.wal_rate_bytes_s, wal_rate, pace)
     _log_pass(result, history)
     return result.deleted
 
@@ -203,12 +222,14 @@ async def run_retention_sweeper(
         _keep_n(),
     )
     history: dict[str, int] = {}
+    pace: dict[str, float] = {}
     while not shutdown_event.is_set():
         try:
             deleted = await retention_tick(
                 db,
                 leader=bool(is_leader_fn()),
                 history=history,
+                pace=pace,
                 keep_going=is_leader_fn,
             )
             if deleted:

@@ -19,7 +19,17 @@ import os
 import re
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Literal, NamedTuple, Optional, Sequence, Union
+from typing import (
+    Annotated,
+    Any,
+    Dict,
+    List,
+    Literal,
+    NamedTuple,
+    Optional,
+    Sequence,
+    Union,
+)
 
 import httpx
 import yaml
@@ -48,6 +58,7 @@ from shared.runtime.services.knowledge_graph import (
     slugify,
 )
 from shared.runtime.services.knowledge_related import HUB_LINKS, MAX_HOPS
+from shared.runtime.services.knowledge_store import shown_note_type
 from agent.core.redaction_write_guard import (
     adds_redaction_marker,
     redaction_marker_refusal,
@@ -55,6 +66,7 @@ from agent.core.redaction_write_guard import (
 from agent.services.knowledge.bindings import KnowledgeBinding, split_note_handle
 from agent.tools.context import ToolContext
 from agent.tools.network_access import offline_network, runs_on
+from agent.tools.vocabulary import KEEP_ORDER
 from shared.runtime.knowledge.chunker import embedding_version_for_service
 from shared.runtime.knowledge.gardener import (
     Finding,
@@ -573,6 +585,7 @@ def _describe_update(
     confidence: Optional[str],
     add_links: Optional[List[dict]],
     tag_change: _TagResolution,
+    superseded_by: Optional[str] = None,
 ) -> List[str]:
     """The human-readable change list both kb_update paths report.
 
@@ -588,6 +601,10 @@ def _describe_update(
         changes.append("content appended")
     if status:
         changes.append(f"status → {status}")
+    if superseded_by:
+        changes.append(f"superseded by {superseded_by}")
+    elif superseded_by is not None:
+        changes.append("superseded_by removed")
     if confidence:
         changes.append(f"confidence → {confidence}")
     if tag_change.changed:
@@ -929,6 +946,9 @@ def _render_note_md(note: Dict[str, Any]) -> str:
     (squash-merge erases git authorship). Optional fields are omitted when
     absent. Shared by ``kb_write``/``kb_update`` materialisation and ``kb_export``.
 
+    A ``type`` of ``None`` leaves the line out: the file named no type before
+    and the rewrite must not make one up.
+
     Expected keys (all optional except ``id``/``type``): ``id``, ``type``,
     ``title``, ``description``, ``content``, ``tags``, ``keywords``,
     ``confidence``, ``status``, ``priority``, ``ready_at``, ``author``,
@@ -940,7 +960,10 @@ def _render_note_md(note: Dict[str, Any]) -> str:
     content = note.get("content", "") or ""
     description = note.get("description") or _derive_description(content)
 
-    fm: List[str] = ["---", f"id: {note_id}", f"type: {note.get('type', 'unknown')}"]
+    fm: List[str] = ["---", f"id: {note_id}"]
+    note_type = note.get("type", "unknown")
+    if note_type is not None:
+        fm.append(f"type: {note_type}")
     if description:
         fm.append(f"description: {_yaml_quote(description)}")
     if note.get("tags"):
@@ -1019,6 +1042,7 @@ _REL_LINKS_RE = re.compile(
 )
 _REL_TARGET_RE = re.compile(r"\[[^\]\n]*\]\(([^)\n]+?)\.md\)")
 _TITLE_LINE_RE = re.compile(r"#\s+(.+)")
+_SLUG_RE = re.compile(r"[\w.-]+")
 
 
 def _relationship_line(line: str) -> Optional[List[Dict[str, str]]]:
@@ -1180,6 +1204,37 @@ _MATERIALIZE_TIMEOUT_SECONDS = 30.0
 # note exists in Postgres and is invisible to every reader, which is not a
 # warning.
 _MATERIALIZE_LOG = "kb-materialize:"
+
+
+#: A note with one of these statuses is history: no search shows it.
+_RETIRED_STATUSES = frozenset({"archived", "superseded"})
+
+
+def _is_retired(note: Dict[str, Any]) -> bool:
+    return str(note.get("status") or "").lower() in _RETIRED_STATUSES
+
+
+def _type_line(note: Dict[str, Any]) -> str:
+    """``kb_read``'s type, which says when the file itself names none."""
+    derived = note.get("derived_type")
+    if derived:
+        return f"{derived} (derived from its tag or folder; the file names no type)"
+    return str(note.get("type", "unknown"))
+
+
+def _title_taken(handle: str, existing: Dict[str, Any], *, fallback_title: str) -> str:
+    """``kb_write``'s answer when its title already names another note."""
+    shown_type = shown_note_type(existing.get("type"), existing.get("derived_type"))
+    details = ", ".join(
+        str(part) for part in (shown_type, existing.get("status")) if part
+    )
+    details = f" ({details})" if details else ""
+    return (
+        f"Error: nothing was written. The note '{handle}'{details} already has "
+        f'this title ("{existing.get("title") or fallback_title}") and other '
+        f'content. To change it, use kb_update(note="{handle}", append=... or '
+        f"content=...). For a separate note, choose another title."
+    )
 
 
 def _post_vault_file(
@@ -1922,6 +1977,7 @@ def create_kb_tools(
         remove_tags: Optional[List[str]] = None,
         set_tags: Optional[List[str]] = None,
         project_id: Optional[str] = None,
+        superseded_by: Optional[str] = None,
     ) -> str:
         """Neo4j-less update: read the row from the store, apply the mutation in
         Python (the graph does this in Cypher), write the OKF file back.
@@ -2016,7 +2072,10 @@ def create_kb_tools(
             # bytes, or in the POST that carries them.
             updated_note = {
                 "id": note,
-                "type": new_type,
+                # A file without a type stays one. Writing `learning` would
+                # end its derived type with the first edit, and writing the
+                # derived type would make a backlog ticket of a guess.
+                "type": None if existing.get("derived_type") else new_type,
                 "title": new_title,
                 "description": _carried_description(
                     existing.get("description"), stored_content
@@ -2026,6 +2085,11 @@ def create_kb_tools(
                 "keywords": existing.get("keywords", []),
                 "confidence": new_confidence,
                 "status": new_status,
+                "superseded_by": (
+                    superseded_by
+                    if superseded_by is not None
+                    else existing.get("superseded_by")
+                ),
                 "relationships": _merge_relationships(
                     stored_links, inline_links, add_links
                 ),
@@ -2073,6 +2137,7 @@ def create_kb_tools(
                 confidence=confidence,
                 add_links=add_links,
                 tag_change=tag_change,
+                superseded_by=superseded_by,
             )
             return (
                 f"Updated **{_updated_handle(project_id, note)}**: "
@@ -2096,6 +2161,7 @@ def create_kb_tools(
         remove_tags: Optional[List[str]] = None,
         set_tags: Optional[List[str]] = None,
         project_id: Optional[str] = None,
+        superseded_by: Optional[str] = None,
     ) -> str:
         """Update canonical git first, then the optional Neo4j projection.
 
@@ -2124,6 +2190,7 @@ def create_kb_tools(
                 remove_tags=remove_tags,
                 set_tags=set_tags,
                 project_id=project_id,
+                superseded_by=superseded_by,
             )
 
         project_id = project_id or _get_project_id(context)
@@ -2161,6 +2228,7 @@ def create_kb_tools(
                     remove_tags=remove_tags,
                     set_tags=set_tags,
                     project_id=project_id,
+                    superseded_by=superseded_by,
                 )
             refusal = _marker_refusal(existing, content, append, note)
             if refusal:
@@ -2256,7 +2324,12 @@ def create_kb_tools(
                 "keywords": existing.get("keywords") or [],
                 "confidence": new_confidence,
                 "status": new_status,
-                "superseded_by": existing.get("superseded_by"),
+                # Like the description, only the file and its row hold it.
+                "superseded_by": (
+                    superseded_by
+                    if superseded_by is not None
+                    else prior_fields.get("superseded_by")
+                ),
                 "relationships": relationships,
             }
             if new_type in _TICKET_TYPES:
@@ -2350,6 +2423,7 @@ def create_kb_tools(
                 confidence=confidence,
                 add_links=add_links,
                 tag_change=tag_change,
+                superseded_by=superseded_by,
             )
 
             return (
@@ -2371,7 +2445,7 @@ def create_kb_tools(
         description: Optional[str] = None,
         tags: Optional[List[str]] = None,
         keywords: Optional[List[str]] = None,
-        confidence: Optional[NoteConfidenceValue] = None,
+        confidence: Optional[Annotated[NoteConfidenceValue, KEEP_ORDER]] = None,
         priority: PriorityValue = "normal",
         links: Optional[List[dict]] = None,
         retrieval_messages: Optional[List[str]] = None,
@@ -2390,8 +2464,14 @@ def create_kb_tools(
         is rebuilding, reports ``indexed=deferred:<reason>`` and becomes
         searchable on the next sweep.
 
+        One title names one note. If a note with this title already exists and
+        its content differs, nothing is written and the answer names that note:
+        change it with kb_update, or give a separate note a title of its own.
+        An archived or superseded note does not block its title.
+
         Args:
-            title: Note title (generates the slug ID, e.g. "chose-jwt-over-oauth")
+            title: Note title (generates the slug ID, e.g. "chose-jwt-over-oauth").
+                Must differ from the titles of the notes that already exist
             type: Note type — one of: goal, plan, decision, learning, code,
                 source, question, state, retrospective, datasource, feature,
                 issue, idea, charter, report. 'charter' is the project's
@@ -2448,8 +2528,8 @@ def create_kb_tools(
                 return denied
             # One ACTIVE charter per project (centurion.md §5) — enforced here,
             # not by a DB constraint, so a duplicate charter file can never
-            # wedge the reindexer. A same-title rewrite would otherwise fork a
-            # content-hashed twin slug below, silently splitting the charter.
+            # wedge the reindexer. The title check below would not catch a
+            # second charter under another title.
             try:
                 _existing_charter = _run_async(
                     ks.get_charter_note(uuid.UUID(project_id))
@@ -2471,43 +2551,50 @@ def create_kb_tools(
 
         # Exact-duplicate short-circuit (Step 1 hardening, docs §11.1): a
         # same-slug write with identical content is a pure no-op for every
-        # writer — skip the gate and the create. This kills the run-8 twin-file
-        # duplication for bare loop agents the verdict gate never reaches.
-        # `read_note` returns the note dict (or None); a non-dict means no match.
+        # writer — skip the gate and the create.
         #
         # "Identical" is compared on the authored body. Without Neo4j the
         # existing note comes from the row, whose content is the whole file
         # body — the `# Title` line and links block the renderer added
-        # included — so a raw compare never matched there, and every rewrite
-        # of the same note forked a hash-suffixed twin.
+        # included — so a raw compare never matched there.
+        #
+        # The index is asked first: it follows the files, so it knows the
+        # notes a human wrote through git and the status a server-side lane
+        # set. The graph knows neither, but it has a note whose first index
+        # was deferred.
         candidate_slug = slugify(title)
         existing = None
-        if kg is not None:
+        try:
+            existing = _run_async(
+                ks.get_note_by_slug(uuid.UUID(project_id), candidate_slug)
+            )
+        except Exception as exc:
+            if kg is None:
+                raise
+            # The graph can still answer, and the create below cannot
+            # overwrite (the endpoint refuses mode="create" on an existing
+            # note).
+            logger.warning(
+                "kb_write: index lookup of %r failed (%s) — relying on the "
+                "graph and the endpoint's create check",
+                candidate_slug,
+                exc,
+            )
+        if not isinstance(existing, dict) and kg is not None:
             existing = kg.read_note(project_id, candidate_slug)
-        if not isinstance(existing, dict):
-            # Graph-less tier, or a note Neo4j never saw: every hand-written
-            # note reaches the vault by git, and the reindexer never writes
-            # the graph. Treating a graph miss as "no such note" made this
-            # create overwrite the human's file (G15).
-            try:
-                existing = _run_async(
-                    ks.get_note_by_slug(uuid.UUID(project_id), candidate_slug)
-                )
-            except Exception as exc:
-                if kg is None:
-                    raise
-                # The graph answered; the create below still cannot overwrite
-                # (the endpoint refuses mode="create" on an existing note).
-                logger.warning(
-                    "kb_write: index lookup of %r failed (%s) — relying on the "
-                    "endpoint's create check",
-                    candidate_slug,
-                    exc,
-                )
-                existing = None
+        existing_slug = candidate_slug
+        if isinstance(existing, dict) and _is_retired(existing):
+            # The title's own id belongs to a retired note, so an earlier
+            # rewrite of this title lives under a suffixed id. That one is the
+            # note this title names now.
+            twin = _run_async(
+                ks.find_note_in_force_by_title(uuid.UUID(project_id), candidate_slug)
+            )
+            if isinstance(twin, dict):
+                existing, existing_slug = twin, str(twin["id"])
         prior_content = existing.get("content") if isinstance(existing, dict) else ""
         if adds_redaction_marker(prior_content, content):
-            return redaction_marker_refusal(f"note '{candidate_slug}'", "kb_write")
+            return redaction_marker_refusal(f"note '{existing_slug}'", "kb_write")
         same_body_titles = (
             title,
             existing.get("title") if isinstance(existing, dict) else None,
@@ -2515,6 +2602,16 @@ def create_kb_tools(
         if isinstance(existing, dict) and _authored_body(
             content, same_body_titles
         ) == _authored_body(existing.get("content"), same_body_titles):
+            if _is_retired(existing):
+                # Nothing to write, but "already exists" alone would hide that
+                # no search shows this note.
+                return (
+                    f"Note '{_qualified(target, existing_slug)}' already exists "
+                    f"with identical content, but it is {existing['status']} — "
+                    f"no change written. If it holds again, bring it back with "
+                    f'kb_update(note="{_qualified(target, existing_slug)}", '
+                    f'status="active").'
+                )
             # "Nothing to write" is not "nothing to do". A note whose first
             # write deferred its index (oversized, KB lock held, embedding
             # provider down) sits here canonical-but-unsearchable, and
@@ -2527,9 +2624,7 @@ def create_kb_tools(
             # truth or run the repair.
             try:
                 already_indexed = bool(
-                    _run_async(
-                        ks.note_is_indexed(uuid.UUID(project_id), candidate_slug)
-                    )
+                    _run_async(ks.note_is_indexed(uuid.UUID(project_id), existing_slug))
                 )
             except Exception as e:
                 # A probe must never turn a no-op into a write. Assume healthy
@@ -2537,13 +2632,13 @@ def create_kb_tools(
                 logger.warning(
                     "kb_write: index-state probe failed for %r (%s) — assuming "
                     "indexed and short-circuiting as before",
-                    candidate_slug,
+                    existing_slug,
                     e,
                 )
                 already_indexed = True
             if already_indexed:
                 return (
-                    f"Note '{_qualified(target, candidate_slug)}' already exists "
+                    f"Note '{_qualified(target, existing_slug)}' already exists "
                     f"with identical content — no change written. "
                     f"{_index_state_suffix({'indexed': True})}"
                 )
@@ -2557,7 +2652,7 @@ def create_kb_tools(
             # scope, and under a non-default `kb=` it would read and overwrite
             # a same-slug note in the wrong knowledge base and report success.
             return _update_existing(
-                candidate_slug, content=content, project_id=project_id
+                existing_slug, content=content, project_id=project_id
             )
 
         # Ingestion verdict gate (slice 2 PR2) — only when the curator wired a
@@ -2605,6 +2700,19 @@ def create_kb_tools(
                     f"knowledge verdict gate failed (non-fatal, writing ungated): {e}"
                 )
 
+        # One title, one note in force. A second one under a suffixed id would
+        # compete with the first in every search and nothing would link them,
+        # so the author decides: change that note, or use another title. Only a
+        # SUPERSEDE verdict that retires the note itself goes on.
+        if (
+            isinstance(existing, dict)
+            and not _is_retired(existing)
+            and existing_slug not in {t.note_id for t in supersede_targets}
+        ):
+            return _title_taken(
+                _qualified(target, existing_slug), existing, fallback_title=title
+            )
+
         try:
             if type not in NOTE_TYPES:
                 raise ValueError(
@@ -2618,6 +2726,7 @@ def create_kb_tools(
             if not candidate_slug:
                 slug = f"note-{_content_hash(content)[:8]}"
             elif isinstance(existing, dict):
+                # Retired, or about to be: its file keeps the plain id.
                 slug = f"{candidate_slug}-{_content_hash(content)[:6]}"
             else:
                 slug = candidate_slug
@@ -2709,7 +2818,9 @@ def create_kb_tools(
                 )
 
             # Verdict SUPERSEDE: retire the stale note(s) the candidate replaces,
-            # pointing them at the new note (status=superseded + SUPERSEDED_BY).
+            # pointing them at the new note. The pointer goes into the retired
+            # note only: a link from the new, active note would keep the old
+            # one from ever being purged.
             if supersede_targets:
                 retired = []
                 retire_failures = []
@@ -2718,6 +2829,7 @@ def create_kb_tools(
                         retire_result = _update_existing(
                             t.note_id,
                             status="superseded",
+                            superseded_by=slug,
                             add_links=[{"target": slug, "type": "SUPERSEDED_BY"}],
                             # The stale note lives in the knowledge base the
                             # candidate was written to; retiring the default's
@@ -2769,13 +2881,14 @@ def create_kb_tools(
         note: str,
         content: Optional[str] = None,
         append: Optional[str] = None,
-        status: Optional[NoteStatusValue] = None,
-        confidence: Optional[NoteConfidenceValue] = None,
-        priority: Optional[PriorityValue] = None,
+        status: Optional[Annotated[NoteStatusValue, KEEP_ORDER]] = None,
+        confidence: Optional[Annotated[NoteConfidenceValue, KEEP_ORDER]] = None,
+        priority: Optional[Annotated[PriorityValue, KEEP_ORDER]] = None,
         add_tags: Optional[List[str]] = None,
         add_links: Optional[List[dict]] = None,
         remove_tags: Optional[List[str]] = None,
         set_tags: Optional[List[str]] = None,
+        superseded_by: Optional[str] = None,
     ) -> str:
         """Update an existing knowledge note.
 
@@ -2805,6 +2918,8 @@ def create_kb_tools(
                 one removed, or it matches two work pools at once.
             set_tags: Replace the tag list entirely (wins over add_tags /
                 remove_tags when given).
+            superseded_by: Slug of the note that replaces this one; give it
+                together with status="superseded". An empty string removes it.
 
         Returns:
             Confirmation or error message
@@ -2814,6 +2929,13 @@ def create_kb_tools(
                 "Error: set_tags replaces the whole tag list — do not combine "
                 "it with add_tags/remove_tags in one call."
             )
+        if superseded_by:
+            _, superseded_by = split_note_handle(superseded_by)
+            if not _SLUG_RE.fullmatch(superseded_by):
+                return (
+                    "Error: superseded_by takes one note slug, e.g. "
+                    f"'chose-paseto'; got '{superseded_by}'."
+                )
         # A qualified handle picks the knowledge base this edit lands in.
         # `writable` marks the DEFAULT native, not the only writable one (B5):
         # gating on it here meant a session with two native knowledge bases
@@ -2855,6 +2977,7 @@ def create_kb_tools(
             add_links=add_links,
             remove_tags=remove_tags,
             set_tags=set_tags,
+            superseded_by=superseded_by,
         )
 
     @tool
@@ -3019,7 +3142,7 @@ def create_kb_tools(
                 f"# {data.get('title', note_slug)}",
                 "",
                 f"**ID:** {data.get('id', note_slug)}",
-                f"**Type:** {data.get('type', 'unknown')}",
+                f"**Type:** {_type_line(data)}",
                 f"**Status:** {data.get('status', 'unknown')}",
             ]
             if _has_bound_scopes:
@@ -3033,6 +3156,9 @@ def create_kb_tools(
                 if snapshot_marker:
                     lines.append(snapshot_marker)
 
+            if data.get("superseded_by"):
+                successor = _qualified(binding, data["superseded_by"])
+                lines.append(f"**Superseded by:** {successor}")
             if data.get("confidence"):
                 lines.append(f"**Confidence:** {data['confidence']}")
             if data.get("tags"):
@@ -3084,16 +3210,18 @@ def create_kb_tools(
 
     @tool
     def kb_list(
-        type: Optional[NoteTypeValue] = None,
+        type: Optional[Annotated[NoteTypeValue, KEEP_ORDER]] = None,
         tag: Optional[str] = None,
-        status: Optional[NoteStatusValue] = None,
+        status: Optional[Annotated[NoteStatusValue, KEEP_ORDER]] = None,
         job_id: Optional[str] = None,
         kb: Optional[str] = None,
     ) -> str:
         """List knowledge notes with optional filters.
 
         Args:
-            type: Filter by note type (goal, plan, decision, learning, code, source, question, state, retrospective)
+            type: Filter by note type (goal, plan, decision, learning, code, source, question, state, retrospective).
+                A note whose file names no type is found by the one its tag or
+                folder suggests and marked "derived": it is no backlog ticket.
             tag: Filter by tag name
             status: Filter by status (active, resolved, superseded, archived). Default: all
             job_id: Filter by the job that LAST WROTE the note (UUID) — not
@@ -3204,7 +3332,8 @@ def create_kb_tools(
                 lines.append(
                     f"{status_icon} {source}**{handle}** — "
                     f"{n.get('title', '(untitled)')} "
-                    f"({n.get('type', '?')}{confidence}{priority_tag})"
+                    f"({shown_note_type(n.get('type', '?'), n.get('derived_type'))}"
+                    f"{confidence}{priority_tag})"
                 )
 
             snapshot_marker = _external_snapshot_marker(bindings)
@@ -3337,7 +3466,7 @@ def create_kb_tools(
                 lines.extend([search_notice, ""])
 
             for i, note in enumerate(results, 1):
-                meta_parts = [note.note_type]
+                meta_parts = [shown_note_type(note.note_type, note.derived_type)]
                 if note.confidence:
                     meta_parts.append(note.confidence)
                 meta = ", ".join(meta_parts)
@@ -3566,7 +3695,8 @@ def create_kb_tools(
             ]
             for r in related.notes:
                 entry = (
-                    f"{source}**{_qualified(binding, r.id)}** — {r.title} ({r.type})"
+                    f"{source}**{_qualified(binding, r.id)}** — {r.title} "
+                    f"({shown_note_type(r.type, r.derived_type)})"
                 )
                 if r.distance == 1:
                     direction = directions.get(r.direction or "", r.direction or "?")

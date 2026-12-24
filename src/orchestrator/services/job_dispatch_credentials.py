@@ -30,10 +30,12 @@ from typing import Any, Awaitable, Callable, Protocol
 
 from orchestrator.security.config_redaction import strip_in_flight_only_keys
 from orchestrator.services.dispatch_credentials import (
+    catalog_image_limits,
     clear_env_route,
     clear_section_route,
     endpoint_tls_pin_wire,
     refused_endpoint_pin,
+    settle_embedding_transport,
 )
 from orchestrator.services.live.dispatch import live_session_config
 from orchestrator.services.model_availability import (
@@ -260,7 +262,7 @@ async def inject_dispatch_credentials(
             # by sending the base URL without it.
             logger.error(
                 "Dispatch: job %s main model %r refused: endpoint %r (%s) has a "
-                "stored API key that did not decrypt; re-add the key in Admin → "
+                "stored API key that did not decrypt; re-add the key in Settings → "
                 "Models.",
                 job_id,
                 model_id,
@@ -282,7 +284,7 @@ async def inject_dispatch_credentials(
                 logger.error(
                     "Dispatch: job %s main model %r refused: endpoint %r (%s) "
                     "has a pinned TLS certificate that can't be read (%s); "
-                    "trust its certificate again or remove the pin in Admin → "
+                    "trust its certificate again or remove the pin in Settings → "
                     "Models.",
                     job_id,
                     model_id,
@@ -379,6 +381,8 @@ async def inject_dispatch_credentials(
     # settings-matrix re-run and overrides the family settings.max_output_tokens.
     if meta is not None and meta.max_output_tokens:
         llm_over.setdefault("max_output_tokens", meta.max_output_tokens)
+    for key, value in catalog_image_limits(meta).items():
+        llm_over.setdefault(key, value)
     # Route transport headers — same contract as the nested slots below
     # (`inject_model_credentials`), restated here because the top-level model
     # is credentialed by this branch rather than by that helper. Written on
@@ -624,8 +628,10 @@ async def inject_dispatch_credentials(
             # Memory reranker: RERANK_MODEL/_BASE_URL/_API_KEY from the `rerank`
             # catalog pin. The agent rides the embedding transport when these
             # are absent (single-router deployments), so this is additive.
-            ("rerank", "RERANK", "default_rerank_model", "rerank"),
-            ("citation", "CITATION_LLM", "default_citation_model", "chat"),
+            # Rerank and citation have no account setting: the admin default
+            # applies whatever an account may still have stored.
+            ("rerank", "RERANK", None, "rerank"),
+            ("citation", "CITATION_LLM", None, "chat"),
         ):
             # Layer 2 for the flat-env helpers (rerank is exempt, decision
             # 4): a pin the override brought, or the user's pick, that the
@@ -644,7 +650,7 @@ async def inject_dispatch_credentials(
                         reason=REASON_NOT_ALLOWED,
                     )
                 )
-            _model = user_settings.get(_user_key)
+            _model = user_settings.get(_user_key) if _user_key else None
             if _checked and _model and not model_allowed(str(_model), grants):
                 notices.append(
                     fallback_notice(
@@ -692,7 +698,6 @@ async def inject_dispatch_credentials(
                 )
             logger.info(f"Dispatch: injected {_kind} model: {_model}")
 
-        embedding_provider = user_settings.get("embedding_provider")
         # A pinned EMBEDDING_MODEL (project/expert override) wins over the
         # preference, as on the session path: resolving a different model's
         # endpoint would pair the pin with the wrong host.
@@ -703,38 +708,21 @@ async def inject_dispatch_credentials(
             embedding_model = await postgres_db.resolve_default_for_capability(
                 "embedding"
             )
-        if embedding_provider or embedding_model:
-            env_keys_block = config_override.setdefault("env_keys", {})
-            if embedding_provider and "EMBEDDING_PROVIDER" not in env_keys_block:
-                env_keys_block["EMBEDDING_PROVIDER"] = embedding_provider
-            if embedding_model:
-                # Resolve endpoint base_url + api_key even when EMBEDDING_MODEL
-                # was already set — inject_env_key_credentials uses setdefault,
-                # so a pre-present MODEL must not suppress the _API_KEY (the bug
-                # that left jobs with MODEL+BASE_URL but no key:
-                # knowledge-history/done/embedding_key_missing_silently_disables_memory_and_kb.md).
-                await dependencies.inject_env_key_credentials(
-                    env_keys=env_keys_block,
-                    prefix="EMBEDDING",
-                    model_id=embedding_model,
-                    user_id=user_id_str,
-                    resolved_keys=resolved_keys,
-                    capability="embedding",
-                )
-            # Safe to write unconditionally: every agent-side reader binds
-            # OPENROUTER_API_KEY to OpenRouter's own host (the embedding
-            # service's openrouter branch uses the canonical URL; the chat
-            # factory's env fallback applies only to the canonical base_url).
-            if (
-                embedding_provider == "openrouter"
-                and resolved_keys
-                and "openrouter" in resolved_keys
-            ):
-                env_keys_block["OPENROUTER_API_KEY"] = resolved_keys["openrouter"]
-            logger.info(
-                f"Dispatch: injected embedding: "
-                f"provider={embedding_provider}, model={embedding_model}"
+        if embedding_model:
+            # Resolve endpoint base_url + api_key even when EMBEDDING_MODEL
+            # was already set — inject_env_key_credentials uses setdefault,
+            # so a pre-present MODEL must not suppress the _API_KEY (the bug
+            # that left jobs with MODEL+BASE_URL but no key:
+            # knowledge-history/done/embedding_key_missing_silently_disables_memory_and_kb.md).
+            await dependencies.inject_env_key_credentials(
+                env_keys=config_override.setdefault("env_keys", {}),
+                prefix="EMBEDDING",
+                model_id=embedding_model,
+                user_id=user_id_str,
+                resolved_keys=resolved_keys,
+                capability="embedding",
             )
+            logger.info(f"Dispatch: injected embedding: model={embedding_model}")
 
     # System-default fallback for the worker chat model. Runs after the
     # user-preference block (or whenever there's no user) so jobs that
@@ -801,8 +789,9 @@ async def inject_dispatch_credentials(
                 logger.error(
                     f"Dispatch: system embedding model {_emb_model!r} resolved no "
                     f"usable API key for job {job_id} — memory/KB will be "
-                    f"unavailable. Check the embedding endpoint (Admin → Models)."
+                    f"unavailable. Check the embedding endpoint (Settings → Models)."
                 )
+    settle_embedding_transport(_emb_env, resolved_keys)
 
     if include_kb_profile:
         _kb_emb_model = await dependencies.inject_system_kb_embedding_profile(_emb_env)
@@ -831,7 +820,6 @@ async def inject_dispatch_credentials(
     )
     await dependencies.inject_search_credentials(
         config_override,
-        user_settings=user_settings,
         user_id=user_id_str,
         resolved_keys=resolved_keys,
         **_grant_kwargs,

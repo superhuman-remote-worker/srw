@@ -463,6 +463,8 @@ async def retry_initial_creation_retirement(
             permanent=marker["permanent"],
             # A Delete that has begun: a refusal would have no reader here.
             leave_another_claim=True,
+            # And nobody could give up what does not upload.
+            abandon_uploads=marker["permanent"] is True,
             force=retained is None,
             expected_runtime_generation=generation,
             expected_stateless_retirement_token=marker["terminal_token"],

@@ -56,6 +56,10 @@ tools:
     - send_message
   # Dynamic Canvas is persistent-session-only. Worker agents never receive it.
   canvas: [ ]
+  # tasks (the agent's own list of steps) is not named here on purpose: a job
+  # without phases gets it at admission unless its expert, project or request
+  # names the group (`tasks: []` or `false` = off), and a job with phases has
+  # its to-dos instead and gets it only when a config lists it.
 
 # Instruction files — config-driven, bounded activation of guidance documents.
 # before_tool + enforce=true rejects that action until the agent has read the file.
@@ -111,8 +115,8 @@ limits:
   # Job ceiling: OFF by default, like every limit on a job's own work. A job
   # runs until it finishes unless its expert or the job sets one here. With a
   # value >0, exceeding it freezes with budget_exceeded, which waits for a
-  # review rather than auto-redispatching. The count lives in the worker
-  # process, so on the stateless lane it starts again with every lease.
+  # review rather than auto-redispatching. The count is checkpointed with the
+  # job and starts again when a person resumes it with feedback or after the stop.
   max_tool_calls_per_job: 0
   max_llm_calls_per_job: 0         # model calls per round of work (start or last feedback) before the job fails; 0 = off
   max_plain_replies_in_a_row: 0    # replies without a tool call in a row, a todo pending, before the job fails; 0 = off
@@ -155,7 +159,6 @@ limits:
     # WITHOUT the watchdog (U3 B.6) — children are bounded by their own
     # turn/token/staleness budgets, set per roster entry.
     orchestrator: 120
-    canvas: 120
     workflows: 120
     loop: 120
     agent_catalog: 120

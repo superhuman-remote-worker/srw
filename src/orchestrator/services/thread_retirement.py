@@ -6,7 +6,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from functools import partial
 import json
 import logging
@@ -18,8 +18,12 @@ from uuid import UUID
 from fastapi import HTTPException
 import httpx
 
-from orchestrator.database.postgres import OfficerPostLifecycleConflict
+from orchestrator.database.postgres import (
+    OfficerPostLifecycleConflict,
+    SessionMemoryEffectsPending,
+)
 from orchestrator.database.session_end_snapshot_hold import session_end_snapshot_name
+from orchestrator.database.unsaved_workspace import unsaved_workspace_record
 from orchestrator.services import (
     officer_post_lifecycle as officer_post_lifecycle_service,
 )
@@ -62,6 +66,13 @@ from orchestrator.services.stateless_workspace_gate import (
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 from orchestrator.services.workspace_suspension import (
     WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY,
+)
+from orchestrator.services.unsaved_workspace import (
+    KEPT,
+    KEPT_ACTION,
+    RELEASED,
+    discard_unsaved_workspace,
+    release_finished_job_workspace,
 )
 from orchestrator.services.vm_thread_legacy_absence import (
     VM_TAKES_DISK_ALONG_MESSAGE,
@@ -415,6 +426,92 @@ def session_workspace_lifecycle_busy() -> HTTPException:
     )
 
 
+def final_memory_extraction_pending() -> HTTPException:
+    """Permanent delete's retryable refusal while the last turn's memory is saved."""
+    return HTTPException(
+        503,
+        detail=(
+            "Final-memory extraction is still pending; retry permanent deletion "
+            "after it settles"
+        ),
+        headers={"Retry-After": "5"},
+    )
+
+
+#: ``threads.metadata`` key: the files a forced End gave up, by folder.
+CLOUD_UPLOADS_LOST_KEY = "cloud_uploads_lost"
+
+
+def cloud_uploads_pending(folders: list[dict[str, Any]]) -> HTTPException:
+    """End waits: files written to a cloud folder are not uploaded yet."""
+    return HTTPException(
+        status_code=409,
+        detail={
+            "code": "cloud_uploads_pending",
+            "message": (
+                "Files in a cloud folder are not uploaded yet. Try again in a "
+                "moment, or end the session anyway with force=true: files that "
+                "are not uploaded by then are listed and may be lost."
+            ),
+            "folders": folders,
+        },
+    )
+
+
+async def _record_lost_uploads(
+    store: Any,
+    thread_id: str,
+    metadata: Mapping[str, Any],
+    *,
+    terminal_token: int,
+    folders: list[dict[str, Any]],
+    logger: logging.Logger,
+) -> None:
+    """Keep the files this End did not upload on the thread, or drop an
+    earlier End's list. The folders are stopped already, so a store that
+    does not answer is logged and never fails the End."""
+    if not folders and not metadata.get(CLOUD_UPLOADS_LOST_KEY):
+        return
+    record = (
+        {
+            "terminal_token": terminal_token,
+            "at": datetime.now(timezone.utc).isoformat(),
+            "folders": folders,
+        }
+        if folders
+        else None
+    )
+    if folders:
+        logger.warning(
+            "End of thread %s went on without %s upload(s) of %d cloud folder(s)",
+            thread_id,
+            sum(entry.get("count") or 0 for entry in folders),
+            len(folders),
+        )
+    try:
+        await store.merge_thread_cloud_metadata(
+            thread_id, {CLOUD_UPLOADS_LOST_KEY: record}
+        )
+    except Exception:
+        logger.warning(
+            "Could not record the lost uploads of thread %s", thread_id, exc_info=True
+        )
+
+
+def _lost_uploads_of(
+    metadata: Mapping[str, Any], terminal_token: int
+) -> list[dict[str, Any]]:
+    """What the End of this token did not upload."""
+    record = metadata.get(CLOUD_UPLOADS_LOST_KEY)
+    if (
+        not isinstance(record, Mapping)
+        or record.get("terminal_token") != terminal_token
+        or not isinstance(record.get("folders"), list)
+    ):
+        return []
+    return list(record["folders"])
+
+
 async def stateless_workspace_asleep_for(
     thread_id: str,
     workspace: Any,
@@ -676,6 +773,7 @@ async def reconcile_stateless_thread_retirement(
     dependencies: ThreadRetirementDependencies,
     ahead_of_permanent_delete: bool = False,
     leave_another_claim: bool = False,
+    abandon_uploads: bool = False,
     disposition: Literal["ended", "suspended"] = "ended",
     store_answers: Callable[[], Awaitable[bool]] | None = None,
     pod_attests: Callable[[], Awaitable[bool]] | None = None,
@@ -709,6 +807,14 @@ async def reconcile_stateless_thread_retirement(
     permanent Delete, and a soft End ``ahead_of_permanent_delete`` (account
     retirement's), keep asking for the restore through the ensure pass, so
     they never leave the Session ended in a shape no Delete can remove yet.
+
+    Files written to a cloud folder that are not uploaded yet stop the
+    resident stage with 409 ``cloud_uploads_pending`` and their names; a
+    retry goes on once they are uploaded. ``abandon_uploads`` goes on without
+    them and records which ones (:func:`_record_lost_uploads`). It is what a
+    person's forced End asks for, never what ``force`` alone means: the
+    system retries an End with ``force`` too, and must not drop files nobody
+    gave up.
     """
 
     if disposition not in ("ended", "suspended"):
@@ -732,13 +838,13 @@ async def reconcile_stateless_thread_retirement(
     _stateless_retirement_marker = stateless_retirement_marker
 
     from orchestrator.services.stateless_session_retirement import (
+        CloudUploadsUnfinished,
         ShellRetirementUnavailable,
         retire_stateless_session_shell,
         retire_stateless_workspace_residents,
         verify_stateless_workspace_residents_retired,
         workspace_uploads_refusal,
     )
-    from shared.runtime.services.cloud_mount import RcloneUploadsPending
     from shared.session_retirement import (
         mark_session_claim_eviction_requested,
         stateless_retirement_release_authorized,
@@ -1578,10 +1684,17 @@ async def reconcile_stateless_thread_retirement(
                     current,
                     terminal_token=terminal_token,
                     cloud_mount_cfg=terminal_cloud_mount_cfg,
-                    # A Delete gives up what a folder that left the set has not
-                    # uploaded; that upload may never finish.
-                    require_uploads=not permanent and not ahead_of_permanent_delete,
+                    abandon_uploads=abandon_uploads,
+                    # A Delete gives them up with the home folder.
+                    put_aside=not permanent and not ahead_of_permanent_delete,
                 )
+            except CloudUploadsUnfinished as exc:
+                logger.info(
+                    "End of thread %s waits for uploads of %d cloud folder(s)",
+                    thread_id,
+                    len(exc.folders),
+                )
+                raise cloud_uploads_pending(exc.folders) from exc
             except ShellRetirementUnavailable as exc:
                 cause = exc.__cause__
                 logger.warning(
@@ -1596,17 +1709,18 @@ async def reconcile_stateless_thread_retirement(
                         else type(exc).__name__
                     ),
                 )
-                # The cockpit shows the first sentence as it is, and knows it by
-                # its beginning (endRefusedForUploads).
                 raise HTTPException(
                     status_code=503,
-                    detail=(
-                        "Files of the cloud folder are still uploading. "
-                        "Try again when they are done."
-                        if isinstance(cause, RcloneUploadsPending)
-                        else "Workspace resident retirement is not yet acknowledged"
-                    ),
+                    detail="Workspace resident retirement is not yet acknowledged",
                 ) from exc
+            await _record_lost_uploads(
+                postgres_db,
+                thread_id,
+                metadata,
+                terminal_token=terminal_token,
+                folders=list(proof.lost_uploads),
+                logger=logger,
+            )
             # The resident protocol's final command independently proves the
             # exact workspace has no managed-repository credential agents.
             # Persist that existing generic process-zero authority before the
@@ -2151,7 +2265,12 @@ async def reconcile_stateless_thread_retirement(
             status_code=503,
             detail="Stateless workspace retirement proofs did not settle",
         )
-    return {"state": "settled", "thread": current, "closure": closure}
+    return {
+        "state": "settled",
+        "thread": current,
+        "closure": closure,
+        "lost_uploads": _lost_uploads_of(metadata, terminal_token),
+    }
 
 
 SESSION_END_WORKSPACE_HANDOFF_TIMEOUT_S = 30.0
@@ -2237,13 +2356,16 @@ async def end_thread_flow(
     require_physical_agent_stop: bool = False,
     ahead_of_permanent_delete: bool = False,
     leave_another_claim: bool = False,
+    abandon_uploads: bool = False,
     dependencies: ThreadRetirementDependencies,
 ) -> dict[str, Any]:
     """Join an active Session creator before admitting a fresh physical End.
 
     ``ahead_of_permanent_delete`` marks a soft End a permanent Delete will
     follow (account retirement): it never ends a refused restore through the
-    refusal (see :func:`reconcile_stateless_thread_retirement`).
+    refusal. ``abandon_uploads`` is a person's forced End: it goes on without
+    the cloud uploads that do not finish and names them (both: see
+    :func:`reconcile_stateless_thread_retirement`).
     ``leave_another_claim`` is for a Delete whose refusal nobody would read
     (account retirement, the detector's retry of one that has begun): a volume
     claim that has the Session's name but is not its own does not stop it. The
@@ -2268,6 +2390,7 @@ async def end_thread_flow(
         require_physical_agent_stop=require_physical_agent_stop,
         ahead_of_permanent_delete=ahead_of_permanent_delete,
         leave_another_claim=leave_another_claim,
+        abandon_uploads=abandon_uploads,
         dependencies=dependencies,
     )
     store = dependencies.store
@@ -2379,6 +2502,7 @@ async def _end_thread_flow_owned(
     require_physical_agent_stop: bool = False,
     ahead_of_permanent_delete: bool = False,
     leave_another_claim: bool = False,
+    abandon_uploads: bool = False,
     dependencies: ThreadRetirementDependencies,
     _workspace_lock_held: bool = False,
 ) -> dict[str, Any]:
@@ -2700,10 +2824,14 @@ async def _end_thread_flow_owned(
                     detail={
                         "code": "pinned_retirement_conflict",
                         "reason": "legacy_vm_absence_pending",
-                        **(
-                            {"message": VM_TAKES_DISK_ALONG_MESSAGE}
+                        "message": (
+                            VM_TAKES_DISK_ALONG_MESSAGE
                             if absence == "held"
-                            else {}
+                            else (
+                                "SRW is still making sure that the failed VM of this "
+                                "session is gone. End the session again in a few "
+                                "minutes."
+                            )
                         ),
                     },
                 )
@@ -3509,9 +3637,12 @@ async def _end_thread_flow_owned(
                 permanent=permanent,
                 ahead_of_permanent_delete=ahead_of_permanent_delete,
                 leave_another_claim=leave_another_claim,
+                abandon_uploads=abandon_uploads,
             )
             if result.get("state") == "missing":
                 return {"status": "deleted"}
+            lost = result.get("lost_uploads")
+            lost_uploads = {"lost_uploads": lost} if lost else {}
 
             # These side effects are serialized after the fresh-state check;
             # a stale End can no longer mutate a thread that End->Resume reopened.
@@ -3555,13 +3686,7 @@ async def _end_thread_flow_owned(
                 # DB transcript/config until that obligation is terminal.
                 # ``delete_thread`` repeats this under its row locks.
                 if await postgres_db.has_unfinished_session_memory_effects(thread_id):
-                    raise HTTPException(
-                        status_code=409,
-                        detail=(
-                            "Final-memory extraction is still pending; retry "
-                            "permanent deletion after it settles"
-                        ),
-                    )
+                    raise final_memory_extraction_pending()
                 terminal_metadata = thread_metadata_object(terminal_thread)
                 terminal_binding = terminal_metadata.get("_workspace_binding") or {}
                 terminal_workspace = terminal_metadata.get("workspace_container") or {}
@@ -3659,7 +3784,10 @@ async def _end_thread_flow_owned(
                         detail="Historical workspace permanent cleanup is incomplete",
                     )
                 await _delete_auxiliary_state(fresh_thread)
-                await postgres_db.delete_thread(thread_id)
+                try:
+                    await postgres_db.delete_thread(thread_id)
+                except SessionMemoryEffectsPending as exc:
+                    raise final_memory_extraction_pending() from exc
                 if store_was_silent:
                     logger.warning(
                         "Session %s was deleted while the snapshot store did not "
@@ -3668,8 +3796,8 @@ async def _end_thread_flow_owned(
                         thread_id,
                         thread_id,
                     )
-                return {"status": "deleted"}
-            return {"status": "ended"}
+                return {"status": "deleted", **lost_uploads}
+            return {"status": "ended", **lost_uploads}
     except asyncio.TimeoutError as exc:
         raise HTTPException(
             status_code=503,
@@ -4162,42 +4290,49 @@ async def _release_job_container(
                 if runtime is not None
                 else None
             )
+            vm_archive = only_the_archive_has_the_vm(job)
             if replay is not None:
                 released = replay.settled
-            else:
-                teardown_identity = (
-                    await container_provisioner.capture_terminal_workspace_identity(
-                        owner
-                    )
+            elif by_person and unsaved_workspace_record(job.get("context")) is not None:
+                # A person deletes the job with the files that could not be
+                # saved: no other try.
+                released = await discard_unsaved_workspace(
+                    container_provisioner, dependencies.store, entity_id, str(runtime)
                 )
-                # ``ws_ctx`` is the job's row as this teardown read it.
-                restore_pending = (
-                    ws_ctx.get(WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY) is True
-                )
-                vm_archive = only_the_archive_has_the_vm(job)
+            elif (
+                # ``ws_ctx`` is the job's row as this teardown read it. The idle
+                # snapshot is the last whole copy; this Pod is only partly
+                # restored.
+                ws_ctx.get(WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY) is True
+                or (by_person and vm_archive)
+            ):
                 released = await container_provisioner.release_workspace(
                     owner,
-                    teardown_identity=teardown_identity,
-                    strict=True,
-                    # The idle snapshot is the last whole copy; this Pod is
-                    # only partly restored. Otherwise the job's processes
-                    # are stopped and the snapshot is strict, with one
-                    # non-strict second try. Where the current archive holds the
-                    # VM the job went on in, it goes beside that one. When it
-                    # fails, this release leaves the container, but not for long:
-                    # the clean-up that PostgreSQL asks for the workspace of every
-                    # ended job takes it in its next pass, saved or not. Its volume
-                    # stays until its files are saved (job_final_save).
-                    **(
-                        {"capture_snapshot": False, "require_snapshot": False}
-                        if restore_pending or (by_person and vm_archive)
-                        else {
-                            "strict_terminal_snapshot": True,
-                            "non_strict_retry": True,
-                            **({"history_only": True} if vm_archive else {}),
-                        }
+                    teardown_identity=(
+                        await container_provisioner.capture_terminal_workspace_identity(
+                            owner
+                        )
                     ),
+                    strict=True,
+                    capture_snapshot=False,
+                    require_snapshot=False,
                 )
+            else:
+                # Where the current archive holds the VM the job went on in, the
+                # container's goes beside that one.
+                outcome = await release_finished_job_workspace(
+                    container_provisioner,
+                    dependencies.store,
+                    entity_id,
+                    None if runtime is None or by_person else str(runtime),
+                    history_only=vm_archive,
+                )
+                if outcome == KEPT:
+                    # The job's end is done with it; the lifecycle tick saves the
+                    # files later, or its time runs out.
+                    actions.append(KEPT_ACTION)
+                    return actions
+                released = outcome == RELEASED
             if not released:
                 raise RuntimeError("Kubernetes workspace exact teardown is incomplete")
             actions.append("k8s workspace released")
@@ -4220,6 +4355,9 @@ async def archive_and_cleanup_workspace(
 
     Not for a Session: End and Delete of one go through ``pinned_retirement``
     or ``reconcile_stateless_thread_retirement``.
+
+    A container workspace without a volume whose files could not be saved is
+    kept (``unsaved_workspace``), and this returns normally.
 
     Args:
         job_id: Job UUID.
@@ -4266,7 +4404,9 @@ async def archive_and_cleanup_workspace(
             {**job, "id": job_id},
             raw_context,
             by_person=by_person,
-            keep_disk=bool(failures) and not by_person,
+            # The archive of a container that is still to be saved will replace
+            # the one of the VM.
+            keep_disk=(bool(failures) or KEPT_ACTION in actions) and not by_person,
             dependencies=dependencies,
         )
     except Exception as exc:

@@ -21,6 +21,7 @@ export interface ResultLine {
 export type ResultSource = 'platform' | 'agent' | 'reviewer';
 
 const REASON_SOURCES: Record<JobResultReasonCode, ResultSource> = {
+  could_not_do: 'agent',
   deliverable_missing: 'platform',
   deliverable_empty: 'platform',
   deliverable_unchecked: 'platform',
@@ -55,6 +56,7 @@ export interface DeskItem {
 }
 
 const PROBLEM_REASONS: ReadonlySet<JobResultReasonCode> = new Set<JobResultReasonCode>([
+  'could_not_do',
   'deliverable_missing',
   'deliverable_empty',
   'check_failed',
@@ -109,6 +111,8 @@ export function verdictLines(
   };
   const blocked = result.verdict.reasons.some((reason) => reason.code === 'review_blocking');
   for (const reason of result.verdict.reasons) {
+    // The page says it first and by itself: the freeze data can say it too.
+    if (reason.code === 'could_not_do') continue;
     // Beside a point that must be fixed, a remark is only counted on its row.
     if (reason.code === 'review_findings' && blocked) continue;
     lines.push({

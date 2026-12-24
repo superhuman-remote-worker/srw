@@ -58,7 +58,10 @@ MANAGED_SEEDS: tuple[dict[str, Any], ...] = (
         # the shell tools (a row without a `tools` key gets the bundle's), the
         # exact managed v3 roster gets its implementer's shell back, and the
         # unedited v3 description, which listed no shell, is replaced.
-        "seed_version": 4,
+        # 5 (2026-12-23): its sessions start on a Container where the user may
+        # use one, so the unedited v4 description, which said they start on the
+        # lite workspace, is replaced.
+        "seed_version": 5,
     },
 )
 
@@ -96,6 +99,16 @@ _ASSISTANT_V3_DESCRIPTION = (
     "Inherits the safe persistent toolset (files, research, browser, citations,\n"
     "git, knowledge) from session_base; its only specialization is\n"
     "a conversational, generalist persona (persona.txt)."
+)
+# Seed 4's, replaced by seed 5 the same way.
+_ASSISTANT_V4_DESCRIPTION = (
+    "General-purpose interactive assistant and the default for new sessions.\n"
+    "Collaborates with the user turn by turn on research, writing, analysis,\n"
+    "planning, and light coding — rather than running an autonomous batch job.\n"
+    "It runs commands once its workspace has a shell; on the lite workspace a\n"
+    "session starts with, it asks you to upgrade first. Everything else (files,\n"
+    "research, browser, citations, knowledge) comes from session_base, and its\n"
+    "persona is a conversational generalist (persona.txt)."
 )
 
 
@@ -332,7 +345,8 @@ async def upgrade_managed_seed(
     ``tools`` shell group of the General Worker and the assistant, 2026-11-11).
     Exact-content repairs replace a value the bundle changed: the managed v2
     and v3 assistant rosters, and the shipped descriptions that promised no
-    shell (General Worker v1, assistant v3). The SQL compares each again under
+    shell (General Worker v1, assistant v3) or a start on the lite workspace
+    (assistant v4). The SQL compares each again under
     the row lock, so a concurrent operator edit cannot be overwritten using
     this earlier read.
     """
@@ -377,6 +391,9 @@ async def upgrade_managed_seed(
     if session_seed and current < 4 <= target:
         # Compared again under the row lock: an edited description stays.
         repair["expected_description"] = _ASSISTANT_V3_DESCRIPTION
+        repair["replacement_description"] = bundle["description"]
+    if session_seed and current == 4 and target >= 5:
+        repair["expected_description"] = _ASSISTANT_V4_DESCRIPTION
         repair["replacement_description"] = bundle["description"]
     if (
         spec["managed_key"] == "application-default-worker-seed"
@@ -423,7 +440,7 @@ async def seed_managed_default_experts(db, config_dir: Path) -> dict[str, str]:
     The one exception is :func:`upgrade_managed_seed`: a row behind the
     bundle's ``seed_version`` gains the top-level config keys it lacks. Only
     the exact managed v2/v3 assistant rosters, the exact shipped
-    descriptions (General Worker v1, assistant v3) and the exact shipped
+    descriptions (General Worker v1, assistant v3 and v4) and the exact shipped
     General Worker v1 persona receive a conditional repair; operator
     variants and unrelated content remain unchanged.
     """

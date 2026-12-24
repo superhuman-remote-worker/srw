@@ -26,10 +26,8 @@ import pytest
 
 import shared.runtime.services.cloud_mount as cloud_mount
 from orchestrator.services import stateless_session_retirement
-from shared.runtime.services.cloud_mount import (
-    RcloneMountManager,
-    RcloneUploadsPending,
-)
+from shared.runtime.services.cloud_mount import RcloneMountManager
+from shared.runtime.services.cloud_mount.pending_uploads import CloudUploadsWaiting
 from tests.cloud_mount import test_rclone_mount_manager as r
 
 REMOTE = "srw-thread-1-docs"
@@ -161,10 +159,12 @@ class Folder:
 
     async def end(self, mounts=()) -> None:
         """What End and an idle release run past their mark."""
-        await self.manager(self.terminal, mounts).retire_existing(require_uploads=True)
+        await self.manager(self.terminal, mounts).retire_existing()
 
     async def delete(self) -> None:
-        await self.manager(self.terminal).retire_existing(require_uploads=False)
+        await self.manager(self.terminal).retire_existing(
+            abandon_uploads=True, put_aside=False
+        )
 
     async def claim(self, mounts=()) -> None:
         manager = self.manager(self.claiming, mounts)
@@ -334,8 +334,10 @@ async def test_a_live_client_that_has_not_uploaded_still_refuses_the_end(
     monkeypatch.setattr(cloud_mount, "_UNPLANNED_DRAIN_ROUNDS_TERMINAL", 2)
     manager.workspace_backend = r._terminal_backend(tmp_path, env, monkeypatch)
     try:
-        with pytest.raises(RcloneUploadsPending):
-            await manager.retire_existing(require_uploads=True)
+        with pytest.raises(CloudUploadsWaiting) as waiting:
+            await manager.retire_existing()
+        (folder,) = waiting.value.folders
+        assert (folder["folder"], folder["count"]) == ("docs", 1)
         assert resident.poll() is None
         assert tree(base) == before
     finally:
@@ -353,7 +355,7 @@ async def test_a_file_written_after_the_last_answer_is_put_aside(
     cached(base, "late.txt", dirty=True, data=b"late")
     manager.workspace_backend = r._terminal_backend(tmp_path, env, monkeypatch)
     try:
-        await manager.retire_existing(require_uploads=True)
+        await manager.retire_existing()
         resident.wait(timeout=5)
     finally:
         r._stop(resident)
@@ -781,8 +783,8 @@ export -f rclone
         )
         # Sixty rounds would take twenty-four seconds.
         assert 0 < len(asked.read_text()) < 10
-        assert result.returncode == 89
-        assert r._UPLOADS_PENDING in result.stdout
+        assert result.returncode == 0, result.stderr
+        assert r._waiting(result) == [{"folder": "home", "count": None, "files": []}]
         assert resident.poll() is None
     finally:
         r._stop(resident)

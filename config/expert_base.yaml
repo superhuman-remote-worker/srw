@@ -257,7 +257,11 @@ context_management:
   keep_recent_messages: 10
   keep_window_max_tool_result_chars: 16000
   summarization_template: summarization_prompt.txt
-  reasoning_level: high  # Only injected when reasoning_method is "prompt" (gpt-oss)
+  # Reasoning of conversation summaries on a model that reads its level from
+  # the prompt (gpt-oss), and nowhere else. Every other model gets it with the
+  # request: auxiliary.summarization_reasoning_level on a dedicated auxiliary
+  # model, llm.summarization.reasoning_level without one.
+  reasoning_level: high
   max_summary_length: 20000
 
 research:
@@ -372,10 +376,14 @@ auxiliary:
   # Per fold-call budget for conversation summarization (each pass is one
   # bounded call — src/agent/core/summarizer.py)
   summarization_call_timeout: 240
-  # Reasoning for the summarization calls of a dedicated aux model; the other
-  # tasks keep the model's level. "off" = the family's off switch, else its
-  # lowest effort; null = same level as the other tasks. Quote it: a bare
-  # off is a YAML boolean. Those calls also use the family's sampling from
+  # Reasoning of the helper tasks on a dedicated aux model: memory extraction,
+  # knowledge curation, titles, citation checks. One level for all of them,
+  # clamped to what the model's family offers, like llm.reasoning_level.
+  # "off" = the family's off switch, else its lowest effort; null = send none.
+  # Quote it: a bare off is a YAML boolean.
+  reasoning_level: high
+  # The same for the summarization calls, which have their own level; null =
+  # the level above. Those calls also use the family's sampling from
   # model_config_matrix.yaml, not `temperature` above.
   summarization_reasoning_level: "off"
   tasks:

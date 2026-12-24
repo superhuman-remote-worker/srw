@@ -24,6 +24,14 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable
 
+from shared.runtime.services.cloud_mount.pending_uploads import (
+    LIST_UPLOADS_PY,
+    UPLOADS_LOST,
+    UPLOADS_WAITING,
+    CloudUploadsWaiting,
+    folder_uploads,
+    read_uploads,
+)
 from shared.runtime.services.keycloak_token import KeycloakTokenClient
 
 logger = logging.getLogger(__name__)
@@ -39,11 +47,12 @@ _RESIDENT_HEAL = "__SRW_RCLONE_RESIDENT_HEAL__"
 #: one its index now gives it (a folder ahead of it left the set).
 _RESIDENT_RC = "__SRW_RCLONE_RESIDENT_RC__"
 _RESIDENT_IDENTITY_VERSION = "1"
-#: What a terminal script prints before it refuses because a resident did not
-#: confirm that it has no upload left.
+#: What the question for uploads prints when a resident does not confirm that
+#: it has no upload left.
 _UPLOADS_PENDING = "__SRW_UPLOADS_PENDING__"
 #: How long (0.5 s rounds) a resident no longer in the set is given to upload
-#: what it holds before it is stopped: at a claim, and at End.
+#: what it holds: at a claim, which then stops it, and at End, which then
+#: refuses unless the person ends the session anyway.
 _UNPLANNED_DRAIN_ROUNDS_CLAIM = 20
 _UNPLANNED_DRAIN_ROUNDS_TERMINAL = 60
 #: And how long at most for all of them together. A round lasts up to 10 s when
@@ -415,13 +424,6 @@ class RcloneMountError(RuntimeError):
     """Raised when a lazy cloud mount cannot be started."""
 
 
-class RcloneUploadsPending(RcloneMountError):
-    """A resident did not confirm that it uploaded all its files.
-
-    It is busy, does not answer, or has no control address. Nothing of its
-    folder was stopped, unmounted or removed, so End can be tried again."""
-
-
 class RcloneMountCleanFailure(RcloneMountError):
     """Mount startup failed after exact stateless resident rollback.
 
@@ -512,6 +514,8 @@ class RcloneMountManager:
         # deferral: RcloneMountManager retained no mount dicts before this).
         self._mounts_by_id: dict[str, dict[str, Any]] = {}
         self._mount_index_by_id: dict[str, int] = {}
+        # What End gave up, by folder (retire_existing).
+        self.lost_uploads: list[dict[str, Any]] = []
 
     @property
     def active(self) -> bool:
@@ -959,9 +963,21 @@ echo "{_OK}"
         self._mount_index_by_id = mount_index_by_id
 
     async def retire_existing(
-        self, *, drain: bool = True, require_uploads: bool = False
+        self,
+        *,
+        drain: bool = True,
+        abandon_uploads: bool = False,
+        put_aside: bool = True,
     ) -> dict[str, int]:
         """Strictly drain and remove already-resident mounts without starting any.
+
+        Files that are not uploaded after the wait refuse the End
+        (:class:`CloudUploadsWaiting`), for a folder the payload names and for
+        one that was detached since it was mounted. ``abandon_uploads`` (the
+        person ends the session anyway) waits as long, then goes on; what was
+        not uploaded is in ``self.lost_uploads`` by folder and file. So is
+        what a rclone that no longer runs had left in a detached folder's
+        cache: no wait can upload it.
 
         Public stateless End reconstructs this manager from the same
         orchestrator-resolved mount payload used at attach.  It must never run
@@ -969,13 +985,10 @@ echo "{_OK}"
         create new writeback work during snapshot retirement.  Every mutation
         runs through RemoteBackend's terminal-token adoption primitive.
 
-        A folder of the set that still uploads always refuses
-        (:class:`RcloneUploadsPending`). With ``require_uploads`` a folder
-        that left the set or changed refuses too; without it, that folder is
-        stopped after its drain rounds, uploaded or not. That is a Delete,
-        which gives its files up; otherwise what a folder's rclone did not
-        upload before it died is put aside in the home folder and refuses
-        nothing.
+        A folder whose rclone does not confirm that it is done refuses as
+        well, its files not counted when none is known. What goes with a
+        detached folder is put aside in the home folder, unless ``put_aside``
+        is False: a Delete, which gives it up with the home folder.
         """
 
         if self.cloud_cfg.get("driver") != "rclone":
@@ -1002,15 +1015,17 @@ echo "{_OK}"
                     expected,
                     drain_rounds=(_UNPLANNED_DRAIN_ROUNDS_TERMINAL if drain else 0),
                     retire_changed=True,
-                    require_drained=require_uploads,
-                    put_aside=require_uploads,
+                    keep_waiting=drain and not abandon_uploads,
+                    put_aside=put_aside,
                 ),
                 timeout=300,
             )
             for state in reversed(expected):
                 self._run_terminal_remote_script(
                     f"terminal_unmount_{state.remote_name}.sh",
-                    self._terminal_unmount_script(state, drain=drain),
+                    self._terminal_unmount_script(
+                        state, drain=drain, abandon_uploads=abandon_uploads
+                    ),
                     timeout=_TERMINAL_UNMOUNT_TIMEOUT_SECONDS,
                 )
             self._run_terminal_remote_script(
@@ -1112,7 +1127,7 @@ echo "{_OK}"
         *,
         drain_rounds: int,
         retire_changed: bool,
-        require_drained: bool = False,
+        keep_waiting: bool = False,
         put_aside: bool = True,
     ) -> str:
         """The script of :meth:`retire_unplanned_sync` and End's first pass.
@@ -1125,15 +1140,20 @@ echo "{_OK}"
         whose resident identity has another spec digest goes too. Each
         resident gets ``drain_rounds`` half-second rounds, and all of them
         together ``_UNPLANNED_DRAIN_SECONDS``, to report no upload in flight
-        before it is stopped. With ``require_drained`` one
-        that did not report so (busy, no answer, no control address) is left
-        as it is, process, mount and files, and reported as an upload that is
-        pending. The directory is removed only once no process and no mount
-        of it is left; one that stays is reported (exit 85) and retried.
+        before it is stopped. The directory is removed only once no process
+        and no mount of it is left; one that stays is reported (exit 85) and
+        retried.
+
+        With ``keep_waiting`` (End) a running resident that did not report so
+        is left as it is, process, mount and files, and reported with the
+        files that wait (``UPLOADS_WAITING``, no OK). One that gives no
+        answer or has no control address is reported too, its files not
+        counted when none is known.
 
         Files the folder's rclone had not uploaded when it was stopped, or
-        when it died with its Pod, are moved out of the directory first
-        (``REMOVE_STATE_DIR_SHELL``), except by a Delete (``put_aside``)."""
+        when it died with its Pod, are named (``UPLOADS_LOST``) and moved out
+        of the directory first (``REMOVE_STATE_DIR_SHELL``), except by a
+        Delete (``put_aside``), which gives them up."""
         base = self.workspace_backend.resolve_home_path(
             f".cache/srw/rclone/{self.thread_id}"
         )
@@ -1164,7 +1184,7 @@ retire_changed={"yes" if retire_changed else "no"}
 drain_rounds={int(drain_rounds)}
 drain_seconds={int(_UNPLANNED_DRAIN_SECONDS)}
 SECONDS=0
-require_drained={"yes" if require_drained else "no"}
+keep_waiting={"yes" if keep_waiting else "no"}
 if [ ! -d "$base" ]; then echo "{_OK}"; exit 0; fi
 _srw_keep() {{
   case " $keep_names " in *" $1 "*) ;; *) return 1 ;; esac
@@ -1217,7 +1237,15 @@ _srw_unlink() {{
   done
   return 0
 }}
+_srw_uploads() {{
+  # marker, state directory, folder, root inside the remote
+  python3 -c {shlex.quote(LIST_UPLOADS_PY)} "$1" "$2/vfs-cache" "$3" "$4" 2>/dev/null
+}}
 _srw_retire_dir() {{
+  _srw_root=
+  # What an earlier pass could not put aside has the folder's name in front.
+  _srw_shown=${{2%%.unsent-*}}
+  case "$_srw_shown" in *[\\"\\\\[:cntrl:]]*) _srw_shown=folder ;; esac
   _srw_dir="$1"
   _srw_conf="$1/rclone.conf"
   _srw_remote="$prefix$2"
@@ -1226,6 +1254,9 @@ _srw_retire_dir() {{
     _srw_args=$(tr '\\0' '\\n' < "/proc/$_srw_pid/cmdline" 2>/dev/null) || continue
     _srw_targets="$_srw_targets
 $(_srw_target_of "$_srw_args")"
+    _srw_root=$(_srw_arg_after "$_srw_args" mount)
+    _srw_root=${{_srw_root#*:}}
+    _srw_drained=
     _srw_addr=$(_srw_arg_after "$_srw_args" --rc-addr)
     _srw_user=$(_srw_arg_after "$_srw_args" --rc-user)
     _srw_pass=$(_srw_arg_after "$_srw_args" --rc-pass)
@@ -1241,10 +1272,16 @@ $(_srw_target_of "$_srw_args")"
         sleep 0.5
       done
     fi
-    if [ "$require_drained" = yes ] && [ "$_srw_drained" != yes ]; then
+    if [ "$keep_waiting" = yes ] && [ "$_srw_drained" != yes ]; then
       # Said at once: the caller's time may end at a later folder.
-      echo "{_UPLOADS_PENDING}"
-      return 1
+      _srw_held=$(_srw_uploads {UPLOADS_WAITING} "$_srw_dir" "$2" "$_srw_root") || _srw_held=
+      if [ -n "$_srw_held" ]; then
+        printf '%s\n' "$_srw_held"
+      else
+        printf '{UPLOADS_WAITING} {{"folder": "%s", "count": null}}\n' "$_srw_shown"
+      fi
+      _srw_waiting=yes
+      return 0
     fi
     if [ -n "$_srw_addr" ]; then
       timeout 10 rclone rc --rc-addr "$_srw_addr" --rc-user "$_srw_user" --rc-pass "$_srw_pass" core/quit >/dev/null 2>&1 || true
@@ -1270,9 +1307,11 @@ EOF
 $_srw_targets
 /cloud/$2
 EOF
+  _srw_uploads {UPLOADS_LOST} "$_srw_dir" "$_srw_shown" "$_srw_root" || true
   _srw_remove_state_dir "$_srw_dir" "$unsent"
 }}
 _srw_failed=
+_srw_waiting=
 for _srw_entry in "$base"/*/; do
   [ -d "$_srw_entry" ] || continue
   _srw_entry=${{_srw_entry%/}}
@@ -1283,8 +1322,10 @@ for _srw_entry in "$base"/*/; do
 done
 if [ -n "$_srw_failed" ]; then
   echo "rclone residents outside the set did not stop:$_srw_failed" >&2
-  exit 85
 fi
+# No OK says that a folder waits.
+[ -z "$_srw_waiting" ] || exit 0
+[ -z "$_srw_failed" ] || exit 85
 echo "{_OK}"
 """
 
@@ -2129,10 +2170,28 @@ rm -f -- "$identity" {shlex.quote(state.pid_file)} {shlex.quote(state.token_path
 echo "{_OK}"
 """
 
-    def _terminal_unmount_script(self, state: RcloneMountState, *, drain: bool) -> str:
-        """Exact resident adoption, VFS drain, teardown, and zero proof."""
+    def _terminal_unmount_script(
+        self, state: RcloneMountState, *, drain: bool, abandon_uploads: bool = False
+    ) -> str:
+        """Exact resident adoption, VFS drain, teardown, and zero proof.
+
+        Not drained: refused with the files that wait (``UPLOADS_WAITING``),
+        or, with ``abandon_uploads``, stopped with them reported
+        (``UPLOADS_LOST``)."""
 
         drain_flag = "yes" if drain else "no"
+        list_uploads = shlex.join(
+            [
+                "python3",
+                "-c",
+                LIST_UPLOADS_PY,
+                UPLOADS_LOST if abandon_uploads else UPLOADS_WAITING,
+                state.cache_dir,
+                state.workspace_name,
+                self._source_root(state),
+            ]
+        )
+        not_counted = f"{UPLOADS_WAITING} {json.dumps(folder_uploads(state.workspace_name, None))}"
         return f"""#!/usr/bin/env bash
 set -euo pipefail
 identity={shlex.quote(state.identity_file)}
@@ -2203,8 +2262,16 @@ if [ -e "/proc/$_srw_pid" ]; then
       fi
       sleep 0.5
     done
-    [ "$_srw_drained" = yes ] || echo "{_UPLOADS_PENDING}"
-    [ "$_srw_drained" = yes ] || exit 89
+    if [ "$_srw_drained" != yes ]; then
+      _srw_held=$({list_uploads} 2>/dev/null) || _srw_held=
+      if [ {"yes" if abandon_uploads else "no"} != yes ]; then
+        [ -n "$_srw_held" ] || _srw_held={shlex.quote(not_counted)}
+        printf '%s\n' "$_srw_held"
+        # No OK says that it waits.
+        exit 0
+      fi
+      [ -z "$_srw_held" ] || printf '%s\n' "$_srw_held"
+    fi
   fi
   timeout 10 rclone rc --rc-addr "$expected_rc" --rc-user {shlex.quote(state.rc_user)} --rc-pass "$_srw_pass" core/quit >/dev/null 2>&1 || true
   for _srw_i in $(seq 1 20); do _srw_pid_matches || break; sleep 0.1; done
@@ -2226,6 +2293,13 @@ fi
 rm -f -- "$identity" {shlex.quote(state.pid_file)} {shlex.quote(state.token_path)} {shlex.quote(state.token_helper_path)}
 echo "{_OK}"
 """
+
+    def _source_root(self, state: RcloneMountState) -> str:
+        """The folder a mount shows, inside its remote ('' = all of it)."""
+        for mount in self.cloud_cfg.get("mounts") or []:
+            if str(mount.get("mount_id") or "") == state.mount_id:
+                return str((mount.get("source") or {}).get("root") or "").strip("/")
+        return ""
 
     def _terminal_zero_script(self) -> str:
         base = self.workspace_backend.resolve_home_path(
@@ -2467,10 +2541,10 @@ echo "{_OK}"
             operation=f"terminal rclone cleanup {name}",
         )
         warn_of_unsent_files(self.thread_id, output)
-        if _UPLOADS_PENDING in output:
-            raise RcloneUploadsPending(
-                f"{name}: a cloud folder did not confirm its uploads"
-            )
+        self.lost_uploads += read_uploads(output, UPLOADS_LOST)
+        waiting = read_uploads(output, UPLOADS_WAITING)
+        if waiting:
+            raise CloudUploadsWaiting(waiting)
         if _OK not in output or _FAILED in output or exited in output:
             raise RcloneMountError(
                 _compact_rc(output) or "terminal rclone cleanup failed"
@@ -2646,7 +2720,6 @@ def _coerce_ignore_lines(value: Any) -> list[str]:
 __all__ = [
     "RcloneCacheUsage",
     "RcloneMountError",
-    "RcloneUploadsPending",
     "RcloneMountCleanFailure",
     "RcloneMountManager",
     "RcloneMountState",

@@ -92,6 +92,7 @@ from orchestrator.services.workspace_suspension import (
     WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY,
 )
 from shared.operator_pause_hold import operator_pause_hold_present
+from shared.phase_boundary_approval import phase_approval_context
 from shared.runtime.core.loader import canonical_config_name
 from shared.vm_replacement import vm_replacement_open
 from shared.workspace_contract import resolve_workspace_runtime
@@ -844,12 +845,24 @@ async def _preflight_job(
                     "WHERE id = $1::uuid "
                     "AND execution_lane = 'stateless' "
                     "AND status::text = $2::text "
-                    "RETURNING id",
+                    "RETURNING context->'last_freeze_data' AS last_stop, "
+                    "context ? 'queued_feedback' AS has_feedback",
                     job_id,
                     str(job.get("status") or ""),
                 )
                 if moved is not None:
                     moved_to_pinned = True
+                    # A paused job whose last stop is a phase boundary was
+                    # approved by a person. The stateless mark for that says
+                    # nothing to a pinned agent; it needs the stop by name.
+                    approval = phase_approval_context(moved["last_stop"])
+                    if approval and not moved["has_feedback"]:
+                        await conn.execute(
+                            "UPDATE jobs SET context = context || $2::jsonb "
+                            "WHERE id = $1::uuid",
+                            job_id,
+                            json.dumps(approval),
+                        )
                     await conn.execute(
                         "UPDATE run_queue SET state = 'done', "
                         "lease_token = lease_token + 1, "
@@ -1392,9 +1405,8 @@ async def _preflight_job(
                 msg = f"Workspace container failed: {error}"
             else:
                 msg = (
-                    "Workspace container could not be created. Check "
-                    "orchestrator logs for details (image pull failures, "
-                    "insufficient resources, RBAC issues)."
+                    "Workspace container could not be created. "
+                    "Check the orchestrator logs for the reason."
                 )
             logger.error(
                 "Dispatcher: workspace ensure failed for job %s: %s. Failing job.",
@@ -1652,7 +1664,8 @@ async def _match_jobs(
         claimed_job_ids.add(job_id)
         if resume_lane_applies(
             job,
-            has_checkpoint=await dependencies.store.job_has_checkpoint(job_id),
+            has_checkpoint=job["status"] == "paused"
+            and await dependencies.store.job_has_checkpoint(job_id),
         ):
             success = await dependencies.job_delivery_operations().resume(job, agent)
         else:

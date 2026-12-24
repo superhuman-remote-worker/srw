@@ -6,6 +6,7 @@ The assembled application receives this router's app-owned database dependency;
 its real middleware still determines generic error responses.
 """
 
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -14,7 +15,9 @@ import pytest
 from fastapi import HTTPException
 from fastapi.openapi.utils import get_openapi
 
+from orchestrator.database.postgres import PostgresDB
 from orchestrator.security import auth
+from shared.orch_surface.client import AsyncCockpitClient
 
 
 _TABLE_PATHS = (
@@ -182,7 +185,7 @@ async def test_admin_and_shadow_admin_read_and_serialize_tables(
             "page": 1,
             "pageSize": 50,
         }
-        tables_api.db.get_table_data.assert_awaited_once_with("users", 1, 50)
+        tables_api.db.get_table_data.assert_awaited_once_with("users", 1, 50, None)
     tables_api.identity.assert_awaited_once()
     assert tables_api.identity.await_args.args[1] is tables_api.db
     tables_api.db.record_security_event.assert_not_awaited()
@@ -202,22 +205,92 @@ async def test_authorized_unknown_table_returns_404_without_reads(tables_api, su
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("params", "page", "page_size"),
+    ("params", "page", "page_size", "offset"),
     [
-        ({}, 1, 50),
-        ({"page": -1, "pageSize": 500}, -1, 500),
-        ({"page": 0, "pageSize": 1}, 0, 1),
-        ({"page": 2, "pageSize": 17, "page_size": 999}, 2, 17),
-        ({"page_size": 17}, 1, 50),
+        ({}, 1, 50, None),
+        ({"page": -1, "pageSize": 500}, -1, 500, None),
+        ({"page": 0, "pageSize": 1}, 0, 1, None),
+        ({"page": 2, "pageSize": 17, "page_size": 999}, 2, 17, None),
+        ({"page_size": 17}, 1, 50, None),
+        ({"page": 1, "pageSize": 10, "offset": 5}, 1, 10, 5),
+        ({"offset": 0}, 1, 50, 0),
     ],
 )
 async def test_pagination_defaults_bounds_and_camel_case_alias(
-    tables_api, params, page, page_size
+    tables_api, params, page, page_size, offset
 ):
     response = await _get(tables_api, "/api/tables/users", params=params)
 
     assert response.status_code == 200
-    tables_api.db.get_table_data.assert_awaited_once_with("users", page, page_size)
+    tables_api.db.get_table_data.assert_awaited_once_with(
+        "users", page, page_size, offset
+    )
+
+
+class _RecordingConnection:
+    """One table of 30 rows; answers a page and remembers how it was asked."""
+
+    def __init__(self):
+        self.paging = None
+
+    async def fetchrow(self, _query, *_args):
+        return {"total": 30}
+
+    async def fetch(self, query, *args):
+        if "information_schema" in query:
+            return []
+        self.paging = args
+        return []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("page", "offset", "expected"),
+    [(1, 5, 5), (3, 0, 0), (-1, 25, 25), (2, None, 10), (-1, None, 20)],
+)
+async def test_an_offset_wins_over_the_page(page, offset, expected):
+    connection = _RecordingConnection()
+
+    @asynccontextmanager
+    async def acquire():
+        yield connection
+
+    store = PostgresDB(connection_string="postgresql://unused")
+    store.acquire = acquire
+
+    data = await store.get_table_data("users", page, 10, offset)
+
+    assert connection.paging == (10, expected)
+    assert data["offset"] == expected
+
+
+@pytest.mark.asyncio
+async def test_query_table_starts_at_the_row_the_offset_names(monkeypatch):
+    """The tool used to turn the offset into a page, so offset=5 with limit=10
+    answered the first ten rows."""
+    from mcp_server import server
+
+    asked = {}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        asked.update(request.url.params)
+        rows = [{"id": number} for number in range(6, 16)]
+        return httpx.Response(
+            200, json={"rows": rows, "total": 30, "page": 1, "offset": 5}
+        )
+
+    client = AsyncCockpitClient(
+        "http://tables.test", transport=httpx.MockTransport(handler)
+    )
+    monkeypatch.setattr(server, "_get_client", lambda: client)
+    try:
+        output = await server.query_table("users", limit=10, offset=5)
+    finally:
+        await client.close()
+
+    assert asked["offset"] == "5"
+    assert asked["pageSize"] == "10"
+    assert "Table: users (rows 6-15 of 30)\n" in output
 
 
 @pytest.mark.asyncio
@@ -230,6 +303,7 @@ async def test_pagination_defaults_bounds_and_camel_case_alias(
         ({"pageSize": 0}, "pageSize", "greater_than_equal"),
         ({"pageSize": 501}, "pageSize", "less_than_equal"),
         ({"pageSize": "bad"}, "pageSize", "int_parsing"),
+        ({"offset": -1}, "offset", "greater_than_equal"),
     ],
 )
 async def test_query_validation_precedes_handler_admission(
@@ -380,6 +454,15 @@ def test_table_openapi_preserves_operations_parameters_and_response_shapes(table
                 "maximum": 500,
                 "default": 50,
                 "title": "Pagesize",
+            },
+        },
+        {
+            "name": "offset",
+            "in": "query",
+            "required": False,
+            "schema": {
+                "anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}],
+                "title": "Offset",
             },
         },
     ]

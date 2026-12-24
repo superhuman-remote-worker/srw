@@ -143,7 +143,7 @@ class JobAdmissionConfig:
 
 _CUSTOM_HARNESS_GRANT_REQUIRED = (
     "Running approved harness images requires the 'custom_harness_images' "
-    "capability grant. Ask an administrator to grant it (Admin → Grants)."
+    "capability grant. Ask an administrator to grant it (Settings → Grants)."
 )
 
 

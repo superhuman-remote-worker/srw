@@ -189,7 +189,7 @@ jobs:
       - name: Install Helm
         uses: azure/setup-helm@v4
         with:
-          version: v3.17.0
+          version: v4.3.3
 
       - name: Build Helm dependencies
         run: |
@@ -246,7 +246,7 @@ jobs:
       - name: Install Helm
         uses: azure/setup-helm@v4
         with:
-          version: v3.17.0
+          version: v4.3.3
 
       - name: Build Helm dependencies
         run: |
@@ -259,6 +259,31 @@ jobs:
             exit 1
           fi
           echo "OK: invalid-values.yaml was correctly rejected by values.schema.json"
+
+  # ---------------------------------------------------------------------------
+  # The chart with Helm 3. Every other job uses Helm 4; operators may still
+  # install with Helm 3.12 or newer. Hard gate.
+  # ---------------------------------------------------------------------------
+  chart-helm-3:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Install Helm 3
+        uses: azure/setup-helm@v4
+        with:
+          version: v3.22.2
+
+      - name: Build Helm dependencies
+        run: bash scripts/helm-dependency-build.sh helm/
+
+      - name: Render every scenario
+        run: bash scripts/check-chart-renders.sh helm/
 
   # ---------------------------------------------------------------------------
   # CodeQL — static analysis for security vulnerabilities
@@ -701,7 +726,7 @@ jobs:
       - name: Install Helm
         uses: azure/setup-helm@v4
         with:
-          version: v3.17.0
+          version: v4.3.3
       - name: Build Helm dependencies
         run: |
           bash scripts/helm-dependency-build.sh helm/
@@ -1377,7 +1402,13 @@ jobs:
           ref: ${{ github.sha }}
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.22'
+          go-version: '1.26.12'
+      - name: Vet, test and audit sudo-gated
+        working-directory: vm/sudo-daemon
+        run: |
+          go vet ./...
+          go test -count=1 -race ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
       - name: Build sudo-gated (Go daemon)
         working-directory: vm/sudo-daemon
         run: |
@@ -1882,7 +1913,8 @@ jobs:
         working-directory: drivers/shim
         run: |
           go vet ./...
-          go test -count=1 ./...
+          go test -count=1 -race ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
       - uses: docker/setup-buildx-action@v3
         with:
           buildkitd-config-inline: |
@@ -2054,6 +2086,7 @@ jobs:
         run: |
           go vet ./...
           go test -count=1 -race ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
       # The stdio bridge the same image carries (D5b): its modules are
       # checked against go.sum, then it is vetted and tested.
       - name: Vet and test the stdio bridge
@@ -2062,6 +2095,7 @@ jobs:
           go mod verify
           go vet ./...
           go test -count=1 -race ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
       # Its isolation tests need root (each binding's process runs as a
       # user of its own); as anyone else they are skipped.
       - name: Test the stdio bridge's isolation as root
@@ -2077,6 +2111,14 @@ jobs:
         run: |
           go vet ./...
           go test -count=1 -race ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
+      # The echo driver a k3d gate hosts: also development only.
+      - name: Vet and test the echo driver
+        working-directory: drivers/echo
+        run: |
+          go vet ./...
+          go test -count=1 -race ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
       - uses: docker/setup-buildx-action@v3
         with:
           buildkitd-config-inline: |
@@ -2150,6 +2192,7 @@ jobs:
         run: |
           go vet ./...
           go test -count=1 -race ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
       - uses: docker/setup-buildx-action@v3
         with:
           buildkitd-config-inline: |
@@ -2224,6 +2267,7 @@ jobs:
         run: |
           go vet ./...
           go test -count=1 -race ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
       - uses: docker/setup-buildx-action@v3
         with:
           buildkitd-config-inline: |
@@ -2461,11 +2505,13 @@ jobs:
         run: |
           go vet ./...
           go test -count=1 -race ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
       - name: Vet and test the cloud mount supervisor
         working-directory: drivers/cloud-mount
         run: |
           go vet ./...
           go test -count=1 -race ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
       - uses: docker/setup-buildx-action@v3
         with:
           buildkitd-config-inline: |
@@ -2703,7 +2749,7 @@ jobs:
   # ---------------------------------------------------------------------------
   release-chart:
     name: Package and publish Helm chart
-    needs: [architecture, resolve-version, build-agent, build-orchestrator, build-cockpit, build-mcp, build-workspace, build-vm-controller, build-vm-preparer, build-driver-shim, build-driver-mcp-front, build-driver-git-swap, build-driver-gpt-live-sip, build-voice-gateway, build-asterisk, build-fuse-opener, build-cli, build-agent-vm-base, chart-test, chart-schema-negative]
+    needs: [architecture, resolve-version, build-agent, build-orchestrator, build-cockpit, build-mcp, build-workspace, build-vm-controller, build-vm-preparer, build-driver-shim, build-driver-mcp-front, build-driver-git-swap, build-driver-gpt-live-sip, build-voice-gateway, build-asterisk, build-fuse-opener, build-cli, build-agent-vm-base, chart-test, chart-schema-negative, chart-helm-3]
     if: >-
       always() && !cancelled() &&
       github.ref == 'refs/heads/main' &&
@@ -2726,7 +2772,8 @@ jobs:
       needs.build-fuse-opener.result == 'success' &&
       needs.build-cli.result == 'success' &&
       needs.chart-test.result == 'success' &&
-      needs.chart-schema-negative.result == 'success'
+      needs.chart-schema-negative.result == 'success' &&
+      needs.chart-helm-3.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -2740,7 +2787,7 @@ jobs:
       - name: Install Helm
         uses: azure/setup-helm@v4
         with:
-          version: v3.17.0
+          version: v4.3.3
       - name: Install yq
         run: |
           sudo wget -qO /usr/local/bin/yq https://github.com/mikefarah/yq/releases/download/v4.44.3/yq_linux_amd64

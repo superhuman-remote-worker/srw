@@ -11,6 +11,7 @@ import copy
 import pytest
 
 from orchestrator.security import access
+from orchestrator.security.config_redaction import strip_url_userinfo
 from orchestrator.services.thread_projection import redact_thread_metadata
 from orchestrator.application import jobs as jobs_composition
 
@@ -156,6 +157,54 @@ class TestRedactConfigOverride:
         ]
 
 
+class TestStripUrlUserinfo:
+    """Older rows hold their Gitea remote as ``http://user:password@host/...``."""
+
+    @pytest.mark.parametrize(
+        "url, public",
+        [
+            (
+                "http://srw:pw@srw-gitea:3000/srw/t.git",
+                "http://srw-gitea:3000/srw/t.git",
+            ),
+            ("https://ghp_token@git.example/o/r.git", "https://git.example/o/r.git"),
+            ("https://u:p@w@h/p?ref=main#top", "https://h/p?ref=main#top"),
+            ("https://u:pw@[::1]:8443/v1", "https://[::1]:8443/v1"),
+            (
+                "postgresql://u:pw@db:5432/app?sslmode=on",
+                "postgresql://db:5432/app?sslmode=on",
+            ),
+            ("ssh://u:pw@host:22/r.git", "ssh://host:22/r.git"),
+        ],
+    )
+    def test_userinfo_goes_and_the_rest_stays(self, url, public):
+        assert strip_url_userinfo(url) == public
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "http://srw-gitea:3000/srw/t.git",
+            "ssh://srw-repo-0123/srw/t.git",
+            "ssh://git@git.example/o/r.git",
+            "git@git.example:o/r.git",
+            "https://social.example/@name?mail=a@b.c",
+            "mail someone@example.test about http://x/y",
+            "",
+        ],
+    )
+    def test_a_string_without_url_credentials_is_unchanged(self, text):
+        assert strip_url_userinfo(text) == text
+
+    def test_walks_dicts_and_lists_without_changing_the_input(self):
+        value = {"a": [{"url": "http://u:pw@h/x"}, 1, None], "b": True}
+        before = copy.deepcopy(value)
+        assert strip_url_userinfo(value) == {
+            "a": [{"url": "http://h/x"}, 1, None],
+            "b": True,
+        }
+        assert value == before
+
+
 class TestRedactThreadMetadataShape:
     """``thread_projection.redact_thread_metadata`` must return metadata as a
     parsed OBJECT — asyncpg hands JSONB back as a JSON string, and the old
@@ -190,6 +239,29 @@ class TestRedactThreadMetadataShape:
                 )
                 is None
             )
+
+    @pytest.mark.parametrize("as_text", [False, True])
+    def test_a_legacy_git_remote_comes_back_without_its_password(self, as_text):
+        import json
+
+        md = {
+            "workspace_container": {
+                "status": "ready",
+                "repo_name": "thread-1",
+                "git_remote_url": "http://srw:synthetic-pw@srw-gitea:3000/srw/t.git",
+            },
+            "repositories": [{"repo_url": "http://srw:synthetic-pw@srw-gitea:3000/r"}],
+        }
+        row = {"id": "t", "metadata": json.dumps(md) if as_text else md}
+        before = copy.deepcopy(row)
+        out = redact_thread_metadata(row)
+        assert out["metadata"]["workspace_container"] == {
+            "status": "ready",
+            "repo_name": "thread-1",
+            "git_remote_url": "http://srw-gitea:3000/srw/t.git",
+        }
+        assert "synthetic-pw" not in repr(out)
+        assert row == before
 
     def test_dict_metadata_stays_object_and_redacts(self):
         md = {

@@ -35,6 +35,10 @@ from orchestrator.security.access import (
     mcp_scope_project_id,
 )
 from orchestrator.security.auth import require_approved_user
+from orchestrator.security.config_redaction import (
+    redact_public_config_override,
+    restore_hidden_config_values,
+)
 from orchestrator.services import manifest_officers, officer_loop
 from orchestrator.services.automation_templates import (
     NETWORK_TIER_KEY,
@@ -54,6 +58,7 @@ from orchestrator.services.cron_dispatcher import (
 from orchestrator.services.config_overrides import (
     refuse_caller_network_key,
     refuse_caller_transport_keys,
+    refuse_hidden_values,
     refuse_execution_owned_workspace_keys,
 )
 from orchestrator.services.default_experts import ExpertSelectionError
@@ -309,6 +314,82 @@ def _live_taken(holder: dict[str, Any]) -> HTTPException:
     )
 
 
+def _live_jobs_project(
+    owner: dict[str, Any] | None, project_id: str | None
+) -> str | None:
+    """The project a live automation's jobs run in: its own, else its owner's
+    default one, where admission puts a job request that names none."""
+    project = project_id or (owner or {}).get("default_project_id")
+    return str(project) if project else None
+
+
+async def _require_available_line(
+    db: Any, connector_id: str, *, owner: dict[str, Any] | None, project_id: str | None
+) -> None:
+    """Refuse a line the automation's jobs could not attach. Every incoming
+    session is admitted as such a job, as the automation's owner, so each one
+    would be refused with nobody there to read why."""
+    from orchestrator.services.datasource_policy import (
+        GENERIC_UNAVAILABLE_DETAIL,
+        DatasourceUnavailableError,
+        classify_datasource_selection,
+    )
+
+    unavailable = HTTPException(403, GENERIC_UNAVAILABLE_DETAIL)
+    if owner is None:
+        raise unavailable
+    owner_id = str(owner["id"])
+    try:
+        verdicts, _ = await classify_datasource_selection(
+            db,
+            owner,
+            owner_id,
+            [connector_id],
+            [project_id] if project_id else [],
+            None,
+            allow_admin_explicit_override=True,
+        )
+    except DatasourceUnavailableError as exc:
+        raise unavailable from exc
+    if not verdicts[0].denied:
+        return
+    connector = await db.get_datasource(connector_id) or {}
+    # Only the owner's own connector is named: a refusal says nothing about
+    # another user's.
+    if (
+        verdicts[0].reason != "out_of_scope"
+        or str(connector.get("created_by") or "") != owner_id
+    ):
+        raise unavailable
+    if project_id is None:
+        raise HTTPException(
+            422,
+            f"The connector {connector.get('name')!r} is available in selected "
+            "projects only, and this automation has no project.",
+        )
+    project = await db.get_project(project_id) or {}
+    raise HTTPException(
+        422,
+        f"The connector {connector.get('name')!r} is not available in the project "
+        f"{project.get('name')!r}, where this automation's jobs run. Add the "
+        "project to the connector's selected projects, or choose another line.",
+    )
+
+
+async def _require_stored_line(db: Any, row: dict[str, Any]) -> None:
+    """Enabling a live automation as it is stored: a save while it was
+    disabled did not check its line, and the connector or its projects may
+    have changed since."""
+    owner = await db.get_user(str(row["owner_id"]))
+    project_id = str(row["project_id"]) if row.get("project_id") else None
+    await _require_available_line(
+        db,
+        str(row.get("trigger_connector_id") or ""),
+        owner=owner,
+        project_id=_live_jobs_project(owner, project_id),
+    )
+
+
 async def _live_trigger_connector(
     db: Any,
     *,
@@ -316,9 +397,12 @@ async def _live_trigger_connector(
     project_id: str | None,
     primary_connector: str | None,
     shape: dict[str, Any],
+    enabled: bool,
 ) -> str:
     """The connector id a live automation listens on: its primary alias,
-    resolved in the owner's scope, a live connector (a phone line)."""
+    resolved in the owner's scope, a live connector (a phone line). For an
+    ``enabled`` automation it must be one its jobs may attach; a disabled one
+    answers no session, and enabling it checks (:func:`_require_stored_line`)."""
     from orchestrator.schemas.execution_selection import ExecutionSelection
     from orchestrator.services.connector_refs import resolve_execution_connectors
     from shared.connectors.builtin import spec_for_type
@@ -337,9 +421,13 @@ async def _live_trigger_connector(
     selection = ExecutionSelection(
         connectors={primary_connector: connectors[primary_connector]}
     )
+    owner = await db.get_user(owner_id)
+    project_id = _live_jobs_project(owner, project_id)
     ids = await resolve_execution_connectors(
         db, selection, owner_id=owner_id, project_id=project_id
     )
+    if ids and enabled:
+        await _require_available_line(db, ids[0], owner=owner, project_id=project_id)
     connector = await db.get_datasource(ids[0]) if ids else None
     spec = spec_for_type((connector or {}).get("type"))
     if connector is None or spec is None or not spec.live:
@@ -367,6 +455,17 @@ async def _write_live(db: Any, write: Any, connector_id: str) -> dict[str, Any]:
             raise
         holder = await db.live_automation_for_connector(connector_id) or {}
         raise _live_taken(holder) from exc
+
+
+def public_automation(row: dict[str, Any]) -> dict[str, Any]:
+    """An automation as it may leave the orchestrator: its override goes by
+    the job API's policy, since every project member reads it."""
+    if not row or row.get("config_override") is None:
+        return row
+    return {
+        **row,
+        "config_override": redact_public_config_override(row["config_override"]),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -417,6 +516,7 @@ async def create_automation(
     # a standing order that re-plants a caller base_url on every fire would
     # otherwise pair it with the deployment's stored key at each dispatch.
     refuse_caller_transport_keys(body.config_override)
+    refuse_hidden_values(body.config_override)
     refuse_execution_owned_workspace_keys(body.config_override)
     refuse_caller_network_key(body.config_override)
     _check_phases(body.config_override, live=live)
@@ -458,6 +558,7 @@ async def create_automation(
             project_id=body.project_id,
             primary_connector=body.primary_connector,
             shape=shape,
+            enabled=body.enabled,
         )
         if body.enabled:
             await _refuse_second_live(dependencies.store, trigger_connector_id)
@@ -512,10 +613,10 @@ async def create_automation(
         next_run_at=next_run,
     )
     if live:
-        return await _write_live(
-            dependencies.store, lambda: create, trigger_connector_id
+        return public_automation(
+            await _write_live(dependencies.store, lambda: create, trigger_connector_id)
         )
-    return await create
+    return public_automation(await create)
 
 
 @router.get("")
@@ -545,9 +646,10 @@ async def list_automations(
         await require_project_member(
             request, dependencies.store, project_id, min_role="viewer"
         )
-        return await dependencies.store.list_automations(project_id=project_id)
-
-    return await dependencies.store.list_automations(owner_id=str(caller["id"]))
+        rows = await dependencies.store.list_automations(project_id=project_id)
+    else:
+        rows = await dependencies.store.list_automations(owner_id=str(caller["id"]))
+    return [public_automation(row) for row in rows]
 
 
 @router.get("/{automation_id}")
@@ -559,8 +661,10 @@ async def get_automation(
 ) -> dict[str, Any]:
     """Fetch a single automation. 404 if not visible to the caller."""
     caller = await require_approved_user(request, dependencies.store)
-    return await _resolve_automation_or_404(
-        dependencies.store, automation_id, caller, request
+    return public_automation(
+        await _resolve_automation_or_404(
+            dependencies.store, automation_id, caller, request
+        )
     )
 
 
@@ -583,7 +687,7 @@ async def update_automation(
 
     fields = body.model_dump(exclude_unset=True)
     if not fields:
-        return row
+        return public_automation(row)
     live = row.get("trigger_type") == "live"
     if live and {"cron_expr", "timezone", "catchup_window_seconds"} & set(fields):
         raise HTTPException(
@@ -651,8 +755,16 @@ async def update_automation(
                 project_id=str(row["project_id"]) if row.get("project_id") else None,
                 primary_connector=primary,
                 shape=shape,
+                enabled=bool(fields.get("enabled", row["enabled"])),
             )
             fields["trigger_connector_id"] = trigger_connector_id
+    if (
+        live
+        and fields.get("enabled")
+        and not row["enabled"]
+        and "trigger_connector_id" not in fields
+    ):
+        await _require_stored_line(dependencies.store, row)
     if not live and ({"job_shape", "config_override"} & set(fields)):
         await _check_job_shape(
             dependencies.store,
@@ -670,6 +782,12 @@ async def update_automation(
     # every fire, bypassing the POST /api/jobs validator entirely.
     if "config_override" in fields:
         refuse_caller_transport_keys(fields["config_override"])
+        # A client reads the automation, changes one setting and sends the
+        # whole override back, with the marks its read showed.
+        fields["config_override"] = restore_hidden_config_values(
+            fields["config_override"], row.get("config_override")
+        )
+        refuse_hidden_values(fields["config_override"])
         refuse_execution_owned_workspace_keys(fields["config_override"])
         refuse_caller_network_key(fields["config_override"])
         _check_phases(fields["config_override"], live=live)
@@ -722,7 +840,7 @@ async def update_automation(
             await _refuse_second_live(
                 dependencies.store, trigger_connector_id, exclude_id=automation_id
             )
-        return (
+        return public_automation(
             await _write_live(
                 dependencies.store,
                 lambda: dependencies.store.update_automation(automation_id, **fields),
@@ -745,7 +863,7 @@ async def update_automation(
     updated = await manifest_officers.edit_automation(
         dependencies.store, row, automation_id, **fields
     )
-    return updated or row
+    return public_automation(updated or row)
 
 
 @router.delete(
@@ -1061,12 +1179,14 @@ async def pause_automation(
         dependencies.store, automation_id, caller, request, min_project_role="editor"
     )
     await _officer_row_bar(request, dependencies.store, row, caller)
-    return await manifest_officers.edit_automation(
-        dependencies.store,
-        row,
-        automation_id,
-        enabled=False,
-        next_run_at=None,
+    return public_automation(
+        await manifest_officers.edit_automation(
+            dependencies.store,
+            row,
+            automation_id,
+            enabled=False,
+            next_run_at=None,
+        )
     )
 
 
@@ -1085,13 +1205,18 @@ async def resume_automation(
     await _officer_row_bar(request, dependencies.store, row, caller)
     if row.get("trigger_type") == "live":
         connector_id = str(row.get("trigger_connector_id") or "")
+        await _require_stored_line(dependencies.store, row)
         await _refuse_second_live(
             dependencies.store, connector_id, exclude_id=automation_id
         )
-        return await _write_live(
-            dependencies.store,
-            lambda: dependencies.store.update_automation(automation_id, enabled=True),
-            connector_id,
+        return public_automation(
+            await _write_live(
+                dependencies.store,
+                lambda: dependencies.store.update_automation(
+                    automation_id, enabled=True
+                ),
+                connector_id,
+            )
         )
     # Only a scheduled automation has a next run to plan.
     next_run = (
@@ -1099,12 +1224,14 @@ async def resume_automation(
         if row.get("trigger_type") == "cron"
         else None
     )
-    return await manifest_officers.edit_automation(
-        dependencies.store,
-        row,
-        automation_id,
-        enabled=True,
-        next_run_at=next_run,
+    return public_automation(
+        await manifest_officers.edit_automation(
+            dependencies.store,
+            row,
+            automation_id,
+            enabled=True,
+            next_run_at=next_run,
+        )
     )
 
 

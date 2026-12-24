@@ -183,17 +183,34 @@ def _count(record: dict, key: str) -> Optional[int]:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
-def _checkout_lines(entry: dict, baseline: Any) -> List[str]:
-    from shared.job_cloud_connectors import (
-        EDITS_APPLIED,
-        EDITS_DISCARDED,
-        checkout_path,
-    )
+def _copy_path(entry: dict, record: dict) -> str:
+    from shared.job_cloud_connectors import checkout_path
 
-    record = _seed_record(baseline)
     # The seed's slug is the copy's truth: the path the files actually went to.
     slug = record.get("project_slug")
-    path = checkout_path(str(slug)) if slug else str(entry["path"])
+    return checkout_path(str(slug)) if slug else str(entry["path"])
+
+
+def cloud_copy_directory(cloud_connectors: Any, baseline: Any = None) -> Optional[str]:
+    """The directory of the job's project folder copy, or None without one.
+
+    None as well for a copy that failed: the brief says that it may not exist.
+    """
+    from shared.job_cloud_connectors import CHECKOUT_KIND, connector_entry
+
+    entry = connector_entry(cloud_connectors, CHECKOUT_KIND)
+    record = _seed_record(baseline)
+    if entry is None or record.get("state") == "failed":
+        return None
+    return _copy_path(entry, record)
+
+
+def _checkout_lines(entry: dict, baseline: Any) -> List[str]:
+    from shared.job_cloud_connectors import EDITS_APPLIED, EDITS_DISCARDED
+
+    record = _seed_record(baseline)
+    path = _copy_path(entry, record)
+    edits = entry.get("edits")
     folder = str(entry.get("folder") or "the project's cloud folder")
     lines = [
         "\n\n## Project Cloud Folder",
@@ -210,24 +227,33 @@ def _checkout_lines(entry: dict, baseline: Any) -> List[str]:
             "from it, or the directory may not exist."
         )
     elif seeded is not None:
-        copied = (
-            "It holds no files: the cloud folder was empty."
-            if seeded == 0
+        if (
+            seeded == 0
             and not _count(record, "skipped_binary")
             and not _count(record, "failed")
-            else f"{seeded} file(s) were copied."
-        )
-        lines.append(copied)
+        ):
+            lines.append("The directory is empty: the cloud folder was empty.")
+            if edits != EDITS_DISCARDED:
+                lines.append("Files meant for the cloud folder belong in it.")
+        else:
+            lines.append(f"{seeded} file(s) were copied.")
         skipped = _count(record, "skipped_binary")
         if skipped:
             lines.append(
                 f"{skipped} binary file(s) of the cloud folder were not copied "
                 "and are not in it."
             )
-        failed = _count(record, "failed")
-        if failed:
-            lines.append(f"{failed} file(s) could not be copied and are missing.")
-    edits = entry.get("edits")
+    failed = _count(record, "failed")
+    if failed:
+        named = record.get("missing_files")
+        named = named if isinstance(named, list) else []
+        lines.append(
+            f"{failed} file(s) could not be copied and are missing"
+            + (":" if named else ".")
+        )
+        lines += [f"- `{path}{name}`" for name in named]
+        if named and failed > len(named):
+            lines.append(f"- and {failed - len(named)} more")
     lines.append("")
     if edits == EDITS_DISCARDED:
         lines += [

@@ -15,6 +15,7 @@ from kubernetes import client
 from kubernetes.client.exceptions import ApiException
 from fastapi import HTTPException
 
+from orchestrator.schemas.job_controls import JobResumeRequest
 from orchestrator.services.completion import handle_pod_workspace_recovery
 from orchestrator.services.completion_finalizer import (
     CompletionFinalizer,
@@ -818,7 +819,10 @@ async def test_public_resume_of_an_asleep_workspace_says_it_is_restored(
     )
 
     result = await operations.resume_job_internal(
-        owner.id, user={"id": str(uuid4())}, job=released
+        owner.id,
+        user={"id": str(uuid4())},
+        job=released,
+        request=JobResumeRequest(feedback="Use a shorter text."),
     )
 
     assert result["status"] == "queued"
@@ -873,7 +877,10 @@ async def test_resume_keeps_a_workspace_whose_release_is_settling(
     )
 
     result = await operations.resume_job_internal(
-        owner.id, user={"id": str(uuid4())}, job=settling
+        owner.id,
+        user={"id": str(uuid4())},
+        job=settling,
+        request=JobResumeRequest(feedback="Use a shorter text."),
     )
 
     assert result["status"] == "queued"

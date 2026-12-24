@@ -65,6 +65,7 @@ from agent.api.session_workspace import (
     protected_workspace_identity,
     protected_workspace_marker,
     protected_mount_payload,
+    read_workspace_when_reachable,
     remote_cloud_mounts,
 )
 from shared.runtime.core.loader import (
@@ -207,7 +208,13 @@ def apply_datasource_enrichment_to_resolved(
     if ds_tool_categories:
         agent_tools = agent_dict.get("tools")
         agent_tools = dict(agent_tools) if isinstance(agent_tools, dict) else {}
-        agent_tools.update(ds_tool_categories)
+        from shared.datasource_policy import narrow_mail_tools
+
+        agent_tools.update(
+            narrow_mail_tools(
+                ds_tool_categories, {"email": agent_dict.get("_expert_email_tools")}
+            )
+        )
         agent_dict["tools"] = agent_tools
 
 
@@ -279,22 +286,33 @@ def apply_session_whisper_env(env_keys: Optional[Dict[str, Any]]) -> None:
     rule as the embedding profile: a pod serves one tenant after another, so
     every ``WHISPER_*`` name is popped before this attach's block is applied.
     """
+    _replace_session_env("WHISPER", env_keys)
+
+
+def apply_session_vision_env(env_keys: Optional[Dict[str, Any]]) -> None:
+    """The same for ``VISION_*``: the model that describes images and pages to a
+    text-only chat model (``agent.services.vision_helper``)."""
+    _replace_session_env("VISION", env_keys)
+
+
+def _replace_session_env(prefix: str, env_keys: Optional[Dict[str, Any]]) -> None:
     from shared.runtime.core.transport_resolution import (
         DISPATCH_ENV_KEY_NAMES,
         exportable_env_keys,
     )
 
     for name in DISPATCH_ENV_KEY_NAMES:
-        if name.startswith("WHISPER_"):
+        if name.startswith(f"{prefix}_"):
             os.environ.pop(name, None)
     exportable, _dropped = exportable_env_keys(env_keys)
-    applied = sorted(name for name in exportable if name.startswith("WHISPER_"))
+    applied = sorted(name for name in exportable if name.startswith(f"{prefix}_"))
     for name in applied:
         os.environ[name] = exportable[name]
     if applied:
         logger.info(
-            "Speech-to-text override applied: model=%s",
-            os.environ.get("WHISPER_MODEL"),
+            "%s override applied: model=%s",
+            prefix,
+            os.environ.get(f"{prefix}_MODEL"),
         )
 
 
@@ -605,10 +623,23 @@ class SessionAttachCoordinator:
         )
         return ending
 
-    async def _read_workspace(self, thread_id: str) -> Any:
-        """One workspace read of this attach, fenced by the ending refusal."""
+    async def _read_workspace(
+        self, thread_id: str, *, unreachable_timeout: float | None = None
+    ) -> Any:
+        """One workspace read of this attach, fenced by the ending refusal.
+
+        With ``unreachable_timeout`` it waits that long for an orchestrator
+        that does not answer instead of reading nothing.
+        """
 
         try:
+            if unreachable_timeout is not None:
+                return await read_workspace_when_reachable(
+                    self._client,
+                    thread_id,
+                    deadline=time.monotonic() + unreachable_timeout,
+                    **self._ending_fence(),
+                )
             return await self._client.get_thread_workspace(
                 thread_id, **self._ending_fence()
             )
@@ -763,6 +794,7 @@ class SessionAttachCoordinator:
                 self._client,
                 thread_id,
                 session_runtime_generation=self._identity.session_generation,
+                raise_on_unreachable=True,
                 **kwargs,
                 **self._ending_fence(),
             )
@@ -1222,7 +1254,11 @@ class SessionAttachCoordinator:
         subagent_workspace_responses: List[Any] = []
         if _rc is None and _co is None and self._client and self._identity.thread_id:
             try:
-                _peek = await self._read_workspace(self._identity.thread_id)
+                # This answer names the tier: without it a VM or a lite session
+                # would go on as a sandbox one that has no workspace.
+                _peek = await self._read_workspace(
+                    self._identity.thread_id, unreachable_timeout=120
+                )
                 if isinstance(_peek, dict):
                     peek_delivery = protected_workspace_delivery(_peek)
                     # A valid engaging response is intentionally coordinate- and
@@ -1505,6 +1541,9 @@ class SessionAttachCoordinator:
             ds_tool_categories = datasource_tool_categories(datasources)
             config_override = dict(config_override or {})
             tools_override = dict(config_override.get("tools", {}))
+            from shared.datasource_policy import narrow_mail_tools
+
+            ds_tool_categories = narrow_mail_tools(ds_tool_categories, tools_override)
             tools_override.update(ds_tool_categories)
             if tools_override:
                 config_override["tools"] = tools_override
@@ -1715,6 +1754,7 @@ class SessionAttachCoordinator:
         )
         apply_session_embedding_env(_env_keys_src)
         apply_session_whisper_env(_env_keys_src)
+        apply_session_vision_env(_env_keys_src)
 
         knowledge_bindings = connector_registry().knowledge_bindings(
             connector_deliveries,

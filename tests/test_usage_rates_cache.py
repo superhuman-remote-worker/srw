@@ -74,6 +74,18 @@ async def test_a_rate_inserted_after_the_load_resolves_on_the_next_miss_after_30
 
 
 @pytest.mark.asyncio
+async def test_a_cache_write_uses_the_prompt_rate_until_it_has_its_own():
+    write = "cache-write-prompt-token"
+    pool, clock = _Pool([_rate("claude", "0.000004")]), _Clock()
+    rates = _rates(pool, clock)
+    assert await rates.resolve("llm", "claude", write, TS) == Decimal("0.000004")
+
+    pool.rows.append(_rate("claude", "0.000005", unit=write))  # the sync, elsewhere
+    clock.now += 35
+    assert await rates.resolve("llm", "claude", write, TS) == Decimal("0.000005")
+
+
+@pytest.mark.asyncio
 async def test_a_hit_does_not_reload():
     pool, clock = _Pool([_rate("openrouter/x/y", "0.000001")]), _Clock()
     rates = _rates(pool, clock)

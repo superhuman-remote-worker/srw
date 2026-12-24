@@ -55,6 +55,10 @@ def _row(
     um_input=None,
     um_output=None,
     um_reasoning=None,
+    m_cache_write=None,
+    um_cache_write=None,
+    um_cache_write_5m=None,
+    um_cache_write_1h=None,
     md_input=None,
     md_output=None,
     md_cached=None,
@@ -77,6 +81,10 @@ def _row(
         "um_input": um_input,
         "um_output": um_output,
         "um_reasoning": um_reasoning,
+        "m_cache_write": m_cache_write,
+        "um_cache_write": um_cache_write,
+        "um_cache_write_5m": um_cache_write_5m,
+        "um_cache_write_1h": um_cache_write_1h,
         "md_input": md_input,
         "md_output": md_output,
         "md_cached": md_cached,
@@ -251,6 +259,47 @@ class TestMaterialize:
         assert [(e.unit, e.quantity) for e in ledger.events] == [
             ("cached-prompt-token", 100)
         ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "written",
+        [
+            {"um_cache_write": "300"},
+            # langchain-anthropic zeroes the total when it has the two lifetimes.
+            {
+                "um_cache_write": "0",
+                "um_cache_write_5m": "200",
+                "um_cache_write_1h": "100",
+            },
+            {"m_cache_write": "300"},
+        ],
+        ids=["total", "per-lifetime", "openrouter"],
+    )
+    async def test_cache_writes_split_from_uncached_prompt(self, written):
+        row = _row(14, um_input="1000", um_output="40", m_cached_norm="600", **written)
+        audit = FakePool(AuditConn([row]))
+        app = FakePool(AppConn(jobs={JOB: (USER, PROJ)}))
+        ledger = FakeLedger()
+        await materialize_llm_usage_from_audit(audit, app, ledger, min_age_s=0, now=NOW)
+        assert {e.unit: e.quantity for e in ledger.events} == {
+            "prompt-token": 100,
+            "cached-prompt-token": 600,
+            "cache-write-prompt-token": 300,
+            "completion-token": 40,
+        }
+        assert ledger.events[0].details["cache_write_prompt_tokens"] == 300
+
+    @pytest.mark.asyncio
+    async def test_cache_writes_clamp_at_the_rest_of_the_prompt(self):
+        row = _row(15, um_input="100", m_cached_norm="60", um_cache_write="90")
+        audit = FakePool(AuditConn([row]))
+        app = FakePool(AppConn(jobs={JOB: (USER, PROJ)}))
+        ledger = FakeLedger()
+        await materialize_llm_usage_from_audit(audit, app, ledger, min_age_s=0, now=NOW)
+        assert {e.unit: e.quantity for e in ledger.events} == {
+            "cached-prompt-token": 60,
+            "cache-write-prompt-token": 40,
+        }
 
     @pytest.mark.asyncio
     async def test_cached_from_normalized_usage_metadata_responses_api(self):

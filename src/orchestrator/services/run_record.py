@@ -58,7 +58,7 @@ import json
 import math
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from enum import Enum
@@ -220,6 +220,7 @@ class WorkFacts:
     starts_recorded_from: datetime | None = None
     model_inputs: Mapping[str, Any] | None = None
     model_inputs_missing: str | None = None
+    mail: Sequence[Mapping[str, Any]] = ()
 
 
 @dataclass
@@ -583,6 +584,7 @@ def assemble_record(facts: WorkFacts) -> dict[str, Any]:
         "config": config,
         "starts": starts,
         "model_inputs": model_inputs,
+        **({"mail": list(facts.mail)} if facts.mail else {}),
         "coverage": {
             "starts_recorded_from": _ts(recorded_from),
             "earlier_starts": earlier,
@@ -742,6 +744,22 @@ async def read_model_inputs(
     return inputs, None
 
 
+async def _mail_facts(conn: Any, run_id: Any) -> list[dict[str, Any]]:
+    submissions = await conn.fetch(
+        """SELECT connector_id, message_id, recipients, subject, attachments, state, created_at
+           FROM mail_submissions WHERE run_id=$1 ORDER BY created_at, message_id""",
+        run_id,
+    )
+    result = []
+    for row in submissions:
+        entry = dict(row)
+        for key in ("recipients", "attachments"):
+            if isinstance(entry[key], str):
+                entry[key] = json.loads(entry[key])
+        result.append(entry)
+    return result
+
+
 async def _job_facts(conn: Any, job_id: Any) -> WorkFacts | None:
     row = await rows.read_job(conn, job_id)
     if row is None:
@@ -757,6 +775,7 @@ async def _job_facts(conn: Any, job_id: Any) -> WorkFacts | None:
         row=row,
         generations=generations,
         starts=await starts.list_job_starts(row["id"]),
+        mail=await _mail_facts(conn, row["id"]),
         starts_recorded_from=await starts.starts_recorded_from(),
     )
 
@@ -776,6 +795,7 @@ async def _thread_facts(conn: Any, thread_id: Any) -> WorkFacts | None:
         row=row,
         generations=generations,
         starts=await starts.list_thread_starts(row["id"]),
+        mail=await _mail_facts(conn, row["id"]),
         starts_recorded_from=await starts.starts_recorded_from(),
     )
 
@@ -784,15 +804,7 @@ async def _with_model_inputs(facts: WorkFacts, audit: Any) -> WorkFacts:
     inputs, why = await read_model_inputs(
         audit, facts.row["id"], facts.row.get("created_at")
     )
-    return WorkFacts(
-        kind=facts.kind,
-        row=facts.row,
-        generations=facts.generations,
-        starts=facts.starts,
-        starts_recorded_from=facts.starts_recorded_from,
-        model_inputs=inputs,
-        model_inputs_missing=why,
-    )
+    return replace(facts, model_inputs=inputs, model_inputs_missing=why)
 
 
 async def read_job_run_record(
@@ -1041,7 +1053,9 @@ async def _page_record(
             if row.get("execution_id") is not None
             else []
         )
+        mail = await _mail_facts(conn, work_id)
     facts = WorkFacts(
+        mail=mail,
         kind=page.position.kind,
         row=row,
         generations=generations,

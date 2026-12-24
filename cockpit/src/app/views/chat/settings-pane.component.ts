@@ -8,13 +8,15 @@ import {
     input,
     output,
     signal,
+    untracked,
     viewChild,
 } from '@angular/core';
 import {injectProjectName} from '../../core/pipes/project-name.pipe';
 import {TranslocoPipe} from '@jsverse/transloco';
 import {forkJoin} from 'rxjs';
 import {AgentSettingsComponent} from '../agent-settings/agent-settings.component';
-import {readConfigPath, TierReachability} from '../agent-settings/agent-settings.types';
+import {readConfigPath, resolveMatrixForModel, TierReachability} from '../agent-settings/agent-settings.types';
+import {StartingInference} from '../agent-settings/inference-reset';
 import {
     enabledCategoryKeys,
     toolsFragment,
@@ -142,6 +144,7 @@ const LIVE_ATTACH_REFUSED_TYPES: ReadonlySet<string> = new Set([
             [projectName]="projectLabel()"
             [network]="networkFact()"
             [lockedConfig]="lockedConfig()"
+            [startingInference]="startingInference()"
             (settingsChange)="onSettingsChange()"
             (retryDatasources)="retryDatasourceLoad()"
             (tierChangeRequested)="onTierPicked($event)"
@@ -349,6 +352,14 @@ export class SettingsPaneComponent {
     private labelRequestSerial = 0;
     /** Thread id the pane last prefilled for (re-prefill on session switch). */
     private prefilledThread: string | null = null;
+    /** The newest read of the thread's settings; an older answer is dropped. */
+    private readSerial = 0;
+    /** Counts the batches sent, so a read can tell whether one went out since. */
+    private editSerial = 0;
+    /** Batches sent and not answered yet. */
+    private openUpdates = 0;
+    /** A re-read is due as soon as the edit in the way is settled. */
+    private rereadAfterEdit = false;
     /** Desired state actually dispatched last — the diff baseline. */
     private lastApplied: Record<string, unknown> | null = null;
     private applyTimer: ReturnType<typeof setTimeout> | null = null;
@@ -363,6 +374,28 @@ export class SettingsPaneComponent {
      *  that directly and answers it better — it sees the runtime injection
      *  layer, the backend capability gate and the grants, none of which any
      *  config layer can express. */
+    /** The session's settings as last read. Not the live ones: they move with
+     *  a model change, and what the change resets is what was set before it. */
+    private readonly startSource = signal<Record<string, unknown> | null>(null);
+    private readonly settingsMatrix = signal<Record<string, Record<string, unknown>>>({});
+    /** The inference values this pane edits that somebody pinned: the ones
+     *  that differ from the model family's own. */
+    readonly startingInference = computed<StartingInference | null>(() => {
+        const llm = this.startSource()?.['llm'] as Record<string, unknown> | undefined;
+        const model = (llm?.['model'] as string | undefined) ?? null;
+        if (!llm || !model) return null;
+        const pinned: Record<string, unknown> = {};
+        const family = resolveMatrixForModel(this.settingsMatrix(), model);
+        const temperature = llm['temperature'];
+        if (temperature != null && family['temperature'] != null && temperature !== family['temperature']) {
+            pinned['temperature'] = temperature;
+        }
+        const level = llm['reasoning_level'];
+        const reasoning = this.modelService.reasoningByModel()[model];
+        if (level != null && reasoning && level !== reasoning.default) pinned['reasoning_level'] = level;
+        return {model, llm: pinned};
+    });
+
     readonly liveConfig = computed(() => {
         const live: Record<string, unknown> = {
             llm: {
@@ -495,9 +528,16 @@ export class SettingsPaneComponent {
         effect(() => {
             const threadId = this.chat.threadId();
             if (!this.active() || !threadId) return;
-            if (this.prefilledThread === threadId) return;
-            this.prefilledThread = threadId;
-            this.loadThread(threadId);
+            untracked(() => {
+                if (this.prefilledThread !== threadId) {
+                    this.prefilledThread = threadId;
+                    this.loadThread(threadId);
+                } else if (this.lastApplied) {
+                    // Opened again. Another client, an edited Expert or a
+                    // changed default may have moved the settings since.
+                    this.readThread(threadId, true);
+                }
+            });
         });
 
         this.destroyRef.onDestroy(() => {
@@ -550,11 +590,29 @@ export class SettingsPaneComponent {
         this.projectLabel.set('');
         this.projectPersonalMemoryOff.set(false);
         this.lockedConfig.set(null);
+        this.startSource.set(null);
         this.networkFact.set(null);
         // Honest "unknown" while loading: the tools surface degrades to its
         // static list until the server answers, so nothing is shown as
         // measured that has not been measured.
         this.resolvedToolset.set(null);
+        this.readThread(threadId, false);
+    }
+
+    /**
+     * Read the session's settings and show them.
+     *
+     * `again` is a re-read for a session already on screen: the old values
+     * stay until the answer is there, and a failed one leaves them. It never
+     * lands on an unsaved edit. The answer would clear the edit's pin, and a
+     * baseline moved under it would either absorb the edit or send settings
+     * the user never touched. So the edit is saved first, against the baseline
+     * it was made on, and then everything is read once more.
+     */
+    private readThread(threadId: string, again: boolean): void {
+        const read = ++this.readSerial;
+        const edits = this.editSerial;
+        this.rereadAfterEdit = false;
         // forkJoin, NOT two independent subscribes: the tool-group answer must
         // land BEFORE prefillFromConfig and BEFORE the lastApplied anchor. If
         // it arrived after, liveConfig() would shift under a stale baseline and
@@ -568,9 +626,18 @@ export class SettingsPaneComponent {
             // prefilledThread is claimed synchronously before the fetch, so a
             // late response for a superseded thread would clobber the pane the
             // user is actually looking at.
-            if (this.chat.threadId() !== threadId) return;
+            if (this.chat.threadId() !== threadId || read !== this.readSerial) return;
+            if (again) {
+                if (!thread) return;
+                // An answer from before an edit went out may not show it yet.
+                if (edits !== this.editSerial || this.openUpdates > 0 || this.hasUnsavedEdit()) {
+                    this.rereadAfterEdit = true;
+                    if (this.openUpdates === 0) this.onSettingsChange();
+                    return;
+                }
+            }
             this.loadingThread.set(false);
-            this.resolvedToolset.set(toolGroups);
+            if (toolGroups || !again) this.resolvedToolset.set(toolGroups);
             this.networkFact.set(networkFactOf(thread));
             const metadata = (thread?.['metadata'] ?? {}) as Record<string, unknown>;
             const override = (metadata['config_override'] ?? {}) as Record<string, unknown>;
@@ -578,6 +645,14 @@ export class SettingsPaneComponent {
             if (this.chat.workspaceTier() === null) {
                 const tier = readConfigPath(override, 'workspace.backend') as string | null;
                 if (tier) this.chat.workspaceTier.set(tier);
+            }
+            if (again && this.chat.controlTransport('config.update') === 'rest') {
+                // No agent runs between turns to announce a change made
+                // elsewhere, and the live values win over the stored ones.
+                const model = readConfigPath(override, 'llm.model');
+                if (typeof model === 'string' && model) this.chat.modelName.set(model);
+                const temperature = readConfigPath(override, 'llm.temperature');
+                if (typeof temperature === 'number') this.chat.temperature.set(temperature);
             }
 
             const ids = ((metadata['datasource_ids'] ?? []) as string[]).map(String);
@@ -589,7 +664,7 @@ export class SettingsPaneComponent {
             // the datasource picker gets the same reset), then anchor the diff
             // baseline to the CONFIG-ONLY state — never to getOverrides(),
             // which would silently absorb a pending pin.
-            this.settings()?.prefillFromConfig(this.liveConfig());
+            this.settings()?.prefillFromConfig(this.liveConfig(), {quiet: again});
             // Tool groups anchor to the AGENT's answer, not to the config: the
             // config says what was asked for and the answer says what is held,
             // and on a real session those differed by 28 names.
@@ -607,9 +682,32 @@ export class SettingsPaneComponent {
             this.datasourceProjectIds = projectIds;
             // The model picker lists what this user may use in the session's projects.
             this.modelService.load(projectIds);
-            this.loadEligibleDatasources(threadId, ids, projectIds);
-            this.loadLockedFacts(threadId, thread, metadata, projectIds);
+            this.loadEligibleDatasources(threadId, ids, projectIds, again);
+            this.loadLockedFacts(threadId, thread, metadata, projectIds, again);
         });
+    }
+
+    /** Whether a control holds a value that was not sent yet. A live value
+     *  that moved by itself (an ack, the model's name arriving late) is no
+     *  edit: what counts is what a pin changes. */
+    private hasUnsavedEdit(): boolean {
+        const previous = this.lastApplied;
+        if (!previous) return false;
+        const desired = this.currentDesiredState();
+        const unpinned = this.desiredState({});
+        return Object.keys(desired).some((path) => {
+            if (desired[path] === previous[path]) return false;
+            return path === 'datasource_ids' || path.startsWith(TOOL_ADDITIONS_PREFIX)
+                || desired[path] !== unpinned[path];
+        });
+    }
+
+    /** The edit a re-read waited for is through (or came to nothing). */
+    private rereadIfWaiting(): void {
+        const threadId = this.chat.threadId();
+        if (!this.rereadAfterEdit || this.openUpdates > 0 || !threadId) return;
+        this.rereadAfterEdit = false;
+        if (this.active() && this.prefilledThread === threadId) this.readThread(threadId, true);
     }
 
     /** Names and frozen values for the locked rows. Display only: none of it
@@ -620,6 +718,7 @@ export class SettingsPaneComponent {
         thread: Record<string, unknown> | null,
         metadata: Record<string, unknown>,
         projectIds: string[],
+        again: boolean,
     ): void {
         const serial = ++this.labelRequestSerial;
         const current = () => serial === this.labelRequestSerial && this.chat.threadId() === threadId;
@@ -628,7 +727,7 @@ export class SettingsPaneComponent {
             ?? (thread?.['config_name'] as string | undefined)
             ?? null;
         if (expertId) {
-            this.expertLabel.set(expertId);
+            if (!again) this.expertLabel.set(expertId);
             this.api.getExperts(undefined, {showAll: true}).subscribe((experts) => {
                 if (!current()) return;
                 const match = experts.find((e) => e.id === expertId || e.name === expertId);
@@ -647,8 +746,18 @@ export class SettingsPaneComponent {
             });
         }
         this.api.getThreadResolvedConfig(threadId).subscribe((config) => {
-            if (current()) this.lockedConfig.set(config);
+            if (current() && (config || !again)) this.lockedConfig.set(config);
+            if (current()) {
+                this.startSource.set(deepMergeConfig(
+                    config ?? {}, (metadata['config_override'] ?? {}) as Record<string, unknown>,
+                ));
+            }
         });
+        // The families' own values, which tell a pinned value from a default.
+        if (!Object.keys(this.settingsMatrix()).length) {
+            this.api.getExpertDetail('session_base').subscribe((base) =>
+                this.settingsMatrix.set(base?.settings_matrix ?? {}));
+        }
     }
 
     retryDatasourceLoad(): void {
@@ -661,9 +770,11 @@ export class SettingsPaneComponent {
         threadId: string,
         attachedIds: string[],
         projectIds: string[],
+        again = false,
     ): void {
         const serial = ++this.datasourceRequestSerial;
-        this.loadingDatasources.set(true);
+        // A re-read keeps the list that is shown, unless there is none.
+        if (!again || !this.eligibleAnswer()) this.loadingDatasources.set(true);
         this.datasourceLoadError.set(false);
         // Which rows refuse a live attach is the matrix's answer.
         this.connectorDrivers.load();
@@ -787,15 +898,28 @@ export class SettingsPaneComponent {
             this.onSettingsChange();
             return;
         }
-        const desired = this.currentDesiredState();
+        const overrides = this.settings()?.getOverrides() ?? {};
+        const desired = this.desiredState(overrides);
 
         const fragment: Record<string, unknown> = {};
         const llm: Record<string, unknown> = {};
         const tools: Record<string, unknown> = {};
 
+        // Only a pick is sent, never a value that moved by itself. With a new
+        // model the server applies that model's own settings, except for what
+        // the same update names, so the pins that stay go along with it.
+        const modelPick = readConfigPath(overrides, 'llm.model');
+        const modelChanges = modelPick != null && modelPick !== previous['llm.model'];
+        if (modelChanges) Object.assign(llm, this.settings()?.standingInference());
         for (const path of TRACKED_LLM_PATHS) {
-            if (desired[path] !== previous[path] && desired[path] != null) {
-                llm[path.split('.')[1]] = desired[path];
+            const pick = readConfigPath(overrides, path);
+            if (pick != null && (modelChanges || pick !== previous[path])) llm[path.split('.')[1]] = pick;
+        }
+        if (modelChanges) {
+            // What was not named is the new model's now: setting the old value
+            // again (Undo) is a change.
+            for (const path of TRACKED_LLM_PATHS) {
+                if (!(path.split('.')[1] in llm)) desired[path] = null;
             }
         }
         const categories = this.resolvedCategories();
@@ -860,10 +984,12 @@ export class SettingsPaneComponent {
         const pm = desired['interactive.permission_mode'];
         if (pm !== previous['interactive.permission_mode'] && typeof pm === 'string') {
             this.chat.setMode(pm as PermissionMode);
+            this.editSerial += 1;
         }
         const nm = desired['interactive.narration_mode'];
         if (nm !== previous['interactive.narration_mode'] && typeof nm === 'string') {
             this.chat.setNarrationMode(nm as NarrationMode);
+            this.editSerial += 1;
         }
 
         // Datasources ride the same coalesced frame as a sibling key — the
@@ -891,9 +1017,15 @@ export class SettingsPaneComponent {
         }
         this.lastApplied = desired;
         if (outcome && threadId) {
-            void outcome.then((result) =>
-                this.settleConfigUpdate(result, threadId, previous, previousAttached),
-            );
+            this.editSerial += 1;
+            this.openUpdates += 1;
+            void outcome.then((result) => {
+                this.openUpdates -= 1;
+                this.settleConfigUpdate(result, threadId, previous, previousAttached);
+                this.rereadIfWaiting();
+            });
+        } else {
+            this.rereadIfWaiting();
         }
     }
 

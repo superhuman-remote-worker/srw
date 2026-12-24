@@ -69,8 +69,10 @@ async def get_pending_actions(
         if is_admin:
             data = await dependencies.store.get_pending_action_counts()
         else:
-            projects = await dependencies.store.get_projects_for_user(str(caller["id"]))
-            project_ids = [str(p["id"]) for p in projects]
+            member_of = await dependencies.store.list_member_project_ids(
+                str(caller["id"])
+            )
+            project_ids = [str(pid) for pid in member_of]
             data = await dependencies.store.get_pending_action_counts(
                 owner_user_id=str(caller["id"]),
                 visible_project_ids=project_ids,

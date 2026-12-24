@@ -21,6 +21,8 @@ export function workspaceCreationMessageKey(view: WorkspaceCreationView): string
       return 'workspaceCreation.starting';
     }
     if (view.state === 'attention') {
+      // The server only leaves retries for a start that ran out of time.
+      if ((view.automatic_retries_left ?? 0) > 0) return 'workspaceCreation.retrying';
       switch (view.reason_code) {
         case 'invalid_image': return 'workspaceCreation.invalidImage';
         case 'invalid_configuration': return 'workspaceCreation.invalidConfiguration';

@@ -65,6 +65,7 @@ from orchestrator.database.repositories.legion_sessions import (
     PHASE_OPEN,
     PHASE_PARKED,
     PHASE_QUEUED_INPUT,
+    SESSION_WINDOW,
     LegionOfficer,
     LegionSession,
 )
@@ -221,8 +222,8 @@ def _utc_now() -> datetime:
 
 @dataclass(frozen=True)
 class LegionDependencies:
-    """The store, and the clock ``generated_at`` and the workspace view's
-    staleness test read."""
+    """The store, and the clock ``generated_at``, the workspace view's
+    staleness test and the sessions' window read."""
 
     store: LegionStore
     clock: Callable[[], datetime] = _utc_now
@@ -283,8 +284,9 @@ def job_count_state(status: str, paused_kind: str | None) -> tuple[str, str]:
 
 
 @dataclass(frozen=True)
-class JobLook:
-    """What a job looks like on the wire: state, detail, since, workspace."""
+class UnitLook:
+    """What a job or a session looks like on the wire: state, detail, since,
+    workspace."""
 
     state: str
     detail: str
@@ -292,7 +294,7 @@ class JobLook:
     workspace: str | None
 
 
-def job_look(job: LegionJobUnit, *, now: datetime | None = None) -> JobLook:
+def job_look(job: LegionJobUnit, *, now: datetime | None = None) -> UnitLook:
     """A live job's look: its status's row, unless its workspace restore is
     held (``wake_held``), which waits for the user whatever the status says.
     ``since`` is ``created_at``; for a question, the moment it was asked."""
@@ -305,10 +307,10 @@ def job_look(job: LegionJobUnit, *, now: datetime | None = None) -> JobLook:
     since = job.created_at
     if detail == "waiting_for_reply" and job.reply_requested_at is not None:
         since = job.reply_requested_at
-    return JobLook(state, detail, since, workspace)
+    return UnitLook(state, detail, since, workspace)
 
 
-def session_look(session: LegionSession) -> JobLook:
+def session_look(session: LegionSession) -> UnitLook:
     """A session unit's look (§ Sessions): an open turn waits on an approval,
     a question or a sudo request (in that order when more than one is
     pending), else works; a message waiting for an executor works; a park
@@ -322,14 +324,14 @@ def session_look(session: LegionSession) -> JobLook:
         elif session.pending_sudo:
             detail = "sudo_approval"
         else:
-            return JobLook(WORKING, "working", session.turn_started_at, workspace)
-        return JobLook(WAITING, detail, session.turn_started_at, workspace)
+            return UnitLook(WORKING, "working", session.turn_started_at, workspace)
+        return UnitLook(WAITING, detail, session.turn_started_at, workspace)
     if session.phase == PHASE_QUEUED_INPUT:
-        return JobLook(WORKING, "queued_input", None, workspace)
+        return UnitLook(WORKING, "queued_input", None, workspace)
     if session.phase == PHASE_PARKED:
-        return JobLook(WAITING, "parked", session.parked_at, workspace)
+        return UnitLook(WAITING, "parked", session.parked_at, workspace)
     detail = "approval_expired" if session.approval_expired else "resting"
-    return JobLook(STANDING_BY, detail, session.last_turn_ended_at, workspace)
+    return UnitLook(STANDING_BY, detail, session.last_turn_ended_at, workspace)
 
 
 def officer_look(officer: LegionOfficer) -> tuple[str, str, datetime | None]:
@@ -530,11 +532,12 @@ def _selection_order(frame: _Frame) -> tuple[Any, ...]:
 
 def _select_frames(frames: Sequence[_Frame], *, limit: int | None) -> list[_Frame]:
     """The frames in selection order; with ``limit`` and more frames than
-    that, the first ``limit - 1`` (the last place opens the full view)."""
+    that, the first ``limit - 1`` (the last place opens the full view), but
+    never none."""
     ordered = sorted(frames, key=_selection_order)
     if limit is None or len(ordered) <= limit:
         return ordered
-    return ordered[: limit - 1]
+    return ordered[: max(1, limit - 1)]
 
 
 def _frame_of(frames: dict[str | None, _Frame], project_id: str | None) -> _Frame:
@@ -606,11 +609,11 @@ async def read_legion(
     """The legion of the (already authorized) caller, as the wire carries it.
 
     ``frames``: keep all frames when there are that many or fewer, else the
-    first ``frames - 1`` in selection order; None keeps all. ``dots``: units
-    drawn per frame (1-200). ``project``: only that frame (a project id, or
-    ``none`` for "No project"); an id the caller does not see, or a project
-    with nothing in it, gives no frame. Totals and ``projects_total`` always
-    count the whole legion.
+    first ``frames - 1`` (at least one) in selection order; None keeps all.
+    ``dots``: units drawn per frame (1-200). ``project``: only that frame (a
+    project id, or ``none`` for "No project"); an id the caller does not see,
+    or a project with nothing in it, gives no frame. Totals and
+    ``projects_total`` always count the whole legion.
     """
     if not DOTS_MIN <= dots <= DOTS_MAX:
         raise ValueError(f"dots must be between {DOTS_MIN} and {DOTS_MAX}")
@@ -625,7 +628,7 @@ async def read_legion(
         counts = await store.get_legion_job_counts(conn, viewer)
         automations = await store.get_legion_automations(conn, viewer)
         sessions = (
-            await store.get_legion_sessions(conn, viewer)
+            await store.get_legion_sessions(conn, viewer, since=now - SESSION_WINDOW)
             if reads_sessions(user)
             else []
         )
@@ -877,7 +880,6 @@ __all__ = [
     "DOTS_MAX",
     "DOTS_MIN",
     "JOB_STATUS_STATES",
-    "JobLook",
     "KIND_AUTOMATION",
     "KIND_JOB",
     "KIND_SESSION",
@@ -890,6 +892,7 @@ __all__ = [
     "RINGED_STATES",
     "STANDING_BY",
     "TERMINAL_JOB_STATUSES",
+    "UnitLook",
     "VIEW_ALL",
     "VIEW_MINE",
     "WAITING",

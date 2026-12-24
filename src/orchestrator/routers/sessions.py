@@ -81,6 +81,14 @@ from orchestrator.services.session_runtime_admission import (
 from orchestrator.services.stateless_workspace_upgrade import (
     workspace_upgrade_targets,
 )
+from orchestrator.services.thread_project_authorization import (
+    require_session_in_token_project,
+)
+from orchestrator.services.vm_thread_initial import (
+    session_vm_failed_detail,
+    session_vm_failed_message,
+    session_vm_failure,
+)
 from shared.pinned_session_identity import (
     PinnedSessionBinding,
 )
@@ -311,6 +319,10 @@ async def prepare_session(
     Returns 202 immediately. The caller subscribes to the SSE notification
     feed and waits for ``session.lifecycle`` events with state=ready, then
     calls GET /api/sessions/{tid}/connection for the token.
+
+    409 ``session_vm_failed``: the session's VM failed for good (``vm_error``
+    says why) and no agent is started. End the session and resume it to get a
+    new VM.
     """
     dependencies = get_sessions_dependencies(request)
     db = dependencies.store
@@ -321,6 +333,7 @@ async def prepare_session(
         raise HTTPException(status_code=404, detail="thread not found")
     if str(thread.get("user_id") or "") != str(user["id"]):
         raise HTTPException(status_code=403, detail="thread access denied")
+    await require_session_in_token_project(request, db, user, thread)
     if thread.get("execution_lane") == LANE_PINNED:
         from orchestrator.services.vm_idle_lifecycle import VMIdleLifecycleStore
 
@@ -391,6 +404,14 @@ async def prepare_session(
             if persisted and not _is_expert_uuid(persisted)
             else "session_base"
         )
+
+    # Say it to the caller at once; _do_prepare repeats the check under its lock.
+    if not thread.get("agent_id"):
+        vm_error = await session_vm_failure(thread, store=db)
+        if vm_error is not None:
+            raise HTTPException(
+                status_code=409, detail=session_vm_failed_detail(vm_error)
+            )
 
     # This body's config_override is a write boundary, not a hint: it flows to
     # _resolve_session_config (main.py), where a non-None value REPLACES the
@@ -518,6 +539,18 @@ async def _do_prepare(
             # wait happens after the lock is released so the new pod's
             # /register can acquire it.
             if not thread.get("agent_id"):
+                # An agent for a VM that failed for good would start with the
+                # session's credentials, find the failure and exit.
+                vm_error = await session_vm_failure(thread, store=db)
+                if vm_error is not None:
+                    logger.warning(
+                        "Thread %s: prepare starts no agent, its VM failed: %s",
+                        thread_id,
+                        vm_error,
+                    )
+                    _emit("failed", reason=session_vm_failed_message(vm_error))
+                    return
+
                 # Pre-flight the capability grants BEFORE any provisioning work:
                 # a never-startable config (e.g. permission_mode above the user's
                 # ceiling) would otherwise reconcile a workspace and boot a pod
@@ -1027,6 +1060,7 @@ async def get_connection(
         raise HTTPException(status_code=404, detail="thread not found")
     if str(thread.get("user_id") or "") != str(user["id"]):
         raise HTTPException(status_code=403, detail="thread access denied")
+    await require_session_in_token_project(request, db, user, thread)
     _require_preparable_thread(thread)
     runtime_authority = thread_runtime_authority(thread)
     if runtime_authority is None:

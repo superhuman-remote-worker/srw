@@ -8,7 +8,9 @@ import errno
 import io
 import logging
 import os
+import pty
 import re
+import select
 import shutil
 import socket
 import stat as stat_module
@@ -2453,6 +2455,7 @@ class TestRemoteBackendTmuxFences:
         escaped_write = tmp_path / "escaped-after-proof"
         harness = r"""
 import os
+import pty
 import subprocess
 import sys
 import threading
@@ -3537,6 +3540,7 @@ class TestPendingGuardStaleAging:
 
     _FAKE_TMUX = """#!/usr/bin/env python3
 import os
+import pty
 import sys
 
 state = os.environ["FAKE_TMUX_STATE"]
@@ -4891,11 +4895,13 @@ class TestRemoteBackendShellRun:
             patch.object(backend, "_exec_with_status", side_effect=execute),
         ):
             with pytest.raises(ShellEndedError) as ended:
-                backend.shell_run("kill -9 $$", tab_name="default", working_dir=".")
+                backend.shell_run(
+                    "true\nkill -9 $PPID", tab_name="default", working_dir="."
+                )
 
         assert len(sends) == 1
-        # The newline that lets bash run the command before tmux's Enter.
-        assert "kill -9 $$\n" in sends[0]
+        # The newlines that let bash run the command before tmux's Enter.
+        assert "kill -9 $PPID\nSRW_DELIM_" in sends[0]
         assert str(ended.value).startswith(
             "The shell in tab 'default' exited while your command ran"
         )
@@ -4952,7 +4958,11 @@ class TestRemoteBackendShellRun:
         ("command", "working_dir", "expected"),
         (
             ('pytest; exit "$rc"', None, '( pytest; exit "$rc" )'),
-            ("set -euo pipefail; make", "repo", "&& ( set -euo pipefail; make )"),
+            (
+                "set -euo pipefail; make",
+                "repo",
+                "&& eval '( set -euo pipefail; make )'",
+            ),
             ("make test || exit 1 # all", None, "(\nmake test || exit 1 # all\n)"),
         ),
     )
@@ -5485,7 +5495,8 @@ class TestRemoteBackendShellRunOutput:
         def pane_after(typed):
             ran = subprocess.run(
                 ["bash", "--norc", "--noprofile"],
-                input="\n".join(typed) + "\n",
+                # The terminal takes the Ctrl-V of a quoted newline.
+                input="\n".join(typed).replace("\x16\n", "\n") + "\n",
                 cwd=str(tmp_path),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
@@ -5503,6 +5514,143 @@ class TestRemoteBackendShellRunOutput:
             "cat: first line\nsecond line\nnotes.txt"
             + ("\nsub" if not working_dir else "")
         )
+
+
+class TestWorkingDirCommandInARealShell:
+    """The typed text of a one-line working_dir command in a real terminal.
+
+    Interactive bash with readline on a pty, as in a tmux pane: what a command
+    can read from the terminal, and what bash drops, shows nowhere else.
+    """
+
+    _SENTINEL = "__DONE_0123456789ab__"
+
+    def _run(self, backend, root, command, *, working_dir=".", answer=None):
+        """Type ``command``; return its exit code, cwd and the screen's text."""
+        backend._sandbox_cwd = str(root)
+        typed = backend._build_guarded_shell_command(
+            command, self._SENTINEL, working_dir, "__SRW_START_0123456789ab__"
+        )
+        fd, terminal = pty.openpty()
+        shell = subprocess.Popen(
+            ["setsid", "--ctty", "bash", "--norc", "--noprofile", "-i"],
+            stdin=terminal,
+            stdout=terminal,
+            stderr=terminal,
+            cwd=root,
+            env={"PATH": os.environ["PATH"], "PS1": "READY> ", "TERM": "dumb"},
+        )
+        os.close(terminal)
+        screen = ""
+
+        def read_until(done):
+            nonlocal screen
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if select.select([fd], [], [], 0.1)[0]:
+                    screen += os.read(fd, 65536).decode()
+                if (found := done(screen.replace("\r", ""))) is not None:
+                    return found
+            raise AssertionError(f"no completion record on the screen:\n{screen}")
+
+        def record(text):
+            for line in text.splitlines()[:-1]:
+                if parsed := _parse_shell_completion_record(line, self._SENTINEL):
+                    return parsed
+            return None
+
+        try:
+            read_until(lambda text: True if "READY> " in text else None)
+            os.write(fd, typed.encode() + b"\r")
+            if answer is not None:
+                read_until(
+                    lambda text: True
+                    if "\n__SRW_START_0123456789ab__\n" in text
+                    else None
+                )
+                os.write(fd, answer.encode() + b"\r")
+            exit_code, cwd = read_until(record)
+        finally:
+            shell.kill()
+            shell.wait()
+            os.close(fd)
+        output = screen.replace("\r", "").split("\n__SRW_START_0123456789ab__\n")[-1]
+        return exit_code, cwd, output.split(f"\n{self._SENTINEL}")[0].strip()
+
+    def test_a_command_that_reads_the_terminal_gets_only_the_answer(
+        self, remote_backend, tmp_path
+    ):
+        backend, _, _ = remote_backend
+        exit_code, _, output = self._run(
+            backend, tmp_path, "read x; echo got=$x", answer="s3cret"
+        )
+        assert (exit_code, output) == (0, "s3cret\ngot=s3cret")
+
+    def test_a_child_killed_by_sigint_still_completes(self, remote_backend, tmp_path):
+        backend, _, _ = remote_backend
+        exit_code, _, output = self._run(
+            backend, tmp_path, "bash -c 'kill -INT $$'; echo not-run"
+        )
+        assert (exit_code, output) == (130, "")
+
+    def test_a_failed_cd_runs_nothing(self, remote_backend, tmp_path):
+        backend, _, _ = remote_backend
+        exit_code, cwd, output = self._run(
+            backend, tmp_path, "echo a; echo b", working_dir="missing"
+        )
+        assert (exit_code, cwd) == (1, str(tmp_path))
+        assert output.endswith("missing: No such file or directory")
+
+    def test_a_failed_cd_removes_the_spilled_file(self, remote_backend, tmp_path):
+        backend, _, _ = remote_backend
+        backend._remote_root = str(tmp_path)
+
+        def write_file(relative, content):
+            (tmp_path / relative).parent.mkdir(parents=True)
+            (tmp_path / relative).write_text(content)
+
+        with (
+            patch.object(backend, "write_file", side_effect=write_file) as write,
+            patch.object(backend, "_resolve", side_effect=lambda p: f"{tmp_path}/{p}"),
+        ):
+            exit_code, _, _ = self._run(
+                backend, tmp_path, "echo " + "x" * 9000, working_dir="missing"
+            )
+        assert exit_code == 1
+        write.assert_called_once()
+        assert list((tmp_path / ".srw" / "shell").iterdir()) == []
+
+    @pytest.mark.parametrize(
+        ("command", "exit_code", "output"),
+        (
+            ("echo hi # x", 0, "hi"),
+            ("(exit 3)", 3, ""),
+            ("cd /tmp", 0, ""),
+            ('echo \'a\'"\'""$((1+1))" `echo b` !!', 0, "a'2 b !!"),
+            ("echo )", 2, "syntax error"),
+            ('echo "open', 2, "unexpected EOF"),
+            ("sleep 0 &", 0, "[1]"),
+        ),
+    )
+    def test_the_record_prints_whatever_the_command_is(
+        self, remote_backend, tmp_path, command, exit_code, output
+    ):
+        backend, _, _ = remote_backend
+        result = self._run(backend, tmp_path, command)
+        assert result[:2] == (
+            exit_code,
+            "/tmp" if command == "cd /tmp" else str(tmp_path),
+        )
+        assert output in result[2]
+
+    def test_a_command_too_long_once_quoted_is_spilled(self, remote_backend):
+        backend, _, _ = remote_backend
+        command = "echo " + "'a' " * 1200
+        with patch.object(backend, "write_file") as write:
+            typed = backend._build_guarded_shell_command(command, self._SENTINEL, ".")
+            backend._build_guarded_shell_command(command, self._SENTINEL, None)
+        write.assert_called_once()
+        assert len(typed.encode()) < 1024
 
 
 class TestRemoteBackendShellSend:

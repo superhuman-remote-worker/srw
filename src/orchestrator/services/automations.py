@@ -30,6 +30,7 @@ from orchestrator.services.agent_pod_entrypoint import (
     validate_config_name,
 )
 from orchestrator.services.datasource_policy import default_datasource_selection
+from orchestrator.services.transient_errors import is_outage
 from orchestrator.services.default_experts import (
     ExpertSelectionError,
     resolve_root_expert,
@@ -66,31 +67,6 @@ OWNER_CONNECTORS_UNAVAILABLE = (
 )
 
 
-def _is_transient_database_error(exc: BaseException) -> bool:
-    """A database or pool error that a later attempt is likely to pass.
-
-    ``create_job_from_automation`` works on pooled connections of its own, so
-    such an error leaves the cron tick's claim connection healthy: without
-    this, the tick would record the error and the run would be lost.
-    """
-    import asyncpg
-
-    return isinstance(
-        exc,
-        (
-            TimeoutError,  # pool acquire, statement deadline
-            ConnectionError,
-            asyncpg.PostgresConnectionError,
-            asyncpg.InterfaceError,  # connection closed under the caller
-            asyncpg.TooManyConnectionsError,
-            asyncpg.CannotConnectNowError,
-            asyncpg.TransactionRollbackError,  # deadlock, serialization failure
-            asyncpg.LockNotAvailableError,
-            asyncpg.QueryCanceledError,
-        ),
-    )
-
-
 def classify_fire_error(exc: BaseException) -> tuple[str, str]:
     """Sort an error of :func:`create_job_from_automation` for its two callers.
 
@@ -123,7 +99,10 @@ def classify_fire_error(exc: BaseException) -> tuple[str, str]:
     if isinstance(exc, DatasourcePolicyConflictError):
         # A connector's policy changed between the selection and the insert.
         return "retry", str(exc)
-    if _is_transient_database_error(exc):
+    if is_outage(exc):
+        # ``create_job_from_automation`` works on pooled connections of its
+        # own, so the cron tick's claim connection is healthy: recorded as a
+        # failure, the run would be lost.
         return "retry", ""
     if isinstance(
         exc, (DatasourceUnavailableError, DatasourceMaterializationAuthorizationError)

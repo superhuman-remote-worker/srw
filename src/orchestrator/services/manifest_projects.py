@@ -269,6 +269,21 @@ async def hydrate_project_row(db, row):
     return result
 
 
+async def hydrate_listed_project_row(db, row):
+    """``hydrate_project_row`` for one row of a list. A project whose manifest
+    has no active revision is listed as its plain row, so that it can't hide
+    the others; reading that project alone still answers the 409."""
+    try:
+        return await hydrate_project_row(db, row)
+    except HTTPException as exc:
+        if exc.status_code != 409:
+            raise
+        logger.warning(
+            "Project %s is listed without its manifest: %s", row["id"], exc.detail
+        )
+        return dict(row)
+
+
 async def project_link_projection(db, project_id, row, *, key="config_override"):
     if row is None:
         return None

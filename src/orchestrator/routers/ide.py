@@ -384,8 +384,8 @@ async def get_ide_session(
     if _vm_job(job):
         active = await idle.get_open_for_owner(job_id)
         if active is not None:
-            # An admitted idle stop is not a requested restoration. A stale
-            # tab must finish polling instead of waiting for a nonexistent wake.
+            # Nothing is waking the VM for this lease; only a new open can. A
+            # stale tab must not wait for a wake nobody asked for.
             if lease_id is not None and active.get("wake_requested") is not True:
                 return {
                     "status": "unavailable",

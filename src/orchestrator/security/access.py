@@ -133,7 +133,8 @@ async def log_security_event(
     method: str | None = None,
     path: str | None = None,
 ) -> None:
-    """Record a denied-access event. Never raises.
+    """Record a security event: a denied access, or a token created, rotated
+    or revoked. Never raises.
 
     Emits the structured log line first, then the DB row, so a database
     outage still leaves a trace in pod logs. A failed insert is loud
@@ -186,7 +187,7 @@ async def log_security_event(
             client_ip=client_ip,
         )
     except Exception as exc:
-        logger.error("security-event DB write failed (deny proceeds): %s", exc)
+        logger.error("security-event DB write failed (request proceeds): %s", exc)
 
 
 async def require_admin(
@@ -571,8 +572,7 @@ async def user_visible_project_ids(
     scope_pid = _scope_project_id(user)
     if user.get("is_admin"):
         return {scope_pid} if scope_pid else "all"
-    rows = await db.get_projects_for_user(str(user["id"]))
-    visible = {row["id"] for row in rows}
+    visible = set(await db.list_member_project_ids(str(user["id"])))
     if scope_pid:
         return visible & {scope_pid}
     return visible
@@ -819,6 +819,23 @@ async def require_job_control(
     )
 
 
+async def user_may_delete_job(user: dict[str, Any], db, job: dict[str, Any]) -> bool:
+    """The job's owner, its project's owner, or an admin.
+
+    The rule for what cannot be undone: the job itself and its snapshots.
+    Visibility and an MCP ``project:`` scope are the caller's to check first.
+    """
+    if user.get("is_admin"):
+        return True
+    if str(job.get("user_id") or "") == str(user["id"]):
+        return True
+    project_id = job.get("project_id")
+    if not project_id:
+        return False
+    role = await db.get_user_role_in_project(str(project_id), str(user["id"]))
+    return role == "owner"
+
+
 async def user_can_access_any_job(
     user: dict[str, Any], db, job_ids: list[str] | list[UUID]
 ) -> bool:
@@ -911,6 +928,36 @@ async def require_thread_owner(
             detail="Not your thread",
         )
     return user, thread
+
+
+async def require_job_access_or_thread_owner(
+    request: Request,
+    db,
+    work_id: str,
+    *,
+    job_gate: Callable[..., Awaitable[Any]] = require_job_access,
+    thread_gate: Callable[..., Awaitable[Any]] = require_thread_owner,
+) -> None:
+    """Require caller to be able to read the model requests of ``work_id``.
+
+    The audit store files a session's calls under ``job_id = thread_id``. An
+    id that is no job is therefore tried as a thread, whose content only its
+    owner and admins read; an access token also needs ``chat:read`` for it,
+    because the routes themselves ask for the job scope. Raises the job's 404
+    when the id is neither.
+    """
+    try:
+        await job_gate(request, db, work_id)
+        return
+    except HTTPException as exc:
+        if exc.status_code != 404:
+            raise
+        not_found = exc
+    try:
+        user, _ = await thread_gate(request, db, work_id)
+    except HTTPException as exc:
+        raise (not_found if exc.status_code == 404 else exc) from None
+    token_scopes.require_scopes(user, "chat:read")
 
 
 # =============================================================================
@@ -1382,7 +1429,7 @@ async def filter_visible_datasources(
     * project-scoped token → rows linked to the scoped project the caller sees.
 
     Membership is sourced from the same ``project_members`` table as the per-row
-    path (via ``user_visible_project_ids`` → ``get_projects_for_user``), so the
+    path (via ``user_visible_project_ids`` → ``list_member_project_ids``), so the
     visible set matches ``get_user_role_in_project`` truthiness.
     """
     if not rows:

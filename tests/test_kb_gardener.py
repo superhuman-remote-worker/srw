@@ -3,6 +3,8 @@
 Pure functions (no workspace, no DB): parse_note_md, lint_kb, render_index_md.
 """
 
+import pytest
+
 
 # =============================================================================
 # parse_note_md — inverse of _render_note_md
@@ -679,6 +681,75 @@ class TestWikilinkTargets:
 
         got = _internal_link_targets("[a](one.md) and [[two]] and [[three|x]]")
         assert got == ["one", "two", "three"]
+
+
+def _dead_links(*notes):
+    from shared.runtime.knowledge.gardener import lint_kb
+
+    report = lint_kb(
+        [
+            {
+                "path": f"knowledge/{note_id}.md",
+                "text": (
+                    f"---\nid: {note_id}\ntype: learning\ndescription: d\n"
+                    f"{extra}---\n\n# T\n\n{body}\n"
+                ),
+            }
+            for note_id, extra, body in notes
+        ]
+    )
+    return [f.message for f in report.findings if f.rule == "dead-link"]
+
+
+class TestLinksInCodeAreExamples:
+    """A link written as code shows the syntax, so it is no dead link."""
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "Write `[[x]]` to link a note.",
+            "Write `[label](x.md)` to link a note.",
+            "Two backticks ``[[x]] and ` inside`` count as one span.",
+            "a span may wrap `[[x]]\nover two lines` in a paragraph",
+            "```\n[[x]]\n```",
+            "```markdown\nsee [label](x.md)\n```",
+            "~~~\n[[x]]\n```\n[[x]]\n~~~",
+            "````\n```\n[[x]]\n```\n````",
+            "- item\n\n    ```\n    [[x]]\n    ```",
+            "> ```\n> [[x]]\n> ```",
+            "```\nnever closed\n[[x]]",
+        ],
+    )
+    def test_not_reported(self, body):
+        assert _dead_links(("n1", "", body)) == []
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "`code` then [[gone]] then `code`",
+            "```\ncode\n```\n[[gone]]",
+            "[`name`](gone.md) is a link",
+            # An unpaired backtick opens nothing, in or across paragraphs.
+            "a lone ` here\n\n[[gone]]\n\nand another ` there",
+            "- a lone ` here\n- [[gone]]\n- and another ` there",
+            "a lone `` run, [[gone]] and one ` more",
+            "inline ```[[x]]``` fence marks on one line, then [[gone]]",
+        ],
+    )
+    def test_links_around_code_are_still_checked(self, body):
+        assert _dead_links(("n1", "", body)) == ["link target 'gone' not found"]
+
+    def test_a_dead_related_target_is_reported_though_code_names_it(self):
+        assert _dead_links(("n1", 'related: ["[[gone]]"]\n', "See `[[gone]]`.")) == [
+            "`related:` target 'gone' not found"
+        ]
+
+    def test_a_note_named_in_code_is_still_linked(self):
+        # Authors refer to real notes as `[[slug]]`; the index keeps that edge
+        # and the purge of retired notes respects it.
+        from shared.runtime.knowledge.gardener import _internal_link_targets
+
+        assert _internal_link_targets("Design: `[[other_note]]`.") == ["other_note"]
 
 
 class TestFrontmatterLinkTargets:

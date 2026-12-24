@@ -16,6 +16,7 @@ container, so partition-creation tests don't interfere with one another.
 
 from __future__ import annotations
 
+import json
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -33,6 +34,9 @@ from types import SimpleNamespace  # noqa: E402
 from orchestrator.database.migrate import run_migrations  # noqa: E402
 from orchestrator.database.postgres import MIGRATIONS_AUDIT_DIR  # noqa: E402
 from orchestrator.services import audit_partitions, workspace_metering  # noqa: E402
+from orchestrator.services.audit_usage import (  # noqa: E402
+    materialize_llm_usage_from_audit,
+)
 from orchestrator.services.infrastructure_metering.materializer import (  # noqa: E402
     build_usage_plan,
 )
@@ -736,6 +740,22 @@ class TestAuditPartitions:
             assert set(result["status"]) == set(PARENTS)
 
 
+class _NoOwners:
+    """An app pool without jobs, sessions or catalog rows."""
+
+    def acquire(self):
+        return self
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_a):
+        return False
+
+    async def fetch(self, *_a):
+        return []
+
+
 class TestUsageLedger:
     """orchestrator/services/usage_ledger.py against a live audit DB (Slice 4a)."""
 
@@ -1088,6 +1108,60 @@ class TestUsageLedger:
             assert float(row["rate_usd"]) == 0.002
             assert float(row["cost_usd"]) == 2.0  # 1000 * 0.002, snapshotted
 
+    async def test_cache_write_without_a_rate_costs_the_prompt_price(self, pg_dsn):
+        # Only the OpenRouter sync writes a cache write rate, so an installation
+        # that cannot reach it has the other rates and not this one.
+        async with _audit_pool(pg_dsn) as pool:
+            await pool.execute(
+                "CREATE TABLE usage_rates (category text, resource text, "
+                "unit text, rate_usd numeric, effective_from timestamptz, "
+                "PRIMARY KEY (category, resource, unit, effective_from))"
+            )
+            now = datetime.now(timezone.utc)
+            await pool.executemany(
+                "INSERT INTO usage_rates VALUES ('llm', $1, $2, $3, $4)",
+                [
+                    (model, unit, Decimal(rate), now - timedelta(days=10))
+                    for model, unit, rate in (
+                        ("no-write-rate", "prompt-token", "0.004"),
+                        ("own-write-rate", "prompt-token", "0.004"),
+                        ("own-write-rate", "cache-write-prompt-token", "0.005"),
+                    )
+                ],
+            )
+            metrics = {
+                "usage_metadata": {
+                    "input_tokens": 100,
+                    "input_token_details": {"cache_creation": 30},
+                }
+            }
+            for model in ("no-write-rate", "own-write-rate", "unpriced"):
+                await pool.execute(
+                    "INSERT INTO llm_requests "
+                    "(job_id, model, timestamp, request, response, metrics) "
+                    "VALUES ($1, $2, $3, '{}'::jsonb, '{}'::jsonb, $4::jsonb)",
+                    uuid4(),
+                    model,
+                    now,
+                    json.dumps(metrics),
+                )
+            await materialize_llm_usage_from_audit(
+                pool,
+                _NoOwners(),
+                UsageLedger(pool, UsageRates(pool)),
+                min_age_s=0,
+                now=now + timedelta(minutes=1),
+            )
+            rows = await pool.fetch(
+                "SELECT resource, rate_usd, cost_usd FROM usage_events "
+                "WHERE unit = 'cache-write-prompt-token'"
+            )
+        assert {r["resource"]: (r["rate_usd"], r["cost_usd"]) for r in rows} == {
+            "no-write-rate": (Decimal("0.004"), Decimal("0.12")),
+            "own-write-rate": (Decimal("0.005"), Decimal("0.15")),
+            "unpriced": (None, None),
+        }
+
     async def test_partition_gap_falls_back_per_row(self, pg_dsn):
         # A row whose ts falls outside every partition (no DEFAULT partition) would
         # fail the whole batch INSERT; the per-row fallback must still land the good
@@ -1279,6 +1353,7 @@ class TestUsageLedger:
                 [
                     ev("opus", 100, "prompt-token", "b1", d_b),
                     ev("opus", 25, "cached-prompt-token", "b1", d_b),
+                    ev("opus", 30, "cache-write-prompt-token", "b1", d_b),
                     ev("opus", 20, "completion-token", "b2", d_b),
                     ev("opus", 40, "prompt-token", "a1", d_a),
                     ev("opus", 2, "vcpu-hour", "a2", d_a),  # compute → not a token
@@ -1291,9 +1366,10 @@ class TestUsageLedger:
             rows = await ledger.query_timeseries(group_by="model", **window)
             by = {(r["day"], r["key"]): r for r in rows}
             day_a, day_b = d_a.date().isoformat(), d_b.date().isoformat()
-            # tokens = prompt + cached prompt + completion summed; rows ascend by day
-            assert by[(day_b, "opus")]["tokens"] == 145.0
-            assert by[(day_b, "opus")]["events"] == 3
+            # tokens = prompt + cached prompt + cache write + completion summed;
+            # rows ascend by day
+            assert by[(day_b, "opus")]["tokens"] == 175.0
+            assert by[(day_b, "opus")]["events"] == 4
             assert (
                 by[(day_a, "opus")]["tokens"] == 40.0
             )  # vcpu-hour excluded from tokens
@@ -1302,6 +1378,48 @@ class TestUsageLedger:
             assert [r["day"] for r in rows] == sorted(r["day"] for r in rows)
             with pytest.raises(ValueError):
                 await ledger.query_timeseries(group_by="evil", **window)
+
+    async def test_cache_writes_are_read_from_the_archived_usage(self, pg_dsn):
+        class _Ledger:
+            is_available = True
+
+            async def record_events(self, events):
+                self.events = events
+                return len(events)
+
+        async with _audit_pool(pg_dsn) as pool:
+            now = datetime.now(timezone.utc)
+            shapes = [
+                {"usage_metadata": {"input_token_details": {"cache_creation": 30}}},
+                {
+                    "usage_metadata": {
+                        "input_token_details": {
+                            "cache_creation": 0,
+                            "ephemeral_5m_input_tokens": 20,
+                            "ephemeral_1h_input_tokens": 10,
+                        }
+                    }
+                },
+                {"token_usage": {"prompt_tokens_details": {"cache_write_tokens": 30}}},
+            ]
+            for metrics in shapes:
+                metrics.setdefault("usage_metadata", {})["input_tokens"] = 100
+                await pool.execute(
+                    "INSERT INTO llm_requests "
+                    "(job_id, model, timestamp, request, response, metrics) "
+                    "VALUES ($1, 'm', $2, '{}'::jsonb, '{}'::jsonb, $3::jsonb)",
+                    uuid4(),
+                    now,
+                    json.dumps(metrics),
+                )
+            ledger = _Ledger()
+            await materialize_llm_usage_from_audit(
+                pool, _NoOwners(), ledger, min_age_s=0, now=now + timedelta(minutes=1)
+            )
+        assert [(e.unit, e.quantity) for e in ledger.events] == [
+            ("prompt-token", 70),
+            ("cache-write-prompt-token", 30),
+        ] * 3
 
     async def test_unavailable_pool_noop(self):
         # No DB needed: a ledger with no audit pool no-ops (non-load-bearing tier).

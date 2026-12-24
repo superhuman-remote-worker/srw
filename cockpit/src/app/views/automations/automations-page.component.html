@@ -253,7 +253,7 @@
                   <span>{{ 'automations.editor.defaultConnectors' | transloco }}</span>
                 </div>
               }
-              <app-datasources-group #additionalPicker [datasources]="additionalConnectors()"
+              <app-datasources-group #additionalPicker [mailJobs]="true" [mailProject]="ed.projectId" [initialMail]="ed.original?.config_override?.['mailboxes']" [datasources]="additionalConnectors()"
                 [initialSelectedIds]="ed.connectorIds" [contextKey]="connectorContext()"
                 [showHeader]="false" [searchable]="true"
                 [loading]="connectorsLoading()" [error]="connectorsError()"

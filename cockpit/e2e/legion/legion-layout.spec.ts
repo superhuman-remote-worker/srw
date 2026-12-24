@@ -121,6 +121,27 @@ test.describe('the New chat screen', () => {
     expect((await fixtureState(page)).legionReads).toEqual(['frames=9&dots=9']);
   });
 
+  test('the line above the input names the last session’s project and the workspace, with room for the longest name', async ({page}) => {
+    const {width} = page.viewportSize()!;
+    const projectName = 'Research and Development Platform, Northern Region (2026/2027)';
+    const threads = [{id: 't1', user_id: '55555555-5555-4555-8555-555555555555', project_id: PROJECT.platform, status: 'active', last_activity: '2026-12-02T10:00:00Z', metadata: {}}];
+    await open(page, {scenario: {projectName, threads}});
+    await waitForCentre(page, 'legion');
+    const project = page.locator('[data-testid="draft-project"] select');
+    await expect(project).toHaveValue(PROJECT.platform);
+    await expect(page.getByTestId('draft-workspace')).toHaveText(/Container \((because|weil)/);
+    await expect(page.getByTestId('draft-connect-cloud')).toHaveAttribute('href', '/datasources');
+    const line = await box(page.getByTestId('draft-target'));
+    const parts = await Promise.all(['draft-project', 'draft-workspace', 'draft-connect-cloud'].map((id) => box(page.getByTestId(id))));
+    for (const part of parts) {
+      expect(part.left).toBeGreaterThanOrEqual(line.left - 1);
+      expect(part.right).toBeLessThanOrEqual(line.right + 1);
+    }
+    // A phone keeps all three on one row; the wider screens may take two.
+    if (width <= 768) expect(line.height).toBeLessThanOrEqual(56);
+    await assertLanding(page, 'the longest project name');
+  });
+
   test('a refused create keeps Retry sending on screen', async ({page}, info) => {
     const viewport = page.viewportSize()!;
     await open(page, {scenario: {create: 'refuse'}});

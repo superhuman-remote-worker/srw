@@ -793,6 +793,51 @@ class TestResumeReprovisionFailsLoudly:
         assert len(recorder.failures) == 1
         assert "config_name" in recorder.failures[0]["reason"]
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("legacy", [False, True])
+    async def test_resume_starts_no_agent_for_a_vm_that_failed_for_good(
+        self, user_a, fake_request, legacy
+    ):
+        """End drops a failed VM; a row that still carries one shows its error."""
+        from tests._b09_control_seams import resume_thread
+
+        thread_row = _preparable_thread(
+            user_id=str(user_a["id"]),
+            status="ended",
+            config_name="session_base",
+            metadata={
+                "config_override": {"workspace": {"backend": "vm"}},
+                "vm": {"status": "failed", "error": "No space on the VM host"},
+            },
+        )
+        db = _resume_db(user_a, thread_row)
+        tasks = _CollectingCreateTask()
+        recorder = _LifecycleRecorder()
+        provisioner = MagicMock(is_available=not legacy, in_cluster=not legacy)
+        provisioner.provision_agent = AsyncMock(return_value="pod")
+        persistent = MagicMock(is_available=True)
+        persistent.create_agent_pod = AsyncMock()
+
+        with (
+            _resume_stack(user_a, db, thread_row),
+            patch(
+                "orchestrator.services.agent_provisioner.agent_provisioner", provisioner
+            ),
+            patch(
+                "orchestrator.services.persistent_provisioner.persistent_provisioner",
+                persistent,
+            ),
+            patch("asyncio.create_task", tasks),
+            patch("orchestrator.services.session_lifecycle.emit", recorder),
+        ):
+            await resume_thread(THREAD_ID, fake_request)
+            assert await tasks.drain("_reprovision") == 1
+
+        provisioner.provision_agent.assert_not_awaited()
+        persistent.create_agent_pod.assert_not_awaited()
+        assert len(recorder.failures) == 1
+        assert "No space on the VM host" in recorder.failures[0]["reason"]
+
 
 class TestMagicLinkWakeProvisioningFailsLoudly:
     """``_create_after_magic_link`` sits lexically inside

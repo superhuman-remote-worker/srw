@@ -50,6 +50,9 @@ from orchestrator.services.thread_interrupt_inbox import (
     admit_thread_interrupt,
     find_existing_thread_interrupt,
 )
+from orchestrator.services.thread_project_authorization import (
+    require_session_in_token_project,
+)
 from orchestrator.services.thread_turn_locks import ThreadTurnLocks
 
 logger = logging.getLogger(__name__)
@@ -135,6 +138,7 @@ async def thread_input(
     lane_thread = await pinned_forwarding.load_thread_for_owner(
         thread_id, user, store=store
     )
+    await require_session_in_token_project(request, store, user, lane_thread)
     if lane_thread.get("execution_lane") == LANE_STATELESS:
         if not body.content or not isinstance(body.content, str):
             raise HTTPException(

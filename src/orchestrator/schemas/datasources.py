@@ -121,7 +121,15 @@ class DatasourceUpdate(BaseModel):
     )
     description: str | None = Field(None, description="New description")
     connection_url: str | None = Field(None, description="New connection string")
-    credentials: dict[str, Any] | None = Field(None, description="New auth details")
+    credentials: dict[str, Any] | None = Field(
+        None,
+        description=(
+            "New auth details. Left out or empty = the stored ones are kept, "
+            "unless the address moves to another host (scheme, host or port): "
+            "then they are required, or the update is refused with "
+            "connector_secret_required"
+        ),
+    )
     cli_hint: str | None = Field(None, description="New CLI hint")
     default_branch: str | None = Field(None, description="New default branch")
     config: dict[str, Any] | None = Field(
@@ -180,7 +188,8 @@ class DatasourceTestRequest(BaseModel):
     ``ssh_key`` connector, the endpoint being typed (``connection_url`` and
     ``config``) is what Test reaches. For an MCP server, the URL and the
     ``credentials`` being typed (its transport and auth, a token included)
-    are. Either is validated like an update and never stored. Other connector
+    are; a URL on another host than the saved one needs the credentials too.
+    Either is validated like an update and never stored. Other connector
     types ignore it and test the saved row.
     """
 

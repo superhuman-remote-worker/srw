@@ -243,7 +243,7 @@ async def magic_link_post(
         permission_row = await conn.fetchrow(
             "UPDATE thread_permission_requests "
             "SET status = $2, decided_at = now(), decided_by = $3 "
-            "WHERE id = $1 AND status = 'pending' "
+            "WHERE id = $1 AND status = 'pending' AND tool_name <> 'email_send' "
             "RETURNING id, status, tool_call_id, tool_name, thread_id",
             consumed["approval_id"],
             decision,

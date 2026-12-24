@@ -322,7 +322,8 @@ test('keeps what was being written while another job is open', async ({page}) =>
 test('the stops that are not results offer their own way on', async ({page}) => {
   await openResult(page, JOB.pause);
   await expect(page.getByTestId('review-phase-boundary')).toBeVisible();
-  await expect(page.locator('.dock').getByRole('button', {name: 'Continue'})).toBeVisible();
+  await page.locator('.dock').getByRole('button', {name: 'Approve and continue'}).click();
+  await expect(page.locator('.message')).toHaveText('The agent continues.');
   await openResult(page, JOB.vm);
   await expect(page.getByTestId('review-vm-upgrade')).toContainText('sudo apt-get install -y ffmpeg');
   await expect(page.getByTestId('review-approve')).toHaveCount(0);
@@ -350,6 +351,72 @@ test('a job that stopped can go on from its page', async ({page}) => {
   await expect(page.getByTestId('result-reason')).toHaveCount(0);
   await openResult(page, JOB.working);
   await expect(page.getByTestId('review-restart')).toHaveCount(0);
+});
+
+test('files that are not saved are given up only by someone who was asked', async ({page}) => {
+  await page.route(`**/api/jobs/${JOB.failed}`, async (route) => {
+    const answer = await route.fetch();
+    await route.fulfill({
+      response: answer,
+      json: {
+        ...(await answer.json()),
+        workspace_lifecycle: {
+          state: 'unsaved',
+          reason_code: 'snapshot_failed',
+          next_retry_at: '2026-12-22T14:00:00Z',
+          kept_until: '2026-12-29T13:00:00Z',
+        },
+      },
+    });
+  });
+  const sent: unknown[] = [];
+  await page.route(`**/api/jobs/${JOB.failed}/resume`, (route) => {
+    const body = route.request().postDataJSON();
+    sent.push(body);
+    return body.discard_unsaved_files
+      ? route.fulfill({json: {status: 'paused', job_id: JOB.failed}})
+      : route.fulfill({status: 409, json: {detail: {code: 'workspace_files_not_saved', message: 'fixture'}}});
+  });
+  await openResult(page, JOB.failed);
+  await expect(page.getByTestId('result-files-unsaved')).toContainText('Files not saved');
+
+  const again = page.getByTestId('review-restart').getByRole('button');
+  await again.click();
+  const question = page.getByRole('dialog');
+  await expect(question).toContainText('The files of this job are not saved yet');
+  await question.getByRole('button', {name: 'Wait'}).click();
+  await expect(question).toHaveCount(0);
+  await expect(page.locator('.message')).toHaveCount(0);
+  await expect(again).toBeFocused();
+  expect(sent).toEqual([{}]);
+
+  await again.click();
+  await question.getByRole('button', {name: 'Resume without these files'}).click();
+  await expect(page.locator('.message')).toHaveText('The agent continues.');
+  expect(sent).toEqual([{}, {}, {discard_unsaved_files: true}]);
+});
+
+test('an agent that could not do the task says so once, and its links save files', async ({page}) => {
+  await page.route(`**/api/jobs/${JOB.ready}/frozen`, (route) =>
+    route.fulfill({json: {freeze_type: 'job_complete', task_status: 'could_not_do'}}),
+  );
+  await page.route(`**/api/jobs/${JOB.ready}/result`, async (route) => {
+    const answer = await route.fetch();
+    await route.fulfill({
+      response: answer,
+      json: {...(await answer.json()), summary: 'There is no shell. See [the notes](output/notes.md).'},
+    });
+  });
+  await page.route(`**/api/jobs/${JOB.ready}/repo/file?*`, (route) =>
+    route.fulfill({json: {path: 'output/notes.md', content: '# Notes', encoding: 'utf-8', size: 7}}),
+  );
+  await openResult(page, JOB.ready);
+  await expect(page.getByTestId('result-verdict')).toHaveAttribute('data-state', 'problem');
+  await expect(page.getByText('The agent says it could not do the task.')).toHaveCount(1);
+
+  const saved = page.waitForEvent('download');
+  await page.getByTestId('result-summary').getByRole('button', {name: 'the notes'}).click();
+  expect((await saved).suggestedFilename()).toBe('notes.md');
 });
 
 test('a project viewer reads everything and decides nothing', async ({page}) => {

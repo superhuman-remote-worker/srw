@@ -15,7 +15,9 @@ def server_version(environment: Mapping[str, str] | None = None) -> dict[str, An
     from a checkout has neither and says so with the same words the MCP
     server's health report uses. ``cockpit_url`` is where a person opens what
     the API names (``COCKPIT_EXTERNAL_URL``), null when the installation does
-    not say.
+    not say. ``job_idempotency_key`` says that ``POST /api/jobs`` honours an
+    ``idempotency_key``: an older server ignores the field, so a client asks
+    before it repeats a creation whose answer it lost.
     """
     environment = os.environ if environment is None else environment
     cockpit_url = (environment.get("COCKPIT_EXTERNAL_URL") or "").strip().rstrip("/")
@@ -24,4 +26,5 @@ def server_version(environment: Mapping[str, str] | None = None) -> dict[str, An
         "source_revision": environment.get("SRW_SOURCE_REVISION") or "unavailable",
         "manifest_api_versions": [API_VERSION],
         "cockpit_url": cockpit_url or None,
+        "job_idempotency_key": True,
     }

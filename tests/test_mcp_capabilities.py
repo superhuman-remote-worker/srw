@@ -128,6 +128,9 @@ def test_capability_contract_records_required_risk_and_transport_fields() -> Non
         if contract.read_only:
             assert not contract.destructive
             assert contract.idempotent
+        elif name in ("create_job", "create_project_job"):
+            # Safe to repeat: the request carries an idempotency key.
+            assert "idempotency key" in contract.retry_policy
         else:
             assert "single attempt" in contract.retry_policy
 

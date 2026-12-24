@@ -294,7 +294,12 @@ async def test_real_postgres_generic_job_is_excluded_from_orphan_claim_and_resum
         "INSERT INTO srw_execution_specs VALUES('Job',$1,'generic')", generic
     )
     assert await db.pause_job(str(generic)) is False
-    assert await db.resume_pinned_job_in_process(str(generic)) is False
+    assert (
+        await db.resume_pinned_job_in_process(
+            str(generic), expected_status="processing"
+        )
+        is False
+    )
     with pytest.raises(HTTPException) as deletion:
         await db.delete_job(str(generic))
     assert deletion.value.status_code == 409

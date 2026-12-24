@@ -27,6 +27,7 @@ from shared.operator_pause_hold import (
     LAST_OPERATOR_PAUSE_HOLD_CONTEXT_KEY,
     OPERATOR_PAUSE_HOLD_CONTEXT_KEY,
 )
+from shared.phase_boundary_approval import PHASE_APPROVAL_KEY
 from shared.workspace_contract import (
     WORKSPACE_CONTRACT_CONTEXT_KEY,
     WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY,
@@ -85,6 +86,12 @@ _SERVER_OWNED_RAW_CREATE_CONTEXT_KEYS = (
         # it; a seeded one would park a job (or an agent's child) forever.
         OPERATOR_PAUSE_HOLD_CONTEXT_KEY,
         LAST_OPERATOR_PAUSE_HOLD_CONTEXT_KEY,
+        # The count of automatic new starts; only the retry itself writes it.
+        "_workspace_start_retry",
+        # A finished job's workspace that is kept; only its teardown writes it.
+        "_unsaved_workspace",
+        # Only a person's approval of the stop it names writes it.
+        PHASE_APPROVAL_KEY,
         # The main cloud's checkout and outbox are decided by admission from
         # the attached connectors (services.job_cloud_checkout); a seeded
         # checkout would copy and capture a folder no connector granted.
@@ -178,11 +185,15 @@ PUBLIC_JOB_CONTEXT_RESERVED_KEYS = {
     # the first critic's brief and can trip the cap/no-progress escalation on
     # round one, so it is stripped alongside its `verification_target` pair.
     "verification_rounds",
+    "verification_skipped",
     "verification_target",
     "vm",
     "workspace_container",
     OPERATOR_PAUSE_HOLD_CONTEXT_KEY,
     LAST_OPERATOR_PAUSE_HOLD_CONTEXT_KEY,
+    "_workspace_start_retry",
+    "_unsaved_workspace",
+    PHASE_APPROVAL_KEY,
 }
 
 PUBLIC_JOB_CONFIG_RESERVED_KEYS = {

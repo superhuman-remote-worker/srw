@@ -12,7 +12,7 @@ import {
   viewChild,
 } from '@angular/core';
 import {takeUntilDestroyed} from '@angular/core/rxjs-interop';
-import {catchError, forkJoin, of} from 'rxjs';
+import {catchError, finalize, forkJoin, of} from 'rxjs';
 import {DatePipe} from '@angular/common';
 import {ActivatedRoute, ParamMap, Router} from '@angular/router';
 import {ApiService} from '../../core/services/api.service';
@@ -31,6 +31,7 @@ import {VMCreationWaitComponent} from '../../core/components/vm-creation-wait.co
 import {
   JobDetailPanelComponent,
   type JobDetailState,
+  waitingReason,
 } from './job-detail-panel.component';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
 import {AppButtonComponent} from '../../ui/button';
@@ -39,6 +40,7 @@ import {AppInputComponent} from '../../ui/input';
 import {AppSpinnerComponent} from '../../ui/spinner';
 import {AppIconComponent} from '../../ui/icon';
 import {AppIconButtonComponent} from '../../ui/icon-button';
+import {AppConfirmNameDialogComponent} from '../../ui/confirm-name-dialog';
 import {AppDialogComponent} from '../../ui/dialog';
 import {AppToastService} from '../../ui/toast';
 import {AppMenuComponent, AppMenuItemComponent, AppMenuTriggerDirective} from '../../ui/menu';
@@ -76,7 +78,7 @@ import {JobCloudAction, jobCloudAction} from '../../core/util/job-cloud';
 import {newRequestId} from '../../core/util/request-id';
 import {jobWorkspaceUrl} from '../../core/util/job-workspace-url';
 import {JOB_TITLE_MAX_LENGTH, jobDisplayName, jobMayStillBeNamed, jobNameSuggestion} from '../../core/util/job-name';
-import {plansInPhases} from '../../core/util/phases';
+import {worksWithoutPhases} from '../../core/util/phases';
 import {AppInlineEditableTextComponent} from '../../ui/inline-editable-text';
 import {mayChangeJob, projectRoles} from '../../core/util/job-control';
 import {uuidParam} from '../../core/util/uuid-param';
@@ -131,6 +133,7 @@ export type {JobCloudAction};
     AppSpinnerComponent,
     AppIconComponent,
     AppIconButtonComponent,
+    AppConfirmNameDialogComponent,
     AppDialogComponent,
     AppMenuComponent,
     AppMenuItemComponent,
@@ -279,7 +282,7 @@ export type {JobCloudAction};
               @for (row of displayRows(); track row.kind + ':' + row.job.id) {
                 @if (row.kind === 'detail') {
                   <tr class="detail-row">
-                    <td colspan="5">
+                    <td [attr.colspan]="shownColumns()">
                       <app-job-detail-panel
                         [job]="row.job"
                         [data]="jobDetails()[row.job.id] ?? null"
@@ -331,6 +334,7 @@ export type {JobCloudAction};
                       <span class="prompt-text" data-testid="job-name">
                         @if (canChange(row.job)) {
                           <app-inline-editable-text
+                            class="two-lines"
                             [value]="jobName(row.job)"
                             [editValue]="jobNameSuggestion(row.job)"
                             [maxLength]="jobTitleMaxLength"
@@ -347,15 +351,6 @@ export type {JobCloudAction};
                       {{ row.job.id }}
                       @if (row.isChild && row.job.config_name) {
                         <span class="config-badge">{{ row.job.config_name }}</span>
-                      }
-                      <!-- Jobs that plan in phases only: off is the default,
-                           and an unknown value (null) gets no badge either. -->
-                      @if (plansInPhases(row.job)) {
-                        <span
-                          class="config-badge phases-badge"
-                          data-testid="job-phases-badge"
-                          [title]="'jobs.tooltip.phasesBadge' | transloco"
-                        >{{ 'jobs.phasesBadge' | transloco }}</span>
                       }
                     </div>
                     @if (row.job.workspace_contract) {
@@ -414,6 +409,11 @@ export type {JobCloudAction};
                     @if (row.job.status === 'paused' && row.job.error_message && !row.job.vm_creation && !row.job.workspace_creation && !row.job.workspace_recovery) {
                       <div class="job-error" [style.padding-left.px]="row.isChild ? 16 : 0" [title]="row.job.error_message">
                         {{ 'jobs.detail.pausedReason' | transloco }}: {{ row.job.error_message }}
+                      </div>
+                    }
+                    @if (!row.job.workspace_creation && waitingReason(row.job); as waiting) {
+                      <div class="workspace-recovery attention" [style.padding-left.px]="row.isChild ? 16 : 0">
+                        {{ 'jobs.detail.waitingReason' | transloco }}: {{ waiting }}
                       </div>
                     }
                   </td>
@@ -596,7 +596,7 @@ export type {JobCloudAction};
                 </tr>
                 @if (promoteJobId() === row.job.id) {
                   <tr class="promote-row" (click)="$event.stopPropagation()">
-                    <td colspan="5">
+                    <td [attr.colspan]="shownColumns()">
                       <div class="promote-form">
                         <app-input
                           size="sm"
@@ -691,6 +691,18 @@ export type {JobCloudAction};
           </app-button>
         </div>
       </app-dialog>
+
+      <!-- A finished job's files could not be saved: wait, or give them up. -->
+      <app-confirm-name-dialog
+        [open]="unsavedResumeJobId() !== null"
+        [title]="'jobs.unsavedResume.title' | transloco"
+        [message]="'jobs.unsavedResume.message' | transloco"
+        [cancelLabel]="'jobs.unsavedResume.dismiss' | transloco"
+        [confirmLabel]="'jobs.unsavedResume.confirm' | transloco"
+        confirmVariant="danger"
+        (confirmed)="resumeWithoutUnsavedFiles()"
+        (dismissed)="unsavedResumeJobId.set(null)"
+      />
     </div>
   `,
   styles: [
@@ -948,11 +960,6 @@ export type {JobCloudAction};
         flex-shrink: 0;
       }
 
-      .config-badge.phases-badge {
-        background: color-mix(in srgb, var(--info) 15%, transparent);
-        color: var(--info);
-      }
-
       .delegation-badge {
         display: inline-block;
         padding: 1px 5px;
@@ -1189,6 +1196,18 @@ export type {JobCloudAction};
           flex-wrap: wrap;
         }
 
+        /* A long status ("Prüfung ausstehend") takes a second line instead of
+           covering the kebab. */
+        .status-cell-inner app-badge {
+          flex-shrink: 1;
+          height: auto;
+          min-height: 20px;
+          padding-block: 3px;
+          line-height: 1.2;
+          white-space: normal;
+          overflow-wrap: anywhere;
+        }
+
         /* Job description: the only identifier on mobile (id + created columns
            are hidden), so let it wrap to two lines instead of a ~15-char
            single-line ellipsis. */
@@ -1230,12 +1249,21 @@ export type {JobCloudAction};
           overflow-x: hidden;
         }
       }
+
+      /* On a phone the shares above are narrower than the longest one-word
+         status ("Fehlgeschlagen") and the 44px kebab. */
+      @media (max-width: 480px) {
+        .col-prompt { width: auto; }
+        .col-status { width: 120px; }
+        .col-actions { width: 56px; }
+      }
     `,
   ],
 })
 export class JobListComponent implements OnInit, OnDestroy {
   readonly workspaceCreationMessageKey = workspaceCreationMessageKey;
   readonly workspaceCreationMessageParams = workspaceCreationMessageParams;
+  readonly waitingReason = waitingReason;
   private readonly api = inject(ApiService);
   private readonly liveSessionService = inject(LiveSessionService);
   private readonly data = inject(DataService);
@@ -1244,6 +1272,9 @@ export class JobListComponent implements OnInit, OnDestroy {
   private readonly projectNameOf = injectProjectName();
   private readonly router = inject(Router);
   protected readonly viewport = inject(ViewportService);
+  /** Project and Created are hidden on a phone. A row that spans hidden columns
+   *  takes width from the ones that show, and the job's name went with it. */
+  protected readonly shownColumns = computed(() => (this.viewport.isMobile() ? 3 : 5));
   /** The Jobs list's Resume rule, for the button and the row menu. */
   protected readonly canResumeFromJobsList = canResumeFromJobsList;
   private readonly route = inject(ActivatedRoute);
@@ -1320,6 +1351,8 @@ export class JobListComponent implements OnInit, OnDestroy {
   // Themed confirm-dialog state (delete + cancel), replacing the old inline
   // two-tap confirms — consistent with the Sessions page.
   readonly confirmDeleteOpen = signal(false);
+  /** The job whose Resume was refused because its files are not saved. */
+  readonly unsavedResumeJobId = signal<string | null>(null);
   readonly confirmCancelOpen = signal(false);
   readonly pendingJob = signal<JobSummary | null>(null);
 
@@ -1468,11 +1501,17 @@ export class JobListComponent implements OnInit, OnDestroy {
         this.reloadOpenPanels({liveOnly: true});
       }
     }, 30000);
+    this.taskListInterval = setInterval(() => {
+      if (this.canPoll()) this.refreshOpenTaskLists();
+    }, JobListComponent.TASK_LIST_REFRESH_MS);
   }
 
   ngOnDestroy(): void {
     if (this.refreshInterval) {
       clearInterval(this.refreshInterval);
+    }
+    if (this.taskListInterval) {
+      clearInterval(this.taskListInterval);
     }
     if (this.nameWatch) {
       clearTimeout(this.nameWatch);
@@ -1543,6 +1582,42 @@ export class JobListComponent implements OnInit, OnDestroy {
       const wantSubtree = state.subtreeAttempted;
       this.loadJobDetail(jobId, true);
       if (wantSubtree) this.loadSubtreeUsage(jobId, true);
+    }
+  }
+
+  /** How soon a step the agent ticks shows in an open panel. */
+  private static readonly TASK_LIST_REFRESH_MS = 5000;
+  private taskListInterval: ReturnType<typeof setInterval> | null = null;
+  /** Open panels whose task list is being asked for right now. */
+  private readonly taskListReads = new Set<string>();
+
+  /**
+   * Keep the task list of a running job live while its panel is open.
+   *
+   * One light read, between the panel's own 30s refreshes. A job that plans in
+   * phases keeps no such list unless its config gives it one, so it is asked
+   * again only once it has steps.
+   */
+  private refreshOpenTaskLists(): void {
+    const running = new Set(
+      this.jobs().filter((job) => job.status === 'processing').map((job) => job.id),
+    );
+    for (const jobId of this.expandedJobIds()) {
+      const state = this.jobDetails()[jobId];
+      if (!running.has(jobId) || !state || state.loading || state.refreshing) continue;
+      if (this.taskListReads.has(jobId)) continue;
+      if (!worksWithoutPhases(state.detail) && !state.progress?.tasks?.length) continue;
+      this.taskListReads.add(jobId);
+      this.api
+        .getJobProgress(jobId)
+        .pipe(
+          takeUntilDestroyed(this.destroyRef),
+          finalize(() => this.taskListReads.delete(jobId)),
+        )
+        .subscribe((progress) => {
+          if (!progress) return;
+          this.jobDetails.update((cache) => ({...cache, [jobId]: {...cache[jobId], progress}}));
+        });
     }
   }
 
@@ -1661,8 +1736,6 @@ export class JobListComponent implements OnInit, OnDestroy {
   readonly jobName = jobDisplayName;
   readonly jobNameSuggestion = jobNameSuggestion;
   readonly jobTitleMaxLength = JOB_TITLE_MAX_LENGTH;
-  /** Rows of jobs that plan in phases carry a badge. */
-  readonly plansInPhases = plansInPhases;
 
   /** Rename from the row's pencil: shown at once, put back if the server refuses. */
   onRenameJob(job: JobSummary, title: string): void {
@@ -2006,16 +2079,7 @@ export class JobListComponent implements OnInit, OnDestroy {
       }
 
       if (result.status === 'available' || result.status === 'expired' || result.status === 'failed') {
-        // Start a new session
-        this.api.startIdeSession(jobId).subscribe((startResult) => {
-          if (!startResult || startResult.status === 'unavailable' || startResult.status === 'failed') {
-            this.removeIdeLoading(jobId);
-            if (startResult?.error) this.toast.warning(startResult.error);
-            return;
-          }
-          // Poll until active
-          this.pollIdeSession(jobId);
-        });
+        this.startIde(jobId);
         return;
       }
 
@@ -2029,6 +2093,18 @@ export class JobListComponent implements OnInit, OnDestroy {
       // told us; a button that silently does nothing reads as a broken page.
       this.removeIdeLoading(jobId);
       if (result.error) this.toast.warning(result.error);
+    });
+  }
+
+  private startIde(jobId: string, again = false): void {
+    this.api.startIdeSession(jobId).subscribe((startResult) => {
+      if (!startResult || startResult.status === 'unavailable' || startResult.status === 'failed') {
+        this.removeIdeLoading(jobId);
+        if (startResult?.error) this.toast.warning(startResult.error);
+        return;
+      }
+      // Poll until active
+      this.pollIdeSession(jobId, again);
     });
   }
 
@@ -2059,29 +2135,49 @@ export class JobListComponent implements OnInit, OnDestroy {
 
   readonly lifecycleReasonKey = workspaceLifecycleReasonKey;
 
-  private pollIdeSession(jobId: string): void {
+  private pollIdeSession(jobId: string, startedAgain = false): void {
     // Clear any existing poll for this job
     const existing = this.idePollingIntervals.get(jobId);
     if (existing) clearInterval(existing);
 
+    let attempts = 0;
+    const stop = () => {
+      clearInterval(interval);
+      this.idePollingIntervals.delete(jobId);
+    };
+    const giveUp = () => {
+      this.removeIdeLoading(jobId);
+      this.toast.warning(this.transloco.translate('jobs.lifecycle.wakeTimedOut'));
+    };
     const interval = setInterval(() => {
+      if (++attempts > 100) {
+        stop();
+        giveUp();
+        return;
+      }
       this.api.getIdeSession(jobId).subscribe((result) => {
-        if (!result) return;
+        // An answer that outlived its poll must not start or open anything.
+        if (!result || this.idePollingIntervals.get(jobId) !== interval) return;
 
         if (result.status === 'active' || result.status === 'idle') {
-          clearInterval(interval);
-          this.idePollingIntervals.delete(jobId);
+          stop();
           this.removeIdeLoading(jobId);
           if (result.code_server_url) {
             window.open(result.code_server_url, '_blank');
           }
         } else if (result.status === 'failed' || result.status === 'unavailable') {
-          clearInterval(interval);
-          this.idePollingIntervals.delete(jobId);
+          stop();
           this.removeIdeLoading(jobId);
           if (result.error) this.toast.warning(result.error);
+        } else if (result.status === 'available' && result.snapshot_type === 'workspace') {
+          // The job's own workspace fell asleep after the click: nothing is
+          // being prepared any more. Start it once more, never in a loop. Any
+          // other `available` is an IDE Pod that does not exist yet.
+          stop();
+          if (startedAgain) giveUp();
+          else this.startIde(jobId, true);
         }
-        // else 'restoring' — keep polling
+        // else 'restoring', or 'available' until the IDE's Pod exists — keep polling
       });
     }, 3000);
 
@@ -2097,14 +2193,14 @@ export class JobListComponent implements OnInit, OnDestroy {
   /**
    * Open a subjob picked from a panel's roster.
    *
-   * `viewJob` is what the row's own View button does, so a roster click behaves
-   * the same way. If the subjob also happens to be on screen as a row — which
-   * it is once the reader has widened the origin filter — its panel opens too,
-   * so the click lands somewhere visible rather than only changing state the
-   * workbench can see.
+   * The reader stays on the list. If the subjob also happens to be on screen as
+   * a row — which it is once the reader has widened the origin filter — its
+   * panel opens too, so the click lands somewhere visible rather than only
+   * changing state the workbench can see.
    */
   openSubjob(jobId: string): void {
-    this.viewJob(jobId);
+    this.data.setCurrentJob(jobId);
+    this.selectJob(jobId);
     if (!this.jobs().some((job) => job.id === jobId)) return;
     if (!this.expandedJobIds().has(jobId)) this.toggleExpand(jobId);
   }
@@ -2123,10 +2219,9 @@ export class JobListComponent implements OnInit, OnDestroy {
     this.patchFilters({origin: [...current, 'subjob']});
   }
 
+  /** "Open in Workbench": the workbench takes its job from the URL. */
   viewJob(jobId: string): void {
-    // Use DataService to switch to this job for workbench panels
-    this.data.setCurrentJob(jobId);
-    this.selectedJobId.set(jobId);
+    this.router.navigate(['/workbench'], {queryParams: {job: jobId}});
   }
 
   /** Open the create form (full page, mirrors Sessions' "New Session"). */
@@ -2201,11 +2296,24 @@ export class JobListComponent implements OnInit, OnDestroy {
     // The row can change between render and click (a VM creation stops
     // asking for a retry, a workspace leaves attention).
     if (job && !canResumeFromJobsList(job)) return;
-    this.api.resumeJob(jobId).subscribe((result) => {
-      if (result) {
-        this.refresh();
-      }
-    });
+    this.api
+      .resumeJob(jobId, undefined, undefined, {unsaved: () => this.unsavedResumeJobId.set(jobId)})
+      .subscribe((result) => {
+        if (result) {
+          this.refresh();
+        }
+      });
+  }
+
+  /** The person gave the unsaved files up: the job starts again from Git. */
+  resumeWithoutUnsavedFiles(): void {
+    const jobId = this.unsavedResumeJobId();
+    this.unsavedResumeJobId.set(null);
+    if (jobId === null) return;
+    // Refreshed on a refusal too: the kept workspace may be going by then.
+    this.api
+      .resumeJob(jobId, undefined, undefined, {discard: true})
+      .subscribe(() => this.refresh());
   }
 
   retryWorkspaceRecovery(job: JobSummary): void {

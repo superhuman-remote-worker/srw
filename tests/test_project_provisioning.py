@@ -22,6 +22,7 @@ implementation detail:
 from __future__ import annotations
 
 import asyncio
+import gc
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -32,6 +33,7 @@ from fastapi import HTTPException
 
 from orchestrator.schemas.projects import ExternalKnowledgeBase
 from orchestrator.services import project_provisioning as provisioning
+from orchestrator.services.cloud import CloudBackendError, CloudBackendErrorKind
 
 
 PROJECT_ID = str(uuid4())
@@ -1098,6 +1100,15 @@ class TestMemberSyncCreatesAccounts:
 # =============================================================================
 
 
+def _down() -> CloudBackendError:
+    return CloudBackendError(
+        CloudBackendErrorKind.UNAVAILABLE,
+        "connection error: All connection attempts failed",
+        backend="nextcloud",
+        retryable=True,
+    )
+
+
 class TestBackgroundRepair:
     @pytest.mark.asyncio
     async def test_a_throttled_coroutine_is_closed_not_leaked(self):
@@ -1115,6 +1126,67 @@ class TestBackgroundRepair:
         )
         await asyncio.gather(*list(deps.repair.bg_repair_tasks))
         assert ran == ["first"]
+
+    @staticmethod
+    async def _fail(deps: Any, key: str, exc: Exception) -> list[dict[str, Any]]:
+        """Run a repair that raises ``exc``; what asyncio itself reported."""
+
+        async def work() -> None:
+            raise exc
+
+        loop = asyncio.get_running_loop()
+        reported: list[dict[str, Any]] = []
+        previous = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _loop, context: reported.append(context))
+        try:
+            assert provisioning.fire_background_repair(key, work(), dependencies=deps)
+            # Only waited for: the test must not read the task's error itself.
+            await asyncio.wait(set(deps.repair.bg_repair_tasks), timeout=10)
+            await asyncio.sleep(0)
+            assert not deps.repair.bg_repair_tasks
+            gc.collect()
+            await asyncio.sleep(0)
+        finally:
+            loop.set_exception_handler(previous)
+        return reported
+
+    @pytest.mark.asyncio
+    async def test_a_cloud_outage_is_one_short_warning(self):
+        deps = _deps()
+        for user in ("u1", "u2", "u3"):
+            assert not await self._fail(deps, f"home-url:{user}:nextcloud", _down())
+
+        (warning,) = deps.logger.warning.call_args_list
+        text = warning.args[0] % warning.args[1:]
+        assert "home-url:u1:nextcloud" in text and "connection error" in text
+        assert not warning.kwargs.get("exc_info")
+
+    @pytest.mark.asyncio
+    async def test_the_next_period_and_another_failure_warn_again(self):
+        deps = _deps()
+        await self._fail(deps, "home-url:u1:nextcloud", _down())
+        await self._fail(deps, "project-heal:p1", _down())  # another repair
+        await self._fail(
+            deps,
+            "home-url:u2:nextcloud",
+            CloudBackendError(
+                CloudBackendErrorKind.AUTHENTICATION_FAILED, "no", backend="nextcloud"
+            ),
+        )
+        assert deps.logger.warning.call_count == 3
+
+        deps.repair.bg_repair_cooldown_s = 0.0  # the period is over
+        await self._fail(deps, "home-url:u1:nextcloud", _down())
+        assert deps.logger.warning.call_count == 4
+
+    @pytest.mark.asyncio
+    async def test_a_defect_keeps_its_traceback(self):
+        deps = _deps()
+        defect = KeyError("id")
+        assert not await self._fail(deps, "home-url:u1:nextcloud", defect)
+
+        (warning,) = deps.logger.warning.call_args_list
+        assert warning.kwargs["exc_info"] is defect
 
     @pytest.mark.asyncio
     async def test_the_cooldown_map_is_per_application(self):

@@ -322,13 +322,18 @@
     flex-wrap: wrap;
   }
   .editor-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .row {
     flex-direction: column;
   }
   .row-actions {
     align-self: stretch;
+    flex-wrap: wrap;
     justify-content: space-between;
+  }
+
+  .editor-actions {
+    flex-wrap: wrap;
   }
 }

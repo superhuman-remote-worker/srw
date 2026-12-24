@@ -196,7 +196,7 @@ jobs:
       - name: Install Helm
         uses: azure/setup-helm@v4
         with:
-          version: v3.17.0
+          version: v4.3.3
 
       - name: Build Helm dependencies
         run: |
@@ -256,7 +256,7 @@ jobs:
       - name: Install Helm
         uses: azure/setup-helm@v4
         with:
-          version: v3.17.0
+          version: v4.3.3
 
       - name: Build Helm dependencies
         run: |
@@ -269,6 +269,33 @@ jobs:
             exit 1
           fi
           echo "OK: invalid-values.yaml was correctly rejected by values.schema.json"
+
+  # ---------------------------------------------------------------------------
+  # The chart with Helm 3. Every other job uses Helm 4; operators may still
+  # install with Helm 3.12 or newer. Hard gate.
+  # ---------------------------------------------------------------------------
+  chart-helm-3:
+    needs: changes
+    if: needs.changes.outputs.chart == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Install Helm 3
+        uses: azure/setup-helm@v4
+        with:
+          version: v3.22.2
+
+      - name: Build Helm dependencies
+        run: bash scripts/helm-dependency-build.sh helm/
+
+      - name: Render every scenario
+        run: bash scripts/check-chart-renders.sh helm/
 
   # ---------------------------------------------------------------------------
   # CodeQL — static analysis for security vulnerabilities
@@ -720,6 +747,30 @@ jobs:
             THIRD_PARTY_LICENSES.patch
 
   # ---------------------------------------------------------------------------
+  # Migration lint — hard gate for the deploy. The orchestrator applies a new
+  # migration as soon as its pod starts, and from then on the checksum guard
+  # forbids changing the file. A finding that arrives after the deploy can only
+  # be excluded, never fixed. The range is everything main does not have yet, so
+  # a migration that failed once stays refused until it is fixed.
+  # ---------------------------------------------------------------------------
+  migration-lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - name: Lint the migrations main does not have yet
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin main
+          bash scripts/lint-changed-migrations.sh \
+            "$(git merge-base FETCH_HEAD "${{ github.sha }}")" "${{ github.sha }}"
+
+  # ---------------------------------------------------------------------------
   # Detect which components changed — build jobs only run when needed
   # ---------------------------------------------------------------------------
   changes:
@@ -903,9 +954,10 @@ jobs:
             echo "cockpit=false" >> "$GITHUB_OUTPUT"
           fi
 
-          # The development MCP test server (D5a) is tested on its own: it
-          # is never built or published, so it never moves the front's image.
-          if git diff --name-only "$BASE" HEAD -- 'drivers/mcp-test/' \
+          # The development MCP test server (D5a) and the echo driver are
+          # tested on their own: they are never built or published, so they
+          # never move the front's image.
+          if git diff --name-only "$BASE" HEAD -- 'drivers/mcp-test/' 'drivers/echo/' \
             '.github/workflows/develop.yml' | grep -q .; then
             echo "mcp-test=true" >> "$GITHUB_OUTPUT"
           else
@@ -1347,7 +1399,7 @@ jobs:
       - name: Install Helm
         uses: azure/setup-helm@v4
         with:
-          version: v3.17.0
+          version: v4.3.3
       - name: Build Helm dependencies
         run: |
           bash scripts/helm-dependency-build.sh helm/
@@ -1982,7 +2034,13 @@ jobs:
           ref: ${{ github.sha }}
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.22'
+          go-version: '1.26.12'
+      - name: Vet, test and audit sudo-gated
+        working-directory: vm/sudo-daemon
+        run: |
+          go vet ./...
+          go test -count=1 -race ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
       - name: Build sudo-gated (Go daemon)
         working-directory: vm/sudo-daemon
         run: |
@@ -2494,7 +2552,8 @@ jobs:
         working-directory: drivers/shim
         run: |
           go vet ./...
-          go test -count=1 ./...
+          go test -count=1 -race ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
       - uses: docker/setup-buildx-action@v3
         with:
           buildkitd-config-inline: |
@@ -2655,8 +2714,9 @@ jobs:
           cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ env.REPO_LOWER }}-harness-claude-code:buildcache-develop,mode=max,image-manifest=true,oci-mediatypes=true,compression=zstd,ignore-error=true
 
   # The development MCP server (D5a) the front's integration tests and the
-  # k3d gate run behind it: vetted and tested when it changes, never built or
-  # published, so a change to it alone republishes nothing.
+  # k3d gate run behind it, and the echo driver: vetted and tested when one
+  # changes, never built or published, so a change to them alone republishes
+  # nothing.
   test-mcp-test-server:
     needs: [changes]
     if: needs.changes.outputs.mcp-test-changed == 'true' || github.event_name == 'workflow_dispatch'
@@ -2677,6 +2737,14 @@ jobs:
         run: |
           go vet ./...
           go test -count=1 -race ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
+      # The echo driver a k3d gate hosts: also development only.
+      - name: Vet and test the echo driver
+        working-directory: drivers/echo
+        run: |
+          go vet ./...
+          go test -count=1 -race ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
 
   # srw, the command-line client (cli/): the same checks as on main, when the
   # client or one of its inputs changed. develop publishes no client; the
@@ -2768,6 +2836,7 @@ jobs:
         run: |
           go vet ./...
           go test -count=1 -race ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
       # The stdio bridge the same image carries (D5b): its modules are
       # checked against go.sum, then it is vetted and tested.
       - name: Vet and test the stdio bridge
@@ -2776,6 +2845,7 @@ jobs:
           go mod verify
           go vet ./...
           go test -count=1 -race ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
       # Its isolation tests need root (each binding's process runs as a
       # user of its own); as anyone else they are skipped.
       - name: Test the stdio bridge's isolation as root
@@ -2867,6 +2937,7 @@ jobs:
         run: |
           go vet ./...
           go test -count=1 -race ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
       - uses: docker/setup-buildx-action@v3
         with:
           buildkitd-config-inline: |
@@ -2951,6 +3022,7 @@ jobs:
         run: |
           go vet ./...
           go test -count=1 -race ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
       - uses: docker/setup-buildx-action@v3
         with:
           buildkitd-config-inline: |
@@ -3220,11 +3292,13 @@ jobs:
         run: |
           go vet ./...
           go test -count=1 -race ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
       - name: Vet and test the cloud mount supervisor
         working-directory: drivers/cloud-mount
         run: |
           go vet ./...
           go test -count=1 -race ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
       - uses: docker/setup-buildx-action@v3
         with:
           buildkitd-config-inline: |
@@ -3316,6 +3390,7 @@ jobs:
       - architecture
       - changes
       - dependency-audit
+      - migration-lint
       - test-python
       - test-cockpit
       - build-agent
@@ -3334,16 +3409,19 @@ jobs:
       - build-fuse-opener
       - chart-test
       - chart-schema-negative
+      - chart-helm-3
     if: >-
       always() && !cancelled() &&
       github.event_name == 'push' &&
       needs.architecture.result == 'success' &&
       needs.changes.result == 'success' &&
       needs.dependency-audit.result == 'success' &&
+      needs.migration-lint.result == 'success' &&
       needs.test-python.result != 'failure' && needs.test-python.result != 'cancelled' &&
       needs.test-cockpit.result != 'failure' && needs.test-cockpit.result != 'cancelled' &&
       needs.chart-test.result != 'failure' && needs.chart-test.result != 'cancelled' &&
-      needs.chart-schema-negative.result != 'failure' && needs.chart-schema-negative.result != 'cancelled'
+      needs.chart-schema-negative.result != 'failure' && needs.chart-schema-negative.result != 'cancelled' &&
+      needs.chart-helm-3.result != 'failure' && needs.chart-helm-3.result != 'cancelled'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -3366,7 +3444,7 @@ jobs:
       - name: Install Helm
         uses: azure/setup-helm@v4
         with:
-          version: v3.17.0
+          version: v4.3.3
 
       - name: Log in to GHCR
         uses: docker/login-action@v3

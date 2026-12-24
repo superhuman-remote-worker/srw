@@ -307,6 +307,41 @@ describe('SettingsComponent — unavailable model preferences', () => {
   });
 });
 
+describe('SettingsComponent — settings nothing reads', () => {
+  beforeAll(async () => {
+    await ɵresolveComponentResources(() => Promise.resolve(''));
+  });
+
+  it('offers the embedding model and no provider: the model brings its endpoint', () => {
+    const service = makeSettingsService();
+    // Still stored from the control that is gone.
+    service.preferences.set({ default_embedding_model: 'embed', embedding_provider: 'openrouter' });
+    const fixture = setup(service, true);
+    const labels = [...(fixture.nativeElement as HTMLElement).querySelectorAll('app-form-field')]
+      .map((field) => (field as unknown as { label: string }).label);
+    expect(labels).toContain('settings.preferences.embeddingModel');
+    expect(labels).not.toContain('settings.preferences.embeddingProvider');
+    expect(fixture.componentInstance.prefsDirty()).toBe(false);
+
+    fixture.componentInstance.savePreferences();
+    const saved = (service.updatePreferences.mock.calls as unknown as Record<string, unknown>[][])[0][0];
+    expect(saved['default_embedding_model']).toBe('embed');
+    expect(saved).not.toHaveProperty('embedding_provider');
+  });
+
+  it('saves only the notification channels a person can switch', () => {
+    const service = makeSettingsService();
+    const fixture = setup(service);
+    fixture.componentInstance.saveCommunication();
+    const [{ communication }] = (
+      service.updatePreferences.mock.calls as unknown as { communication: { channels: object } }[][]
+    )[0];
+    expect(Object.keys(communication.channels)).toEqual([
+      'email', 'ntfy', 'slack_webhook', 'discord_webhook',
+    ]);
+  });
+});
+
 describe('SettingsComponent — the legion switch', () => {
   // legion_view_on_the_new_chat_landing.md § The switch: its own section in
   // Settings → General, on the account, on unless the account says false.

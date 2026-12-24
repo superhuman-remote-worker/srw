@@ -302,6 +302,54 @@ class TestInlineCurationWiring:
         assert "messages" in result
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "metadata,cycle", [({"loop_iteration": 7}, 7), ({}, None), (None, None)]
+    )
+    async def test_convergence_gets_the_loops_cycle(
+        self, workspace_manager, metadata, cycle
+    ):
+        """The notes it verifies are stamped with it (last_verified_cycle)."""
+        from agent.graph import create_archive_phase_node
+        from agent.managers import TodoManager, PlanManager
+        from agent.core.context import ContextManager
+
+        config = _load_config("defaults")
+        config.context_management.compact_on_archive = False
+        config.extra["curator"] = {"enabled": True}
+        plan_manager = PlanManager(workspace_manager)
+        plan_manager.write("# Plan\n## Phase 1\nTest.\n")
+        ctx = ToolContext(workspace_manager=workspace_manager, config={})
+
+        archive_fn = create_archive_phase_node(
+            todo_manager=TodoManager(workspace_manager),
+            plan_manager=plan_manager,
+            config=config,
+            context_mgr=ContextManager(config),
+            auxiliary_llm=MagicMock(),
+            summarization_prompt="Summarize.",
+            tool_context=ctx,
+            workspace_manager=workspace_manager,
+            curation_prompt="You are a curator.",
+        )
+        state = {
+            "job_id": "test-job-123",
+            "iteration": 5,
+            "phase_number": 1,
+            "is_strategic_phase": False,
+            "messages": [],
+            "metadata": metadata,
+        }
+        service = "agent.services.knowledge_auxiliary"
+        with (
+            patch.object(ToolContext, "has_knowledge", return_value=True),
+            patch(f"{service}.curate_and_store_knowledge", new=AsyncMock()),
+            patch(f"{service}.assemble_and_converge_knowledge", new=AsyncMock()) as run,
+        ):
+            await archive_fn(state)
+
+        assert run.call_args.kwargs["current_cycle"] == cycle
+
+    @pytest.mark.asyncio
     async def test_no_curation_when_disabled(self, workspace_manager):
         """Verify no curation when curator.enabled is False."""
         from agent.graph import create_archive_phase_node

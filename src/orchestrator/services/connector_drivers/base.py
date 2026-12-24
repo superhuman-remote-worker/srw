@@ -42,6 +42,11 @@ from fastapi import HTTPException
 
 from orchestrator.services import datasource_config
 from orchestrator.services.connector_drivers import knowledge_note
+from orchestrator.services.connector_drivers.saved_secret import (
+    address_origin,
+    url_origins,
+)
+from orchestrator.services.connector_egress import EgressRefused, expand_rule
 from orchestrator.services.connector_secrets import RESERVED_FIELDS
 from shared.connectors.binding import BindingDescriptor
 from shared.connectors.platform import connector_name_for_agent
@@ -354,6 +359,9 @@ class DatasourceDriver:
     """
 
     spec: DriverSpec
+    #: Stored credentials no address ever receives (an SSH key signs in the
+    #: workspace's ssh-agent), so they stay when the address changes.
+    never_sent: frozenset[str] = frozenset()
 
     def __init__(self, spec: DriverSpec, *, serves_stored_type: bool = True) -> None:
         if not spec.legacy_type:
@@ -473,6 +481,43 @@ class DatasourceDriver:
         ``username`` and ``password``, a probe's ``secret``.
         """
         return top_level_leaves(credentials)
+
+    # -- where the secret goes (``saved_secret``) ---------------------------
+
+    def secret_addresses(self, row: Mapping[str, Any]) -> dict[str, str]:
+        """Where the stored secret is sent: the origin (scheme, host, port)
+        each field names, by the field's JSON pointer.
+
+        The default reads the connection URL, every URL in the config and
+        what the spec's egress rules take from the config, the only
+        destinations a driver's own pod may reach.
+        """
+        config = datasource_config.stored_json_object(row.get("config"))
+        found: dict[str, str] = {}
+        if str(row.get("connection_url") or "").strip():
+            found["/connection_url"] = address_origin(str(row["connection_url"]))
+        found.update(url_origins(config, "/config"))
+        for index, rule in enumerate(self.spec.egress):
+            try:
+                host, ports = expand_rule(rule, config)
+            except EgressRefused:
+                continue  # the config does not name it (yet)
+            found[f"/config/egress/{index}"] = f"{host}:{ports}"
+        return found
+
+    def saved_secrets(
+        self, credentials: Mapping[str, Any]
+    ) -> list[tuple[str | int, ...]]:
+        """Where stored credentials hold a secret that is sent somewhere:
+        the driver's leaves and whatever else is not plain configuration,
+        without :attr:`never_sent`."""
+        leaves = [path for path, _key in self.secret_leaves(credentials)]
+        known = {
+            *self.credential_config(credentials),
+            *(path[0] for path in leaves if len(path) == 1),
+        }
+        rest = [(name,) for name in credentials if name not in known]
+        return [path for path in leaves + rest if path[0] not in self.never_sent]
 
     # -- helpers shared by the built-in drivers -----------------------------
 

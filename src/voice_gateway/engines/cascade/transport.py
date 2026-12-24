@@ -151,7 +151,11 @@ class CallOutput(BaseOutputTransport):
         # Text frames arrive here in order with the audio: a sentence is
         # announced before its audio and its TTSTextFrame follows its audio.
         if isinstance(frame, TTSTextFrame):
-            self._open = None
+            if self._open is not None:
+                self._open = None
+            elif self._announced and self._announced[0].context_id == frame.context_id:
+                # No audio came for it: the caller never heard this sentence.
+                self._announced.popleft()
         elif isinstance(frame, AggregatedTextFrame) and frame.will_be_spoken:
             self._announced.append(_Sentence(frame.text.strip(), frame.context_id))
 

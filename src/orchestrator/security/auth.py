@@ -531,6 +531,7 @@ async def _resolve_pat(token: str, request: Request, db) -> dict:
     # For the auth bootstrap's ``credential`` block (services.identity).
     user["token_name"] = row.get("name")
     user["token_expires_at"] = row.get("expires_at")
+    owner_is_admin = bool(user.get("is_admin"))
     if token_scopes.ADMIN_SCOPE not in user["scopes"]:
         user["is_admin"] = False
     try:
@@ -543,7 +544,13 @@ async def _resolve_pat(token: str, request: Request, db) -> dict:
         await log_security_event(
             db,
             event_type="token_scope_denied",
-            user=user,
+            # The owner's real role, for this row only: on the returned user
+            # ``real_is_admin`` would open the admin gates to the token.
+            user={
+                **user,
+                "is_admin": owner_is_admin,
+                "real_is_admin": owner_is_admin,
+            },
             resource_type="api_route",
             resource_id=route[1] if route else None,
             detail=f"{exc.detail} (token scopes: {sorted(map(str, user['scopes']))})",

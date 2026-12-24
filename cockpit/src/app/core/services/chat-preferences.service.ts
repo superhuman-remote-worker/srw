@@ -11,6 +11,9 @@ const PLAYBACK_SPEED_KEY = 'cockpit:chat:playbackSpeed';
 const OFFICER_LENS_FOLDED_KEY = 'cockpit:chat:officerLensFolded';
 const CLOUD_FOLDERS_FOLDED_KEY = 'cockpit:chat:cloudFoldersFolded';
 const CANVAS_CHAT_PERCENT_KEY = 'cockpit:chat:canvasChatPercent';
+const CLOSED_CANVASES_KEY = 'cockpit:chat:closedCanvases';
+/** Sessions whose closed Canvas is remembered; the oldest entry goes first. */
+const CLOSED_CANVASES_KEPT = 100;
 
 /** The chat's share of the chat/Canvas split, in percent, and its bounds. */
 export const CANVAS_CHAT_PERCENT_DEFAULT = 40;
@@ -171,6 +174,38 @@ export class ChatPreferencesService {
     const value = clampChatPercent(percent);
     this.canvasChatPercent.set(value);
     this.writeString(CANVAS_CHAT_PERCENT_KEY, String(value));
+  }
+
+  /**
+   * The Canvas source the user closed in a session, or null. The page asks
+   * when that source arrives again (a return to the session, a reload), so a
+   * closed Canvas stays closed until something else is presented.
+   */
+  closedCanvasSource(threadId: string): string | null {
+    const source = this.readClosedCanvases()[threadId];
+    return typeof source === 'string' ? source : null;
+  }
+
+  /** Remember the closed source of a session's Canvas; null forgets it. */
+  setClosedCanvasSource(threadId: string, source: string | null): void {
+    const {[threadId]: previous, ...others} = this.readClosedCanvases();
+    if (source === null && previous === undefined) return;
+    const entries = Object.entries(others);
+    if (source !== null) entries.push([threadId, source]);
+    this.writeString(
+      CLOSED_CANVASES_KEY,
+      JSON.stringify(Object.fromEntries(entries.slice(-CLOSED_CANVASES_KEPT))),
+    );
+  }
+
+  private readClosedCanvases(): Record<string, unknown> {
+    if (!this.isBrowser) return {};
+    try {
+      const stored: unknown = JSON.parse(window.localStorage.getItem(CLOSED_CANVASES_KEY) ?? '{}');
+      return stored && typeof stored === 'object' ? {...stored} : {};
+    } catch {
+      return {}; // blocked or malformed — nothing is remembered
+    }
   }
 
   private readPercent(key: string, fallback: number): number {

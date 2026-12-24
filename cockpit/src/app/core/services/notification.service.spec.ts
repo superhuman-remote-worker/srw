@@ -1,4 +1,4 @@
-import {describe, expect, it, vi} from 'vitest';
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {Injector, NgZone, runInInjectionContext} from '@angular/core';
 import {HttpClient} from '@angular/common/http';
 import {TranslocoService} from '@jsverse/transloco';
@@ -63,6 +63,7 @@ describe('NotificationService — closed SSE recovery', () => {
       onopen: (() => void) | null = null;
       onerror: (() => void) | null = null;
       onmessage: (() => void) | null = null;
+      addEventListener = vi.fn();
       close = vi.fn(() => { this.readyState = 2; });
       constructor() { streams.push(this); }
     }
@@ -108,6 +109,7 @@ describe('NotificationService — closed SSE recovery', () => {
       readyState = 0;
       onopen: (() => void) | null = null;
       onerror: (() => void) | null = null;
+      addEventListener = vi.fn();
       close = vi.fn(() => { this.readyState = 2; });
       constructor() { streams.push(this); }
     }
@@ -138,6 +140,7 @@ describe('NotificationService — closed SSE recovery', () => {
       readyState = 0;
       onopen: (() => void) | null = null;
       onerror: (() => void) | null = null;
+      addEventListener = vi.fn();
       close = vi.fn(() => { this.readyState = 2; });
       constructor() { streams.push(this); }
     }
@@ -172,6 +175,7 @@ describe('NotificationService — closed SSE recovery', () => {
       static readonly CLOSED = 2;
       readyState = 0;
       onerror: (() => void) | null = null;
+      addEventListener = vi.fn();
       close = vi.fn(() => { this.readyState = 2; });
       constructor() { streams.push(this); }
     }
@@ -188,6 +192,92 @@ describe('NotificationService — closed SSE recovery', () => {
       (globalThis as any).EventSource = original;
       vi.useRealTimers();
     }
+  });
+});
+
+describe('NotificationService — a stream that dies without a close', () => {
+  class FakeEventSource {
+    static readonly CONNECTING = 0;
+    static readonly OPEN = 1;
+    static readonly CLOSED = 2;
+    readyState = 1;
+    onopen: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    onmessage: ((e: {data: string}) => void) | null = null;
+    private ping: (() => void) | null = null;
+    addEventListener(type: string, listener: () => void): void {
+      if (type === 'ping') this.ping = listener;
+    }
+    sendPing(): void { this.ping?.(); }
+    close = vi.fn(() => { this.readyState = 2; });
+    constructor() { streams.push(this); }
+  }
+  const original = globalThis.EventSource;
+  let streams: FakeEventSource[] = [];
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    streams = [];
+    (globalThis as any).EventSource = FakeEventSource;
+  });
+  afterEach(() => {
+    (globalThis as any).EventSource = original;
+    vi.useRealTimers();
+  });
+
+  const connected = () => {
+    const created = createService();
+    created.service.connectSSE();
+    streams[0].onopen!();
+    return created;
+  };
+  const feedLoads = (http: {get: ReturnType<typeof vi.fn>}) =>
+    http.get.mock.calls.filter(([, options]) => options?.params?.limit === '100').length;
+
+  it('reopens a silent stream once and reloads the feed it may have missed', async () => {
+    const {service, http} = connected();
+    await vi.advanceTimersByTimeAsync(95_000);
+
+    expect(streams).toHaveLength(2);
+    expect(streams[0].close).toHaveBeenCalledOnce();
+    expect(feedLoads(http)).toBe(0);
+    streams[1].onopen!();
+    expect(service.isConnected()).toBe(true);
+    expect(feedLoads(http)).toBe(1);
+    service.disconnectSSE();
+  });
+
+  it('leaves a stream alone while pings or frames arrive', async () => {
+    const {service, http} = connected();
+    for (let i = 0; i < 10; i++) {
+      await vi.advanceTimersByTimeAsync(30_000);
+      if (i % 2) streams[0].sendPing();
+      else streams[0].onmessage!({data: '{"type":"other"}'});
+    }
+    expect(streams).toHaveLength(1);
+    expect(http.get).not.toHaveBeenCalled();
+    service.disconnectSSE();
+  });
+
+  it.each([
+    ['the network comes back', () => window.dispatchEvent(new Event('online'))],
+    ['the tab becomes visible', () => document.dispatchEvent(new Event('visibilitychange'))],
+  ])('checks at once when %s', async (_case, wake) => {
+    const {service} = connected();
+    // A sleeping laptop: the clock moves on, the timers do not run.
+    vi.setSystemTime(Date.now() + 3_600_000);
+    wake();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(streams).toHaveLength(2);
+    service.disconnectSSE();
+  });
+
+  it('stops checking after an intentional disconnect', async () => {
+    const {service} = connected();
+    service.disconnectSSE();
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(streams).toHaveLength(1);
   });
 });
 

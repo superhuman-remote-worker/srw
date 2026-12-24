@@ -22,7 +22,6 @@ from tests._expert_catalog import patch_service_method
 from orchestrator.services import expert_catalog as expert_catalog_module
 
 
-import json
 import os
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -854,6 +853,26 @@ class TestResumeJobOnAgentRejection:
         resume_collaborators.conn.execute.assert_not_awaited()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("failing", ["delete_job_context_keys", "heartbeat"])
+    async def test_a_failed_write_after_acceptance_is_still_an_accepted_resume(
+        self, resume_collaborators, monkeypatch, failing
+    ):
+        """The agent runs the job: "not accepted" would queue it a second time."""
+        store = orchestrator.main.app.state.resources.postgres_db
+        monkeypatch.setattr(
+            store, failing, AsyncMock(side_effect=RuntimeError("database gone"))
+        )
+
+        assert (
+            await control_seams.resume_job_on_agent(
+                _job(context={"queued_feedback": "Use bullet points"}), _agent()
+            )
+            is True
+        )
+        store.delete_job_context_keys.assert_awaited_once()
+        store.heartbeat.assert_awaited_once()
+
+    @pytest.mark.asyncio
     async def test_rejected_resume_keeps_queued_feedback(self, resume_collaborators):
         _FakeAsyncClient.next_status = 409
 
@@ -1566,15 +1585,17 @@ class TestResumeEndpointGrantRecheck:
         grant_recheck_collaborators.queue_for_resume.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_transient_resolve_error_still_proceeds(
-        self, grant_recheck_collaborators
+    @pytest.mark.parametrize(
+        "collaborator", ["resolve_config", "enforce_dispatch_grants"]
+    )
+    async def test_an_outage_during_the_check_still_proceeds(
+        self, grant_recheck_collaborators, collaborator
     ):
-        """A plain transient error (DB blip, connection error) must still
-        resume the job — the fix is a narrowing of the broad handler, not a
-        reversal of the tolerate-and-proceed behaviour it was built for."""
-        grant_recheck_collaborators.resolve_config.side_effect = RuntimeError(
-            "connection reset by peer"
-        )
+        """An outage says nothing about the job. The resume goes on, and the
+        dispatcher checks again before anything runs."""
+        getattr(
+            grant_recheck_collaborators, collaborator
+        ).side_effect = ConnectionResetError("connection reset by peer")
 
         result = await control_seams.resume_job(
             MagicMock(), JOB_ID, job_controls_module.JobResumeRequest()
@@ -1586,6 +1607,26 @@ class TestResumeEndpointGrantRecheck:
             "agent_id": AGENT_ID,
         }
         grant_recheck_collaborators.delegate.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_a_grant_check_that_raises_fails_closed(
+        self, grant_recheck_collaborators
+    ):
+        """Neither a denial nor an outage: the check never answered, so the
+        job does not resume unchecked."""
+        grant_recheck_collaborators.enforce_dispatch_grants.side_effect = RuntimeError(
+            "unknown catalog type"
+        )
+
+        with pytest.raises(HTTPException) as ei:
+            await control_seams.resume_job(
+                MagicMock(), JOB_ID, job_controls_module.JobResumeRequest()
+            )
+
+        assert ei.value.status_code == 409
+        assert "RuntimeError: unknown catalog type" in ei.value.detail
+        grant_recheck_collaborators.delegate.assert_not_awaited()
+        grant_recheck_collaborators.queue_for_resume.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_grant_denied_still_403s(self, grant_recheck_collaborators):
@@ -1617,16 +1658,6 @@ class TestResumeEndpointGrantRecheck:
 
         assert result["status"] == "resumed"
         grant_recheck_collaborators.delegate.assert_awaited_once()
-
-    def test_json_decode_error_is_a_value_error_subclass(self):
-        """Pins the assumption the widened `except` relies on rather than
-        leaving it for a reader to trust: `json.JSONDecodeError` (raised by
-        the two `json.loads` calls below — the job's own `config_override`
-        string, and an expert row's stored `config`/`prompts` string) is a
-        `ValueError` subclass, so catching `ValueError` covers it without
-        naming it. If a future Python/json release ever changed this, this
-        test — not a production incident — would be the first to notice."""
-        assert issubclass(json.JSONDecodeError, ValueError)
 
     @pytest.mark.asyncio
     async def test_malformed_config_override_json_fails_closed(

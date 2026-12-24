@@ -822,6 +822,75 @@ class TestLiveAutomations:
         assert (await db.live_automation_for_connector(connector))["id"] == holder["id"]
 
     @pytest.mark.asyncio
+    async def test_a_line_must_be_available_in_the_automations_project(
+        self, db, monkeypatch
+    ):
+        """On save, and again when a paused automation is enabled: the same
+        policy rows admission reads for each call."""
+        from orchestrator.routers import automations as router
+
+        monkeypatch.setenv("EXPERTS_DB_ENABLED", "false")
+        owner = await _user(db)
+        await db.execute(
+            "UPDATE users SET is_approved = true WHERE id = $1", UUID(owner)
+        )
+        hotel, museum = await _project(db, owner), await _project(db, owner)
+        line = await db.create_datasource(
+            f"line-{uuid4().hex[:10]}",
+            "gpt_live_sip",
+            config={"model": MODEL},
+            credentials={"webhook_secret": SECRET},
+            created_by=owner,
+            scope_mode="projects",
+            project_ids=[museum],
+        )
+        monkeypatch.setattr(
+            router,
+            "require_approved_user",
+            AsyncMock(return_value={"id": owner, "is_admin": False}),
+        )
+        monkeypatch.setattr(router, "require_project_member", AsyncMock())
+        deps = router.AutomationsDependencies(
+            store=db,
+            gitea_client=None,
+            main_cloud_router=None,
+            trigger_dispatch=lambda: None,
+            project_job=None,
+        )
+        body = router.AutomationCreate(
+            name="Front desk",
+            trigger_type="live",
+            expert="receptionist",
+            prompt="Answer the line",
+            project_id=hotel,
+            primary_connector="telefon",
+            job_shape={
+                "execution": {
+                    "connectors": {"telefon": {"ref": {"uid": str(line["id"])}}}
+                }
+            },
+        )
+        with pytest.raises(HTTPException) as refused:
+            await router.create_automation(None, body, dependencies=deps)
+        assert refused.value.status_code == 422
+        assert line["name"] in refused.value.detail
+        assert "Live project" in refused.value.detail
+
+        await db.link_datasource_to_project(hotel, str(line["id"]))
+        created = await router.create_automation(None, body, dependencies=deps)
+        automation = str(created["id"])
+        await db.update_automation(automation, enabled=False)
+        await db.unlink_datasource_from_project(hotel, str(line["id"]))
+        with pytest.raises(HTTPException) as refused:
+            await router.resume_automation(None, automation, dependencies=deps)
+        assert refused.value.status_code == 422
+        assert (await db.get_automation(automation))["enabled"] is False
+
+        await db.link_datasource_to_project(hotel, str(line["id"]))
+        enabled = await router.resume_automation(None, automation, dependencies=deps)
+        assert enabled["enabled"] is True
+
+    @pytest.mark.asyncio
     async def test_the_daily_fire_budget(self, db):
         owner, connector = await _user(db), await _connector(db)
         row = await _automation(db, owner, connector, max_fires_per_day=2)

@@ -41,18 +41,20 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 
 from orchestrator.schemas.thread_admission import ThreadCreateRequest
 from orchestrator.security.access import (
     PROJECT_ARCHIVED_DETAIL,
     mcp_scope_project_id,
     project_is_archived,
+    require_personal_scope,
 )
 from orchestrator.services.config_drift import (
     acknowledged_drift_ids,
     strip_acknowledged,
 )
+from orchestrator.services.thread_mount_rows import durable_project_ids
 from shared.connectors.builtin import needs_knowledge_profile
 
 ONE_PROJECT_PER_SESSION_DETAIL = (
@@ -247,6 +249,28 @@ def thread_creation_project_ids(
     return requested
 
 
+async def session_in_project(
+    store: Any, thread: dict[str, Any], project_id: Any
+) -> bool:
+    """Whether the session belongs to this project and to no other, which is
+    what creation lets a token restricted to the project make. An older session
+    with several projects does not."""
+    mounts = await store.list_thread_mounts(str(thread["id"]))
+    return durable_project_ids(thread, legacy_mounts=mounts) == [str(project_id)]
+
+
+async def require_session_in_token_project(
+    request: Request, store: Any, user: dict[str, Any], thread: dict[str, Any]
+) -> None:
+    """Refuse a token restricted to one project on a session outside it."""
+    project = mcp_scope_project_id(user)
+    if project is None or await session_in_project(store, thread, project):
+        return
+    await require_personal_scope(
+        request, store, user, resource_type="thread", resource_id=str(thread["id"])
+    )
+
+
 async def thread_has_knowledge_scope(
     *,
     project_ids: list[str] | None,
@@ -276,6 +300,7 @@ __all__ = [
     "ThreadProjectStore",
     "authorize_thread_project_ids",
     "classify_thread_project_ids",
+    "require_session_in_token_project",
     "revalidate_thread_project_ids",
     "thread_creation_project_ids",
     "thread_has_knowledge_scope",

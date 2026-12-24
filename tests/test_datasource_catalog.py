@@ -190,7 +190,8 @@ def test_focused_connector_guides_keep_metadata_and_safety_boundaries():
     assert "leaving this empty shares the whole mailbox" in email
     assert "cannot be published" in email
     assert "email_autonomous_send" in email
-    assert "does not yet provide the planned human-approval queue" in email
+    assert "approve and send" in email
+    assert "approving a job never sends a draft" in email
 
     okf = bodies["datasources-okf"]
     assert "read-only to agents" in okf

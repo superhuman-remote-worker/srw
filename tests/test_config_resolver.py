@@ -1072,3 +1072,27 @@ def test_new_worker_blob_has_no_phase_prompt_segments_or_mode_keys():
     assert "strategic" not in blob["prompts"]
     assert "tactical" not in blob["prompts"]
     assert len(_phase_bindings(blob["agent"]["instruction_files"])) == 2
+
+
+@pytest.mark.parametrize("allowed", [[], ["email_list", "email_read"]])
+def test_expert_limits_dispatched_mail_tools(allowed):
+    row = _expert_row()
+    row["config"]["tools"] = {"email": allowed}
+    result = resolve_config(
+        base_config_name="persistent_defaults",
+        expert_row=row,
+        request_override={
+            "tools": {"email": ["email_list", "email_read", "email_send"]}
+        },
+        expert_type="session",
+    )
+    assert result["agent"]["tools"]["email"] == allowed
+    from agent.api.session_attach import apply_datasource_enrichment_to_resolved
+    from shared.runtime.core.loader import load_config_from_resolved
+
+    apply_datasource_enrichment_to_resolved(
+        result, {"email": ["email_list", "email_read", "email_send"]}
+    )
+    loaded = load_config_from_resolved(result)
+    assert loaded.tools.email == allowed
+    assert loaded.extra["_expert_email_tools"] == allowed

@@ -251,6 +251,7 @@ class TestFeedbackMessage:
 
         assert update["llm_call_baseline"] == 7
         assert update["plain_reply_streak"] == 0
+        assert update["job_tool_call_count"] == 0
 
 
 class TestContractBlock:

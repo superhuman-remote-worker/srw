@@ -3,13 +3,14 @@ import { signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { ActivatedRoute, Router, convertToParamMap } from '@angular/router';
 import { of, Subject, throwError } from 'rxjs';
-import { Expert, JobCreateRequest, Project } from '../../core/models/api.model';
+import { Expert, JobCreateRequest, Project, Thread } from '../../core/models/api.model';
 import { SESSION_TOOL_GROUPS_TIMEOUT_MS, SessionToolGroupsResponse } from '../../core/services/api.service';
 import { WorkspaceChoice } from '../../core/models/workspace-template.model';
 import { ApiService } from '../../core/services/api.service';
 import { CapabilitiesService } from '../../core/services/capabilities.service';
 import { ErrorMessageService } from '../../core/services/error-message.service';
 import { ModelService } from '../../core/services/model.service';
+import { SessionListService } from '../../core/services/session-list.service';
 import { UserService } from '../../core/services/user.service';
 import { JobArtifactService } from '../../core/services/job-artifact.service';
 import { ViewportService } from '../../core/services/viewport.service';
@@ -245,7 +246,7 @@ describe('JobCreateComponent utilities', () => {
  * note there about JIT and signal inputs).
  */
 describe('JobCreateComponent project picker', () => {
-  function setup(queryProject: string | null, deepLinked: Project | null = null) {
+  function setup(queryProject: string | null, deepLinked: Project | null = null, sessions: Partial<Thread>[] = []) {
     const errors = {translate: vi.fn((_e: unknown, k?: string) => k ?? '')};
     const api = {
       getProjects: vi
@@ -279,6 +280,7 @@ describe('JobCreateComponent project picker', () => {
         },
         {provide: Router, useValue: router},
         {provide: UserService, useValue: {currentUserId: signal('user-1'), currentUser: signal(null)}},
+        {provide: SessionListService, useValue: {readOwn: () => of(sessions)}},
         {provide: ErrorMessageService, useValue: errors},
         {provide: ModelService, useValue: models},
         {provide: ViewportService, useValue: {isMobile: signal(false)}},
@@ -343,6 +345,27 @@ describe('JobCreateComponent project picker', () => {
     api.getProjects.mockReturnValue(of([theirs, ACTIVE_PROJECT]));
     component['loadProjects']('user-1');
     expect(component.selectedProjectId()).toBe('proj-1');
+  });
+
+  it('starts in the project New chat would open in: the last Session’s, then the only other one', () => {
+    const hotel = {id: 'proj-hotel', name: 'Hotel Lindenhafen', status: 'active', is_default: false, user_role: 'editor'} as Project;
+    const lab = {...hotel, id: 'proj-lab', name: 'Lab'} as Project;
+    const {component, api} = setup(null, null, [
+      {user_id: 'user-1', project_id: 'proj-hotel', last_activity: '2026-12-02T10:00:00Z'},
+    ]);
+    (component as unknown as {userService: {currentUser: {set(u: unknown): void}}}).userService.currentUser.set({id: 'user-1'});
+    api.getProjects.mockReturnValue(of([ACTIVE_PROJECT, hotel, lab]));
+    component['loadProjects']('user-1');
+    expect(component.selectedProjectId()).toBe('proj-hotel');
+    // Emptying the form goes back to the same one.
+    component.onProjectIdChange('proj-lab');
+    component.resetForm();
+    expect(component.selectedProjectId()).toBe('proj-hotel');
+
+    const first = setup(null);
+    first.api.getProjects.mockReturnValue(of([ACTIVE_PROJECT, hotel]));
+    first.component['loadProjects']('user-1');
+    expect(first.component.selectedProjectId()).toBe('proj-hotel');
   });
 
   it('keeps a deep-linked archived project selected and flagged', () => {

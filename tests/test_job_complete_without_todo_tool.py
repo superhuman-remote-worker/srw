@@ -3,7 +3,7 @@
 The file check is one rule for every job: a listed file that is missing or
 empty refuses the call once per job, whatever the confidence, and the next
 call is accepted with the problem recorded (in the result and the decision
-record). A file under the 50-character floor is accepted with a warning.
+record). How short a file may be is the task's business.
 
 A job without ``todo_complete`` closes its one task with ``job_complete``. The
 tool reads the loaded tool list (``ToolContext._resolved_tool_names``) at call
@@ -86,32 +86,20 @@ async def _call(job_complete, deliverables, confidence=0.9):
 
 
 class TestShortFile:
+    """A one-line file can be the whole result; only an empty one is none."""
+
     @pytest.mark.asyncio
-    async def test_accepted_and_recorded_without_todo_complete(self, workspace):
-        workspace.write_file("output/note.md", "short")
-        job_complete, mgr = _job_complete(workspace, DIRECT_TASK_TOOLS)
+    @pytest.mark.parametrize("tools", [DIRECT_TASK_TOOLS, PHASED_TOOLS])
+    async def test_a_short_file_is_accepted_at_once(self, workspace, tools):
+        workspace.write_file("output/note.md", "42")
+        job_complete, mgr = _job_complete(workspace, tools)
 
         result = await _call(job_complete, ["output/note.md"])
 
-        warning = "Deliverable 'output/note.md' appears empty or trivial (5 bytes)"
-        assert result.startswith("Job marked as complete. It ends now.")
-        assert warning in result
-        assert _final_phase_data[JOB_ID]["deliverable_warnings"] == [warning]
-        assert mgr.all_complete()
-        for word in PHASE_WORDS:
-            assert word not in result
-
-    @pytest.mark.asyncio
-    async def test_accepted_and_recorded_with_todo_complete(self, workspace):
-        workspace.write_file("output/note.md", "short")
-        job_complete, mgr = _job_complete(workspace, PHASED_TOOLS)
-
-        result = await _call(job_complete, ["output/note.md"])
-
-        warning = "Deliverable 'output/note.md' appears empty or trivial (5 bytes)"
-        assert result.startswith("Phase marked as final. Completed the last todo")
-        assert warning in result
-        assert _final_phase_data[JOB_ID]["deliverable_warnings"] == [warning]
+        assert "ERROR" not in result
+        assert "output/note.md" not in result
+        assert _final_phase_data[JOB_ID]["confidence"] == 0.9
+        assert "deliverable_warnings" not in _final_phase_data[JOB_ID]
         assert mgr.all_complete()
 
 
@@ -137,9 +125,10 @@ class TestMissingOrEmptyFile:
         assert first == (
             "ERROR: The job is NOT marked as complete, because of these listed "
             f"deliverables:\n  - {warning}\n\n"
-            "Write the file, or correct the list: list only files that exist; an "
-            "empty list is valid. If a file could not be produced, leave it out "
-            "and say so in the summary. Then call job_complete again."
+            "Write the file, or correct the list: list only files that exist and "
+            "are not empty; an empty list is valid. If a file could not be "
+            "produced, leave it out and say so in the summary; do not write one "
+            "only to have something to list. Then call job_complete again."
         )
         # The number buys nothing, so the refusal must not mention it.
         assert "confidence" not in first

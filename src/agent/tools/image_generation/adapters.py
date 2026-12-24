@@ -287,7 +287,7 @@ def _default_client(section: Mapping[str, Any], base_url: str) -> httpx.AsyncCli
         raise ImageProviderError(
             "certificate",
             f"the image endpoint's pinned certificate can't be used ({exc}). "
-            "An admin must re-trust it in Admin \u2192 Models",
+            "An admin must re-trust it in Settings \u2192 Models",
         ) from exc
     return httpx.AsyncClient(
         timeout=httpx.Timeout(CALL_TIMEOUT_SECONDS, connect=15.0), **kwargs

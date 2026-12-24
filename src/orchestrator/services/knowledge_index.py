@@ -358,7 +358,7 @@ async def reindex_project_kb(
     if svc is None:
         dependencies.logger.warning(
             "kb_reindex: no embedding service resolvable for project %s — "
-            "skipping (check the system embedding in Admin → Models)",
+            "skipping (check the system embedding in Settings → Models)",
             project_id,
         )
         return {"status": "no-embedding-service"}

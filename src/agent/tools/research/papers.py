@@ -10,7 +10,7 @@ import logging
 import re
 import tempfile
 from pathlib import Path
-from typing import Any, List, Optional, TYPE_CHECKING
+from typing import Any, List, Literal, Optional, TYPE_CHECKING
 
 from shared.tool_catalog.definitions import (
     PAPER_TOOLS_METADATA as PAPER_TOOLS_METADATA,
@@ -71,7 +71,7 @@ def create_paper_tools(context: ToolContext) -> List[Any]:
     @tool
     async def search_papers(
         query: str,
-        source: str = "arxiv",
+        source: Literal["arxiv", "semantic_scholar"] = "arxiv",
         max_results: int = 10,
     ) -> str:
         """Search for academic papers.
@@ -96,7 +96,7 @@ def create_paper_tools(context: ToolContext) -> List[Any]:
     @tool
     async def download_paper(
         identifier: str,
-        identifier_type: str = "auto",
+        identifier_type: Literal["auto", "doi", "arxiv"] = "auto",
     ) -> str:
         """Download paper PDF to workspace documents folder.
 

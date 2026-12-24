@@ -346,6 +346,81 @@ class TestLiveConfigUpdateBoundSet:
         assert session.refresh_delegation_description() is False
 
 
+@pytest.mark.asyncio
+class TestLiveConfigUpdateReachesSubagents:
+    """The host handed to subagents was filled once at setup, so a subagent
+    that inherits its parent's model kept the old model and key after a live
+    model change."""
+
+    def _session(self):
+        from agent.subagents.host import SessionHost
+
+        session = _boot(_config())
+        session.auxiliary_llm = MagicMock(name="boot auxiliary")
+        session.tool_context.auxiliary_llm = session.auxiliary_llm
+        session.tool_context._parent_host = SessionHost(
+            thread_id=session.thread_id,
+            agent_type="persistent",
+            tool_context=session.tool_context,
+            auxiliary_llm=session.auxiliary_llm,
+            live_llm_config=session.config.llm,
+        )
+        return session
+
+    async def test_an_inheriting_subagent_gets_the_new_model_and_key(self, monkeypatch):
+        from agent.subagents.child import build_child_config
+
+        session = self._session()
+        host = session.tool_context._parent_host
+        mod, _broadcast, send = _handler_patches(monkeypatch, session)
+
+        with _binding_patches():
+            await mod._handle_config_update(
+                MagicMock(), {"llm": {"model": "gpt-5.6-sol", "api_key": "new-key"}}
+            )
+
+        send.assert_not_awaited()
+        assert session.tool_context._llm_config is session.config.llm
+        child = build_child_config(
+            {
+                "agent_id": "explorer",
+                "display_name": "Explorer",
+                "llm": {"model": "boot", "_inherit_llm": True},
+            },
+            live_llm_config=host.live_llm_config,
+        )
+        assert (child.llm.model, child.llm.api_key) == ("gpt-5.6-sol", "new-key")
+
+    async def test_subagents_compact_with_the_new_auxiliary_model(self, monkeypatch):
+        session = self._session()
+        boot_auxiliary = session.auxiliary_llm
+        mod, _broadcast, send = _handler_patches(monkeypatch, session)
+
+        with _binding_patches():
+            await mod._handle_config_update(
+                MagicMock(), {"auxiliary": {"model": "gpt-5.6-luna"}}
+            )
+
+        send.assert_not_awaited()
+        assert session.auxiliary_llm is not boot_auxiliary
+        assert session.tool_context.auxiliary_llm is session.auxiliary_llm
+        assert session.tool_context._parent_host.auxiliary_llm is session.auxiliary_llm
+
+    async def test_a_session_without_a_subagent_host_still_updates(self, monkeypatch):
+        session = _boot(_config())
+        assert session.tool_context._parent_host is None
+        mod, broadcast, send = _handler_patches(monkeypatch, session)
+
+        with _binding_patches():
+            await mod._handle_config_update(
+                MagicMock(), {"llm": {"model": "gpt-5.6-sol"}}
+            )
+
+        send.assert_not_awaited()
+        broadcast.assert_called_once()
+        assert session.tool_context._llm_config.model == "gpt-5.6-sol"
+
+
 class TestClaimAdvertisementReachesAWarmSession:
     """parallel_subagents.md §12 (WP3c): the orchestrator's fan-out switch is
     re-applied to a warm stateless session at every claim, in place. The

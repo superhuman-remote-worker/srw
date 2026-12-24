@@ -211,10 +211,12 @@ export class WorkspacePickerComponent {
   private readonly resolvedDefault = computed<{mode: Mode | null; template: string | null; layer: string}>(() => {
     const roleKey = this.role() === 'job' ? 'jobs' : 'sessions';
     const p = this.lastDefaultPreview();
-    // The Session's cloud connectors took its default up to a Container (the
-    // server's rule); the Project's defaults don't know its connectors.
-    if (p?.sources?.tier === 'cloud_connectors') {
-      return {mode: modeOf(p.backend), template: p.template_name ?? null, layer: 'cloud_connectors'};
+    // The Session's cloud connectors, or its Expert's shell tools, took its
+    // default up to a Container (the server's rules); the Project's defaults
+    // know neither.
+    const lifted = p?.sources?.tier;
+    if (p && (lifted === 'cloud_connectors' || lifted === 'expert_shell')) {
+      return {mode: modeOf(p.backend), template: p.template_name ?? null, layer: lifted};
     }
     const d = this.defaults();
     if (d) {

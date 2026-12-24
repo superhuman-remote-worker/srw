@@ -43,10 +43,24 @@ class JobResumeRequest(BaseModel):
     """Request body for resuming a failed or paused job."""
 
     feedback: str | None = Field(
-        None, description="Optional feedback to inject before resuming"
+        None,
+        description=(
+            "Feedback to inject before resuming. Required for a job that "
+            "stopped for a review (422 feedback_required without it): approve "
+            "the job if nothing should change."
+        ),
     )
     agent_id: str | None = Field(
         None, description="Override agent ID if original is offline"
+    )
+    discard_unsaved_files: bool = Field(
+        False,
+        description=(
+            "Resume a job whose workspace is kept because its files could not "
+            "be saved (409 workspace_files_not_saved): the kept workspace is "
+            "deleted with those files, and the job starts again from its Git "
+            "repository. Without a kept workspace it changes nothing."
+        ),
     )
 
 

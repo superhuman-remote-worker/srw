@@ -13,7 +13,8 @@ What travels with them:
   all-or-nothing: one without the other is a 400.
 * :func:`notification_sse_events` — the live stream. Its first byte is a
   ``: open`` comment so ``EventSource.onopen`` fires at once and buffering
-  proxies do not idle-timeout before the 30 s keepalive.
+  proxies do not idle-timeout before the first ``ping`` event, sent after 30 s
+  without a frame.
 * :func:`get_notification_detail` — the row plus its source's presentation
   payload, loaded through the ``source_kind`` registry so the centre never
   learns what a job or a sudo request *is*, plus the row's deferred channel
@@ -47,6 +48,10 @@ from orchestrator.schemas.notifications import (
     NotificationActRequest,
     NotificationSeenRequest,
 )
+from orchestrator.security.access import (
+    mcp_scope_project_id,
+    require_personal_scope,
+)
 from orchestrator.services.notification_catalog import (
     serialize_notification,
     source_loader,
@@ -59,6 +64,10 @@ from orchestrator.services.notification_service import (
 
 logger = logging.getLogger(__name__)
 
+# The Cockpit reopens a stream that stayed silent for two of these and a bit
+# (SSE_SILENCE_TIMEOUT_MS in cockpit notification.service.ts).
+SSE_PING_INTERVAL_SECONDS = 30
+
 
 @dataclass
 class NotificationApiDependencies:
@@ -66,6 +75,42 @@ class NotificationApiDependencies:
 
     store: Any
     notifier: Any
+
+
+def _token_project(user: dict[str, Any]) -> str | None:
+    """The one project the caller's token is restricted to, if it is."""
+    project = mcp_scope_project_id(user)
+    return None if project is None else str(project)
+
+
+async def _require_token_project(
+    request: Request,
+    notification_id: str,
+    *,
+    dependencies: NotificationApiDependencies,
+    user: dict[str, Any],
+) -> None:
+    """Refuse a token restricted to one project on a notification about other
+    work. One that is not the user's is not found, as for everybody."""
+    project = _token_project(user)
+    if project is None:
+        return
+    store = dependencies.store
+    row = await store.get_notification(notification_id)
+    if (
+        not row
+        or row.get("recipient_kind") != "user"
+        or str(row.get("recipient_id")) != str(user["id"])
+    ):
+        raise HTTPException(status_code=404, detail="Notification not found")
+    if not await store.notification_in_project(notification_id, project):
+        await require_personal_scope(
+            request,
+            store,
+            user,
+            resource_type="notification",
+            resource_id=notification_id,
+        )
 
 
 async def list_notifications(
@@ -89,6 +134,8 @@ async def list_notifications(
     (e.g. the officer card listing the pages about one officer thread).
     ``counts`` drives the bell. The feed is the only store: every producer
     records here, so there is no legacy view to merge any more.
+    A token restricted to one project gets the rows about that project's work,
+    and their counts.
     """
     try:
         if (source_kind is None) != (source_id is None):
@@ -105,6 +152,7 @@ async def list_notifications(
                 status=status,
                 source_kind=source_kind,
                 source_id=source_id,
+                project_id=_token_project(user),
             )
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
@@ -128,7 +176,10 @@ async def mark_notifications_seen(
     try:
         ids = [str(i) for i in body.ids][:200]
         updated = await dependencies.notifier.mark_seen(
-            recipient_kind="user", recipient_id=str(user["id"]), ids=ids
+            recipient_kind="user",
+            recipient_id=str(user["id"]),
+            ids=ids,
+            project_id=_token_project(user),
         )
         return {"updated": updated}
     except HTTPException:
@@ -154,17 +205,21 @@ async def notification_sse_events(
         try:
             # Kickstart: flush immediately so EventSource.onopen fires at once and
             # buffering proxies (Cloudflare Tunnel, Traefik) don't idle-timeout
-            # before the first byte — otherwise the next byte is the 30s keepalive
+            # before the first byte — otherwise the next byte is the 30s ping
             # below. Comments (`:`-prefixed) are ignored by EventSource.
             yield ": open\n\n"
             while True:
                 try:
-                    event = await asyncio.wait_for(queue.get(), timeout=30)
+                    event = await asyncio.wait_for(
+                        queue.get(), timeout=SSE_PING_INTERVAL_SECONDS
+                    )
                     if event is None:
                         break  # bridge lost its LISTEN authority; EventSource reconnects
                     yield f"data: {json.dumps(event)}\n\n"
                 except asyncio.TimeoutError:
-                    yield ": keepalive\n\n"
+                    # A named event, not a comment: the browser hides comments
+                    # from the page, which then cannot tell quiet from dead.
+                    yield "event: ping\ndata: {}\n\n"
                 except asyncio.CancelledError:
                     break
         finally:
@@ -196,6 +251,9 @@ async def get_notification_detail(
     The source loader is registered per ``source_kind``; the center never
     learns what a job or a sudo request is."""
     try:
+        await _require_token_project(
+            request, notification_id, dependencies=dependencies, user=user
+        )
         row = await dependencies.store.get_notification(notification_id)
         if (
             not row
@@ -246,6 +304,9 @@ async def mark_notification_read_v2(
 ) -> dict[str, Any]:
     """Explicit read stamp (also stamps seen). Idempotent."""
     try:
+        await _require_token_project(
+            request, notification_id, dependencies=dependencies, user=user
+        )
         row = await dependencies.notifier.mark_read(
             recipient_kind="user",
             recipient_id=str(user["id"]),
@@ -270,6 +331,9 @@ async def archive_notification(
 ) -> dict[str, Any]:
     """Hide a row from the feed without touching its resolution. Idempotent."""
     try:
+        await _require_token_project(
+            request, notification_id, dependencies=dependencies, user=user
+        )
         row = await dependencies.notifier.archive(
             recipient_kind="user",
             recipient_id=str(user["id"]),
@@ -301,6 +365,9 @@ async def act_on_notification(
     no-op here would look exactly like a working button.
     """
     try:
+        await _require_token_project(
+            request, notification_id, dependencies=dependencies, user=user
+        )
         try:
             outcome = await dependencies.notifier.act(
                 notification_id=notification_id,

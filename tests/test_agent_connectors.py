@@ -263,7 +263,8 @@ def test_a_type_no_driver_serves_has_no_descriptor():
         ({"type": "postgresql", "project_read_only": True}, "ReadOnly"),
         ({"type": "email"}, "draft"),
         ({"type": "email", "config": {"access": "send"}}, "send"),
-        ({"type": "email", "config": {"access": "bogus"}}, "read"),
+        # A mailbox is strict: a level it does not offer binds nothing.
+        ({"type": "email", "config": {"access": "bogus"}}, None),
         (
             {"type": "email", "config": {"access": "send"}, "project_read_only": True},
             "read",
@@ -278,7 +279,7 @@ def test_effective_access_follows_the_driver_levels(entry, access):
 
     assert effective_access(entry, spec_for_type(entry["type"])) == access
     if entry["type"] == "email":
-        assert email_effective_access(entry) == access
+        assert email_effective_access(entry) == (access or "read")
 
 
 def test_deliveries_keep_the_wire_entries_and_payload_order():

@@ -42,7 +42,7 @@ KEYED_URL = "https://gateway.internal/v1"
 
 MESSAGE = (
     "The model endpoint 'university-vllm' has a stored API key that can't be "
-    "decrypted. Re-add the key in Admin → Models."
+    "decrypted. Re-add the key in Settings → Models."
 )
 
 ENDPOINT_ROWS = {
@@ -280,7 +280,7 @@ class TestMessage:
         )
         assert text == (
             "The model endpoints 'one', 'two' have stored API keys that can't be "
-            "decrypted. Re-add the keys in Admin → Models."
+            "decrypted. Re-add the keys in Settings → Models."
         )
 
     def test_a_model_refusal_alongside_keeps_its_own_text(self):

@@ -9,6 +9,7 @@ export type JobResultState = 'ready' | 'look' | 'problem';
 
 /** Why the result is not simply ready, strongest first. */
 export type JobResultReasonCode =
+  | 'could_not_do'
   | 'deliverable_missing'
   | 'deliverable_empty'
   | 'check_failed'

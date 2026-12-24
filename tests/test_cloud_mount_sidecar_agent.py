@@ -303,6 +303,29 @@ async def test_end_requires_every_folder_to_confirm_its_flush():
 
 
 @pytest.mark.asyncio
+async def test_a_forced_end_names_what_the_folders_did_not_upload():
+    workspace = _Workspace(["project"])
+    workspace.status[0] = {"state": "mounted"}
+    workspace.live = {"project"}
+    watcher = _watcher(workspace, _cfg("project"), terminal=True)
+    workspace.drain_answer = {"state": "incomplete", "pending": 3, "files": ["a.txt"]}
+    entry = {"folder": "project", "count": 3, "files": ["a.txt"]}
+    with pytest.raises(SidecarMountError) as refused:
+        await watcher.retire_existing()
+    assert refused.value.__cause__.folders == [entry]
+    await watcher.retire_existing(abandon_uploads=True)
+    assert watcher.lost_uploads == [entry]
+    # A supervisor from before the names, and one that could not count.
+    workspace.drain_answer = {"state": "incomplete", "pending": -1}
+    await watcher.retire_existing(abandon_uploads=True)
+    assert watcher.lost_uploads == [{"folder": "project", "count": None, "files": []}]
+    # Given up for good by the supervisor itself: End was never held up.
+    workspace.drain_answer = {"state": "drained", "pending": 0, "lost": 1}
+    await watcher.retire_existing()
+    assert watcher.lost_uploads == [{"folder": "project", "count": 1, "files": []}]
+
+
+@pytest.mark.asyncio
 async def test_closing_never_raises_and_a_handoff_leaves_nothing_behind():
     workspace = _Workspace(["project"])
     workspace.status[0] = {"state": "mounted"}

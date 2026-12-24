@@ -16,6 +16,8 @@ from shared.orch_surface.formatters import (
     format_jobs,
     format_knowledge_note_detail,
     format_knowledge_notes,
+    format_knowledge_search,
+    format_knowledge_summary,
 )
 
 
@@ -83,6 +85,24 @@ class TestFormatKnowledgeNotes:
     def test_none_confidence_omits_line(self):
         out = format_knowledge_notes(self._note(None))
         assert "confidence:" not in out
+
+
+class TestDerivedNoteType:
+    """A type the note's file does not name is marked in every MCP answer."""
+
+    @pytest.mark.parametrize(
+        "flag,shown",
+        [({"note_type_derived": True}, "issue, derived"), ({}, "issue")],
+    )
+    def test_every_answer_marks_it(self, flag, shown):
+        note = {"note_id": "n1", "title": "A note", "note_type": "issue", **flag}
+        page = {"notes": [note], "total": 1, "query": "q"}
+        assert f"[{shown}] A note" in format_knowledge_notes(page)
+        assert f"[{shown}] A note" in format_knowledge_search(page)
+        assert f"[{shown}] A note" in format_knowledge_summary(
+            "p", {"total": 1, "recent": [note]}
+        )
+        assert f"Type: {shown}\n" in format_knowledge_note_detail(note)
 
 
 class TestFormatKnowledgeNoteDetail:

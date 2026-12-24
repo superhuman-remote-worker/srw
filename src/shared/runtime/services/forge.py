@@ -542,10 +542,24 @@ def _gitlab_project_path(owner: str, repo: str) -> str:
     return quote(f"{owner}/{repo}", safe="")
 
 
+#: GitLab and Gitea have no draft field: a title with this prefix is a draft.
+_DRAFT_TITLE_PREFIX = {"gitlab": "Draft: ", "gitea": "WIP: "}
+
+
 def _request_for(
-    target: ForgeRepo, *, title: str, head: str, base: str, body: str
+    target: ForgeRepo,
+    *,
+    title: str,
+    head: str,
+    base: str,
+    body: str,
+    draft: bool = False,
 ) -> tuple[str, dict, dict]:
     """Return ``(url, headers, json_body)`` for this forge's PR endpoint."""
+    prefix = _DRAFT_TITLE_PREFIX.get(target.forge, "")
+    if draft and not title.lower().startswith(prefix.lower()):
+        title = f"{prefix}{title}"
+
     if target.forge == "gitlab":
         url = (
             f"{target.api_base}/projects/"
@@ -567,6 +581,8 @@ def _request_for(
         "Accept": "application/json",
     }
     payload = {"title": title, "head": head, "base": base, "body": body}
+    if draft and target.forge == "github":
+        payload["draft"] = True
     return url, headers, payload
 
 
@@ -689,14 +705,20 @@ async def get_pull_request_status(target: ForgeRepo, number: int) -> dict:
 
 
 async def open_pull_request(
-    target: ForgeRepo, *, title: str, head: str, base: str, body: str = ""
+    target: ForgeRepo,
+    *,
+    title: str,
+    head: str,
+    base: str,
+    body: str = "",
+    draft: bool = False,
 ) -> dict:
     """Open a pull/merge request. Returns ``{"number": int, "url": str}``."""
     if target.forge not in SUPPORTED_FORGES:
         raise ForgeError(f"Unsupported forge {target.forge!r}")
 
     url, headers, payload = _request_for(
-        target, title=title, head=head, base=base, body=body
+        target, title=title, head=head, base=base, body=body, draft=draft
     )
 
     try:

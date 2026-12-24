@@ -25,6 +25,7 @@ import pytest
 from kubernetes import client
 from kubernetes.client.exceptions import ApiException
 
+from orchestrator.schemas.job_controls import JobResumeRequest
 from orchestrator.services import container_idle_release as release_module
 from orchestrator.services import container_lifecycle_view as lifecycle_view_module
 from orchestrator.services.completion_control import (
@@ -51,6 +52,10 @@ from orchestrator.services.job_workspace_wake import (
     wake_job_workspace,
 )
 from orchestrator.services.snapshot_service import CAPTURE_STOPPED_ERROR
+from orchestrator.services.snapshot_retention import (
+    ended_job_days,
+    snapshot_kept_until,
+)
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 from orchestrator.services.workspace_suspension import WorkspaceSuspensionService
 from tests.test_container_idle_release_store_real_postgres import (
@@ -158,7 +163,7 @@ class FakeSnapshots:
         self.write_probes = 0
         self.write_answer = True
 
-    async def store_accepts_writes(self):
+    async def store_accepts_writes(self, *, must_delete=True):
         self.write_probes += 1
         return self.write_answer
 
@@ -543,6 +548,34 @@ async def test_job_list_row_says_where_its_workspace_came_from(db):
     assert listed["workspace_restored_from"] == "git"
     assert listed["workspace_restored_at"] == record["restored_at"]
     assert "_workspace_context" not in listed and "context" not in listed
+
+
+@pytest.mark.asyncio
+async def test_job_list_and_job_say_until_when_the_files_are_kept(db, monkeypatch):
+    # The Job waited 100 days on its snapshot, then a person approved it.
+    monkeypatch.delenv("SNAPSHOT_RETENTION_DAYS", raising=False)
+    w = await waiting_pod_job(db)
+    saved = datetime.now(timezone.utc) - timedelta(days=100)
+    await db.merge_snapshot_context(
+        str(w.job_id), {"status": "available", "created_at": saved.isoformat()}
+    )
+
+    async def dates():
+        page = await db.query_jobs(limit=500)
+        [listed] = [job for job in page.jobs if str(job["id"]) == str(w.job_id)]
+        assert not {"_completed_at", "_updated_at"} & set(listed)
+        job = await db.get_job(str(w.job_id))
+        return listed["snapshot_kept_until"], snapshot_kept_until(
+            job, ended_job_days(job)
+        )
+
+    assert await dates() == (None, None)
+
+    assert await db.update_job_status(str(w.job_id), "completed")
+    [row] = await db.fetch("SELECT completed_at FROM jobs WHERE id=$1", w.job_id)
+
+    until = (row["completed_at"] + timedelta(days=90)).isoformat()
+    assert await dates() == (until, until)
 
 
 @pytest.mark.asyncio
@@ -1302,7 +1335,10 @@ async def test_resume_while_the_release_settles_is_queued_then_restored(
         # A person's Resume, through the Resume control.
         result = await asyncio.wait_for(
             _operations(tmp_path, store=db).resume_job_internal(
-                str(w.job_id), user={"id": str(uuid4())}, job=settling
+                str(w.job_id),
+                user={"id": str(uuid4())},
+                job=settling,
+                request=JobResumeRequest(feedback="Use a shorter text."),
             ),
             20,
         )

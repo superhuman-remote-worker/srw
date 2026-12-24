@@ -106,7 +106,7 @@ CATALOG: dict[str, dict[str, Any]] = {
         ),
     },
     # Unattended email send: allows setting unattended_send=true on an email
-    # datasource, which skips the human send-approval freeze on email_send.
+    # datasource, which permits unattended sending subject to run and recipient policy.
     # Deny-by-default and re-checked fail-closed at dispatch (a revoked grant
     # forces the flag back off). Spec: knowledge-base/knowledge/features/email_datasource.md
     "email_autonomous_send": {

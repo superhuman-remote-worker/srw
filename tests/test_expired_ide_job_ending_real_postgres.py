@@ -1,4 +1,4 @@
-"""A Job whose own IDE Pod expired or was stopped can end (0615) and be deleted.
+"""A Job whose own IDE Pod expired or was stopped can end (0634) and be deleted.
 
 The IDE Pod of such a Job is gone: its processes are proven stopped and its
 cleanup is settled. Ending the Job has nothing left to tear down there, so the

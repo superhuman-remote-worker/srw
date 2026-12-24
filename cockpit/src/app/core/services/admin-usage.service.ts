@@ -1,6 +1,6 @@
 import {inject, Injectable, signal} from '@angular/core';
-import {HttpClient, HttpContext, HttpParams} from '@angular/common/http';
-import {catchError, of} from 'rxjs';
+import {HttpClient, HttpContext, HttpErrorResponse, HttpParams} from '@angular/common/http';
+import {catchError, Observable, of} from 'rxjs';
 import {environment} from '../environment';
 import {VIEW_AS_OVERRIDE} from '../interceptors/view-as.interceptor';
 
@@ -20,6 +20,8 @@ export interface UsageCategoryRow {
   quantity: number;
   cost_usd: number;
   events: number;
+  /** Events that carried a price; only on a read for one Session or job. */
+  priced_events?: number;
 }
 
 export interface CloudEstimateComponent {
@@ -60,7 +62,13 @@ export interface UsageSummary {
   available: boolean;
   from?: string;
   to?: string;
+  /** Only on a read for one Session or job. `usd` null = no price known, which
+   *  `total_cost_usd` counts as 0. */
+  cost?: {usd: number | null; complete: boolean; priced_events: number; events: number};
 }
+
+/** What one Session or job has used. */
+export type UsageReading = Pick<UsageSummary, 'by_category' | 'available' | 'cost'>;
 
 /** Decimal-safe row model returned by the dark-launched `/api/usage/v2`. */
 export interface UsageRowV2 {
@@ -171,6 +179,8 @@ export class AdminUsageService {
 
   readonly usage = signal<UsageSummary | null>(null);
   readonly usageV2 = signal<UsageSummaryV2 | null>(null);
+  /** The installation has `/api/usage/v2` switched off: it answers 404. */
+  readonly v2Off = signal(false);
   readonly loading = signal(false);
   private usageRequestGeneration = 0;
   private usageV2RequestGeneration = 0;
@@ -190,11 +200,21 @@ export class AdminUsageService {
     return params;
   }
 
-  loadUsage(window: UsageWindow = 30, scope: UsageScope = null): void {
+  /** What one Session has used since it began; null when the read failed. The
+   *  server answers it for anyone who can see the Session. */
+  sessionUsage(threadId: string): Observable<UsageReading | null> {
+    // The start of the ledger: a window counted in days would cut an old Session.
+    const params = new HttpParams().set('ref_id', threadId).set('from_date', '2020-01-01');
+    return this.http.get<UsageReading>(`${this.baseUrl}/usage`, {params}).pipe(catchError(() => of(null)));
+  }
+
+  loadUsage(window: UsageWindow = 30, scope: UsageScope = null, ownOnly = false): void {
     const generation = ++this.usageRequestGeneration;
     this.usage.set(null);
     this.loading.set(true);
-    const params = this.windowParams(window);
+    let params = this.windowParams(window);
+    // Without it the sum counts what colleagues used in shared projects.
+    if (ownOnly) params = params.set('own_only', 'true');
     this.http
       .get<UsageSummary>(`${this.baseUrl}/usage`, {params, context: this.scopeCtx(scope)})
       .pipe(catchError(() => of(EMPTY)))
@@ -212,6 +232,9 @@ export class AdminUsageService {
     scope: UsageScope = null,
     includeNonCustomer = false,
   ): void {
+    // A switch, not a failure: the page works without it, so asking on every
+    // refresh would only fill the browser's console.
+    if (this.v2Off()) return;
     const generation = ++this.usageV2RequestGeneration;
     this.usageV2.set(null);
     let params = this.windowParams(window);
@@ -221,7 +244,10 @@ export class AdminUsageService {
         params,
         context: this.scopeCtx(scope),
       })
-      .pipe(catchError(() => of(null)))
+      .pipe(catchError((error: unknown) => {
+        this.v2Off.set(error instanceof HttpErrorResponse && error.status === 404);
+        return of(null);
+      }))
       .subscribe((res) => {
         if (generation === this.usageV2RequestGeneration) this.usageV2.set(res);
       });

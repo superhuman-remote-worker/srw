@@ -582,6 +582,7 @@ class TestPluginFlags:
 class TestStoredForm:
     def test_round_trip_renders_and_keys_like_the_rows(self):
         memories, notes = make_memories(), make_notes()
+        notes[0].derived_type = "issue"
         stored = serialize_pending_set(
             _result(memories, notes, pending_id="set-1"), turn=3
         )

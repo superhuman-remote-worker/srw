@@ -7,9 +7,11 @@ import json
 import logging
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID
 
+import asyncpg
 from fastapi import FastAPI, HTTPException
 import pytest
 
@@ -19,7 +21,9 @@ from orchestrator.services.job_controls import (
     JobControlDependencies,
     JobControlOperations,
 )
+from orchestrator.services.job_workspace_runtime import get_vm_context
 from orchestrator.schemas import job_controls as job_controls_module
+from orchestrator.schemas.job_controls import JobResumeRequest
 
 
 JOB_ID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
@@ -168,6 +172,9 @@ async def test_pending_sudo_approval_drives_vm_upgrade(tmp_path: Path) -> None:
     gate = MagicMock()
     gate.approve_request = AsyncMock(return_value={"status": "approved"})
     operations = _operations(tmp_path, sudo_gate=gate)
+    operations.dependencies.store.get_workspace_network_tier = AsyncMock(
+        return_value="internet-only"
+    )
     upgrade = AsyncMock(return_value={"status": "approved_vm_upgrade"})
 
     with patch.object(
@@ -325,6 +332,54 @@ async def test_internal_stateless_reply_reserves_retained_wake_before_queue_resu
     )
     store.queue_stateless_job_for_resume.assert_not_awaited()
     operations.dependencies.trigger_dispatch.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("changes", "refused"),
+    [
+        ({"status": "pending_review"}, True),
+        ({"status": "pending_review", "freeze_data": None}, True),
+        (
+            {
+                "status": "pending_review",
+                "freeze_data": json.dumps({"freeze_type": "budget_exceeded"}),
+            },
+            True,
+        ),
+        # "Resume without VM" and an ordinary paused job have nothing to say.
+        ({"status": "paused"}, False),
+        ({"status": "paused", "freeze_data": None}, False),
+        ({"status": "failed", "freeze_data": None}, False),
+    ],
+)
+async def test_only_a_job_that_waits_for_a_review_needs_feedback_to_resume(
+    tmp_path: Path, changes: dict[str, Any], refused: bool
+) -> None:
+    store = MagicMock()
+    store.queue_stateless_job_for_resume = AsyncMock(return_value=True)
+    operations = _operations(tmp_path, store=store, completion_commands_enabled=True)
+    job = {**_frozen_job(execution_lane="stateless"), **changes}
+
+    async def resume(feedback: str | None) -> dict[str, str]:
+        return await operations.resume_job_internal(
+            JOB_ID,
+            user={"id": "user-a"},
+            job=job,
+            request=JobResumeRequest(feedback=feedback),
+        )
+
+    if refused:
+        with pytest.raises(HTTPException) as exc:
+            await resume(None)
+        assert (exc.value.status_code, exc.value.detail["code"]) == (
+            422,
+            "feedback_required",
+        )
+        store.queue_stateless_job_for_resume.assert_not_awaited()
+        assert (await resume("Shorten it."))["status"] == "queued"
+    else:
+        assert (await resume(None))["status"] == "queued"
 
 
 @pytest.mark.asyncio
@@ -857,7 +912,12 @@ async def test_approve_phase_boundary_requeues_under_completion_claim(
     job = {
         **_frozen_job(),
         "status": "pending_review",
-        "freeze_data": {"freeze_type": "phase_boundary", "phase_number": 2},
+        "freeze_data": {
+            "freeze_type": "phase_boundary",
+            "phase_type": "tactical",
+            "phase_number": 2,
+            "timestamp": "2026-12-23T13:05:00",
+        },
     }
     store = MagicMock()
     store.queue_job_for_resume = AsyncMock(return_value=True)
@@ -880,6 +940,13 @@ async def test_approve_phase_boundary_requeues_under_completion_claim(
     assert result["status"] == "approved_continue"
     store.queue_job_for_resume.assert_awaited_once_with(
         JOB_ID,
+        {
+            "approved_phase_boundary": {
+                "phase_type": "tactical",
+                "phase_number": 2,
+                "timestamp": "2026-12-23T13:05:00",
+            }
+        },
         expected_status="pending_review",
         claim="claim-a",
     )
@@ -919,6 +986,7 @@ async def _approve_plain(
     freeze_data: dict | None = None,
     store: object | None = None,
     control: object | None = None,
+    write_file: AsyncMock | None = None,
 ) -> dict:
     """Approve a pinned job through the real operation, its writes faked."""
     job = {
@@ -947,7 +1015,10 @@ async def _approve_plain(
     operations.dependencies.subjob_output.resolve_job_repo = AsyncMock(
         return_value=("repo", "job/branch")
     )
-    operations.dependencies.forge.is_initialized = False
+    forge = operations.dependencies.forge
+    forge.is_initialized = write_file is not None
+    forge.create_or_update_file = write_file
+    forge.delete_file = AsyncMock(return_value=True)
     monkeypatch.setattr(
         type(operations), "_unmerged_pr_gate_reason", AsyncMock(return_value=None)
     )
@@ -1012,6 +1083,110 @@ async def test_approve_of_a_released_job_starts_no_teardown(
     assert result["status"] == "approved"
     await asyncio.sleep(0)
     assert teardown.calls == []
+
+
+def _approval_authority(execute: AsyncMock, *, commands: bool) -> dict:
+    """The store and control whose status update runs through ``execute``."""
+    connection = MagicMock(execute=execute, fetchrow=execute)
+
+    @asynccontextmanager
+    async def acquire():
+        yield connection
+
+    @asynccontextmanager
+    async def finish_claim(_claim):
+        yield connection, {}
+
+    store = MagicMock()
+    store.acquire = acquire
+    store.get_job_deliverable_contract = AsyncMock(return_value=None)
+    control = _completion_control()
+    if commands:
+        control.claim = AsyncMock(return_value=MagicMock(claim_id="claim-a"))
+        control.finish_claim = finish_claim
+    return {"store": store, "control": control}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("commands", [False, True])
+@pytest.mark.parametrize(
+    ("refusal", "status", "headers"),
+    [
+        (
+            asyncpg.exceptions.SerializationError(
+                "Workspace mutation is still in progress"
+            ),
+            409,
+            {"Retry-After": "1"},
+        ),
+        (
+            asyncpg.exceptions.SerializationError("IDE mutation is still in progress"),
+            409,
+            {"Retry-After": "1"},
+        ),
+        (asyncpg.exceptions.RaiseError("refused by a trigger"), 500, None),
+    ],
+)
+async def test_an_approval_the_database_refuses_writes_no_completion_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    commands: bool,
+    refusal: Exception,
+    status: int,
+    headers: dict | None,
+) -> None:
+    output = tmp_path / "output"
+    output.mkdir()
+    (output / "job_frozen.json").write_text("{}")
+    write_file = AsyncMock(return_value=True)
+
+    with pytest.raises(HTTPException) as raised:
+        await _approve_plain(
+            tmp_path,
+            monkeypatch,
+            teardown=_Teardown(),
+            workspace=_live_workspace("deleted"),
+            write_file=write_file,
+            **_approval_authority(AsyncMock(side_effect=refusal), commands=commands),
+        )
+
+    assert (raised.value.status_code, raised.value.headers) == (status, headers)
+    write_file.assert_not_awaited()
+    assert [path.name for path in output.iterdir()] == ["job_frozen.json"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("commands", [False, True])
+@pytest.mark.parametrize("write_fails", [False, True])
+async def test_a_committed_approval_writes_the_completion_file_and_survives_its_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    commands: bool,
+    write_fails: bool,
+) -> None:
+    order: list[str] = []
+
+    async def update(*_args):
+        order.append("status")
+        return {"id": JOB_ID}
+
+    async def write(_repo, path, *_args):
+        order.append(path)
+        if write_fails:
+            raise RuntimeError("Gitea is away")
+        return True
+
+    result = await _approve_plain(
+        tmp_path,
+        monkeypatch,
+        teardown=_Teardown(),
+        workspace=_live_workspace("deleted"),
+        write_file=AsyncMock(side_effect=write),
+        **_approval_authority(AsyncMock(side_effect=update), commands=commands),
+    )
+
+    assert result["status"] == "approved"
+    assert order == ["status", "output/job_completion.json"]
 
 
 @pytest.mark.asyncio
@@ -1180,8 +1355,9 @@ _VM_COORDINATES = (
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("encode", [dict, json.dumps], ids=["mapping", "jsonb_text"])
 async def test_vm_status_returns_the_job_apis_coordinate_free_view(
-    tmp_path: Path,
+    tmp_path: Path, encode
 ) -> None:
     """``GET /api/vms/{job_id}`` is gated by ``require_job_access`` — any
     project member — and the job API deliberately strips ``context.vm`` from
@@ -1191,7 +1367,13 @@ async def test_vm_status_returns_the_job_apis_coordinate_free_view(
     provisioner = operations.dependencies.vm_provisioner
     provisioner.lifecycle_available = True
     provisioner.query_status = AsyncMock(return_value=dict(_LIVE_STATUS))
-    job = {"id": JOB_ID, "status": "processing", "context": {"vm": _VM_CONTEXT}}
+    operations.dependencies.get_vm_context.side_effect = get_vm_context
+    # The app pool has no jsonb codec: a job row carries its context as text.
+    job = {
+        "id": JOB_ID,
+        "status": "processing",
+        "context": encode({"vm": _VM_CONTEXT}),
+    }
 
     result = await operations.get_vm_status(JOB_ID, job, live=True)
 
@@ -1217,6 +1399,7 @@ async def test_vm_status_carries_the_job_apis_attention_message(
     tmp_path: Path,
 ) -> None:
     operations = _operations(tmp_path)
+    operations.dependencies.get_vm_context.side_effect = get_vm_context
     vm = {**_VM_CONTEXT, "status": "retiring_process_zero"}
 
     result = await operations.get_vm_status(
@@ -1633,6 +1816,9 @@ async def test_resume_of_a_cancelled_job_whose_volume_went_with_it_arms_the_git_
     # new, empty claim and the agent clones again.
     monkeypatch.setenv("WORKSPACE_IDLE_RELEASE_ENABLED", "false")
     store, operations = _resume_of_a_missing_workspace(tmp_path)
+    # And that clean-up is finished.
+    conn = store.acquire.return_value.__aenter__.return_value
+    conn.fetchval = AsyncMock(return_value=False)
     success = AsyncMock()
 
     with patch(

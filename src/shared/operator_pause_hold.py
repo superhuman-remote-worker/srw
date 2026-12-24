@@ -191,6 +191,19 @@ def appended_queued_feedback_sql(
     )
 
 
+def joined_queued_feedback(queued: str, feedback: str) -> str:
+    """``feedback`` after the ``queued`` text, separated as in the SQL above.
+
+    ``queued`` itself when it holds ``feedback`` as a whole part already (a
+    double click); words inside a part are no repeat.
+    """
+
+    separator = "\n\n---\n\n"
+    if f"{separator}{feedback}{separator}" in f"{separator}{queued}{separator}":
+        return queued
+    return f"{queued}{separator}{feedback}"
+
+
 def operator_pause_hold_jsonb_sql(
     *, hold_id_parameter: str, source_parameter: str, paused_by_parameter: str
 ) -> str:
@@ -308,6 +321,7 @@ __all__ = [
     "HELD_FEEDBACK_REASON",
     "appended_queued_feedback_sql",
     "error_message_without_hold_sql",
+    "joined_queued_feedback",
     "LAST_OPERATOR_PAUSE_HOLD_CONTEXT_KEY",
     "OPERATOR_PAUSE_HOLD_CONTEXT_KEY",
     "OPERATOR_PAUSE_HOLD_VERSION",

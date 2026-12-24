@@ -45,6 +45,7 @@ from shared.session_subagent_authority import (
 )
 from shared.session_subagent_batch import session_subagent_batch_delivery_id
 from shared.session_attach_cleanup_identity import PreSetupWorkspaceIdentity
+from shared.task_status import could_not_do_reason
 from shared.workspace_upgrade import WORKSPACE_UPGRADE_SEED_CAPABILITY
 from shared import run_record_executor_identity
 
@@ -180,6 +181,15 @@ class WorkspaceSnapshotChanged(Exception):
     def __init__(self, message: str, *, code: str) -> None:
         super().__init__(message)
         self.code = code
+
+
+class WorkspaceReadUnavailable(Exception):
+    """The orchestrator gave no answer to a workspace read.
+
+    A connection that failed or a 5xx, for example while the orchestrator
+    restarts. Raised only to callers that opt in: this says nothing about the
+    workspace, unlike the ``None`` other callers get.
+    """
 
 
 # The 409s the workspace endpoint answers when the workspace changed under one
@@ -494,11 +504,14 @@ class CanvasSetResult:
     ``strict_removed`` names the tags the strict renderer removes from the
     presented file (the ``X-Canvas-Strict-Removed`` advisory), filtered to
     the closed vocabulary below; empty when nothing is removed or the
-    orchestrator predates the advisory."""
+    orchestrator predates the advisory. ``unchanged`` says that the Canvas
+    already showed exactly this (``X-Canvas-Unchanged``); the set still
+    published a new revision, so ``changed`` stays true."""
 
     state: dict[str, Any]
     changed: bool
     strict_removed: tuple[str, ...] = ()
+    unchanged: bool = False
 
 
 #: The tags the orchestrator's advisory may name (its strict forbid lists
@@ -2113,6 +2126,7 @@ class OrchestratorClient:
         raise_on_denied: bool = False,
         raise_on_ending: bool = False,
         raise_on_snapshot_change: bool = False,
+        raise_on_unreachable: bool = False,
     ) -> dict | None:
         """Poll workspace container status for a thread.
 
@@ -2132,7 +2146,9 @@ class OrchestratorClient:
         retirement has begun) raises :class:`SessionEnding` instead of
         collapsing to ``None``. With ``raise_on_snapshot_change=True``, a 409
         saying the workspace changed during this read raises
-        :class:`WorkspaceSnapshotChanged`, so the caller reads again.
+        :class:`WorkspaceSnapshotChanged`, so the caller reads again. With
+        ``raise_on_unreachable=True``, a failed connection or a 5xx raises
+        :class:`WorkspaceReadUnavailable`: no answer is not "no workspace".
         """
         if not self._client:
             await self.connect()
@@ -2211,11 +2227,20 @@ class OrchestratorClient:
                     thread_id,
                     code if isinstance(code, str) else "(no code)",
                 )
+            if raise_on_unreachable and response.status_code >= 500:
+                raise WorkspaceReadUnavailable(f"HTTP {response.status_code}")
             return None
-        except (SessionGrantDenied, SessionEnded, WorkspaceSnapshotChanged):
+        except (
+            SessionGrantDenied,
+            SessionEnded,
+            WorkspaceSnapshotChanged,
+            WorkspaceReadUnavailable,
+        ):
             raise
         except Exception as e:
             logger.debug(f"Failed to get thread workspace: {e}")
+            if raise_on_unreachable and isinstance(e, httpx.TransportError):
+                raise WorkspaceReadUnavailable(type(e).__name__) from e
             return None
 
     async def get_claim_bundle(self, unit_id: str, lease_token: int) -> dict:
@@ -2539,7 +2564,10 @@ class OrchestratorClient:
             )
         )
         return CanvasSetResult(
-            state=data, changed=changed, strict_removed=strict_removed
+            state=data,
+            changed=changed,
+            strict_removed=strict_removed,
+            unchanged=response.headers.get("X-Canvas-Unchanged") == "true",
         )
 
     async def clear_thread_canvas(self, thread_id: str) -> CanvasClearResult | None:
@@ -3975,6 +4003,7 @@ class OrchestratorClient:
         confidence: float,
         notes: Optional[str] = None,
         outcome: Optional[str] = None,
+        task_status: Optional[str] = None,
     ) -> dict[str, Any]:
         """Durably journal the job_complete decision before the tool returns.
 
@@ -4000,6 +4029,10 @@ class OrchestratorClient:
             # Only a job whose expert declares outcomes sends one
             # (shared.declared_outcomes); every other body is unchanged.
             payload["outcome"] = outcome
+        if task_status is not None:
+            # Only a job that could not do its task sends one
+            # (shared.task_status).
+            payload["task_status"] = task_status
         try:
             response = await self._client.post(url, json=payload)
         except httpx.RequestError as e:
@@ -4600,7 +4633,8 @@ class OrchestratorClient:
                 target_config=config_name,
                 target_description=description,
                 deliverables_list=deliverables_list,
-                agent_summary=freeze_data.get("summary", "*(no summary provided)*"),
+                agent_summary=could_not_do_reason(freeze_data)
+                or freeze_data.get("summary", "*(no summary provided)*"),
                 agent_confidence=confidence_str,
             )
         except KeyError as e:

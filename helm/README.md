@@ -57,7 +57,7 @@ first, especially on shared Fedora hosts or when volumes must use a separate dis
 Optional but recommended:
 - **External Secrets Operator** + a backing store (Vault, AWS Secrets Manager, etc.) — see `externalSecrets.*`
 - **An OIDC IdP** if you don't want the bundled Keycloak (Azure AD, Google Workspace, Okta, etc.)
-- **Managed databases** for production (any standard Postgres 14+ for app + pgvector + audit; Neo4j 5+ only if you enable the optional knowledge graph)
+- **Managed databases** for production (any standard Postgres 15+ for app + pgvector + audit; Neo4j 5+ only if you enable the optional knowledge graph)
 - **CloudNativePG 1.30+ on Kubernetes 1.29+**, only if a bundled database uses
   `databases.<name>.engine: cnpg|migrating`; add the **Barman Cloud plugin**
   only for object-store backups — see
@@ -341,6 +341,14 @@ databases:
 ```
 
 These are examples to measure against, not recommendations for every install.
+
+**After a large cleanup, expect a second wave of WAL.** SRW removes old job
+checkpoints at a limited pace, but the vacuum that PostgreSQL runs afterwards
+has its own pace. In one measured case the cleanup deleted 7 GB at about 4 MB/s
+of WAL, and the vacuum then wrote about 6.6 GB at 12 MB/s. This happens once,
+on the first upgrade to a release that cleans up an old backlog. If your WAL
+archive is slow or the volume is small, watch the archive for an hour after the
+cleanup has finished.
 
 ---
 
@@ -1171,9 +1179,12 @@ workspace:
 | `workspace.defaults.vm` | `""` | The name of a `backend: vm` WorkspaceTemplate in Catalog `shared`; empty means `vm-full` |
 | `workspace.defaults.network` | `internet-only` | The network tier of a Job or Session when neither it nor its Project chooses one. It must name a tier in `workspace.networkPolicy.tiers`, or the render fails |
 
-- **The shipped values change nothing.** Jobs get a container with the
+- **What the shipped values give.** Jobs get a container with the
   installation image and sizes (through `container-full`); Sessions get
-  `virtual`. The image pulls as before too: `Always` for a `latest` tag without
+  `virtual`, or a container when their Expert has shell tools and the user may
+  use both (see [Which Sessions leave
+  Virtual](../examples/manifests/container-workspace-templates.md#which-sessions-leave-virtual)).
+  The image pulls as before too: `Always` for a `latest` tag without
   a digest, `IfNotPresent` for a pinned tag or a digest, whatever
   `image.workspace.pullPolicy` says.
 - **A template name must exist in the shared Catalog** with the matching
@@ -1209,6 +1220,30 @@ workspace:
   makes the older code fail on that Project. Before you roll back, apply such
   Projects again with the shorthand (`workspace: <alias>`) or without the
   field.
+
+---
+
+## Stateless executors: health and alarms
+
+With `agent.stateless.enabled` (the default), a pool of executor Pods answers
+chat messages. Two values say when a waiting message becomes an alarm; both
+are measured from the oldest message that could run now:
+
+| Value | Default | Environment variable (orchestrator) | What happens |
+|---|---|---|---|
+| `agent.stateless.chatStallAlarmSeconds` | `300` (at least `60`) | `STATELESS_CHAT_STALL_ALARM_S` | No executor works on anything and the message has waited this long: every administrator gets one notification, "Chat is unavailable: no agent is taking messages", and Cockpit says so under the message in the tab that sent it. The notification resolves itself once no message has waited that long |
+| `agent.stateless.sessionQueuedAgeAlarmSeconds` | `60` (above `0`) | `STATELESS_SESSION_QUEUED_AGE_ALARM_S` | The message has waited this long, also while the pool is only busy: the orchestrator logs `oldest runnable stateless session turn is … old`, at most about once an hour. If it returns often, the pool is too small (`agent.stateless.replicas` or `agent.stateless.autoscaling`) |
+
+An executor whose claim loop ends while the Pod is not shutting down can take
+no more work. Its `/health` answers `503` with `"status": "unhealthy"` and
+`"executor": "stopped"`, and the process exits so that Kubernetes restarts the
+container. The reason is in the log of the ended container, on or before the
+line `stateless turn executor loop ended outside shutdown`:
+
+```bash
+kubectl -n srw get pods -l app.kubernetes.io/component=agent-stateless
+kubectl -n srw logs <pod> -c agent --previous
+```
 
 ---
 
@@ -1291,11 +1326,14 @@ its processes were stopped while its files were kept.
 
 **The snapshot at the end of a Job.** SRW also saves a Job's home folder to
 the snapshot store when the Job completes, fails or is cancelled, with idle
-release on or off. The Job's IDE opens from that snapshot later. Approve of a
-Job on the default lane that has no volume and whose workspace still runs does
-not take one yet: its Pod is removed a few minutes later without a final
-snapshot. A Job without a volume that was asleep when it was approved keeps the
-snapshot of its release.
+release on or off. The Job's IDE opens from that snapshot later, until the
+period for ended Jobs is over: `s3.snapshotRetentionDays` (90 by default) after
+the Job's end, or the number of days that an admin saved in the Cockpit. The
+Job's panel shows the date. The snapshot of a Job that is not finished is kept
+whatever its age. Approve of a Job on the default lane that has no volume and
+whose workspace still runs does not take one yet: its Pod is removed a few
+minutes later without a final snapshot. A Job without a volume that was asleep
+when it was approved keeps the snapshot of its release.
 
 **The volume at the end of a Job.** The volume of a Job is deleted only after
 its files are in the snapshot store, however the Job ends and whether it was
@@ -1311,6 +1349,9 @@ off: a Job that ends while its Pod runs is still saved and its volume deleted, a
 the other volumes stay. Volumes that wait for a save count against
 `workspace.resourceQuota`, so while the saves are off or the store is down they can
 use it up, and new workspaces cannot start.
+
+When that snapshot of a Job without a volume cannot be taken, SRW keeps the
+workspace: see [below](#a-finished-job-whose-files-could-not-be-saved).
 
 **When a workspace comes from Git instead.** Resume of a Job that failed or
 was cancelled does not use that snapshot: the Job gets a new workspace from
@@ -1362,8 +1403,9 @@ until a try works. A permanent Delete with force ends the Session.
   periods in the Cockpit. `0` keeps them for ever; in earlier versions it
   removed them at the next clean-up. The period starts at the latest of three
   times: when the snapshot was made, when the store got it, and the end of the
-  Session, with the clean-up of its workspace, or the last change of the Job's
-  record, which can be later than its end. The period of Sessions also covers
+  Job or of the Session, with the clean-up of its workspace. For a failed or
+  cancelled Job the last change of its record counts, which can be later than
+  its end. The period of Sessions also covers
   the snapshots of Sessions on a volume or a VM. Only a Session without a volume
   can then no longer be resumed; one on a volume comes back with its files.
 - Give each installation a bucket of its own. Snapshots of a Job that the
@@ -1418,6 +1460,59 @@ deletes them.
 [A Job shows "Workspace start needs attention"](../docs/troubleshooting.md#a-job-shows-workspace-start-needs-attention)
 and
 [The IDE says it opened from the Git repository](../docs/troubleshooting.md#the-ide-says-it-opened-from-the-git-repository).
+
+### A finished Job whose files could not be saved
+
+When a Job completes, fails or is cancelled, SRW saves its home folder to the
+snapshot store and deletes its workspace. If the snapshot fails twice, or the
+store does not take a small test object, or the workspace does not answer, the
+workspace is **kept**, with idle release on or off. The Job's status does not
+change and its end does not wait. This is about a Job without a volume. Of a Job
+on a volume only the volume is kept, for as long as it takes: see
+[The volume of an ended Job stays](../docs/troubleshooting.md#the-volume-of-an-ended-job-stays).
+
+SRW tries again after 5 and 30 minutes, 2 and 8 hours, and then once a day,
+one workspace at a time. Once the files are saved the workspace is deleted.
+After `workspace.unsavedKeepDays` (default `7`) it is deleted unsaved; with `0`
+it is kept until the Job is deleted. Deleting the Job always deletes it.
+
+The Job's panel shows **Files not saved**, the reason, the next try and until
+when the workspace is kept; the API has it in `workspace_lifecycle` (see
+[API](../docs/api.md#follow-and-control-a-job)). Resume of such a Job is
+refused, because a new workspace would replace the kept one, and makes the
+next try due at once. The person can choose there to resume without these
+files: the kept workspace is deleted and the Job starts again from Git.
+
+A kept workspace goes on using its CPU, memory and disk, and its hours go on
+being recorded. With a snapshot store that stays broken, every Job that ends
+adds one, so repair the store first when the cluster fills up. Without a
+snapshot store nothing is saved and nothing is kept.
+
+---
+
+## Queue and Steer in Sessions
+
+A person can send a message while a Session's turn is still running.
+`orchestrator.sessionComposer` decides what they can do with it:
+
+```yaml
+orchestrator:
+  sessionComposer: "queue"
+```
+
+| Value | What people get |
+|---|---|
+| `"off"` (shipped) | A message sent during a turn waits until the turn ends, as before 0.6.2 |
+| `"queue"` | **Queue**: follow-ups wait as editable text and start one after the other once the Session is idle. Until one starts, it can be edited or removed |
+| `"steer"` | Queue, and **Steer**: text that the agent reads during the running turn, after its current tool calls |
+
+- **On an upgrade, set `"queue"` first**, and `"steer"` once every executor
+  Pod runs the new release (0.6.2 or later). An older executor cannot take a
+  steer, and can leave a Session's queue paused until someone chooses
+  **Resume queue**.
+- **Setting it back to `"off"` loses nothing.** No new follow-ups are
+  accepted, and the ones already queued are still delivered.
+- Changing the value restarts the orchestrator Pods.
 
 ---
 
@@ -1585,7 +1680,10 @@ matches the chart's `appVersion`, which exists only for released charts.
 startup receipts for Jobs and stateless Sessions. Scheduling waits do not spend
 readiness, image-pull or SSH budgets. The exact Pod's scheduling transition starts
 immutable budgets; authenticated Ready settles the receipt. An expired budget
-leaves an attention state with normal Cancel/End controls. A Job whose workspace
+leaves an attention state with normal Cancel/End controls. A Job's workspace
+that ran out of time is replaced on the same volume without a person, at most
+`workspace.startRetries` times (default `2`) per start of the Job; after that
+the Job waits in attention for a Resume or a Cancel. A Job whose workspace
 container exits on its own before its first Ready gets that attention at once,
 with the exit code (`container_exited`); a container the cluster stopped
 (for example `OOMKilled`, an evicted Pod or `ContainerStatusUnknown`) still waits for the budget. A Job's execution
@@ -2240,6 +2338,31 @@ helm upgrade srw oci://ghcr.io/superhuman-remote-worker/charts/superhuman-remote
 The chart preserves `APP_ENCRYPTION_KEY` across upgrades when `secrets.create=true`
 via `lookup`. ESO mode reads from Vault on each refresh interval.
 
+### Settings that restart the stateless executors
+
+The stateless executors (`agent.stateless`) take most of their configuration
+with each unit of work, so a changed value usually reaches the next message or
+Job without a restart, and Reloader leaves the pool alone on purpose. A few
+settings are read once, when an executor starts. A `helm upgrade` that changes
+one of them replaces the pool the way a new image does: new Pods come up
+first, and a busy executor finishes its unit within
+`agent.stateless.shutdownTimeoutSeconds`.
+
+| Settings | Values |
+|---|---|
+| Audit | `agent.auditFullToolIo`, `agent.auditSynchronousCommit` |
+| Retries and provider outages | `agent.stateless.worker.errorBackoffSeconds`, `llm.keyCooldownSeconds`, `llmOutage.ceilingSeconds` |
+| Databases and Git | host, port, name and `sslMode` of the `databases.*` entries for the app, vector and audit databases, `agent.dbPool.app`, `checkpointer.backend`, the Neo4j and Gitea addresses |
+| Switches | `orchestrator.completionCommandsEnabled`, `agent.configDbOverridesEnabled`, `agent.appGuideBreakGlassDisabled`, `agent.productCapabilitiesToolEnabled`, `vm.mode` |
+| Logging | `logLevel`, `logFormat`, `llm.debugCodexRawResponse`, `llm.codexRawDumpDir` |
+
+A changed key in the Secret (a rotated database password, for example) is not
+seen by the chart. Restart the pool by hand after it:
+
+```bash
+kubectl -n srw rollout restart deployment -l app.kubernetes.io/component=agent-stateless
+```
+
 ### Bundled Postgres: SRW's role stops being a superuser
 
 Chart 0.1.0 and earlier ran SRW's role on the `statefulset` engine as the
@@ -2504,6 +2627,13 @@ they are, and changing values later has no effect on them:
   in the install notes. Rename that user in Keycloak; see
   [The first administrator has no Git account](../docs/troubleshooting.md#the-first-administrator-has-no-git-account).
 
+### Officers stop once when you leave 0.1.0 or older
+
+An officer's Pod from chart 0.1.0 or older ends its Session when the upgrade
+replaces it. SRW then stands the officer down, keeps its state and tells its
+owner. Commission each officer again after the upgrade; it continues with the
+state it had. Later releases replace an officer's Pod without this step.
+
 ### Migration 0185 pinned-runtime cutover
 
 Migration 0185 is not rolling-compatible with pre-0185 pinned-runtime writers.
@@ -2530,6 +2660,38 @@ commits, never roll back to an image with old pinned-runtime writers; roll
 forward instead. Verify the migration ledger and lifecycle smoke tests before
 reopening admission, then clear the acknowledgement on a later all-new-version
 upgrade.
+
+**An installation on 0.0.23 or older cannot take this step directly.** Those
+releases left the name of a deleted agent Pod on every ended or suspended
+Session. Migration 0185 refuses such a row, whatever you drain first, and the
+orchestrator then restarts with
+`dirty migration '0185_thread_runtime_generation_retirement.sql'`. Nothing is
+lost: the whole batch of migrations was rolled back. Clear the old names, after
+a backup and with no agent Pod running. You can do it before the upgrade, or
+after it has stopped here:
+
+```sql
+-- in the app database: psql -U srw -d srw
+BEGIN;
+-- Keep what is removed: it is the only record of those Pods.
+CREATE TABLE IF NOT EXISTS threads_agent_pod_before_0185 AS
+  SELECT id, status, metadata->'agent_pod' AS agent_pod
+    FROM public.threads WHERE metadata ? 'agent_pod';
+UPDATE public.threads
+   SET metadata = metadata - 'agent_pod'
+ WHERE metadata ? 'agent_pod'
+   AND agent_id IS NULL
+   AND status NOT IN ('active', 'awaiting_user');
+-- Only when the migration has already failed; otherwise this removes nothing.
+DELETE FROM schema_migrations
+ WHERE filename = '0185_thread_runtime_generation_retirement.sql'
+   AND success = FALSE;
+COMMIT;
+```
+
+Then restart the orchestrator, or start the upgrade. A row that still has an
+`agent_id` was not drained: end that Session first. When everything works, drop
+the table `threads_agent_pod_before_0185`.
 
 ### Moving the bundled Gitea from SQLite to Postgres
 

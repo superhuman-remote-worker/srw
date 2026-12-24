@@ -60,6 +60,9 @@
     "set_canvas",
     "shell_read",
     "tag_source",
+    "task_add",
+    "task_complete",
+    "task_list",
     "use_skill",
     "web_search",
     "withdraw_citation",
@@ -168,7 +171,10 @@
     "search_audit",
     "send_message_to_job",
     "set_canvas",
-    "steer_job"
+    "steer_job",
+    "task_add",
+    "task_complete",
+    "task_list"
   ],
   "centurion-wake": [
     "job_complete",
@@ -363,6 +369,9 @@
     "search_files",
     "set_canvas",
     "shell_read",
+    "task_add",
+    "task_complete",
+    "task_list",
     "use_skill",
     "web_search",
     "write_file"
@@ -631,6 +640,9 @@
     "search_files",
     "set_canvas",
     "shell_read",
+    "task_add",
+    "task_complete",
+    "task_list",
     "use_skill",
     "web_search",
     "write_file"
@@ -839,6 +851,9 @@
     "search_papers",
     "set_canvas",
     "tag_source",
+    "task_add",
+    "task_complete",
+    "task_list",
     "use_skill",
     "web_search",
     "withdraw_citation",

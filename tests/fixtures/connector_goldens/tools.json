@@ -483,7 +483,11 @@
           "email_list_folders",
           "email_list",
           "email_search",
-          "email_read"
+          "email_read",
+          "email_move",
+          "email_flag",
+          "email_draft",
+          "email_send"
         ],
         "mcp": []
       }
@@ -498,7 +502,11 @@
         "email_list_folders",
         "email_list",
         "email_search",
-        "email_read"
+        "email_read",
+        "email_move",
+        "email_flag",
+        "email_draft",
+        "email_send"
       ],
       "mcp": []
     }

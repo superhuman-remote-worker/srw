@@ -681,6 +681,13 @@ export class AutomationsPageComponent implements OnInit {
     }
     const model = e.model.trim();
     const config = {...original?.config_override};
+    const mailboxes = this.additionalPicker()?.getMailboxes?.();
+    if (mailboxes && !this.connectorsLoading() && !this.connectorsError() &&
+        JSON.stringify(config['mailboxes'] ?? {}) !== JSON.stringify(mailboxes)) {
+      if (Object.keys(mailboxes).length) config['mailboxes'] = mailboxes;
+      else delete config['mailboxes'];
+      body.config_override = config;
+    }
     if (model !== storedModel(original)) {
       const llm = {...config['llm'] as Record<string, unknown>};
       if (model) llm['model'] = model;

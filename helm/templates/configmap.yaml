@@ -748,6 +748,7 @@ data:
   SMTP_USE_TLS: {{ .Values.email.smtp.useTls | quote }}
   SMTP_TRUST_SELF_SIGNED: {{ .Values.email.smtp.trustSelfSigned | quote }}
   SMTP_FROM: {{ .Values.email.smtp.from | quote }}
+  SMTP_TIMEOUT_SECONDS: {{ .Values.email.smtp.timeoutSeconds | int | quote }}
 
   # Notification — IMAP
   IMAP_HOST: {{ .Values.email.imap.host | quote }}
@@ -890,6 +891,10 @@ data:
   WORKSPACE_STARTUP_GATE: {{ include "srw.workspaceStartupGateJson" . | quote }}
   WORKSPACE_CUSTOM_IMAGES_PRIVILEGED: {{ ternary "true" "false" .Values.workspace.customImages.privileged | quote }}
   WORKSPACE_IMAGE_PULL_TIMEOUT_SECONDS: {{ .Values.workspace.imagePullTimeoutSeconds | int | quote }}
+  # New starts of a Job's workspace that ran out of time; 0 waits for a person.
+  WORKSPACE_START_RETRIES: {{ .Values.workspace.startRetries | int | quote }}
+  # Days a finished Job's unsaved workspace is kept; 0 until the Job is deleted.
+  WORKSPACE_UNSAVED_KEEP_DAYS: {{ .Values.workspace.unsavedKeepDays | int | quote }}
   # A memory-killed Job's next Resume doubles its memory limit once, up to this.
   # Empty switches it off.
   WORKSPACE_MEMORY_GROW_MAX: {{ .Values.workspace.memoryGrowth.max | default "" | quote }}

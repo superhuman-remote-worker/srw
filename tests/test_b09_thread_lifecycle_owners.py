@@ -58,7 +58,11 @@ def test_thread_lifecycle_routes_are_application_isolated() -> None:
         ).json() == {"rewind": "a"}
 
     retirement_a.end_thread_flow.assert_awaited_once_with(
-        "t1", {"id": "t1", "owner": "a"}, permanent=True, force=True
+        "t1",
+        {"id": "t1", "owner": "a"},
+        permanent=True,
+        force=True,
+        abandon_uploads=True,
     )
     retirement_b.end_thread_flow.assert_not_awaited()
     resume_b.resume_thread.assert_awaited_once_with(
@@ -101,7 +105,9 @@ def _end_marker_app(
     calls: list[tuple] = []
     store = _MarkerStore(calls, fail=fail)
 
-    async def end(thread_id, thread, *, permanent, force):
+    async def end(thread_id, thread, *, permanent, force, abandon_uploads):
+        # Only a person's forced End gives up files that are not uploaded.
+        assert abandon_uploads is force
         calls.append(("end", thread_id))
         return await end_thread_flow(
             thread_id, thread, permanent=permanent, force=force
@@ -179,6 +185,8 @@ def test_an_end_refused_before_it_starts_takes_its_own_marker_back(detail) -> No
         (503, {"code": "pinned_retirement_preflight_busy"}),
         (409, {"code": "pinned_retirement_conflict", "reason": "pending"}),
         (409, "Thread runtime generation changed"),
+        # End began and waits for files that are not uploaded yet.
+        (409, {"code": "cloud_uploads_pending", "folders": []}),
     ],
 )
 def test_an_end_that_may_have_begun_keeps_its_marker(status, detail) -> None:

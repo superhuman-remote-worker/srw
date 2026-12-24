@@ -189,7 +189,7 @@ config/
     ├── instructions.md                  # Default agent instructions
     ├── instructions_minimax.md          # MiniMax M2.7-optimized instructions
     ├── instructions_minimax_m3.md       # MiniMax M3 instructions (+ multimodal / long-context guidance)
-    ├── strategic_todos_initial.yaml     # Initial todos for job start
+    ├── strategic_todos_initial.yaml     # Initial todos for job start (at least one, see "Phases")
     ├── strategic_todos_transition.yaml  # Todos for phase transitions
     ├── strategic_todos_resume.yaml      # Todos for job resume with feedback
     ├── live_tactical_todos.yaml         # First (tactical) phase of a live-session job
@@ -387,7 +387,7 @@ Each family block can have these sections:
 |---------|-------|
 | `prompts` | Prompt type → file in `config/prompts/`: `systemprompt`, `systemprompt_interactive`, `persona`, `summarization`, `memory_extraction`, `curation`, `knowledge_assembler`, `citation_verification` |
 | `instructions` | Template type → file in `config/templates/`: `instructions`, `strategic_todos_initial`, `strategic_todos_transition`, `strategic_todos_resume`, `live_tactical_todos`, `live_post_session_todos`, `workspace_template` |
-| `settings` | Inference parameters and model limits, e.g. `temperature`, `top_p`, `top_k`, `multimodal`, `parallel_tool_calls`, `model_max_context_tokens`, `max_output_tokens`, `image_tokens`, `structured_output_method`, `shell_mode`, `session_max_concurrent` |
+| `settings` | Inference parameters and model limits, e.g. `temperature`, `top_p`, `top_k`, `multimodal`, `parallel_tool_calls`, `model_max_context_tokens`, `max_output_tokens`, `image_tokens`, `max_request_image_bytes`, `max_request_images`, `structured_output_method`, `shell_mode`, `session_max_concurrent` |
 | `reasoning` | How the family's reasoning is controlled: `method`, `default`, `options` |
 | `guardrails` | `file:` a file in `config/guardrails/` with tool-call examples and nudges |
 
@@ -459,6 +459,20 @@ How each section resolves:
 Context limits are derived from the model's window; see
 [Context Management](#context-management).
 
+**Images in one request.** Every request carries the images of the whole
+conversation, and a model server refuses a request body over its limit, however
+few tokens it holds. `llm.max_request_image_bytes` is what the images of one
+request may add up to, in bytes as sent (base64): 25 MB unless the family says
+less, `0` = no limit. `llm.max_request_images` limits their number: no limit
+unless the family sets one. Over a limit the oldest images go out as a short
+text marker, down to about half of it; the newest image always stays, and so
+does the text sent with an image. The stored history keeps every image. When the
+server still refuses a request over its images, or drops the connection twice,
+the request goes out once more with fewer, and later requests stay below that
+size. For a server of your own (vLLM `--limit-mm-per-prompt`, a proxy's body
+limit), set the two keys on the model: in the `params` of its Helm values entry,
+which is `params_json` of its catalog row.
+
 When a deployment enables database overrides (`agent.configDbOverridesEnabled`
 in the Helm values, `CONFIG_DB_OVERRIDES_ENABLED` for the agent), entries an
 administrator stores through `/api/admin/config/overrides` win over these files
@@ -505,8 +519,8 @@ under `review`. Autonomy applies to jobs only; sessions and subagents ignore it.
 | `guided` | freeze | freeze | - | freeze |
 | `dependent` | freeze | freeze | freeze | freeze |
 
-- **`full`** — Fully autonomous. Never freezes. On `job_complete`, the agent writes `job_completion.json` directly and the orchestrator marks the job `completed` (or starts the critic when `verification.enabled`).
-- **`review`** (default) — Runs freely through all phases but freezes after `job_complete` for human review before marking as completed.
+- **`full`** — Fully autonomous. Never freezes. On `job_complete`, the agent writes `job_completion.json` directly and the orchestrator marks the job `completed` (or starts the critic when `verification.enabled`). When the agent says it could not do the task (`job_complete` with `task_status: could_not_do`), the job ends `failed` with the agent's summary as the reason, and no critic starts.
+- **`review`** (default) — Runs freely through all phases but freezes after `job_complete` for human review before marking as completed. A job that could not do its task stops for review as well, and the review says so.
 - **`partial`** — Freezes after the first strategic phase boundary for early feedback, then runs freely. Freezes again at `job_complete`.
 - **`guided`** — Freezes at every strategic phase boundary for review. Tactical phases run freely. Freezes at `job_complete`.
 - **`dependent`** — Freezes at every phase boundary (strategic and tactical). Maximum human oversight.
@@ -545,7 +559,11 @@ Without phases the framework replaces, for any expert:
 - the four procedure skills (`strategic-phase`, `tactical-phase`,
   `todo-guide`, `verify-before-done`) with the `direct-task` skill;
 - the five phase tools (`next_phase_todos`, `todo_complete`, `todo_list`,
-  `request_replan`, `mark_complete`); `job_complete` ends the job;
+  `request_replan`, `mark_complete`); `job_complete` ends the job. The agent
+  gets a list of its own instead, the `tasks` group (`task_add`,
+  `task_complete`, `task_list`), which it may use or leave alone. An expert,
+  project or request that names the group decides instead: `tasks: []` or
+  `false` keeps it off;
 - the framework's default instructions (`templates/instructions.md`) with the
   short `templates/direct_task_instructions.md`.
 
@@ -553,6 +571,12 @@ It keeps the expert's persona, its own `instructions.md`, its tools,
 connectors and model, and the job's autonomy level. A job without phases
 stops once, at its end, so `partial`, `guided` and `dependent` act like
 `review`.
+
+A to-do template of an expert that plans in phases lists at least one to-do.
+An empty list (`todos: []`) is not supported: an expert that is copied, edited
+or applied with one is refused, and a job of an installed expert gets the
+built-in to-dos and a warning in its log. For a job without predefined to-dos,
+set `phases: false`. A missing template is fine: the framework's is used.
 
 An expert can bring its own method for jobs without phases. Put these files in
 its folder:
@@ -623,6 +647,22 @@ family's `reasoning` block; measured 2026-12-06 on `google/gemma-4-26b-a4b-it`
 and `google/gemma-4-31b-it`). `minimax-m3` has no such field on OpenRouter and
 runs at the provider's default there.
 
+The helper tasks (memory extraction, knowledge curation, session titles,
+citation checks) have one level of their own, for all of them:
+
+```yaml
+auxiliary:
+  reasoning_level: high                 # low | medium | high | "off" | null
+  summarization_reasoning_level: "off"  # Conversation summaries only
+```
+
+`auxiliary.reasoning_level` applies when `auxiliary.model` names a model, and
+it is clamped and sent the way `llm.reasoning_level` is. `"off"` is the
+family's off switch, or its lowest level when it has none; `null` sends no
+level. Summaries keep a separate level, off by default; `null` there means the
+level of the other helper tasks. Without an auxiliary model the main model
+(or `llm.summarization`) does this work at its own level.
+
 ### Workspace Configuration
 
 ```yaml
@@ -684,7 +724,7 @@ tools:
 | `workspace` | Workspace file operations | `read_file`, `write_file`, `edit_file`, `list_files`, `delete_file`, `search_files`, `file_exists`, `move_file`, `rename_file`, `copy_file`, `get_document_info`, `create_directory`, `delete_directory` |
 | `skills` | Load a skill (see [Skills](#skills)) | `use_skill` |
 | `core` | Worker todos and job completion (the phase loop) | `next_phase_todos`, `todo_complete`, `todo_list`, `request_replan`, `mark_complete`, `job_complete`, `request_workspace_upgrade`, `sleep`, `notify_user` |
-| `session_task` | A session's lightweight todo list | `task_add`, `task_complete`, `task_list` |
+| `tasks` | The agent's own list of steps. A session has it, and so does a job without [phases](#phases); a job with phases gets it only when a config lists it. `tasks: []` or `false` switches it off (called `session_task` before; the old key is still read, with a warning) | `task_add`, `task_complete`, `task_list` |
 | `research` | Web search, page extraction, papers | `web_search`, `extract_webpage`, `crawl_website`, `map_website`, `search_papers`, `download_paper`, `get_paper_info`, `research_topic` |
 | `browser_direct` | Step-by-step control of a browser on the workspace | `browser_navigate`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_select`, `browser_scroll`, `browser_screenshot`, `browser_back`, `browser_close` |
 | `citation` | Citations and the source library | `cite_document`, `cite_web`, `list_sources`, `get_citation`, `list_citations`, `edit_citation`, `withdraw_citation`, `annotate_source`, `get_annotations`, `tag_source`, `search_library`, `generate_bibliography` |
@@ -736,7 +776,7 @@ in its strategic phase as well.
   out. `graph`, `sql`, `mongodb`, `webdav`, `repo` and `email` are bound when
   a datasource of that type is attached (see
   [Multi-Stage Config Pipeline](#multi-stage-config-pipeline-database-tools)).
-  `session_task` and `product_help` are bound in sessions. The single tools
+  `product_help` is bound in sessions. The single tools
   `request_workspace_upgrade`, `sleep`, `notify_user`,
   `checkout_project_repository` and `srw_cloud_status` each have their own
   runtime switch.

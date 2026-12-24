@@ -1,10 +1,7 @@
 """Request contracts for the IDE session and workspace-upgrade surfaces.
 
-``JobWorkspaceUpgradeRequest`` is declared here rather than in
-:mod:`orchestrator.schemas.workspaces` because a FastAPI body annotation has to
-resolve at route-declaration time — it cannot be handed to the router through
-the per-request dependency factory the way a collaborator object can. Its only
-consumer is ``POST /api/jobs/{job_id}/provision-workspace`` in
+``JobWorkspaceUpgradeRequest``'s only consumer is
+``POST /api/jobs/{job_id}/provision-workspace`` in
 :mod:`orchestrator.routers.workspace_access`.
 """
 

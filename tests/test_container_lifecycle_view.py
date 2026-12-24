@@ -29,6 +29,7 @@ from orchestrator.services.container_lifecycle_view import (
 from orchestrator.services.job_workspace_restore_record import (
     RESTORE_WAITS_FOR_LAST_POD,
 )
+from orchestrator.services import job_final_save
 from orchestrator.services import job_workspace_wake as wake_module
 from orchestrator.services.job_workspace_runtime import job_needs_vm
 from orchestrator.services.job_workspace_wake import (
@@ -137,6 +138,91 @@ def ago(seconds):
 )
 def test_a_finished_job_has_no_view(status, context):
     assert view(job(status=status, **context)) is None
+
+
+def unsaved(*, pod=POD, **fields):
+    """The record of a finished job's kept workspace."""
+    return {
+        "runtime_incarnation": pod,
+        "since": RECORDED_AT,
+        "reason_code": "snapshot_failed",
+        "attempts": 1,
+        "next_try_at": UPDATED_AT,
+        "kept_until": "2026-12-09T11:59:00+00:00",
+        **fields,
+    }
+
+
+@pytest.mark.parametrize("status", ["completed", "failed", "cancelled"])
+def test_a_finished_job_shows_the_workspace_whose_files_are_not_saved(status):
+    row = job(
+        status=status,
+        ws=workspace("retiring_process_zero"),
+        _unsaved_workspace=unsaved(),
+    )
+
+    assert view(row) == {
+        **shown("unsaved", since=RECORDED_AT, reason_code="snapshot_failed"),
+        "next_retry_at": UPDATED_AT,
+        "kept_until": "2026-12-09T11:59:00+00:00",
+    }
+
+
+@pytest.mark.parametrize(
+    ("status", "ws", "record"),
+    [
+        pytest.param("completed", workspace("deleted"), unsaved(), id="deleted"),
+        pytest.param(
+            "completed", workspace("ready"), unsaved(pod=OTHER_POD), id="another-pod"
+        ),
+        pytest.param("completed", None, unsaved(), id="no-workspace"),
+        pytest.param("processing", workspace("ready"), unsaved(), id="not-finished"),
+    ],
+)
+def test_a_leftover_record_shows_nothing(status, ws, record):
+    assert view(job(status=status, ws=ws, _unsaved_workspace=record)) is None
+
+
+def waiting_volume(**fields):
+    """The record of an ended job's volume that waits for its save."""
+    return {
+        "state": "due",
+        "pvc_uid": "claim-uid",
+        "runtime_incarnation": POD,
+        "since": RECORDED_AT,
+        "attempts": 1,
+        "last_error": "its files could not be copied to the snapshot store",
+        "next_attempt_at": UPDATED_AT,
+        **fields,
+    }
+
+
+@pytest.mark.parametrize("status", ["completed", "failed", "cancelled"])
+@pytest.mark.parametrize(
+    ("days", "until"), [(None, None), (7, "2026-12-09T11:59:00+00:00")]
+)
+def test_a_volume_whose_save_failed_shows_like_a_kept_workspace(
+    monkeypatch, status, days, until
+):
+    monkeypatch.setattr(job_final_save, "UNSAVED_VOLUME_KEEP_DAYS", days)
+    row = job(status=status, ws=workspace("deleted"), final_save=waiting_volume())
+
+    assert view(row) == {
+        **shown("unsaved", since=RECORDED_AT, reason_code="snapshot_failed"),
+        "next_retry_at": UPDATED_AT,
+        "kept_until": until,
+    }
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        pytest.param(waiting_volume(attempts=0), id="not-tried-yet"),
+        pytest.param(waiting_volume(state="saved"), id="saved"),
+    ],
+)
+def test_a_volume_whose_save_did_not_fail_shows_nothing(record):
+    assert view(job(status="completed", final_save=record)) is None
 
 
 #: The contract ``_upgrade_job_to_vm_internal`` writes.

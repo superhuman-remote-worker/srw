@@ -323,7 +323,7 @@ def test_vector_idempotency_ledgers_are_current_and_in_generated_snapshot():
             REPO_ROOT / "src" / "orchestrator" / "database" / "migrations" / "vector"
         ).glob("*.sql")
     )
-    assert migrations[-1].name == "0030_knowledge_index_description.sql"
+    assert migrations[-1].name == "0031_knowledge_derived_note_type.sql"
     snapshot = (
         REPO_ROOT / "src/orchestrator/database/vector_schema_current.sql"
     ).read_text()
@@ -350,3 +350,5 @@ def test_vector_idempotency_ledgers_are_current_and_in_generated_snapshot():
     # 0030: the note's frontmatter description, read back by kb_update.
     knowledge_index = snapshot.split("CREATE TABLE public.knowledge_index (", 1)[1]
     assert "description text," in knowledge_index.split(");", 1)[0]
+    # 0031: the type a tag or folder names, apart from what counts as work.
+    assert "derived_type text" in snapshot

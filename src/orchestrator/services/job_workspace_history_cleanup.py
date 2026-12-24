@@ -180,6 +180,20 @@ async def _reclaim_ide_history(
     return True
 
 
+async def _has_unsettled_work(conn: Any, owner_id: UUID) -> bool:
+    """Whether a cleanup or a Pod creation of the job is still open."""
+
+    return await conn.fetchval(
+        "SELECT EXISTS(SELECT 1 FROM "
+        "managed_repository_workspace_cleanup_intents "
+        "WHERE owner_kind='job' AND owner_id=$1 AND settled_at IS NULL) "
+        "OR EXISTS(SELECT 1 FROM "
+        "managed_repository_workspace_creation_reservations "
+        "WHERE owner_kind='job' AND owner_id=$1 AND settled_at IS NULL)",
+        owner_id,
+    )
+
+
 async def reclaim_job_workspace_history(
     db: PostgresDB, provisioner: ContainerProvisioner, job_id: str
 ) -> bool:
@@ -238,15 +252,7 @@ async def reclaim_job_workspace_history(
                     # An unfinished job keeps its workspace; the delete
                     # pre-check answers "kept" for it.
                     return True
-                if await conn.fetchval(
-                    "SELECT EXISTS(SELECT 1 FROM "
-                    "managed_repository_workspace_cleanup_intents "
-                    "WHERE owner_kind='job' AND owner_id=$1 AND settled_at IS NULL) "
-                    "OR EXISTS(SELECT 1 FROM "
-                    "managed_repository_workspace_creation_reservations "
-                    "WHERE owner_kind='job' AND owner_id=$1 AND settled_at IS NULL)",
-                    owner_id,
-                ):
+                if await _has_unsettled_work(conn, owner_id):
                     return _refused(job_id, UNSETTLED_CLEANUP_OR_CREATION)
                 context = job["context"]
                 if isinstance(context, str):

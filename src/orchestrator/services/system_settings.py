@@ -329,3 +329,35 @@ async def put_snapshot_retention_settings(
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
     return snapshot_retention_response(row)
+
+
+MAIL_DISCLOSURE_TEXT = "This email was written and sent by an AI assistant."
+
+
+def mail_disclosure_response(row):
+    value = (row or {}).get("value") or {}
+    text = value.get("text") if isinstance(value, dict) else None
+    return {
+        "enabled": not isinstance(value, dict) or value.get("enabled") is not False,
+        "text": text.strip()
+        if isinstance(text, str) and text.strip()
+        else MAIL_DISCLOSURE_TEXT,
+        "updated_by": (row or {}).get("updated_by"),
+        "updated_at": (row or {}).get("updated_at"),
+    }
+
+
+async def mail_disclosure_settings(store, *, body=None, admin=None):
+    if body is None:
+        return mail_disclosure_response(
+            await store.get_system_setting("mail_disclosure")
+        )
+    text = body.get("text")
+    if not isinstance(text, str) or not text.strip() or len(text) > 2000:
+        raise HTTPException(400, "Enter disclosure text between 1 and 2000 characters.")
+    row = await store.upsert_system_setting(
+        "mail_disclosure",
+        {"enabled": _require_enabled_bool(body), "text": text.strip()},
+        updated_by=_actor(admin),
+    )
+    return mail_disclosure_response(row)

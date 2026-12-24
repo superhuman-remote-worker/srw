@@ -1480,15 +1480,16 @@ class TestListThreads:
         assert exc.value.status_code == 500
 
     @pytest.mark.parametrize(
-        ("user", "everyone"),
+        ("user", "everyone", "token_project"),
         [
             # An admin sees every user's sessions, like the jobs list.
-            ({"id": "admin-1", "is_admin": True}, True),
+            ({"id": "admin-1", "is_admin": True}, True, None),
             # A regular user, or an admin on "Only my data" (the view-as
             # header turns is_admin off), sees their own.
-            ({"id": "user-1", "is_admin": False}, False),
-            ({"id": "user-1"}, False),
-            # A project-scoped token reaches no other user's session.
+            ({"id": "user-1", "is_admin": False}, False, None),
+            ({"id": "user-1"}, False, None),
+            # A project-scoped token reaches no other user's session, and of
+            # its owner's only the ones of its project.
             (
                 {
                     "id": "admin-1",
@@ -1496,12 +1497,13 @@ class TestListThreads:
                     "scopes": ["project:11111111-1111-4111-8111-111111111111"],
                 },
                 False,
+                "11111111-1111-4111-8111-111111111111",
             ),
         ],
     )
     @pytest.mark.asyncio
     async def test_only_an_unscoped_admin_gets_other_users_sessions(
-        self, user, everyone
+        self, user, everyone, token_project
     ):
         deps = _deps()
         await ta.list_threads(
@@ -1512,4 +1514,5 @@ class TestListThreads:
             project_id="proj-1",
             status="active",
             include_other_users=everyone,
+            token_project_id=token_project,
         )

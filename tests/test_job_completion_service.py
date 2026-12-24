@@ -267,3 +267,36 @@ async def test_persisted_workflow_restores_fences_and_strips_decision_input() ->
     assert called_body.agent_id == AGENT_ID
     assert called_body.client_report_id == REPORT_ID
     assert not hasattr(called_body, "_accepted_completion_decision")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fails", [False, True])
+@pytest.mark.parametrize(("seconds", "warned"), [(29.0, False), (31.0, True)])
+async def test_a_slow_completion_call_is_logged(
+    monkeypatch, caplog, seconds, warned, fails
+) -> None:
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(
+        job_completion, "time", SimpleNamespace(monotonic=lambda: clock.now)
+    )
+
+    async def legacy(*_args, **_kwargs):
+        clock.now += seconds
+        if fails:
+            raise HTTPException(status_code=409, detail="no")
+        return {"status": "handled"}
+
+    call = job_completion.complete_job(
+        MagicMock(),
+        JOB_ID,
+        _body(),
+        dependencies=_dependencies(commands_enabled=False, legacy=legacy),
+    )
+    with caplog.at_level(logging.WARNING):
+        if fails:
+            with pytest.raises(HTTPException):
+                await call
+        else:
+            assert await call == {"status": "handled"}
+
+    assert (f"The completion call of job {JOB_ID} took 31 s" in caplog.text) is warned

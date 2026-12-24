@@ -120,6 +120,29 @@ async def _apply(
     )
 
 
+@pytest.mark.asyncio
+async def test_a_header_value_is_hidden_and_survives_the_round_trip(db, home):
+    """A client reads the officer, changes one setting and sends it back."""
+    config = {
+        "llm": {"extra_headers": {"Authorization": "Bearer mine"}},
+        "workspace": {"backend": "virtual"},
+    }
+    view = await _apply(db, home, OfficerSpec(worker={"config": config}))
+    shown = view["worker"]["config"]
+    assert shown["llm"] == {"extra_headers": {"Authorization": "***"}}
+
+    await _apply(
+        db, home, OfficerSpec(worker={"config": shown, "prompt": "Look again."})
+    )
+    worker = (await _rows(db, home))["worker"]
+    assert worker["config_override"] == config
+    assert worker["prompt"] == "Look again."
+
+    with pytest.raises(HTTPException) as caught:
+        await _apply(db, home, OfficerSpec(wake={"config": shown}))
+    assert caught.value.status_code == 422
+
+
 class TestTheDefaults:
     @pytest.mark.asyncio
     async def test_an_officer_described_by_nothing_is_two_automations(self, db, home):

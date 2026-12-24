@@ -387,6 +387,15 @@ def test_verify_before_done_is_passive_and_freshness_scoped(config_path):
         assert entry["max_read_age_turns"] == 20
 
 
+def test_cockpit_schema_is_a_copy_of_the_runtime_schema():
+    """The cockpit image is built from ``cockpit/`` alone, so the config editor
+    reads its own copy, which nothing else keeps up to date."""
+    assert (
+        _P("cockpit/src/assets/schema.json").read_text()
+        == _P("config/schema.json").read_text()
+    ), "run: cp config/schema.json cockpit/src/assets/schema.json"
+
+
 def test_runtime_and_cockpit_schemas_accept_bounded_skill_bindings():
     import json
 

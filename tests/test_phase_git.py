@@ -154,6 +154,43 @@ class TestCompletePhaseWithGit:
         log = gm.log(max_count=5, oneline=True)
         assert log.count("[Phase 1 Tactical] Complete") == 2
 
+    def test_failed_commit_leaves_no_tag_and_says_so(self, workspace_with_git, caplog):
+        """A phase commit that did not land must not get its phase tag."""
+        gm = workspace_with_git.git_manager
+        head = gm.get_current_commit()
+        workspace_with_git.write_file("output/report.md", "finished work")
+        (gm.workspace_path / ".git" / "index.lock").touch()
+
+        with caplog.at_level(logging.WARNING, logger="agent.core.phase"):
+            _complete_phase_with_git(
+                workspace=workspace_with_git,
+                phase_number=1,
+                phase_type="tactical",
+                todos_archived=2,
+                job_id="test-job-1234",
+            )
+
+        assert gm.get_current_commit() == head
+        assert gm.list_tags("test-job*") == []
+        assert "Phase 1 tactical: the completion commit did not land" in caplog.text
+
+    def test_failed_commit_still_pushes_earlier_commits(self):
+        git_mgr = MagicMock()
+        git_mgr.is_active = True
+        git_mgr.get_current_commit.return_value = "a" * 40
+        git_mgr.commit.return_value = False
+
+        _complete_phase_with_git(
+            workspace=MagicMock(git_manager=git_mgr),
+            phase_number=1,
+            phase_type="tactical",
+            job_id="test-job-1234",
+        )
+
+        git_mgr.tag.assert_not_called()
+        git_mgr.push.assert_called_once_with()
+        git_mgr.push_ref.assert_not_called()
+
     def test_handles_missing_git_manager(self, workspace_with_git):
         """Test that function handles workspace without git gracefully."""
         workspace_with_git._git_manager = None

@@ -409,6 +409,12 @@ async def test_s27_reviewing_cas_and_effect_marker_commit_together(
     accepted, target_id, critic_id = await _critic_verdict_fixture(
         pg, target_lane=target_lane
     )
+    async with pg.acquire() as conn:
+        await conn.execute(
+            "UPDATE jobs SET context=context||$2::jsonb WHERE id=$1",
+            target_id,
+            json.dumps({"approved_phase_boundary": {"phase_number": 1}}),
+        )
     db = _pool_db(pg)
     monkeypatch.setattr(orchestrator.main.app.state.resources, "postgres_db", db)
     runner = await _claimed_runner(db, accepted.command_id)
@@ -442,6 +448,8 @@ async def test_s27_reviewing_cas_and_effect_marker_commit_together(
     assert target["freeze_data"] is None
     target_context = json.loads(target["context"])
     assert "F1" in target_context["queued_feedback"]
+    # Feedback takes an older approval of a phase back.
+    assert "approved_phase_boundary" not in target_context
     assert effect["state"] == "done"
     assert effect["detail_bytes"] < 8 * 1024
     assert json.loads(effect["detail"])["output"]["world_cas_won"] is True

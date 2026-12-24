@@ -46,6 +46,7 @@ def test_server_version_reads_what_the_image_was_built_with():
         "source_revision": "abc1234",
         "manifest_api_versions": ["srw/v1alpha1"],
         "cockpit_url": "https://cockpit.example.com",
+        "job_idempotency_key": True,
     }
 
 
@@ -57,6 +58,7 @@ def test_a_process_from_a_checkout_says_so():
         "source_revision": "unavailable",
         "manifest_api_versions": ["srw/v1alpha1"],
         "cockpit_url": None,
+        "job_idempotency_key": True,
     }
 
 

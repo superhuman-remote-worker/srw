@@ -94,6 +94,7 @@ ALLOW_TOKENS = (
     "hpnd", "historical permission",
     "public domain", "cc0", "cc-0",
     "blueoak", "blue oak",
+    "ofl-1.1",  # SIL Open Font License: the Cockpit's text and icon fonts
 )
 
 # Per-package decisions that override token classification. Keyed by lowercased

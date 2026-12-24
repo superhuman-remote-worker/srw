@@ -268,7 +268,6 @@ class TestInjectors:
         ) as resolver:
             out = await dc.inject_search_credentials(
                 {"research": {"search_fallback": {"provider": "stale"}}},
-                user_settings={},
                 user_id="u",
                 resolved_keys=dict(KEYS),
                 dependencies=_deps(),
@@ -309,7 +308,6 @@ class TestInjectors:
         ):
             out = await dc.inject_search_credentials(
                 {},
-                user_settings={},
                 user_id="u",
                 resolved_keys=dict(KEYS),
                 dependencies=_deps(),
@@ -394,10 +392,7 @@ class TestCredentialPrivacy:
         walk(out, "")
 
         assert found[ENDPOINT_KEY] == [".llm.api_key"]
-        assert found[OPENROUTER_KEY] == [
-            ".auxiliary.api_key",
-            ".env_keys.OPENROUTER_API_KEY",
-        ]
+        assert found[OPENROUTER_KEY] == [".auxiliary.api_key"]
         # The KB profile runs on the deployment's key, like every other slot.
         assert sorted(found[OPENAI_KEY]) == [
             ".env_keys.EMBEDDING_API_KEY",
@@ -464,6 +459,40 @@ class TestCredentialPrivacy:
         errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
         assert errors and ENDPOINT_ID in errors[0].getMessage()
         _no_secret_in_logs(caplog)
+
+    @pytest.mark.asyncio
+    async def test_a_broken_key_is_one_error_until_it_decrypts_again(
+        self, patched_main, caplog
+    ):
+        """An ERROR on every dispatch buries the real failures."""
+        caplog.set_level(logging.DEBUG)
+        row = {"id": ENDPOINT_ID, "base_url": ENDPOINT_BASE_URL, "api_key": None}
+        patched_main.endpoints.side_effect = None
+        patched_main.endpoints.return_value = row
+
+        async def dispatch(prefix: str) -> list[int]:
+            caplog.clear()
+            env: dict = {}
+            await dc.inject_env_key_credentials(
+                env_keys=env,
+                prefix=prefix,
+                model_id="endpoint-chat",
+                user_id="u",
+                resolved_keys={},
+                capability="tts",
+                dependencies=_deps(),
+            )
+            assert (f"{prefix}_API_KEY" in env) is bool(row["api_key"])
+            return [r.levelno for r in caplog.records if ENDPOINT_ID in r.getMessage()]
+
+        assert await dispatch("TTS") == [logging.ERROR]
+        assert await dispatch("TTS") == [logging.INFO]
+        # Another slot on the same endpoint is another missing capability.
+        assert await dispatch("WHISPER") == [logging.ERROR]
+        row["api_key"] = ENDPOINT_KEY
+        assert await dispatch("TTS") == []
+        row["api_key"] = None
+        assert await dispatch("TTS") == [logging.ERROR]
 
     @pytest.mark.asyncio
     async def test_redaction_removes_every_injected_secret(self, patched_main):
@@ -731,12 +760,10 @@ class TestResolutionPrecedence:
         assert from_system["env_keys"]["EMBEDDING_MODEL"] == "sys-embed"
 
     @pytest.mark.asyncio
-    async def test_rerank_precedence_persisted_then_setting_then_system(
-        self, patched_main
-    ):
-        # The `rerank` catalog slot travels like embedding: persisted block,
-        # then the user's pin, then the admin default — and it is additive
-        # (no RERANK_* when nothing resolves; the agent then rides EMBEDDING_*).
+    async def test_rerank_precedence_persisted_then_system(self, patched_main):
+        # The `rerank` catalog slot: persisted block, then the admin default,
+        # whatever an account may still have stored — and it is additive (no
+        # RERANK_* when nothing resolves; the agent then rides EMBEDDING_*).
         patched_main.defaults.side_effect = _defaults(rerank="sys-rerank")
         with patch(
             "orchestrator.services.capability_credentials.resolve_capability_credentials",
@@ -749,7 +776,7 @@ class TestResolutionPrecedence:
                 user_settings={"default_rerank_model": "builtin-chat"},
                 dependencies=_deps(),
             )
-            from_setting = await dc.inject_thread_dispatch_credentials(
+            stale_setting = await dc.inject_thread_dispatch_credentials(
                 {},
                 user_id="u",
                 project_id="p",
@@ -766,32 +793,35 @@ class TestResolutionPrecedence:
         assert persisted["env_keys"]["RERANK_MODEL"] == "endpoint-chat"
         assert persisted["env_keys"]["RERANK_BASE_URL"] == ENDPOINT_BASE_URL
         assert persisted["env_keys"]["RERANK_API_KEY"] == ENDPOINT_KEY
-        assert from_setting["env_keys"]["RERANK_MODEL"] == "builtin-chat"
+        assert stale_setting["env_keys"]["RERANK_MODEL"] == "sys-rerank"
         assert from_system["env_keys"]["RERANK_MODEL"] == "sys-rerank"
         assert "RERANK_MODEL" not in (unpinned.get("env_keys") or {})
 
     @pytest.mark.asyncio
-    async def test_whisper_reaches_sessions_like_jobs(self, patched_main):
+    @pytest.mark.parametrize("kind", ["whisper", "vision"])
+    async def test_read_file_helpers_reach_sessions_like_jobs(self, patched_main, kind):
         # read_file transcribes audio with WHISPER_*; the job dispatch always
         # injected it, the Session one never did, so audio failed with
         # "Missing credentials" (session_unknown_tool_result_needs_admin.md).
-        patched_main.defaults.side_effect = _defaults(whisper="sys-whisper")
+        # The same gap left a text-only model's images undescribed (VISION_*).
+        prefix, setting = kind.upper(), f"default_{kind}_model"
+        patched_main.defaults.side_effect = _defaults(**{kind: "sys-helper"})
         with patch(
             "orchestrator.services.capability_credentials.resolve_capability_credentials",
             AsyncMock(return_value=None),
         ):
             persisted = await dc.inject_thread_dispatch_credentials(
-                {"env_keys": {"WHISPER_MODEL": "endpoint-chat"}},
+                {"env_keys": {f"{prefix}_MODEL": "endpoint-chat"}},
                 user_id="u",
                 project_id="p",
-                user_settings={"default_whisper_model": "builtin-chat"},
+                user_settings={setting: "builtin-chat"},
                 dependencies=_deps(),
             )
             from_setting = await dc.inject_thread_dispatch_credentials(
                 {},
                 user_id="u",
                 project_id="p",
-                user_settings={"default_whisper_model": "builtin-chat"},
+                user_settings={setting: "builtin-chat"},
                 dependencies=_deps(),
             )
             from_system = await dc.inject_thread_dispatch_credentials(
@@ -801,12 +831,12 @@ class TestResolutionPrecedence:
             unpinned = await dc.inject_thread_dispatch_credentials(
                 {}, user_id="u", project_id="p", user_settings={}, dependencies=_deps()
             )
-        assert persisted["env_keys"]["WHISPER_MODEL"] == "endpoint-chat"
-        assert persisted["env_keys"]["WHISPER_BASE_URL"] == ENDPOINT_BASE_URL
-        assert persisted["env_keys"]["WHISPER_API_KEY"] == ENDPOINT_KEY
-        assert from_setting["env_keys"]["WHISPER_MODEL"] == "builtin-chat"
-        assert from_system["env_keys"]["WHISPER_MODEL"] == "sys-whisper"
-        assert "WHISPER_MODEL" not in (unpinned.get("env_keys") or {})
+        assert persisted["env_keys"][f"{prefix}_MODEL"] == "endpoint-chat"
+        assert persisted["env_keys"][f"{prefix}_BASE_URL"] == ENDPOINT_BASE_URL
+        assert persisted["env_keys"][f"{prefix}_API_KEY"] == ENDPOINT_KEY
+        assert from_setting["env_keys"][f"{prefix}_MODEL"] == "builtin-chat"
+        assert from_system["env_keys"][f"{prefix}_MODEL"] == "sys-helper"
+        assert f"{prefix}_MODEL" not in (unpinned.get("env_keys") or {})
 
     @pytest.mark.asyncio
     async def test_nested_roster_slots_are_credentialed_and_inherit_is_skipped(

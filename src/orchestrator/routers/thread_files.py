@@ -356,6 +356,7 @@ async def get_thread_ide_status(
         )
         if active is not None:
             if lease_id is not None and active.get("wake_requested") is not True:
+                # Nothing is waking the VM for this lease; only a new open can.
                 return {
                     **lifecycle,
                     "status": "unavailable",

@@ -86,7 +86,7 @@ export default defineConfig({
     // and the narrowest size, in English and in German.
     ...LIVE_SIZES.map((size) => ({
       name: `live-${size.name}`,
-      testMatch: ['legion-live-header.spec.ts', 'session-composer.spec.ts'],
+      testMatch: ['legion-live-header.spec.ts', 'session-composer.spec.ts', 'settings-model-change.spec.ts'],
       use: {
         // DeviceCapabilitiesService reads the user agent for Enter behaviour.
         ...devices['touch' in size ? 'Pixel 5' : 'Desktop Chrome'],

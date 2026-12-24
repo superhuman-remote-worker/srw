@@ -571,6 +571,17 @@ class TestRenderBacklogBlock:
         block = render_backlog_block(rows, {1: 10}, limit=3)
         assert "… 7 more" in block
 
+    def test_the_remainder_line_says_what_kb_list_can_and_cannot_show(self):
+        """kb_list skips a ticket that has no file yet and returns the last
+        changed notes, so it must not be named as the whole rest."""
+        from orchestrator.services.project_backlog import render_backlog_block
+
+        block = render_backlog_block([_row("a")], {1: 10}, limit=1)
+        line = next(line for line in block.splitlines() if "9 more" in line)
+        assert 'kb_list with a type and status="active"' in line
+        assert "last changed first" in line
+        assert "without a file yet is only counted here" in line
+
     def test_empty_pool_tells_the_agent_to_file_tickets(self):
         """An empty pool must not render an empty void — the loop's own agents
         are the ones expected to fill it."""

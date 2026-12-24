@@ -36,6 +36,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from shared.runtime.services.cloud_mount.pending_uploads import (
+    CloudUploadsWaiting,
+    folder_uploads,
+)
+
 logger = logging.getLogger(__name__)
 
 #: The reasons a status file may give; anything else reads as mount_failed.
@@ -288,6 +293,10 @@ class SidecarMountWatcher:
         # Set when a protected session runs without its cloud (decision 42):
         # every planned mount reports unavailable with this reason.
         self._unavailable_reason: str | None = None
+        # The last drain's answer by folder: what still waits, and what is
+        # given up for good (retire_existing adds what a person abandoned).
+        self.waiting_uploads: list[dict[str, Any]] = []
+        self.lost_uploads: list[dict[str, Any]] = []
 
     # ------------------------------------------------------------- the reads
 
@@ -695,6 +704,19 @@ class SidecarMountWatcher:
             for ack in acks.values()
             if type(ack.get("lost")) is int and ack["lost"] > 0
         )
+        self.waiting_uploads, self.lost_uploads = [], []
+        for mount in self.planned:
+            ack = acks.get(mount.index) or {}
+            if ack.get("state") != "drained":
+                self.waiting_uploads.append(
+                    folder_uploads(
+                        mount.workspace_name, ack.get("pending"), ack.get("files")
+                    )
+                )
+            elif type(ack.get("lost")) is int and ack["lost"] > 0:
+                self.lost_uploads.append(
+                    folder_uploads(mount.workspace_name, ack["lost"], ack.get("files"))
+                )
         if lost:
             # Drained, but a folder that is gone or refuses its credential
             # gave uploads up for good: retrying End cannot help.
@@ -808,23 +830,30 @@ class SidecarMountWatcher:
         except Exception as exc:
             logger.warning("Cloud folder flush at close failed: %s", type(exc).__name__)
 
-    async def retire_existing(self, *, drain: bool = True) -> dict[str, int]:
+    async def retire_existing(
+        self, *, drain: bool = True, abandon_uploads: bool = False
+    ) -> dict[str, int]:
         """End's terminal step: ask for a flush and require it. Every planned
         read-write folder must answer drained (or be unavailable, which the
         supervisor answers as drained); an unknown count or no answer is not
         drained. Nothing of the session runs in the workspace, so there is
-        nothing to stop or count there."""
+        nothing to stop or count there. ``abandon_uploads`` (the person ends
+        the session anyway) asks for the same flush, then goes on; what was
+        not uploaded is in ``self.lost_uploads``. The Pod's own stop still
+        drains once more."""
         await self._stop_monitor()
         counters = {"rclone_mounts": 0, "rclone_processes": 0}
         if not drain or not self.planned:
             return counters
         complete, pending = await asyncio.to_thread(self.request_drain)
-        if not complete:
+        if not complete and abandon_uploads:
+            self.lost_uploads += self.waiting_uploads
+        elif not complete:
             raise SidecarMountError(
                 f"{pending} upload(s) still pending"
                 if pending > 0
                 else "the cloud folders did not confirm their flush"
-            )
+            ) from CloudUploadsWaiting(self.waiting_uploads)
         return counters
 
 

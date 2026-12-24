@@ -2757,6 +2757,7 @@
 // context-window fill — the actionable metric — promoted to a colour-ramped
 // hero gauge on the right. Aligned to the composer's centered reading column.
 .turn-strip {
+  position: relative; // the cost's explanation floats above it
   display: flex;
   align-items: center;
   max-width: var(--chat-content-width);
@@ -2793,6 +2794,7 @@
   }
   .usage-panel { margin: 0 0 0 auto; min-width: 0; }
   &:not(.has-turn) .usage-panel { margin-bottom: 4px; }
+  .usage-panel + app-session-cost { margin-inline-start: 0; }
   @container (max-width: 640px) {
     .usage-panel .usage-tokens { display: none; }
     .usage-panel .usage-ctx { border: none; padding: 0; }

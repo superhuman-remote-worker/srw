@@ -536,6 +536,16 @@ class JobResumeRequest(BaseModel):
         default=None,
         description="Identity of that notice; a second delivery of it adds nothing",
     )
+    # Any shape is accepted: the agent only compares the value with its stop, so
+    # a wrong one approves nothing, while refusing it would block every resume.
+    approved_phase_boundary: Any = Field(
+        default=None,
+        description=(
+            "The phase boundary a person approved, named by its type, number "
+            "and time; a job that stopped at exactly this one continues with "
+            "the next phase"
+        ),
+    )
     delegation_results: Optional[List[Dict[str, Any]]] = Field(
         default=None,
         description="Completed delegated job results for the resumed parent",

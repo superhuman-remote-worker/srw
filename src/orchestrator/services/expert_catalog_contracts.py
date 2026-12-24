@@ -14,9 +14,7 @@ from orchestrator.schemas.expert_catalog import ExpertInfo, SkillInfo
 class ExpertCatalogStore(Protocol):
     """The existing catalogue/default storage operations, without pool creation."""
 
-    async def get_projects_for_user(
-        self, user_id: str, limit: int = 100, statuses: list[str] | None = None
-    ) -> list[dict[str, Any]]: ...
+    async def list_member_project_ids(self, user_id: str) -> list[UUID]: ...
 
     async def list_grants_for_scopes(
         self, *, user_id: str | None, project_ids: list[str]

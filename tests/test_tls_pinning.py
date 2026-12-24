@@ -120,7 +120,7 @@ def test_from_env_refuses_the_unreadable_marker():
     assert str(raised.value) == (
         "EMBEDDING_TLS_PINNED_CERT: the pinned certificate for this endpoint "
         "can't be read; an admin must trust it again or remove the pin in "
-        "Admin → Models."
+        "Settings → Models."
     )
 
 
@@ -131,7 +131,7 @@ def test_from_wire_refuses_the_unreadable_marker():
         TlsPin.from_wire(UNREADABLE_PIN)
     assert str(raised.value) == (
         "the pinned certificate for this endpoint can't be read; an admin "
-        "must trust it again or remove the pin in Admin → Models."
+        "must trust it again or remove the pin in Settings → Models."
     )
     with pytest.raises(ValueError):
         TlsPin.from_wire(f"  {UNREADABLE_PIN}\n")
@@ -256,7 +256,7 @@ async def test_async_transport_maps_a_swap_to_certificate_changed(tls_certs):
     assert str(e.value) == (
         f"TLS certificate changed for 127.0.0.1:{srv.port}: pinned SHA-256 "
         f"{pin.sha256}, server presents {pin_of(tls_certs.swap).sha256}. "
-        "An admin must re-trust it in Admin \u2192 Models."
+        "An admin must re-trust it in Settings \u2192 Models."
     )
     assert isinstance(e.value.__cause__, httpx.ConnectError)
 
@@ -291,7 +291,7 @@ def test_unreadable_presented_certificate_uses_the_fallback_wording(tls_certs):
     assert str(err) == (
         f"TLS certificate changed for 127.0.0.1:{port}: pinned SHA-256 "
         f"{pin_of(tls_certs.leaf).sha256}, server presents a different "
-        "certificate. An admin must re-trust it in Admin \u2192 Models."
+        "certificate. An admin must re-trust it in Settings \u2192 Models."
     )
 
 

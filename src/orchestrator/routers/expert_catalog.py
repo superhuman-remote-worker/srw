@@ -16,6 +16,7 @@ from orchestrator.schemas.expert_catalog import (
 )
 from orchestrator.services.expert_catalog import ExpertCatalogService
 from orchestrator.services.expert_authoring import (
+    expert_for_reader,
     SKILL_IMPORT_MAX_UPLOAD_BYTES,
     ExpertAuthoringService,
 )
@@ -138,8 +139,10 @@ async def create_expert(
     The stored ``tags`` always carry the role (``tags ∪ {expert_type}``, U1)."""
     deps.catalog.require_experts_db()
     user = await deps.require_approved_user(request)
-    return await deps.authoring.create_expert(
-        body=body, user=user, write_policy=deps.write_policy_factory(request)
+    return expert_for_reader(
+        await deps.authoring.create_expert(
+            body=body, user=user, write_policy=deps.write_policy_factory(request)
+        )
     )
 
 
@@ -150,12 +153,13 @@ async def update_expert(
     """Update an owned DB expert (owner or admin). Bundled experts have no row."""
     deps.catalog.require_experts_db()
     user = await deps.require_approved_user(request)
-    return await deps.authoring.update_expert(
+    updated = await deps.authoring.update_expert(
         expert_id=expert_id,
         body=body,
         user=user,
         write_policy=deps.write_policy_factory(request),
     )
+    return expert_for_reader(updated) if updated else updated
 
 
 @router.delete("/api/experts/{expert_id}")
@@ -177,8 +181,12 @@ async def duplicate_expert(
     scholar' (decision 4: copy, not live link)."""
     deps.catalog.require_experts_db()
     user = await deps.require_approved_user(request)
-    return await deps.authoring.duplicate_expert(
-        expert_id=expert_id, user=user, write_policy=deps.write_policy_factory(request)
+    return expert_for_reader(
+        await deps.authoring.duplicate_expert(
+            expert_id=expert_id,
+            user=user,
+            write_policy=deps.write_policy_factory(request),
+        )
     )
 
 
@@ -213,8 +221,10 @@ async def import_expert(
     as create; fork-on-import (name collision -> suffix)."""
     deps.catalog.require_experts_db()
     user = await deps.require_approved_user(request)
-    return await deps.authoring.import_expert(
-        body=body, user=user, write_policy=deps.write_policy_factory(request)
+    return expert_for_reader(
+        await deps.authoring.import_expert(
+            body=body, user=user, write_policy=deps.write_policy_factory(request)
+        )
     )
 
 

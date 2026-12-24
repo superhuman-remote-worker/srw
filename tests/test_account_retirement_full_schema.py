@@ -113,6 +113,7 @@ def _deps(database, monkeypatch, forge, calls):
         *,
         permanent,
         force,
+        abandon_uploads,
         ahead_of_permanent_delete=False,
         leave_another_claim=False,
     ):

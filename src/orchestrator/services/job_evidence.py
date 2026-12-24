@@ -61,6 +61,7 @@ from orchestrator.services.media_detection import (
     still_image,
 )
 from shared.content_redaction import Redaction, sanitize, sanitize_text
+from shared.task_status import TASK_COULD_NOT_DO, TASK_STATUS_KEY, could_not_do
 
 logger = logging.getLogger(__name__)
 
@@ -338,6 +339,9 @@ def _completion_report_payload(
                 # a reviewer sees them before approving.
                 "citations": candidate.get("citations"),
             }
+            # Only a job that said it could not do its task has the key.
+            if could_not_do(candidate):
+                report[TASK_STATUS_KEY] = TASK_COULD_NOT_DO
             if candidate.get("outcome"):
                 report["outcome"] = candidate["outcome"]
             if checks := link_checks(declared_checks(candidate), entries):

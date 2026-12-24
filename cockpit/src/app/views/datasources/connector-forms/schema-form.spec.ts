@@ -92,6 +92,20 @@ describe('every built-in spec', () => {
     expect(reasons(true)).toEqual([]);
   });
 
+  it('checks only the selected mail credential variant and never includes hidden passwords', () => {
+    const model = buildFormModel(builtin('srw.email/v1'));
+    const state = initialFormState(model);
+    setStateAt(state, 'slots/mailbox/values/0/password', 'not-used');
+    setStateAt(state, 'slots/mailbox/branch', 1);
+    setStateAt(state, 'slots/mailbox/values/1/client_id', 'client');
+    setStateAt(state, 'slots/mailbox/values/1/tenant_id', 'tenant');
+    setStateAt(state, 'slots/mailbox/values/1/mailbox', 'a@example.test');
+    const value = formValue(model, state, false);
+    expect(value.problems).toEqual([]);
+    expect(value.credentials).toEqual({backend: 'microsoft_graph', tenant_id: 'tenant', client_id: 'client',
+      mailbox: 'a@example.test', generate_certificate: true});
+  });
+
   it('renders file secrets with the file widget and SSH keys as multiline files', () => {
     const files = buildFormModel(builtin('srw.kubeconfig/v1')).slots[0].node;
     const item = fieldsOf(files)[0].item!;

@@ -26,7 +26,6 @@ Usage:
     )
 
     note = kg.read_note("proj-456", "chose-jwt-over-oauth")
-    related = kg.get_related("proj-456", "chose-jwt-over-oauth", max_hops=2)
     ```
 """
 
@@ -618,42 +617,6 @@ class KnowledgeGraphDB:
     # =========================================================================
     # Graph Queries
     # =========================================================================
-
-    def get_related(
-        self,
-        project_id: str,
-        note_id: str,
-        max_hops: int = 2,
-        limit: int = 20,
-    ) -> List[Dict[str, Any]]:
-        """Get notes within N hops of a given note.
-
-        Args:
-            project_id: Project UUID
-            note_id: Starting note slug
-            max_hops: Maximum relationship hops (1-3)
-            limit: Max results
-
-        Returns:
-            List of related notes with relationship paths
-        """
-        max_hops = min(max_hops, 3)  # Cap at 3 to avoid expensive traversals
-
-        results = self._db.execute_query(
-            f"""
-            MATCH (start:Note {{project_id: $pid, id: $nid}})
-            MATCH path = (start)-[*1..{max_hops}]-(related:Note {{project_id: $pid}})
-            WHERE related.id <> $nid
-            WITH DISTINCT related, length(path) AS distance,
-                 [r IN relationships(path) | type(r)] AS rel_types
-            RETURN related.id AS id, related.title AS title, related.type AS type,
-                   related.status AS status, distance, rel_types
-            ORDER BY distance, related.modified DESC
-            LIMIT $limit
-            """,
-            {"pid": project_id, "nid": note_id, "limit": limit},
-        )
-        return results
 
     def get_contradictions(self, project_id: str) -> List[Dict[str, Any]]:
         """Get all pairs of notes connected by CONTRADICTS.

@@ -1533,7 +1533,7 @@ class SnapshotService:
             logger.error(f"S3 delete_blob failed for {key}: {e}")
             return False
 
-    async def store_accepts_writes(self) -> bool:
+    async def store_accepts_writes(self, *, must_delete: bool = True) -> bool:
         """Whether the store accepts a write: one small object is put at
         :data:`STORE_WRITE_PROBE_KEY` and deleted again, both on the
         store-check client (:meth:`_check_client`), which gives up after
@@ -1542,6 +1542,8 @@ class SnapshotService:
         False when the store is not available, and on any error of either
         call (a store that answers reads but refuses writes, one that cannot
         be reached or does not answer in time); a cancellation is raised.
+        With ``must_delete=False`` a refused delete does not count: a job's
+        last snapshot can be stored by a key that may not delete.
         Logs nothing: the caller says what it means.
         """
         if not self._available:
@@ -1554,13 +1556,18 @@ class SnapshotService:
                 Key=STORE_WRITE_PROBE_KEY,
                 Body=b"srw",
             )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return False
+        try:
             await _joined_blocking_call(
                 client.delete_object, Bucket=self._bucket, Key=STORE_WRITE_PROBE_KEY
             )
         except asyncio.CancelledError:
             raise
         except Exception:
-            return False
+            return not must_delete
         return True
 
     async def capture_vm_snapshot(
@@ -1955,7 +1962,8 @@ class SnapshotService:
             stderr_tail = await asyncio.wait_for(stderr_task, timeout=remaining)
 
             # Honest accept gate: tar rc==1 ("file changed as we read it") is
-            # a routine warning on a live workspace, not a failure — only
+            # a routine warning on a live workspace, not a failure, though the
+            # archive may not match the files that changed — only
             # rc>=2 (fatal tar error or any zstd failure, per the PIPESTATUS
             # discrimination above) or a totally empty stream mean the
             # archive is not trustworthy.
@@ -2028,7 +2036,8 @@ class SnapshotService:
             elif process.returncode == 1:
                 logger.warning(
                     "Snapshot capture for %s %s: tar reported files changed "
-                    "during read (rc=1) — archive is complete, accepting",
+                    "during read (rc=1), accepting the archive; a changed "
+                    "file may be stored half old, half new",
                     entity_type.rstrip("s"),
                     job_id,
                 )
@@ -2994,7 +3003,12 @@ class SnapshotService:
             return True
 
         except ClientError as e:
-            logger.error("Failed to delete snapshot for job %s: %s", job_id, e)
+            logger.error(
+                "Failed to delete snapshot for %s %s: %s",
+                entity_type.rstrip("s"),
+                job_id,
+                e,
+            )
             return False
 
     async def get_snapshot_status(self, job_id: str) -> dict[str, Any]:
@@ -3084,6 +3098,8 @@ class SnapshotService:
         1. Read for how many days an admin wants archives kept
         2. List the archives of Jobs and of Sessions in S3
         3. Claim each one that is older than its period in its owner's row
+           (counted from the end; that of an unfinished Job and a pinned one
+           stay)
         4. Move the claimed ones to gc/pending_delete/
         5. Purge items in pending_delete/ older than 7 days
 

@@ -49,6 +49,12 @@ async def test_exact_current_receipt_projects_wait_and_frozen_hard_deadline(
     view = await db.container_workspace_creation_views(
         owner_kind, [str(owner_id), str(other_id)]
     )
+    # Only a job starts again by itself, so only its view counts that.
+    retries = (
+        {"automatic_retries": 0, "automatic_retries_left": 2}
+        if owner_kind == "job"
+        else {}
+    )
     assert view == {
         owner_id: {
             "stage": "scheduling",
@@ -56,6 +62,7 @@ async def test_exact_current_receipt_projects_wait_and_frozen_hard_deadline(
             "reason_code": "scheduler_unschedulable",
             "readiness_deadline_at": None,
             "exit_code": None,
+            **retries,
         }
     }
     scheduled = datetime.now(timezone.utc)
@@ -73,6 +80,7 @@ async def test_exact_current_receipt_projects_wait_and_frozen_hard_deadline(
         "reason_code": "scheduled",
         "readiness_deadline_at": scheduled + timedelta(seconds=300),
         "exit_code": None,
+        **retries,
     }
 
 
@@ -98,8 +106,12 @@ async def test_attention_is_allowlisted_without_private_authority(db):
         "reason_code",
         "readiness_deadline_at",
         "exit_code",
+        "automatic_retries",
+        "automatic_retries_left",
     }
     assert view["reason_code"] == "invalid_image"
+    # A new Pod would fail the same way: this one waits for a person.
+    assert view["automatic_retries_left"] == 0
 
 
 @pytest.mark.asyncio
@@ -145,6 +157,8 @@ async def test_old_settled_creating_job_projects_only_legacy_hold(db):
             "reason_code": "legacy_receipt_held",
             "readiness_deadline_at": None,
             "exit_code": None,
+            "automatic_retries": 0,
+            "automatic_retries_left": 2,
         }
     }
 
@@ -174,6 +188,8 @@ async def test_unmarked_open_receipt_is_observing_without_adoption(db):
             "reason_code": "observation_pending",
             "readiness_deadline_at": None,
             "exit_code": None,
+            "automatic_retries": 0,
+            "automatic_retries_left": 2,
         }
     }
     assert (await fixtures._reservation(db, receipt))[
@@ -288,4 +304,6 @@ async def test_container_exited_projects_its_exit_code(db):
         "reason_code": "container_exited",
         "readiness_deadline_at": scheduled + timedelta(seconds=180),
         "exit_code": 3,
+        "automatic_retries": 0,
+        "automatic_retries_left": 0,
     }

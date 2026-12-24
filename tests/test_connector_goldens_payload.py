@@ -212,7 +212,7 @@ CASES.update(
         "email/raw_config_defaults": PayloadCase(
             [resolved_row("email", config={"folders": [" INBOX ", "", 3]})]
         ),
-        "email/second_mailbox_skipped": PayloadCase(
+        "email/two_mailboxes_forwarded": PayloadCase(
             [
                 resolved_row("email"),
                 resolved_row(

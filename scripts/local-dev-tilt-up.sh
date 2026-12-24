@@ -27,7 +27,7 @@ die()  { printf '\033[1;31m[error]\033[0m %s\n' "$*" >&2; exit 1; }
 command -v tilt >/dev/null \
   || die "tilt not on PATH — install it per docs/development.md"
 helm upgrade --help 2>/dev/null | grep -F -- '--take-ownership' >/dev/null \
-  || die "helm lacks --take-ownership — install a current Helm 3 release before using Tilt Force Update"
+  || die "helm lacks --take-ownership — install a current Helm release before using Tilt Force Update"
 [[ -f "$VALUES_LOCAL" ]] \
   || die "deployment/values-local.yaml is missing — copy the example and add an LLM key first"
 

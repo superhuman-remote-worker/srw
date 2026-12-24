@@ -182,6 +182,7 @@ def build_job(
     limits: Optional[Dict[str, int]] = None,
     phase_skill_body: Optional[str] = None,
     tool_config: Optional[Dict[str, Any]] = None,
+    task_manager: Any = None,
 ) -> Job:
     """A job with one predefined to-do (and one resume to-do).
 
@@ -191,6 +192,8 @@ def build_job(
 
     ``tool_config``: what the tools see as the job's config
     (``ToolContext.config``), for example an expert's declared outcomes.
+
+    ``task_manager``: the job's own task list, for the ``tasks`` tools.
     """
     workspace = WorkspaceManager(
         job_id=JOB_ID, base_path=tmp_path, backend=FilesystemTestBackend(tmp_path)
@@ -230,6 +233,7 @@ def build_job(
         workspace_manager=workspace,
         todo_manager=todo,
         config=dict(tool_config or {}),
+        session_task_manager=task_manager,
     )
     ctx._instruction_files = list(config.instruction_files)
     tools = load_tools(list(tool_names), ctx)

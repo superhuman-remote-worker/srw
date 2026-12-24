@@ -1396,8 +1396,14 @@ _CONTAINER_EXITED = (
             "Workspace container failed: Workspace image registry.example/x:1 "
             "could not be pulled: InvalidImageName (bad ref)",
         ),
+        # Nothing was recorded: the text names no cause that nobody checked.
+        (
+            None,
+            "Workspace container could not be created. "
+            "Check the orchestrator logs for the reason.",
+        ),
     ],
-    ids=["container-exited", "pull-failure"],
+    ids=["container-exited", "pull-failure", "nothing-recorded"],
 )
 async def test_a_failed_first_creation_fails_the_job_with_its_recorded_error(
     monkeypatch, recorded, error_message

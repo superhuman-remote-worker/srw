@@ -116,7 +116,7 @@ func (c *Client) notTheAPI(request Request, response *Response, failure *exit.Er
 			answer = fmt.Sprintf("%d (%s)", status, c.Redact(title))
 		}
 	}
-	if !isRead(request.Method) && mayHaveReachedTheAPI(status) {
+	if !request.isRead() && mayHaveReachedTheAPI(status) {
 		failure.Code, failure.Away = exit.Unknown, false
 		failure.Message = fmt.Sprintf("%s %s got %s from %s; the request may have reached the API before that",
 			request.Method, request.Path, answer, from)

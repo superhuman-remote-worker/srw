@@ -151,6 +151,9 @@ export interface JobSummary {
   created_at: string;
   audit_count?: number | null;
   snapshot_status?: string | null;
+  /** Until when the saved files of a finished job are kept; null while the job
+   *  is not finished (they are kept) and without saved files. */
+  snapshot_kept_until?: string | null;
   /** The project-folder diff's review state: `pending` while it waits for
    *  review (the outbox re-sync waits for it), null without one. */
   diff_status?: 'pending' | 'accepted' | 'rejected' | null;

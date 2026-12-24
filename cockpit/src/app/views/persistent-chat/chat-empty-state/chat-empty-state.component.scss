@@ -35,6 +35,17 @@
   opacity: 0.95;
 }
 
+/* A short phone: the line that names the project and the workspace stands above
+   the input, and the mark gives it that room, so the starter prompts and the
+   recovery card scroll no further than they did. */
+@media (width <= 768px) and (height <= 700px) {
+  .empty-mark {
+    width: 40px;
+    height: 40px;
+    margin-bottom: 8px;
+  }
+}
+
 .empty-title {
   font-family: var(--font-display, inherit);
 

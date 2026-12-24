@@ -123,7 +123,7 @@
         },
         "reasoning_level": {
           "type": "string",
-          "enum": ["none", "minimal", "low", "medium", "high", "xhigh"],
+          "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
           "default": "high",
           "description": "Reasoning depth for models that support it"
         },
@@ -165,6 +165,18 @@
           "minimum": 1,
           "default": null,
           "description": "Override max output tokens (auto-detected if null)"
+        },
+        "max_request_image_bytes": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "default": null,
+          "description": "What the images of one request may add up to, in bytes as sent (base64). Every request carries the images of the whole conversation; over this the oldest ones go out as a text marker, down to about half, and the newest image always stays. null = the model family's value (default 25000000), 0 = no limit."
+        },
+        "max_request_images": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "default": null,
+          "description": "How many images one request may carry; the oldest ones go out as a text marker. null = the model family's value (default no limit), 0 = no limit."
         },
         "summarization": {
           "$ref": "#/$defs/llmPhaseOverride",
@@ -1588,8 +1600,8 @@
             }
           ]
         },
-        "session_task": {
-          "description": "Lightweight session todo tools (src/agent/tools/core/session_task_tools.py). Machine-owned: every tool here is code-granted (persistent session, unconditional (src/agent/api/persistent_session.py:1415)), so `true` resolves to [] and the key is better deleted than declared. Policy, not membership: true / false / {only: [...]} / {except: [...]}, or a bare list.",
+        "tasks": {
+          "description": "The agent's own task list (src/agent/tools/core/session_task_tools.py). A session and a job without phases have it unless a config switches it off (false or []); a job with phases has it only when a config lists it. The old name session_task is still read as tasks, with a deprecation warning. Policy, not membership: true / false / {only: [...]} / {except: [...]}, or a bare list.",
           "oneOf": [
             {
               "type": "boolean"
@@ -2371,7 +2383,7 @@
         },
         "reasoning_level": {
           "type": "string",
-          "enum": ["none", "minimal", "low", "medium", "high", "xhigh"],
+          "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
           "default": "high",
           "description": "Reasoning effort level for summarization. Only injected in prompt when reasoning_method is 'prompt'."
         },
@@ -2809,7 +2821,7 @@
         },
         "reasoning_level": {
           "type": "string",
-          "enum": ["none", "minimal", "low", "medium", "high", "xhigh"],
+          "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
           "description": "Reasoning depth override"
         },
         "reasoning_method": {

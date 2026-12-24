@@ -18,7 +18,9 @@ import pytest_asyncio
 
 from orchestrator.services.snapshot_retention import (
     SYSTEM_SETTING_KEY,
+    ended_job_days,
     settings_from_row,
+    snapshot_kept_until,
 )
 from orchestrator.services.snapshot_service import SnapshotService
 from orchestrator.services.system_settings import (
@@ -371,6 +373,24 @@ async def test_a_row_that_must_wait_is_not_marked(db, entity_type, waits):
     )
 
     assert await owner.is_kept()
+
+
+async def test_a_job_goes_on_the_date_that_the_api_shows(db, setting):
+    """It counts from the job's end; a later write of the row moves nothing."""
+    await setting.save(ended_job_days=30)
+    owner = await Owner(db, "jobs").create("completed", ended=RECENTLY)
+    await db.execute("UPDATE jobs SET completed_at=$2 WHERE id=$1", owner.id, CUTOFF)
+    job = await db.get_job(str(owner.id))
+    assert snapshot_kept_until(job, ended_job_days(job)) == NOW.isoformat()
+
+    a_moment = timedelta(microseconds=1)
+    for before, claimed in ((a_moment, False), (0 * a_moment, True)):
+        assert claimed is await db.mark_snapshot_expired(
+            str(owner.id),
+            entity_type="jobs",
+            cutoff=CUTOFF - before,
+            expired_at=NOW,
+        )
 
 
 async def test_a_session_whose_runtime_is_still_retired_is_not_marked(db):

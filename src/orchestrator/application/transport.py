@@ -96,6 +96,11 @@ def session_tool_view_dependencies(
             sessions_composition.thread_admission_dependencies,
             resources,
         ),
+        expert_shell_takes_a_container=bound(
+            thread_admission_service.expert_shell_takes_a_container,
+            sessions_composition.thread_admission_dependencies,
+            resources,
+        ),
     )
 
 

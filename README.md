@@ -122,7 +122,7 @@ To develop SRW or evaluate changes to it, run the same chart on a single-node
 [k3d](https://k3d.io) cluster from a clone.
 
 You need a Linux host with at least **8 vCPU and 16 GiB RAM**, plus Docker,
-`kubectl`, Helm 3.12+, k3d, OpenSSL, and an SSH client. The default multi-host
+`kubectl`, Helm 3.12+ or Helm 4, k3d, OpenSSL, and an SSH client. The default multi-host
 local profile also needs `mkcert`; the single-origin profile does not. For the
 models, an OpenRouter key is the quickest start and your own model server
 works as well. See the

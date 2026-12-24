@@ -115,6 +115,7 @@ class _FakeDB:
         self.executed: list[str] = []
         self.records: list[dict] = []
         self.context_writes: list[dict] = []
+        self.review_marks: list[str] = []
 
     async def get_job(self, job_id: str) -> dict:
         return self.job
@@ -143,6 +144,10 @@ class _FakeDB:
             context = {}
         context.update(payload)
         self.job["context"] = context
+        return True
+
+    async def mark_verification_skipped(self, job_id) -> bool:
+        self.review_marks.append(job_id)
         return True
 
     async def create_job_change_record(self, **kwargs) -> bool:
@@ -711,6 +716,20 @@ class TestApproveJobCallSite:
         assert len(db.records) == 1
         assert db.records[0]["record_type"] == "job_record"
         assert db.merge_status_writes == ["curated"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("enabled", [True, False])
+    async def test_approval_marks_a_configured_review_that_never_ran(
+        self, tmp_path, enabled
+    ) -> None:
+        job = _job(resolved_config={"agent": {"verification": {"enabled": enabled}}})
+        db = _FakeDB(job)
+
+        with ExitStack() as stack:
+            _patch_approve(stack, job, _make_gitea(), db, tmp_path)
+            await control_seams.approve_job(MagicMock(), str(JOB_ID), None)
+
+        assert db.review_marks == ([str(JOB_ID)] if enabled else [])
 
     @pytest.mark.asyncio
     async def test_side_effect_failure_never_fails_the_approval(self, tmp_path) -> None:

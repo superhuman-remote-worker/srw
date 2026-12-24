@@ -102,6 +102,7 @@ class TestVerdict:
                 [("evidence_unavailable", 1)],
             ),
             ({"unsure": True}, "look", [("agent_unsure", 1)]),
+            ({"gave_up": True, "unsure": True}, "problem", [("could_not_do", 1)]),
             ({"deliverables": []}, "look", [("nothing_to_check", 1)]),
             ({"deliverables": [], "has_pull_request": True}, "ready", []),
             ({"deliverables": [], "checks": [{"status": "passed"}]}, "ready", []),
@@ -412,6 +413,18 @@ class TestWhereTheClaimLives:
         job = await completed_job({"freeze_type": "job_complete"}, forge)
         answer = await result(approved(job), forge)
         assert codes(answer["verdict"]) == ["nothing_to_check"]
+
+    @pytest.mark.asyncio
+    async def test_a_job_that_could_not_do_its_task_is_a_problem(self):
+        forge = FakeForge(dict(REPORT))
+        claim = {**CLAIM, "task_status": "could_not_do", "confidence": 0.1}
+        job = await completed_job(claim, forge)
+        for row in (job, approved(job)):
+            answer = await result(row, forge)
+            assert answer["verdict"]["state"] == "problem"
+            assert answer["verdict"]["reasons"] == [
+                {"code": "could_not_do", "count": 1}
+            ]
 
     @pytest.mark.asyncio
     async def test_a_job_that_was_sent_back_keeps_its_last_result(self):

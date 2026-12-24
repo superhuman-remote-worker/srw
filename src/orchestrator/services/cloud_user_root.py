@@ -5,7 +5,8 @@ read_write`` has one ``cloud_folder`` connector SRW keeps for them, under
 the managed key ``user-cloud-root:<user>`` (``shared.connectors.platform``):
 "My cloud", recorded as created by the user, linked to their personal
 project only and a default of its work (``auto_attach``), so a session in
-the personal project preselects it and nowhere else offers it. Only its
+the personal project preselects it once it was connected
+(:func:`never_connected`) and nowhere else offers it. Only its
 user may attach it, an administrator or a member of the personal project
 included (``native_user``). The API refuses to create, edit, link, unlink
 or delete it (``managed_refusal``); it goes with its user's account
@@ -436,6 +437,15 @@ def root_state(row: Mapping[str, Any] | None, *, connecting: bool = False) -> st
     if grant.get("state") == "revoked":
         return "revoked"
     return "not_connected"
+
+
+def never_connected(row: Mapping[str, Any] | None) -> bool:
+    """Whether ``row`` is a user's root that no session could mount because
+    its user never connected it. It is no session's default then: attaching
+    it would only warn about a cloud nobody asked for. A root whose last
+    attempt failed, or whose credential is gone, stays a default and its
+    session says so, since that is a fault its user can repair."""
+    return is_user_root(row) and root_state(row) == "not_connected"
 
 
 def public_status(
@@ -1376,6 +1386,7 @@ __all__ = [
     "ensure_user_root_connector",
     "ensure_user_root_if_cloud",
     "is_user_root",
+    "never_connected",
     "own_root",
     "prepare_session_root",
     "public_status",

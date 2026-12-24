@@ -716,7 +716,7 @@ async def _seed_system_models(
         if provider not in seeded_providers:
             logger.info(
                 "skipping systemModels[%s/%s] — no system_api_keys row for "
-                "provider yet (seed the key first or add via Admin → Providers)",
+                "provider yet (seed the key first or add via Settings → Models → Providers)",
                 provider,
                 model_id,
             )
@@ -1093,7 +1093,7 @@ async def _seed_defaults(
             logger.warning(
                 "defaults[%s]: %r is not an enabled catalog row with capability %r "
                 "— skipped (seed the model in systemModels/systemEndpoints first, "
-                "or pick one that exists in Admin → Models)",
+                "or pick one that exists in Settings → Models)",
                 kind,
                 model,
                 capability,

@@ -442,7 +442,9 @@ async def route_inbound_reply(
         await _resume_reply_or_conflict(reason=URGENT_RESUME_REASON)
         return await _delivered(await _resumed_strategy("immediate_interrupt"))
 
-    # Check user's async reply preference (same semantics as urgent above)
+    # Check user's async reply preference (same semantics as urgent above).
+    # ``next_strategic_phase`` is the stored name of the queued default; the
+    # agent reads queued replies at its next break, not at a phase.
     async_pref = user_prefs.get("async_reply", "next_strategic_phase")
     if async_pref == "immediate_interrupt":
         strategy = await queue_supervisor_guidance(
@@ -480,7 +482,14 @@ async def route_inbound_reply(
         except Exception as e:
             logger.warning("LLM triage failed, falling through to queue: %s", e)
 
-    # Default: queue for next strategic phase. Atomic array append so two
+    if job_status == "completed":
+        # A completed job never runs again, so nothing would read the queue:
+        # the record is its delivery.
+        await _record()
+        await _settle_question()
+        return "recorded_after_disposition", sequence
+
+    # Default: queue for the agent's next break. Atomic array append so two
     # concurrent inbound replies both land — the old read-modify-write full-dict
     # rewrite lost one of a racing pair (its RMW window spans the LLM triage
     # call above).
@@ -515,7 +524,9 @@ async def route_inbound_reply(
     except Exception:
         pass  # Non-critical
 
-    return await _delivered("next_strategic_phase")
+    if job_status in ("failed", "cancelled"):
+        return await _delivered("queued_until_resume")
+    return await _delivered("queued_until_next_break")
 
 
 __all__ = [

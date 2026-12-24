@@ -178,9 +178,12 @@ async def list_users(
         get_user_administration_dependencies
     ),
 ) -> list[dict[str, Any]]:
-    """List all users (requires authentication)."""
-    await dependencies.require_approved_user(request, dependencies.store)
-    return await user_administration.list_users(dependencies=dependencies.operations)
+    """List all users (requires authentication). Only an admin's list carries
+    the admin, VM and approval fields."""
+    viewer = await dependencies.require_approved_user(request, dependencies.store)
+    return await user_administration.list_users(
+        viewer=viewer, dependencies=dependencies.operations
+    )
 
 
 @router.get("/api/users/{user_id}")
@@ -192,10 +195,11 @@ async def get_user(
         get_user_administration_dependencies
     ),
 ) -> dict[str, Any]:
-    """Get a single user by ID (requires authentication)."""
-    await dependencies.require_approved_user(request, dependencies.store)
+    """Get a single user by ID (requires authentication). Only an admin reads
+    the admin, VM and approval fields."""
+    viewer = await dependencies.require_approved_user(request, dependencies.store)
     return await user_administration.get_user(
-        user_id=user_id, dependencies=dependencies.operations
+        viewer=viewer, user_id=user_id, dependencies=dependencies.operations
     )
 
 
@@ -340,12 +344,14 @@ async def admin_list_security_events(
         get_user_administration_dependencies
     ),
 ) -> dict[str, Any]:
-    """List denied-access security events, newest first (admin-only).
+    """List security events, newest first (admin-only).
 
     The read path for the cross-user 403 audit log — every 403 raised by
     a ``security/access.py`` gate (plus admin-gate and IDE-proxy denials)
-    lands in ``security_events``. Filters: ``user_id`` (the denied
-    caller), ``event_type`` (``access_denied`` / ``admin_denied``),
+    lands in ``security_events``, and so does every access token a user
+    creates, rotates or revokes. Filters: ``user_id`` (the caller),
+    ``event_type`` (``access_denied`` / ``admin_denied`` /
+    ``token_created`` / ``token_rotated`` / ``token_revoked``),
     ``since`` (ISO 8601). Rows are pruned on retention
     (``SECURITY_EVENTS_RETENTION_DAYS``, default 90).
     """

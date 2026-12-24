@@ -219,3 +219,30 @@ async def get_proxy_image_quota(
     return await image_generation_quota.proxy_image_quota(
         store=dependencies.operations.store
     )
+
+
+@router.get("/api/admin/system-settings/mail_disclosure")
+async def get_mail_disclosure(
+    request: Request,
+    *,
+    dependencies: SystemSettingsDependencies = Depends(
+        get_system_settings_dependencies
+    ),
+):
+    await dependencies.require_admin(request)
+    return await system_settings.mail_disclosure_settings(dependencies.operations.store)
+
+
+@router.put("/api/admin/system-settings/mail_disclosure")
+async def put_mail_disclosure(
+    body: dict[str, Any],
+    request: Request,
+    *,
+    dependencies: SystemSettingsDependencies = Depends(
+        get_system_settings_dependencies
+    ),
+):
+    admin = await dependencies.require_admin(request)
+    return await system_settings.mail_disclosure_settings(
+        dependencies.operations.store, body=body, admin=admin
+    )

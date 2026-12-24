@@ -42,10 +42,22 @@ class WorkspaceLifecycleView(BaseModel):
     """Safe workspace compute state (a VM's, or a job container's), separate
     from the human wait or Job status."""
 
-    state: str
+    state: str = Field(
+        description=(
+            "What the workspace is doing. unsaved: the job is finished, but "
+            "its files could not be saved, so its workspace is kept."
+        )
+    )
     idle_expires_at: datetime | None = None
     reason_code: str | None = None
     next_retry_at: datetime | None = None
+    kept_until: datetime | None = Field(
+        default=None,
+        description=(
+            "Only with state unsaved: when the workspace is deleted, saved or "
+            "not. Null keeps it until the job is deleted."
+        ),
+    )
     since: datetime | None = Field(
         default=None,
         description="When a container workspace entered this state, if known.",
@@ -72,6 +84,22 @@ class WorkspaceCreationView(BaseModel):
     readiness_deadline_at: datetime | None
     exit_code: int | None = Field(
         description="Workspace container exit code; set only for readiness/attention/container_exited."
+    )
+    automatic_retries: int = Field(
+        default=0,
+        description=(
+            "How often SRW has already started this workspace again by itself "
+            "because it ran out of time (pull_deadline, readiness_deadline, "
+            "ssh_deadline). Counted per start of the job."
+        ),
+    )
+    automatic_retries_left: int = Field(
+        default=0,
+        description=(
+            "How often it still will. 0 with state attention means the job "
+            "waits for a person: resume it (after one of the three "
+            "deadlines) or cancel it."
+        ),
     )
 
 
@@ -127,6 +155,14 @@ class PublicJobListItem(BaseModel):
     created_at: datetime
     created_by_thread_id: UUID | None
     snapshot_status: str | None
+    snapshot_kept_until: datetime | None = Field(
+        description=(
+            "Until when the saved files of a finished job are kept "
+            "(s3.snapshotRetentionDays after its end). Null for a job that is "
+            "not finished, whose files are kept, and for one without saved "
+            "files."
+        ),
+    )
     project_name: str | None
     pending_approval: bool
     pending_approval_request_id: UUID | None

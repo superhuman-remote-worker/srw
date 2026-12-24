@@ -231,11 +231,20 @@ async function answerJob(req, res, method, entry, rest) {
   const {job} = entry;
   if (method === 'POST') {
     if (rest === '/approve') {
+      // As on a real server: a stop goes on by its approval, a result is done.
+      if (['phase_boundary', 'vm_upgrade_required'].includes(entry.frozen?.freeze_type)) {
+        job.status = 'processing';
+        return json(res, 200, {status: 'queued', job_id: job.id});
+      }
       job.status = 'completed';
       return json(res, 200, {status: 'completed', job_id: job.id});
     }
     if (rest === '/resume') {
-      state.resumes.push((await readJson(req)) ?? {});
+      const body = (await readJson(req)) ?? {};
+      if (job.status === 'pending_review' && !body.feedback) {
+        return json(res, 422, {detail: {code: 'feedback_required', message: 'fixture: feedback required'}});
+      }
+      state.resumes.push(body);
       // As on a real server: queued as `paused` until an agent is free.
       job.status = 'paused';
       setTimeout(() => {

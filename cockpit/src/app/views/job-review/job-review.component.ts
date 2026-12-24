@@ -16,11 +16,14 @@ import {
 import {Observable, tap, timeout} from 'rxjs';
 import {Router} from '@angular/router';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
-import {ApiService, IdeSessionStatus} from '../../core/services/api.service';
+import {MarkdownComponent} from 'ngx-markdown';
+import {ApiService, IdeSessionStatus, JobResumeOptions} from '../../core/services/api.service';
 import {CapabilitiesService} from '../../core/services/capabilities.service';
 import {DataService} from '../../core/services/data.service';
 import {JobArtifactService} from '../../core/services/job-artifact.service';
 import {UserService} from '../../core/services/user.service';
+import {WorkspaceFileDownloadService} from '../../core/services/workspace-file-download.service';
+import {WorkspaceFileLinkDirective} from '../../core/markdown/workspace-file-link.directive';
 import {Datasource, Job, ProjectMemberRole, PullRequestStatus, RepositoryForge} from '../../core/models/api.model';
 import type {JobResult, JobResultCheck, JobResultCheckStatus} from '../../core/models/job-result.model';
 import {mayChangeJob, projectRoles} from '../../core/util/job-control';
@@ -31,9 +34,9 @@ import {AppIconComponent} from '../../ui/icon';
 import {AppTextareaComponent} from '../../ui/textarea';
 import {AppSpinnerComponent} from '../../ui/spinner';
 import {AppCopyFieldComponent} from '../../ui/copy-field';
+import {AppConfirmNameDialogComponent} from '../../ui/confirm-name-dialog';
 import {AppToastService} from '../../ui/toast';
 import {JobDiffReviewComponent} from '../job-diff-review/job-diff-review.component';
-import {CanvasMarkdownRendererComponent} from '../canvas/canvas-renderers.component';
 import {JobResultContentService} from './job-result-content.service';
 import {JobResultDeskComponent} from './job-result-desk.component';
 import {JobResultTaskComponent} from './job-result-task.component';
@@ -64,7 +67,7 @@ import {
   workspaceContractWarns as warnsForWorkspaceContract,
 } from '../../core/util/workspace-contract-presentation';
 import {VmIdeTab, reserveVmIdeTab} from '../../core/util/vm-ide-tab';
-import {jobRunsInVm} from '../../core/util/vm-lifecycle';
+import {jobRunsInVm, workspaceLifecycleReasonKey} from '../../core/util/vm-lifecycle';
 import {jobWorkspaceUrl} from '../../core/util/job-workspace-url';
 import {jobHeading} from '../../core/util/job-name';
 import {
@@ -93,6 +96,7 @@ interface FrozenJobData {
   freeze_type?: string;    // "phase_boundary" | "job_complete" | "vm_upgrade_required"
   summary?: string;
   notes?: string;
+  task_status?: string;    // "could_not_do" when the agent says it could not do the task; absent otherwise
   command?: string;        // sudo command that triggered vm_upgrade_required freeze
 }
 
@@ -221,6 +225,18 @@ export function selectDeliveryRepository(
 }
 
 /**
+ * The file a declared deliverable names in the job's repository, spelled as
+ * the server spells it (`normalize_deliverable`). Null for what is no file
+ * there: a knowledge note (`kb:`), a pull request (`pr:`), a web address, a
+ * folder, or a file of an attached clone (`repos/`).
+ */
+export function deliverableFilePath(deliverable: string): string | null {
+  const path = deliverable.trim().replace(/^(\.\/)+/, '').replace(/^\//, '').replace(/^repo\//, '');
+  if (/^[a-z]+:/i.test(path) || path.startsWith('repos/')) return null;
+  return path.split('/').some((part) => ['', '.', '..'].includes(part)) ? null : path;
+}
+
+/**
  * One job's result: the verdict in words, the work itself, what was checked,
  * and the decision.
  *
@@ -241,10 +257,12 @@ export function selectDeliveryRepository(
     AppTextareaComponent,
     AppSpinnerComponent,
     AppCopyFieldComponent,
-    CanvasMarkdownRendererComponent,
+    AppConfirmNameDialogComponent,
     JobDiffReviewComponent,
     JobResultDeskComponent,
     JobResultTaskComponent,
+    MarkdownComponent,
+    WorkspaceFileLinkDirective,
   ],
   providers: [JobResultContentService],
   template: `
@@ -300,6 +318,10 @@ export function selectDeliveryRepository(
                     }
                   </app-badge>
                 }
+                @if (job()!.review_skipped) {
+                  <app-badge tone="warning" size="sm" data-testid="review-skipped">{{ 'jobs.detail.reviewSkippedLabel' | transloco }}</app-badge>
+                  {{ ' ' }}<span>{{ 'jobs.detail.reviewSkippedHint' | transloco }}</span>
+                }
               </p>
             </header>
 
@@ -332,14 +354,14 @@ export function selectDeliveryRepository(
                     <p class="verdict-line">{{ 'jobResult.pause.text' | transloco }}</p>
                   </div>
                 </div>
-              } @else if (handedIn(); as shown) {
+              } @else if (handedIn()) {
                 @if (resultFailed()) {
                   <p class="stale" role="alert">
                     {{ 'jobResult.failed.stale' | transloco }}
                     <button type="button" class="link" (click)="refresh()">{{ 'jobResult.viewer.retry' | transloco }}</button>
                   </p>
                 }
-                <div class="verdict" [attr.data-state]="underway() ? 'pause' : shown.verdict.state" data-testid="result-verdict">
+                <div class="verdict" [attr.data-state]="underway() ? 'pause' : verdictState()" data-testid="result-verdict">
                   <app-icon class="verdict-mark" size="lg">{{ verdictIcon() }}</app-icon>
                   <div>
                     <h3 class="verdict-title">{{ verdictTitle() | transloco }}</h3>
@@ -350,6 +372,9 @@ export function selectDeliveryRepository(
                       <p class="verdict-line">{{ 'jobResult.decision.sent' | transloco }}</p>
                       <blockquote class="sent">{{ text }}</blockquote>
                     } @else {
+                      @if (notDone()) {
+                        <p class="verdict-line" data-source="agent" data-testid="task-not-done"><span data-tone="problem">{{ 'jobReview.taskNotDone' | transloco }}</span></p>
+                      }
                       @for (group of paragraphs(); track group.source) {
                         <p class="verdict-line" [attr.data-source]="group.source">
                           @for (line of group.lines; track line.key) {
@@ -390,7 +415,11 @@ export function selectDeliveryRepository(
               @if (summary(); as text) {
                 <div class="said" data-testid="result-summary">
                   <h3>{{ 'jobReview.sections.summary' | transloco }}</h3>
-                  <app-canvas-markdown-renderer class="prose" [content]="text" />
+                  @if (notDone() && !handedIn()) {
+                    <!-- Without a verdict that says it. -->
+                    <p class="verdict-line" data-testid="task-not-done"><span data-tone="problem">{{ 'jobReview.taskNotDone' | transloco }}</span></p>
+                  }
+                  <markdown class="prose canvas-markdown" appWorkspaceFileLink (workspaceFileOpen)="downloadFile($event)" [data]="text"></markdown>
                 </div>
               }
 
@@ -465,7 +494,7 @@ export function selectDeliveryRepository(
                         <h3>{{ 'jobReview.sections.agentNotes' | transloco }}</h3>
                       </summary>
                       <div class="fold-body">
-                        <app-canvas-markdown-renderer class="prose" [content]="text" />
+                        <markdown class="prose canvas-markdown" appWorkspaceFileLink (workspaceFileOpen)="downloadFile($event)" [data]="text"></markdown>
                       </div>
                     </details>
                   }
@@ -540,15 +569,15 @@ export function selectDeliveryRepository(
                               {{ (isResuming() ? 'jobReview.actions.continuing' : 'jobReview.actions.continue') | transloco }}
                             </app-button>
                           } @else if (freezeType() === 'vm_upgrade_required') {
-                            <app-button variant="secondary" [loading]="isResuming()" (clicked)="continueJob()">
-                              {{ (isResuming() ? 'jobReview.vmUpgrade.resuming' : 'jobReview.vmUpgrade.resumeWithoutVm') | transloco }}
+                            <app-button variant="secondary" [loading]="isApproving()" (clicked)="approveStop()" data-testid="review-without-vm">
+                              {{ (isApproving() ? 'jobReview.vmUpgrade.resuming' : 'jobReview.vmUpgrade.resumeWithoutVm') | transloco }}
                             </app-button>
                             <app-button variant="primary" [loading]="isUpgrading()" (clicked)="upgradeToVm()">
                               {{ (isUpgrading() ? 'jobReview.vmUpgrade.upgrading' : 'jobReview.vmUpgrade.upgradeToVm') | transloco }}
                             </app-button>
                           } @else if (freezeType() === 'phase_boundary') {
-                            <app-button variant="primary" [loading]="isResuming()" (clicked)="continueJob()">
-                              {{ (isResuming() ? 'jobReview.actions.continuing' : 'jobReview.actions.continue') | transloco }}
+                            <app-button variant="primary" [loading]="isApproving()" (clicked)="approveStop()" data-testid="review-approve-phase">
+                              {{ (isApproving() ? 'jobReview.actions.approving' : 'jobReview.actions.approvePhase') | transloco }}
                             </app-button>
                           } @else {
                             <app-button [variant]="advice() === 'approve' ? 'primary' : 'secondary'" [loading]="isApproving()" (clicked)="onApprove()" (focusout)="confirmingApprove.set(false)" data-testid="review-approve">
@@ -664,22 +693,36 @@ export function selectDeliveryRepository(
                   </div>
                 }
 
-                @if (getJobWorkspaceUrl() || (hasSnapshot() && canChange())) {
+                @if (getJobWorkspaceUrl() || (hasSnapshot() && canChange()) || unsaved() || job()!.snapshot_kept_until) {
                   <div class="way">
                     <dt>{{ 'jobResult.next.workspace' | transloco }}</dt>
-                    <dd class="links">
-                      @if (getJobWorkspaceUrl()) {
-                        <app-button variant="ghost" size="sm" (clicked)="openJobWorkspace()">
-                          <app-icon size="sm">folder_open</app-icon>
-                          {{ 'jobReview.links.jobWorkspace' | transloco }}
-                        </app-button>
+                    <dd>
+                      @if (getJobWorkspaceUrl() || (hasSnapshot() && canChange())) {
+                        <div class="links">
+                          @if (getJobWorkspaceUrl()) {
+                            <app-button variant="ghost" size="sm" (clicked)="openJobWorkspace()">
+                              <app-icon size="sm">folder_open</app-icon>
+                              {{ 'jobReview.links.jobWorkspace' | transloco }}
+                            </app-button>
+                          }
+                          @if (hasSnapshot() && canChange()) {
+                            <!-- The IDE edits the job's workspace: not for a viewer. -->
+                            <app-button variant="ghost" size="sm" [loading]="ideLoading()" (clicked)="openIde()">
+                              <app-icon size="sm">edit_square</app-icon>
+                              {{ (ideLoading() ? 'jobReview.links.startingIde' : 'jobReview.links.openIde') | transloco }}
+                            </app-button>
+                          }
+                        </div>
                       }
-                      @if (hasSnapshot() && canChange()) {
-                        <!-- The IDE edits the job's workspace: not for a viewer. -->
-                        <app-button variant="ghost" size="sm" [loading]="ideLoading()" (clicked)="openIde()">
-                          <app-icon size="sm">edit_square</app-icon>
-                          {{ (ideLoading() ? 'jobReview.links.startingIde' : 'jobReview.links.openIde') | transloco }}
-                        </app-button>
+                      @if (unsaved(); as files) {
+                        <p class="quiet" role="status" data-testid="result-files-unsaved">
+                          <strong>{{ 'jobs.lifecycle.state.unsaved' | transloco }}</strong>
+                          @if (files.reason_code) { · {{ lifecycleReasonKey(files.reason_code) | transloco }} }
+                          @if (files.next_retry_at) { · {{ 'jobs.lifecycle.nextRetry' | transloco }}: {{ formatDate(files.next_retry_at) }} }
+                          · {{ (files.kept_until ? 'jobs.lifecycle.keptUntil' : 'jobs.lifecycle.keptForGood') | transloco: {time: files.kept_until ? formatDate(files.kept_until) : ''} }}
+                        </p>
+                      } @else if (job()!.snapshot_kept_until; as until) {
+                        <p class="quiet" data-testid="result-files-kept">{{ 'jobs.detail.filesKeptUntil' | transloco }}: {{ formatDate(until) }}</p>
                       }
                     </dd>
                   </div>
@@ -710,6 +753,16 @@ export function selectDeliveryRepository(
           </article>
         </div>
       }
+      <app-confirm-name-dialog
+        [open]="unsavedResume() !== null"
+        [title]="'jobs.unsavedResume.title' | transloco"
+        [message]="'jobs.unsavedResume.message' | transloco"
+        [cancelLabel]="'jobs.unsavedResume.dismiss' | transloco"
+        [confirmLabel]="'jobs.unsavedResume.confirm' | transloco"
+        confirmVariant="danger"
+        (confirmed)="resumeWithoutUnsavedFiles()"
+        (dismissed)="keepUnsavedFiles()"
+      />
       <!-- For someone who does not see the page change. -->
       <p class="announce" aria-live="polite" data-testid="review-announcement">{{ announcement() }}</p>
     </div>
@@ -765,12 +818,13 @@ export function selectDeliveryRepository(
       .command { display: block; max-width: 72ch; box-sizing: border-box; margin: 8px 0; padding: 8px 12px; border: 1px solid var(--border-hairline); border-radius: var(--radius-tag); background: var(--surface-sunken); font-family: var(--font-mono); font-size: 0.8125rem; overflow-wrap: anywhere; }
 
       .said { display: flex; flex-direction: column; gap: 6px; max-width: 76ch; margin-top: 8px; }
-      .prose { font-size: 0.9375rem; }
+      .prose { display: block; min-width: 0; color: var(--text-primary); font-size: 0.9375rem; line-height: 1.65; }
       /* The agent's own headings stay below the page's. */
       .prose ::ng-deep :is(h1, h2, h3) { margin: 1.25em 0 0.4em; font-size: 0.9375rem; }
       .prose ::ng-deep :is(h1, h2, h3):first-child { margin-top: 0; }
       .prose ::ng-deep :is(ul, ol) { padding-left: 1.25em; }
       .quiet { color: var(--text-secondary); font-size: 0.8125rem; line-height: 1.5; }
+      .quiet strong { font-weight: 600; color: var(--text-primary); }
 
       .checks { margin: 0; padding: 0; list-style: none; }
       .check { display: grid; grid-template-columns: 22px minmax(0, 1fr); gap: 10px; padding: 10px 0; border-top: 1px solid var(--border-hairline); }
@@ -901,6 +955,7 @@ export class JobReviewComponent {
   private readonly toast = inject(AppToastService);
   private readonly artifacts = inject(JobArtifactService);
   private readonly drafts = inject(JobFeedbackDrafts);
+  private readonly fileDownload = inject(WorkspaceFileDownloadService);
 
   private readonly contents = inject(JobResultContentService);
   private readonly desk = viewChild(JobResultDeskComponent);
@@ -1039,6 +1094,19 @@ export class JobReviewComponent {
     const result = this.handedIn();
     return result ? deskItems(result) : [];
   });
+  /** The agent itself says it could not do the task. A waiting job's freeze
+   *  data says it even when its result cannot be read. */
+  readonly notDone = computed(() => {
+    if (this.underway()) return false;
+    const waits = this.phase() === 'waiting' && this.frozenData()?.task_status === 'could_not_do';
+    return waits || !!this.handedIn()?.verdict.reasons.some((reason) => reason.code === 'could_not_do');
+  });
+  /** The verdict of the result on this page, null without one. */
+  readonly verdictState = computed(() => {
+    const result = this.handedIn();
+    if (!result) return null;
+    return this.notDone() ? 'problem' : result.verdict.state;
+  });
   private readonly lines = computed(() => {
     const result = this.handedIn();
     return result
@@ -1066,7 +1134,7 @@ export class JobReviewComponent {
   /** What the page recommends, as its main button: what the verdict says, and
    *  nothing when there is too little to judge by or approving is refused. */
   readonly advice = computed(() => {
-    const state = this.handedIn()?.verdict.state;
+    const state = this.verdictState();
     if (state === 'problem') return 'changes';
     return state === 'ready' && !this.mergeFirst() ? 'approve' : null;
   });
@@ -1077,11 +1145,11 @@ export class JobReviewComponent {
   readonly verdictTitle = computed(() =>
     this.phase() === 'working' && this.sentFeedback()
       ? 'jobResult.verdict.sentBack'
-      : verdictTitleKey(this.phase(), this.handedIn()?.verdict.state ?? 'look'),
+      : verdictTitleKey(this.phase(), this.verdictState() ?? 'look'),
   );
   readonly verdictIcon = computed(() => {
     if (this.underway()) return 'hourglass_empty';
-    switch (this.handedIn()?.verdict.state) {
+    switch (this.verdictState()) {
       case 'ready':
         return 'check';
       case 'problem':
@@ -1114,6 +1182,13 @@ export class JobReviewComponent {
     'jobReview.actions.approving',
   ]);
   readonly ideLoading = signal(false);
+  /** The job is finished and its files could not be saved: its workspace is kept. */
+  readonly unsaved = computed(() => {
+    const lifecycle = this.job()?.workspace_lifecycle;
+    return lifecycle?.state === 'unsaved' ? lifecycle : null;
+  });
+  /** A Resume was refused because of those files; this sends it again and gives them up. */
+  readonly unsavedResume = signal<(() => void) | null>(null);
   readonly isExportingToCloud = signal(false);
   /** The outbox affordance this job offers (core/util/job-cloud). */
   /** Unknown counts as yes: the server decides what it copies. */
@@ -1212,6 +1287,7 @@ export class JobReviewComponent {
     this.feedbackOpen.set(!!this.feedbackText);
     this.sentFeedback.set(null);
     this.confirmingApprove.set(false);
+    this.unsavedResume.set(null);
     this.contents.reset(jobId);
     this.job.set(null);
     this.held.set(null);
@@ -1471,6 +1547,12 @@ export class JobReviewComponent {
     });
   }
 
+  /** Save one of the job's files that its text links to. */
+  downloadFile(path: string): void {
+    const jobId = this.job()?.id;
+    if (jobId) void this.fileDownload.downloadFromJob(jobId, deliverableFilePath(path) ?? path);
+  }
+
   openExternal(url: string): void {
     const safeUrl = safeHttpUrl(url);
     if (safeUrl) window.open(safeUrl, '_blank', 'noopener');
@@ -1554,23 +1636,7 @@ export class JobReviewComponent {
       }
 
       if (result.status === 'available' || result.status === 'expired' || result.status === 'failed') {
-        this.api.startIdeSession(jobId).subscribe((startResult) => {
-          if (!startResult) {
-            this.resultMessage.set('Failed to start IDE session');
-            this.resultIsError.set(true);
-            this.ideLoading.set(false);
-            return;
-          }
-          if (startResult.status === 'unavailable' || startResult.status === 'failed') {
-            this.resultMessage.set(
-              startResult.error || 'Failed to start IDE session',
-            );
-            this.resultIsError.set(true);
-            this.ideLoading.set(false);
-            return;
-          }
-          this.pollIdeSession(jobId);
-        });
+        this.startIde(jobId);
         return;
       }
 
@@ -1586,6 +1652,26 @@ export class JobReviewComponent {
         this.resultIsError.set(true);
       }
       this.ideLoading.set(false);
+    });
+  }
+
+  private startIde(jobId: string, again = false): void {
+    this.api.startIdeSession(jobId).subscribe((startResult) => {
+      if (!startResult) {
+        this.resultMessage.set('Failed to start IDE session');
+        this.resultIsError.set(true);
+        this.ideLoading.set(false);
+        return;
+      }
+      if (startResult.status === 'unavailable' || startResult.status === 'failed') {
+        this.resultMessage.set(
+          startResult.error || 'Failed to start IDE session',
+        );
+        this.resultIsError.set(true);
+        this.ideLoading.set(false);
+        return;
+      }
+      this.pollIdeSession(jobId, again);
     });
   }
 
@@ -1624,11 +1710,11 @@ export class JobReviewComponent {
     this.vmIdeTab.start();
   }
 
-  private pollIdeSession(jobId: string): void {
+  private pollIdeSession(jobId: string, startedAgain = false): void {
     if (this.idePollingInterval) clearInterval(this.idePollingInterval);
     this.idePollAttempts = 0;
 
-    this.idePollingInterval = setInterval(() => {
+    const interval = setInterval(() => {
       this.idePollAttempts += 1;
       if (this.idePollAttempts > this.maxIdePollAttempts) {
         if (this.idePollingInterval) clearInterval(this.idePollingInterval);
@@ -1640,7 +1726,8 @@ export class JobReviewComponent {
       }
 
       this.api.getIdeSession(jobId).subscribe((result) => {
-        if (!result) return;
+        // An answer that outlived its poll must not start or open anything.
+        if (!result || this.idePollingInterval !== interval) return;
 
         if (result.status === 'active' || result.status === 'idle') {
           if (this.idePollingInterval) clearInterval(this.idePollingInterval);
@@ -1658,9 +1745,23 @@ export class JobReviewComponent {
             result.error || 'Failed to prepare IDE session',
           );
           this.resultIsError.set(true);
+        } else if (result.status === 'available' && result.snapshot_type === 'workspace') {
+          // The job's own workspace fell asleep after the click: nothing is
+          // being prepared any more. Start it once more, never in a loop. Any
+          // other `available` is an IDE Pod that does not exist yet.
+          clearInterval(interval);
+          this.idePollingInterval = null;
+          if (!startedAgain) {
+            this.startIde(jobId, true);
+            return;
+          }
+          this.ideLoading.set(false);
+          this.resultMessage.set(this.transloco.translate('jobs.lifecycle.wakeTimedOut'));
+          this.resultIsError.set(true);
         }
       });
     }, 3000);
+    this.idePollingInterval = interval;
   }
 
   /**
@@ -1691,14 +1792,27 @@ export class JobReviewComponent {
     }
 
     this.decide(
-      (jobId, refused) => this.api.approveJob(jobId, undefined, {announce: false, refused}),
+      (jobId, {announce, refused}) => this.api.approveJob(jobId, undefined, {announce, refused}),
       this.isApproving,
       {done: 'approved', failed: 'approveFailed'},
     );
   }
 
+  /**
+   * A job that stopped between two phases, or because it asked for a VM, goes
+   * on by an approval: a Resume needs feedback. No second click, because the
+   * job is not finished by it.
+   */
+  approveStop(): void {
+    this.decide(
+      (jobId, {announce, refused}) => this.api.approveJob(jobId, undefined, {announce, refused}),
+      this.isApproving,
+      {done: 'continuing', failed: 'continueFailed'},
+    );
+  }
+
   upgradeToVm(): void {
-    this.decide((jobId, refused) => this.api.upgradeJobToVm(jobId, {refused}), this.isUpgrading, {
+    this.decide((jobId, {refused}) => this.api.upgradeJobToVm(jobId, {refused}), this.isUpgrading, {
       done: 'upgradeInitiated',
       failed: 'upgradeFailed',
     });
@@ -1706,7 +1820,7 @@ export class JobReviewComponent {
 
   continueJob(): void {
     this.decide(
-      (jobId, refused) => this.api.resumeJob(jobId, undefined, undefined, {announce: false, refused}),
+      (jobId, options) => this.api.resumeJob(jobId, undefined, undefined, options),
       this.isResuming,
       {done: 'continuing', failed: 'continueFailed'},
     );
@@ -1727,8 +1841,8 @@ export class JobReviewComponent {
     const feedback = this.feedbackText.trim();
     if (!feedback) return;
     this.decide(
-      (jobId, refused) =>
-        this.api.resumeJob(jobId, feedback, undefined, {announce: false, refused}).pipe(
+      (jobId, options) =>
+        this.api.resumeJob(jobId, feedback, undefined, options).pipe(
           // Sent, whichever job is open by now.
           tap((answer) => answer && this.drafts.delete(jobId)),
         ),
@@ -1742,28 +1856,59 @@ export class JobReviewComponent {
     );
   }
 
-  /** Send a decision about the open job and say what came of it. */
+  /** The person gave the unsaved files up: the job starts again from Git. */
+  resumeWithoutUnsavedFiles(): void {
+    const again = this.unsavedResume();
+    this.unsavedResume.set(null);
+    again?.();
+  }
+
+  keepUnsavedFiles(): void {
+    this.unsavedResume.set(null);
+    // Back to the button that was pressed: the last one here.
+    this.focusSoon('.dock-actions > :last-child button', '.dock');
+  }
+
+  /**
+   * Send a decision about the open job and say what came of it. With
+   * `discard`, a Resume gives up the files that are not saved.
+   */
   private decide(
-    request: (jobId: string, refused: (reason: string) => void) => Observable<unknown>,
+    request: (jobId: string, options: JobResumeOptions) => Observable<unknown>,
     busy: WritableSignal<boolean>,
     messages: {done: string; failed: string},
     afterwards?: () => void,
+    discard = false,
   ): void {
     const jobId = this.currentJobId();
     if (!jobId) return;
     busy.set(true);
     this.resultMessage.set(null);
     let reason = '';
+    let unsaved = false;
     // Someone may have gone on to another job, and the page is that job's now:
     // a refusal then has a toast, and anything else is not said here.
     const gone = () => this.currentJobId() !== jobId;
-    request(jobId, (why) => {
-      if (gone()) this.toast.danger(why);
-      else reason = why;
+    request(jobId, {
+      announce: false,
+      refused: (why) => {
+        if (gone()) this.toast.danger(why);
+        else reason = why;
+      },
+      unsaved: () => {
+        if (gone()) this.toast.danger(this.transloco.translate('jobs.unsavedResume.title'));
+        else unsaved = true;
+      },
+      ...(discard ? {discard} : {}),
     }).subscribe((answer) => {
       if (answer) this.decided.emit(jobId);
       if (gone()) return;
       busy.set(false);
+      if (unsaved) {
+        // Not a failure yet: the person is asked first.
+        this.unsavedResume.set(() => this.decide(request, busy, messages, afterwards, true));
+        return;
+      }
       this.resultMessage.set(
         this.transloco
           .translate(`jobReview.messages.${answer ? messages.done : messages.failed}`, {reason})
@@ -1771,6 +1916,8 @@ export class JobReviewComponent {
       );
       this.resultIsError.set(!answer);
       if (!answer) {
+        // The kept workspace may be going by now.
+        if (discard) this.loadJob();
         // The button was out of use while it waited, and lost the focus.
         this.focusSoon('.message', '.dock');
         return;
@@ -1830,6 +1977,7 @@ export class JobReviewComponent {
     return sharedJobStatusTone(status);
   }
 
+  protected readonly lifecycleReasonKey = workspaceLifecycleReasonKey;
   protected readonly effectiveJobStatus = effectiveJobStatus;
   protected readonly jobStatusLabelKey = jobStatusLabelKey;
 

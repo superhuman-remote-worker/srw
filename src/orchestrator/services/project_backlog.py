@@ -348,7 +348,13 @@ def render_backlog_block(
 
     remainder = total - len(rows)
     if remainder > 0:
-        lines.append(f"  … {remainder} more (use kb_list to see them)")
+        # kb_list is no window on the pool: it skips a ticket no file backs and
+        # sorts by change date, not by priority.
+        lines.append(
+            f'  … {remainder} more. kb_list with a type and status="active" shows '
+            "up to 50 of a type, last changed first; a ticket without a file yet "
+            "is only counted here."
+        )
 
     return "\n".join(lines)
 
@@ -587,7 +593,10 @@ async def close_backlog_ticket(
             result = await conn.execute(
                 """
                 UPDATE knowledge_index
-                   SET status = $3, modified_at = NOW()
+                   SET status = $3, modified_at = NOW(),
+                       -- Same blob move as a status change in the Cockpit.
+                       blob_sha = CASE WHEN blob_sha = $5::text
+                                       THEN $6::text ELSE blob_sha END
                  WHERE project_id = $1::uuid
                    AND note_id = $2
                    AND note_type = ANY($4::text[])
@@ -596,6 +605,8 @@ async def close_backlog_ticket(
                 note_id,
                 str(canonical_status),
                 list(BACKLOG_NOTE_TYPES),
+                materialization.get("replaced_blob_sha"),
+                materialization.get("blob_sha"),
             )
             await _permit()
             if _rowcount(result) == 0:

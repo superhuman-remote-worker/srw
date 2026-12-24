@@ -132,7 +132,7 @@ class VisionHelper:
     Configuration is via environment variables:
     - VISION_API_KEY: API key for vision model (falls back to OPENAI_API_KEY)
     - VISION_BASE_URL: Base URL for vision API (defaults to OpenAI: https://api.openai.com/v1)
-    - VISION_MODEL: Model to use (default: gpt-4o)
+    - VISION_MODEL: Model to use (no default: without it nothing is described)
     - VISION_TIMEOUT: Request timeout in seconds (default: 120)
 
     Example:

@@ -128,7 +128,7 @@ POSTGRES_POD = "srw-postgres-0"
 KEYCLOAK_TOKEN_URL = "http://srw-keycloak:8080/realms/srw/protocol/openid-connect/token"
 POD_ROOT = "/app"
 PG_HOST = "srw-postgres"
-DEFAULT_MODEL = "muse-spark-1.3-contributor"
+DEFAULT_MODEL = "DeepSeek-V4.1-Flash"
 PINNED_THREAD_LABEL = "srw.io/thread-id"
 _SELECTOR = (
     "app.kubernetes.io/instance=srw,app.kubernetes.io/name=superhuman-remote-worker"

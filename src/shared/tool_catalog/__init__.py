@@ -163,13 +163,8 @@ def _datasource_code_grants() -> Dict[str, str]:
 #: is how ``product_help``'s two differently-gated floors stay accurate.
 CODE_GRANTED_CATEGORIES: Dict[str, str] = {
     **_datasource_code_grants(),
-    # Persistent-session floors.  Neither category has a ``ToolsConfig`` field,
-    # so ``tools.product_help: [...]`` in a YAML file is silently discarded
-    # today (src/core/loader.py).  Recording it as a code grant makes that a
-    # stated rule instead of an accident of a missing dataclass field.
+    # Persistent-session floor: the session binds these whatever config says.
     "product_help": "persistent-session floor; see each tool's own gate",
-    "session_task": "persistent session, unconditional "
-    "(src/api/persistent_session.py:1415)",
     # No ToolsConfig field: a config cannot list these, and the session
     # removes the names unless its stored grant includes them.
     "personal_memory": "a human session's stored personal memory grant "

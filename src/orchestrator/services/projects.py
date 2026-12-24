@@ -62,6 +62,7 @@ from orchestrator.services.cloud.identity import (
 )
 from orchestrator.services.config_overrides import (
     refuse_execution_owned_workspace_keys,
+    refuse_hidden_values,
     validated_config_name as _validated_config_name,
 )
 from orchestrator.services.managed_repository_authority import (
@@ -85,6 +86,7 @@ from shared.connectors.platform import (
     managed_refusal,
     platform_owned,
 )
+from shared.hidden_credentials import take_out_hidden_values
 from shared.network_tiers import NetworkTierRefused, check_project_network_tier
 
 
@@ -268,6 +270,7 @@ async def create_project(
     # WRITE only — no existing row is touched, and the field only reaches this
     # check when a caller explicitly sends it.
     refuse_execution_owned_workspace_keys(body.default_config_override)
+    refuse_hidden_values(body.default_config_override, field="default_config_override")
     validated_project_override = dependencies.with_validated_tool_overrides(
         body.default_config_override
     )
@@ -441,9 +444,11 @@ async def list_projects(
                     "ORDER BY updated_at DESC LIMIT 100",
                     statuses,
                 )
-            from orchestrator.services.manifest_projects import hydrate_project_row
+            from orchestrator.services.manifest_projects import (
+                hydrate_listed_project_row,
+            )
 
-            projects = [await hydrate_project_row(store, row) for row in rows]
+            projects = [await hydrate_listed_project_row(store, row) for row in rows]
         elif user_id is not None:
             projects = await store.get_projects_for_user(user_id, statuses=statuses)
         else:
@@ -716,6 +721,10 @@ async def update_project(
         dropped = dropped_hidden_config_values(
             kwargs["default_config_override"], stored_override
         )
+        kwargs["default_config_override"], unresolved = take_out_hidden_values(
+            kwargs["default_config_override"]
+        )
+        dropped += unresolved
         if dropped:
             report["dropped_hidden_keys"] = dropped
         kwargs["default_config_override"] = dependencies.with_validated_tool_overrides(

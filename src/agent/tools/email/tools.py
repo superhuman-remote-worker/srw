@@ -1,4 +1,4 @@
-"""Email datasource tools (IMAP/SMTP managed connector).
+"""Email datasource tools (IMAP/SMTP and Microsoft Graph).
 
 Eight tools over a mailbox attached as an ``email`` datasource, tiered by
 ``config.access`` (read → read_write → draft → send). Dispatch-time tool
@@ -19,13 +19,17 @@ The connection object is an ``EmailConnection``
 
 import logging
 import re
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from pathlib import PurePosixPath
+from typing import Annotated, Any, Dict, List, Optional, Sequence, Tuple
 
 from langchain_core.tools import tool
+from pydantic import BeforeValidator
 
 from agent.tools.context import ToolContext
+from agent.tools.email.attachments import Attachment, WIRE, load_attachments
+from shared.mail_addresses import address, addresses, permitted
+from agent.tools.email import sending
 from agent.tools.email.connection import (
-    DRAFT_FLAG,
     FLAGGED_FLAG,
     SEEN_FLAG,
     EmailToolError,
@@ -36,8 +40,19 @@ from shared.tool_catalog.definitions import (
     EMAIL_TOOLS_METADATA as EMAIL_TOOLS_METADATA,
 )
 from shared.untrusted_content import fence_untrusted
+from agent.tools.workspace.files import save_workspace_file
 
 logger = logging.getLogger(__name__)
+
+
+def _uid_text(value: Any) -> Any:
+    """Models sometimes echo the decimal identifier as a JSON integer."""
+    if type(value) is int and 0 < value <= 0xFFFFFFFF:
+        return str(value)
+    return value
+
+
+_UID = Annotated[str, BeforeValidator(_uid_text)]
 
 # Snippet/inline bounds — compaction only runs at phase boundaries, so the
 # tool must bound its own return string up front (web.py precedent).
@@ -47,11 +62,6 @@ DEFAULT_PAGE_SIZE = 20
 MAX_PAGE_SIZE = 50
 MAX_SEARCH_RESULTS = 50
 
-# Backup rate limit for the unattended send path: max SMTP submits per job
-# run (per agent process). The P3 approval subsystem will own real limits.
-MAX_SENDS_PER_JOB = 5
-_SEND_STATE: Dict[str, int] = {"count": 0}
-
 _TIER_RANK = {"read": 0, "read_write": 1, "draft": 2, "send": 3}
 
 # SPECIAL-USE attributes excluded from all-folder search sweeps unless the
@@ -59,20 +69,16 @@ _TIER_RANK = {"read": 0, "read_write": 1, "draft": 2, "send": 3}
 _SEARCH_SWEEP_EXCLUDED = ("\\Trash", "\\Junk", "\\All")
 
 _ZERO_WIDTH_RE = re.compile(
-    "[\u200b\u200c\u200d\u2060\ufeff\u00ad]"  # ZWSP/ZWNJ/ZWJ/WJ/BOM/SHY
+    "[\\u00ad\\u061c\\u200b-\\u200f\\u202a-\\u202e\\u2060-\\u206f\\ufeff\\U000e0000-\\U000e007f]"
 )
 _HIDDEN_STYLE_RE = re.compile(
-    r"display\s*:\s*none"
-    r"|visibility\s*:\s*hidden"
-    r"|font-size\s*:\s*0+(?:\.0+)?\s*(?:px|pt|em|rem|%)?\s*(?:;|$)"
-    r"|opacity\s*:\s*0+(?:\.0+)?\s*(?:;|$)"
-    r"|color\s*:\s*(?:#fff\b|#ffffff\b|white\b)"
-    r"|(?:left|top)\s*:\s*-\d{3,}"
-    r"|text-indent\s*:\s*-\d{3,}",
+    r"display:\s*none|visibility:\s*hidden|font-size:\s*(?:0(?:\.\d+)?|[1-3](?:\.\d+)?(?:px|pt))\b"
+    r"|opacity:\s*0(?:\.0+)?\b|(?:^|;)\s*color:\s*(?:#(?:f[0-9a-f]){3}\b|#fff\b|white|transparent|rgb\(\s*(?:(?:24\d|25[0-5])\s*,\s*){2}(?:24\d|25[0-5])\s*\))"
+    r"|(?:left|top):\s*-\d{3,}",
     re.IGNORECASE,
 )
 _HTML_TAG_HINT_RE = re.compile(
-    r"<\s*(?:html|head|body|div|span|p|br|table|tr|td|img|a|style|script|font)\b",
+    r"<(?:html|head|body|div|span|p|table|tr|td|img|a|style|script|font|strong|em|ul|ol|li)(?:\s[^<>]*)?/?>",
     re.IGNORECASE,
 )
 
@@ -154,19 +160,23 @@ def _looks_like_html(body: str) -> bool:
 
 def _html_to_text(body: str) -> str:
     """Flatten an HTML-looking body to plain text (drafts are plain-text-only)."""
-    return _strip_hidden_html(body)
+    protected = re.sub(r"<([^<>\s]+@[^<>\s]+)>", r"&lt;\1&gt;", body)
+    return _strip_hidden_html(protected)
 
 
 def _safe_component(name: str, max_len: int = 100) -> str:
     """Sanitize a folder/uid/filename for use as one workspace path component."""
     base = str(name or "").strip().split("/")[-1].split("\\")[-1]
-    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", base).strip("._") or "item"
+    safe = re.sub(r"[^\w .()-]", "_", _strip_zero_width(base)).strip("._") or "item"
     return safe[:max_len]
 
 
 def _safe_folder_component(folder: str, max_len: int = 100) -> str:
     """Sanitize a full folder path (incl. hierarchy) to one path component."""
-    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", str(folder or "").strip()) or "folder"
+    safe = (
+        re.sub(r"[^A-Za-z0-9_.-]", "_", str(folder or "").strip()).strip(".")
+        or "folder"
+    )
     return safe[:max_len]
 
 
@@ -189,7 +199,14 @@ def _raw_header(msg: Any, name: str) -> str:
 
 
 def _display_header(msg: Any, name: str, max_len: int = 300) -> str:
-    return _clean_inline(_raw_header(msg, name), max_len)
+    from email.header import decode_header, make_header
+
+    raw = _raw_header(msg, name)
+    try:
+        raw = str(make_header(decode_header(raw)))
+    except (ValueError, LookupError, UnicodeError):
+        pass
+    return _clean_inline(raw, max_len)
 
 
 def _parse_date_arg(value: str, param: str) -> Any:
@@ -204,37 +221,23 @@ def _parse_date_arg(value: str, param: str) -> Any:
 
 
 def _parse_recipients(value: Optional[Sequence[str]], param: str) -> List[str]:
-    """Normalize LLM-provided recipients to bare addresses."""
-    from email.utils import parseaddr
-
-    result: List[str] = []
-    for raw in value or []:
-        _, addr = parseaddr(str(raw))
-        if not addr or "@" not in addr:
-            raise EmailToolError(
-                f"invalid {param} address: {str(raw)!r} (expected user@domain)"
-            )
-        result.append(addr)
-    return result
+    try:
+        return [str(address(raw)) for raw in value or []]
+    except ValueError as exc:
+        raise EmailToolError(f"Invalid {param} email address. {exc}") from exc
 
 
-def _addr_allowlisted(addr: str, allowlist: Sequence[str]) -> bool:
-    """Match one address against allowlist entries (addresses or @domains)."""
-    candidate = addr.strip().lower()
-    domain = candidate.rsplit("@", 1)[-1] if "@" in candidate else ""
-    for raw in allowlist:
-        entry = str(raw).strip().lower()
-        if not entry:
-            continue
-        if entry.startswith("@"):
-            if domain and domain == entry[1:]:
-                return True
-        elif "@" in entry:
-            if candidate == entry:
-                return True
-        elif domain and domain == entry:
-            return True
-    return False
+def _reply_addresses(msg: Any, header: str, fallback: Sequence[str]) -> list[str]:
+    # The convenience properties on imap_tools messages discard display
+    # names, and a malformed second mailbox must never silently disappear.
+    values = (getattr(msg, "headers", {}) or {}).get(header, ())
+    if values:
+        return [
+            str(a)
+            for value in values
+            for a in addresses(re.sub(r"\r?\n[ \t]+", " ", value))
+        ]
+    return _parse_recipients(fallback, header)
 
 
 def _format_envelope(msg: Any) -> str:
@@ -251,7 +254,10 @@ def _format_envelope(msg: Any) -> str:
     size = _human_size(int(getattr(msg, "size", 0) or 0))
     sender = _clean_inline(getattr(msg, "from_", "") or "?", 60)
     subject = _clean_inline(getattr(msg, "subject", "") or "(no subject)", 100)
-    return f"  UID {msg.uid} | {date_part} | {sender} | {subject} | {flags} | {size}"
+    return fence_untrusted(
+        f"  UID {msg.uid} | {date_part} | {sender} | {subject} | {flags} | {size}",
+        origin="email",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -276,6 +282,20 @@ def create_email_tools(context: ToolContext) -> List[Any]:
     if not conn:
         raise ValueError("Email connector not available in context")
 
+    from agent.tools.email.connection import Mailboxes
+    from agent.tools.email.mailboxes import multiple_tools
+
+    if isinstance(conn, Mailboxes):
+        return multiple_tools(context, conn, _tools_for)
+    return _tools_for(context, conn, conn, "")
+
+
+def _tools_for(context, conn, binding, mailbox_path):
+    graph = getattr(conn, "graph", None)
+    if graph is not None:
+        graph.request_token = lambda body: sending.runtime_request(
+            context, "graph-token", body
+        )
     workspace = context.workspace_manager
 
     # -- shared closure helpers ------------------------------------------
@@ -283,12 +303,12 @@ def create_email_tools(context: ToolContext) -> List[Any]:
     def _imap_query(**kwargs: Any) -> Any:
         from imap_tools.query import A
 
-        return A(**kwargs)
+        return kwargs if graph else A(**kwargs)
 
     def _binding_refusal() -> Optional[str]:
         """Reject a closure whose captured datasource is no longer current."""
 
-        if context.connection_for("email") is conn:
+        if context.connection_for("email") is binding:
             return None
         return (
             "Error: the email connector binding changed or was detached after "
@@ -338,7 +358,13 @@ def create_email_tools(context: ToolContext) -> List[Any]:
         cleaned = [str(u).strip() for u in (uids or []) if str(u).strip()]
         if not cleaned:
             return ("Error: 'uids' must be a non-empty list of message UIDs.", [])
-        bad = [u for u in cleaned if not u.isdigit()]
+        # UID commands take a sequence set. Accept only individual IMAP UIDs,
+        # never ranges or a wildcard that would widen the requested mutation.
+        bad = [
+            u
+            for u in cleaned
+            if not re.fullmatch(r"[1-9][0-9]{0,9}", u) or int(u) > 0xFFFFFFFF
+        ]
         if bad:
             return (
                 f"Error: invalid UID(s) {', '.join(bad)} — pass the numeric "
@@ -346,6 +372,15 @@ def create_email_tools(context: ToolContext) -> List[Any]:
                 [],
             )
         return (None, cleaned)
+
+    def _present(mailbox, requested):
+        found = set(mailbox.uids(_imap_query(uid=requested)))
+        present = list(dict.fromkeys(uid for uid in requested if uid in found))
+        missing = [uid for uid in requested if uid not in found]
+        if not present:
+            raise EmailToolError("UIDs not found: " + ", ".join(missing))
+        suffix = f" UID(s) not found: {', '.join(missing)}." if missing else ""
+        return present, suffix
 
     def _uidvalidity_refusal(
         claimed: str, actual: Optional[int], folder: str
@@ -392,12 +427,17 @@ def create_email_tools(context: ToolContext) -> List[Any]:
         reply_to_uid: str,
         folder: str,
         reply_all: bool,
+        files: list[Attachment],
+        *,
+        unattended: bool = False,
+        reviewed: bool = False,
+        footer: str = "",
     ) -> Tuple[Any, List[str], List[str], str, List[str]]:
         """Build the outgoing EmailMessage enforcing the recipient policy.
 
-        Reply recipients derive from the source message's headers (never from
-        the model); explicit recipients must be in-thread or on the
-        recipient allowlist. Returns (msg, to_list, cc_list, subject, notes).
+        Drafts allow thread or listed addresses. Unattended messages require
+        every recipient to be listed. Session review binds the final addresses.
+        Returns (msg, to_list, cc_list, subject, notes).
         Raises EmailToolError on refusal.
         """
         from email.message import EmailMessage
@@ -418,7 +458,7 @@ def create_email_tools(context: ToolContext) -> List[Any]:
         cc_list = _parse_recipients(cc, "cc")
         in_reply_to = ""
         references = ""
-        thread_addrs: Dict[str, bool] = {}
+        thread_addrs: set[str] = set()
 
         if reply_to_uid:
             if mailbox is None:
@@ -448,28 +488,26 @@ def create_email_tools(context: ToolContext) -> List[Any]:
                     "email_list (UIDs may have changed)"
                 )
 
-            own = {conn.from_address.lower(), conn.username.lower()}
-            source_from = getattr(source, "from_", "") or ""
-            source_to = list(getattr(source, "to", ()) or ())
-            source_cc = list(getattr(source, "cc", ()) or ())
-            source_reply_to = list(getattr(source, "reply_to", ()) or ())
-            for addr in [source_from, *source_to, *source_cc, *source_reply_to]:
-                if addr:
-                    thread_addrs[addr.lower()] = True
+            def key(item):
+                return address(item).addr_spec.lower()
 
+            own = {key(conn.from_address), conn.username.lower()}
+            sender = _reply_addresses(
+                source, "from", [source.from_] if source.from_ else []
+            )
+            source_to = _reply_addresses(source, "to", source.to)
+            source_cc = _reply_addresses(source, "cc", source.cc)
+            reply = _reply_addresses(source, "reply-to", source.reply_to) or sender
+            thread_addrs = {key(a) for a in [*sender, *source_to, *source_cc, *reply]}
             if not to_list:
-                base = [a for a in source_reply_to if a] or (
-                    [source_from] if source_from else []
-                )
-                to_list = [a for a in base if a.lower() not in own] or base
-                if reply_all:
-                    seen_addrs = {a.lower() for a in to_list}
-                    for addr in source_to:
-                        if addr.lower() not in own and addr.lower() not in seen_addrs:
-                            to_list.append(addr)
-                            seen_addrs.add(addr.lower())
-                    if not cc_list:
-                        cc_list = [a for a in source_cc if a.lower() not in own]
+                to_list = [a for a in reply if key(a) not in own] or reply
+            if reply_all:
+                seen = own | {key(a) for a in to_list + cc_list}
+                for bucket, others in ((to_list, source_to), (cc_list, source_cc)):
+                    for item in others:
+                        if key(item) not in seen:
+                            bucket.append(item)
+                            seen.add(key(item))
             source_mid = _raw_header(source, "message-id")
             source_refs = _raw_header(source, "references")
             if source_mid:
@@ -494,33 +532,52 @@ def create_email_tools(context: ToolContext) -> List[Any]:
                     "connector recipient allowlist"
                 )
 
+        if not to_list:
+            raise EmailToolError("No valid To recipient in the original message")
         rejected = [
             addr
             for addr in [*to_list, *cc_list]
-            if addr.lower() not in thread_addrs
-            and not _addr_allowlisted(addr, conn.recipient_allowlist)
+            if not reviewed
+            and (unattended or address(addr).addr_spec.lower() not in thread_addrs)
+            and not permitted(
+                addr, conn.recipient_allowlist, everyone=conn.allow_all_recipients
+            )
         ]
         if rejected:
-            scope = ", ".join(conn.recipient_allowlist) or "(empty)"
             raise EmailToolError(
-                f"recipient(s) not permitted: {', '.join(rejected)}. "
-                "Recipients must come from the replied-to thread or match "
-                f"the connector recipient allowlist ({scope})."
+                f"Recipient(s) not permitted by the mailbox list: {', '.join(rejected)}. No mail sent."
             )
 
         subject = _clean_inline(subject, 300) or "(no subject)"
-        msg = EmailMessage()
-        msg["From"] = conn.from_address
-        msg["To"] = ", ".join(to_list)
+        sender_address = address(conn.from_address)
+        msg = EmailMessage(policy=WIRE)
+        msg["From"] = sender_address
+        msg["To"] = [address(item) for item in to_list]
         if cc_list:
-            msg["Cc"] = ", ".join(cc_list)
+            msg["Cc"] = [address(item) for item in cc_list]
         msg["Subject"] = subject
         msg["Date"] = formatdate(localtime=True)
-        msg["Message-ID"] = make_msgid()
+        msg["Message-ID"] = make_msgid(domain=sender_address.domain)
         if in_reply_to:
             msg["In-Reply-To"] = in_reply_to
             msg["References"] = references
-        msg.set_content(body_text)
+        if unattended:
+            msg["Auto-Submitted"] = "auto-generated"
+            msg["X-Auto-Response-Suppress"] = "All"
+        split = re.search(
+            r"(?m)^(?:>|On .+ wrote:|Am .+ schrieb .+:|-----Original Message-----)",
+            body_text,
+        )
+        current = body_text[: split.start()] if split else body_text
+        quoted = body_text[split.start() :] if split else ""
+        for extra in (conn.signature, footer):
+            if extra and extra not in current:
+                current = current.rstrip() + "\n\n" + extra
+        body_text = current.rstrip() + ("\n\n" + quoted if quoted else "")
+        msg.set_content(body_text, cte="quoted-printable")
+        for file in files:
+            file.attach(msg)
+            notes.append(file.describe())
         return msg, to_list, cc_list, subject, notes
 
     # -- tools ------------------------------------------------------------
@@ -601,22 +658,25 @@ def create_email_tools(context: ToolContext) -> List[Any]:
                 if refusal:
                     return refusal
                 uidvalidity = conn.select_folder(mailbox, folder, readonly=True)
-                all_uids = list(mailbox.uids("ALL"))
-                total = len(all_uids)
-                ordered = sorted(all_uids, key=_uid_sort_key, reverse=True)
                 start = (page_n - 1) * limit_n
-                page_uids = ordered[start : start + limit_n]
-                messages: List[Any] = []
-                if page_uids:
-                    messages = list(
-                        mailbox.fetch(
-                            _imap_query(uid=page_uids),
-                            mark_seen=False,
-                            headers_only=True,
-                            bulk=True,
+                if graph:
+                    total, messages = mailbox.page(start, limit_n)
+                else:
+                    all_uids = list(mailbox.uids("ALL"))
+                    total = len(all_uids)
+                    ordered = sorted(all_uids, key=_uid_sort_key, reverse=True)
+                    page_uids = ordered[start : start + limit_n]
+                    messages = []
+                    if page_uids:
+                        messages = list(
+                            mailbox.fetch(
+                                _imap_query(uid=page_uids),
+                                mark_seen=False,
+                                headers_only=True,
+                                bulk=True,
+                            )
                         )
-                    )
-                    messages.sort(key=lambda m: _uid_sort_key(m.uid), reverse=True)
+                        messages.sort(key=lambda m: _uid_sort_key(m.uid), reverse=True)
             pages = max(1, -(-total // limit_n))
             uv_str = uidvalidity if uidvalidity is not None else "unknown"
             lines = [
@@ -730,7 +790,11 @@ def create_email_tools(context: ToolContext) -> List[Any]:
                     total_matches += len(matched)
                     if shown >= limit_n or not matched:
                         continue
-                    ordered = sorted(matched, key=_uid_sort_key, reverse=True)
+                    ordered = (
+                        matched
+                        if graph
+                        else sorted(matched, key=_uid_sort_key, reverse=True)
+                    )
                     take = ordered[: limit_n - shown]
                     messages = list(
                         mailbox.fetch(
@@ -740,7 +804,10 @@ def create_email_tools(context: ToolContext) -> List[Any]:
                             bulk=True,
                         )
                     )
-                    messages.sort(key=lambda m: _uid_sort_key(m.uid), reverse=True)
+                    messages.sort(
+                        key=lambda m: m.date_str if graph else _uid_sort_key(m.uid),
+                        reverse=True,
+                    )
                     uv_str = uidvalidity if uidvalidity is not None else "unknown"
                     blocks.append(
                         f"Folder '{name}' (UIDVALIDITY {uv_str}) — "
@@ -767,11 +834,11 @@ def create_email_tools(context: ToolContext) -> List[Any]:
             return f"Error searching mailbox: {e}"
 
     @tool
-    def email_read(folder: str, uid: str, fetch_attachments: bool = False) -> str:
+    def email_read(folder: str, uid: _UID, fetch_attachments: bool = False) -> str:
         """Read one message: headers plus a bounded snippet of the body.
 
         The full body is saved to the workspace at
-        emails/<folder>/<uid>/body.txt (plus body.html for HTML-only mail);
+        emails/<folder>/<uid>/body.txt (raw HTML only with fetch_attachments);
         the returned snippet is bounded and the body text is treated as
         untrusted third-party content. Attachments are listed as metadata
         (name/size/type) only — set fetch_attachments=True to save them to
@@ -801,7 +868,7 @@ def create_email_tools(context: ToolContext) -> List[Any]:
                 if refusal:
                     return refusal
                 uidvalidity = conn.select_folder(mailbox, folder, readonly=True)
-                msg = _fetch_one(mailbox, uid_str, headers_only=False)
+                msg = conn.read_message(mailbox, uid_str, fetch_attachments)
                 if msg is None:
                     return (
                         f"Error: no message with UID {uid_str} in '{folder}' — "
@@ -809,11 +876,24 @@ def create_email_tools(context: ToolContext) -> List[Any]:
                     )
 
             uv_str = uidvalidity if uidvalidity is not None else "unknown"
+            sender = _display_header(msg, "from") or _clean_inline(
+                getattr(msg, "from_", "") or "(unknown)"
+            )
             header_lines = [
                 f"Email — folder: {folder} | UID: {uid_str} | UIDVALIDITY: {uv_str}",
-                f"From: {_clean_inline(getattr(msg, 'from_', '') or '(unknown)')}",
+                f"From: {sender}",
                 f"To: {_clean_inline(', '.join(getattr(msg, 'to', ()) or ()))}",
             ]
+            reply_to = _display_header(msg, "reply-to") or _clean_inline(
+                ", ".join(getattr(msg, "reply_to", ()) or ())
+            )
+            if reply_to and reply_to != sender:
+                header_lines.append(f"Reply-To: {reply_to}")
+            authentication = _display_header(msg, "authentication-results")
+            if authentication:
+                header_lines.append(
+                    f"Authentication-Results (unverified header): {authentication}"
+                )
             cc_values = getattr(msg, "cc", ()) or ()
             if cc_values:
                 header_lines.append(f"Cc: {_clean_inline(', '.join(cc_values))}")
@@ -832,60 +912,62 @@ def create_email_tools(context: ToolContext) -> List[Any]:
 
             text_body = getattr(msg, "text", "") or ""
             html_body = getattr(msg, "html", "") or ""
-            html_only = False
-            if text_body.strip():
-                visible = _strip_zero_width(text_body)
-            elif html_body.strip():
-                visible = _strip_hidden_html(html_body)
-                html_only = True
-            else:
-                visible = ""
-
-            base = f"emails/{_safe_folder_component(folder)}/{uid_str}"
+            plain = _strip_zero_width(text_body)
+            html_text = _strip_hidden_html(html_body) if html_body else ""
+            visible = plain if plain.strip() else html_text
+            if plain.strip() and html_text and plain.split() != html_text.split():
+                header_lines.append(
+                    "Warning: plain text and visible HTML differ. Both versions follow."
+                )
+                visible = f"Plain text:\n{plain}\n\nVisible HTML:\n{html_text}"
+            base = f"emails/{mailbox_path}{_safe_folder_component(folder)}/{uid_str}"
             pointers: List[str] = []
             workspace_ok = _can_write_workspace()
-            if workspace_ok:
-                try:
-                    workspace.write_file(f"{base}/body.txt", visible)
-                    pointers.append(f"Body saved: {base}/body.txt")
-                except Exception as e:
-                    logger.warning("email_read: body save failed: %s", e)
-                    pointers.append(
-                        "Body could not be saved to the workspace — only the "
-                        "bounded snippet above is available."
-                    )
-                if html_only and html_body:
-                    try:
-                        workspace.write_file(f"{base}/body.html", html_body)
-                        pointers.append(f"Raw HTML saved: {base}/body.html")
-                    except Exception as e:
-                        logger.warning("email_read: html save failed: %s", e)
 
+            def save(path, data, label, overwrite=False):
+                try:
+                    result = save_workspace_file(
+                        context, path, data, overwrite=overwrite
+                    )
+                    if result.startswith("Saved:"):
+                        pointers.append(f"{label} saved: {path}")
+                        return
+                except Exception as exc:
+                    logger.warning("email_read save failed: %s", type(exc).__name__)
+                pointers.append(f"{label} could not be saved to {path}")
+
+            if workspace_ok:
+                body = fence_untrusted(
+                    "\n".join(header_lines) + "\n\n" + visible,
+                    origin="email",
+                    strip_braces=False,
+                )
+                save(f"{base}/body.txt", body.encode(), "Body", overwrite=True)
+                if fetch_attachments and html_body:
+                    save(
+                        f"{base}/body.html",
+                        html_body.encode(),
+                        "Raw HTML",
+                        overwrite=True,
+                    )
             for att in getattr(msg, "attachments", ()) or ():
                 name = _safe_component(getattr(att, "filename", "") or "attachment")
                 size = int(getattr(att, "size", 0) or 0)
-                ctype = getattr(att, "content_type", "") or "application/octet-stream"
+                ctype = _clean_inline(
+                    getattr(att, "content_type", "") or "application/octet-stream"
+                )
                 if fetch_attachments and workspace_ok:
-                    try:
-                        payload = getattr(att, "payload", b"") or b""
-                        workspace.backend.write_file(f"{base}/att/{name}", payload)
-                        pointers.append(
-                            f"Attachment saved: {base}/att/{name} "
-                            f"({_human_size(size or len(payload))}, {ctype})"
-                        )
-                    except Exception as e:
-                        logger.warning("email_read: attachment save failed: %s", e)
-                        pointers.append(
-                            f"Attachment: {name} ({_human_size(size)}, {ctype}) "
-                            "— could not be saved to the workspace"
-                        )
+                    candidate = PurePosixPath(name)
+                    path = f"{base}/att/{name}"
+                    n = 2
+                    while workspace.exists(path) and n <= 1000:
+                        path = f"{base}/att/{candidate.stem} ({n}){candidate.suffix}"
+                        n += 1
+                    save(path, att.payload, "Attachment")
                 else:
                     pointers.append(
-                        f"Attachment: {name} ({_human_size(size)}, {ctype}) — "
-                        "metadata only; call email_read(..., "
-                        "fetch_attachments=True) to save it"
+                        f"Attachment: {name} ({_human_size(size)}, {ctype}) — metadata only. Use fetch_attachments=True to save it."
                     )
-
             if workspace_ok:
                 fenced = fence_untrusted(
                     f"Snippet: {_truncate_snippet(visible)}", origin="email"
@@ -900,9 +982,9 @@ def create_email_tools(context: ToolContext) -> List[Any]:
                     origin="email",
                 )
 
-            parts = ["\n".join(header_lines), fenced]
+            parts = [fence_untrusted("\n".join(header_lines), origin="email"), fenced]
             if pointers:
-                parts.append("\n".join(pointers))
+                parts.append(fence_untrusted("\n".join(pointers), origin="email"))
             return "\n\n".join(parts)
         except EmailToolError as e:
             return f"Error: {e}"
@@ -912,7 +994,7 @@ def create_email_tools(context: ToolContext) -> List[Any]:
 
     @tool
     def email_move(
-        folder: str, uids: List[str], destination: str, uidvalidity: str
+        folder: str, uids: List[_UID], destination: str, uidvalidity: _UID
     ) -> str:
         """Move messages to another folder — also how you archive or trash mail.
 
@@ -964,8 +1046,9 @@ def create_email_tools(context: ToolContext) -> List[Any]:
                 uv_err = _uidvalidity_refusal(uidvalidity, actual, folder)
                 if uv_err:
                     return uv_err
+                uid_list, missing = _present(mailbox, uid_list)
                 conn.move_uids(mailbox, uid_list, dest_name)
-            return f"Moved {len(uid_list)} message(s) from '{folder}' to '{dest_name}'."
+            return f"Moved {len(uid_list)} message(s) from '{folder}' to '{dest_name}'.{missing}"
         except EmailToolError as e:
             return f"Error: {e}"
         except Exception as e:
@@ -974,7 +1057,7 @@ def create_email_tools(context: ToolContext) -> List[Any]:
 
     @tool
     def email_flag(
-        folder: str, uids: List[str], flag: str, set: bool, uidvalidity: str
+        folder: str, uids: List[_UID], flag: str, set: bool, uidvalidity: _UID
     ) -> str:
         """Mark messages read/unread, or star/unstar them.
 
@@ -1022,12 +1105,13 @@ def create_email_tools(context: ToolContext) -> List[Any]:
                 uv_err = _uidvalidity_refusal(uidvalidity, actual, folder)
                 if uv_err:
                     return uv_err
-                mailbox.flag(uid_list, [imap_flag], bool(set))
+                uid_list, missing = _present(mailbox, uid_list)
+                conn.flag_uids(mailbox, uid_list, imap_flag, bool(set))
             if imap_flag == SEEN_FLAG:
                 action = "read" if set else "unread"
-                return f"Marked {len(uid_list)} message(s) as {action} in '{folder}'."
+                return f"Marked {len(uid_list)} message(s) as {action} in '{folder}'.{missing}"
             action = "Starred" if set else "Unstarred"
-            return f"{action} {len(uid_list)} message(s) in '{folder}'."
+            return f"{action} {len(uid_list)} message(s) in '{folder}'.{missing}"
         except EmailToolError as e:
             return f"Error: {e}"
         except Exception as e:
@@ -1040,9 +1124,12 @@ def create_email_tools(context: ToolContext) -> List[Any]:
         body: str = "",
         to: Optional[List[str]] = None,
         cc: Optional[List[str]] = None,
-        reply_to_uid: str = "",
+        reply_to_uid: _UID = "",
         folder: str = "",
         reply_all: bool = False,
+        attachments: Optional[List[str]] = None,
+        replace_draft: str = "",
+        withdraw: bool = False,
     ) -> str:
         """Compose a plain-text draft into the mailbox's Drafts folder.
 
@@ -1054,13 +1141,16 @@ def create_email_tools(context: ToolContext) -> List[Any]:
         recipient allowlist. Bodies are plain text; HTML is stripped.
 
         Args:
+            replace_draft: Number of an unchanged draft created by this run to replace
+            withdraw: Move replace_draft to Trash without creating a new draft
             subject: Subject line (defaults to "Re: <source subject>" for replies)
             body: Plain-text message body
             to: Explicit recipients (must be in-thread or allowlisted)
             cc: Explicit Cc recipients (same policy as 'to')
             reply_to_uid: UID of the message to reply to
             folder: Folder containing the reply_to_uid message
-            reply_all: Reply to all thread participants (requires reply_to_uid)
+            reply_all: Include the original To and Cc recipients
+            attachments: Workspace file paths, up to 18 MB combined. Signature is added automatically. Do not sign the body.
 
         Returns:
             Confirmation with draft location, or error message
@@ -1069,13 +1159,42 @@ def create_email_tools(context: ToolContext) -> List[Any]:
         if refusal:
             return refusal
         try:
+            from agent.tools.email import drafts
+
+            if withdraw:
+                if any(
+                    (
+                        subject,
+                        body,
+                        to,
+                        cc,
+                        reply_to_uid,
+                        folder,
+                        reply_all,
+                        attachments,
+                    )
+                ):
+                    raise EmailToolError(
+                        "Withdraw takes only the draft number. Omit the new message fields."
+                    )
+                with conn.connect() as mailbox:
+                    return drafts.withdraw(conn, mailbox, replace_draft)
+            files = load_attachments(context, attachments)
             with conn.connect() as mailbox:
                 msg, to_list, cc_list, final_subject, notes = _compose_message(
-                    mailbox, subject, body, to, cc, reply_to_uid, folder, reply_all
+                    mailbox,
+                    subject,
+                    body,
+                    to,
+                    cc,
+                    reply_to_uid,
+                    folder,
+                    reply_all,
+                    files,
                 )
                 drafts_folder = conn.resolve_drafts_folder(mailbox)
-                mailbox.append(
-                    msg.as_bytes(), drafts_folder, dt=None, flag_set=[DRAFT_FLAG]
+                draft_info = drafts.save(
+                    conn, mailbox, drafts_folder, msg, files, replace_draft
                 )
             result = (
                 f"Draft saved to '{drafts_folder}' — To: {', '.join(to_list)}"
@@ -1083,6 +1202,7 @@ def create_email_tools(context: ToolContext) -> List[Any]:
                 + f"; Subject: {final_subject}. The user can review and send "
                 "it from their mail client."
             )
+            result += " " + draft_info
             if notes:
                 result += "\n" + "\n".join(notes)
             return result
@@ -1092,109 +1212,124 @@ def create_email_tools(context: ToolContext) -> List[Any]:
             logger.exception("email_draft failed")
             return f"Error creating draft: {e}"
 
+    def _prepare_send(
+        subject="",
+        body="",
+        to=None,
+        cc=None,
+        reply_to_uid="",
+        folder="",
+        reply_all=False,
+        attachments=None,
+        *,
+        reviewed,
+        footer,
+    ):
+        from contextlib import nullcontext
+
+        files = load_attachments(context, attachments)
+        with conn.connect() if reply_to_uid else nullcontext(None) as mailbox:
+            composed = _compose_message(
+                mailbox,
+                subject,
+                body,
+                to,
+                cc,
+                reply_to_uid,
+                folder,
+                reply_all,
+                files,
+                unattended=not reviewed,
+                reviewed=reviewed,
+                footer=footer,
+            )
+        return composed, files
+
+    def _preview(**args):
+        refusal = _tier_refusal("send")
+        if refusal:
+            raise EmailToolError(refusal)
+        composed, files = _prepare_send(**args, reviewed=True, footer="")
+        return sending.preview(conn, composed[0], files)
+
+    context.mail_preview = _preview
+
     @tool
     def email_send(
         subject: str = "",
         body: str = "",
         to: Optional[List[str]] = None,
         cc: Optional[List[str]] = None,
-        reply_to_uid: str = "",
+        reply_to_uid: _UID = "",
         folder: str = "",
         reply_all: bool = False,
+        attachments: Optional[List[str]] = None,
     ) -> str:
-        """Send an email as the user via SMTP.
-
-        Sending is gated: unless the datasource explicitly enables unattended
-        send, this tool refuses and you should use email_draft instead. When
-        permitted, the same recipient policy as email_draft applies (reply
-        in-thread via reply_to_uid, or allowlisted recipients only), bodies
-        are plain text, and sends are rate-limited per job run.
+        """Send a plain-text message. In chat a person must approve the exact preview.
+        Jobs require an explicit mail setting and an allowed address for every
+        recipient including replies. If refused, use email_draft for review.
 
         Args:
             subject: Subject line (defaults to "Re: <source subject>" for replies)
             body: Plain-text message body
-            to: Explicit recipients (must be in-thread or allowlisted)
+            to: Explicit recipients for review or unattended recipient checks
             cc: Explicit Cc recipients (same policy as 'to')
             reply_to_uid: UID of the message to reply to
             folder: Folder containing the reply_to_uid message
-            reply_all: Reply to all thread participants (requires reply_to_uid)
+            reply_all: Include the original To and Cc recipients
+            attachments: Workspace file paths, up to 18 MB combined. Signature is added automatically. Do not sign the body.
 
         Returns:
             Confirmation, or error message
         """
 
-        def _send_refusal() -> Optional[str]:
-            refusal = _tier_refusal("send")
-            if refusal:
-                return refusal
-            if getattr(conn, "unattended_send", False):
-                return None
-            # Fail closed: the human-approval flow for gated sends is not
-            # built yet — never send on the gated path.
-            return (
-                "Error: sending is gated for this mailbox (unattended send is "
-                "disabled) and the human-approval flow for gated sends is not "
-                "available yet. Use email_draft instead — the user can review "
-                "and send the draft from their own mail client."
-            )
-
-        refusal = _send_refusal()
+        refusal = _tier_refusal("send")
         if refusal:
             return refusal
         try:
-            if _SEND_STATE["count"] >= MAX_SENDS_PER_JOB:
-                return (
-                    f"Error: send limit reached ({MAX_SENDS_PER_JOB} sends per "
-                    "job run). No further email_send calls will be accepted "
-                    "in this run."
+            reviewed = bool(context._thread_id)
+            if reviewed and not sending.reviewed_call.get():
+                raise EmailToolError(
+                    "An explicit session review is required. Use email_draft."
                 )
-            if reply_to_uid:
-                with conn.connect() as mailbox:
-                    msg, to_list, cc_list, final_subject, notes = _compose_message(
-                        mailbox,
-                        subject,
-                        body,
-                        to,
-                        cc,
-                        reply_to_uid,
-                        folder,
-                        reply_all,
-                    )
-            else:
-                msg, to_list, cc_list, final_subject, notes = _compose_message(
-                    None, subject, body, to, cc, reply_to_uid, folder, reply_all
-                )
-
-            # Recheck immediately before the irreversible SMTP submission.
-            # A live detach/rebind can arrive while a reply is being composed;
-            # neither an earlier capability snapshot nor this stale closure
-            # authorizes a send through the replaced connection.
-            refusal = _send_refusal()
-            if refusal:
-                return refusal
-
-            smtp = conn.open_smtp()
-            try:
-                # Opening a transport may block while a live binding change is
-                # applied elsewhere. Recheck once more at the submit boundary.
-                refusal = _send_refusal()
-                if refusal:
-                    return refusal
-                # Count the submit attempt (not just successes) so a retry
-                # loop cannot exceed the cap.
-                _SEND_STATE["count"] += 1
-                smtp.send_message(msg)
-            finally:
-                try:
-                    smtp.quit()
-                except Exception:
-                    pass
+            if not reviewed and not conn.unattended_send:
+                raise EmailToolError("Unattended sending is disabled. Use email_draft.")
+            settings = sending.runtime_request(
+                context,
+                "submission",
+                {"connector_id": conn.connector_id, "action": "settings"},
+            )
+            if settings["session"] != reviewed:
+                raise EmailToolError("Mail runtime changed. Prepare the message again.")
+            footer = settings["footer"]
+            composed, files = _prepare_send(
+                subject,
+                body,
+                to,
+                cc,
+                reply_to_uid,
+                folder,
+                reply_all,
+                attachments,
+                reviewed=reviewed,
+                footer=footer,
+            )
+            msg, to_list, cc_list, final_subject, notes = composed
+            result = sending.submit(
+                context,
+                conn,
+                msg,
+                files,
+                to_list + cc_list,
+                footer,
+                lambda: _tier_refusal("send"),
+            )
+            if result:
+                return result
             result = (
                 f"Sent — To: {', '.join(to_list)}"
                 + (f"; Cc: {', '.join(cc_list)}" if cc_list else "")
-                + f"; Subject: {final_subject} "
-                f"({_SEND_STATE['count']}/{MAX_SENDS_PER_JOB} sends used this "
-                "job run)."
+                + f"; Subject: {final_subject}"
             )
             if notes:
                 result += "\n" + "\n".join(notes)
