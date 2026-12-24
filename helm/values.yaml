@@ -4254,8 +4254,8 @@ voiceGateway:
     digest: ""
     pullPolicy: IfNotPresent
   # -- A Secret with `api-key` (the gateway's Bearer key, which the seeded
-  # live_voice endpoint carries) and `asterisk-password` (ARI and the audio
-  # connection). Empty: the chart generates both once and keeps them
+  # live_voice endpoint carries) and, with phone lines, `asterisk-password`
+  # (ARI and the audio connection). Empty: the chart generates both once and keeps them
   # (resource-policy keep). Name one to manage them in Vault/ESO.
   existingSecret: ""
   # -- The phone lines (https://docs.superhuman-remote-worker.com/voice-gateway/). Per line:
@@ -4301,6 +4301,23 @@ voiceGateway:
   # each {name, secretName, key} lands at /run/srw-voice/profiles/<name>,
   # which the profile names as its api_key_file.
   profileSecrets: []
+  # -- Another way in beside the phone: an audio socket a page, a wall display
+  # or a device talks over (https://docs.superhuman-remote-worker.com/voice-gateway/).
+  # A gateway may serve it alone, without lines and without Asterisk.
+  audioSocket:
+    enabled: false
+    # -- The address a page opens. Empty: the Cockpit's host with the path
+    # /live-audio, which the chart's Ingress routes to the gateway.
+    publicUrl: ""
+    # -- Origins (https://host[:port]) of other sites whose pages may connect.
+    # The Cockpit's own is always allowed.
+    allowedOrigins: []
+    # -- What may reach the socket's port in the cluster (18442). Both empty:
+    # any pod, or in the single-origin profile only that profile's gateway.
+    # Name the ingress controller's labels to narrow it.
+    networkPolicy:
+      edgeNamespaceSelector: {}
+      edgePodSelector: {}
   # -- An Asterisk of your own instead of the addon (asterisk.enabled false):
   # its ARI base URL. It needs the asterisk.ari user and app, the
   # `asterisk-password`, and its media connection pointed at this release's
