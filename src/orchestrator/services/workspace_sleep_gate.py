@@ -143,7 +143,9 @@ class JobSleepFacts:
 
     ``now`` is the database's clock. ``wait_kind`` is None when the job waits
     for nobody, ``runtime`` when it has no ready machine, ``episode`` when none
-    is open or it cannot be read. ``access.live`` says that somebody is
+    is open or it cannot be read. A reader that knows the key of the wait
+    gives ``wait_kind`` None when it is not the episode's ``wait_key``: the
+    decision compares only the kinds. ``access.live`` says that somebody is
     connected; ``open_work`` names the unfinished execution work.
     """
 
@@ -225,6 +227,7 @@ async def read_job_sleep_facts_on_conn(conn, row: Mapping[str, Any]) -> JobSleep
     and ``workspace_idle_episode``. The rest is read in statements after that
     lock, on its connection. Accepting a command, claiming a control and
     opening a connection (``acquire_access_lease``) take the same lock first,
+    and creating a child waits for it (:func:`shared_child_exists_on_conn`),
     so each is either seen here or comes after the caller's own write. The
     reader itself takes no lock.
     """
@@ -264,6 +267,11 @@ async def read_job_sleep_facts_on_conn(conn, row: Mapping[str, Any]) -> JobSleep
 
 def job_sleep_decision(facts: JobSleepFacts, *, wait_seconds: int) -> IdleDecision:
     """Whether the job may sleep now: only the state ``eligible`` allows it.
+
+    ``eligible`` is not yet the permission to release. The caller still checks
+    that no release is open, that none was dropped a moment ago and, for a
+    container, that the job's binding pins the host key
+    (:func:`~orchestrator.services.container_idle_release_store.record_idle_release`).
 
     The wait is ``wait_seconds`` from the start of the episode or the last
     access, whichever is later. An episode counts only while it times the kind

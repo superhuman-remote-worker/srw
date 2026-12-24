@@ -313,9 +313,11 @@ async def record_idle_release(
     :mod:`~orchestrator.services.workspace_sleep_gate`), ``shared_child``,
     ``access_lease``, ``backoff`` (a release was dropped less than
     ``wait_seconds`` ago), ``warm`` (the wait or the last access is younger
-    than ``wait_seconds``). Whether the job may sleep is the gate's answer;
-    ``release_open``, ``backoff`` and the host key are only this release's. It
-    does not read the switch; the caller does.
+    than ``wait_seconds``). An episode that begins in the future (the
+    database's clock went back) answers ``backoff`` or ``warm`` even when one
+    of the four before them holds the job. Whether the job may sleep is the
+    gate's answer; ``release_open``, ``backoff`` and the host key are only this
+    release's. It does not read the switch; the caller does.
     """
     wait = _wait(wait_seconds)
     job_uuid = _job_uuid(job_id)

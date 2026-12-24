@@ -3,19 +3,23 @@ PostgreSQL, beside the answers of the release record that is built on them."""
 
 import asyncio
 import json
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
 
 from orchestrator.services import workspace_sleep_gate as gate
+from orchestrator.services.completion_control import CompletionControl
 from orchestrator.services.container_idle_release_store import (
     IdleReleaseRecord,
     record_idle_release,
 )
 from orchestrator.services.workspace_access_leases import (
     AccessState,
+    acquire_access_lease,
     close_access_lease,
 )
 from shared.workspace_idle_policy import IdleEpisode, RuntimeIdentity
@@ -23,6 +27,7 @@ from tests.test_container_idle_release_store_real_postgres import (
     INHERITS,
     OPEN_WORK,
     WORK_NAMES,
+    add_command,
     entered_job,
     insert_job,
     open_lease,
@@ -345,6 +350,70 @@ async def test_the_record_keeps_the_order_of_its_answers(db):
     assert await answer() == "warm"  # the last access
     await db.execute("DELETE FROM workspace_access_leases WHERE owner_id=$1", job_id)
     assert isinstance(await answer(), IdleReleaseRecord)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "writer, answer",
+    [
+        ("command", "completion_open"),
+        ("claim", "completion_open"),
+        ("child", "shared_child"),
+        ("lease", "access_lease"),
+    ],
+)
+async def test_the_record_waits_for_what_is_just_being_written(db, writer, answer):
+    """Two connections overlap: a report is accepted, a control claims the
+    job, a child is created or somebody connects, in a transaction that is
+    still open when the release is recorded. The record waits for the job's
+    row, sees what was committed, and is refused."""
+    job_id = await long_waiting_job(db)
+    async with db.acquire() as conn:
+        writing = conn.transaction()
+        await writing.start()
+
+        @asynccontextmanager
+        async def this_connection():
+            yield conn
+
+        pool = MagicMock(acquire=this_connection)
+        if writer == "command":
+            # As accept_completion_command: the job's row first.
+            await conn.fetchrow("SELECT id FROM jobs WHERE id=$1 FOR UPDATE", job_id)
+            await add_command(conn, job_id, "pending")
+        elif writer == "claim":
+            await CompletionControl(pool, AsyncMock()).claim_job(
+                job_id,
+                source="public_resume",
+                expected_status="pending_review",
+                expected_lane="pinned",
+            )
+        elif writer == "child":
+            await insert_job(conn, parent_id=job_id, context=INHERITS)
+        else:
+            await acquire_access_lease(
+                pool,
+                owner_kind="job",
+                owner_id=str(job_id),
+                access_kind="ide",
+                holder="ide-tab",
+                runtime_incarnation=None,
+            )
+
+        recording = asyncio.create_task(
+            record_idle_release(db, job_id=job_id, wait_seconds=WAIT)
+        )
+        async with asyncio.timeout(10):
+            while not await db.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity "
+                "WHERE datname=current_database() AND wait_event_type='Lock')"
+            ):
+                assert not recording.done()
+                await asyncio.sleep(0.02)
+        await writing.commit()
+
+        assert await asyncio.wait_for(recording, 10) == answer
+    assert "idle_release" not in (await job_row(db, job_id))["context"]
 
 
 # --- the reader -------------------------------------------------------------
