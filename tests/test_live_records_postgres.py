@@ -161,7 +161,7 @@ class TestDeletingAJob:
         front = records.desk
         kept = await records.talk()
         talk = await records.talk(briefing=BRIEFING)
-        assert await _tables_with(front.db, "16:47") == ["live_sessions"]
+        assert await _tables_with(front.db, "pool heating") == ["live_sessions"]
         [provider_id] = [
             sid for sid in front.gateway.sessions if sid != await _provider(front, kept)
         ]
@@ -174,7 +174,7 @@ class TestDeletingAJob:
         assert await front.db.get_job(talk.job) is None
         assert await records.rows(talk.session) == (0, 0)
         # Nothing the page sent along is left anywhere either.
-        assert await _tables_with(front.db, "16:47") == []
+        assert await _tables_with(front.db, "pool heating") == []
 
         [cost] = await records.costs(talk.session)
         assert cost["quantity"] == Decimal("42.5")

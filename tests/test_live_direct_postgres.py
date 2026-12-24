@@ -212,7 +212,7 @@ class TestStart:
         # the talk keeps what its voice was told, as for every other talk.
         [row] = await direct.store.adoptable(direct.connector, uuid4())
         kept = row["handoff"]
-        assert "16:47" in kept["accept"].pop("instructions")
+        assert "pool heating" in kept["accept"].pop("instructions")
         assert datetime.fromisoformat(kept["accepted_at"]) == accepted_at
         for key in ("provider_session_id", "transport", "greeting_instruction"):
             assert kept[key] == handoff[key]
@@ -227,7 +227,7 @@ class TestStart:
         secrets = (ADDRESS, "uf7Q", KEY)
         assert not [text for text in secrets if text in caplog.text + response.text]
         assert direct.engine.answer_to(provider_id)[:40] not in caplog.text
-        assert "16:47" not in caplog.text
+        assert "pool heating" not in caplog.text
         # The search finds what is there.
         assert "live_sessions" in await _found_in_the_database(direct.db, PLACE)
         assert await _found_in_the_database(direct.db, *secrets) == []
