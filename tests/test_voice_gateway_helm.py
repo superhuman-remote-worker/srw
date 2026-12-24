@@ -556,6 +556,17 @@ def test_phone_and_pages_share_one_gateway(tmp_path):
     assert ("Service", f"{FULL}-voice-gateway-audio") in names
 
 
+def test_the_orchestrator_knows_whether_pages_may_talk(voice_docs, tmp_path):
+    def told(docs: dict) -> str | None:
+        env = _pod(docs, "orchestrator")["containers"][0]["env"]
+        return {e["name"]: e.get("value") for e in env}.get("LIVE_AUDIO_SOCKET_ENABLED")
+
+    assert told(voice_docs) is None
+    assert told(_docs(tmp_path, PAGES_ONLY)) == "true"
+    # The gateway itself off: the switch alone promises nothing.
+    assert told(_docs(tmp_path, SOCKET)) is None
+
+
 def test_the_api_port_is_on_no_ingress(tmp_path):
     for extra in ({}, SINGLE_ORIGIN):
         docs = _docs(tmp_path, _merge(PAGES_ONLY, extra))
