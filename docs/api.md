@@ -731,7 +731,7 @@ live:
   engine:
     language: en
     stt: {model: whisper-large-v3-turbo-voice, settings: {prompt: "Seaview, half board."}}
-    llm: {model: gemma-4-12b-it-voice, thinking: "off", temperature: 0.3, max_output_tokens: 300}
+    llm: {model: gemma-4-12b-it-voice, thinking: server, temperature: 0.3, max_output_tokens: 300}
     tts: {model: eleven_v4_turbo, voice: 21m00Tcm4TlvDq8ikWAM, voice_label: Rachel, settings: {stability: 0.5}}
   prompt: Speak calmly. One short sentence at a time.
 ```
@@ -739,7 +739,7 @@ live:
 | Key | Meaning |
 |---|---|
 | `stt.model` | Hears. Capability `whisper`. `stt.settings` belong to the format its server speaks: `prompt`, `keywords`, `temperature`, or at ElevenLabs `keyterms`, `no_verbatim`, `temperature`. |
-| `llm.model` | Talks. Capability `chat`. `thinking` is `off` (default), `on`, or `server`, which sends nothing about it. `temperature`, `top_p`, `top_k` and `max_output_tokens` (300) are sent in the names the model's server expects. A model that takes tools only in OpenAI's Responses format is refused. |
+| `llm.model` | Talks. Capability `chat`. `thinking` is `off` (default), `on`, or `server`, which sends nothing about it. `server` is right for a server that already has thinking off, such as llama.cpp with `--reasoning-budget 0`: some models do worse when they are told twice. `temperature`, `top_p`, `top_k` and `max_output_tokens` (300) are sent in the names the model's server expects. A model that takes tools only in OpenAI's Responses format is refused. |
 | `tts.model` | Speaks. Capability `tts`. `voice` is the voice's name there, at ElevenLabs its ID. `tts.settings`: `speed`, `instructions`, or at ElevenLabs `stability`, `similarity_boost`, `speed`, `style` and more. |
 | `language`, `turn`, `barge_in`, `checking_phrases`, `person_phrases`, `filler`, `hold_phrases`, `failed_turn` … | How the talk is held, as in a [profile of the gateway](voice-gateway.md#configure). |
 
@@ -752,7 +752,10 @@ model `note_role` and `prewarm`, for a speaking model `response_format` and
 - **A setting outside its range, or one the format does not have, is refused when
   you save.** The message starts with the field:
   `live.engine.tts.settings.speed: must be a number from 0.7 to 1.2`.
-- **A setting this one model does not take is not sent, and the job says so.**
+- **A setting this one model does not take is not sent, and the job says so.** The
+  row can name more of them in `live_voice.not_taken`, as the request calls them:
+  `["chat_template_kwargs"]` keeps the switch for thinking from a server that has it
+  off already.
 - **The job keeps every setting its talk ran with**, defaults included. Read
   `GET /api/jobs/{id}?include=resolved_config`: `engine` in the live entry of
   `subagents.roster`, and beside it `engine_not_sent`, the paths of the settings
