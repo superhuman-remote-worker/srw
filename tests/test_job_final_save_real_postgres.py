@@ -35,6 +35,7 @@ from orchestrator.services.job_workspace_quiesce import QuiesceResult
 from orchestrator.services.job_workspace_restore_record import git_rebuild_expected
 from orchestrator.services.lifecycle import WorkspaceInstanceManager
 from orchestrator.services.snapshot_service import (
+    STORE_WRITE_PROBE_KEY,
     SnapshotService,
     SnapshotStoreUnreachable,
 )
@@ -1323,9 +1324,6 @@ class VolumeSnapshots(SnapshotService):
     def stored(self):
         return self._s3.store
 
-    async def store_accepts_writes(self):
-        return True
-
     async def capture_vm_snapshot(
         self,
         job_id,
@@ -1461,6 +1459,33 @@ def warnings_in(caplog):
     ]
 
 
+async def jobs_and_a_store(db, monkeypatch, number):
+    """Like ``jobs_with_a_kept_volume``, with the real saves into a store in
+    memory. Third: the jobs whose volumes went."""
+    jobs, service = await jobs_with_a_kept_volume(db, monkeypatch, number, None)
+    monkeypatch.setattr(service, "save", functools.partial(type(service).save, service))
+    monkeypatch.setattr(job_final_save, "_SECONDS_BETWEEN_ROUNDS", 0.05)
+    service._snapshots = VolumeSnapshots(db)
+    provisioner, saved = service._provisioner, []
+
+    async def claim(_owner, *, pvc_uid):
+        return "present", pvc_uid
+
+    async def reclaim(owner):
+        saved.append(owner.id)
+        return await job_final_save.drop_final_save(db, job_id=owner.id)
+
+    provisioner.read_volume_claim = claim
+    provisioner.reclaim_kept_job_volume = reclaim
+    provisioner.remove_job_save_pod = AsyncMock(return_value=True)
+    provisioner.start_job_save_pod = AsyncMock(
+        return_value=SimpleNamespace(
+            pod_ip="10.0.0.9", ssh_port=22, ssh_host_key_fingerprint="SHA256:key"
+        )
+    )
+    return jobs, service, saved
+
+
 class RefusesOneJob(FakeS3):
     """A store that does not do ``call`` with the objects of one job."""
 
@@ -1498,28 +1523,8 @@ async def test_one_job_that_the_store_refuses_holds_up_no_other(
     db, monkeypatch, caplog, call, code
 ):
     """The store does everything else. Of six jobs the one that waits longest."""
-    jobs, service = await jobs_with_a_kept_volume(db, monkeypatch, 6, None)
-    monkeypatch.setattr(service, "save", functools.partial(type(service).save, service))
-    monkeypatch.setattr(job_final_save, "_SECONDS_BETWEEN_ROUNDS", 0.05)
-    service._snapshots = VolumeSnapshots(db)
+    jobs, service, saved = await jobs_and_a_store(db, monkeypatch, 6)
     service._snapshots._s3 = RefusesOneJob(jobs[0], call, code)
-    provisioner, saved = service._provisioner, []
-
-    async def claim(_owner, *, pvc_uid):
-        return "present", pvc_uid
-
-    async def reclaim(owner):
-        saved.append(owner.id)
-        return await job_final_save.drop_final_save(db, job_id=owner.id)
-
-    provisioner.read_volume_claim = claim
-    provisioner.reclaim_kept_job_volume = reclaim
-    provisioner.remove_job_save_pod = AsyncMock(return_value=True)
-    provisioner.start_job_save_pod = AsyncMock(
-        return_value=SimpleNamespace(
-            pod_ip="10.0.0.9", ssh_port=22, ssh_host_key_fingerprint="SHA256:key"
-        )
-    )
 
     with caplog.at_level(logging.INFO, logger=job_final_save.__name__):
         async with running(service):
@@ -1536,8 +1541,33 @@ async def test_one_job_that_the_store_refuses_holds_up_no_other(
     assert jobs[0] in told
 
 
+class HasADamagedProbe(FakeS3):
+    """A crash left the object behind that the store is asked with."""
+
+    def __init__(self):
+        super().__init__()
+        self.store[STORE_WRITE_PROBE_KEY] = b"s"
+
+    def get_object(self, Bucket, Key):
+        if self.store.get(Key) == b"s":
+            raise ClientError({"Error": {"Code": "InternalError"}}, "GetObject")
+        return super().get_object(Bucket, Key)
+
+
+@pytest.mark.asyncio
+async def test_the_question_to_the_store_repairs_its_own_object(db, monkeypatch):
+    jobs, service, saved = await jobs_and_a_store(db, monkeypatch, 3)
+    service._snapshots._s3 = HasADamagedProbe()
+
+    async with running(service):
+        await until(lambda: len(saved) == 3)
+
+    assert sorted(saved) == sorted(jobs)
+
+
 STORES = {
-    "silent": "the snapshot store does not answer: SnapshotStoreUnreachable",
+    "silent": "the snapshot store does not answer",
+    "refused": "the snapshot store cannot be read: the store answered AccessDenied",
     "down": "the snapshot store does not answer",
     "full": "the snapshot store takes no files",
     "gone": "no snapshot store is configured",
@@ -1557,6 +1587,11 @@ async def test_a_store_that_takes_nothing_is_asked_again_in_ten_minutes(
     elif store == "silent":
         silent = SnapshotStoreUnreachable("no answer")
         w.snapshots.manifest_error = w.snapshots.blob_error = silent
+        w.snapshots.write_answer = False
+    elif store == "refused":
+        w.snapshots.blob_error = ClientError(
+            {"Error": {"Code": "AccessDenied"}}, "GetObject"
+        )
     else:
         w.snapshots.is_available = False
         w.snapshots.needs_reprobe = store == "down"

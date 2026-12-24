@@ -1141,7 +1141,7 @@ saved` means that somebody deleted the claim: nothing is left to save.
 
 | Reason | Do |
 |---|---|
-| `the snapshot store does not answer`, `the snapshot store takes no files`, `no snapshot store is configured` | Check the store, its free space and its key. The saves of all Jobs pause for ten minutes and then go on. |
+| `the snapshot store does not answer`, `the snapshot store takes no files`, `the snapshot store cannot be read: …`, `no snapshot store is configured` | Check the store, its free space and its key. The saves of all Jobs pause for ten minutes and then go on. |
 | `the archive could not be read back` | The same when the log also says `The saves of ended jobs pause for 10 minutes`. Without that line the store refuses only the files of this Job, as in the next row. |
 | `its last snapshot cannot be read: the store answered …` | The store works and refuses what it has of this one Job, under `jobs/<the Job's id>/` in the bucket. Make that readable, or delete the Job. The other Jobs are saved. |
 | `its files of … GiB do not fit into a snapshot of at most … GiB` | Raise `s3.snapshotMaxSizeGb`; the save is then tried at once. |

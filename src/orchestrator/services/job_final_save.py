@@ -53,6 +53,7 @@ from orchestrator.services.job_workspace_quiesce import quiesce_job_workspace
 from orchestrator.services.snapshot_service import (
     STORE_WRITE_PROBE_KEY,
     CaptureReport,
+    SnapshotStoreUnreachable,
     _snapshot_archive_max_bytes,
     snapshot_limit_seconds,
 )
@@ -993,15 +994,17 @@ class JobFinalSaveService:
             return "no snapshot store is configured"
         if not snapshots.is_available:
             return "the snapshot store does not answer"
+        # The write comes first: it replaces an object that a crash damaged.
+        takes_files = await snapshots.store_accepts_writes()
         try:
             await snapshots.get_blob(
                 STORE_WRITE_PROBE_KEY, raise_unreachable=True, store_check=True
             )
+        except SnapshotStoreUnreachable:
+            return "the snapshot store does not answer"
         except Exception as error:
-            return f"the snapshot store does not answer: {type(error).__name__}"
-        if await snapshots.store_accepts_writes() is not True:
-            return "the snapshot store takes no files"
-        return None
+            return f"the snapshot store cannot be read: {_short(error)}"
+        return None if takes_files is True else "the snapshot store takes no files"
 
     async def _store_failed(self, why: str) -> _NotSaved:
         """``why`` is about what the store has of one job. The others wait only
