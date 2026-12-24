@@ -108,6 +108,11 @@ VOLUME_REPLACED_MESSAGE = (
     "The storage of this job was replaced, so it can't go on by itself. "
     "Ask an administrator before you delete it."
 )
+#: The same of a job whose sleep names no claim to look for.
+VOLUME_UNNAMED_MESSAGE = (
+    "The records of this job do not say which storage its files are on, so it "
+    "can't go on by itself. Ask an administrator before you delete it."
+)
 #: The holds that ask where the job's volume is, before anything goes on.
 RESTORE_VOLUME_HOLDS = frozenset({RESTORE_VOLUME_MISSING, RESTORE_VOLUME_REPLACED})
 #: ``last_error`` of a restore whose new Pod was not created.
@@ -703,6 +708,7 @@ __all__ = [
     "RESTORE_VOLUME_REPLACED",
     "RESTORE_WAITS_FOR_LAST_POD",
     "VOLUME_REPLACED_MESSAGE",
+    "VOLUME_UNNAMED_MESSAGE",
     "WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY",
     "accepted_volume_loss",
     "arm_git_rebuild_notice",

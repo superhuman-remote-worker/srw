@@ -2811,6 +2811,42 @@ async def test_the_ide_of_a_job_whose_storage_is_gone_says_so(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("opened", [False, True], ids=["status", "open"])
+@pytest.mark.parametrize("named", [True, False])
+async def test_the_ide_says_gone_only_of_storage_the_sleep_names(
+    wake_service, wake_recorders, browser_ide_transport_available, named, opened
+):
+    # A sleep of an older version can name no claim. Resume then refuses, so
+    # the IDE must not send anybody there; it says what Resume says.
+    from orchestrator.services.job_controls import _volume_refusal
+    from orchestrator.services.job_workspace_wake import WakeResult, WakeState
+
+    svc = wake_service
+    last_error = "workspace volume is gone"
+    workspace = _asleep()
+    hold = {**_hold(), "last_error": last_error}
+    _serve(svc, _waiting_job(ws=workspace, workspace_restore=hold))
+    wake_recorders.result = WakeResult(WakeState.HELD, last_error)
+    read = svc._container_provisioner.get_settled_workspace_suspension
+    read.return_value = {"pvc_uid": "a-claim" if named else None}
+
+    result = await (
+        svc.start_session(WAKE_JOB) if opened else svc.get_session_status(WAKE_JOB)
+    )
+
+    assert result["status"] == "failed"
+    if named:
+        assert "go on from Git" in result["error"]
+    else:
+        assert result["error"] == _volume_refusal("unnamed").detail
+        assert "code" not in result
+    assert read.await_args.args[0].id == WAKE_JOB
+    assert read.await_args.kwargs == {
+        "expected_runtime_incarnation": workspace.get("_runtime_incarnation")
+    }
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("ws", "lease_live", "context"),
     [

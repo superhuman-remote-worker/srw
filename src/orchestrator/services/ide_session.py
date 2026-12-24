@@ -54,6 +54,7 @@ from orchestrator.services.job_workspace_restore_record import (
     RESTORE_VOLUME_MISSING,
     RESTORE_VOLUME_REPLACED,
     VOLUME_REPLACED_MESSAGE,
+    VOLUME_UNNAMED_MESSAGE,
     WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY,
     read_restore_record,
     record_restore_attempt,
@@ -94,6 +95,7 @@ from orchestrator.services.workspace_access_leases import (
     acquire_access_lease,
     read_access_state_on_conn,
 )
+from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 from shared.git_restore_deprecation import log_git_restore
 from shared.runtime.core.managed_repository import (
     managed_repository_agent_launch_command,
@@ -626,8 +628,8 @@ class IdeSessionService:
         if self._wake_dependencies is not None and contained_ide_status() is None:
             wake_state = ide_workspace_wake_state(job)
             if wake_state == "held":
-                return _ide_workspace_held(
-                    _job_context(job)[RESTORE_KEY].get("last_error")
+                return await self._workspace_held(
+                    job, _job_context(job)[RESTORE_KEY].get("last_error")
                 )
             if wake_state == "asleep" and not await self._job_access_lease_live(job_id):
                 return {
@@ -1023,6 +1025,27 @@ class IdeSessionService:
             }
         return None
 
+    async def _workspace_held(
+        self, job: Mapping[str, Any], last_error: str | None
+    ) -> dict[str, Any]:
+        """The IDE's answer for a held wake. "Gone" is only said of a claim
+        the job's sleep names: without one, Resume does not go on from Git
+        either, and its words are the ones to show
+        (``JobControlOperations._volume_the_job_lost``)."""
+        if last_error == RESTORE_VOLUME_MISSING and self._container_provisioner:
+            workspace = _job_context(job).get("workspace_container") or {}
+            sleep = await self._container_provisioner.get_settled_workspace_suspension(
+                WorkspaceOwner.job(str(job.get("id"))),
+                expected_runtime_incarnation=workspace.get("_runtime_incarnation"),
+            )
+            if sleep and sleep.get("pvc_uid") is None:
+                return {
+                    "status": "failed",
+                    "code_server_url": None,
+                    "error": VOLUME_UNNAMED_MESSAGE,
+                }
+        return _ide_workspace_held(last_error)
+
     async def _wake_workspace_to_open_ide(self, job_id: str) -> dict[str, Any] | None:
         """Open the IDE of a job whose own workspace needs the wake.
 
@@ -1054,7 +1077,9 @@ class IdeSessionService:
             # like every other status answer.
             return await self.get_session_status(job_id)
         if woken.state is WakeState.HELD:
-            return _ide_workspace_held(woken.reason)
+            return await self._workspace_held(
+                await self._get_job(job_id) or {}, woken.reason
+            )
         logger.info(
             "Opening the IDE of job %s did not wake its workspace (%s); "
             "the IDE goes on from its own status",

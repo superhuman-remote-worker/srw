@@ -42,6 +42,7 @@ from orchestrator.services.job_workspace_restore_record import (
     RESTORE_VOLUME_HOLDS,
     RESTORE_VOLUME_REPLACED,
     VOLUME_REPLACED_MESSAGE,
+    VOLUME_UNNAMED_MESSAGE,
     arm_git_rebuild_notice,
     bound_namespace,
     hold_restore_for_volume,
@@ -122,14 +123,7 @@ def _volume_refusal(state: str) -> HTTPException:
     if state == "replaced":
         return HTTPException(status_code=409, detail=VOLUME_REPLACED_MESSAGE)
     if state == "unnamed":
-        return HTTPException(
-            status_code=409,
-            detail=(
-                "The records of this job do not say which storage its files are "
-                "on, so it can't go on by itself. Ask an administrator before "
-                "you delete it."
-            ),
-        )
+        return HTTPException(status_code=409, detail=VOLUME_UNNAMED_MESSAGE)
     return HTTPException(
         status_code=503,
         detail=(
