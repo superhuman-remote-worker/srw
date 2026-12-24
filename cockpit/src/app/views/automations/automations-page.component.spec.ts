@@ -545,8 +545,11 @@ describe('live automations', () => {
       for (const [field, value] of [['name', 'Nightly'], ['prompt', 'Tidy up'], ['voice', 'v-warm'], ['voicePrompt', 'x']] as const) {
         component.updateEditor(field, value);
       }
+      // A schedule that chooses its connectors has a shape too.
+      component.setConnectorIds(['kb-1']);
       component.saveEditor();
-      expect(automationsServiceMock.create.mock.calls[1][0]).not.toHaveProperty('job_shape');
+      expect(automationsServiceMock.create.mock.calls[1][0].job_shape)
+        .toEqual({execution: {connectors: {empfang: {ref: {uid: 'kb-1'}}}}});
     });
 
     it('is shown, changed and taken away again', () => {
@@ -637,7 +640,9 @@ describe('live automations', () => {
         const slow = new Subject<unknown>();
         automationsServiceMock.get.mockReturnValue(slow);
         component.openEditor(stored());
-        component.openNewEditor();
+        // The same expert and the same line, and the server says nothing about this one.
+        automationsServiceMock.get.mockReturnValue(of({...stored(), id: 'a-2', voice_if_none: null}));
+        component.openEditor({...stored(), id: 'a-2'});
         slow.next({...stored(), voice_if_none: {from: 'line', name: 'marin', model: 'gpt-live-1.1', problem: null}});
         expect(component.voiceIfNone()).toBeNull();
       });
