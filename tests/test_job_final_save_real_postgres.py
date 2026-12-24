@@ -10,8 +10,11 @@ real one.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import tempfile
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -25,9 +28,11 @@ from orchestrator.schemas.job_create import JobCreate
 from orchestrator.services import container_provisioner as provisioner_module
 from orchestrator.services import job_final_save, thread_retirement
 from orchestrator.services.container_idle_release import ReleaseOutcome
+from orchestrator.services.job_final_save import JobFinalSaveService
 from orchestrator.services.job_workspace_quiesce import QuiesceResult
 from orchestrator.services.job_workspace_restore_record import git_rebuild_expected
 from orchestrator.services.lifecycle import WorkspaceInstanceManager
+from orchestrator.services.snapshot_service import SnapshotService
 from tests.test_container_idle_release_real_postgres import (
     _schema_applied,  # noqa: F401
     db as _db_fixture,
@@ -66,12 +71,23 @@ from tests.test_job_workspace_wake_real_postgres import (
     volumes_on,
 )
 from tests.test_job_workspace_wake_real_postgres import no_dispatcher_error  # noqa: F401
+from tests.test_snapshot_service import FakeS3
 
 db = _db_fixture
 
 
 LANES = pytest.mark.parametrize("lane", ["pinned", "stateless"])
 COMMANDS = pytest.mark.parametrize("commands_on", [False, True], ids=["plain", "cmds"])
+
+
+@pytest.fixture(autouse=True)
+def every_quiesce_is_recorded(monkeypatch, quiesce):
+    """The worker's own import of it, too."""
+    monkeypatch.setattr(
+        job_final_save,
+        "quiesce_job_workspace",
+        provisioner_module.quiesce_job_workspace,
+    )
 
 
 def record_events(w, monkeypatch):
@@ -127,7 +143,8 @@ def record_steps(w, monkeypatch):
         monkeypatch.setattr(module, name, call)
 
     step(job_final_save, "record_final_save", "saved")
-    step(provisioner_module, "quiesce_job_workspace", "quiesce")
+    for module in (provisioner_module, job_final_save):
+        step(module, "quiesce_job_workspace", "quiesce")
 
 
 def save_pods_on(w):
@@ -941,3 +958,464 @@ async def test_the_live_container_of_a_job_in_a_vm_is_saved_beside_its_archive(
     assert context["snapshot"] == archive and "final_save" not in context
     named = context["container_snapshot"]
     assert (named["generation"], named["checksum_sha256"]) == ("container-1", "c" * 64)
+
+
+# =============================================================================
+# The missing saves (JobFinalSaveService)
+# =============================================================================
+
+
+def service_of(db, w):
+    return JobFinalSaveService(
+        db=db, provisioner=w.provisioner, snapshot_service=w.snapshots
+    )
+
+
+async def record_of(db, w):
+    return job_final_save.final_save_from_context(await context_of(db, w))
+
+
+class VolumeSnapshots(SnapshotService):
+    """The real store service over a bucket in memory. Only the read of the
+    files over SSH is not real: they are ``files``."""
+
+    def __init__(self, db):
+        super().__init__()
+        self._available, self._bucket, self._s3 = True, "bucket", FakeS3()
+        self._db = db
+        self.files, self.checksums = b"never pushed: notes.txt", []
+
+    @property
+    def stored(self):
+        return self._s3.store
+
+    async def store_accepts_writes(self):
+        return True
+
+    async def capture_vm_snapshot(
+        self,
+        job_id,
+        *,
+        source_type,
+        capture_authority=None,
+        history_only=False,
+        on_history_stored=None,
+        **_,
+    ):
+        with tempfile.NamedTemporaryFile() as archive:
+            archive.write(self.files)
+            archive.flush()
+            return await self.upload_snapshot(
+                job_id,
+                archive.name,
+                {
+                    "source_type": source_type,
+                    "size_compressed_bytes": len(self.files),
+                    "created_at": "2026-12-24T10:00:00+00:00",
+                },
+                publication_authority=capture_authority,
+                history_only=history_only,
+                on_history_stored=on_history_stored,
+            )
+
+
+@pytest.mark.asyncio
+@LANES
+async def test_a_due_volume_is_saved_from_a_pod_and_then_deleted(db, monkeypatch, lane):
+    w = await ended_asleep(db, monkeypatch, lane=lane)
+    w.snapshots = VolumeSnapshots(db)
+    record_events(w, monkeypatch)
+    before = await db.get_job(str(w.job_id))
+
+    assert await service_of(db, w).run_once() == 1
+
+    assert w.events == [
+        "save pod",
+        "quiesce",
+        "strict",
+        "verify deep",
+        "saved",
+        "save pod delete",
+        "volume delete",
+    ]
+    prefix = f"jobs/{w.job_id}"
+    assert w.snapshots.stored[f"{prefix}/env.tar.zst"] == w.snapshots.files
+    assert w.cluster.resources == {} and w.save_pods == {}
+    after = await db.get_job(str(w.job_id))
+    context = json.loads(after["context"])
+    assert "final_save" not in context and after["status"] == before["status"]
+    assert context["snapshot"]["status"] == "available"
+    assert await service_of(db, w).run_once() == 0
+
+
+SAVE_FAILURES = {
+    "pod_never_ready": "its Pod did not become ready",
+    "quiesce_refused": "its Pod could not be prepared: timeout",
+    "capture_false": "its files could not be copied to the snapshot store",
+    "verify_false": "the archive could not be read back: sha256 mismatch",
+    "store_down": "the snapshot store does not answer",
+    "store_full": "the snapshot store takes no files",
+}
+
+
+def the_save_fails(w, monkeypatch, how):
+    if how == "pod_never_ready":
+        w.provisioner._wait_for_ready = AsyncMock(return_value=None)
+    elif how == "quiesce_refused":
+        monkeypatch.setattr(
+            job_final_save,
+            "quiesce_job_workspace",
+            AsyncMock(return_value=QuiesceResult(False, "timeout", 1)),
+        )
+    elif how == "capture_false":
+        w.snapshots.capture_vm_snapshot = AsyncMock(return_value=False)
+    elif how == "verify_false":
+        w.snapshots.verify_answer = (False, "sha256 mismatch")
+    elif how == "store_down":
+        w.snapshots.is_available, w.snapshots.needs_reprobe = False, True
+    else:
+        w.snapshots.write_answer = False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", list(SAVE_FAILURES))
+async def test_a_failed_save_keeps_the_volume_and_backs_off(
+    db, monkeypatch, caplog, how
+):
+    w = await ended_asleep(db, monkeypatch)
+    the_save_fails(w, monkeypatch, how)
+    service, pauses = service_of(db, w), []
+
+    with caplog.at_level(logging.INFO, logger=job_final_save.__name__):
+        for attempt in range(1, 4):
+            assert await service.run_once() == 0
+            save = await record_of(db, w)
+            assert (save.state, save.attempts) == ("due", attempt)
+            assert save.last_error == SAVE_FAILURES[how]
+            next_at = datetime.fromisoformat(save.next_attempt_at)
+            pauses.append((next_at - datetime.now(timezone.utc)).total_seconds())
+            # It is not tried again before that.
+            assert await service.run_once() == 0
+            assert (await record_of(db, w)).attempts == attempt
+            await the_pause_is_over(db, w)
+
+    assert pauses == [pytest.approx(s, abs=5) for s in (60, 120, 240)]
+    told = [r for r in caplog.records if "could not be saved" in r.getMessage()]
+    assert [r.levelno for r in told] == [logging.WARNING, logging.INFO, logging.INFO]
+    assert told[0].getMessage() == (
+        f"Job {w.job_id} ended, but its files could not be saved "
+        f"({SAVE_FAILURES[how]}). Its volume {w.claim} is kept and the save is "
+        "tried again."
+    )
+    assert w.save_pods == {} and "volume delete" not in w.events
+    assert set(w.cluster.resources) == {"pvc"}
+    assert (await db.get_job(str(w.job_id)))["status"] == "cancelled"
+    # A store that would not take the files is not given a Pod's work.
+    assert ("save pod" in w.events) is not how.startswith("store")
+
+
+async def the_pause_is_over(db, w):
+    await db.execute(
+        "UPDATE jobs SET context=jsonb_set(context,'{final_save,next_attempt_at}',"
+        "to_jsonb((now()-interval '1 second')::text)) WHERE id=$1",
+        w.job_id,
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_longest_pause_is_six_hours(db, monkeypatch):
+    w = await ended_asleep(db, monkeypatch)
+    for _ in range(12):
+        save = await job_final_save.record_final_save_failure(
+            db,
+            job_id=str(w.job_id),
+            pvc_uid=w.claim,
+            runtime_incarnation=w.runtime,
+            error="the snapshot store does not answer",
+        )
+
+    pause = datetime.fromisoformat(save.next_attempt_at) - datetime.now(timezone.utc)
+    assert pause.total_seconds() == pytest.approx(6 * 3600, abs=10)
+
+
+@pytest.mark.asyncio
+async def test_the_save_works_once_the_store_is_back(db, monkeypatch):
+    w = await ended_asleep(db, monkeypatch)
+    w.snapshots.manifest_error = ConnectionError("no route")
+    assert await service_of(db, w).run_once() == 0
+    w.snapshots.manifest_error = None
+    await the_pause_is_over(db, w)
+
+    assert await service_of(db, w).run_once() == 1
+
+    assert w.cluster.resources == {} and await record_of(db, w) is None
+
+
+@pytest.mark.asyncio
+async def test_resume_during_the_save_keeps_the_volume(
+    db, monkeypatch, tmp_path, no_dispatcher_error
+):
+    w = await ended_asleep(db, monkeypatch)
+    runtimes = []
+
+    async def resumes(_job_id):
+        w.snapshots.hook = None
+        runtimes.append(await runs_on_a_new_pod(db, monkeypatch, tmp_path, w))
+
+    w.snapshots.hook = resumes
+
+    assert await service_of(db, w).save(str(w.job_id)) == "not_needed"
+
+    assert (await record_of(db, w)).state == "due"
+    assert w.save_pods == {} and "volume delete" not in w.events
+    # The Pod that saves went before the job's new one came.
+    assert w.events.index("save pod delete") < w.events.index("pod")
+    assert w.cluster.resources["pvc"].metadata.uid == w.claim
+    assert w.cluster.resources["pod"].metadata.uid == runtimes[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("when", ["before_the_delete", "inside_the_delete"])
+async def test_resume_between_the_check_and_the_delete_keeps_the_volume(
+    db, monkeypatch, tmp_path, no_dispatcher_error, when
+):
+    w = await ended_asleep(db, monkeypatch)
+    # The removal of the Pod is the step before both checks, and between them.
+    remove, saved = w.provisioner._remove_job_save_pod_guarded, []
+
+    async def resumed_first(owner):
+        if (await record_of(db, w)).state == "saved":
+            saved.append(when)
+            if len(saved) == (1 if when == "before_the_delete" else 2):
+                await _resume(db, tmp_path, w)
+        return await remove(owner)
+
+    monkeypatch.setattr(w.provisioner, "_remove_job_save_pod_guarded", resumed_first)
+
+    assert await service_of(db, w).save(str(w.job_id)) == "saved"
+
+    assert "volume delete" not in w.events and w.save_pods == {}
+    service = suspension_for(db, w, FakeExtract(db))
+    await dispatch_once(db, w, service, monkeypatch)
+    assert w.cluster.resources["pvc"].metadata.uid == w.claim
+    assert "pod" in w.cluster.resources and w.new_claims == []
+
+
+async def _resume(db, tmp_path, w):
+    assert (await resume_for_a_new_workspace(db, tmp_path, w))["status"] == "queued"
+
+
+@pytest.mark.asyncio
+async def test_a_delete_during_the_save_wins(db, monkeypatch):
+    w = await ended_asleep(db, monkeypatch)
+    controls = await controls_of(db, w)
+
+    async def deletes(_job_id):
+        w.snapshots.hook = None
+        assert (await delete(db, w, controls))["status"] == "deleted"
+
+    w.snapshots.hook = deletes
+
+    assert await service_of(db, w).save(str(w.job_id)) == "not_needed"
+
+    assert await db.get_job(str(w.job_id)) is None
+    assert w.cluster.resources == {} and w.save_pods == {}
+
+
+@pytest.mark.asyncio
+async def test_a_restart_during_the_save_starts_it_again(db, monkeypatch):
+    w = await ended_asleep(db, monkeypatch)
+
+    async def stops(_job_id):
+        raise Killed
+
+    w.snapshots.hook = stops
+    with pytest.raises(Killed):
+        await service_of(db, w).save(str(w.job_id))
+    [first] = w.save_pods.values()
+    w.snapshots.hook = None
+    service = service_of(db, w)
+    await service.remove_left_over_pods()
+    # Its job has a due save: the save itself removes it.
+    assert list(w.save_pods.values()) == [first]
+
+    assert await service.run_once() == 1
+
+    assert w.events.count("save pod") == w.events.count("save pod delete") == 2
+    assert w.cluster.resources == {} and w.save_pods == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "killed", ["before_the_claim_delete", "after_the_claim_delete"]
+)
+async def test_a_crash_after_the_check_is_finished(db, monkeypatch, killed):
+    w = await ended_asleep(db, monkeypatch)
+    before = killed == "before_the_claim_delete"
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            w.provisioner if before else provisioner_module,
+            "reclaim_kept_job_volume" if before else "drop_final_save",
+            AsyncMock(side_effect=Killed),
+        )
+        with pytest.raises(Killed):
+            await service_of(db, w).save(str(w.job_id))
+    assert (await record_of(db, w)).state == "saved"
+    assert set(w.cluster.resources) == ({"pvc"} if before else set())
+
+    assert await service_of(db, w).run_once() == 1
+
+    assert w.events.count("strict") == 1 and w.events.count("volume delete") == 1
+    assert w.cluster.resources == {} and await record_of(db, w) is None
+
+
+@pytest.mark.asyncio
+async def test_a_saved_record_of_a_running_job_end_is_left_to_it(db, monkeypatch):
+    """The end has saved, and has not deleted the Pod yet."""
+    w = await job_on_a_volume(db, monkeypatch)
+    clean_up = w.provisioner.reconcile_workspace_cleanup_intent
+    seen = []
+
+    async def the_round_comes_first(*args, **kwargs):
+        await service_of(db, w).run_once()
+        seen.append((dict(w.cluster.resources), (await record_of(db, w)).state))
+        return await clean_up(*args, **kwargs)
+
+    monkeypatch.setattr(
+        w.provisioner, "reconcile_workspace_cleanup_intent", the_round_comes_first
+    )
+
+    # The end holds the workspace's lock, and the round waits for it.
+    monkeypatch.setattr(w.provisioner, "_workspace_mutation_guard", lock_is_ours)
+    await cancel(db, w, await controls_of(db, w))
+
+    [(resources, state)] = seen
+    assert {"pod", "pvc"} <= set(resources) and state == "saved"
+    assert w.cluster.resources == {} and w.events.count("strict") == 1
+
+
+@asynccontextmanager
+async def lock_is_ours(*_args, **_kwargs):
+    yield True
+
+
+@pytest.mark.asyncio
+async def test_at_most_three_saves_run_at_once(db, monkeypatch):
+    jobs = []
+    for _ in range(7):
+        w = await waiting_pod_job(db, volume=True)
+        await db.execute("UPDATE jobs SET status='completed' WHERE id=$1", w.job_id)
+        assert (
+            await job_final_save.volume_delete_allowed(
+                db,
+                job_id=str(w.job_id),
+                pvc_uid=w.claim,
+                runtime_incarnation=w.runtime,
+                store_configured=True,
+            )
+            == "keep"
+        )
+        jobs.append(str(w.job_id))
+    service = service_of(db, w)
+    running, most, saved = set(), [], []
+
+    async def save(job_id):
+        running.add(job_id)
+        most.append(len(running))
+        await asyncio.sleep(0.05)
+        running.discard(job_id)
+        saved.append(job_id)
+        await job_final_save.drop_final_save(db, job_id=job_id)
+        return "saved"
+
+    monkeypatch.setattr(service, "save", save)
+
+    rounds = [await service.run_once() for _ in range(4)]
+
+    # The one that waits longest first.
+    assert (rounds, max(most), saved) == ([3, 3, 1, 0], 3, jobs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("job", ["resumed", "gone", "due"])
+async def test_a_left_over_save_pod_is_removed(db, monkeypatch, tmp_path, job):
+    w = await ended_asleep(db, monkeypatch)
+    assert await w.provisioner.start_job_save_pod(w.owner, pvc_uid=w.claim)
+    if job == "resumed":
+        await _resume(db, tmp_path, w)
+    elif job == "gone":
+        await db.execute("DELETE FROM jobs WHERE id=$1", w.job_id)
+    stop = asyncio.Event()
+    service = service_of(db, w)
+    monkeypatch.setattr(service, "run_once", AsyncMock(side_effect=stop.set))
+
+    await service.run(stop)
+
+    assert len(w.save_pods) == (1 if job == "due" else 0)
+    assert "pvc" in w.cluster.resources
+
+
+@pytest.mark.asyncio
+async def test_a_volume_that_is_gone_is_said_once(db, monkeypatch, caplog):
+    w = await ended_asleep(db, monkeypatch)
+    lose_the_claim(w, "gone")
+
+    with caplog.at_level(logging.WARNING, logger=job_final_save.__name__):
+        for _ in range(2):
+            assert await service_of(db, w).save(str(w.job_id)) == "not_needed"
+
+    told = [r.getMessage() for r in caplog.records if r.name == job_final_save.__name__]
+    assert told == [
+        f"Job {w.job_id} ended, and its volume {w.claim} is gone before its files "
+        "were saved"
+    ]
+    assert await record_of(db, w) is None and "save pod" not in w.events
+
+
+@pytest.mark.asyncio
+async def test_the_save_of_an_old_container_is_beside_the_archive_of_the_vm(
+    db, monkeypatch
+):
+    w = await job_on_a_volume(db, monkeypatch)
+    record = await goes_on_in_a_vm(db, w)
+    await db.execute("UPDATE jobs SET status='completed' WHERE id=$1", w.job_id)
+    await past_the_snapshot_hold(db, w)
+    await sweep(w)
+    await assert_kept(db, w)
+    w.snapshots = VolumeSnapshots(db)
+    of_the_vm = {
+        f"jobs/{w.job_id}/env.tar.zst": b"of the vm",
+        f"jobs/{w.job_id}/manifest.json": b'{"of": "the vm"}',
+    }
+    w.snapshots.stored.update(of_the_vm)
+
+    assert await service_of(db, w).run_once() == 1
+
+    stored = dict(w.snapshots.stored)
+    assert {key: stored.pop(key) for key in of_the_vm} == of_the_vm
+    context = await context_of(db, w)
+    assert context["snapshot"] == record and "final_save" not in context
+    generation = context["container_snapshot"]["generation"]
+    assert generation.startswith("container-")
+    history = f"jobs/{w.job_id}/history/{generation}"
+    assert stored[f"{history}/env.tar.zst"] == w.snapshots.files
+    assert set(stored) == {f"{history}/env.tar.zst", f"{history}/manifest.json"}
+    assert w.cluster.resources == {}
+
+
+@pytest.mark.asyncio
+async def test_a_broken_archive_of_an_old_container_frees_nothing(db, monkeypatch):
+    w = await ended_asleep(db, monkeypatch)
+    await goes_on_in_a_vm(db, w)
+    w.snapshots = VolumeSnapshots(db)
+    w.snapshots._streaming_sha256_from_s3 = lambda _key: "0" * 64
+
+    assert await service_of(db, w).save(str(w.job_id)) == "failed"
+
+    save = await record_of(db, w)
+    assert (save.state, save.last_error) == (
+        "due",
+        "the archive could not be read back",
+    )
+    assert set(w.cluster.resources) == {"pvc"}
+    assert "container_snapshot" not in await context_of(db, w)

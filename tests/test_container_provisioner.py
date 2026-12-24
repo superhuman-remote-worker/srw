@@ -7,6 +7,7 @@ import re
 import subprocess
 import threading
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from http.client import RemoteDisconnected
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -1950,6 +1951,100 @@ class TestPodManifest:
         assert manifest["metadata"]["finalizers"] == [
             "lifecycle.srw.dev/stateless-process-zero"
         ]
+
+    @pytest.mark.asyncio
+    async def test_the_save_pods_manifest(self, monkeypatch):
+        """The Pod that saves the volume of an ended job has the job's claim,
+        network and image, and nothing else of its workspace."""
+        from orchestrator.services import container_provisioner as module
+
+        monkeypatch.setattr(module, "ide_credential", lambda **_: "an-ide-key")
+        provisioner = module.ContainerProvisioner()
+        assert provisioner._fuse_privileged is True
+        owner = WorkspaceOwner.job("11111111-2222-4333-8444-555555555555")
+        profile = await provisioner._sandbox_profile(
+            owner, **module._SAVE_POD_RESOURCES, image=None
+        )
+        profile = replace(profile, image="registry.example/of-the-job:1")
+
+        manifest = provisioner._build_job_save_pod_manifest(
+            owner, profile, network_tier="home-allowed"
+        )
+
+        assert manifest["metadata"] == {
+            "name": "workspace-save-11111111-222",
+            "namespace": provisioner._namespace,
+            "labels": {
+                "app": "srw-workspace",
+                "srw.io/component": "agent-workspace",
+                "srw.io/network-tier": "home-allowed",
+                "srw/save-for-job": owner.id,
+            },
+            "annotations": {},
+            "finalizers": [],
+        }
+        spec = manifest["spec"]
+        assert spec["terminationGracePeriodSeconds"] == 10
+        assert spec["automountServiceAccountToken"] is False
+        assert "initContainers" not in spec
+        [container] = spec["containers"]
+        assert container["image"] == "registry.example/of-the-job:1"
+        security = container["securityContext"]
+        assert "privileged" not in security
+        assert "SYS_ADMIN" not in security["capabilities"]["add"]
+        assert spec["securityContext"]["seccompProfile"]["type"] == "RuntimeDefault"
+        assert "an-ide-key" not in json.dumps(manifest)
+        assert container["resources"] == {
+            "requests": {"cpu": "250m", "memory": "512Mi"},
+            "limits": {"cpu": "2", "memory": "2Gi"},
+        }
+        volumes = {volume["name"]: volume for volume in spec["volumes"]}
+        assert volumes["workspace-data"]["persistentVolumeClaim"] == {
+            "claimName": "pvc-workspace-11111111-222"
+        }
+        # The public SSH keys are the one Secret, and no cloud folder's.
+        assert [name for name, volume in volumes.items() if "secret" in volume] == [
+            "ssh-pubkey"
+        ]
+        assert "dev-fuse" not in volumes
+
+    @pytest.mark.asyncio
+    async def test_the_lifecycle_manager_ignores_a_save_pod(self):
+        from orchestrator.services import container_provisioner as module
+        from orchestrator.services.lifecycle import WorkspaceInstanceManager
+
+        provisioner = module.ContainerProvisioner()
+        provisioner._k8s_available, provisioner._core_api = True, MagicMock()
+        owner = WorkspaceOwner.job("11111111-2222-4333-8444-555555555555")
+        body = provisioner._build_job_save_pod_manifest(
+            owner,
+            await provisioner._sandbox_profile(
+                owner, **module._SAVE_POD_RESOURCES, image=None
+            ),
+            network_tier="internet-only",
+        )
+        provisioner._core_api.list_namespaced_pod.return_value = SimpleNamespace(
+            items=[_pod_from_manifest(body)]
+        )
+        manager = WorkspaceInstanceManager(
+            container_provisioner=provisioner,
+            suspension_service=MagicMock(),
+            snapshot_service=MagicMock(),
+            db=MagicMock(),
+        )
+
+        assert await manager.list_instances() == []
+
+        # An ordinary Pod of the same job is still listed.
+        body["metadata"]["labels"] = provisioner._build_workspace_labels(
+            owner, "internet-only"
+        )
+        body["metadata"]["name"] = owner.pod_name
+        provisioner._core_api.list_namespaced_pod.return_value = SimpleNamespace(
+            items=[_pod_from_manifest(body)]
+        )
+        manager._fetch_job = AsyncMock(return_value=None)
+        assert [i.bound_to for i in await manager.list_instances()] == [owner.id]
 
     def test_stateless_manifest_uses_universal_process_zero_finalizer(self):
         from orchestrator.services.container_provisioner import (

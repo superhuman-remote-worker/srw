@@ -71,6 +71,7 @@ src/orchestrator/services/job_controls.py  JobControlOperations._capture_workspa
 src/orchestrator/services/job_controls.py  JobControlOperations._capture_workspace_snapshot_for_freeze  remote-effect  self.dependencies.snapshots.capture_vm_snapshot  cc065a54844d  #1  contained-k8s
 src/orchestrator/services/job_controls.py  JobControlOperations._resume_job_internal  remote-effect  self.dependencies.ide_sessions.restore_snapshot_for_resume  949910f05071  #1  fresh-k8s-attestation
 src/orchestrator/services/job_diagnostics.py  get_job_shell_state  http  client.post  bf6f92151082  #1  exact-runtime-recipient
+src/orchestrator/services/job_final_save.py  JobFinalSaveService._capture  remote-effect  self._snapshots.capture_vm_snapshot  7698ef83d19e  #1  fresh-k8s-attestation
 src/orchestrator/services/job_mutation_controls.py  JobControlOperations._signal  http  client.post  abb511b74512  #1  exact-runtime-recipient
 src/orchestrator/services/job_mutation_target.py  prepare_pinned_job_mutation_target  http  client.get  8c74982a3556  #1  read-only-probe
 src/orchestrator/services/job_vm_final_save.py  save_job_vm  remote-effect  snapshots.capture_vm_snapshot  4401a31ec57b  #1  vm-authority

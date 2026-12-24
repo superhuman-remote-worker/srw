@@ -45,6 +45,7 @@ from orchestrator.services.job_workspace_runtime import job_needs_vm
 from orchestrator.services.job_workspace_wake import WakeState, wake_job_workspace
 from orchestrator.services.lifecycle.types import Instance
 from orchestrator.services.container_provisioner import (
+    JOB_SAVE_POD_LABEL,
     WorkspaceCleanupOutcome,
     WorkspaceTeardownIdentity,
 )
@@ -2202,7 +2203,12 @@ class WorkspaceInstanceManager:
         except Exception:
             logger.exception("Failed to list workspace pods for lifecycle")
             return []
-        return list(result.items)
+        # The Pod that saves the volume of an ended job is nobody's workspace.
+        return [
+            pod
+            for pod in result.items
+            if JOB_SAVE_POD_LABEL not in (pod.metadata.labels or {})
+        ]
 
     async def _fetch_job(self, job_id: str) -> dict[str, Any] | None | Any:
         """Bound-row lookup: the row, None when confirmed absent, or

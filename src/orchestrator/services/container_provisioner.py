@@ -420,6 +420,13 @@ _TERMINAL_PVC_ABSENCE_POLL_SECONDS: float = 0.5
 # The Pod that saves the volume of an ended job. It has this label, whose value
 # is the job's id, and not the ``srw/job-id`` of the job's own workspace.
 JOB_SAVE_POD_LABEL = "srw/save-for-job"
+# It reads files and packs them; it runs nothing of the job.
+_SAVE_POD_RESOURCES = {
+    "cpu": "250m",
+    "memory": "512Mi",
+    "cpu_limit": "2",
+    "memory_limit": "2Gi",
+}
 _SAVE_POD_GRACE_SECONDS = 10
 _SAVE_POD_ABSENCE_WAIT_SECONDS: float = 60.0
 _SAVE_POD_POLL_SECONDS: float = 0.5
@@ -4013,6 +4020,11 @@ class ContainerProvisioner:
             if isinstance(previous_context, str):
                 previous_context = json.loads(previous_context)
             previous_workspace = previous_context.get("workspace_container") or {}
+            if final_save_from_context(
+                previous_context
+            ) is not None and not await self._remove_job_save_pod_guarded(owner):
+                # The Pod that saves the volume is on it: a resumed job goes first.
+                return False
             if previous_workspace.get("error") is not None:
                 # It says why an earlier try failed, not why this one does.
                 await self._set_context(owner, {}, remove_keys=("error",))
@@ -10542,6 +10554,126 @@ class ContainerProvisioner:
             if state in ("gone", "replaced"):
                 return True
         return False
+
+    async def start_job_save_pod(
+        self, owner: WorkspaceOwner, *, pvc_uid: str
+    ) -> WorkspaceTeardownIdentity | None:
+        """Start a small Pod on the volume claim that the end of a job kept,
+        so that its files can be saved. Its attested identity once it takes
+        the SSH key, or None when there is nothing to save from: the job goes
+        on, its workspace is not finished yet, or the claim is not this one.
+        Raises when the Pod does not start. Whoever starts it removes it.
+
+        It has the job's own image and network, and none of the rest: no
+        process-zero finalizer (the job's processes ended with its last Pod),
+        no FUSE, cloud folder, IDE or start-up check, and not the label of the
+        job's workspace.
+        """
+
+        if owner.kind != "job" or self._db is None or not self._k8s_available:
+            return None
+        name, claim_name = _job_save_pod_name(owner), _pvc_name_for(owner)
+        async with self._workspace_mutation_guard(
+            owner, scope="workspace_container"
+        ) as owned:
+            if not owned or not await self._remove_job_save_pod_guarded(owner):
+                return None
+            state, claim_uid = await self.read_volume_claim(owner, pvc_uid=pvc_uid)
+            if state != "present" or claim_uid != pvc_uid:
+                return None
+            async with self._db.acquire() as conn, conn.transaction():
+                job = await lock_job(conn, owner.id)
+                save = job.final_save if job is not None and job.ended else None
+                if (
+                    save is None
+                    or (save.state, save.pvc_uid) != ("due", pvc_uid)
+                    or not await self._job_workspace_is_quiet(conn, owner)
+                ):
+                    return None
+            profile = await self._sandbox_profile(
+                owner, **_SAVE_POD_RESOURCES, image=None
+            )
+            created = await self._bounded_kubernetes_mutation(
+                self._core_api.create_namespaced_pod,
+                namespace=self._namespace,
+                body=self._build_job_save_pod_manifest(
+                    owner,
+                    profile,
+                    network_tier=await self._resolve_network_tier(
+                        owner.id, kind=owner.network_tier_kind
+                    ),
+                ),
+            )
+            pod_uid = str(created.metadata.uid)
+        pod_ip = await self._wait_for_ready(
+            name,
+            pull_image=(
+                profile.image if profile.image != self._workspace_image else None
+            ),
+            fail_on_exited_container=True,
+        )
+        if not pod_ip:
+            raise WorkspaceRuntimeAuthorityError("its Pod did not become ready")
+        backing, host_key, runtime = await self._trusted_pod_ssh_identity(
+            name, pvc_name=claim_name
+        )
+        if (backing, runtime) != (f"k8s-pvc:{self._namespace}:{pvc_uid}", pod_uid):
+            raise WorkspaceRuntimeAuthorityError("its Pod was replaced")
+        return WorkspaceTeardownIdentity(
+            pod_uid=pod_uid,
+            pvc_uid=pvc_uid,
+            service_uid=None,
+            pod_ip=pod_ip,
+            ssh_host_key_fingerprint=host_key,
+        )
+
+    def _build_job_save_pod_manifest(
+        self, owner: WorkspaceOwner, profile: SandboxPodProfile, *, network_tier: str
+    ) -> dict:
+        """The Pod of :meth:`start_job_save_pod`."""
+
+        manifest = self._build_pod_manifest(
+            pod_name=_job_save_pod_name(owner),
+            owner=owner,
+            image=profile.image,
+            **_SAVE_POD_RESOURCES,
+            network_tier=network_tier,
+            pvc_name=_pvc_name_for(owner),
+            profile=replace(profile, fuse_enabled=False, fuse_privileged=False),
+        )
+        labels = manifest["metadata"]["labels"]
+        # The network policies select by the first three.
+        manifest["metadata"]["labels"] = {
+            **{
+                key: labels[key]
+                for key in ("app", "srw.io/component", "srw.io/network-tier")
+            },
+            JOB_SAVE_POD_LABEL: owner.id,
+        }
+        manifest["metadata"]["annotations"] = {}
+        manifest["metadata"]["finalizers"] = []
+        manifest["spec"]["terminationGracePeriodSeconds"] = _SAVE_POD_GRACE_SECONDS
+        container = manifest["spec"]["containers"][0]
+        container["env"] = [
+            entry for entry in container["env"] if entry["name"] != IDE_CREDENTIAL_ENV
+        ]
+        return manifest
+
+    async def list_job_save_pods(self) -> list[str]:
+        """The ids of the jobs whose volume a Pod is there to save."""
+
+        if not self._k8s_available:
+            return []
+        listed = await self._bounded_kubernetes_call(
+            self._core_api.list_namespaced_pod,
+            namespace=self._namespace,
+            label_selector=JOB_SAVE_POD_LABEL,
+        )
+        return [
+            pod.metadata.labels[JOB_SAVE_POD_LABEL]
+            for pod in listed.items
+            if (pod.metadata.labels or {}).get(JOB_SAVE_POD_LABEL)
+        ]
 
     async def remove_job_save_pod(self, owner: WorkspaceOwner) -> bool:
         """Remove the Pod that saves the volume of an ended job. True: no such

@@ -27,14 +27,24 @@ these keys; every time is the database's clock.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 from uuid import UUID
 
-from orchestrator.services.job_vm_final_save import claim_digest
+from orchestrator.services.container_idle_settings import (
+    container_idle_release_max_per_tick,
+)
+from orchestrator.services.job_vm_final_save import claim_digest, store_is_configured
+from orchestrator.services.job_workspace_quiesce import quiesce_job_workspace
+from orchestrator.services.workspace_lifecycle import WorkspaceOwner
+from shared.workspace_disk import volume_from_backing
+
+logger = logging.getLogger(__name__)
 
 #: ``jobs.context``; not the key of the same name in ``context.vm``.
 FINAL_SAVE_KEY = "final_save"
@@ -44,6 +54,8 @@ ENDED_JOB_STATUSES = frozenset({"completed", "failed", "cancelled"})
 
 _FIRST_PAUSE_SECONDS = 60
 _LONGEST_PAUSE_SECONDS = 6 * 3600
+_SECONDS_BETWEEN_ROUNDS = 60
+_VOLUME_IS_GONE = "its volume is gone"
 
 
 @dataclass(frozen=True, slots=True)
@@ -426,3 +438,258 @@ async def claim_was_never_used(
             UUID(pvc_uid),
             creation,
         )
+
+
+class JobFinalSaveService:
+    """Saves the volumes that the ends of Jobs kept, a few at a time, each from
+    a small Pod on the volume, and then lets them go."""
+
+    def __init__(self, *, db: Any, provisioner: Any, snapshot_service: Any) -> None:
+        self._db = db
+        self._provisioner = provisioner
+        self._snapshots = snapshot_service
+
+    async def run(self, shutdown_event: asyncio.Event) -> None:
+        """:meth:`run_once` every minute until ``shutdown_event`` is set."""
+        while not shutdown_event.is_set():
+            try:
+                await self.remove_left_over_pods()
+                await self.run_once()
+            except Exception:
+                logger.exception("Saving the volumes of ended jobs failed")
+            try:
+                await asyncio.wait_for(shutdown_event.wait(), _SECONDS_BETWEEN_ROUNDS)
+            except asyncio.TimeoutError:
+                pass
+
+    async def run_once(self) -> int:
+        """Handle what is due now, at most
+        ``container_idle_release_max_per_tick()`` Jobs side by side and no more
+        than that many saves. How many volumes are saved now."""
+        at_once = container_idle_release_max_per_tick()
+        places = asyncio.Semaphore(at_once)
+
+        async def one(job_id: str) -> str:
+            async with places:
+                try:
+                    return await self.save(job_id)
+                except Exception:
+                    logger.exception("The volume of job %s could not be saved", job_id)
+                    return "failed"
+
+        job_ids = await due_final_save_job_ids(self._db, limit=at_once)
+        outcomes = await asyncio.gather(*(one(job_id) for job_id in job_ids))
+        return outcomes.count("saved")
+
+    async def remove_left_over_pods(self) -> None:
+        """A restart can leave the Pod of a save. The next save of its Job
+        removes it; this removes the ones that no save will come for."""
+        for job_id in await self._provisioner.list_job_save_pods():
+            job = await self._db.get_job(job_id)
+            save = final_save_from_context((job or {}).get("context"))
+            if (
+                job is None
+                or job["status"] not in ENDED_JOB_STATUSES
+                or save is None
+                or save.state != "due"
+            ):
+                await self._provisioner.remove_job_save_pod(WorkspaceOwner.job(job_id))
+
+    async def save(self, job_id: str) -> Literal["saved", "failed", "not_needed"]:
+        """Save the files on the volume that this ended Job kept, and delete it.
+
+        ``not_needed``: the Job goes on, or there is no such volume. A Job
+        that was resumed keeps its record: its next end asks for it again.
+        """
+        job = await self._db.get_job(job_id)
+        context = json_object((job or {}).get("context"))
+        save = final_save_from_context(context)
+        if job is None or job["status"] not in ENDED_JOB_STATUSES or save is None:
+            return "not_needed"
+        owner = WorkspaceOwner.job(job_id)
+        if save.state == "saved":
+            # Only the claim or the record is still to go. While a clean-up of
+            # the Job runs, it deletes the claim itself.
+            await self._provisioner.reclaim_kept_job_volume(owner)
+            return "saved"
+        try:
+            why = await self._save_from_a_pod(owner, save, context)
+        except Exception as error:
+            why = _short(error)
+        if why is None:
+            await self._provisioner.reclaim_kept_job_volume(owner)
+            return "saved"
+        if why == _VOLUME_IS_GONE:
+            if await drop_final_save(self._db, job_id=job_id, pvc_uid=save.pvc_uid):
+                logger.warning(
+                    "Job %s ended, and its volume %s is gone before its files were "
+                    "saved",
+                    job_id,
+                    save.pvc_uid,
+                )
+            return "not_needed"
+        return await self._failed(owner, save, why)
+
+    async def _save_from_a_pod(
+        self, owner: WorkspaceOwner, save: FinalSave, context: Mapping[str, Any]
+    ) -> str | None:
+        """None: saved, read back and on record. Otherwise why not."""
+        state, there = await self._provisioner.read_volume_claim(
+            owner, pvc_uid=save.pvc_uid
+        )
+        if state == "unknown":
+            return "its volume could not be read"
+        if state != "present" or there != save.pvc_uid:
+            return _VOLUME_IS_GONE
+        # No Pod is started for a store that would not take its files.
+        why = await self._store_refuses(owner.id)
+        if why is not None:
+            return why
+        try:
+            pod = await self._provisioner.start_job_save_pod(
+                owner, pvc_uid=save.pvc_uid
+            )
+            why = (
+                await self._capture(owner, save, context, pod)
+                if pod is not None
+                else "its workspace is still in use"
+            )
+        except Exception as error:
+            why = _short(error)
+        # Not when this process stops: the next save of the Job removes it.
+        await self._remove_pod(owner)
+        return why
+
+    async def _store_refuses(self, job_id: str) -> str | None:
+        snapshots = self._snapshots
+        if not store_is_configured(snapshots):
+            return "no snapshot store is configured"
+        if not snapshots.is_available:
+            return "the snapshot store does not answer"
+        try:
+            await snapshots.get_manifest(
+                job_id, entity_type="jobs", raise_unreachable=True, store_check=True
+            )
+        except Exception as error:
+            return f"the snapshot store does not answer: {type(error).__name__}"
+        if await snapshots.store_accepts_writes() is not True:
+            return "the snapshot store takes no files"
+        return None
+
+    async def _capture(
+        self,
+        owner: WorkspaceOwner,
+        save: FinalSave,
+        context: Mapping[str, Any],
+        pod: Any,
+    ) -> str | None:
+        address = {
+            "host_key_fingerprint": pod.ssh_host_key_fingerprint,
+            "host": pod.pod_ip,
+            "port": pod.ssh_port,
+        }
+        # As at every end of a Job: it takes the tokens out of the clones.
+        stopped = await quiesce_job_workspace(**address)
+        if not stopped.ok:
+            return f"its Pod could not be prepared: {stopped.reason}"
+        began_after = claim_digest(context)
+        beside = _another_place_has_the_archive(context, save.pvc_uid)
+        generations: list[str] = []
+
+        async def still_due() -> bool:
+            job = await self._db.get_job(owner.id)
+            now = json_object((job or {}).get("context"))
+            due = final_save_from_context(now)
+            return (
+                job is not None
+                and job["status"] in ENDED_JOB_STATUSES
+                and due is not None
+                and due.state == "due"
+                and due.is_of(save.pvc_uid, save.runtime_incarnation)
+                and claim_digest(now) == began_after
+            )
+
+        captured = await self._snapshots.capture_vm_snapshot(
+            job_id=owner.id,
+            ssh_host=pod.pod_ip,
+            ssh_port=pod.ssh_port,
+            source_type="pod",
+            entity_type="jobs",
+            expected_host_key_fingerprint=pod.ssh_host_key_fingerprint,
+            strict_terminal=True,
+            capture_authority=still_due,
+            **(
+                {"history_only": True, "on_history_stored": generations.append}
+                if beside
+                else {}
+            ),
+        )
+        if captured is not True:
+            return "its files could not be copied to the snapshot store"
+        return await prove_and_record_final_save(
+            self._db,
+            self._snapshots,
+            job_id=owner.id,
+            pvc_uid=save.pvc_uid,
+            runtime_incarnation=save.runtime_incarnation,
+            began_after=began_after,
+            beside=beside,
+            generation=generations[-1] if generations else None,
+        )
+
+    async def _remove_pod(self, owner: WorkspaceOwner) -> None:
+        try:
+            await self._provisioner.remove_job_save_pod(owner)
+        except Exception as error:
+            # The next save, the Job's next Pod, or the next round removes it.
+            logger.info(
+                "The Pod that saves job %s could not be removed: %s",
+                owner.id,
+                _short(error),
+            )
+
+    async def _failed(
+        self, owner: WorkspaceOwner, save: FinalSave, why: str
+    ) -> Literal["failed", "not_needed"]:
+        failed = await record_final_save_failure(
+            self._db,
+            job_id=owner.id,
+            pvc_uid=save.pvc_uid,
+            runtime_incarnation=save.runtime_incarnation,
+            error=why,
+        )
+        if failed is None:
+            # A person resumed or deleted the Job meanwhile.
+            return "not_needed"
+        logger.log(
+            logging.WARNING if failed.attempts == 1 else logging.INFO,
+            "Job %s ended, but its files could not be saved (%s). Its volume %s is "
+            "kept and the save is tried again.",
+            owner.id,
+            why,
+            save.pvc_uid,
+        )
+        return "failed"
+
+
+def _another_place_has_the_archive(context: Mapping[str, Any], pvc_uid: str) -> bool:
+    """Whether the Job's own archive is of something else than this claim: of
+    the VM the Job went on in, or of a later Pod without a volume."""
+    if context.get("vm"):
+        return True
+    backing = json_object(context.get("_workspace_binding")).get("backing_id")
+    if not isinstance(backing, str):
+        return False
+    volume = volume_from_backing(backing)
+    return volume is None or volume[1] != pvc_uid
+
+
+def _short(error: BaseException) -> str:
+    """The provisioner's own errors say what happened. An answer of the cluster
+    is long: its status is enough, and of any other error its kind."""
+    status = getattr(error, "status", None)
+    if status is not None:
+        return f"the cluster answered {status}"
+    if isinstance(error, RuntimeError):
+        return str(error)[:300]
+    return type(error).__name__

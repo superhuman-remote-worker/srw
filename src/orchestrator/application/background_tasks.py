@@ -85,6 +85,7 @@ from orchestrator.services.application_tasks import ApplicationTaskSet
 from orchestrator.services.cloud import folder_grants, instance_registry, reload
 from orchestrator.services.container_idle_release import ContainerIdleReleaseService
 from orchestrator.services.infrastructure_metering import bootstrap, ingestion
+from orchestrator.services.job_final_save import JobFinalSaveService
 from orchestrator.services.job_workspace_wake import WakeDependencies
 from orchestrator.services.lifecycle import (
     AgentInstanceManager,
@@ -156,6 +157,7 @@ BACKGROUND_TASK_SHUTDOWN_ORDER: tuple[str, ...] = (
     "cloud_folder_grant_sweep",
     "lifecycle_reconciler",
     "container_idle_release",
+    "job_final_save",
     "main_cloud_authority_retry",
     "main_cloud_listen",
     "automation_cron",
@@ -1235,6 +1237,15 @@ async def start_background_tasks(
     # running release is cancelled and its record stays for the next one; the
     # next term reuses this service and its queue.
     tasks.start_leader_gated("container_idle_release", container_idle_release.run)
+    # Saves the volumes that ended jobs left behind unsaved, and deletes them.
+    tasks.start_leader_gated(
+        "job_final_save",
+        JobFinalSaveService(
+            db=resources.postgres_db,
+            provisioner=container_provisioner_module.container_provisioner,
+            snapshot_service=snapshot_service_module.snapshot_service,
+        ).run,
+    )
 
     # Main-cloud LISTEN task — reacts to pg_notify when another replica
     # activated the installation Helm describes at its startup

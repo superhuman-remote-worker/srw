@@ -572,6 +572,7 @@ DEFAULT_CREATION = [
     # The idle release worker the lifecycle tick queues to; started whatever
     # the switch says (it reads the switch per release).
     ("ContainerIdleReleaseService.run", True, None),
+    ("JobFinalSaveService.run", True, None),
     ("run_listen_loop", False, None),
 ]
 
@@ -622,6 +623,7 @@ DEFAULT_SHUTDOWN = [
     "folder_grant_sweep_loop",
     "lifecycle_reconciler_loop",
     "ContainerIdleReleaseService.run",
+    "JobFinalSaveService.run",
     "run_listen_loop",
     "cron_dispatcher_loop",
     "project_loop_sweeper_loop",
@@ -1156,6 +1158,12 @@ async def test_the_worker_is_started_with_the_lifecycle_loop(monkeypatch):
     assert managers[0]._snapshot is service._snapshot_service
     assert managers[0]._suspension is service._suspension
     assert managers[0]._db is service._db
+
+    # The saves of the volumes that ended jobs left use the same ones.
+    saves = created["JobFinalSaveService.run"]["arguments"]["self"]
+    assert saves._db is service._db
+    assert saves._provisioner is service._provisioner
+    assert saves._snapshots is service._snapshot_service
 
     order = recorder.awaited
     assert order.index("lifecycle_reconciler_loop") < order.index(
