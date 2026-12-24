@@ -8,23 +8,31 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 import time
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from urllib.parse import quote
 
 import aiohttp
 from aiohttp import web
 
+from voice_gateway.audio_socket import SocketSource, call_headers
 from voice_gateway.config import Config
 from voice_gateway.engines import build_engines
 from voice_gateway.interfaces import CallSource, Engine
+from voice_gateway.places import Places
+from voice_gateway.scripted import ScriptedCallSource
 from voice_gateway.session import ProtocolError, Session
-from voice_gateway.sources import build_source
+from voice_gateway.sources import build_sources
 
 # One line per call event: session id, line, outcome. Never phone numbers,
 # instructions or anything the caller or the voice says.
 logger = logging.getLogger(__name__)
+
+#: The longest name a page's creator may give for who is calling.
+MAX_CALLER = 80
+SESSION_ID = re.compile(r"live_[0-9a-f]{32}")
 
 
 def sign_webhook(key: bytes, webhook_id: str, timestamp: int, body: bytes) -> str:
@@ -75,6 +83,7 @@ class Gateway:
         config: Config,
         *,
         source: CallSource | None = None,
+        sources: Sequence[CallSource] | None = None,
         engines: Mapping[str, Callable[[], Engine]] | None = None,
         ringing_timeout_s: float = 15.0,
         replay_window_s: float = 3.0,
@@ -87,10 +96,19 @@ class Gateway:
         if retention_s is None:
             retention_s = 600.0 if config.test_control else 60.0
         self.retention_s = retention_s
-        self.source = (
-            source
-            if source is not None
-            else build_source(config.source, config.base_dir)()
+        if source is not None:
+            sources = (source,)
+        elif sources is None:
+            sources = [
+                make() for make in build_sources(config.sources, config.base_dir)
+            ]
+        self.sources: tuple[CallSource, ...] = tuple(sources)
+        self.socket: SocketSource | None = next(
+            (s for s in self.sources if isinstance(s, SocketSource)), None
+        )
+        # Calls of the test-control API: the first way in that needs no page.
+        self.source: CallSource = next(
+            (s for s in self.sources if s is not self.socket), ScriptedCallSource()
         )
         self.engines = (
             engines
@@ -103,6 +121,7 @@ class Gateway:
         )
         self.usage_interval_s = usage_interval_s
         self.sessions: dict[str, Session] = {}
+        self.places = Places(self.engines, self.sessions, config.max_sessions)
         self.tasks: set[asyncio.Task] = set()
         self.sockets: set[web.WebSocketResponse] = set()
         self.http: aiohttp.ClientSession | None = None
@@ -110,6 +129,7 @@ class Gateway:
             middlewares=[errors, self.authorize], client_max_size=1024 * 1024
         )
         self.app.router.add_get("/v1/models", self.models)
+        self.app.router.add_post("/v1/live/sessions", self.create)
         self.app.router.add_post("/v1/live/sessions/{sid}/{action}", self.control)
         self.app.router.add_get("/v1/live/sessions/{sid}/attach", self.attach)
         if config.test_control:
@@ -139,17 +159,27 @@ class Gateway:
             timeout=aiohttp.ClientTimeout(total=5)
         ) as http:
             self.http = http
-            # A source with connections of its own (Asterisk) runs alongside
-            # the app; the scripted source has nothing to start.
-            start = getattr(self.source, "start", None)
-            if start is not None:
-                await start(self)
-            yield
-            await self.shutdown(app)
-            stop = getattr(self.source, "stop", None)
-            if stop is not None:
-                await stop()
-            self.http = None
+            # Before the first call, and beside the event loop: importing an
+            # engine takes most of a second.
+            for engine in self.engines.values():
+                if (preload := getattr(engine, "preload", None)) is not None:
+                    await asyncio.to_thread(preload)
+            # A source with connections of its own (Asterisk, the audio
+            # socket) runs alongside the app; the scripted source has nothing
+            # to start.
+            started = []
+            try:
+                for source in self.sources:
+                    if (start := getattr(source, "start", None)) is not None:
+                        started.append(source)
+                        await start(self)
+                yield
+            finally:
+                await self.shutdown(app)
+                for source in started:
+                    if (stop := getattr(source, "stop", None)) is not None:
+                        await stop()
+                self.http = None
 
     async def shutdown(self, app) -> None:
         tasks = tuple(self.tasks)
@@ -193,23 +223,44 @@ class Gateway:
             raise ProtocolError(404, "session_id_not_found", "no such session")
         return session
 
-    def incoming_call(self, line_name: str, sip_headers: list[dict]) -> Session:
-        """Source ingress: publish an incoming real or scripted call."""
-        line = self.config.lines.get(line_name)
-        if line is None:
-            raise ProtocolError(404, "line_not_found", "no such line")
+    def incoming_call(
+        self,
+        line_name: str | None,
+        sip_headers: list[dict],
+        source: CallSource | None = None,
+        *,
+        session_id: str | None = None,
+        model: str | None = None,
+    ) -> Session:
+        """Source ingress: publish an incoming real or scripted call. SRW
+        learns of it over its line's webhook; without a line whoever created
+        the call tells SRW. Without a free place at the voice's servers the
+        call is refused as ``busy`` and SRW never hears of it."""
+        line = None
+        if line_name is not None:
+            line = self.config.lines.get(line_name)
+            if line is None:
+                raise ProtocolError(404, "line_not_found", "no such line")
         session = Session(
             line,
             sip_headers,
-            self.source,
+            source or self.source,
             self.engines,
             replay_window_s=self.replay_window_s,
             record=self.config.test_control,
+            session_id=session_id,
+            admit=self.places.take,
         )
+        self.places.take(session, model)
         self.sessions[session.id] = session
-        logger.info("call %s ringing on line %s", session.id, line_name)
+        logger.info(
+            "call %s ringing on %s",
+            session.id,
+            "the audio socket" if line is None else f"line {line_name}",
+        )
         self.spawn(self.ringing_deadline(session))
-        self.spawn(self.deliver_webhook(session))
+        if line is not None:
+            self.spawn(self.deliver_webhook(session))
         self.spawn(self.usage_loop(session))
         self.spawn(self.retire(session))
         return session
@@ -291,9 +342,13 @@ class Gateway:
                 "call %s webhook answered %s", session.id, status or "no response"
             )
             session.notify()
-            if 200 <= status < 300 or (
-                status and status < 500 and status not in {408, 429}
-            ):
+            if 200 <= status < 300:
+                return
+            if status and status < 500 and status not in {408, 429}:
+                # A phone rings on until its deadline; a page is told now.
+                undelivered = getattr(session.source, "undelivered", None)
+                if undelivered is not None:
+                    await undelivered(session)
                 return
             remaining = deadline - time.monotonic()
             if remaining <= 0 or session.state != "ringing":
@@ -303,6 +358,77 @@ class Gateway:
                 return
             except TimeoutError:
                 delay = min(delay * 2, 2.0)
+
+    async def create(self, request: web.Request) -> web.Response:
+        """A talk over the audio socket: a ringing session, and the address
+        and ticket its page opens (docs/voice-gateway.md).
+
+        With ``line`` the session is a call on that line and its webhook goes
+        out, so SRW starts the job by itself; without it the creator does. A
+        creator that names the ``session_id`` may ask again: the talk and its
+        ticket stay the same until a page has used it. ``model``, the profile
+        the accept will name, makes sure of its place now instead of then."""
+        if self.socket is None:
+            raise ProtocolError(
+                404, "no_audio_socket", "This gateway has no audio socket."
+            )
+        body = await object_body(request)
+        transport, line = body.get("transport"), body.get("line")
+        kind = transport.get("type") if isinstance(transport, dict) else None
+        session_id = body.get("session_id")
+        if session_id is not None and not (
+            isinstance(session_id, str) and SESSION_ID.fullmatch(session_id)
+        ):
+            raise ProtocolError(
+                400,
+                "invalid_session_id",
+                "session_id must be live_ and 32 lowercase hex digits",
+            )
+        session = self.sessions.get(session_id)
+        if session is not None:
+            named = session.line.name if session.line else None
+            if session.source is not self.socket or (kind, line) != (
+                "websocket",
+                named,
+            ):
+                raise ProtocolError(
+                    409,
+                    "session_mismatch",
+                    "This session_id belongs to a talk that was asked for differently.",
+                )
+            return self.offer(session)
+        if kind != "websocket":
+            raise ProtocolError(
+                400, "unsupported_transport", "transport.type must be websocket"
+            )
+        if line is not None and not isinstance(line, str):
+            raise ProtocolError(400, "invalid_line", "line must be a line's name")
+        caller = body.get("caller", "browser")
+        if not isinstance(caller, str) or not 0 < len(caller.strip()) <= MAX_CALLER:
+            raise ProtocolError(
+                400, "invalid_caller", f"caller must be 1 to {MAX_CALLER} characters"
+            )
+        model = body.get("model")
+        if model is not None and (
+            not isinstance(model, str) or model not in self.engines
+        ):
+            raise ProtocolError(400, "model_not_found", "unknown model profile")
+        return self.offer(
+            self.incoming_call(
+                line,
+                [] if line is None else call_headers(line, caller),
+                self.socket,
+                session_id=session_id,
+                model=model,
+            )
+        )
+
+    def offer(self, session: Session) -> web.Response:
+        return web.json_response(
+            self.socket.offer(session),
+            status=201,
+            headers={"Cache-Control": "no-store"},
+        )
 
     async def control(self, request: web.Request) -> web.Response:
         session = self.session(request)

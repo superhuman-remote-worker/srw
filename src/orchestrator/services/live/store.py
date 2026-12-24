@@ -1,10 +1,10 @@
 """Live session persistence; knowledge-base/knowledge/features/live_session_jobs.md §4.3.
 
 A ``live_sessions`` row is one session a live connector (a phone line)
-received, bound to at most one job. Its writers are the public webhook
-(insert), admission (bind, reject, fail) and the connector's pod through the
-lease exchange (active, attached, ended, failed, usage, its session lease).
-Every status update is monotonic: it names the statuses it may follow.
+received, bound to at most one job. Its writers are the public webhook and a
+page's start (insert), admission (bind, reject, fail) and the connector's pod
+through the lease exchange (active, attached, ended, failed, usage, its session
+lease). Every status update is monotonic: it names the statuses it may follow.
 
 ``live_session_events`` is the session's journal; ``event_id`` dedupes a
 replay and is returned in every read, so the job's voice subagent can
@@ -54,12 +54,30 @@ def record(row: Any) -> dict[str, Any] | None:
 
 def session_view(row: dict[str, Any]) -> dict[str, Any]:
     """What the cockpit and the agent see of a session: no handoff (the
-    instructions), the caller's numbers from its metadata."""
+    instructions), the caller's numbers from its metadata, or the place a page
+    gave itself."""
     view = {key: row.get(key) for key in SESSION_FIELDS}
     metadata = row.get("metadata") or {}
     view["from_number"] = metadata.get("from_number")
     view["to_number"] = metadata.get("to_number")
+    view["place"] = metadata.get("place")
     return view
+
+
+async def delete_job_talks(conn: Any, job_id: Any) -> None:
+    """What was said in a job's talks goes with the job (browser_live_talk.md
+    §4.14): in its transaction and before its row, because the foreign key only
+    cuts the link. The journal cascades."""
+    await conn.execute("DELETE FROM live_sessions WHERE job_id=$1", UUID(str(job_id)))
+
+
+async def delete_line_talks(conn: Any, connector_id: Any) -> None:
+    """The talks of a line that no job has (refused calls, and what older
+    versions left when they deleted a job) go with the line. A job keeps its."""
+    await conn.execute(
+        "DELETE FROM live_sessions WHERE connector_id=$1 AND job_id IS NULL",
+        UUID(str(connector_id)),
+    )
 
 
 class LiveSessionStore:
@@ -94,29 +112,68 @@ class LiveSessionStore:
         return record(row)
 
     async def ensure_session(
-        self, conn: Any, *, connector_id: str, provider_session_id: str, origin: str
+        self,
+        conn: Any,
+        *,
+        connector_id: str,
+        provider_session_id: str,
+        origin: str,
+        transport: str = "sip",
+        metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """The connector's session row for ``provider_session_id``, created
-        ``ringing`` when the caller (an external server, a manifest) is the
-        first to name it."""
-        row = await conn.fetchrow(
-            """INSERT INTO live_sessions(connector_id, provider_session_id,
-                origin, status)
-            VALUES($1, $2, $3, 'ringing')
-            ON CONFLICT (connector_id, provider_session_id) DO NOTHING
-            RETURNING *""",
-            UUID(str(connector_id)),
-            provider_session_id,
-            origin,
+        ``ringing`` when the caller (an external server, a manifest, a page's
+        start) is the first to name it. A row that exists stays as it is."""
+        created = await self.create_session(
+            conn,
+            connector_id=connector_id,
+            provider_session_id=provider_session_id,
+            origin=origin,
+            transport=transport,
+            metadata=metadata,
         )
-        if row is None:
-            row = await conn.fetchrow(
+        if created is not None:
+            return created
+        return await self.find(conn, connector_id, provider_session_id)
+
+    async def create_session(
+        self,
+        conn: Any,
+        *,
+        connector_id: str,
+        provider_session_id: str,
+        origin: str,
+        transport: str = "sip",
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """:meth:`ensure_session` for a caller that must know whether it was
+        the first: ``None`` when the session has its row already."""
+        return record(
+            await conn.fetchrow(
+                """INSERT INTO live_sessions(connector_id, provider_session_id,
+                    origin, status, transport, metadata)
+                VALUES($1, $2, $3, 'ringing', $4, $5::jsonb)
+                ON CONFLICT (connector_id, provider_session_id) DO NOTHING
+                RETURNING *""",
+                UUID(str(connector_id)),
+                provider_session_id,
+                origin,
+                transport,
+                json.dumps(metadata or {}),
+            )
+        )
+
+    async def find(
+        self, conn: Any, connector_id: Any, provider_session_id: str
+    ) -> dict[str, Any] | None:
+        return record(
+            await conn.fetchrow(
                 "SELECT * FROM live_sessions WHERE connector_id=$1 "
                 "AND provider_session_id=$2",
                 UUID(str(connector_id)),
                 provider_session_id,
             )
-        return record(row)
+        )
 
     async def get(self, session_id: Any, *, job_id: Any = None) -> dict | None:
         async with self.db.acquire() as conn:
@@ -129,13 +186,16 @@ class LiveSessionStore:
                 )
             )
 
-    async def job_sessions(self, job_id: Any) -> list[dict[str, Any]]:
+    async def of_job(self, job_id: Any) -> list[dict[str, Any]]:
         async with self.db.acquire() as conn:
             rows = await conn.fetch(
                 "SELECT * FROM live_sessions WHERE job_id=$1 ORDER BY created_at, id",
                 UUID(str(job_id)),
             )
-        return [session_view(record(row)) for row in rows]
+        return [record(row) for row in rows]
+
+    async def job_sessions(self, job_id: Any) -> list[dict[str, Any]]:
+        return [session_view(row) for row in await self.of_job(job_id)]
 
     async def bind_job(self, conn: Any, session_id: Any, job_id: Any) -> bool:
         """One session, one job: binds only an unbound session."""

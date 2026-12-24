@@ -240,6 +240,7 @@ class ConnectorRegistry:
         fresh = RuntimeContext(
             execution=rt.execution,
             workspace_manager=rt.workspace_manager,
+            request_meta=rt.request_meta,
         )
         for form in LIVE_ORDER:
             materializer = self._materializer(form)

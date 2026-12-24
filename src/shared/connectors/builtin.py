@@ -1519,7 +1519,7 @@ GIT_SWAP_SPEC = DriverSpec(
 GPT_LIVE_SIP_SPEC = DriverSpec(
     name="srw.gpt-live-sip/v1",
     legacy_type="gpt_live_sip",
-    title="Phone line (GPT-Live over SIP)",
+    title="Voice line",
     plane="service",
     delivery_forms=("lease_token",),
     config_schema={
@@ -1582,6 +1582,15 @@ GPT_LIVE_SIP_SPEC = DriverSpec(
                 "minimum": 0,
                 "maximum": 5,
                 "default": 2,
+            },
+            # After this much quiet the pod hangs up (0: never). A nudge
+            # starts the quiet again, so with the defaults above the voice
+            # asks twice first.
+            "idle_hangup_s": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 600,
+                "default": 0,
             },
             # Server-derived from the model's endpoint: the pod's egress.
             "api_host": _MIRROR,

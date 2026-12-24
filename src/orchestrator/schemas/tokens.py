@@ -72,6 +72,9 @@ class McpOAuthRefreshRotate(BaseModel):
 VALID_PAT_SCOPES = {
     "jobs:read",
     "jobs:write",
+    # Start a talk on a live automation, and nothing else
+    # (features/browser_live_talk.md §4.8). ``jobs:write`` does not include it.
+    "live:start",
     "chat:read",
     "chat:write",
     "knowledge:read",

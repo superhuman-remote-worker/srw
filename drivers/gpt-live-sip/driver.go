@@ -167,6 +167,7 @@ func (d *driver) accept(s *session) {
 	} else {
 		s.view.Status = "active"
 		s.view.AcceptedAt = &now
+		s.lastActivity = now
 		s.journal.state(map[string]any{"status": "active", "accepted_at": now})
 		d.log("accepted", map[string]any{"session_id": s.h.SessionID, "status": "active"})
 	}

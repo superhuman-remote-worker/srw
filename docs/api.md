@@ -80,6 +80,7 @@ A token with the `admin` scope can be rotated only while you are an admin.
 |---|---|
 | `jobs:read` | Listing and reading jobs and automations, including a job's run record and a project's run record export; reading your [legion](#your-legion); reading projects, experts, skills, connectors, models and manifests; reading your own preferences, with your default models; validating, previewing and exporting manifests. |
 | `jobs:write` | Creating, renaming, pausing, resuming, cancelling, approving and deleting jobs; creating and changing automations. |
+| `live:start` | Starting [a talk on a live automation](#talk-to-an-automation-from-a-page), and nothing else. `jobs:write` does not include it. |
 | `chat:read` | Reading sessions, their message history and their run records; with `jobs:read`, your sessions in the legion and the archived model requests of your sessions. |
 | `chat:write` | Starting sessions and sending messages. |
 | `knowledge:read` | Searching knowledge, reading sources and citations. |
@@ -184,7 +185,7 @@ every request creates a job. An installation that does not list
 | `POST /api/jobs/{id}/resume` | Resumes a paused or failed job. Optional body: `{"feedback": "…"}`. A job that stopped for a review needs the feedback, in `pending_review` and also when it was cancelled at the review of a phase: without it the answer is `422` with the code `feedback_required` and nothing changes. To accept the work as it is, approve the job. A job that has not started yet (`created`) while its workspace is still starting is left as it is (`200`, the message says it has not started), and with `feedback` the answer is `409` `job_not_started`. If that workspace ran out of time starting, the call replaces it and the job starts on the same storage. |
 | `POST /api/jobs/{id}/approve` | Approves a job in `pending_review`. A job that stopped after a phase goes on with the next one; any other job is completed. Optional body: `{"notes": "…"}`. |
 | `PUT /api/jobs/{id}/cancel` | Cancels the job. `"cleanup_pending": true` in the answer means the job is cancelled and its workspace is still being released in the background; there is no need to cancel again. |
-| `DELETE /api/jobs/{id}` | Deletes the job. Only its creator, the project owner or an admin can delete it. A job that still keeps its workspace, such as one in `pending_review`, answers `409` with the code `job_workspace_kept` and deletes nothing: cancel it first. For about a minute after the cancel, while its workspace is released, a delete answers `503` with `job_workspace_releasing`; send it again then. |
+| `DELETE /api/jobs/{id}` | Deletes the job. Only its creator, the project owner or an admin can delete it. A job that still keeps its workspace, such as one in `pending_review`, answers `409` with the code `job_workspace_kept` and deletes nothing: cancel it first. For about a minute after the cancel, while its workspace is released, a delete answers `503` with `job_workspace_releasing`; send it again then. What was said in the job's talks goes with it (see [What a delete removes](#what-a-delete-removes)). |
 
 `GET /api/jobs/{id}` and the job list also carry `workspace_lifecycle`, the
 state of the job's own workspace apart from the job's status. For a job on a
@@ -298,6 +299,24 @@ for every other session; a VM session reports `workspace_lifecycle` instead.
 SRW does not send webhooks yet. To act when a job finishes, poll
 `GET /api/jobs/{id}` until its status is one of the end states above.
 
+#### What a delete removes
+
+Deleting a job also deletes its talks: the transcript, what the voice was told,
+and what a page sent along at the start (`briefing`, `place`). A talk that is
+still running is ended first and its cost is recorded. If it cannot be ended, the
+answer is `503` with the code `live_talk_running` and nothing is deleted: end the
+talk, or repeat the request in a few minutes.
+
+These stay after a delete:
+
+- what the talks cost: their length and price, without words;
+- the copy in the audit store, when the installation has one;
+- database backups, until they expire (30 days by default when they are kept in
+  an object store);
+- notes and memories the job wrote.
+
+A talk that has no job, such as a refused call, is deleted with its connector.
+
 ## Network
 
 Each job and session runs on one of three networks. It is decided when the
@@ -373,6 +392,7 @@ is useful for setting automations up from a script or keeping a copy of them.
 | `PATCH /api/automations/{id}` | Changes the fields you send. |
 | `DELETE /api/automations/{id}` | Deletes the automation. Jobs it already started are kept. Returns `204`. |
 | `POST /api/automations/{id}/run-now` | Starts a job now. The schedule is not changed. An optional body `{"prompt": "..."}` replaces the stored prompt for this one job. The run counts toward `max_fires_per_day`; once that limit is reached the answer is `409` and nothing is started. |
+| `POST /api/automations/{id}/live-sessions` | Starts a talk on an automation that answers live sessions, from a page instead of a phone. See [Talk to an automation from a page](#talk-to-an-automation-from-a-page). |
 | `POST /api/automations/{id}/pause` | Stops the schedule. |
 | `POST /api/automations/{id}/resume` | Starts the schedule again from now. |
 | `GET /api/automations/{id}/runs` | Lists the jobs the automation started, newest first, each with its `origin` and, when its expert declares outcomes, the `outcome` it ended with. |
@@ -419,6 +439,77 @@ An automation with an expert from the Cockpit checks each time it fires that
 you can still use that expert. If you cannot, the run fails instead of
 falling back to another expert. To switch a `PATCH` back to a bundled expert,
 send `"expert_id": null` with the new `expert`.
+
+### Talk to an automation from a page
+
+An automation that answers live sessions (`trigger_type: live`) is started by
+a phone call on its line. A page can start the same talk: SRW starts the
+automation's job and answers with the address and the ticket the page
+connects its sound with.
+
+The token needs the `live:start` scope. Keep it on your page's server, never
+in the page: whoever has it can start talks. Give that server an SRW account
+of its own that is an editor in one project only. A page that anybody on the
+internet can open needs a limit per visitor in front of this request, because
+every talk is a job.
+
+```bash
+curl -sS -X POST "https://api.example.com/api/automations/$AUTOMATION_ID/live-sessions" \
+  -H "Authorization: Bearer $SRW_TOKEN" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: 5d0c1a52" \
+  -d '{"place": "Lobby display", "briefing": "Today: breakfast ends at 10:30."}'
+```
+
+```json
+{
+  "job_id": "0b0f4a4e-…",
+  "session_id": "6b1d2c52-…",
+  "transport": {
+    "type": "websocket",
+    "url": "wss://voice.example.com/live-audio",
+    "version": 1,
+    "ticket": "…"
+  }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `place` | Optional, up to 80 characters. Names the device the talk is held at. It is shown with the talk and stands in the job's description, so that a tool can name the right display. |
+| `briefing` | Optional, up to 4,000 characters. What the page knows right now, for example the day's plan or the open document. The voice answers from it without looking anything up. It is information for the voice, not instructions, and it is kept with the job's record. |
+| `offer` | Only for a line whose voice is GPT-Live (see `live_start` below): the page's WebRTC offer. This version refuses such a start with `501`. |
+
+- You may start a talk where you may use `run-now`: on your own automation or
+  as an editor or owner of its project. The job always belongs to the
+  automation's owner, and the talk counts toward `max_fires_per_day`.
+- Reading a live automation returns `live_start`. `available` says whether a
+  page can start a talk on it now, `offer_required` whether the start needs an
+  `offer`.
+- The ticket opens this one talk's sound. It is valid for a short time and for
+  one connection. Do not store or log it.
+- With an `Idempotency-Key` header (up to 200 characters) a repeated request
+  returns the same job, and the same ticket while no page has connected.
+  Without one, every request starts a talk.
+
+A start that is refused answers with `detail.code` and a sentence in
+`detail.message`. No job exists then, unless `detail` also has a `job_id`: that
+job was created, its voice did not take the talk, and the job ends as failed.
+To try again after such an answer or after `fire_limit`, use a new
+`Idempotency-Key`. A start without a job does not count toward
+`max_fires_per_day` when the voice gateway refused it (for example `busy`).
+
+| Status | `code` | Meaning |
+|---|---|---|
+| `409` | `not_live`, `automation_paused`, `no_line`, `no_live_voice_model` | The automation takes no talk: it has another trigger, is paused, or its line or the line's voice is gone. |
+| `409` | `fire_limit` | `max_fires_per_day` is reached. |
+| `409` | `busy` | Every place at the voice is taken. Try again later. |
+| `409` | `audio_socket_off`, `no_audio_socket` | Talks from a page are off in this installation, or its voice gateway is too old for them. |
+| `409` | `offer_required` | The line's voice is GPT-Live and the request had no `offer`. |
+| `409` | `live_start_running`, `idempotency_key_used`, `live_session_over`, `session_over`, `already_connected` | The request repeats an `Idempotency-Key` whose talk is still starting, never started, is over, or has its page connected. |
+| `501` | `webrtc_unavailable` | A GPT-Live line cannot be talked to from a page in this version. |
+| `502` | `handoff_failed` | The job was created and the voice could not take the talk. `detail` has its `job_id` and `session_id`. |
+| `502`, `503` | `gateway_refused`, `gateway_failed`, `gateway_unreachable`, `line_not_ready`, `stopping` | The voice gateway or the line's connector did not answer as it should, or SRW is restarting. |
 
 ## Project officers
 

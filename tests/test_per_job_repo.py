@@ -458,7 +458,9 @@ class TestDeleteJobGiteaCleanup:
             mock_gitea.delete_repo = AsyncMock(return_value=False)
 
             with pytest.raises(HTTPException) as exc:
-                await control_seams.delete_job(_stub_request(), "some-id")
+                await control_seams.delete_job(
+                    _stub_request(), "12345678-1111-2222-3333-444444444444"
+                )
 
             assert exc.value.status_code == 503
             mock_db.delete_job.assert_not_awaited()

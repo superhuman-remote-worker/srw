@@ -14,7 +14,9 @@ binds the session to the job in the job's own INSERT transaction
 (:meth:`LiveAdmission.on_created`). After creation :func:`hand_off` gives the
 session to the connector's pod, which accepts it at the engine; a handoff
 that fails marks the session failed, and the job, which starts tactical,
-sees it ended and handles it as a missed call.
+reads that and ends as failed with the reason (browser_live_talk.md §4.11). An
+engine that no longer knows the session is a missed call instead: the person
+hung up while it rang.
 """
 
 from __future__ import annotations
@@ -35,6 +37,7 @@ from orchestrator.services.live.instructions import (
     catalog_voice,
     idle_instruction,
     live_voice_of,
+    with_briefing,
     with_call_time,
     with_default_voice,
     with_engine_rules,
@@ -61,6 +64,9 @@ class LiveAdmissionDependencies:
     #: Who names the session: ``api`` (a REST caller), ``manifest``, or
     #: ``webhook`` (SRW received it; the row exists already).
     session_origin: str = "api"
+    #: What the page that starts the talk tells the voice; browser_live_talk.md
+    #: §4.1. Empty for every other way in.
+    briefing: str = ""
 
 
 @dataclass
@@ -69,6 +75,7 @@ class LiveAdmission:
     connector: dict[str, Any]
     voice: LiveVoice
     sessions: LiveSessionStore
+    briefing: str = ""
 
     @property
     def context_value(self) -> dict[str, Any]:
@@ -124,6 +131,7 @@ async def resolve_live_voice(
     expert_id: str | None,
     expert_row: dict[str, Any] | None,
     config_override: dict[str, Any] | None,
+    briefing: str = "",
 ) -> LiveVoice:
     """The live voice of the job's expert, as dispatch will resolve it.
 
@@ -168,7 +176,7 @@ async def resolve_live_voice(
             "This job's configuration runs it without phases, which a "
             "live-session job cannot do: set phases to true for it."
         )
-    return live_voice_of(blob.get("agent") or {})
+    return live_voice_of(blob.get("agent") or {}, briefing=briefing)
 
 
 async def line_default_voice(db: Any, connector: dict[str, Any]) -> str | None:
@@ -252,6 +260,7 @@ async def prepare_live_session(
             expert_id=expert_id,
             expert_row=expert_row,
             config_override=config_override,
+            briefing=dependencies.briefing,
         )
     except LiveVoiceError as exc:
         raise HTTPException(422, str(exc)) from None
@@ -284,7 +293,11 @@ async def prepare_live_session(
             },
         )
     return LiveAdmission(
-        session=session, connector=connector, voice=voice, sessions=sessions
+        session=session,
+        connector=connector,
+        voice=voice,
+        sessions=sessions,
+        briefing=dependencies.briefing,
     )
 
 
@@ -292,8 +305,8 @@ def handoff_body(
     admission: LiveAdmission, job_id: str, *, now: datetime | None = None
 ) -> dict[str, Any]:
     """What the line's pod accepts the session with; the instructions end
-    with the engine's delegation rules and the call's date and time (``now``,
-    the handoff by default)."""
+    with the engine's delegation rules, the page's briefing and the call's date
+    and time (``now``, the handoff by default)."""
     config = admission.connector.get("config") or {}
     voice = admission.voice
     model = str(config.get("model") or "")
@@ -304,7 +317,10 @@ def handoff_body(
         "model": model,
         "accept": {
             "instructions": with_call_time(
-                with_engine_rules(voice.instructions, model), now
+                with_briefing(
+                    with_engine_rules(voice.instructions, model), admission.briefing
+                ),
+                now,
             ),
             "voice": voice.voice,
         },
@@ -359,8 +375,15 @@ async def hand_off(
             exc,
             exc.status,
         )
+        # The job's error shows this to a person, and the status tells a
+        # refused key from a caller who is gone (404).
+        reason = f"handoff failed: {exc}"
+        if exc.status and "HTTP" not in str(exc):
+            reason += f", HTTP {exc.status}"
+        if exc.code:
+            reason += f" {exc.code}"
         _, row = await sessions.transition(
-            session_id, SessionStatus.FAILED, error=f"handoff failed: {exc}"
+            session_id, SessionStatus.FAILED, error=reason
         )
         return row or admission.session
     except Exception as exc:

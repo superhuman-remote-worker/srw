@@ -10,13 +10,17 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from voice_gateway.config import Line
-from voice_gateway.interfaces import AudioPort, CallSource, Engine
+from voice_gateway.interfaces import AudioPort, CallSource, Display, Engine
 
 # GPT-Live counts its append budget in tokens (500). The driver clips to 1500
 # code points and may add " …", so the gateway must accept a little more than
 # 1500 characters or a clipped answer would never reach the caller.
 MAX_APPEND_CHARS = 2000
 APPEND_KINDS = {"instructions", "commentary", "thinking"}
+STATES = {"listening", "thinking", "speaking"}
+#: The code of the ``error`` right before the end of a call whose voice could
+#: not go on. SRW marks the call's job as failed when it sees it.
+VOICE_FAILED = "voice_failed"
 
 
 class ProtocolError(Exception):
@@ -34,19 +38,28 @@ class Session:
 
     def __init__(
         self,
-        line: Line,
+        line: Line | None,
         headers: list[dict],
         source: CallSource,
         engine_factory: Mapping[str, Callable[[], Engine]],
         *,
         replay_window_s: float = 3.0,
         record: bool = False,
+        session_id: str | None = None,
+        admit: Callable[[Session, str], None] | None = None,
     ):
-        self.id = "live_" + uuid.uuid4().hex
+        self.id = session_id or "live_" + uuid.uuid4().hex
+        #: Refuses an accept whose voice has no place left (places.py).
+        self.admit = admit
+        #: The servers this session counts at until it is closed.
+        self.places: frozenset[str] = frozenset()
+        #: None for a talk whose creator starts the job itself: no webhook.
         self.line, self.sip_headers, self.source = line, headers, source
         self.engine_factory = engine_factory
         self.engine: Engine | None = None
         self.audio: AudioPort | None = None
+        self.display: Display | None = None
+        self._status: str | None = None
         self.state = "ringing"
         self.decision: str | None = None
         self.accept_config: dict | None = None
@@ -162,6 +175,51 @@ class Session:
         )
         if speaker == "caller":
             self.caller_since_delegation = True
+        if self.display is not None and text.strip():
+            self.display.transcript(
+                "item_" + uuid.uuid4().hex,
+                "user" if speaker == "caller" else "assistant",
+                text.strip(),
+                True,
+            )
+
+    def status(self, state: str) -> None:
+        """What the engine is doing, for the way in's display only.
+
+        Not an event of the timeline: the driver journals every event it does
+        not know, and ``emit`` would forget the running transcript."""
+        if state not in STATES:
+            raise ValueError(f"unknown state {state}")
+        if self.state != "active" or state == self._status:
+            return
+        self._status = state
+        if self.display is not None:
+            self.display.state(state)
+
+    def problem(self, code: str, message: str, *, fatal: bool = False) -> None:
+        """Say that something failed: in the timeline (the driver journals it)
+        and on the display. ``message`` names the part and its status, never a
+        provider's own error text, which may repeat a key."""
+        if self.state != "active":
+            return
+        self.emit(
+            "error",
+            error={"type": "voice_error", "code": code, "message": message},
+        )
+        if self.display is not None:
+            self.display.error(code, message, fatal)
+
+    async def fail(self, message: str) -> None:
+        """End the call because its voice cannot go on. Not from the engine's
+        own task: closing waits for the engine to stop."""
+        async with self.lock:
+            if self.state != "active":
+                return
+            self.problem(VOICE_FAILED, message, fatal=True)
+            try:
+                await self.source.hangup(self)
+            finally:  # never leave a call open whose voice is gone
+                await self.close(VOICE_FAILED)
 
     def delegate(self) -> str:
         self.require_active()
@@ -224,6 +282,13 @@ class Session:
                             "invalid_session",
                             "invalid instructions, audio or delegation",
                         )
+                    if self.admit is not None:
+                        try:
+                            self.admit(self, model)
+                        except ProtocolError:
+                            await self.refuse(486)
+                            self.notify()
+                            raise
                     self.engine = self.engine_factory[model]()
                     await self.source.answer(self)
                     self.started_at = time.monotonic()
@@ -238,9 +303,7 @@ class Session:
                         raise ProtocolError(
                             400, "invalid_status_code", "status_code must be 300..699"
                         )
-                    await self.source.reject(self, status)
-                    self.reject_status, self.decision = status, "reject"
-                    self.finish("close_requested")
+                    await self.refuse(status)
             elif action == "refer":
                 self.require_active()
                 target = body.get("target_uri")
@@ -257,6 +320,11 @@ class Session:
             else:
                 raise ProtocolError(404, "unknown_action", "unknown action")
             self.notify()
+
+    async def refuse(self, status: int) -> None:
+        await self.source.reject(self, status)
+        self.reject_status, self.decision = status, "reject"
+        self.finish("close_requested")
 
     def finish(self, reason: str) -> None:
         self.ended_at = time.monotonic()

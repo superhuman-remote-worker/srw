@@ -135,6 +135,19 @@ describe('typed workspace creation on job rows', () => {
     expect(component.confirmCancelOpen()).toBe(true);
   });
 
+  it('says before a delete what goes with the job and what stays', () => {
+    const {fixture, component} = mountLogic({rendered: true});
+    component.askDelete(job('talked', {status: 'completed'}));
+    fixture.detectChanges();
+    const hint = (fixture.nativeElement as HTMLElement).querySelector('app-dialog .delete-hint');
+    expect(hint?.textContent).toBe('jobs.confirmDeleteHint');
+    expect(hint?.closest('app-dialog')?.textContent).toContain('common.delete');
+    for (const text of [en.jobs.confirmDeleteHint, de.jobs.confirmDeleteHint]) {
+      expect(text).toMatch(/audit store|Audit-Speicher/);
+      expect(text).toMatch(/until they expire|bis zu ihrem Ablauf/);
+    }
+  });
+
   it.each([[true, '3'], [false, '5']])('an open row spans only the columns that show (phone: %s)', async (phone, columns) => {
     const {fixture, component} = mountLogic({rendered: true,
       providers: [{provide: ViewportService, useValue: {isMobile: signal(phone)}}],

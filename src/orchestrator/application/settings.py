@@ -399,6 +399,10 @@ class DeploymentSettings:
     #: The phone-line driver's image (srw.gpt-live-sip/v1); empty: not
     #: installed (live_session_jobs.md §5.1).
     connector_gpt_live_sip_image: str = ""
+    #: The voice gateway's audio socket is reachable for pages, so a live
+    #: automation may be talked to from one
+    #: (``voiceGateway.audioSocket.enabled``; browser_live_talk.md §4.1).
+    live_audio_socket_enabled: bool = False
     connector_git_swap_fallback: str = FALLBACK_TOKEN_IN_URL
     connector_driver_ca_dir: str = ""
     #: Provider-minted credentials (C5, ``connectors.providerMinting``):
@@ -579,6 +583,7 @@ class DeploymentSettings:
             connector_echo_driver_image=os.environ.get(
                 "CONNECTOR_ECHO_DRIVER_IMAGE", ""
             ).strip(),
+            live_audio_socket_enabled=_enabled("LIVE_AUDIO_SOCKET_ENABLED"),
             connector_gpt_live_sip_image=os.environ.get(
                 "CONNECTOR_GPT_LIVE_SIP_IMAGE", ""
             ).strip(),
