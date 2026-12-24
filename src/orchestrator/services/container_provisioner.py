@@ -238,8 +238,13 @@ if PINNED_K8S_CREATE_FENCE_HORIZON_SECONDS < (
 STATELESS_WORKSPACE_PROCESS_ZERO_FINALIZER = "lifecycle.srw.dev/stateless-process-zero"
 _UNSPECIFIED_RESOURCE_BINDING = object()
 #: Keys a Job's new Pod from a `create` drops from the record it merges into:
-#: a restore marker and its time are left over from the retired runtime.
-_FRESH_JOB_WORKSPACE_LEFTOVER_KEYS = ("_snapshot_restore_required", "suspended_at")
+#: a restore marker and its time are left over from the retired runtime, and
+#: an error from an earlier try.
+_FRESH_JOB_WORKSPACE_LEFTOVER_KEYS = (
+    "_snapshot_restore_required",
+    "suspended_at",
+    "error",
+)
 # How long the start-up probe's ClusterIP is reused before it is read again.
 _STARTUP_GATE_ADDRESS_TTL_SECONDS = 300.0
 
@@ -3968,6 +3973,9 @@ class ContainerProvisioner:
             if isinstance(previous_context, str):
                 previous_context = json.loads(previous_context)
             previous_workspace = previous_context.get("workspace_container") or {}
+            if previous_workspace.get("error") is not None:
+                # It says why an earlier try failed, not why this one does.
+                await self._set_context(owner, {}, remove_keys=("error",))
             if "recovery_cleanup" in previous_workspace:
                 retained = await self._db.get_workspace_recovery_storage(owner.id)
                 # A runtime with a claim gets it back exactly; one that never

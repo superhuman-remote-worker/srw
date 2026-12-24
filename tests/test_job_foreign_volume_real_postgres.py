@@ -61,7 +61,10 @@ from tests.test_job_end_during_wake_real_postgres import (
     wake_stops,
     wakes,
 )
-from tests.test_job_restore_creation_real_postgres import cleanup_intents_of
+from tests.test_job_restore_creation_real_postgres import (
+    cleanup_intents_of,
+    refuse_pod_creations,
+)
 from tests.test_job_workspace_wake_real_postgres import (
     GOES_ON_FROM_GIT,
     MARKER,
@@ -603,11 +606,13 @@ async def assign(db, w):
     return await operations.assign(str(w.job_id), str(uuid4()))
 
 
-async def dispatched(db, w, monkeypatch):
+async def dispatched(db, w, monkeypatch, *, broken=None):
     """One pass of the real dispatcher, for the job's lane, on a cluster that
-    creates Pods again."""
+    creates Pods again, or is ``broken`` in some way."""
     w.restore = restorable(w, monkeypatch)
     terminates_when_deleted(w)
+    if broken is not None:
+        broken(w)
     monkeypatch.setattr(w.provisioner, "_in_cluster", True)
     service = suspension_for(db, w, FakeExtract(db))
     deps = (await dispatcher_for(db, w, service, monkeypatch)).deps
@@ -666,6 +671,47 @@ async def test_a_new_workspace_is_not_made_on_a_claim_that_came_since(
     assert (refused.value.status_code, refused.value.detail) == (409, STORAGE_REPLACED)
     assert (await delete(db, w, controls))["status"] == "deleted"
     assert set(w.cluster.resources) == {"pvc"} and the_claim(w) == other
+
+
+def makes_no_claim(w):
+    """The creation has no words of its own for this."""
+    api = w.provisioner._core_api
+    api.create_namespaced_persistent_volume_claim.side_effect = ApiException(status=500)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("then", ["ready", "fails"])
+@pytest.mark.parametrize("why", ["claim", "quota"])
+async def test_why_a_creation_failed_is_not_told_of_the_next_one(
+    db, monkeypatch, tmp_path, why, then
+):
+    w = await job_asleep(db, monkeypatch, lane="pinned", volume=True)
+    controls = await end_controls(db, w, commands_on=False)
+    await cancel(db, w, controls)
+    await sweep(w)
+    await resume_for_a_new_workspace(db, tmp_path, w)
+    if why == "claim":
+        w.cluster.resources["pvc"] = a_claim(w, str(uuid4()))
+        await dispatched(db, w, monkeypatch)
+    else:
+        await dispatched(db, w, monkeypatch, broken=refuse_pod_creations)
+    told = (await context_of(db, w))["workspace_container"]["error"]
+    failed = await job_row(db, w.job_id)
+    assert failed["error_message"] == f"Workspace container failed: {told}"
+    await past_the_open_call(db, w)
+    await sweep(w)
+    w.cluster.resources.pop("pvc", None)
+    await resume_for_a_new_workspace(db, tmp_path, w)
+
+    if then == "ready":
+        await dispatched(db, w, monkeypatch)
+        workspace = (await context_of(db, w))["workspace_container"]
+        assert workspace["status"] == "ready" and "error" not in workspace
+        return
+    await dispatched(db, w, monkeypatch, broken=makes_no_claim)
+    row = await job_row(db, w.job_id)
+    assert row["status"] == "failed"
+    assert row["error_message"].startswith("Workspace container could not be created.")
 
 
 @pytest.mark.asyncio
