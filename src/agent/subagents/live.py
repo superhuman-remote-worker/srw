@@ -126,6 +126,9 @@ _TRANSCRIPT_TAIL_TURNS = 8
 #: read as a confirmation of the exchange before it ("yes, do that";
 #: phone_calls_as_subagents §7.4 B5).
 _CONFIRMATION_MAX_WORDS = 5
+#: A delta that starts this soon after its speaker's last one goes on with it,
+#: whoever spoke meanwhile. Measured: 0 to 200 ms; a new sentence, seconds.
+_GOES_ON_MS = 500
 _GOODBYE_GRACE_S = 6.0
 #: How long an append or a stop waits for the first connection to the pod.
 _CONNECT_WAIT_S = 5.0
@@ -642,10 +645,21 @@ class Turn:
     speaker: str
     text: str
     start_ms: Optional[int] = None
+    #: The last delta's place on the talk's clock.
+    last: Tuple[Optional[int], Optional[int]] = (None, None)
+
+    def goes_on(self, start_ms: Optional[int]) -> bool:
+        """Whether a delta that starts then is the rest of what was said last."""
+        began, ended = self.last
+        if None in (began, ended, start_ms):
+            return False
+        return start_ms > began and start_ms - ended <= _GOES_ON_MS
 
 
 class Transcript:
-    """Transcript deltas grouped into turns (a turn = consecutive deltas of one speaker)."""
+    """Transcript deltas grouped into turns (a turn = consecutive deltas of one
+    speaker). The end of a sentence may arrive when the other side has already
+    begun; it goes to its sentence, and the other side's turn stays one."""
 
     def __init__(self) -> None:
         self.turns: List[Turn] = []
@@ -657,6 +671,7 @@ class Transcript:
         text: str,
         start_ms: Optional[int] = None,
         event_id: Optional[str] = None,
+        end_ms: Optional[int] = None,
     ) -> bool:
         if event_id:
             if event_id in self._seen:
@@ -664,8 +679,9 @@ class Transcript:
             self._seen.add(event_id)
         if not text:
             return False
-        if self.turns and self.turns[-1].speaker == speaker:
-            previous = self.turns[-1].text
+        own = next((t for t in self.turns[:-3:-1] if t.speaker == speaker), None)
+        if own is not None and (own is self.turns[-1] or own.goes_on(start_ms)):
+            previous = own.text
             # Deltas carry their own spacing; a new utterance of the same
             # speaker after a finished sentence may not ("open?I am ill").
             if (
@@ -675,9 +691,11 @@ class Transcript:
                 and not previous[-1].isspace()
             ):
                 text = " " + text
-            self.turns[-1].text += text
+            own.text += text
         else:
-            self.turns.append(Turn(speaker=speaker, text=text, start_ms=start_ms))
+            own = Turn(speaker=speaker, text=text, start_ms=start_ms)
+            self.turns.append(own)
+        own.last = (start_ms, end_ms)
         return True
 
     def caller_text_since(self, turn_index: int) -> str:
@@ -1128,6 +1146,7 @@ class LiveVoiceDriver:
                     str(row.get("text") or ""),
                     row.get("start_ms"),
                     event_id,
+                    row.get("end_ms"),
                 )
             elif kind == "delegation" and row.get("delegation_id"):
                 delegations.append(
@@ -1402,7 +1421,9 @@ class LiveVoiceDriver:
             self._seen_event_ids.add(event_id)
         if isinstance(event, TranscriptDelta):
             speaker = "caller" if event.speaker is Speaker.CALLER else "assistant"
-            self.transcript.add(speaker, event.text, event.start_ms, event.event_id)
+            self.transcript.add(
+                speaker, event.text, event.start_ms, event.event_id, event.end_ms
+            )
         elif isinstance(event, DelegationCreated):
             await self._raise_question(event.delegation_id)
         elif isinstance(event, UsageUpdated):

@@ -213,6 +213,48 @@ class TestHelpers:
         assert [t.text for t in transcript.turns] == ["Do you have a car park?", "Yes."]
         assert transcript.render() == "Caller: Do you have a car park?\nAssistant: Yes."
 
+    def test_the_late_end_of_a_sentence_goes_to_its_sentence(self):
+        """As GPT-Live sent it: the voice began before the question was written
+        to its end, and the next request began with "Caller: ?"."""
+        transcript = Transcript()
+        for speaker, text, start in (
+            ("caller", "Was steht heute noch", 7600),
+            ("caller", " an", 8400),
+            ("assistant", "Die Müll", 8400),
+            ("caller", "? ", 8600),
+            ("assistant", "tonne", 8600),
+            ("assistant", " sollte raus.", 8800),
+            ("caller", "Zeig mir den Planer", 14200),
+        ):
+            transcript.add(speaker, text, start, None, start + 200)
+        assert transcript.render() == (
+            "Caller: Was steht heute noch an?\n"
+            "Assistant: Die Mülltonne sollte raus.\n"
+            "Caller: Zeig mir den Planer"
+        )
+
+    def test_somebody_who_interrupts_has_a_turn_of_their_own(self):
+        transcript = Transcript()
+        transcript.add("caller", "And tomorrow?", 1000, None, 1800)
+        transcript.add("assistant", "Tomorrow we have", 2600, None, 3400)
+        transcript.add("caller", "Stop", 3600, None, 3800)
+        transcript.add("assistant", " a", 3600, None, 3800)
+        transcript.add("caller", ", thanks.", 3800, None, 4000)
+        transcript.add("assistant", "Fine.", 6000, None, 6200)
+        assert [t.text for t in transcript.turns] == [
+            "And tomorrow?",
+            "Tomorrow we have a",
+            "Stop, thanks.",
+            "Fine.",
+        ]
+
+    def test_without_a_clock_a_turn_ends_when_the_other_side_speaks(self):
+        for start, end in ((None, None), (0, 0)):
+            transcript = Transcript()
+            for speaker, text in (("caller", "A"), ("assistant", "B"), ("caller", "C")):
+                transcript.add(speaker, text, start, None, end)
+            assert [t.text for t in transcript.turns] == ["A", "B", "C"]
+
     def test_the_request_is_the_callers_last_stretch_before_the_delegation(self):
         settings = LiveSessionSettings.from_config(
             {"live_session": {"session_id": "s", "endpoint_url": "http://p"}}

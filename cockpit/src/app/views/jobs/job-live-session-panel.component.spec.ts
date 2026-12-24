@@ -31,6 +31,21 @@ describe('session timeline projection', () => {
     ]);
   });
 
+  it('puts the late end of a sentence to its sentence, also behind the question it became', () => {
+    const at = (start_ms: number) => ({ start_ms, end_ms: start_ms + 200 });
+    const rows = [
+      event(1, { text: 'Was steht heute noch', ...at(8200) }),
+      event(2, { kind: 'delegation', delegation_id: 'd-1', text: 'Was steht heute noch' }),
+      event(3, { speaker: 'assistant', text: 'Die Müll', ...at(8400) }),
+      event(4, { text: ' an?', ...at(8400) }),
+      event(5, { speaker: 'assistant', text: 'tonne.', ...at(8600) }),
+      event(6, { text: 'Danke.', ...at(12000) }),
+    ];
+    expect(projectCallTimeline(rows).timeline.map((item) => ('text' in item ? item.text : item.type))).toEqual([
+      'Was steht heute noch an?', 'backoffice', 'Die Mülltonne.', 'Danke.',
+    ]);
+  });
+
   it('links a question and answer to the delegation in its original transcript position', () => {
     const rows = [
       event(1, { text: 'Schwimmbad?' }),

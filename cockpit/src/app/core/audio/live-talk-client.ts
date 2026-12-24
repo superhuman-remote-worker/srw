@@ -28,7 +28,6 @@
  * An instance is one talk. `start()` rejects when no talk came about, `onEnd`
  * is called once when one is over, and both leave the microphone released.
  */
-
 /** Version of the audio socket's contract this file speaks. */
 export const LIVE_TALK_VERSION = 1;
 
@@ -73,6 +72,39 @@ export interface LiveTalkLine {
   speaker: 'user' | 'assistant';
   text: string;
   final: boolean;
+}
+
+/**
+ * What is said arrives in pieces, often of half a word, and the last piece of
+ * one side may come when the other has already begun: "… noch an", "Die Müll",
+ * "?", "tonne …". The talk's own clock tells such a piece from something new:
+ * measured, it starts 0 to 0.2 s after its speaker's last one, and a new
+ * sentence seconds later.
+ */
+export interface SpokenAt {
+  start_ms?: unknown;
+  end_ms?: unknown;
+}
+
+const CONTINUES_MS = 500;
+
+/** From the end of `before` to the start of `piece`; null when it is not known. */
+function pauseMs(before: SpokenAt, piece: SpokenAt): number | null {
+  const [began, ended, begins] = [before.start_ms, before.end_ms, piece.start_ms];
+  const known = typeof began === 'number' && typeof ended === 'number' && typeof begins === 'number';
+  return known && begins > began ? begins - ended : null;
+}
+
+/** Whether `piece` goes on where the same speaker's `before` ended. */
+export function continues(before: SpokenAt, piece: SpokenAt): boolean {
+  const pause = pauseMs(before, piece);
+  return pause !== null && pause <= CONTINUES_MS;
+}
+
+/** The space between `text` and a piece after it: a piece brings its own, but not always after a pause. */
+export function spaceBetween(text: string, before: SpokenAt, piece: SpokenAt, words: string): string {
+  const pause = pauseMs(before, piece);
+  return pause !== null && pause > CONTINUES_MS && /\S$/.test(text) && /^[\p{L}\p{N}]/u.test(words) ? ' ' : '';
 }
 
 export interface LiveTalkProblem {
@@ -413,7 +445,10 @@ export class LiveTalkClient {
   private hushed = false;
   /** The voice asked the agent and has made no sound since. */
   private asked = false;
+  /** The line that began last. */
   private said: LiveTalkLine | null = null;
+  /** The last line of each side, and the last piece of it. */
+  private readonly lastOf: Partial<Record<LiveTalkLine['speaker'], { line: LiveTalkLine; piece: Record<string, unknown> }>> = {};
   private away: ReturnType<typeof setTimeout> | undefined;
 
   constructor(private readonly options: LiveTalkOptions) {
@@ -747,10 +782,10 @@ export class LiveTalkClient {
     const event = parse(data);
     switch (event?.['type']) {
       case 'session.input_transcript.delta':
-        this.say('user', event['delta']);
+        this.say('user', event);
         break;
       case 'session.output_transcript.delta':
-        this.say('assistant', event['delta']);
+        this.say('assistant', event);
         break;
       case 'session.delegation.created':
         this.asked = true;
@@ -767,19 +802,26 @@ export class LiveTalkClient {
     }
   }
 
-  /** What one side says is one line until the other side speaks. */
-  private say(speaker: LiveTalkLine['speaker'], delta: unknown): void {
+  /**
+   * What one side says is one line until the other side speaks. The end of it
+   * may come after that; it goes where it belongs and leaves the other line open.
+   */
+  private say(speaker: LiveTalkLine['speaker'], piece: Record<string, unknown>): void {
+    const delta = piece['delta'];
     if (typeof delta !== 'string') return;
-    const last = this.said;
-    if (last?.speaker === speaker) {
-      this.said = { ...last, text: last.text + delta };
+    const [last, own] = [this.said, this.lastOf[speaker]];
+    let line: LiveTalkLine;
+    if (own && (last?.speaker === speaker || continues(own.piece, piece))) {
+      line = { ...own.line, text: own.line.text + spaceBetween(own.line.text, own.piece, piece, delta) + delta };
     } else {
       if (!delta.trim()) return;
       if (last) this.options.onTranscript?.({ ...last, final: true });
-      const id = String(Number(last?.id ?? 0) + 1);
-      this.said = { id, speaker, text: delta.trimStart(), final: false };
+      line = { id: String(Number(last?.id ?? 0) + 1), speaker, text: delta.trimStart(), final: false };
     }
-    this.options.onTranscript?.(this.said);
+    this.lastOf[speaker] = { line, piece };
+    const open = !last || Number(line.id) >= Number(last.id);
+    if (open) this.said = line;
+    this.options.onTranscript?.({ ...line, final: !open });
   }
 
   /** The next 50 ms of both: whether the voice speaks, and whether it paused. */
