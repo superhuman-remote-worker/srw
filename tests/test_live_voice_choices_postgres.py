@@ -386,7 +386,12 @@ class TestWhatAFormMustKnow:
             "temperature",
             "max_output_tokens",
         }
-        assert top("tts", "elevenlabs") == {"speed"}
+        assert top("tts", "elevenlabs") == {
+            "stability",
+            "similarity_boost",
+            "speed",
+            "style",
+        }
         assert top("tts", "openai-speech") == {"speed", "instructions"}
 
 
