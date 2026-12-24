@@ -99,7 +99,11 @@ the jobs it creates. It can change them through manifests only. With
 `resources:write`, `POST /api/manifests/apply` and
 `DELETE /api/resources/{id}` change what you could change in the Cockpit: your
 own account, and projects where you are an editor or the owner. The shared
-catalog stays with admins. Creating, changing or deleting a project, expert,
+catalog stays with admins. To change a resource that exists, `apply` needs the
+version you read: `expected_versions` maps its identity, `Kind/Scope/scope
+name/name`, to its `resourceVersion`, for example
+`{"Expert/Account/<user id>/front-desk": 4}`. Without it the answer is `409`.
+Creating, changing or deleting a project, expert,
 skill, connector or model through its own route (for example
 `PATCH /api/projects/{id}`) still needs `admin`.
 
