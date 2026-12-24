@@ -13,6 +13,7 @@ command.
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import threading
 from datetime import datetime, timedelta, timezone
@@ -629,14 +630,20 @@ def control_that_claims(db, w):
 
 
 @pytest.mark.asyncio
-async def test_a_claim_taken_during_the_capture_keeps_the_pod(db):
+async def test_a_claim_taken_during_the_capture_keeps_the_pod(db, caplog):
     w = await waiting_pod_job(db)
     control = control_that_claims(db, w)
     w.snapshots.hook = control.claim
 
-    outcome = await w.service.release_job(str(w.job_id))
+    with caplog.at_level(logging.INFO, logger=release_module.logger.name):
+        outcome = await w.service.release_job(str(w.job_id))
 
     assert outcome == ReleaseOutcome("abandoned", "completion_open")
+    # The log names the kind of work, which the reason does not.
+    [line] = [
+        r.getMessage() for r in caplog.records if "control_claim" in r.getMessage()
+    ]
+    assert str(w.job_id) in line
     assert w.snapshots.authority_answers == [False]
     assert w.snapshots.checksums == []
     await assert_nothing_deleted(db, w)
@@ -663,9 +670,10 @@ async def test_a_claim_taken_after_the_verify_keeps_the_pod(db):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("lane", ["stateless", "pinned"])
 async def test_after_the_settle_a_late_report_is_refused(db, lane):
-    """The other order: the workspace fell asleep first. The worker (or the
-    agent) that ran the job before its wait reports late: its fence is gone,
-    so no command is written that nothing could finish."""
+    """The other order: the workspace fell asleep first, then the worker (or
+    the agent) that ran the job before its wait reports late. Its fence went
+    when the wait began, not with the release; this proves that a release
+    gives none back, so no command is written that would need the Pod."""
     w = await waiting_pod_job(db)
     fence = {"lease_token": None, "agent_id": str(uuid4())}
     if lane == "stateless":
@@ -675,6 +683,7 @@ async def test_after_the_settle_a_late_report_is_refused(db, lane):
     assert await w.service.release_job(str(w.job_id)) == ReleaseOutcome(
         "released", "ok"
     )
+    assert len(w.cluster.deletes) == 1 and "pod" not in w.cluster.resources
 
     with pytest.raises(CompletionFenceRejected):
         await accept_completion_command(

@@ -387,9 +387,15 @@ async def record_idle_release(
 
         # In a statement of its own after the row lock, so that a command
         # accepted or a control claimed before it is seen.
-        if await unfinished_execution_work_on_conn(
+        open_work = await unfinished_execution_work_on_conn(
             conn, job_id=job_uuid, context=context
-        ):
+        )
+        if open_work is not None:
+            logger.info(
+                "Idle release of job %s waits for unfinished work: %s",
+                job_uuid,
+                open_work,
+            )
             return "completion_open"
 
         if await _shared_child_exists(conn, job_uuid, workspace.get("pod_name")):
@@ -495,17 +501,17 @@ async def idle_release_authority(pool, *, job_id: str, release_id: str) -> bool:
 
 async def idle_release_stopped_by_open_work(
     pool, *, job_id: str, release_id: str
-) -> bool:
-    """Whether unfinished execution work alone ends the release's authority.
+) -> UnfinishedWork | None:
+    """The unfinished execution work that alone ends the release's authority.
 
-    False while the release may go on, and when anything else that
+    None while the release may go on, and when anything else that
     :func:`idle_release_authority` checks has changed: then somebody acted,
     and work that is open now came with that.
     """
     as_recorded, open_work = await _release_standing(
         pool, job_id=job_id, release_id=release_id
     )
-    return as_recorded and open_work is not None
+    return open_work if as_recorded else None
 
 
 async def _release_standing(

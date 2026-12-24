@@ -4604,6 +4604,65 @@ async def test_the_settle_is_admitted_once_the_work_is_gone(db, monkeypatch, wor
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("work", ["claim", "command"])
+async def test_the_settle_waits_for_work_that_is_just_being_written(
+    db, monkeypatch, work
+):
+    """Two connections overlap: a control claims the job (or a report is
+    accepted) in a transaction that is still open when the settle asks. The
+    settle waits for the job's row, sees the work once it is committed, and
+    is refused."""
+    from orchestrator.services.completion_control import CompletionControl
+    from tests.test_container_idle_release_store_real_postgres import add_command
+
+    job_id, record = await _idle_release_job(db, monkeypatch)
+    async with db.acquire() as conn:
+        writing = conn.transaction()
+        await writing.start()
+
+        @asynccontextmanager
+        async def this_connection():
+            yield conn
+
+        if work == "claim":
+            await CompletionControl(
+                MagicMock(acquire=this_connection), AsyncMock()
+            ).claim_job(
+                job_id,
+                source="public_resume",
+                expected_status="pending_review",
+                expected_lane="pinned",
+            )
+        else:
+            # As accept_completion_command: the job's row first.
+            await conn.fetchrow("SELECT id FROM jobs WHERE id=$1 FOR UPDATE", job_id)
+            await add_command(conn, job_id, "pending")
+
+        settle = asyncio.create_task(
+            _prepare_idle_release_intent(
+                db,
+                job_id,
+                record.runtime_incarnation,
+                _fence_of(record),
+                require_idle_owner=True,
+            )
+        )
+        async with asyncio.timeout(10):
+            while not await db.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity "
+                "WHERE datname=current_database() AND wait_event_type='Lock')"
+            ):
+                assert not settle.done()
+                await asyncio.sleep(0.02)
+        await writing.commit()
+
+        assert await asyncio.wait_for(settle, 10) is None
+    _, _, intents = await _owner_writes(db, job_id)
+    assert intents == 0
+    assert (await _workspace_of(db, job_id))["status"] == "ready"
+
+
+@pytest.mark.asyncio
 async def test_idle_release_intent_is_refused_with_an_assigned_agent(db, monkeypatch):
     job_id, record = await _idle_release_job(db, monkeypatch)
     agent_id = await db.fetchval(

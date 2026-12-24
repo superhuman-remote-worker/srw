@@ -125,8 +125,8 @@ class World:
         # An exception in the list is raised.
         self.authority: list = [True]
         self.authority_calls: list[tuple[str, str]] = []
-        # Whether unfinished execution work alone took the authority away.
-        self.open_work: bool | BaseException = False
+        # The unfinished execution work that alone took the authority away.
+        self.open_work: str | BaseException | None = None
         self.identity = WorkspaceTeardownIdentity(
             pod_uid=POD_UID, pvc_uid=None, service_uid=None
         )
@@ -765,7 +765,7 @@ def _authority_unreadable_before_quiesce(world):
 
 def _open_work_before_quiesce(world):
     world.authority = [False]
-    world.open_work = True
+    world.open_work = "worker_batch"
 
 
 def _open_work_unreadable_before_quiesce(world):
@@ -775,7 +775,7 @@ def _open_work_unreadable_before_quiesce(world):
 
 def _open_work_during_capture(world):
     _person_during_capture(world)
-    world.open_work = True
+    world.open_work = "command"
 
 
 def _capture_failed(world):

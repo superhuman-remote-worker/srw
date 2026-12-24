@@ -1738,9 +1738,15 @@ class ContainerIdleReleaseService:
                 authority = await self._read_authority(job_id, record)
             if authority:
                 return fallback
-            if await idle_release_stopped_by_open_work(
+            open_work = await idle_release_stopped_by_open_work(
                 self._db, job_id=job_id, release_id=record.release_id
-            ):
+            )
+            if open_work is not None:
+                logger.info(
+                    "Idle release of job %s stops for unfinished work: %s",
+                    job_id,
+                    open_work,
+                )
                 return "completion_open"
         except Exception:
             logger.warning(

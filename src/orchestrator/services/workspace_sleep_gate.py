@@ -2,8 +2,8 @@
 
 A job that waits for a person can still have a command of its own being
 finished: a completion report nobody has worked off yet, a control (a Resume,
-an Approve, a Cancel) between its claim and its last write, or a worker that
-still holds the job's batch. Taking the Pod away under such work loses its
+an Approve, a Cancel) between its claim and its last write, or a live worker
+that still holds the job's batch. Taking the Pod away under such work loses its
 result or leaves the job hanging. Every place that decides whether a job's
 workspace may be released asks here, in the statement or the transaction that
 decides:
@@ -24,6 +24,7 @@ from typing import Any, Literal
 from uuid import UUID
 
 from orchestrator.services.completion_control import completion_control_claim_active
+from shared.run_queue import REAPER_GRACE_SECONDS
 
 UnfinishedWork = Literal["command", "control_claim", "worker_batch"]
 
@@ -43,17 +44,24 @@ def unfinished_command_sql(job: str) -> str:
 
 
 def leased_worker_batch_sql(job: str) -> str:
-    """The SQL condition "a worker holds this job's batch".
+    """The SQL condition "a live worker holds this job's batch".
 
-    ``job`` as for :func:`unfinished_command_sql`. A plain read of the queue
-    row, never a locking one: the order of locks is queue, then job, and the
-    callers hold the job's row.
+    ``job`` as for :func:`unfinished_command_sql`. The lease counts until the
+    reaper would take it from a silent worker: its expiry plus
+    ``REAPER_GRACE_SECONDS``. The row alone is not enough: the reaper leaves
+    the lease of a worker that got its bundle and died as it is while the job
+    waits for a person, so the row stays ``leased`` for good.
+
+    A plain read of the queue row, never a locking one: the order of locks is
+    queue, then job, and the callers hold the job's row.
     """
     return (
         "EXISTS (SELECT 1 FROM run_queue leased_batch "
         f"WHERE leased_batch.unit_id = {job} "
         "AND leased_batch.unit_kind = 'worker_batch' "
-        "AND leased_batch.state = 'leased')"
+        "AND leased_batch.state = 'leased' "
+        "AND leased_batch.leased_until > "
+        f"clock_timestamp() - make_interval(secs => {REAPER_GRACE_SECONDS}))"
     )
 
 

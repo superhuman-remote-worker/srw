@@ -23,11 +23,15 @@ from orchestrator.services.container_idle_release_store import (
     idle_release_stopped_by_open_work,
     record_idle_release,
 )
+from orchestrator.services.run_queue_reaper import reap_cycle
 from orchestrator.services.workspace_access_leases import (
     acquire_access_lease,
     close_access_lease,
 )
 from orchestrator.services.workspace_sleep_gate import unfinished_work_in_row
+from shared.run_queue import REAPER_GRACE_SECONDS
+from shared.worker_queue import claim_worker_batch, record_worker_bundle_authorized
+from shared.workspace_contract import workspace_runtime_authority_digest
 from tests.test_container_idle_wait_real_postgres import (
     _schema_applied,  # noqa: F401
     db as _db_fixture,
@@ -52,6 +56,7 @@ ELAPSED = 1.1
 SAME_CLOCK_WAIT = 2
 SAME_CLOCK_ELAPSED = 2.2
 FAR_WAIT = 900
+STORE_LOGGER = "orchestrator.services.container_idle_release_store"
 
 SNAPSHOT = {
     "checksum_sha256": "a" * 64,
@@ -146,6 +151,14 @@ async def set_workspace(db, job_id, **fields):
 #: Every kind of unfinished execution work: a completion command in each open
 #: state, the claim of a control, and a worker batch that a worker holds.
 OPEN_WORK = ("pending", "finalizing", "parked", "claim", "leased")
+#: What the log calls each of them.
+WORK_NAMES = {
+    "pending": "command",
+    "finalizing": "command",
+    "parked": "command",
+    "claim": "control_claim",
+    "leased": "worker_batch",
+}
 
 
 async def add_command(db, job_id, state):
@@ -172,17 +185,20 @@ async def add_command(db, job_id, state):
     )
 
 
-async def add_worker_batch(db, job_id, state):
-    """The job's worker queue row; the job moves to the stateless lane."""
+async def add_worker_batch(db, job_id, state, *, seconds_left=3600):
+    """The job's worker queue row; the job moves to the stateless lane. A
+    ``leased`` one has a lease with ``seconds_left``."""
     await db.execute("UPDATE jobs SET execution_lane='stateless' WHERE id=$1", job_id)
     await db.execute(
         "INSERT INTO run_queue(unit_id,unit_kind,state,lease_token,input_seq,"
         "consumed_seq,leased_by,leased_until) "
         "VALUES($1,'worker_batch',$2::text,11,1,0,"
         "CASE WHEN $2::text='leased' THEN 'worker-pod' END,"
-        "CASE WHEN $2::text='leased' THEN now()+interval '1 hour' END)",
+        "CASE WHEN $2::text='leased' THEN "
+        "clock_timestamp()+make_interval(secs => $3::float8) END)",
         job_id,
         state,
+        float(seconds_left),
     )
 
 
@@ -202,13 +218,17 @@ async def add_control_claim(db, job_id, *, seconds_left):
 
 async def start_work(db, job_id, kind):
     """One of :data:`OPEN_WORK`, or its finished counterpart: ``done``,
-    ``expired_claim``, ``queued_unit``."""
+    ``expired_claim``, ``queued_unit``, ``expired_lease``."""
     if kind == "claim":
         await add_control_claim(db, job_id, seconds_left=3600)
     elif kind == "expired_claim":
         await add_control_claim(db, job_id, seconds_left=-1)
     elif kind == "leased":
         await add_worker_batch(db, job_id, "leased")
+    elif kind == "expired_lease":
+        await add_worker_batch(
+            db, job_id, "leased", seconds_left=-REAPER_GRACE_SECONDS - 1
+        )
     elif kind == "queued_unit":
         await add_worker_batch(db, job_id, "queued")
     else:
@@ -485,18 +505,23 @@ async def test_the_inherit_flag_refuses_without_a_pod_name(db):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("work", OPEN_WORK)
-async def test_open_work_refuses_the_record(db, work):
+async def test_open_work_refuses_the_record(db, caplog, work):
     job_id = await eligible_job(db)
     await start_work(db, job_id, work)
 
-    assert await record_idle_release(db, job_id=job_id, wait_seconds=1) == (
-        "completion_open"
-    )
+    with caplog.at_level(logging.INFO, logger=STORE_LOGGER):
+        assert await record_idle_release(db, job_id=job_id, wait_seconds=1) == (
+            "completion_open"
+        )
     assert "idle_release" not in (await job_row(db, job_id))["context"]
+    [line] = [r.getMessage() for r in caplog.records if r.name == STORE_LOGGER]
+    assert str(job_id) in line and WORK_NAMES[work] in line
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("work", ["done", "expired_claim", "queued_unit"])
+@pytest.mark.parametrize(
+    "work", ["done", "expired_claim", "queued_unit", "expired_lease"]
+)
 async def test_finished_work_does_not(db, work):
     job_id = await eligible_job(db)
     await start_work(db, job_id, work)
@@ -505,6 +530,69 @@ async def test_finished_work_does_not(db, work):
         await record_idle_release(db, job_id=job_id, wait_seconds=1),
         IdleReleaseRecord,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["pending_review", "waiting_for_reply"])
+async def test_the_lease_of_a_dead_worker_does_not_keep_the_job_awake(db, status):
+    """A worker claimed the job, got its bundle, brought the job to its wait
+    and died before it gave the batch back. The reaper leaves such a lease
+    alone for as long as the job waits, so nothing ever ends it: only its
+    expiry says that nobody works on the job any more."""
+    job_id = await waiting_job(db, "paused")
+    await db.execute(
+        "UPDATE jobs SET execution_lane='stateless',"
+        """config_override='{"workspace":{"backend":"sandbox"}}'::jsonb """
+        "WHERE id=$1",
+        job_id,
+    )
+    admitted, _ = await db.admit_stateless_worker_job(
+        str(job_id), fair_key=None, priority=5
+    )
+    assert admitted
+    claim = await claim_worker_batch(db, pod_name="worker", affinity_grace_seconds=0)
+    assert claim is not None and claim.unit_id == job_id
+    digest = workspace_runtime_authority_digest(
+        await job_row(db, job_id), vm_mode="external"
+    )
+    assert digest is not None
+    async with db.acquire() as conn:
+        assert await record_worker_bundle_authorized(
+            conn,
+            job_id=job_id,
+            lease_token=claim.lease_token,
+            authority_digest=digest,
+        )
+    await set_status(db, job_id, status)
+    assert await reconcile(db, job_id) == "entered"
+    await asyncio.sleep(ELAPSED)
+
+    async def record():
+        return await record_idle_release(db, job_id=job_id, wait_seconds=1)
+
+    async def lease_ran_out(seconds_ago):
+        await db.execute(
+            "UPDATE run_queue SET leased_until="
+            "clock_timestamp()-make_interval(secs => $2::float8) WHERE unit_id=$1",
+            job_id,
+            float(seconds_ago),
+        )
+
+    assert await record() == "completion_open"
+    # A late heartbeat may still renew it: the reaper would wait as well.
+    await lease_ran_out(REAPER_GRACE_SECONDS - 15)
+    assert await record() == "completion_open"
+
+    await lease_ran_out(REAPER_GRACE_SECONDS + 1)
+    async with db.acquire() as conn:
+        await reap_cycle(conn)
+    unit = await db.fetchrow(
+        "SELECT state,lease_token FROM run_queue WHERE unit_id=$1", job_id
+    )
+    assert (unit["state"], unit["lease_token"]) == ("leased", claim.lease_token)
+    assert (await job_row(db, job_id))["status"] == status
+
+    assert isinstance(await record(), IdleReleaseRecord)
 
 
 @pytest.mark.asyncio
@@ -978,11 +1066,11 @@ async def test_the_authority_ends_with_open_work(db, work):
     job_id, record = await recorded_job(db)
     release = {"job_id": job_id, "release_id": record.release_id}
     assert await authority(db, job_id, record)
-    assert not await idle_release_stopped_by_open_work(db, **release)
+    assert await idle_release_stopped_by_open_work(db, **release) is None
 
     await start_work(db, job_id, work)
     assert not await authority(db, job_id, record)
-    assert await idle_release_stopped_by_open_work(db, **release)
+    assert await idle_release_stopped_by_open_work(db, **release) == WORK_NAMES[work]
 
     await remove_work(db, job_id)
     assert await authority(db, job_id, record)
@@ -996,8 +1084,11 @@ async def test_open_work_is_not_the_reason_once_a_person_acted(db):
     await start_work(db, job_id, "leased")
 
     assert not await authority(db, job_id, record)
-    assert not await idle_release_stopped_by_open_work(
-        db, job_id=job_id, release_id=record.release_id
+    assert (
+        await idle_release_stopped_by_open_work(
+            db, job_id=job_id, release_id=record.release_id
+        )
+        is None
     )
 
 
