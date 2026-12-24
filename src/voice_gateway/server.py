@@ -25,6 +25,7 @@ from shared.live_voice.push import (
     is_installed,
 )
 from shared.live_voice.schema import Refused
+from shared.live_voice.tryout import MAX_TEST_BYTES, TESTS_VERSION
 from voice_gateway.audio_socket import SocketSource, call_headers
 from voice_gateway.config import Config
 from voice_gateway.engines import about, build_engines, cascade
@@ -33,6 +34,7 @@ from voice_gateway.places import Places
 from voice_gateway.scripted import ScriptedCallSource
 from voice_gateway.session import ProtocolError, Session
 from voice_gateway.sources import build_sources
+from voice_gateway.tryouts import STOPPED, Tryouts
 
 # One line per call event: session id, line, outcome. Never phone numbers,
 # instructions or anything the caller or the voice says.
@@ -81,17 +83,20 @@ async def object_body(request: web.Request) -> dict:
     return body
 
 
-async def pushed_body(request: web.Request) -> object:
+async def pushed_body(
+    request: web.Request,
+    most: int = MAX_PUSH_BYTES,
+    too_large: str = "pipeline_too_large",
+    what: str = "A voice",
+) -> object:
     """The JSON of a pushed voice. It holds keys, so no error tells more of it
     than that it is not JSON."""
     raw = bytearray()
     async for piece in request.content.iter_chunked(16 * 1024):
         raw += piece
-        if len(raw) > MAX_PUSH_BYTES:
+        if len(raw) > most:
             raise ProtocolError(
-                413,
-                "pipeline_too_large",
-                f"A voice may be at most {MAX_PUSH_BYTES // 1024} KiB.",
+                413, too_large, f"{what} may be at most {most // 1024} KiB."
             )
     try:
         body = json.loads(raw)
@@ -149,6 +154,7 @@ class Gateway:
         self.usage_interval_s = usage_interval_s
         self.sessions: dict[str, Session] = {}
         self.places = Places(self.engines, self.sessions, config.max_sessions)
+        self.tryouts = Tryouts(self)
         #: Whether a talk may bring a voice of its own (``push``).
         self.own_voices = cascade.available()
         self.tasks: set[asyncio.Task] = set()
@@ -158,6 +164,7 @@ class Gateway:
             middlewares=[errors, self.authorize], client_max_size=1024 * 1024
         )
         self.app.router.add_get("/v1/models", self.models)
+        self.app.router.add_post("/v1/live/tests", self.test)
         self.app.router.add_post("/v1/live/sessions", self.create)
         self.app.router.add_post("/v1/live/sessions/{sid}/pipeline", self.push)
         self.app.router.add_post("/v1/live/sessions/{sid}/{action}", self.control)
@@ -214,6 +221,7 @@ class Gateway:
                 self.http = None
 
     async def shutdown(self, app) -> None:
+        self.tryouts.end(STOPPED)
         tasks = tuple(self.tasks)
         for task in tasks:
             task.cancel()
@@ -229,12 +237,14 @@ class Gateway:
         """The profiles as an OpenAI-style model list, each declaring
         ``live_voice``: SRW's Admin → Models tests the endpoint and imports
         the profiles from it, whatever they are named, and a page shows and
-        copies what is behind each (``about``). ``pipeline`` says that a talk may bring a
-        voice of its own, and which message (``push``)."""
+        copies what is behind each (``about``). ``pipeline`` says that a talk
+        may bring a voice of its own, and which message (``push``); ``tests``
+        that a voice can be tried out (``tryouts.py``)."""
         ability = {"pipeline": PIPELINE_VERSION} if self.own_voices else {}
         return web.json_response(
             {
                 "object": "list",
+                "tests": TESTS_VERSION,
                 **ability,
                 "data": [
                     {
@@ -292,9 +302,9 @@ class Gateway:
             replay_window_s=self.replay_window_s,
             record=self.config.test_control,
             session_id=session_id,
-            admit=self.places.take,
+            admit=self.tryouts.take,
         )
-        self.places.take(session, model, servers)
+        self.tryouts.take(session, model, servers)
         self.sessions[session.id] = session
         logger.info(
             "call %s ringing on %s",
@@ -417,7 +427,8 @@ class Gateway:
         creator that names the ``session_id`` may ask again: the talk and its
         ticket stay the same until a page has used it. ``model``, the profile
         the accept will name, makes sure of its place now instead of then;
-        ``pipeline`` says that the talk gets a voice of its own."""
+        ``pipeline`` says that the talk gets a voice of its own. ``test``
+        stands alone: the gateway itself accepts such a talk (``tryouts.py``)."""
         if self.socket is None:
             raise ProtocolError(
                 404, "no_audio_socket", "This gateway has no audio socket."
@@ -451,6 +462,15 @@ class Gateway:
             raise ProtocolError(
                 400, "unsupported_transport", "transport.type must be websocket"
             )
+        if "test" in body:
+            if other := body.keys() & {"line", "caller", "model", "pipeline"}:
+                raise ProtocolError(
+                    400,
+                    "invalid_test",
+                    f"{min(other)} does not stand beside test",
+                    min(other),
+                )
+            return self.offer(self.tryouts.talk(body["test"], session_id))
         if line is not None and not isinstance(line, str):
             raise ProtocolError(400, "invalid_line", "line must be a line's name")
         caller = body.get("caller", "browser")
@@ -531,6 +551,11 @@ class Gateway:
             "" if part is None else " and a backup",
         )
         return web.Response(status=200)
+
+    async def test(self, request: web.Request) -> web.StreamResponse:
+        """A voice tried out in writing, answered line by line."""
+        body = await pushed_body(request, MAX_TEST_BYTES, "test_too_large", "A test")
+        return await self.tryouts.written(request, body)
 
     def voice(self, part: dict, at: str) -> cascade.CascadeFactory:
         """One voice of a push: put together, or named and installed here."""

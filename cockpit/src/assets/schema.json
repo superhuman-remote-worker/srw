@@ -3091,13 +3091,147 @@
             "prompt": {
               "type": "string",
               "description": "How the voice speaks (plain prose)."
-            }
+            },
+            "test": { "$ref": "#/$defs/voiceTest" }
           },
           "required": ["engine"],
           "additionalProperties": false
         }
       },
       "required": ["driver", "live"]
+    },
+    "voiceTest": {
+      "description": "Sentences to try the voice out with, kept with it. No job and no talk ever gets them. `knows`: what the assistant knows in the test, one of an example SRW ships (`example`), a live automation (`automation`) or own texts. This is `shared.live_voice.tryout.TEST_SCHEMA`.",
+      "type": "object",
+      "properties": {
+        "knows": {
+          "type": "object",
+          "properties": {
+            "example": {
+              "type": "string",
+              "maxLength": 200,
+              "minLength": 1,
+              "pattern": "^[^\\s\\x00-\\x1f\\x7f]([^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?$"
+            },
+            "automation": {
+              "type": "string",
+              "maxLength": 200,
+              "minLength": 1,
+              "pattern": "^[^\\s\\x00-\\x1f\\x7f]([^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?$"
+            },
+            "persona": {
+              "type": "string",
+              "maxLength": 48000
+            },
+            "facts": {
+              "type": "string",
+              "maxLength": 48000
+            },
+            "greeting": {
+              "type": "string",
+              "maxLength": 1400
+            }
+          },
+          "additionalProperties": false
+        },
+        "situations": {
+          "type": "array",
+          "maxItems": 50,
+          "items": {
+            "type": "object",
+            "properties": {
+              "say": {
+                "type": "string",
+                "maxLength": 1000,
+                "minLength": 1,
+                "pattern": "\\S",
+                "description": "What a caller says."
+              },
+              "handover": {
+                "enum": [
+                  "must",
+                  "must_not",
+                  "either"
+                ],
+                "description": "Whether the voice must hand it over."
+              },
+              "must_say": {
+                "type": "array",
+                "maxItems": 20,
+                "items": {
+                  "type": "string",
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "pattern": "^[^|]*\\w[^|]*(\\|[^|]*\\w[^|]*)*$"
+                },
+                "description": "Words the voice must say, the answer it passes on included; a|b for either."
+              },
+              "must_not_say": {
+                "type": "array",
+                "maxItems": 20,
+                "items": {
+                  "type": "string",
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "pattern": "^[^|]*\\w[^|]*(\\|[^|]*\\w[^|]*)*$"
+                },
+                "description": "Words it must not say."
+              },
+              "answer": {
+                "type": "string",
+                "maxLength": 1500,
+                "minLength": 1,
+                "pattern": "\\S",
+                "description": "What comes back when it hands this over."
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "say",
+              "handover"
+            ]
+          }
+        },
+        "answers": {
+          "type": "array",
+          "maxItems": 50,
+          "items": {
+            "type": "object",
+            "properties": {
+              "keywords": {
+                "type": "array",
+                "maxItems": 20,
+                "items": {
+                  "type": "string",
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "pattern": "^[^|]*\\w[^|]*(\\|[^|]*\\w[^|]*)*$"
+                }
+              },
+              "answer": {
+                "type": "string",
+                "maxLength": 1500,
+                "minLength": 1,
+                "pattern": "\\S"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "keywords",
+              "answer"
+            ]
+          },
+          "description": "Prepared answers: the first whose words the caller said."
+        },
+        "answer": {
+          "type": "string",
+          "maxLength": 1500,
+          "minLength": 1,
+          "pattern": "\\S",
+          "description": "The answer when no other fits."
+        }
+      },
+      "additionalProperties": false
     },
     "llmPhaseOverride": {
       "type": "object",

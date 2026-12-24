@@ -74,6 +74,7 @@ from voice_gateway.engines.cascade.failures import (
     NOT_REACHED,
     UNREADABLE,
     StageFailure,
+    codes,
     is_permanent,
     is_text,
     refused,
@@ -123,6 +124,8 @@ WHISPER_PHANTOMS = frozenset(
 )
 
 
+#: For the requests of the recognition and the voice.
+HTTP_TIMEOUT = aiohttp.ClientTimeout(total=60, sock_connect=5, sock_read=20)
 #: Models whose missing settings the log already named.
 _named: set[tuple[str, str]] = set()
 
@@ -315,7 +318,13 @@ def _llm_failure(exc: Exception, answered: bool) -> StageFailure:
     if isinstance(exc, openai.APIConnectionError):
         return StageFailure("llm", CUT_OFF if answered else NOT_REACHED, cause=exc)
     if isinstance(exc, openai.APIError):  # an error inside the stream
-        return StageFailure("llm", ERROR, permanent=is_permanent(exc.body), cause=exc)
+        return StageFailure(
+            "llm",
+            ERROR,
+            permanent=is_permanent(exc.body),
+            cause=exc,
+            codes=codes(exc.body),
+        )
     if isinstance(exc, ValueError):
         return StageFailure("llm", UNREADABLE, cause=exc)
     return StageFailure("llm", CUT_OFF if answered else NOT_REACHED, cause=exc)
