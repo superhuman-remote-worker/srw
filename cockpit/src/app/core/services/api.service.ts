@@ -148,7 +148,7 @@ import {
   TtsLibrarySetting,
 } from '../models/tts-voices';
 import {
-  ManifestApplyResult, WorkspaceBinding, WorkspaceTemplateDocument, WorkspaceTemplateItem,
+  ManifestApplyResult, ResourceDocument, ResourceItem, WorkspaceBinding, WorkspaceTemplateItem,
   WorkspaceTemplateItems, WorkspaceTemplateSpec,
 } from '../models/workspace-template.model';
 import {
@@ -2946,14 +2946,14 @@ export class ApiService {
     return this.http.get<WorkspaceTemplateItems>(`${this.baseUrl}/resources`, {params});
   }
 
-  getResource(uid: string): Observable<WorkspaceTemplateItem> {
-    return this.http.get<WorkspaceTemplateItem>(`${this.baseUrl}/resources/${uid}`);
+  getResource<Item extends ResourceItem = WorkspaceTemplateItem>(uid: string): Observable<Item> {
+    return this.http.get<Item>(`${this.baseUrl}/resources/${uid}`);
   }
 
   /** Creates or replaces a resource. An update must send the version it read,
    *  keyed `Kind/ScopeKind/ScopeName/name`; a stale one gets 409. */
   applyManifest(
-    document: WorkspaceTemplateDocument,
+    document: ResourceDocument,
     expectedVersions?: Record<string, number>,
   ): Observable<ManifestApplyResult> {
     const body: Record<string, unknown> = {source: JSON.stringify(document), format: 'json'};
