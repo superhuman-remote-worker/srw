@@ -176,6 +176,15 @@ GPT_LIVE_IDLE_INSTRUCTION = (
     "now. Otherwise say one short sentence: ask whether the caller is still "
     "there, or briefly repeat your last question."
 )
+#: What the line's pod sends while the job that answers a request is still on its
+#: way (connector ``no_job_fallback_s`` after it): the request stays open, and
+#: the job answers it when it joins. ``texts.fallback`` ends it instead.
+WAITING_INSTRUCTION = (
+    "Tell the caller in one short sentence that the answer to their last request "
+    "takes a little longer, that you will tell them as soon as you have it, and "
+    "that they can ask something else meanwhile. Do not guess the answer, and do "
+    "not delegate the request again."
+)
 #: What the voice says first when the job's expert has no greeting. It names no
 #: language: the voice knows from its instructions which one it speaks.
 DEFAULT_GREETING_INSTRUCTION = (

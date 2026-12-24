@@ -1,7 +1,5 @@
-import type {Page} from '@playwright/test';
-import de from '../../src/assets/i18n/de-DE.json';
-import en from '../../src/assets/i18n/en.json';
 import {FRONT_DESK, PIPELINE_MODEL, expect, fixtureState, open, picture, test} from './harness';
+import {THEMES, assertLayout, wholePicture, words} from './voice-page';
 
 /**
  * The page "Voice pipelines", and "Voice" and "Workspace" on a live
@@ -10,44 +8,8 @@ import {FRONT_DESK, PIPELINE_MODEL, expect, fixtureState, open, picture, test} f
  * LIVE_TALK_CAPTURE=<directory> also keeps a picture of every state.
  */
 
-const THEMES = {light: 'travertine', dark: 'senate'} as const;
 const FIRST = 'dddddddd-0000-4000-8000-000000000001';
 const HOUSE = 'dddddddd-0000-4000-8000-000000000003';
-const words = (): typeof en => (test.info().project.use.locale === 'de-DE' ? de : en);
-
-/** Everything a person reads or presses is on the screen and whole. */
-async function assertLayout(page: Page, state: string): Promise<void> {
-  const viewport = page.viewportSize()!;
-  const found = await page.evaluate(() => {
-    const root = document.querySelector('.route-content')!;
-    const scrolls = (element: Element | null): boolean =>
-      !!element && element !== root && (getComputedStyle(element).overflowX === 'auto' || scrolls(element.parentElement));
-    const parts = [...root.querySelectorAll('button, a, input, textarea, select, label, h1, h2, p, td, li, small, [role="alert"]')]
-      .filter((element) => element.getClientRects().length > 0 && !scrolls(element));
-    const name = (element: Element) => (element.textContent?.trim() || element.getAttribute('aria-label') || element.id).slice(0, 60);
-    return {
-      sideways: document.documentElement.scrollWidth - innerWidth,
-      outside: parts.filter((element) => {
-        const {left, right} = element.getBoundingClientRect();
-        return left < -0.5 || right > innerWidth + 0.5;
-      }).map(name),
-      cut: parts.filter((element) => !element.matches('input, textarea, select, button, label')
-        && element.scrollWidth > element.clientWidth + 1 && getComputedStyle(element).display !== 'inline').map(name),
-    };
-  });
-  const at = `${state} at ${viewport.width}x${viewport.height}`;
-  expect(found.sideways, `${at}: the page scrolls sideways`).toBeLessThanOrEqual(0);
-  expect(found.outside, `${at}: outside the screen`).toEqual([]);
-  expect(found.cut, `${at}: cut off`).toEqual([]);
-}
-
-/** A picture of the whole form: its page scrolls inside the shell. */
-async function wholePicture(page: Page, name: string, height = 1500): Promise<void> {
-  const size = page.viewportSize()!;
-  await page.setViewportSize({width: size.width, height});
-  await picture(page, name);
-  await page.setViewportSize(size);
-}
 
 for (const [look, theme] of Object.entries(THEMES)) {
   test(`the voices, ${look}`, async ({page}) => {
@@ -111,12 +73,12 @@ for (const [look, theme] of Object.entries(THEMES)) {
     const t = words().voicePipelines;
     await open(page, {path: '/voice-pipelines/new', theme});
     const pipeline = page.getByRole('button', {name: t.kind.pipeline.title});
-    await expect(pipeline).toContainText(t.kind.pipeline.later);
     await picture(page, `${look}-v10-ask`);
     await pipeline.click();
+    await page.getByRole('radio', {name: t.kind.pipeline.source.installed}).click();
     await page.getByLabel(t.form.name).fill('Workshop, Saturdays');
     await expect(page.getByRole('combobox', {name: t.form.installed}), 'the only one there is').toHaveValue(PIPELINE_MODEL);
-    await expect(page.getByText(t.kind.pipeline.later)).toBeVisible();
+    await expect(page.getByText(t.kind.pipeline.source.installedWhat)).toBeVisible();
     await assertLayout(page, 'a voice of the gateway');
     await wholePicture(page, `${look}-v11-pipeline`, 1100);
     await page.getByRole('button', {name: words().common.save, exact: true}).click();
@@ -148,6 +110,26 @@ for (const [look, theme] of Object.entries(THEMES)) {
     expect(saved.at(-1)!.body['job_shape']).toMatchObject({
       voice: 'eeeeeeee-0000-4000-8000-000000000001', voice_prompt: 'Breakfast ends at half past ten.',
     });
+  });
+
+  test(`texts too long for the voice's model, ${look}`, async ({page}) => {
+    const t = words().automations.editor;
+    const voiceWarning = "The model 'hotel-evening-front-desk-gemma-4-12b-it-qat' of the voice 'Anna, warm and slow, for the evening' reads 12,288 tokens at once. These texts leave no room for a talk: shorten them, or choose another model.";
+    await open(page, {path: `/automations?automation=${FRONT_DESK}`, theme, scenario: {voiceWarning}});
+    const knows = page.getByRole('textbox', {name: t.voiceKnows});
+    const warnings = page.getByTestId('automation-voice-warnings');
+    await knows.fill('Breakfast ends at half past ten. '.repeat(3));
+    await expect(warnings).toHaveCount(0);
+    await page.getByRole('button', {name: t.save, exact: true}).click();
+    await expect(warnings).toContainText(t.savedWithWarnings);
+    await expect(warnings).toContainText(voiceWarning);
+    await expect(warnings, 'Save stands far below it on a phone').toBeInViewport();
+    await assertLayout(page, 'a stored warning');
+    await picture(page, `${look}-v8-automation-warned`);
+    await knows.fill('Breakfast ends at half past ten.');
+    await expect(warnings).toHaveCount(0);
+    await page.getByRole('button', {name: t.save, exact: true}).click();
+    await expect(knows).toHaveCount(0);
   });
 
   test(`the workspace of a live automation, ${look}`, async ({page}) => {

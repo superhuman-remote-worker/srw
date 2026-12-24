@@ -290,22 +290,26 @@ func (x *exchange) authorize(ctx context.Context, token string, job string) int 
 	}
 	return 200
 }
-func (x *exchange) claim(ctx context.Context, id string, release bool) (bool, time.Time, error) {
+
+// claim takes, renews or releases the session's lease. The answer also says
+// whether the session's job is over and will never join (jobOver).
+func (x *exchange) claim(ctx context.Context, id string, release bool) (owned bool, until time.Time, jobOver bool, err error) {
 	var answer struct {
-		Owned bool      `json:"owned"`
-		Until time.Time `json:"lease_until"`
+		Owned   bool      `json:"owned"`
+		Until   time.Time `json:"lease_until"`
+		JobOver bool      `json:"job_over"`
 	}
 	status, err := x.call(ctx, sessionPath(id)+"/lease", map[string]any{"release": release}, &answer)
 	if err != nil || status >= 500 {
-		return false, time.Time{}, errUnavailable
+		return false, time.Time{}, false, errUnavailable
 	}
 	if status != 200 {
-		return false, time.Time{}, nil
+		return false, time.Time{}, false, nil
 	}
 	if answer.Until.IsZero() {
 		answer.Until = x.clock.Now().Add(30 * time.Second)
 	}
-	return answer.Owned && x.clock.Now().Before(answer.Until), answer.Until, nil
+	return answer.Owned && x.clock.Now().Before(answer.Until), answer.Until, answer.JobOver, nil
 }
 func sessionPath(id string) string { return "/v1/live/sessions/" + url.PathEscape(id) }
 func (x *exchange) retry(ctx context.Context, path string, body any) bool {

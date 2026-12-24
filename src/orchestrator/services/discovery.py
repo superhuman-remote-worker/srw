@@ -28,21 +28,39 @@ Each candidate carries:
 - ``supported``               — True iff family ≠ "default"
 - ``suggested_capabilities``  — best-effort capabilities[] from the ID
 - ``suggested_display_label``
+
+ElevenLabs is an endpoint, not a key: Discover on it asks
+:func:`discover_elevenlabs_models`, and the admin adds all or some.
 """
 
 from __future__ import annotations
 
 import logging
+import os
+from collections.abc import Iterable, Mapping
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
+from orchestrator.seed.llm_config import ELEVENLABS_DEFAULT_VOICE
 from orchestrator.services import family_matcher
 from orchestrator.services.llm_endpoint_probe import (
     declares_live_voice,
     is_image_generation_id,
 )
+from orchestrator.services.live.voice_models import ELEVENLABS, ELEVENLABS_KEY_ENV
+from orchestrator.services.subscription_discovery import (
+    SUPPORT_NEEDS_REVIEW,
+    SUPPORT_SUPPORTED,
+    DiscoveryResult,
+    ModelCandidate,
+)
+from orchestrator.services.tts import _elevenlabs_error_message
+from shared.hidden_credentials import hide_transport_credentials
+from shared.live_voice.row import ONLY, ROW_KEY
+from shared.tls_pinning import TlsPin, httpx_client_kwargs
 
 logger = logging.getLogger(__name__)
 
@@ -354,6 +372,127 @@ async def discover_models(provider: str, api_key: str) -> list[dict[str, Any]]:
             "discovery: %s listing failed: %s", provider, exc, exc_info=False
         )
         return []
+
+
+#: What ElevenLabs' list leaves out: it says of a model only whether it speaks.
+_ELEVENLABS_RECOGNITION = (
+    {"model_id": "scribe_v3", "name": "ElevenLabs Scribe v3"},
+    {"model_id": "scribe_v2", "name": "ElevenLabs Scribe v2"},
+)
+
+
+def _elevenlabs_candidate(
+    entry: Mapping[str, Any], rows: Mapping[str, Mapping[str, Any]]
+) -> ModelCandidate | None:
+    """One listed model; ``None`` for what SRW has no use for: voice changers,
+    and a recognition that wants an open line (the voice gateway sends
+    stretches of speech)."""
+    model_id = entry.get("model_id")
+    if not isinstance(model_id, str) or not model_id:
+        return None
+    if model_id.startswith("scribe_"):
+        if model_id.endswith(("_live", "_realtime")):
+            return None
+        capability = "whisper"
+        # Dictation speaks only OpenAI's format.
+        params = {"provider": ELEVENLABS, ROW_KEY: {ONLY: True}}
+    elif entry.get("can_do_text_to_speech") is True:
+        capability = "tts"
+        # Without a voice of its own, read-aloud with this model says nothing.
+        params = {"provider": ELEVENLABS, "voice": ELEVENLABS_DEFAULT_VOICE}
+    else:
+        return None
+    on_request = entry.get("requires_alpha_access") is True
+    row = rows.get(model_id)
+    return ModelCandidate(
+        model_id=model_id,
+        display_label=str(entry.get("name") or model_id),
+        family=ELEVENLABS,
+        capabilities=(capability,),
+        params=params,
+        support=SUPPORT_NEEDS_REVIEW if on_request else SUPPORT_SUPPORTED,
+        support_reason=(
+            "ElevenLabs gives access to this model on request" if on_request else None
+        ),
+        registered=row is not None,
+        registered_catalog_id=str(row.get("id")) if row is not None else None,
+    )
+
+
+async def discover_elevenlabs_models(
+    *,
+    base_url: str,
+    api_key: str | None,
+    catalog_rows: Iterable[Mapping[str, Any]],
+    tls_pin: TlsPin | None = None,
+) -> DiscoveryResult:
+    """The models of an ElevenLabs account that speak or recognise speech.
+
+    Address and key are read as a voice reads them
+    (``live.voice_models.stage_server``): the address may lack ``/v1``, and an
+    endpoint without a key uses the installation's. A failed listing is
+    ``ok=False``, never an empty account.
+    """
+    address = base_url.rstrip("/")
+    if not urlsplit(address).path:
+        address += "/v1"
+    url = address + "/models"
+    shown = hide_transport_credentials(url)
+    key = (api_key or os.environ.get(ELEVENLABS_KEY_ENV) or "").strip()
+    if not key:
+        return DiscoveryResult(
+            ok=False,
+            probe_url=shown,
+            error=(
+                "This endpoint has no key: set one under Admin → Models → Providers, "
+                f"or {ELEVENLABS_KEY_ENV} for the installation."
+            ),
+        )
+    try:
+        # No redirects: the key would travel with one.
+        async with httpx.AsyncClient(
+            timeout=15.0,
+            follow_redirects=False,
+            **httpx_client_kwargs(tls_pin, asynchronous=True),
+        ) as client:
+            resp = await client.get(url, headers={"xi-api-key": key})
+    except httpx.HTTPError as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        return DiscoveryResult(ok=False, probe_url=shown, error=error)
+    if resp.status_code != 200:
+        return DiscoveryResult(
+            ok=False,
+            probe_url=shown,
+            error=_elevenlabs_error_message(resp),
+            status=resp.status_code,
+        )
+    try:
+        listed = resp.json()
+    except ValueError:
+        listed = None
+    if not isinstance(listed, list):
+        return DiscoveryResult(
+            ok=False,
+            probe_url=shown,
+            error="ElevenLabs did not answer with a list of models.",
+            status=resp.status_code,
+        )
+    rows = {str(row.get("model_id")): row for row in catalog_rows}
+    found: dict[str, ModelCandidate] = {}
+    for entry in (*listed, *_ELEVENLABS_RECOGNITION):
+        candidate = (
+            _elevenlabs_candidate(entry, rows) if isinstance(entry, Mapping) else None
+        )
+        if candidate is not None:
+            found.setdefault(candidate.model_id, candidate)
+    return DiscoveryResult(
+        ok=True,
+        probe_url=shown,
+        status=resp.status_code,
+        candidates=sorted(
+            found.values(), key=lambda c: (c.support != SUPPORT_SUPPORTED, c.model_id)
+        ),
+    )
 
 
 def is_discovery_cache_fresh(cache_at: datetime | None) -> bool:

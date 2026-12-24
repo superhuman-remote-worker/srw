@@ -14,11 +14,13 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from orchestrator.services.live.direct import MAX_OFFER_CHARS
 from orchestrator.services.live.tryout import (
     VoiceTestDependencies,
     examples,
     start_test,
 )
+from orchestrator.services.live.tryout_talk import start_talk
 from shared.live_voice.tryout import MAX_RUNS, RUNS
 
 router = APIRouter()
@@ -45,6 +47,15 @@ class VoiceTestStart(BaseModel):
     mode: Literal["situations", "quick"] = "situations"
     #: How often each situation is asked.
     runs: int = Field(RUNS, ge=1, le=MAX_RUNS)
+
+
+class VoiceTalkStart(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    #: As in a test in writing.
+    live: dict[str, Any]
+    #: The page's WebRTC offer (SDP) with its microphone in it, for GPT-Live. It is
+    #: passed on to OpenAI and kept nowhere.
+    offer: str | None = Field(None, max_length=MAX_OFFER_CHARS)
 
 
 @router.get("/api/experts/voice-tests")
@@ -91,4 +102,28 @@ async def start_voice_test(
         test.events(),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@router.post("/api/experts/voice-tests/talk", status_code=201)
+async def start_voice_talk(
+    request: Request, body: VoiceTalkStart, *, deps: Deps
+) -> dict[str, Any]:
+    """Talk with a voice before it is saved. Nothing is stored and no job starts:
+    what the voice hands over gets a prepared answer from ``live.test`` after
+    ``delay_s``. The talk ends by itself after ``max_duration_s``; the caller pays
+    for its use.
+
+    ``transport`` is that of ``POST /api/automations/{id}/live-sessions``. Over the
+    gateway's socket the page is also told how long each turn took (``timing`` in
+    ``docs/voice-gateway.md``).
+
+    ``409`` with ``offer_required`` for GPT-Live without an ``offer``, and for a
+    gateway that is busy with calls or with another test (``test_running``);
+    ``422`` for a voice that cannot be used, with the ``field``; ``502`` when its
+    provider refused the talk.
+    """
+    user = await deps.require_approved_user(request)
+    return await start_talk(
+        deps.tests, body.live, offer=body.offer, user_id=str(user["id"])
     )

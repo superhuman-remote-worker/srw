@@ -39,7 +39,10 @@ or a page's talk on a GPT-Live line as well.
 
 ``POST {api_base}/live/tests`` tries a voice out in writing (``services/live/
 tryout.py``). It is answered line by line while the test runs, and closing the
-connection ends it. A gateway from before that answers 404.
+connection ends it. A gateway from before that answers 404. ``"test"`` in the
+request for a session makes a talk to try a voice (``tryout_talk.py``): the gateway
+plays the job itself. One from before that would let it ring for nobody, so it is
+asked first (``GatewayAbout.tests``).
 """
 
 from __future__ import annotations
@@ -132,6 +135,8 @@ class GatewayAbout:
 
     #: Which voices of its own a talk may bring, 0 for none.
     own_voices: int = 0
+    #: Whether a voice can be tried out at it, 0 for no.
+    tests: int = 0
     #: Its installed voices by name, each as it describes it.
     installed: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
 
@@ -183,18 +188,19 @@ def _refused(response: httpx.Response) -> GatewayRefused:
     )
 
 
+_NO_TESTS = (
+    "no_voice_tests",
+    "This voice gateway cannot try out a voice yet. Update the gateway.",
+)
+
+
 def _test_refused(response: httpx.Response) -> GatewayRefused:
     error = _error(response)
     code, message = error.get("code"), error.get("message")
     if code in ("no_pipeline", "invalid_pipeline", "pipeline_too_large"):
         return _voice_refused(response)
     if response.status_code in (404, 405):
-        return GatewayRefused(
-            409,
-            "no_voice_tests",
-            "This voice gateway cannot try out this voice in writing yet. Update the "
-            "gateway.",
-        )
+        return GatewayRefused(409, *_NO_TESTS)
     if code in ("no_text_test", "no_quick_check"):
         return GatewayRefused(409, code, str(message)[:300])
     if response.status_code in (400, 413) and code != "model_not_found":
@@ -231,6 +237,7 @@ class OpenedTest:
         await self._client.aclose()
 
 
+_CODE = re.compile(r"[a-z0-9_\-]{1,80}")
 #: The path of a field, as the gateway names one it refuses.
 _FIELD = re.compile(r"[a-z_]+(?:\[\d+\])?(?:\.[a-z_]+(?:\[\d+\])?){0,5}")
 
@@ -244,6 +251,9 @@ def _voice_refused(response: httpx.Response) -> GatewayRefused:
     at = str(error.get("param") or "").removeprefix("pipeline.")
     if not _FIELD.fullmatch(at):
         at = None
+    if code not in VOICE_REASONS and response.status_code == 409:
+        code = code if _CODE.fullmatch(str(code)) else "gateway_refused"
+        return GatewayRefused(409, code, "The voice gateway refused the voice", at)
     if code not in VOICE_REASONS:
         refused = _refused(response)
         refused.at = at
@@ -264,19 +274,29 @@ class VoiceGatewayClient:
         *,
         model: str | None,
         session_id: str | None = None,
+        test: Mapping[str, Any] | None = None,
     ) -> OpenedSession:
         """A ringing session at the line's gateway (``engine`` is what
         ``exchange.live_engine`` says of ``model``), or :class:`GatewayRefused`.
-        Without ``model`` the talk gets a voice of its own (:meth:`give_voice`)."""
+        Without ``model`` the talk gets a voice of its own (:meth:`give_voice`).
+        ``test`` is a voice to try, with the script of its job; it stands alone."""
         body: dict[str, Any] = {"transport": {"type": TRANSPORT}}
-        body |= {"pipeline": True} if model is None else {"model": model}
+        if test is not None:
+            if (await self.about(engine)).tests < 1:
+                raise GatewayRefused(409, *_NO_TESTS)
+            body["test"] = test
+        else:
+            body |= {"pipeline": True} if model is None else {"model": model}
         if session_id is not None:
             body["session_id"] = session_id
         response = await self._post(
             engine, "/live/sessions", body, timeout=OPEN_TIMEOUT_SECONDS
         )
         if response.status_code not in (200, 201):
-            raise _refused(response) if model else _voice_refused(response)
+            if test is not None and response.status_code != 404:
+                raise _test_refused(response)
+            own = not (model or test) and _error(response).get("code") in VOICE_REASONS
+            raise _voice_refused(response) if own else _refused(response)
         opened = _opened(response)
         if opened is None or (session_id and opened.session_id != session_id):
             raise GatewayRefused(
@@ -300,7 +320,7 @@ class VoiceGatewayClient:
         except ValueError:
             answer = None
         answer = answer if isinstance(answer, dict) else {}
-        models, able = answer.get("data"), answer.get("pipeline")
+        models = answer.get("data")
         ours = (
             isinstance(models, list)
             and bool(models)
@@ -308,10 +328,15 @@ class VoiceGatewayClient:
         )
         if not ours:
             return GatewayAbout()
-        if not isinstance(able, int) or isinstance(able, bool):
-            able = 0
+
+        def able(name: str) -> int:
+            version = answer.get(name)
+            whole = isinstance(version, int) and not isinstance(version, bool)
+            return max(version, 0) if whole else 0
+
         return GatewayAbout(
-            own_voices=max(able, 0),
+            own_voices=able("pipeline"),
+            tests=able("tests"),
             installed={str(model.get("id")): model for model in models},
         )
 

@@ -15,6 +15,7 @@ from orchestrator.services.live.gateway import VoiceGatewayClient
 from shared.live_voice import check_engine, engine_schema, finished_engine
 from tests.test_live_own_voices_postgres import (  # noqa: F401 (fixtures)
     KEYS,
+    _inline,
     engine,
     gateway,
     house,
@@ -27,6 +28,7 @@ from tests.test_live_start_postgres import (  # noqa: F401 (fixtures)
     desk,
     pg,
 )
+from voice_gateway.engines import build_engines
 
 
 @pytest_asyncio.fixture
@@ -291,6 +293,44 @@ class TestStartFromAnInstalledVoice:
         assert saved.status_code == 200, saved.text
 
     @pytest.mark.asyncio
+    async def test_as_the_real_gateway_tells_it(self, ask, tmp_path):
+        """Both halves of the copy: a profile an operator wrote, read by the
+        gateway and turned into a voice a job can speak with."""
+        (tmp_path / "key").write_text("of-the-operator-5")
+        address = {"base_url": "http://models.example:8000/v1"}
+        profile = {
+            "engine": "cascade",
+            "description": "Speaks slowly",
+            "language": "en",
+            "stt": {**address, "model": "hears"},
+            "llm": {**address, "model": "gemma-4-12b-it", "temperature": 0.15},
+            "tts": {
+                **address,
+                "api": "elevenlabs",
+                "model": "eleven_v4_turbo",
+                "voice": "alma-7",
+                "api_key_file": str(tmp_path / "key"),
+            },
+        }
+        real = ask.house.gateway.real
+        real.config.profiles[VOICE] = profile
+        real.engines = build_engines(real.config.profiles, real.config.base_dir)
+        response = await ask()
+        [one] = response["gateways"]
+        [voice] = one["models"]
+        assert (voice["description"], voice["problem"]) == ("Speaks slowly", None)
+        copy = voice["engine"]
+        assert (copy["llm"]["temperature"], copy["tts"]["voice"]) == (0.15, "alma-7")
+        assert "models.example" not in str(response)
+        assert "of-the-operator-5" not in str(response)
+        made = await ask.house.ask(voice=_inline(copy))
+        assert made.status_code == 200, made.text
+        frozen = (await ask.house.frozen(made.json()["id"]))["engine"]
+        # The job also has the defaults of the talking model's family.
+        extra = {k: frozen["llm"].pop(k) for k in set(frozen["llm"]) - set(copy["llm"])}
+        assert (frozen, extra) == (copy, {"top_p": 0.95, "top_k": 64})
+
+    @pytest.mark.asyncio
     async def test_the_row_made_for_voices_goes_first(self, ask):
         only = {"live_voice": {"only": True}}
         for name, params in (("aa", None), ("for-voices", only), ("zz", None)):
@@ -348,7 +388,7 @@ class TestWhatAFormMustKnow:
             words = finished.pop("barge_in")["backchannels"]
             told = dict(said[language])
             assert told.pop("backchannels") == words
-            assert told == {name: finished[name] for name in told} and len(told) == 5
+            assert told == {name: finished[name] for name in told} and len(told) == 7
 
     @pytest.mark.asyncio
     async def test_the_room_a_save_warns_with(self, ask):

@@ -64,6 +64,7 @@ from orchestrator.services.config_overrides import (
 )
 from orchestrator.schemas.inline_expert import InlineExpertSelection
 from orchestrator.services.default_experts import ExpertSelectionError
+from orchestrator.services.live.direct import MAX_OFFER_CHARS
 from orchestrator.services.live.instructions import MAX_BRIEFING_CHARS
 from orchestrator.services.live.saved_voice import (
     VOICE,
@@ -283,7 +284,7 @@ class LiveSessionStart(BaseModel):
     )
     offer: str | None = Field(
         None,
-        max_length=65_536,
+        max_length=MAX_OFFER_CHARS,
         description=(
             "The page's WebRTC offer (SDP) with its microphone in it, for a line "
             "whose voice is GPT-Live (live_start.offer_required). It is passed on "

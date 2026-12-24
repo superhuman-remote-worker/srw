@@ -20,6 +20,7 @@ import {
   CatalogProviderKind,
   LlmEndpoint,
   LlmEndpointDiscoveredModel,
+  ImportableDiscoveryResult,
   LlmEndpointDiscoveryResult,
   SubscriptionDiscoveredModel,
   SubscriptionDiscoveryResult,
@@ -115,7 +116,7 @@ function isSubscriptionEndpoint(ep: LlmEndpoint | undefined): boolean {
  * The non-OpenAI adapter(s) serving every catalog row on an endpoint
  * (SearXNG, Tavily, ElevenLabs…), or null when any row is a plain model or
  * the endpoint has no rows yet. Such a service has no `/models` route to
- * discover. Mirrors `_service_adapter` in
+ * discover, unless its endpoint is `discoverable`. Mirrors `_service_adapter` in
  * `src/orchestrator/services/provider_catalog.py`, which refuses the probe.
  */
 function serviceAdapterFor(rows: readonly CatalogModel[]): string | null {
@@ -129,20 +130,24 @@ function serviceAdapterFor(rows: readonly CatalogModel[]): string | null {
   return adapters.size > 0 ? [...adapters].sort().join(', ') : null;
 }
 
-/** The discover route answers one of two shapes; `subscription` picks them apart. */
-function isSubscriptionDiscovery(
-  result: LlmEndpointDiscoveryResult | SubscriptionDiscoveryResult,
-): result is SubscriptionDiscoveryResult {
-  return (result as SubscriptionDiscoveryResult).subscription === true;
+type ImportableDiscovery = SubscriptionDiscoveryResult | ImportableDiscoveryResult;
+
+/** Models to add in bulk (the subscription proxy, ElevenLabs), not a plain list of names. */
+function isImportableDiscovery(
+  result: LlmEndpointDiscoveryResult | ImportableDiscovery,
+): result is ImportableDiscovery {
+  const {subscription, importable} = result as Partial<SubscriptionDiscoveryResult & {importable: boolean}>;
+  return subscription === true || importable === true;
 }
 
 /**
  * The `params_json` a bulk import would store for `m`, for a single add from
- * the form: the routing block (mirrors `routing_params_block` in
+ * the form: a service's own, or the routing block (mirrors `routing_params_block` in
  * `src/shared/subscription_routing.py`, including the neutral Chat Completions
  * protocol for a needs-review model) plus the advertised output limit.
  */
-function subscriptionRoutingParams(m: SubscriptionDiscoveredModel): Record<string, unknown> {
+function importedParams(m: SubscriptionDiscoveredModel): Record<string, unknown> {
+  if (m.params) return m.params;
   const needsReview = m.support === 'needs_review';
   const isImage = (m.capability_hints ?? []).includes('image_generation');
   // An image row has no chat protocol: its wire shape is params.provider.
@@ -913,7 +918,7 @@ export function reasoningStarveWarning(ctx: number | null): string | null {
                   </div>
                 }
 
-                <!-- Subscription proxy: attributed, searchable, bulk-importable. -->
+                <!-- Subscription proxy (attributed) and ElevenLabs: searchable, bulk-importable. -->
                 @if (subscriptionModels().length > 0) {
                   @if (!subscriptionAttributionComplete()) {
                     <p class="subs-incomplete">
@@ -966,36 +971,38 @@ export function reasoningStarveWarning(ctx: number | null): string | null {
                     </app-button>
                   </div>
 
-                  <div class="subs-cap">
-                    <span class="subs-cap-label">Cap context window at</span>
-                    <app-input
-                      type="text"
-                      size="sm"
-                      [value]="importCapText()"
-                      placeholder="Model maximum"
-                      ariaLabel="Cap context window at"
-                      [invalid]="importCapInvalid()"
-                      [disabled]="importing()"
-                      (valueChange)="importCapText.set($event)"
-                    />
-                    <app-preset-chips
-                      data-testid="import-cap-presets"
-                      [options]="tokenPresetOptions"
-                      [value]="importCapValue()"
-                      [emptyLabel]="'admin.catalog.presets.modelMaximum' | transloco"
-                      [disabled]="importing()"
-                      [ariaLabel]="'admin.catalog.presets.contextCap' | transloco"
-                      (picked)="pickImportCap($event)"
-                    />
-                    <span class="muted">
-                      @if (importCapInvalid()) {
-                        Enter a token count such as 200k or 200000.
-                      } @else {
-                        Each model added in bulk gets the smaller of this and its own
-                        maximum. Leave empty to keep each model's maximum.
-                      }
-                    </span>
-                  </div>
+                  @if (selectedIsSubscription()) {
+                    <div class="subs-cap">
+                      <span class="subs-cap-label">Cap context window at</span>
+                      <app-input
+                        type="text"
+                        size="sm"
+                        [value]="importCapText()"
+                        placeholder="Model maximum"
+                        ariaLabel="Cap context window at"
+                        [invalid]="importCapInvalid()"
+                        [disabled]="importing()"
+                        (valueChange)="importCapText.set($event)"
+                      />
+                      <app-preset-chips
+                        data-testid="import-cap-presets"
+                        [options]="tokenPresetOptions"
+                        [value]="importCapValue()"
+                        [emptyLabel]="'admin.catalog.presets.modelMaximum' | transloco"
+                        [disabled]="importing()"
+                        [ariaLabel]="'admin.catalog.presets.contextCap' | transloco"
+                        (picked)="pickImportCap($event)"
+                      />
+                      <span class="muted">
+                        @if (importCapInvalid()) {
+                          Enter a token count such as 200k or 200000.
+                        } @else {
+                          Each model added in bulk gets the smaller of this and its own
+                          maximum. Leave empty to keep each model's maximum.
+                        }
+                      </span>
+                    </div>
+                  }
 
                   @if (importResult(); as result) {
                     <p class="subs-import-result">
@@ -1023,7 +1030,13 @@ export function reasoningStarveWarning(ctx: number | null): string | null {
                           <span class="subs-model-id mono">{{ m.id }}</span>
                         </app-checkbox>
                         <span class="subs-model-sources">
-                          @if (m.sources.length > 0) {
+                          @if (m.params) {
+                            <span class="muted">{{ (m.capability_hints.includes('tts')
+                              ? 'admin.catalog.discover.speaks' : 'admin.catalog.discover.hears') | transloco }}</span>
+                            @if (voicesOnly(m)) {
+                              <app-badge tone="neutral" size="xs">{{ 'admin.catalog.discover.voicesOnly' | transloco }}</app-badge>
+                            }
+                          } @else if (m.sources.length > 0) {
                             @for (source of m.sources; track source) {
                               <app-badge tone="neutral" size="xs">{{ source }}</app-badge>
                             }
@@ -1043,7 +1056,8 @@ export function reasoningStarveWarning(ctx: number | null): string | null {
                         @if (m.support === 'unsupported_modality') {
                           <app-badge tone="danger" size="xs">not a chat model</app-badge>
                         } @else if (m.support === 'needs_review') {
-                          <app-badge tone="warning" size="xs">needs review</app-badge>
+                          <app-badge tone="warning" size="xs">{{ m.params
+                            ? ('admin.catalog.discover.onRequest' | transloco) : 'needs review' }}</app-badge>
                         }
                         @if (!m.registered && m.support !== 'unsupported_modality') {
                           <app-button
@@ -2190,8 +2204,10 @@ export function reasoningStarveWarning(ctx: number | null): string | null {
     }
     .subs-model-row {
       display: flex;
+      flex: none;
+      flex-wrap: wrap;
       align-items: center;
-      gap: 8px;
+      gap: 4px 8px;
       /* The sm "Fill form" button's height, so rows without one line up. */
       min-height: 28px;
       padding: 4px 6px;
@@ -2206,7 +2222,7 @@ export function reasoningStarveWarning(ctx: number | null): string | null {
     }
     /* The whole name is the checkbox's label, so clicking it ticks the box. */
     .subs-model-pick {
-      flex: 1;
+      flex: 1 1 12rem;
       min-width: 0;
     }
     .subs-model-id {
@@ -2892,9 +2908,10 @@ export class AdminCatalogComponent implements OnInit {
   readonly modelFilter = signal('');
   /** Bulk-import context cap as typed ("200k", "200000"); empty = model maximum. */
   readonly importCapText = signal('');
-  readonly importCap = computed(() => parseTokens(this.importCapText()));
+  readonly importCap = computed(() => (this.selectedIsSubscription() ? parseTokens(this.importCapText()) : null));
   readonly importCapInvalid = computed(() => {
-    if (!this.importCapText().trim()) return false;
+    // The box is shown for the proxy only.
+    if (!this.selectedIsSubscription() || !this.importCapText().trim()) return false;
     const cap = this.importCap();
     return cap == null || cap <= 0;
   });
@@ -2965,7 +2982,7 @@ export class AdminCatalogComponent implements OnInit {
     return opts;
   });
 
-  /** Set when the selected endpoint is a search/fetch/TTS service. */
+  /** Set when the selected endpoint is a search/fetch/TTS service without a list of models. */
   readonly selectedService = computed<{label: string; adapter: string} | null>(() => {
     const endpointId = this.selectedEndpointRef();
     if (!endpointId) return null;
@@ -2974,10 +2991,9 @@ export class AdminCatalogComponent implements OnInit {
         .models()
         .filter((m) => m.provider_kind === 'endpoint' && m.provider_ref === endpointId),
     );
-    if (!adapter) return null;
-    const label =
-      this.providers.systemEndpoints().find((e) => e.id === endpointId)?.label ?? adapter;
-    return {label, adapter};
+    const endpoint = this.providers.systemEndpoints().find((e) => e.id === endpointId);
+    if (!adapter || endpoint?.discoverable) return null;
+    return {label: endpoint?.label ?? adapter, adapter};
   });
 
   /** True when the form provider is the shared subscription proxy. */
@@ -3077,6 +3093,7 @@ export class AdminCatalogComponent implements OnInit {
     this.formContextWindow.set(null);
     this.formError.set('');
     this.discoveredModels.set([]);
+    this.subscriptionModels.set([]);
     this.discoverError.set('');
     // A known search/fetch/TTS service gets the inline note, not a probe.
     if (!this.selectedService()) this.discoverFromEndpoint(endpointId);
@@ -3248,13 +3265,12 @@ export class AdminCatalogComponent implements OnInit {
     // A discovered proxy model carries routing (client protocol, serving
     // accounts) and an output limit the form has no fields for. Without the
     // routing block the row falls back to the Responses factory whatever the
-    // model is, so take them from discovery — filled or typed alike.
+    // model is, so take them from discovery — filled or typed alike. The same
+    // goes for the format of an ElevenLabs model and its mark for voices only.
     const modelId = this.formModelId().trim();
-    const candidate = this.selectedIsSubscription()
-      ? (this.subscriptionModels().find((m) => m.id === modelId) ?? null)
-      : null;
+    const candidate = this.subscriptionModels().find((m) => m.id === modelId) ?? null;
     if (candidate) {
-      Object.assign(params, subscriptionRoutingParams(candidate));
+      Object.assign(params, importedParams(candidate), voice && candidate.params ? {voice} : {});
     } else if (this.selectedIsEndpoint()) {
       // A plain endpoint has no discovery routing: the admin's pick is the model's API shape.
       params['routing'] = {client_protocol: this.formClientProtocol()};
@@ -3628,9 +3644,9 @@ export class AdminCatalogComponent implements OnInit {
           this.discoverError.set(result.error || 'Discovery failed.');
           return;
         }
-        if (isSubscriptionDiscovery(result)) {
+        if (isImportableDiscovery(result)) {
           this.subscriptionModels.set(result.models);
-          this.subscriptionAttributionComplete.set(result.attribution_complete);
+          this.subscriptionAttributionComplete.set(!result.subscription || result.attribution_complete);
           return;
         }
         this.discoveredModels.set(result.models);
@@ -3712,7 +3728,12 @@ export class AdminCatalogComponent implements OnInit {
       });
   }
 
-  /** Pre-fill the single-model form from a subscription candidate. */
+  /** A model that only the form for voices offers, once it is added. */
+  protected voicesOnly(m: SubscriptionDiscoveredModel): boolean {
+    return (m.params?.['live_voice'] as {only?: boolean} | undefined)?.only === true;
+  }
+
+  /** Pre-fill the single-model form from a candidate of the list. */
   applySubscriptionModel(m: SubscriptionDiscoveredModel): void {
     this.formModelId.set(m.id);
     this.formServedModelId.set('');
@@ -3724,6 +3745,7 @@ export class AdminCatalogComponent implements OnInit {
       this.detectAndSetFamily(m.id);
     }
     this.formContextWindow.set(m.context_window ?? null);
+    if (m.params) this.formVoice.set(String(m.params['voice'] ?? ''));
     this.formError.set('');
     this.revealForm();
   }

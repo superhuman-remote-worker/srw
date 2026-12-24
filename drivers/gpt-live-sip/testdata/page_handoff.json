@@ -8,6 +8,7 @@
   "accept": {"instructions": "", "voice": null},
   "greeting_instruction": "",
   "idle_instruction": "IDLE",
+  "waiting_instruction": "WAITING",
   "texts": {"fallback": "One moment, please."},
   "limits": {"max_duration_s": 240, "no_job_fallback_s": 6},
   "transfer_target": null

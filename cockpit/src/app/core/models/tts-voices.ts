@@ -81,6 +81,15 @@ export interface TtsAccountVoice {
   name: string;
   labels: Record<string, string>;
   preview_url: string | null;
+  /** Made from recordings of a person. */
+  cloned?: boolean;
+}
+
+/** An account voice as people read it: `Sarah — american · female`, strictly
+ *  better than its opaque id. */
+export function accountVoiceLabel({name, labels}: TtsAccountVoice): string {
+  const tags = [labels?.['accent'], labels?.['gender']].filter(Boolean).join(' · ');
+  return tags ? `${name} — ${tags}` : name;
 }
 
 /** Response of `GET /api/settings/tts/voices`. `voices` is only populated for
@@ -207,4 +216,11 @@ export function voiceLanguageTag(
     default:
       return null;
   }
+}
+
+/** Option label for a voice of a static catalog: the raw id plus a language tag
+ *  when known (e.g. `af_bella [EN-US]`). */
+export function voiceOptionLabel(modelId: string | null | undefined, voice: string): string {
+  const tag = voiceLanguageTag(modelId, voice);
+  return tag ? `${voice} [${tag}]` : voice;
 }

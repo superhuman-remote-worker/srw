@@ -6,7 +6,8 @@ assistant context. How the protocol's appends map onto it:
 
 - ``instructions`` with quoted exact words (the greeting) are spoken as they
   are, sentence by sentence; while a request is open they are the back
-  office's line about it and take the next hold sentence's place. Other
+  office's line about it and take the next hold sentence's place, and so do
+  instructions that name an open request, which the LLM phrases. Other
   instructions become a note the LLM acts on now.
 - ``commentary`` with an open delegation's id is that ``delegate`` call's
   result, which the LLM phrases for the caller; any other ``commentary`` is
@@ -28,6 +29,12 @@ async tool, so the conversation goes on until the answer arrives. The filler
 enters the LLM's context with the call, where the LLM's own holding sentence
 would stand, before the LLM's next request; appended after the call's result
 it made the LLM open the answer with a second holding sentence.
+
+A model that says it is checking and leaves the call out (``holding.py``) has
+the call made for it, with the caller's last words as the request, as if it
+had called. That holds for an addition to an open request too, and for a
+reply that ended because its tokens were used up; not for one the caller cut
+off or whose stream failed.
 
 Several requests may be open at once: a caller who paused was cut off and
 the voice hands on the rest as another request (the prompt's rules). An
@@ -125,11 +132,11 @@ from voice_gateway.engines.cascade.handover import (
     carried,
     finish,
 )
+from voice_gateway.engines.cascade.holding import forgotten_request, only_holding
 from voice_gateway.engines.cascade.prompt import (
     ADDITION_OPEN,
     COVERED,
     DELEGATE_TOOL,
-    HOLDING_PHRASES,
     delegate_schema,
     exact_words,
     note,
@@ -259,7 +266,8 @@ class CascadeEngine:
         #: call; the last hold sentence said.
         self._holds = 0
         self._call_holds = 0
-        #: The back office's line about the open request, for the next hold.
+        #: The back office's line about the open request as it came (exact words or
+        #: an instruction), for the next hold.
         self._status: str | None = None
         #: A note went into the context while the caller spoke and no LLM
         #: request has taken it in yet.
@@ -285,6 +293,8 @@ class CascadeEngine:
         self._refused = 0
         #: Whether the LLM's request in flight replies to the caller.
         self._for_caller = False
+        #: Handovers the model forgot and the engine made.
+        self._repaired = 0
         #: The call is ending because a stage failed; whether nothing more of
         #: its goodbye will come (the voice failed too, or a tap ended it).
         self._ending: asyncio.Task | None = None
@@ -296,8 +306,15 @@ class CascadeEngine:
         #: and the greeting (the first exact words, before the caller spoke).
         self._phrases = {
             settings.filler,
-            *HOLDING_PHRASES.get(settings.language, ()),
-            *(s for p in settings.hold_phrases for s in sentences(p)),
+            *(
+                s
+                for p in (
+                    *settings.checking_phrases,
+                    *settings.person_phrases,
+                    *settings.hold_phrases,
+                )
+                for s in sentences(p)
+            ),
             *sentences(settings.hold_longer),
             *sentences(settings.failed_turn),
             *sentences(settings.failed_talk),
@@ -327,6 +344,9 @@ class CascadeEngine:
 
     async def start(self, session: Session, accept_body: dict) -> None:
         self._session = session
+        self.timings.changed = lambda number, turn: session.timing(
+            number, turn.as_dict()
+        )
         if session.audio is None:
             # A call without media (the scripted source): speak appends as
             # transcript, like the scripted engine.
@@ -350,12 +370,15 @@ class CascadeEngine:
         if kind == "commentary" and delegation_id in self._pending:
             await self._answered(delegation_id, content)
             return
-        if kind == "instructions" and (words := exact_words(content)):
-            if self._pending and self.settings.hold_after_secs:
+        words = exact_words(content) if kind == "instructions" else None
+        about_a_request = kind == "instructions" and delegation_id in self._pending
+        if self._pending and self.settings.hold_after_secs:
+            if words or about_a_request:
                 # Said at once, it followed the filler: two holding
                 # sentences in a row (owner 2026-10-23).
-                self._status = words
+                self._status = content
                 return
+        if words:
             # One TTS request per sentence: a TTS that answers once a
             # request is synthesised starts with the first sentence.
             said = sentences(words)
@@ -486,7 +509,11 @@ class CascadeEngine:
         ) or ""
         voice = settings.tts.voices.get(voice_name, settings.tts.voice)
         system = system_prompt(
-            config.get("instructions") or "", settings.language, settings.prompt
+            config.get("instructions") or "",
+            settings.language,
+            settings.prompt,
+            checking=settings.checking_phrases,
+            person=settings.person_phrases,
         )
         # The ONNX sessions take a moment to load; keep it off the event loop.
         vad = self._vad or await asyncio.to_thread(CallVAD, settings.turn)
@@ -584,6 +611,7 @@ class CascadeEngine:
             prepare=self._prepare,
             on_reply=self._replied,
             on_failure=self._failed,
+            forgotten=self._forgotten,
         )
         llm.register_function(
             DELEGATE_TOOL, self._delegate, cancel_on_interruption=False
@@ -594,14 +622,15 @@ class CascadeEngine:
     async def _prewarm_voice(self) -> None:
         """After the LLM's fixed prefix, and once the greeting has been played
         (a TTS server with one slot would make it wait), the audio of the
-        filler and the holding phrases that are not cached yet, and of the
+        filler and the sentences for a handover that are not cached yet, and of the
         two sentences for a stage that fails."""
         phrases = []
         if self._prewarm:
             await asyncio.wait({self._prewarm[0]}, timeout=PREFIX_SECS)
-            phrases = [self.settings.filler] if self.settings.filler else []
-            holding = HOLDING_PHRASES.get(self.settings.language, ())
-            phrases += [p for p in holding if p not in phrases]
+            settings = self.settings
+            phrases = [settings.filler] if settings.filler else []
+            for phrase in (*settings.checking_phrases, *settings.person_phrases):
+                phrases += [s for s in sentences(phrase) if s not in phrases]
         failed = sentences(self.settings.failed_turn)
         failed += sentences(self.settings.failed_talk)
         if self._tts.recall(failed) and not self._tts.uncached(phrases):
@@ -653,7 +682,7 @@ class CascadeEngine:
             return
         self._worked("llm")
         self._answer_owed = None
-        self.timings.delegated()
+        self.timings.delegated(delegation_id)
         self._touch()
         pending = _Delegation(params.result_callback, params.tool_call_id)
         # An addition to an open request: the caller has heard a holding
@@ -682,6 +711,7 @@ class CascadeEngine:
         at = order.index(delegation_id)
         for older in order[:at]:
             await self._settle(older, COVERED, run_llm=False)
+        self.timings.answered(delegation_id)
         later = order[at + 1 :]
         self._hold_reset()
         self._touch()
@@ -747,6 +777,28 @@ class CascadeEngine:
                 )
         return run
 
+    def _forgotten(self, said: str) -> str | None:
+        """The request to hand on for the model, whose whole reply was ``said``
+        without a call. Only for words of the caller that did not go out yet."""
+        if (
+            not self._for_caller
+            or not self._session.caller_since_delegation
+            or self._ending is not None
+            or self._leaving
+        ):
+            return None
+        request = forgotten_request(said, self.context.messages, self.settings)
+        if request is not None:
+            self._repaired += 1
+            self.timings.repaired()
+            logger.info(
+                "call %s: the model said it was checking and forgot to hand the "
+                "request on; done for it (%d in this call)",
+                self._session.id,
+                self._repaired,
+            )
+        return request
+
     async def _replied(self, spoke: bool, called: bool) -> None:
         """An LLM request ran to its end: the net under an unsaid answer.
 
@@ -761,6 +813,8 @@ class CascadeEngine:
         owed = self._answer_owed
         if owed is None or self._llm is None or self._llm.started <= self._owed_after:
             return
+        # That it is checking is not the answer.
+        spoke = spoke and only_holding(self._llm.said, self.settings) is None
         if spoke:
             self._answer_owed = None
         if spoke or called:  # a call may still be refused (``_delegate``)
@@ -782,6 +836,7 @@ class CascadeEngine:
             "call %s: the reply to an answer said nothing twice; speaking it",
             self._session.id,
         )
+        self.timings.answer_is_next()
         self._held.append(speak(Utterance(sentences(owed), again=True)))
 
     def _said_before_call(self, tool_call_id: str, text: str) -> bool:
@@ -843,6 +898,7 @@ class CascadeEngine:
         elif failure.kind == SAME_HANDOVER:
             if self._answer_owed is not None:  # handed over instead of said
                 answer, self._answer_owed = self._answer_owed, None
+                self.timings.answer_is_next()
                 self._held.append(speak(Utterance(sentences(answer), again=True)))
             elif not self._pending:  # else the caller waits for an answer
                 self._sorry = stage
@@ -1125,13 +1181,18 @@ class CascadeEngine:
         if not self._pending:
             self._hold_reset()
         elif after and time.monotonic() - self._last_busy >= after:
-            phrase, self._status = self._status, None
-            if phrase:
+            line, self._status = self._status, None
+            phrase = exact_words(line) if line else self._hold_phrase()
+            if line:
                 self._holds += 1
-            else:
-                phrase = self._hold_phrase()
-            if phrase:
+            if line or phrase:
                 self._call_holds += 1
+            if line and not phrase:
+                message = {"role": "developer", "content": note("instructions", line)}
+                await self._release(
+                    [LLMMessagesAppendFrame(messages=[message], run_llm=True)]
+                )
+            elif phrase:
                 await self._release(
                     speak(
                         Utterance(sentences(phrase), spare=True),
@@ -1160,21 +1221,18 @@ class CascadeEngine:
 
     def _held_recently(self) -> bool:
         """Whether the voice's last sentence, started a moment ago, was a
-        holding sentence (the filler or one the rules prescribe)."""
+        holding sentence (the filler or one of the voice's own)."""
         if self._last_said is None:
             return False
         at, text = self._last_said
         if time.monotonic() - at > HELD_RECENTLY_SECS:
             return False
-        holding = (
-            self.settings.filler,
-            *HOLDING_PHRASES.get(self.settings.language, ()),
-        )
-        return _plain(text) in {_plain(p) for p in holding if p}
+        return only_holding(text, self.settings) is not None
 
     def _say(self, speaker: str, text: str) -> None:
         if speaker == "assistant":
             self._last_said = (time.monotonic(), text)
+            self.timings.sentence_out(self.output.pending_ms() if self.output else 0)
             if self._words is not None:
                 left = self._words.sentences[self._words_begun :]
                 if text in left:
@@ -1197,7 +1255,3 @@ def _crash(exc: BaseException) -> str:
     """An exception for the log: its kind and where it was raised. Its text
     may repeat what it was about, and that can be a key."""
     return f"{type(exc).__name__}\n" + "".join(traceback.format_tb(exc.__traceback__))
-
-
-def _plain(text: str) -> str:
-    return " ".join(text.lower().replace(",", " ").replace(".", " ").split())

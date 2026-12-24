@@ -144,12 +144,13 @@ async def record_test_usage(
     models: Sequence[str] = (),
     user_id: str,
     seconds: float,
-    requests: int,
-    usage: Mapping[str, int],
+    requests: int | None = None,
+    usage: Mapping[str, int] | None = None,
 ) -> int:
     """What a voice's test used, billed to the person who tested. ``requests``
-    to the talking model and their tokens (``usage``) are noted beside it, and
-    the ``models`` of a voice of its own as in a talk's row."""
+    to the talking model and their tokens (``usage``) are noted beside it when
+    somebody counted them, and the ``models`` of a voice of its own as in a
+    talk's row."""
     if ledger is None or not getattr(ledger, "is_available", False) or seconds <= 0:
         return 0
     return await _record(
@@ -166,8 +167,8 @@ async def record_test_usage(
             user_id=user_id,
             details={
                 "voice_test": mode,
-                "requests": requests,
-                **usage,
+                **({} if requests is None else {"requests": requests}),
+                **(usage or {}),
                 **({"models": list(models)} if models else {}),
             },
         ),

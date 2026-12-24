@@ -10,8 +10,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import socket
 import time
+import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict
 from unittest.mock import AsyncMock, MagicMock
@@ -104,6 +107,33 @@ async def start_voice(runtime) -> str:
 
 def report_of(runtime, handle: str) -> str:
     return runtime._background[handle].envelope
+
+
+def iso_ago(seconds: float) -> str:
+    return (datetime.now(timezone.utc) - timedelta(seconds=seconds)).isoformat()
+
+
+def ago(
+    pod: FakeLivePod,
+    sid: str,
+    seconds: float,
+    speaker: str = "",
+    text: str = "",
+    *,
+    delegation: str = "",
+) -> str:
+    """Something said, or handed over, too long ago for the pod's replay: only
+    the journal has it. Returns the delegation's id."""
+    row: Dict[str, Any] = {
+        "event_id": f"evt_{uuid.uuid4().hex[:12]}",
+        "created_at": iso_ago(seconds),
+    }
+    if delegation:
+        row |= {"kind": "delegation", "delegation_id": delegation}
+    else:
+        row |= {"kind": "transcript", "speaker": speaker, "text": text}
+    pod.journal_row(sid, row)
+    return delegation
 
 
 class TestHelpers:
@@ -394,6 +424,157 @@ class TestLiveSubagent:
         waited = await runtime.wait_agent(handle, 10)
         assert waited["result"] == "ready"  # never surfaced as a live question
         assert "[follow_up] Please call me back." in report_of(runtime, handle)
+        await runtime.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("created_at", [None, "", "2026-01-02T03:04:05"])
+    async def test_an_early_question_without_a_usable_time(
+        self, tmp_path, pod, created_at
+    ):
+        sid = pod.open_session()
+        ago(pod, sid, 14, "caller", "What about room 7741?")
+        early = ago(pod, sid, 13, delegation="item_early")
+        pod.journal[sid][-1]["created_at"] = created_at
+        ctx = parent_with_session(tmp_path, pod, sid)
+        runtime = runtime_for(ctx, ledger=StrictLedger())
+        handle = await start_voice(runtime)
+
+        waited = await runtime.wait_agent(handle, 10)
+        assert waited["question"]["delegation_id"] == early
+        assert "waited" not in waited["question"]
+        await runtime.close()
+
+    @pytest.mark.asyncio
+    async def test_a_question_from_before_the_job_is_asked_live(self, tmp_path, pod):
+        """Asked 13 s before the job joined. The pod told the caller that it takes
+        longer, which settles nothing, and the talk went on."""
+        sid = pod.open_session()
+        ago(pod, sid, 14, "caller", "What did we agree on for room 7741?")
+        early = ago(pod, sid, 13, delegation="item_early")
+        asked = pod.journal[sid][-1]["created_at"]
+        ago(pod, sid, 12, "assistant", "One moment, I'll check.")
+        pod.journal_row(
+            sid,
+            {
+                "event_id": f"srw_waiting_{sid}_{early}",
+                "kind": "instruction",
+                "speaker": "recorder",
+                "text": "Tell the caller that it takes a little longer.",
+                "delegation_id": early,
+                "created_at": iso_ago(5),
+            },
+        )
+        ago(pod, sid, 4, "assistant", "It takes a little longer.")
+        ago(pod, sid, 3, "caller", "Is there parking?")
+        ago(pod, sid, 2, "assistant", "Yes, behind the house.")
+        ctx = parent_with_session(tmp_path, pod, sid, answer_timeout_s=30)
+        runtime = runtime_for(ctx, ledger=StrictLedger())
+        handle = await start_voice(runtime)
+
+        waited = await runtime.wait_agent(handle, 10)
+        assert waited["result"] == "question"
+        question = waited["question"]
+        assert question["delegation_id"] == early
+        assert question["request"] == "What did we agree on for room 7741?"
+        assert question["asked_at"] == asked
+        ago_s = re.search(r"asked this (\d+) s ago", question["waited"])
+        assert 13 <= int(ago_s[1]) <= 23
+        assert "answer it first" in question["waited"]
+        # What was said since: whether they took it back stands there.
+        assert question["transcript_tail"].endswith("Assistant: Yes, behind the house.")
+        # The time for the answer begins now, not when it was asked.
+        left = datetime.fromisoformat(question["answer_by"]) - datetime.now(
+            timezone.utc
+        )
+        assert 25 < left.total_seconds() <= 30
+
+        answered = await runtime.message_agent(
+            handle, "Late check-out until 14:20.", reply_to=early
+        )
+        assert answered["result"] == "answered"
+        [said] = pod.session(sid).appends
+        assert said["kind"] == "commentary" and said["delegation_id"] == early
+        assert said["text"] == "Late check-out until 14:20."
+        pod.close(sid)
+        await runtime.wait_agent(handle, 10)
+        report = report_of(runtime, handle)
+        assert "→ answered: Late check-out until 14:20." in report
+        assert "## Follow-ups" not in report
+        await runtime.close()
+
+    @pytest.mark.asyncio
+    async def test_questions_from_before_the_job_come_in_their_order(
+        self, tmp_path, pod
+    ):
+        sid = pod.open_session()
+        ago(pod, sid, 40, "caller", "When does the pool open?")
+        first = ago(pod, sid, 40, delegation="item_pool")
+        ago(pod, sid, 20, "assistant", "One moment.")
+        ago(pod, sid, 20, "caller", "And what does breakfast cost?")
+        second = ago(pod, sid, 20, delegation="item_breakfast")
+        ago(pod, sid, 15, "assistant", "I'll check that too.")
+        ago(pod, sid, 12, "caller", "Can I bring a dog?")
+        settled = ago(pod, sid, 12, delegation="item_dog")
+        # The pod gave this one up: the caller was told not to wait for it.
+        pod.journal_row(
+            sid,
+            {"kind": "fallback", "speaker": "recorder", "delegation_id": settled},
+        )
+        ctx = parent_with_session(tmp_path, pod, sid)
+        runtime = runtime_for(ctx, ledger=StrictLedger())
+        handle = await start_voice(runtime)
+
+        waited = await runtime.wait_agent(handle, 10)
+        assert waited["question"]["delegation_id"] == first
+        assert "asked this 40 s ago" in waited["question"]["waited"]
+        [other] = waited["other_open_questions"]
+        assert other["delegation_id"] == second
+        await runtime.message_agent(handle, "At 6:30.", reply_to=first)
+        waited = await runtime.wait_agent(handle, 10)
+        assert waited["question"]["delegation_id"] == second
+        assert "asked this 20 s ago" in waited["question"]["waited"]
+        await runtime.message_agent(handle, "14.50 euros.", reply_to=second)
+        assert (await runtime.wait_agent(handle, 0.2))["result"] == "timeout"
+        # A question asked now did not wait.
+        pod.say(sid, "assistant", "Breakfast is 14.50 euros.")
+        pod.say(sid, "caller", "And the sauna?")
+        pod.delegate(sid)
+        waited = await runtime.wait_agent(handle, 10)
+        assert waited["question"]["request"] == "And the sauna?"
+        assert "waited" not in waited["question"]
+        pod.close(sid)
+        await runtime.wait_agent(handle, 10)
+        assert "[follow_up] Can I bring a dog?" in report_of(runtime, handle)
+        await runtime.close()
+
+    @pytest.mark.asyncio
+    async def test_a_caller_who_left_before_the_job_came_is_a_follow_up(
+        self, tmp_path, pod
+    ):
+        sid = pod.open_session()
+        ago(pod, sid, 50, "caller", "Please keep room 7741 for me.")
+        early = ago(pod, sid, 50, delegation="item_early")
+        pod.journal_row(
+            sid,
+            {
+                "kind": "instruction",
+                "speaker": "recorder",
+                "text": "Tell the caller that it takes a little longer.",
+                "delegation_id": early,
+                "created_at": iso_ago(42),
+            },
+        )
+        pod.close(sid)
+        pod.session(sid).forgotten = True
+        ctx = parent_with_session(tmp_path, pod, sid)
+        runtime = runtime_for(ctx, ledger=StrictLedger())
+        handle = await start_voice(runtime)
+        await pod.wait_for(lambda: report_of(runtime, handle))
+        report = report_of(runtime, handle)
+        assert "[unanswered] Please keep room 7741 for me." in report
+        follow_ups = report.split("## Follow-ups to handle now", 1)[1]
+        assert "- Please keep room 7741 for me." in follow_ups
+        assert pod.session(sid).appends == []
         await runtime.close()
 
     @pytest.mark.asyncio

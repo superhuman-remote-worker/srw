@@ -39,7 +39,15 @@ Other roles are optional:
 - `vision` describes images. Without a vision model, SRW uses the chat model
   (the `llm.fallback_optional_capabilities_to_chat` setting, on by default).
 - `whisper` (speech to text) and `tts` (read aloud). The audio features stay off
-  until these exist.
+  until these exist. At an ElevenLabs endpoint, **Discover available models**
+  lists the account's models that speak, plus their speech recognition, and adds
+  all or some of them. A recognition added this way is offered only where a
+  voice is put together: dictation does not speak ElevenLabs' format.
+- `live_voice` and `live_voice_fallback` are the voice that live jobs speak with
+  when nobody chose one, and the backup voice that goes on when a voice fails. Each
+  is a live voice model or a stored voice
+  ([When a voice fails](api.md#when-a-voice-fails)). Set neither and every line keeps
+  the voice of its own model.
 - `search` and `fetch` are web research providers, not language models. The
   chart registers the bundled SearXNG (and Crawl4AI, when enabled) by itself.
   **Test** on those two asks the service's own health route. It does not cover
