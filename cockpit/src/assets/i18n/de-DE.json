@@ -6435,7 +6435,9 @@
       "asleep": "Workspace schläft",
       "waking": "Workspace wird geweckt",
       "releasing": "Workspace wird schlafen gelegt",
-      "held": "Workspace braucht Aufmerksamkeit"
+      "held": "Workspace braucht Aufmerksamkeit",
+      "volume_missing": "Speicher des Workspace ist nicht mehr da",
+      "volume_replaced": "Speicher des Workspace wurde ersetzt"
     },
     "page": {
       "title": "Legion",

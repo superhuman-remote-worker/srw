@@ -187,8 +187,10 @@ whose workspace was never brought back, or was kept as it was.
 
 `GET /api/jobs/{id}/ide`, the status of a job's Web IDE, carries
 `"git_fallback": true` when the IDE was opened from the Git repository and
-not from the job's saved files. The field is absent otherwise. A personal
-access token needs `jobs:write` for this request.
+not from the job's saved files. The field is absent otherwise. When the volume
+the job's files are on is gone or was replaced, `status` is `failed` and `code`
+is `volume_missing` or `volume_replaced`. A personal access token needs
+`jobs:write` for this request.
 
 `GET /api/persistent/threads` and `GET /api/persistent/threads/{id}` return
 `container_lifecycle` for a session whose workspace is a container pod that
@@ -494,8 +496,10 @@ The answer:
   waiting for you come first, then the most recently active.
 - Each unit has `kind` (`job`, `automation` or `session`), `id`, `title`,
   `state`, `detail`, `model`, `since` and `workspace` (`asleep`, `waking`,
-  `releasing`, `held` or `null`); an automation's is that of its running
-  job, or `null` when none runs. An automation adds `next_run_at`,
+  `releasing`, `held`, `volume_missing`, `volume_replaced` or `null`); an
+  automation's is that of its running job, or `null` when none runs. The two
+  volume words mean what they mean as a `reason_code` of
+  `container_lifecycle`. An automation adds `next_run_at`,
   `last_status` and `job_id`, its running job. An officer has
   `thread_id`, `state`, `detail`, `model`, `since`, `next_wake_at` and
   `can_open_session`. Named officers also have `name` and `worker_id`.

@@ -11,8 +11,9 @@ prints them); everything else is automated.
 
 ``--volumes`` checks workspaces whose home folder is on a volume. It needs
 WORKSPACE_PVC_ENABLED true and runs only the checks in ``VOLUME_CHECKS``:
-nothing is saved, the volume stays, and the claim must be the same object
-before the sleep, during it and after the wake.
+nothing is saved for a sleep, the volume stays, and the claim must be the same
+object before the sleep, during it and after the wake. At the end of a job the
+files are saved and only then the claim goes (11v, only in this mode).
 
 Safety envelope, as for the other k3d gates (template: scripts/k3d-cli-gate.py):
 
@@ -29,6 +30,8 @@ Safety envelope, as for the other k3d gates (template: scripts/k3d-cli-gate.py):
   job also in its task text); cleanup runs in ``finally``, gives the store
   back if check 9 took it away, and removes the run's jobs, Sessions and
   repository fixture, except the one job kept for manual step 11b;
+* before anything is made it reads, on this machine's port of the local
+  registry, whether the installation's images can still be pulled;
 * the gate deploys no model, adds no ResourceQuota and no admission policy,
   and never opens the IDE of a job after its end;
 * check 8r stops the orchestrator two to six times, for everybody on this
@@ -67,6 +70,8 @@ import secrets
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 import uuid
 from types import SimpleNamespace
 from typing import Any, Callable
@@ -93,6 +98,9 @@ TERMINAL = ("completed", "failed", "cancelled")
 #: release's reason when the store does not answer, and the IDE's source for
 #: a live workspace.
 RESTORED_NOTICE = "Your workspace was asleep and has been restored from its saved copy."
+VOLUME_NOTICE = (
+    "Your workspace was asleep. The files in your home folder are as you left them."
+)
 CAPTURED_PATHS = ["/home/agent-host/"]
 STORE_UNREACHABLE = "store_unreachable"
 RESTORE_FAILED = "restore_failed"
@@ -107,6 +115,16 @@ DURATIONS_WAIT_SECONDS = 60
 #: ``_build_code_server_url``); code-server answers the bare proxy root with
 #: a redirect to it.
 IDE_FOLDER = "/home/agent-host/workspace"
+#: The file check 11v writes, from the home folder on, and its name in a job's
+#: archive.
+NOT_PUSHED = "workspace/not-pushed.txt"
+NOT_PUSHED_IN_ARCHIVE = "home/agent-host/" + NOT_PUSHED
+#: How long after a job's end its volume may still be there: a pass of the
+#: worker that saves, one save, and one that failed and is tried again.
+CLAIM_WAIT_SECONDS = 900
+#: The local registry as the nodes name it, and where this machine reads it.
+REGISTRY = "srw-registry:5000"
+REGISTRY_URL = "http://localhost:5005/v2/"
 
 _GATE_ID = re.compile(r"^wsrg-[0-9a-f]{8}$")
 _MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:-]{0,99}$")
@@ -125,8 +143,9 @@ PLAN: tuple[tuple[str, str, str], ...] = (
         "Preconditions: inside the orchestrator Pod WORKSPACE_PVC_ENABLED is false "
         "(with --volumes: true), "
         "CONTAINER_IDLE_RELEASE_ENABLED is true, CONTAINER_IDLE_RELEASE_WAIT_MINUTES "
-        "is 2, the snapshot bucket answers an in-pod read and the --model row exists. "
-        "Nothing is created otherwise.",
+        "is 2, the snapshot bucket answers an in-pod read, the --model row exists and "
+        "the images from the local registry can still be pulled. Nothing is created "
+        "otherwise. Prints whether completion commands are on.",
     ),
     (
         "2",
@@ -135,24 +154,28 @@ PLAN: tuple[tuple[str, str, str], ...] = (
         "committed.txt (committed), uncommitted.txt and ignored.log (in .gitignore) "
         "are written as agent-host; the workspace becomes suspended within the wait "
         "+ 5 minutes. Prints the time to suspended and last_idle_release "
-        "durations_ms (quiesce, capture, verify, settle).",
+        "durations_ms (quiesce, capture, verify, settle; with --volumes only quiesce "
+        "and settle).",
     ),
     (
         "3",
         "automated",
         'Manifest: the snapshot\'s manifest.json has captured_paths == ["/home/agent-host/"] '
-        "and strict_terminal == true.",
+        "and strict_terminal == true. With --volumes: the store has no archive of the "
+        "job, and last_idle_release names its claim.",
     ),
     (
         "4",
         "automated",
-        "Pod gone: no workspace Pod for the job; the job is still pending_review.",
+        "Pod gone: no workspace Pod for the job; the job is still pending_review. With "
+        "--volumes, here and in 5 and 6: the claim has the UID it had before the sleep.",
     ),
     (
         "5",
         "automated",
         "Wake by Resume with feedback: waking, then the job runs; its first agent turn "
-        "holds the restored notice exactly once; the three files have their bytes; "
+        "holds the notice of the restore (with --volumes: of the sleep) exactly once; "
+        "the three files have their bytes; "
         "git status exits 0. Prints the time from Resume to the first agent turn.",
     ),
     (
@@ -221,6 +244,14 @@ PLAN: tuple[tuple[str, str, str], ...] = (
         "job_with_an_expired_ide_pod_cannot_be_cancelled_approved_or_deleted is fixed.",
     ),
     (
+        "11v",
+        "automated",
+        "Only with --volumes. Ending a job on a volume: two released jobs and two with "
+        "a live Pod, each with a file that was never pushed. One of each is cancelled, "
+        "the other approved. The claim goes only after the archive in the store lists "
+        "that file.",
+    ),
+    (
         "12",
         "manual",
         "The switch (needs a redeploy): with one job released, set "
@@ -244,19 +275,27 @@ AUTOMATED = tuple(
 
 #: How often check 8r tries to stop the orchestrator during a wake.
 WAKES = 5
-#: What ``--volumes`` runs.
-VOLUME_CHECKS = ("1", "8", "8r")
+#: How check 11v ends its jobs.
+ENDS = ("cancel", "approve")
+#: What ``--volumes`` runs, and what runs only then.
+VOLUME_CHECKS = ("1", "2", "3", "4", "5", "6", "8", "8r", "11v")
+ONLY_ON_VOLUMES = ("11v",)
 
 
 def plan_of(volumes: bool) -> tuple[tuple[str, str, str], ...]:
     """The part of the plan that a run in this mode goes through."""
-    return tuple(entry for entry in PLAN if not volumes or entry[0] in VOLUME_CHECKS)
+    return tuple(
+        entry
+        for entry in PLAN
+        if (entry[0] in VOLUME_CHECKS if volumes else entry[0] not in ONLY_ON_VOLUMES)
+    )
 
 
 #: Step names that tests answer with fakes.
 STEP_SETTINGS = "read the orchestrator's settings"
 STEP_MODEL = "look up the model row"
 STEP_USER = "look up the user"
+STEP_IMAGES = "read the images of the installation"
 STEP_KEYS = "list the store's keys"
 STEP_RIGHTS = "read the store key's rights"
 STEP_DENY = "deny the store key read and write"
@@ -547,7 +586,8 @@ IN_POD_SETTINGS = (
     + r"""
 names = ("WORKSPACE_PVC_ENABLED", "CONTAINER_IDLE_RELEASE_ENABLED",
          "CONTAINER_IDLE_RELEASE_WAIT_MINUTES", "CONTAINER_IDLE_RELEASE_MAX_FAILURES",
-         "CONTAINER_RESTORE_MAX_ATTEMPTS")
+         "CONTAINER_RESTORE_MAX_ATTEMPTS", "COMPLETION_COMMANDS_ENABLED",
+         "JOB_FINAL_SAVE_ENABLED", "WORKSPACE_IMAGE")
 env = {name: os.environ.get(name) for name in names}
 try:
     client().list_objects_v2(Bucket=bucket, MaxKeys=1)
@@ -561,8 +601,9 @@ print(json.dumps({"env": env, "store": store, "bucket": bucket,
 )
 
 #: ``manifest``: two fields of a job's manifest; ``corrupt``: other bytes in
-#: place of a job's archive; ``inventory``: a digest of every object outside
-#: the given prefixes.
+#: place of a job's archive; ``lists``: whether a job's archive can be read to
+#: its end and has the given file; ``inventory``: a digest of every object
+#: outside the given prefixes.
 IN_POD_S3 = (
     _IN_POD_S3
     + r"""
@@ -578,6 +619,16 @@ try:
         data = os.urandom(65536)
         s3.put_object(Bucket=bucket, Key=f"jobs/{spec['job']}/env.tar.zst", Body=data)
         out = {"written": len(data)}
+    elif spec["action"] == "lists":
+        import shutil, subprocess, tempfile
+        with tempfile.TemporaryFile() as archive:
+            body = s3.get_object(Bucket=bucket, Key=f"jobs/{spec['job']}/env.tar.zst")["Body"]
+            shutil.copyfileobj(body, archive)
+            archive.seek(0)
+            names = subprocess.run(["bash", "-o", "pipefail", "-c", "zstd -dc | tar -tf -"],
+                                   stdin=archive, capture_output=True, timeout=120)
+        out = {"readable": names.returncode == 0,
+               "listed": spec["file"].encode() in names.stdout.splitlines()}
     elif spec["action"] == "inventory":
         skip = tuple(spec["skip"])
         lines, token = [], None
@@ -712,6 +763,60 @@ def requirement_problem(
         )
     if settings.get("store") is not True:
         return "the snapshot store does not answer an in-pod read"
+    final_save = env.get("JOB_FINAL_SAVE_ENABLED")
+    if volumes and (final_save or "").strip().lower() in {"0", "false", "no", "off"}:
+        return f"JOB_FINAL_SAVE_ENABLED is {final_save!r}; check 11v needs it on"
+    return None
+
+
+def read_registry(path: str) -> dict[str, Any] | None:
+    """One read of the local registry; None when it has no such thing."""
+    request = urllib.request.Request(
+        REGISTRY_URL + path,
+        headers={
+            "Accept": ", ".join(
+                (
+                    "application/vnd.oci.image.index.v1+json",
+                    "application/vnd.docker.distribution.manifest.list.v2+json",
+                    "application/vnd.oci.image.manifest.v1+json",
+                    "application/vnd.docker.distribution.manifest.v2+json",
+                )
+            )
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            return json.loads(response.read())
+    except urllib.error.HTTPError:
+        return None
+    except (OSError, ValueError):
+        raise GateFailure("the local registry does not answer") from None
+
+
+def image_problem(image: str) -> str | None:
+    """Why nobody can pull ``image`` from the local registry; None when it can
+    be pulled or comes from somewhere else.
+
+    The tag alone proves nothing: scripts/local-dev-gc.sh takes the manifests an
+    image index points to and leaves the index, whose tag still answers.
+    """
+    host, _, rest = image.partition("/")
+    if host != REGISTRY:
+        return None
+    rest, _, digest = rest.partition("@")
+    name, _, tag = rest.partition(":")
+    reference = digest or tag or "latest"
+    manifest = read_registry(f"{name}/manifests/{reference}")
+    if manifest is None:
+        return f"the image {image} cannot be pulled: the registry has no {reference}"
+    for part in manifest.get("manifests") or []:
+        if (part.get("platform") or {}).get("os") == "unknown":
+            continue  # an attestation; nobody pulls it to run the image
+        if read_registry(f"{name}/manifests/{part.get('digest')}") is None:
+            return (
+                f"the image {image} cannot be pulled: its tag is there, but not "
+                f"its part {part.get('digest')}. Push it again"
+            )
     return None
 
 
@@ -790,6 +895,7 @@ class Gate:
         self.connectors: list[str] = []
         self.batch_errors: dict[str, str] = {}
         self.files: dict[str, str] = {}  # file name -> sha256 of its bytes
+        self.claim = ""  # the claim of check 2's job, before it slept
         self.store_denied: str | None = None  # the rights the key had
         self.store_key = ""
         self.cleanup_failed: list[str] = []
@@ -1087,6 +1193,16 @@ class Gate:
         if len(user) != 1 or not _UUID.match(user[0]):
             return "--user names no single account"
         self.user_id = user[0]
+        images = self.kubectl.run(
+            ["get", "deploy,statefulset", "-o"]
+            + ["jsonpath={.items[*].spec.template.spec.containers[*].image}"],
+            step=STEP_IMAGES,
+        ).split()
+        images.append((self.settings.get("env") or {}).get("WORKSPACE_IMAGE") or "")
+        for image in sorted(set(images)):
+            problem = image_problem(image)
+            if problem:
+                return problem
         return None
 
     def settings_line(self) -> str:
@@ -1096,8 +1212,16 @@ class Gate:
             f"wait {WAIT_MINUTES} min, max failures "
             f"{env.get('CONTAINER_IDLE_RELEASE_MAX_FAILURES') or 'default'}, restore "
             f"attempts {env.get('CONTAINER_RESTORE_MAX_ATTEMPTS') or 'default'}; "
+            f"completion commands {'on' if self.completion_commands() else 'off'}; "
             f"the snapshot store answers; model {self.args.model}"
         )
+
+    def completion_commands(self) -> bool:
+        """As application/settings.py reads it. Both settings are run: main dev
+        has them on, this cluster and the chart have not."""
+        env = self.settings.get("env") or {}
+        value = env.get("COMPLETION_COMMANDS_ENABLED") or ""
+        return value.lower() in ("true", "1", "yes")
 
     # -- jobs ----------------------------------------------------------------
 
@@ -1257,6 +1381,7 @@ class Gate:
             for name, text in contents.items()
         }
         pod = self.ready_pod("job", job_id)
+        self.claim = self.job_claim(job_id)[0]
         out = self.workspace(
             pod,
             "set -e\ncd ~/workspace\n"
@@ -1277,8 +1402,11 @@ class Gate:
         # Measured in the Pod: from the first poll of the wait to suspended.
         seconds = result["transitions"][-1][0]
         durations = self.release_durations(job_id)
-        missing = [key for key in RELEASE_DURATIONS if key not in durations]
-        measured = " ".join(f"{key}={durations.get(key)}" for key in RELEASE_DURATIONS)
+        wanted = self.release_steps()
+        missing = [key for key in wanted if key not in durations]
+        measured = " ".join(f"{key}={durations.get(key)}" for key in wanted)
+        if set(durations) & set(RELEASE_DURATIONS) - set(wanted):
+            raise GateFailure(f"a release on a volume copied: {sorted(durations)}")
         if missing:
             raise GateFailure(
                 f"suspended after {seconds} s, but durations_ms lacks {missing} "
@@ -1286,8 +1414,11 @@ class Gate:
             )
         return f"suspended {seconds} s after the wait began; durations_ms {measured}"
 
+    def release_steps(self) -> tuple[str, ...]:
+        return VOLUME_RELEASE_DURATIONS if self.args.volumes else RELEASE_DURATIONS
+
     def release_durations(self, job_id: str) -> dict[str, Any]:
-        """The job's ``last_idle_release.durations_ms``, read until all four
+        """The job's ``last_idle_release.durations_ms``, read until all steps
         are there or ``DURATIONS_WAIT_SECONDS`` have passed."""
         end = time.monotonic() + DURATIONS_WAIT_SECONDS
         while True:
@@ -1297,7 +1428,7 @@ class Gate:
             )
             if not isinstance(durations, dict):
                 durations = {}
-            if all(key in durations for key in RELEASE_DURATIONS):
+            if all(key in durations for key in self.release_steps()):
                 return durations
             if time.monotonic() >= end:
                 return durations
@@ -1311,6 +1442,8 @@ class Gate:
 
     def check_3(self) -> str:
         job_id = self.released_job()
+        if self.args.volumes:
+            return self.nothing_copied(job_id)
         manifest = self.in_pod(
             IN_POD_S3, {"action": "manifest", "job": job_id}, step="read the manifest"
         )
@@ -1326,6 +1459,57 @@ class Gate:
             )
         return f"captured_paths {CAPTURED_PATHS}, strict_terminal true"
 
+    def nothing_copied(self, job_id: str) -> str:
+        """Check 3 on a volume: the store has no archive of the sleeping job,
+        and its release names the claim that keeps the files."""
+        if self.archive(job_id) is not None:
+            raise GateFailure("the job is on a volume, but its home was copied")
+        release = self.job_row(job_id).get("last_release") or {}
+        if release.get("pvc_uid") != self.claim:
+            raise GateFailure(
+                f"last_idle_release names the claim {release.get('pvc_uid')}, "
+                f"not {self.claim}"
+            )
+        return f"no archive in the store; the release names the claim {self.claim}"
+
+    def archive(self, job_id: str) -> dict[str, Any] | None:
+        """Whether the job's archive in the store is ``readable`` and has the
+        file of check 11v (``listed``); None without an archive."""
+        found = self.in_pod(
+            IN_POD_S3,
+            {"action": "lists", "job": job_id, "file": NOT_PUSHED_IN_ARCHIVE},
+            step="look into the job's archive",
+        )
+        if found.get("error") == "NoSuchKey":
+            return None
+        if found.get("error"):
+            raise GateFailure(f"look into the job's archive: {found['error']}")
+        return found
+
+    def job_claim(self, job_id: str) -> tuple[str, bool]:
+        """The UID of the job's claim, empty when there is none, and whether it
+        was asked to go. Empty in the mode without volumes."""
+        if not self.args.volumes:
+            return "", False
+        uid, _, going = self.kubectl.run(
+            ["get", "pvc", self.claim_name(job_id, "job"), "--ignore-not-found"]
+            + ["-o", "jsonpath={.metadata.uid} {.metadata.deletionTimestamp}"],
+            step="read the job's claim",
+        ).partition(" ")
+        return uid.strip(), bool(going.strip())
+
+    def same_job_claim(self, job_id: str) -> str:
+        """What checks 4 to 6 add to their line on a volume."""
+        if not self.args.volumes:
+            return ""
+        now, going = self.job_claim(job_id)
+        if now != self.claim or going:
+            raise GateFailure(
+                f"another claim: {now or 'none'}{' (going)' if going else ''}, "
+                f"was {self.claim}"
+            )
+        return "; the same claim"
+
     def check_4(self) -> str:
         job_id = self.released_job()
         pods = self.pods(
@@ -1334,7 +1518,7 @@ class Gate:
         status = self.job_row(job_id)["status"]
         if pods or status != "pending_review":
             raise GateFailure(f"{len(pods)} workspace Pod(s), status {status}")
-        return "no workspace Pod; status pending_review"
+        return "no workspace Pod; status pending_review" + self.same_job_claim(job_id)
 
     def files_script(self) -> str:
         return (
@@ -1374,7 +1558,7 @@ class Gate:
                 "user": self.user_id,
                 "job": job_id,
                 "since": result["t0"],
-                "notice": RESTORED_NOTICE,
+                "notice": VOLUME_NOTICE if self.args.volumes else RESTORED_NOTICE,
                 "timeout": 300,
             },
             step="read the first agent turn",
@@ -1409,6 +1593,7 @@ class Gate:
         return (
             f"waking, then running; first agent turn {turn.get('seconds')} s after the "
             "Resume, notice once; the three files intact; git status 0"
+            + self.same_job_claim(job_id)
         )
 
     def check_6(self) -> str:
@@ -1459,7 +1644,10 @@ class Gate:
                 problems.append(f"the IDE proxy at the folder answered HTTP {status}")
         if problems:
             raise GateFailure("; ".join(problems))
-        return "restoring, then active from the live workspace; still pending_review, no agent; uncommitted.txt intact; proxy 200"
+        return (
+            "restoring, then active from the live workspace; still pending_review, no "
+            f"agent; uncommitted.txt intact{self.same_job_claim(job_id)}; proxy 200"
+        )
 
     def session_queue(self, thread_id: str) -> tuple[str, int, int] | None:
         """The state of the Session's queue, its last input and the last one
@@ -1599,26 +1787,26 @@ class Gate:
         if not self.args.volumes:
             return ""
         return self.kubectl.run(
-            ["get", "pvc", self.claim_name(thread_id)]
+            ["get", "pvc", self.claim_name(thread_id, "thread")]
             + ["-o", "jsonpath={.metadata.uid}"],
             step="read the Session's claim",
         ).strip()
 
     @staticmethod
-    def claim_name(thread_id: str) -> str:
+    def claim_name(owner_id: str, kind: str) -> str:
         """As container_provisioner._pvc_name_for names it."""
-        return f"pvc-ws-thread-{thread_id[:12]}"
+        prefix = "pvc-workspace-" if kind == "job" else "pvc-ws-thread-"
+        return prefix + owner_id[:12]
 
-    def claims_left(self, thread_ids: list[str]) -> int:
-        """How many of the Sessions' claims are still there after a minute."""
-        if not self.args.volumes or not thread_ids:
+    def claims_left(self, claims: list[str]) -> int:
+        """How many of these claims are still there after a minute."""
+        if not self.args.volumes or not claims:
             return 0
         end = time.time() + 60
         while True:
             left = self.kubectl.run(
-                ["get", "pvc", *map(self.claim_name, thread_ids)]
-                + ["--ignore-not-found", "-o", "name"],
-                step="look for the Sessions' claims",
+                ["get", "pvc", *claims, "--ignore-not-found", "-o", "name"],
+                step="look for the run's claims",
             ).split()
             if not left or time.time() > end:
                 return len(left)
@@ -1690,9 +1878,7 @@ class Gate:
         try:
             self.first_turn(session)
             asleep, durations = self.sleep(session)
-            wanted = (
-                VOLUME_RELEASE_DURATIONS if self.args.volumes else RELEASE_DURATIONS
-            )
+            wanted = self.release_steps()
             measured = " ".join(f"{key}={durations[key]}" for key in sorted(durations))
             if set(durations) != set(wanted):
                 raise GateFailure(
@@ -2049,37 +2235,43 @@ class Gate:
         )
         return status in (200, 204, 404) and gone
 
+    def end_job(self, job_id: str, how: str) -> list[str]:
+        """Cancel or approve a waiting job and wait for its end; what is wrong."""
+        problems = []
+        if how == "cancel":
+            want = "cancelled"
+            status = self.api_retry(
+                "PUT", f"/api/jobs/{job_id}/cancel", step="cancel the waiting job"
+            )
+        else:
+            want = "completed"
+            status = self.api_retry(
+                "POST",
+                f"/api/jobs/{job_id}/approve",
+                {},
+                step="approve the waiting job",
+                busy=(409, 503),
+            )
+        if status != 200:
+            problems.append(f"{how} answered HTTP {status}")
+        result = self.watch_job(
+            job_id,
+            until={"status": [want]},
+            stop={"status": list(TERMINAL)},
+            timeout=300,
+            every=1.0,
+            step="wait for the end",
+        )
+        if self.last(result).get("status") != want:
+            problems.append(
+                f"{_short(job_id)} is {self.last(result).get('status')}, not {want}"
+            )
+        return problems
+
     def check_11a(self) -> str:
         cancel = self.released_batch_job("cancel")
         approve = self.released_batch_job("approve")
-        problems = []
-        status = self.api_retry(
-            "PUT", f"/api/jobs/{cancel}/cancel", step="cancel the released job"
-        )
-        if status != 200:
-            problems.append(f"cancel answered HTTP {status}")
-        status = self.api_retry(
-            "POST",
-            f"/api/jobs/{approve}/approve",
-            {},
-            step="approve the released job",
-            busy=(409, 503),
-        )
-        if status != 200:
-            problems.append(f"approve answered HTTP {status}")
-        for job_id, want in ((cancel, "cancelled"), (approve, "completed")):
-            result = self.watch_job(
-                job_id,
-                until={"status": [want]},
-                stop={"status": list(TERMINAL)},
-                timeout=300,
-                every=2.0,
-                step="wait for the end",
-            )
-            if self.last(result).get("status") != want:
-                problems.append(
-                    f"{_short(job_id)} is {self.last(result).get('status')}, not {want}"
-                )
+        problems = self.end_job(cancel, "cancel") + self.end_job(approve, "approve")
         if problems:
             raise GateFailure("; ".join(problems))
         for job_id in (cancel, approve):
@@ -2088,6 +2280,83 @@ class Gate:
         if problems:
             raise GateFailure("; ".join(problems))
         return "cancelled and approved while released; both deleted"
+
+    def check_11v(self) -> str:
+        asleep = [(how, self.create_job(f"asleep-{how}")) for how in ENDS]
+        claims = [self.write_not_pushed(job_id) for _, job_id in asleep]
+        for _, job_id in asleep:
+            self.wait_suspended(job_id, timeout=WAIT_SECONDS + 300)
+        seconds = [
+            self.saved_before_its_claim_goes(job_id, how, claim)
+            for (how, job_id), claim in zip(asleep, claims)
+        ]
+        # One after the other: it has to end within the wait, with its Pod.
+        for how in ENDS:
+            job_id = self.create_job(f"awake-{how}")
+            claim = self.write_not_pushed(job_id)
+            if not self.pods(
+                f"app=srw-workspace,srw/job-id={job_id}", step="list the job's Pods"
+            ):
+                raise GateFailure(f"job {_short(job_id)} has no Pod any more")
+            seconds.append(self.saved_before_its_claim_goes(job_id, how, claim))
+        return (
+            "four jobs ended (asleep: cancelled, approved; with a live Pod: cancelled, "
+            "approved): each archive lists the file that was never pushed, and the "
+            f"claim went after it, {', '.join(map(str, seconds))} s after the end"
+        )
+
+    def write_not_pushed(self, job_id: str) -> str:
+        """Once the job waits: a file that is only on its volume. Its claim."""
+        self.wait_review(job_id)
+        self.workspace(
+            self.ready_pod("job", job_id),
+            f"printf '%s' '{secrets.token_hex(16)}' > {NOT_PUSHED}\n",
+            step="write the file that is not pushed",
+        )
+        claim, going = self.job_claim(job_id)
+        if not claim or going:
+            raise GateFailure(f"job {_short(job_id)} has no claim")
+        return claim
+
+    def saved_before_its_claim_goes(self, job_id: str, how: str, claim: str) -> int:
+        """End the job and watch until its claim goes; the seconds that took.
+
+        The store is read before the claim each time, so a file seen in the
+        archive was there before the claim went.
+        """
+        problems = self.end_job(job_id, how)
+        if problems:
+            raise GateFailure("; ".join(problems))
+        what = f"job {_short(job_id)} ({how}): its claim"
+        started = time.time()
+        found: dict[str, Any] | None = None
+        while time.time() - started < CLAIM_WAIT_SECONDS:
+            if not (found and all(found.values())):
+                found = self.archive(job_id)
+            now, going = self.job_claim(job_id)
+            if now and now != claim:
+                raise GateFailure(f"{what} is another claim: {now}, was {claim}")
+            if not now or going:
+                break
+            time.sleep(2)
+        else:
+            raise GateFailure(
+                f"{what} is still there {CLAIM_WAIT_SECONDS} s after the end; archive: "
+                f"{found or 'none'}"
+            )
+        if found and all(found.values()):
+            return round(time.time() - started)
+        found = self.archive(job_id)
+        if found is None:
+            raise GateFailure(f"{what} went, and the store has no archive")
+        if not found["readable"]:
+            raise GateFailure(f"{what} went, and its archive cannot be read")
+        if not found["listed"]:
+            raise GateFailure(f"{what} went, and its archive does not list the file")
+        raise GateFailure(
+            f"{what} went between two looks at the store, which has the file now: "
+            "not proven, run it again"
+        )
 
     def check_13(self) -> str:
         job_id = self.released_batch_job("repository")
@@ -2238,7 +2507,10 @@ class Gate:
         left_jobs, _kept, left_threads, left_connectors = self.run_objects(
             from_memory=False
         )
-        left_claims = self.claims_left(threads)
+        left_claims = self.claims_left(
+            [self.claim_name(thread_id, "thread") for thread_id in threads]
+            + [self.claim_name(job_id, "job") for job_id in remove]
+        )
         if left_jobs or left_threads or left_connectors or left_claims:
             self.note(
                 f"left: {len(left_jobs)} job(s), {len(left_threads)} Session(s), "
@@ -2406,7 +2678,7 @@ class Gate:
         for check_id in AUTOMATED:
             if check_id not in planned:
                 continue
-            if check_id == "3":
+            if check_id == "3" and not self.args.volumes:
                 self.start_batch()
             try:
                 detail = getattr(self, f"check_{check_id}")()

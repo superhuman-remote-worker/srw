@@ -46,6 +46,7 @@ from orchestrator.services.canvas_files import (
 )
 from orchestrator.services.gitea import GiteaPathError, validate_gitea_name
 from orchestrator.services.ide_proxy import contain_ide_status_for
+from orchestrator.services.session_workspace_view import wake_volume_reason
 from orchestrator.services.ssh_gateway_targets import workspace_restore_on_its_way
 from orchestrator.services.stateless_workspace_gate import thread_metadata_object
 from orchestrator.services.stateless_workspace_upgrade import (
@@ -528,14 +529,27 @@ async def get_thread_ide_status(
     # A stateless Session's files are being brought back into a new Pod (a
     # wake or a Resume), from the restore's arming until the extract publishes
     # the record ready. The IDE does not wait for it or start it, and a
-    # Session that is ended or stopped is not being restored for anyone.
+    # Session that is ended or stopped is not being restored for anyone. One
+    # whose volume the wake did not find is not either: the answer names that.
     if (
         thread.get("execution_lane") == "stateless"
-        and workspace_restore_on_its_way(ws_ctx)
         and thread.get("status") != "ended"
         and not _stateless_stop_marked(metadata)
     ):
-        return {"status": "restoring", "code_server_url": None, "gitea_url": gitea_url}
+        volume_reason = wake_volume_reason(ws_ctx)
+        if volume_reason is not None:
+            return {
+                "status": "unavailable",
+                "code_server_url": None,
+                "code": volume_reason,
+                "gitea_url": gitea_url,
+            }
+        if workspace_restore_on_its_way(ws_ctx):
+            return {
+                "status": "restoring",
+                "code_server_url": None,
+                "gitea_url": gitea_url,
+            }
 
     return {"status": "unavailable", "code_server_url": None, "gitea_url": gitea_url}
 

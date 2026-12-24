@@ -51,6 +51,9 @@ from orchestrator.services.job_vm_final_save import (
 )
 from orchestrator.services.job_workspace_restore_record import (
     IDE_RESTORE_KEY,
+    RESTORE_VOLUME_MISSING,
+    RESTORE_VOLUME_REPLACED,
+    VOLUME_REPLACED_MESSAGE,
     WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY,
     read_restore_record,
     record_restore_attempt,
@@ -212,6 +215,15 @@ IDE_WAKE_LEASE_HOLDER = "wake"
 IDE_WORKSPACE_HELD_ERROR = (
     "The saved workspace could not be restored. Open the IDE again to retry."
 )
+#: The same when the wake did not find the volume the job's files are on, by
+#: the hold's ``last_error``: the job view's ``reason_code``, and the words.
+_IDE_VOLUME_HELD: dict[str, tuple[str, str]] = {
+    RESTORE_VOLUME_MISSING: (
+        "volume_missing",
+        "The storage of this job is gone. Resume the job to go on from Git.",
+    ),
+    RESTORE_VOLUME_REPLACED: ("volume_replaced", VOLUME_REPLACED_MESSAGE),
+}
 
 
 #: ``last_error`` of a failed pass of the IDE's own restore (never exception
@@ -353,7 +365,16 @@ def _ide_workspace_restoring() -> dict[str, Any]:
     }
 
 
-def _ide_workspace_held() -> dict[str, Any]:
+def _ide_workspace_held(last_error: str | None) -> dict[str, Any]:
+    """The IDE's answer for a job whose wake is held for ``last_error``."""
+    if last_error in _IDE_VOLUME_HELD:
+        code, error = _IDE_VOLUME_HELD[last_error]
+        return {
+            "status": "failed",
+            "code_server_url": None,
+            "code": code,
+            "error": error,
+        }
     return {
         "status": "failed",
         "code_server_url": None,
@@ -605,7 +626,9 @@ class IdeSessionService:
         if self._wake_dependencies is not None and contained_ide_status() is None:
             wake_state = ide_workspace_wake_state(job)
             if wake_state == "held":
-                return _ide_workspace_held()
+                return _ide_workspace_held(
+                    _job_context(job)[RESTORE_KEY].get("last_error")
+                )
             if wake_state == "asleep" and not await self._job_access_lease_live(job_id):
                 return {
                     "status": "available",
@@ -1031,7 +1054,7 @@ class IdeSessionService:
             # like every other status answer.
             return await self.get_session_status(job_id)
         if woken.state is WakeState.HELD:
-            return _ide_workspace_held()
+            return _ide_workspace_held(woken.reason)
         logger.info(
             "Opening the IDE of job %s did not wake its workspace (%s); "
             "the IDE goes on from its own status",

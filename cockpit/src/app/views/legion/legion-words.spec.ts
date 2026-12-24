@@ -143,6 +143,17 @@ describe('the words', () => {
     expect(session.notes).toEqual(['workspace needs attention']);
   });
 
+  it('says that the storage of a workspace is gone or was replaced, also on a held job', () => {
+    const job = unitById('00000003-0000-4000-8000-000000000003');
+    const session = unitById('00000005-0000-4000-8000-000000000008');
+    const notes = (unit: LegionUnit, workspace: 'volume_missing' | 'volume_replaced') =>
+      unitCard({...unit, workspace} as LegionUnit, READ, t, 'en').notes;
+    for (const unit of [job, session]) {
+      expect(notes(unit, 'volume_missing')).toEqual(['storage of the workspace is gone']);
+      expect(notes(unit, 'volume_replaced')).toEqual(['storage of the workspace was replaced']);
+    }
+  });
+
   it('falls back to bare words when a time is missing', () => {
     const card = unitCard(unitById('00000005-0000-4000-8000-000000000003'), READ, t, 'en');
     expect(card.words).toBe('your message is about to start');

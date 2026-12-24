@@ -2777,6 +2777,40 @@ async def _status_without_the_wake(svc, job_id):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("opened", [False, True], ids=["status", "open"])
+@pytest.mark.parametrize(
+    ("last_error", "code", "words"),
+    [
+        ("workspace volume is gone", "volume_missing", "is gone"),
+        ("workspace volume was replaced", "volume_replaced", "was replaced"),
+    ],
+)
+async def test_the_ide_of_a_job_whose_storage_is_gone_says_so(
+    wake_service,
+    wake_recorders,
+    browser_ide_transport_available,
+    last_error,
+    code,
+    words,
+    opened,
+):
+    from orchestrator.services.job_workspace_wake import WakeResult, WakeState
+
+    svc = wake_service
+    hold = {**_hold(), "last_error": last_error}
+    _serve(svc, _waiting_job(ws=_asleep(), workspace_restore=hold))
+    wake_recorders.result = WakeResult(WakeState.HELD, last_error)
+
+    result = await (
+        svc.start_session(WAKE_JOB) if opened else svc.get_session_status(WAKE_JOB)
+    )
+
+    assert (result["status"], result["code"]) == ("failed", code)
+    # Opening the IDE again does not help here.
+    assert words in result["error"] and "Open the IDE again" not in result["error"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("ws", "lease_live", "context"),
     [

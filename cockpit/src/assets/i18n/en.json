@@ -6435,7 +6435,9 @@
       "asleep": "workspace asleep",
       "waking": "workspace waking up",
       "releasing": "workspace being put to sleep",
-      "held": "workspace needs attention"
+      "held": "workspace needs attention",
+      "volume_missing": "storage of the workspace is gone",
+      "volume_replaced": "storage of the workspace was replaced"
     },
     "page": {
       "title": "Legion",

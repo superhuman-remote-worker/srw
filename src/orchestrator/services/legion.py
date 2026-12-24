@@ -74,6 +74,8 @@ from orchestrator.services.container_lifecycle_view import (
     container_job_lifecycle_view,
 )
 from orchestrator.services.session_workspace_view import (
+    REASON_VOLUME_MISSING,
+    REASON_VOLUME_REPLACED,
     session_container_lifecycle,
 )
 from shared.model_makers import DEFAULT_COLOR_KEYS, maker_and_default_key
@@ -159,6 +161,9 @@ WORKSPACE_STATES: dict[str, str] = {
     "wake_held": "held",
     "release_held": "held",
 }
+#: The ``reason_code`` that is the word itself: nothing wakes a workspace whose
+#: storage is not there, whatever state the view gives it.
+WORKSPACE_REASONS = frozenset({REASON_VOLUME_MISSING, REASON_VOLUME_REPLACED})
 
 _HEX_COLOR = re.compile(r"^#[0-9a-fA-F]{6}$")
 _KIND_ORDER = {KIND_JOB: 0, KIND_AUTOMATION: 1, KIND_SESSION: 2}
@@ -260,6 +265,8 @@ def workspace_word(view: Mapping[str, Any] | None) -> str | None:
     """The wire's ``workspace`` for a workspace view's answer."""
     if not view:
         return None
+    if view.get("reason_code") in WORKSPACE_REASONS:
+        return str(view["reason_code"])
     return WORKSPACE_STATES.get(str(view.get("state")))
 
 

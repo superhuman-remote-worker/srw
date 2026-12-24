@@ -85,6 +85,8 @@ const WORKSPACE_WORDS: readonly {workspace: string; key: string}[] = [
   {workspace: 'waking', key: 'legion.workspace.waking'},
   {workspace: 'releasing', key: 'legion.workspace.releasing'},
   {workspace: 'held', key: 'legion.workspace.held'},
+  {workspace: 'volume_missing', key: 'legion.workspace.volume_missing'},
+  {workspace: 'volume_replaced', key: 'legion.workspace.volume_replaced'},
 ];
 
 /** The fields the words read; a unit or an officer. */
@@ -181,7 +183,8 @@ export function unitCard(unit: LegionUnit, read: LegionRead, t: Translate, local
   const notes: string[] = [];
   const workspace = WORKSPACE_WORDS.find((w) => w.workspace === unit.workspace);
   // A held job's words already say it; the line would repeat them.
-  if (workspace && unit.detail !== 'workspace_held') notes.push(t(workspace.key));
+  const repeats = unit.detail === 'workspace_held' && unit.workspace === 'held';
+  if (workspace && !repeats) notes.push(t(workspace.key));
   if (unit.kind === 'automation' && unit.last_status) notes.push(unit.last_status);
   return {
     title: unit.title ?? t(kind.untitledKey),

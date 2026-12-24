@@ -5,10 +5,13 @@ kubectl calls with a fake)."""
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -25,7 +28,7 @@ sys.modules[_SPEC.name] = gate
 _SPEC.loader.exec_module(gate)
 
 CONFIRMED = ["--run", "--confirm", gate.LOCAL_CONFIRMATION]
-_PLAN_LINE = re.compile(r"^\s*(\d+[abr]?)\. \[(automated|manual)\] ", re.MULTILINE)
+_PLAN_LINE = re.compile(r"^\s*(\d+[abrv]?)\. \[(automated|manual)\] ", re.MULTILINE)
 
 #: The store key of the fakes below, and what the orchestrator Pod reports
 #: about its own access key (a digest, never the id).
@@ -88,6 +91,9 @@ def _use(monkeypatch, fake):
     monkeypatch.setattr(gate, "KubectlRunner", lambda: fake)
 
 
+_BOTH_MODES = pytest.mark.parametrize(
+    "volumes", [False, True], ids=["no volume", "volume"]
+)
 _JOB = "0b7c2f4e-1d2a-4c3b-9e8f-6a5b4c3d2e1f"
 _DURATIONS = {"quiesce": 140, "capture": 3200, "verify": 90, "settle": 20}
 
@@ -111,12 +117,13 @@ class _Clock:
         self.slept += seconds
 
 
-def _gate(monkeypatch, answers=None):
+def _gate(monkeypatch, answers=None, *, volumes=False):
     """A run's gate object whose kubectl calls go to a fake (none by default,
     so a step the test did not stub fails it)."""
     fake = FakeRunner(answers or {})
     _use(monkeypatch, fake)
-    return gate.Gate(gate.parser().parse_args(CONFIRMED)), fake
+    argv = [*CONFIRMED, *(["--volumes"] if volumes else [])]
+    return gate.Gate(gate.parser().parse_args(argv)), fake
 
 
 def test_plan_defaults_are_local_and_non_mutating(no_cluster, capsys):
@@ -125,7 +132,7 @@ def test_plan_defaults_are_local_and_non_mutating(no_cluster, capsys):
     assert "dry run" in out and "nothing is touched" in out
     assert f"context {gate.CONTEXT}" in out and f"namespace {gate.NAMESPACE}" in out
     assert [found[0] for found in _PLAN_LINE.findall(out)] == [
-        check_id for check_id, _, _ in gate.PLAN
+        check_id for check_id, _, _ in gate.PLAN if check_id != "11v"
     ]
     assert f"--run --confirm {gate.LOCAL_CONFIRMATION}" in out
 
@@ -353,6 +360,7 @@ def test_the_plan_lists_every_check_in_order_and_marks_the_manual_ones(
         "10",
         "11a",
         "11b",
+        "11v",
         "12",
         "13",
     ]
@@ -362,7 +370,10 @@ def test_the_plan_lists_every_check_in_order_and_marks_the_manual_ones(
     assert gate.main([]) == 0
     out = capsys.readouterr().out
     printed = _PLAN_LINE.findall(out)
-    assert [check_id for check_id, _ in printed] == [c for c, _, _ in gate.PLAN]
+    # 11v is about volumes, which this mode has not.
+    assert [check_id for check_id, _ in printed] == [
+        c for c, _, _ in gate.PLAN if c != "11v"
+    ]
     assert {check_id for check_id, mode in printed if mode == "manual"} == manual
     # The model stand-in comes from the Stage 3 evidence folder; the gate
     # deploys none.
@@ -390,24 +401,38 @@ def test_the_plan_says_what_the_restarts_do_to_others(argv, no_cluster, capsys):
         assert words in line
 
 
-def test_volumes_mode_plans_and_runs_only_the_session_checks(
-    monkeypatch, no_cluster, capsys
-):
+_ON_A_VOLUME = ["2", "3", "4", "5", "6", "8", "8r", "11v"]
+
+
+def test_volumes_mode_plans_the_checks_of_workspaces_on_a_volume(no_cluster, capsys):
     assert gate.main(["--volumes"]) == 0
     out = capsys.readouterr().out
-    assert [found[0] for found in _PLAN_LINE.findall(out)] == ["1", "8", "8r"]
+    assert [found[0] for found in _PLAN_LINE.findall(out)] == ["1", *_ON_A_VOLUME]
     assert "WORKSPACE_PVC_ENABLED=true" in out
     assert "--run --confirm LOCAL-K3D-DISPOSABLE --volumes" in out
 
+
+@_BOTH_MODES
+@pytest.mark.parametrize("commands", ["true", "false", None])
+def test_a_run_goes_through_the_checks_of_its_mode(
+    volumes, commands, monkeypatch, no_cluster, capsys
+):
     fake = FakeRunner(
         {
-            gate.STEP_SETTINGS: _settings({"WORKSPACE_PVC_ENABLED": "true"}),
+            gate.STEP_SETTINGS: _settings(
+                {
+                    "WORKSPACE_PVC_ENABLED": "true" if volumes else "false",
+                    "COMPLETION_COMMANDS_ENABLED": commands,
+                }
+            ),
             gate.STEP_MODEL: "1\n",
             gate.STEP_USER: "6ed1b6f4-4931-461f-ba92-1d98f062af10\n",
+            gate.STEP_IMAGES: "docker.io/library/postgres:17",
         }
     )
     _use(monkeypatch, fake)
     ran = []
+    monkeypatch.setattr(gate.Gate, "start_batch", lambda self: ran.append("batch"))
     for check_id in gate.AUTOMATED:
         monkeypatch.setattr(
             gate.Gate,
@@ -417,12 +442,96 @@ def test_volumes_mode_plans_and_runs_only_the_session_checks(
     monkeypatch.setattr(gate.Gate, "inventory", lambda self: {})
     monkeypatch.setattr(gate.Gate, "remove_run_objects", lambda self: True)
 
-    assert gate.main([*CONFIRMED, "--volumes"]) == 0
+    assert gate.main([*CONFIRMED, *(["--volumes"] if volumes else [])]) == 0
     out = capsys.readouterr().out
-    assert ran == ["8", "8r"]
-    # No job was made, and nothing says that a check was left out.
+    if volumes:
+        # Nobody reads the jobs of the checks that this mode leaves out.
+        assert ran == _ON_A_VOLUME
+        assert "MANUAL" not in out
+    else:
+        assert ran == ["2", "batch", *"3 4 5 6 8 8r 9 10 11a 13".split()]
+        assert "11v" not in out
     assert fake.unexpected == []
-    assert "MANUAL" not in out and "not run" not in out
+    assert "not run" not in out
+    # Both settings are run, so the output has to say which one this was.
+    on = "on" if commands == "true" else "off"
+    assert out.count(f"completion commands {on}") == 2
+
+
+@pytest.mark.parametrize("value", ["false", "0", "no", "off", " OFF "])
+def test_volumes_mode_needs_the_save_at_a_jobs_end(value):
+    settings = json.loads(
+        _settings({"WORKSPACE_PVC_ENABLED": "true", "JOB_FINAL_SAVE_ENABLED": value})
+    )
+    assert "JOB_FINAL_SAVE_ENABLED" in gate.requirement_problem(settings, volumes=True)
+    settings["env"]["WORKSPACE_PVC_ENABLED"] = "false"
+    assert gate.requirement_problem(settings, volumes=False) is None
+
+
+_INDEX = {
+    "manifests": [
+        {"digest": "sha256:amd", "platform": {"os": "linux", "architecture": "amd64"}},
+        {"digest": "sha256:att", "platform": {"os": "unknown"}},
+    ]
+}
+
+
+@pytest.mark.parametrize(
+    ("image", "registry", "problem"),
+    [
+        ("srw-registry:5000/srw-ws:t1", {"srw-ws/manifests/t1": {}}, None),
+        (
+            "srw-registry:5000/srw-ws:t1",
+            {"srw-ws/manifests/t1": _INDEX, "srw-ws/manifests/sha256:amd": {}},
+            None,
+        ),
+        # The nightly clean-up leaves the tag, which still answers, and takes
+        # what it points to.
+        ("srw-registry:5000/srw-ws:t1", {"srw-ws/manifests/t1": _INDEX}, "sha256:amd"),
+        ("srw-registry:5000/srw-ws:t1", {}, "t1"),
+        (
+            "srw-registry:5000/a/srw-ws:t1@sha256:own",
+            {"a/srw-ws/manifests/sha256:own": {}},
+            None,
+        ),
+        ("ghcr.io/somebody/srw-ws:t1", {}, None),
+    ],
+    ids=["plain", "index", "index without its parts", "gone", "digest", "elsewhere"],
+)
+def test_an_image_that_nobody_can_pull_is_refused_before_any_job_is_created(
+    image, registry, problem, monkeypatch, no_cluster
+):
+    g, fake = _gate(
+        monkeypatch,
+        {
+            gate.STEP_SETTINGS: _settings({"WORKSPACE_IMAGE": image}),
+            gate.STEP_MODEL: "1\n",
+            gate.STEP_USER: "6ed1b6f4-4931-461f-ba92-1d98f062af10\n",
+            gate.STEP_IMAGES: "docker.io/library/postgres:17 docker.io/library/nats:2",
+        },
+    )
+    monkeypatch.setattr(gate, "read_registry", lambda path: registry.get(path))
+
+    found = g.requirements()
+
+    if problem is None:
+        assert found is None
+    else:
+        assert image in found and problem in found
+    assert fake.unexpected == []
+
+
+def test_a_registry_that_does_not_answer_is_not_an_image_that_is_gone(monkeypatch):
+    def refused(request, timeout):
+        assert request.full_url == "http://localhost:5005/v2/srw-ws/manifests/t1"
+        raise error
+
+    monkeypatch.setattr(gate.urllib.request, "urlopen", refused)
+    error = gate.urllib.error.HTTPError("", 404, "", {}, None)
+    assert gate.read_registry("srw-ws/manifests/t1") is None
+    for error in (ConnectionRefusedError(), TimeoutError()):
+        with pytest.raises(gate.GateFailure, match="registry does not answer"):
+            gate.read_registry("srw-ws/manifests/t1")
 
 
 _ALLOW_READ_WRITE = ["allow", "--read", "--write", "srw-snapshots", "--key", _KEY_ID]
@@ -436,6 +545,7 @@ def _only_check_9(monkeypatch, deny_answer):
             gate.STEP_SETTINGS: _settings(),
             gate.STEP_MODEL: "1\n",
             gate.STEP_USER: "6ed1b6f4-4931-461f-ba92-1d98f062af10\n",
+            gate.STEP_IMAGES: "",
             gate.STEP_KEYS: (
                 "List of keys:\n"
                 "GKaaaaaaaaaaaaaaaaaaaaaaaa  someone-else\n"
@@ -532,9 +642,6 @@ def test_the_store_is_given_back_in_check_9_when_the_deny_call_itself_fails(
     assert _KEY_ID not in out
 
 
-_BOTH_MODES = pytest.mark.parametrize(
-    "volumes", [False, True], ids=["no volume", "volume"]
-)
 _RUN_JOBS = [f"{n}" * 8 + "-1d2a-4c3b-9e8f-6a5b4c3d2e1f" for n in range(1, 7)]
 _KEPT_JOB = "0" * 8 + "-1d2a-4c3b-9e8f-6a5b4c3d2e1f"
 _SESSION = "7" * 8 + "-1d2a-4c3b-9e8f-6a5b4c3d2e1f"
@@ -611,22 +718,26 @@ def test_the_cleanup_counts_what_is_left_from_the_database(
 
 
 @_BOTH_MODES
-def test_a_claim_that_outlives_its_session_is_named(
-    volumes, monkeypatch, no_cluster, capsys
+@pytest.mark.parametrize(
+    "claim",
+    [f"pvc-ws-thread-{_SESSION[:12]}", f"pvc-workspace-{_RUN_JOBS[0][:12]}"],
+    ids=["Session", "job"],
+)
+def test_a_claim_that_outlives_its_owner_is_named(
+    claim, volumes, monkeypatch, no_cluster, capsys
 ):
     g, fake, _ = _cleanup_gate(monkeypatch)
     g.args.volumes = volumes
-    claim = f"persistentvolumeclaim/pvc-ws-thread-{_SESSION[:12]}\n"
-    fake.answers["look for the Sessions' claims"] = lambda *_: claim
+    fake.answers["look for the run's claims"] = lambda arguments, _: "".join(
+        f"persistentvolumeclaim/{name}\n" for name in arguments if name == claim
+    )
     monkeypatch.setattr(gate, "time", _Clock())
 
     assert g.remove_run_objects() is not volumes
     assert ("1 claim(s)" in capsys.readouterr().out) is volumes
     if volumes:
-        looked = fake.steps("look for the Sessions' claims")
-        assert f"pvc-ws-thread-{_SESSION[:12]}" in looked[0].arguments
-        # A claim goes a moment after its Session.
-        assert len(looked) > 1
+        # A claim goes a moment after its owner.
+        assert len(fake.steps("look for the run's claims")) > 1
 
 
 def test_the_cleanup_names_what_the_database_still_holds(
@@ -640,10 +751,10 @@ def test_the_cleanup_names_what_the_database_still_holds(
     assert fake.unexpected == []
 
 
-def _check_2_gate(monkeypatch, releases):
+def _check_2_gate(monkeypatch, releases, *, volumes=False):
     """Check 2 with its cluster steps stubbed; the job row's
     ``last_idle_release`` answers ``releases`` in turn, then the last one."""
-    g, _ = _gate(monkeypatch)
+    g, _ = _gate(monkeypatch, {"read the job's claim": f"{_CLAIM} "}, volumes=volumes)
     clock = _Clock()
     monkeypatch.setattr(gate, "time", clock)
     reads = []
@@ -697,6 +808,288 @@ def test_check_2_fails_when_the_release_durations_never_come(monkeypatch, no_clu
 
 
 _CLAIM = "c1a1c1a1-1d2a-4c3b-9e8f-6a5b4c3d2e1f"
+_OTHER_CLAIM = "d" * 8 + _CLAIM[8:]
+
+
+@pytest.mark.parametrize(
+    ("durations", "problem"),
+    [
+        ({"quiesce": 1700, "settle": 11200}, None),
+        ({"settle": 11200}, r"lacks \['quiesce'\]"),
+        (_DURATIONS, "copied"),
+    ],
+)
+def test_check_2_knows_the_steps_of_a_release_on_a_volume(
+    durations, problem, monkeypatch, no_cluster
+):
+    g, _, _ = _check_2_gate(
+        monkeypatch, [{"outcome": "released", "durations_ms": durations}], volumes=True
+    )
+    if problem is None:
+        assert "quiesce=1700 settle=11200" in g.check_2()
+        assert g.claim == _CLAIM
+    else:
+        with pytest.raises(gate.GateFailure, match=problem):
+            g.check_2()
+
+
+def _asleep_on_a_volume(monkeypatch, *, claim=_CLAIM, archive=None, released_on=_CLAIM):
+    """The gate after check 2 put its job to sleep on ``_CLAIM``."""
+    g, fake = _gate(
+        monkeypatch,
+        {
+            "read the job's claim": f"{claim} ",
+            "look into the job's archive": json.dumps(
+                archive or {"error": "NoSuchKey"}
+            ),
+            "list the job's Pods": '{"items": []}',
+        },
+        volumes=True,
+    )
+    g.jobs = {"release": _JOB}
+    g.results = {"2": ("PASS", ""), "5": ("PASS", "")}
+    g.claim = _CLAIM
+    g.job_row = lambda job_id: {
+        "status": "pending_review",
+        "last_release": {"outcome": "released", "pvc_uid": released_on},
+    }
+    return g, fake
+
+
+def test_check_3_wants_nothing_copied_from_a_volume(monkeypatch, no_cluster):
+    g, fake = _asleep_on_a_volume(monkeypatch)
+    assert "no archive" in g.check_3()
+    asked = json.loads(fake.steps("look into the job's archive")[0].stdin)
+    assert (asked["action"], asked["job"]) == ("lists", _JOB)
+
+    g, _ = _asleep_on_a_volume(monkeypatch, archive={"readable": True, "listed": True})
+    with pytest.raises(gate.GateFailure, match="was copied"):
+        g.check_3()
+    g, _ = _asleep_on_a_volume(monkeypatch, released_on=None)
+    with pytest.raises(gate.GateFailure, match="names the claim None"):
+        g.check_3()
+    # A store that does not answer proves nothing.
+    g, _ = _asleep_on_a_volume(
+        monkeypatch, archive={"error": "EndpointConnectionError"}
+    )
+    with pytest.raises(gate.GateFailure, match="EndpointConnectionError"):
+        g.check_3()
+
+
+def _wake_answers(g, *, notice_count=1):
+    """The steps of checks 5 and 6 as a job that wakes well answers them."""
+    seen = {}
+    g.files = {"uncommitted.txt": "ab" * 32}
+    g.resume = lambda job_id, **kwargs: {
+        "act_status": 200,
+        "reached": True,
+        "t0": 1.0,
+        "transitions": [[0.5, {"workspace_lifecycle.state": "waking"}]],
+    }
+
+    def in_pod(_program, spec, **kwargs):
+        seen["notice"] = spec["notice"]
+        return {"found": True, "notice_count": notice_count, "seconds": 9}
+
+    g.in_pod = in_pod
+    g.wait_review = lambda job_id, **kwargs: None
+    g.wait_suspended = lambda job_id, **kwargs: {}
+    g.ready_pod = lambda *args, **kwargs: "pod"
+    g.workspace = lambda pod, script, **kwargs: (
+        f"sha uncommitted.txt {'ab' * 32}\ngit_status_rc=0\n"
+    )
+    g.agent_marks = lambda job_id: (None, 1)
+    g.watch = lambda path, **kwargs: {
+        "act_fields": {"status": "restoring"},
+        "transitions": [[3.0, {"status": "active", "source": gate.LIVE_WORKSPACE}]],
+    }
+    g.api = lambda *args, **kwargs: (200, None)
+    return seen
+
+
+@pytest.mark.parametrize("check", ["4", "5", "6"])
+def test_the_job_checks_want_the_same_claim_all_along(check, monkeypatch, no_cluster):
+    g, _ = _asleep_on_a_volume(monkeypatch)
+    _wake_answers(g)
+    assert "same claim" in getattr(g, f"check_{check}")()
+
+    g, _ = _asleep_on_a_volume(monkeypatch, claim=_OTHER_CLAIM)
+    _wake_answers(g)
+    with pytest.raises(gate.GateFailure, match="another claim"):
+        getattr(g, f"check_{check}")()
+
+
+@_BOTH_MODES
+def test_check_5_looks_for_the_notice_of_its_mode(volumes, monkeypatch, no_cluster):
+    from shared import workspace_restore_notice as product
+
+    assert product.VOLUME_NOTICE.startswith(gate.VOLUME_NOTICE)
+    assert product.RESTORED_NOTICE.startswith(gate.RESTORED_NOTICE)
+    g, _ = _asleep_on_a_volume(monkeypatch)
+    g.args.volumes = volumes
+    seen = _wake_answers(g)
+    g.check_5()
+    assert seen["notice"] == (gate.VOLUME_NOTICE if volumes else gate.RESTORED_NOTICE)
+
+
+class FakeEndedJobs:
+    """The jobs of check 11v, at the level of the gate's steps. After a job's
+    end the clock decides: at ``saved`` its archive is in the store, at
+    ``gone`` its claim is. Every step takes a second."""
+
+    def __init__(self, monkeypatch, *, saved=20, gone=40, archive=None, dies=()):
+        self.clock = _Clock()
+        monkeypatch.setattr(gate, "time", self.clock)
+        self.saved, self.gone = saved, gone
+        self.archive = archive or {"readable": True, "listed": True}
+        self.dies = dies  # the jobs that have no Pod although they should
+        self.asleep, self.ended, self.log = set(), {}, []
+        self.gate, self.runner = _gate(
+            monkeypatch,
+            {
+                "read the job's claim": self.claim,
+                "look into the job's archive": self.look,
+            },
+            volumes=True,
+        )
+        g = self.gate
+        g.create_job = self.create
+        g.wait_review = lambda job_id, **kwargs: None
+        g.wait_suspended = lambda job_id, **kwargs: self.asleep.add(job_id)
+        g.ready_pod = lambda kind, job_id, **kwargs: "pod"
+        g.workspace = self.write
+        g.pods = lambda selector, **kwargs: (
+            [] if selector.split("=")[-1] in {*self.asleep, *self.dies} else [{}]
+        )
+        g.end_job = self.end
+
+    def create(self, label):
+        self.log.append(label)
+        self.gate.jobs[label] = label
+        return label
+
+    def write(self, _pod, script, **_kwargs):
+        assert "git" not in script
+        self.log.append(re.search(r"> (\S+)", script).group(1))
+        return ""
+
+    def end(self, job_id, how):
+        self.ended[job_id] = self.clock.now
+        self.log.append((how, job_id))
+        return []
+
+    def since_end(self, name):
+        self.clock.now += 1
+        job_id = next(job for job in self.gate.jobs if job[:12] in name)
+        return self.clock.now - self.ended.get(job_id, self.clock.now)
+
+    def claim(self, arguments, _stdin):
+        return "" if self.since_end(arguments[2]) > self.gone else f"{_CLAIM} "
+
+    def look(self, _arguments, stdin):
+        spec = json.loads(stdin)
+        assert spec["file"] == "home/agent-host/workspace/not-pushed.txt"
+        there = self.since_end(spec["job"]) > self.saved
+        return json.dumps(self.archive if there else {"error": "NoSuchKey"})
+
+
+_ELEVEN_V = ["asleep-cancel", "asleep-approve", "awake-cancel", "awake-approve"]
+
+
+def test_check_11v_ends_four_jobs_and_wants_the_file_before_the_claim_goes(
+    monkeypatch, no_cluster
+):
+    jobs = FakeEndedJobs(monkeypatch)
+
+    detail = jobs.gate.check_11v()
+
+    assert list(jobs.gate.jobs) == _ELEVEN_V
+    ends = [entry for entry in jobs.log if isinstance(entry, tuple)]
+    assert ends == [
+        ("cancel", "asleep-cancel"),
+        ("approve", "asleep-approve"),
+        ("cancel", "awake-cancel"),
+        ("approve", "awake-approve"),
+    ]
+    assert jobs.asleep == {"asleep-cancel", "asleep-approve"}
+    # Each has its file before it ends, and one that is awake ends at once,
+    # not after the next one was made: it would be asleep by then.
+    at = jobs.log.index
+    assert at(("cancel", "awake-cancel")) < at("awake-approve")
+    assert jobs.log.count("workspace/not-pushed.txt") == 4
+    assert "archive lists the file" in detail
+    assert jobs.runner.unexpected == []
+
+
+@pytest.mark.parametrize(
+    ("how", "problem"),
+    [
+        ({"saved": 9999}, "went, and the store has no archive"),
+        (
+            {"archive": {"readable": True, "listed": False}},
+            "went, and its archive does not list the file",
+        ),
+        ({"archive": {"readable": False, "listed": False}}, "cannot be read"),
+        # Written and gone between two looks: perhaps in the right order.
+        ({"saved": 37.5, "gone": 37}, "not proven, run it again"),
+        ({"gone": 9999}, "is still there"),
+        ({"dies": ("awake-cancel",)}, "has no Pod any more"),
+    ],
+    ids=["no archive", "file missing", "unreadable", "too close", "stays", "asleep"],
+)
+def test_check_11v_fails_when_the_file_is_not_safe_or_the_claim_stays(
+    how, problem, monkeypatch, no_cluster
+):
+    jobs = FakeEndedJobs(monkeypatch, **how)
+    with pytest.raises(gate.GateFailure, match=problem):
+        jobs.gate.check_11v()
+
+
+def test_check_11v_fails_when_another_claim_has_the_name(monkeypatch, no_cluster):
+    jobs = FakeEndedJobs(monkeypatch)
+    claim = jobs.claim
+    jobs.runner.answers["read the job's claim"] = lambda *args: (
+        claim(*args).replace(_CLAIM, _OTHER_CLAIM if jobs.ended else _CLAIM)
+    )
+    with pytest.raises(gate.GateFailure, match="another claim"):
+        jobs.gate.check_11v()
+
+
+@pytest.mark.skipif(shutil.which("zstd") is None, reason="needs zstd")
+@pytest.mark.parametrize("name", ["not-pushed.txt", "other.txt"])
+def test_the_store_program_finds_a_file_in_an_archive(name, monkeypatch, tmp_path):
+    # The one in-pod program with logic of its own; boto3 is the only fake.
+    home = tmp_path / "home" / "agent-host" / "workspace"
+    home.mkdir(parents=True)
+    (home / name).write_text("x")
+    packed = subprocess.run(
+        "tar -cf - home | zstd -q -1", shell=True, cwd=tmp_path, capture_output=True
+    )
+
+    class Store:
+        def get_object(self, *, Bucket, Key):
+            assert Key == f"jobs/{_JOB}/env.tar.zst"
+            return {"Body": io.BytesIO(packed.stdout)}
+
+    boto3 = SimpleNamespace(client=lambda *args, **kwargs: Store())
+    config = SimpleNamespace(Config=lambda **kwargs: None)
+    monkeypatch.setitem(sys.modules, "boto3", boto3)
+    monkeypatch.setitem(sys.modules, "botocore.config", config)
+    monkeypatch.setenv("S3_ENDPOINT", "http://store.invalid")
+    asked = {
+        "action": "lists",
+        "job": _JOB,
+        "file": "home/agent-host/workspace/not-pushed.txt",
+    }
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(asked)))
+    printed = io.StringIO()
+    with contextlib.redirect_stdout(printed):
+        exec(compile(gate.IN_POD_S3, "IN_POD_S3", "exec"), {})
+
+    assert json.loads(printed.getvalue()) == {
+        "readable": True,
+        "listed": name == "not-pushed.txt",
+    }
 
 
 class FakeSession:
@@ -1045,11 +1438,11 @@ def test_another_claim_fails_the_session_checks(
 
     def message_that_wakes(*args):
         if session.stage == "asleep":
-            session.claims.setdefault("awake", "d" * 8 + _CLAIM[8:])
+            session.claims.setdefault("awake", _OTHER_CLAIM)
         return message(*args)
 
     if stage == "asleep":
-        session.claims["asleep"] = "d" * 8 + _CLAIM[8:]
+        session.claims["asleep"] = _OTHER_CLAIM
     else:
         session.runner.answers["send a message"] = message_that_wakes
 
