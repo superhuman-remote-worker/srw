@@ -153,6 +153,17 @@ func (d *driver) accept(s *session) {
 		go s.run()
 		return
 	}
+	if s.h.page() {
+		s.mu.Lock()
+		s.view.Status = "active"
+		s.view.AcceptedAt = s.h.AcceptedAt
+		s.lastActivity = d.clock.Now()
+		s.journal.state(map[string]any{"status": "active", "accepted_at": s.h.AcceptedAt})
+		s.mu.Unlock()
+		d.log("page_talk", map[string]any{"session_id": s.h.SessionID, "status": "active"})
+		go s.run()
+		return
+	}
 	body := map[string]any{"session": map[string]any{"type": "live", "model": s.h.Model, "instructions": s.h.Accept.Instructions, "audio": map[string]any{"output": map[string]any{"voice": s.h.Accept.Voice}}, "delegation": map[string]any{"type": "client"}}}
 	failure := enginePost(ctx, d.client, c, s.h.ProviderID, "accept", body)
 	now := d.clock.Now()
@@ -228,6 +239,10 @@ func (d *driver) adopt() {
 			s.view.AttachedAt = a.AttachedAt
 			for _, id := range a.SentIDs {
 				s.sent[id] = true
+				if h.page() && id == "srw_max_duration_"+h.SessionID {
+					// It was asked to end and still runs: the monitor asks again.
+					s.closeID = id
+				}
 			}
 			s.journal = newJournal(d.x, h.SessionID)
 			s.mu.Unlock()

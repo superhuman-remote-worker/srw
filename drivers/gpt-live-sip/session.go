@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -15,9 +16,16 @@ type handoff struct {
 	ProviderID string `json:"provider_session_id"`
 	JobID      string `json:"job_id"`
 	Model      string `json:"model"`
+	// What carries the sound: "sip" (also when empty) and "websocket" ring and
+	// are accepted here. "webrtc" is a talk a page has with the engine directly;
+	// it was running when the handoff was made, since AcceptedAt. Its
+	// instructions and greeting went to the engine with its create.
+	Transport  string     `json:"transport,omitempty"`
+	AcceptedAt *time.Time `json:"accepted_at,omitempty"`
 	Accept     struct {
 		Instructions string `json:"instructions"`
-		Voice        string `json:"voice"`
+		// A name, or {"id": …} for a voice of one's own.
+		Voice any `json:"voice"`
 	} `json:"accept"`
 	Greeting string `json:"greeting_instruction"`
 	// What the quiet-line watch sends (empty: no nudge).
@@ -32,8 +40,26 @@ type handoff struct {
 	TransferTarget string `json:"transfer_target"`
 }
 
+// transports are the ways of carrying sound a handoff may name; /readyz lists
+// them, so that a talk is not made for a driver that cannot take it.
+var transports = []string{"sip", "websocket", webrtc}
+
+const webrtc = "webrtc"
+
+// page: a talk without a telephone and without an accept.
+func (h *handoff) page() bool { return h.Transport == webrtc }
+
 func (h *handoff) normalize(cfg *config) bool {
-	if strings.TrimSpace(h.SessionID) == "" || strings.TrimSpace(h.ProviderID) == "" || strings.TrimSpace(h.JobID) == "" || strings.TrimSpace(h.Model) == "" || strings.TrimSpace(h.Accept.Instructions) == "" {
+	if strings.TrimSpace(h.SessionID) == "" || strings.TrimSpace(h.ProviderID) == "" || strings.TrimSpace(h.JobID) == "" || strings.TrimSpace(h.Model) == "" {
+		return false
+	}
+	if h.Transport != "" && !slices.Contains(transports, h.Transport) || h.page() != (h.AcceptedAt != nil && !h.AcceptedAt.IsZero()) {
+		return false
+	}
+	// A page talk comes without instructions: the engine has them, and a
+	// driver that does not know such talks refuses it here instead of
+	// accepting it as a phone call.
+	if !h.page() && strings.TrimSpace(h.Accept.Instructions) == "" {
 		return false
 	}
 	if h.Limits.MaxDuration == nil {
@@ -47,11 +73,26 @@ func (h *handoff) normalize(cfg *config) bool {
 	if !(limits{*h.Limits.MaxDuration, *h.Limits.Fallback}).valid() {
 		return false
 	}
+	if h.page() {
+		h.TransferTarget, h.Greeting = "", ""
+		return true
+	}
 	if h.TransferTarget == "" {
 		h.TransferTarget = cfg.transferTarget
 	}
-	if h.Accept.Voice == "" {
+	switch v := h.Accept.Voice.(type) {
+	case nil:
 		h.Accept.Voice = "marin"
+	case string:
+		if v == "" {
+			h.Accept.Voice = "marin"
+		}
+	default:
+		id := str(object(v)["id"])
+		if strings.TrimSpace(id) == "" {
+			return false
+		}
+		h.Accept.Voice = map[string]any{"id": id}
 	}
 	return true
 }
@@ -118,6 +159,11 @@ type session struct {
 	answered     map[string]bool
 	nudges       int
 	nudgeSeq     int
+	// A page talk's session.close: its event id, and the sideband and the time
+	// it was last sent (closeTalk).
+	closeID string
+	closeOn *websocket
+	closeAt time.Time
 }
 
 func newSession(d *driver, h handoff) *session {
@@ -448,6 +494,9 @@ func (s *session) sendRecorder(w *websocket, kind, content, delegation, id strin
 	return nil
 }
 func (s *session) handleEvent(raw map[string]any) {
+	if s.h.page() {
+		raw = withoutSettings(raw)
+	}
 	e := parseEvent(raw)
 	if e == nil {
 		return
@@ -605,6 +654,10 @@ func (s *session) monitor() {
 		hangup := !now.Before(deadline) && !s.sent[maxID]
 		w := s.ws
 		idle := !hangup && s.idleHangupDue(now)
+		again := ""
+		if s.closeID != "" && w != nil && (w != s.closeOn || now.Sub(s.closeAt) >= closeRetry) {
+			again = s.closeID
+		}
 		nudgeID := ""
 		if w != nil && !idle && s.nudgeDue(now) {
 			nudgeID = "srw_idle_" + s.h.SessionID + "_" + strconv.Itoa(s.nudgeSeq+1)
@@ -624,6 +677,9 @@ func (s *session) monitor() {
 		}
 		if idle && s.hangUp(s.idleHangupID(), "idle", s.idleHangupDue) {
 			s.d.log("idle_hangup", map[string]any{"session_id": s.h.SessionID})
+		}
+		if again != "" {
+			s.closeTalk(again)
 		}
 		for _, id := range pending {
 			if s.sendRecorder(w, "commentary", s.h.Texts.Fallback, id, "srw_fallback_"+s.h.SessionID+"_"+id) != nil {
@@ -649,9 +705,15 @@ func (s *session) hangUp(id, reason string, still func(time.Time) bool) bool {
 	if !wanted {
 		return false
 	}
-	c, err := s.d.x.getCredential(s.ctx)
-	if err != nil || enginePost(s.ctx, s.d.client, c, s.h.ProviderID, "hangup", nil) != nil {
-		return false
+	if s.h.page() {
+		if !s.closeTalk(id) {
+			return false
+		}
+	} else {
+		c, err := s.d.x.getCredential(s.ctx)
+		if err != nil || enginePost(s.ctx, s.d.client, c, s.h.ProviderID, "hangup", nil) != nil {
+			return false
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -660,6 +722,33 @@ func (s *session) hangUp(id, reason string, still func(time.Time) bool) bool {
 	return true
 }
 func (s *session) idleHangupID() string { return "srw_idle_hangup_" + s.h.SessionID }
+
+// closeRetry is how long a page talk's session.close may stay without effect
+// before it is sent again. Not at every tick: the talk goes on and costs, and
+// a refused request does not get better by repeating it twice a second.
+const closeRetry = 10 * time.Second
+
+// closeTalk asks the engine over the sideband to end a page's talk; the
+// session.closed that answers it ends the session. False: there is no sideband
+// now. The monitor sends it again on a new one, and after closeRetry.
+func (s *session) closeTalk(id string) bool {
+	s.mu.Lock()
+	w := s.ws
+	active := s.active()
+	s.mu.Unlock()
+	if !active || w == nil {
+		return false
+	}
+	b, _ := json.Marshal(map[string]any{"type": "session.close", "event_id": id})
+	if w.write(1, b) != nil {
+		w.close()
+		return false
+	}
+	s.mu.Lock()
+	s.closeID, s.closeOn, s.closeAt = id, w, s.d.clock.Now()
+	s.mu.Unlock()
+	return true
+}
 
 // idleHangupDue reports, under s.mu, whether the line has been quiet for
 // idle_hangup_s with no question open. Unlike a nudge it needs no speech
@@ -671,6 +760,9 @@ func (s *session) idleHangupID() string { return "srw_idle_hangup_" + s.h.Sessio
 // process does not know the questions asked before.
 func (s *session) idleHangupDue(now time.Time) bool {
 	limit := s.d.cfg.idleHangup
+	if s.h.page() && limit <= 0 {
+		limit = pageIdleHangup
+	}
 	if limit <= 0 || s.ws == nil || s.lastActivity.IsZero() || s.sent[s.idleHangupID()] || s.sent["srw_max_duration_"+s.h.SessionID] {
 		return false
 	}
