@@ -244,7 +244,7 @@ def redact_job_config_override(
     *,
     vm_mode: Callable[[], str],
     runtime_incarnation_key: str,
-    redact_config_override: Callable[[Any], Any],
+    redact_config_override: Callable[..., Any],
 ) -> dict[str, Any]:
     """Strip credentials and private workspace lease identity from a job."""
 
@@ -364,7 +364,10 @@ def redact_job_config_override(
     frozen = job.get("resolved_config")
     if frozen is not None:
         cleaned = redact_public_config_override(frozen)
-        cleaned = strip_url_userinfo(redact_config_override(cleaned))
+        # The catalog row's request fields stay: they say what the job sends.
+        cleaned = strip_url_userinfo(
+            redact_config_override(cleaned, keep_request_fields=True)
+        )
         if isinstance(frozen, str) and cleaned is not None:
             cleaned = json.dumps(cleaned)
         job["resolved_config"] = cleaned

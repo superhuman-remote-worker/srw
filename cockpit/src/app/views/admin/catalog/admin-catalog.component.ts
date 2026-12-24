@@ -28,6 +28,7 @@ import {
 import {TTS_VOICE_CUSTOM, voicesForModelId} from '../../../core/models/tts-voices';
 import {AppButtonComponent} from '../../../ui/button';
 import {AppInputComponent} from '../../../ui/input';
+import {AppTextareaComponent} from '../../../ui/textarea';
 import {AppSelectComponent} from '../../../ui/select';
 import {AppCheckboxComponent} from '../../../ui/checkbox';
 import {AppFormFieldComponent} from '../../../ui/form-field';
@@ -49,6 +50,18 @@ import {
   modelMakerKey,
   parseHexColor,
 } from '../../../core/util/model-color';
+
+import {
+  hasRequestFields,
+  mergeRequestFields,
+  mergeRowPrices,
+  parseRequestFields,
+  parseRowPrices,
+  requestFieldsText,
+  RowPricesDraft,
+  rowPricesDraft,
+  rowPricesOf,
+} from './admin-catalog.request-fields';
 
 interface ProviderOption {
   kind: CatalogProviderKind;
@@ -197,7 +210,7 @@ function hintsToCapabilities(
  * See knowledge-base/knowledge/features/reasoning_aware_max_output_tokens.md §5.4.
  */
 /**
- * The three states `params_json.pricing_id` can express, mirroring
+ * Where a row's price comes from. The three states `params_json.pricing_id` can express, mirroring
  * `orchestrator/services/openrouter_pricing.py`:
  *
  *  - key absent  → `auto`  : resolve from the model id itself (exact OpenRouter
@@ -207,10 +220,14 @@ function hintsToCapabilities(
  *  - non-empty   → `map`   : resolve against this exact OpenRouter id.
  *  - empty string→ `never` : force unpriced (self-hosted / free). `cost_usd`
  *                            stays NULL, which is NOT the same as $0.00.
+ *
+ * `own` is the row's own price (`params_json.rate_usd_per_million_tokens`), which
+ * wins over all three.
  */
-export type PricingMode = 'auto' | 'map' | 'never';
+export type PricingMode = 'auto' | 'map' | 'own' | 'never';
 
 export function pricingModeOf(params: Record<string, unknown> | null): PricingMode {
+  if (rowPricesOf(params)) return 'own';
   const raw = params?.['pricing_id'];
   if (typeof raw !== 'string') return 'auto';
   return raw.trim() ? 'map' : 'never';
@@ -227,8 +244,14 @@ export function pricingLabelOf(params: Record<string, unknown> | null): string {
       return pricingIdOf(params);
     case 'never':
       return 'Never price';
+    case 'own': {
+      const prices = rowPricesOf(params);
+      return `$${prices?.input} / $${prices?.output}`;
+    }
     default:
-      return 'Auto';
+      // Its request fields change what a call costs, so the price of the plain
+      // model is not used for it.
+      return hasRequestFields(params) ? 'No price' : 'Auto';
   }
 }
 
@@ -273,6 +296,15 @@ export const CLIENT_PROTOCOLS: readonly {value: string; label: string; short: st
  * speech, embedding or rerank row is never called with it.
  */
 const API_SHAPE_CAPABILITIES: readonly CatalogCapability[] = ['chat', 'auxiliary', 'vision'];
+
+/** The warning codes of `shared/request_fields.py`, each with a text in the i18n files. */
+const REQUEST_FIELDS_WARNINGS: readonly string[] = [
+  'overrides_temperature',
+  'overrides_top_p',
+  'overrides_length',
+  'overrides_thinking',
+  'no_price',
+];
 
 /**
  * Merge an API shape into an existing `params_json`, preserving every other
@@ -387,6 +419,8 @@ export interface CatalogEditDraft {
   contextWindow: number | null;
   /** TTS and live-voice rows only; empty leaves the backend's default. */
   voice: string;
+  /** The request fields as typed (JSON); empty for none. */
+  requestFields: string;
 }
 
 /** The row's voice, as `params_json.voice` keeps it ('' when there is none). */
@@ -398,8 +432,9 @@ export function voiceOf(params: Record<string, unknown> | null): string {
 /**
  * The PATCH the Edit dialog sends: only the fields that differ from the row,
  * or null when nothing does, so an untouched dialog writes nothing (and does
- * not mark a Helm-managed row as edited). The voice is merged into the row's
- * `params_json`, which PATCH replaces wholesale (see `mergePricingId`). Family
+ * not mark a Helm-managed row as edited). The voice and the request fields are
+ * merged into the row's `params_json`, which PATCH replaces wholesale (see
+ * `mergePricingId`); text that is no JSON object changes nothing. Family
  * and context window apply only to a model called through the chat slot, as
  * in the add form.
  */
@@ -435,6 +470,15 @@ export function catalogEditPatch(
       if (voice) params['voice'] = voice;
       else delete params['voice'];
       patch.params_json = Object.keys(params).length ? params : null;
+    }
+  }
+  if (draft.requestFields.trim() !== requestFieldsText(row.params_json)) {
+    const typed = parseRequestFields(draft.requestFields);
+    if (typed.ok) {
+      patch.params_json = mergeRequestFields(
+        patch.params_json === undefined ? row.params_json : patch.params_json,
+        typed.fields,
+      );
     }
   }
   return Object.keys(patch).length ? patch : null;
@@ -507,6 +551,7 @@ export function reasoningStarveWarning(ctx: number | null): string | null {
     TranslocoPipe,
     AppButtonComponent,
     AppInputComponent,
+    AppTextareaComponent,
     AppSelectComponent,
     AppCheckboxComponent,
     AppFormFieldComponent,
@@ -586,6 +631,18 @@ export function reasoningStarveWarning(ctx: number | null): string | null {
                           [attr.aria-label]="'admin.catalog.access.openLabel' | transloco: {label: m.display_label, access: accessLabel(m)}"
                           (click)="openAccess(m)"
                         >{{ accessLabel(m) }}</button>
+                      }
+                      @if (hasRequestFields(m)) {
+                        <!-- What the row adds to every request; opens the Edit dialog. -->
+                        <button
+                          type="button"
+                          class="access-cell"
+                          data-testid="request-fields-mark"
+                          [class.restricted]="requestFieldsWarnings(m).length > 0"
+                          [title]="requestFieldsHint(m)"
+                          [attr.aria-label]="'admin.catalog.requestFields.openLabel' | transloco: {label: m.display_label, fields: requestFieldsHint(m)}"
+                          (click)="openEdit(m)"
+                        >{{ 'admin.catalog.requestFields.mark' | transloco }}</button>
                       }
                     </span>
                     <span
@@ -1193,6 +1250,26 @@ export function reasoningStarveWarning(ctx: number | null): string | null {
               }
             }
 
+            @if (formTakesRequestFields()) {
+              <div class="form-row">
+                <app-form-field
+                  [label]="'admin.catalog.requestFields.label' | transloco"
+                  [hint]="'admin.catalog.requestFields.hint' | transloco"
+                  forId="catalog-form-request-fields"
+                >
+                  <app-textarea
+                    class="mono"
+                    inputId="catalog-form-request-fields"
+                    data-testid="form-request-fields"
+                    [value]="formRequestFields()"
+                    [placeholder]="requestFieldsExample"
+                    [disabled]="creating()"
+                    (valueChange)="formRequestFields.set($event)"
+                  />
+                </app-form-field>
+              </div>
+            }
+
             <div class="form-row">
               <app-form-field label="Pricing ID (optional)">
                 <app-input
@@ -1211,6 +1288,16 @@ export function reasoningStarveWarning(ctx: number | null): string | null {
 
             @if (formError()) {
               <p class="form-error">{{ formError() }}</p>
+            }
+            @if (addedWithWarnings(); as added) {
+              <div class="form-hint-warning" role="status" data-testid="add-warnings">
+                {{ 'admin.catalog.requestFields.added' | transloco: {label: added.display_label} }}
+                <ul class="request-fields-warnings">
+                  @for (warning of requestFieldsWarnings(added); track warning) {
+                    <li>{{ warning }}</li>
+                  }
+                </ul>
+              </div>
             }
 
             <div class="form-row">
@@ -1249,6 +1336,7 @@ export function reasoningStarveWarning(ctx: number | null): string | null {
               >
                 <option value="auto">Auto-detect from the model ID</option>
                 <option value="map">Map to an OpenRouter model ID</option>
+                <option value="own">{{ 'admin.catalog.ownPrice.option' | transloco }}</option>
                 <option value="never">Never price (self-hosted / free)</option>
               </app-select>
             </app-form-field>
@@ -1268,6 +1356,28 @@ export function reasoningStarveWarning(ctx: number | null): string | null {
                 equivalent — the rate is then a list-price equivalent, not billed
                 spend.
               </p>
+            }
+            @if (pricingMode() === 'auto' && hasRequestFields(row)) {
+              <p class="field-hint field-hint--warn" data-testid="pricing-no-auto">
+                {{ 'admin.catalog.ownPrice.notFromId' | transloco }}
+              </p>
+            }
+            @if (pricingMode() === 'own') {
+              <div class="own-price" data-testid="own-price">
+                @for (field of ownPriceFields; track field.name) {
+                  <app-form-field [label]="field.label | transloco" [forId]="'catalog-own-price-' + field.name">
+                    <app-input
+                      type="text"
+                      [inputId]="'catalog-own-price-' + field.name"
+                      [value]="ownPrice()[field.name]"
+                      [disabled]="pricingSaving()"
+                      [placeholder]="field.example"
+                      (valueChange)="setOwnPrice(field.name, $event)"
+                    />
+                  </app-form-field>
+                }
+              </div>
+              <p class="field-hint">{{ 'admin.catalog.ownPrice.hint' | transloco }}</p>
             }
             @if (pricingMode() === 'never') {
               <p class="field-hint">
@@ -1424,7 +1534,44 @@ export function reasoningStarveWarning(ctx: number | null): string | null {
                   />
                 </app-form-field>
               }
+
+              @if (editTakesRequestFields()) {
+                <app-form-field
+                  [label]="'admin.catalog.requestFields.label' | transloco"
+                  [hint]="'admin.catalog.requestFields.hint' | transloco"
+                  forId="catalog-edit-request-fields"
+                >
+                  <app-textarea
+                    class="mono"
+                    inputId="catalog-edit-request-fields"
+                    data-testid="edit-request-fields"
+                    [rows]="4"
+                    [value]="editRequestFields()"
+                    [placeholder]="requestFieldsExample"
+                    [disabled]="editSaving()"
+                    (valueChange)="editRequestFields.set($event)"
+                  />
+                </app-form-field>
+                @if (requestFieldsWarnings(row); as warnings) {
+                  @if (warnings.length) {
+                    <ul
+                      class="field-hint field-hint--warn request-fields-warnings"
+                      data-testid="edit-request-fields-warnings"
+                    >
+                      @for (warning of warnings; track warning) {
+                        <li>{{ warning }}</li>
+                      }
+                    </ul>
+                  }
+                }
+              }
             </div>
+
+            @if (editSaved()) {
+              <p class="field-hint" role="status" data-testid="edit-saved">
+                {{ 'admin.catalog.requestFields.savedWithWarnings' | transloco }}
+              </p>
+            }
 
             @if (editError(); as err) {
               <p class="form-error" role="alert" data-testid="edit-error">{{ err }}</p>
@@ -1436,7 +1583,7 @@ export function reasoningStarveWarning(ctx: number | null): string | null {
                 size="sm"
                 [disabled]="editSaving()"
                 (clicked)="closeEdit()"
-              >{{ 'common.cancel' | transloco }}</app-button>
+              >{{ (editSaved() ? 'common.close' : 'common.cancel') | transloco }}</app-button>
               <app-button
                 variant="primary"
                 size="sm"
@@ -1830,6 +1977,19 @@ export function reasoningStarveWarning(ctx: number | null): string | null {
     /* Outranks .field-hint's own margin, which comes later in this sheet. */
     .field-hint.edit-identity-hint {
       margin: 6px 0 16px;
+    }
+    .request-fields-warnings {
+      margin: 4px 0 0;
+      padding-left: 18px;
+    }
+    .own-price {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 12px;
+      margin-top: 12px;
+    }
+    .field-hint--warn {
+      color: var(--color-warning, #b45309);
     }
     .edit-fields .field-hint--warn {
       display: block;
@@ -2281,6 +2441,37 @@ export class AdminCatalogComponent implements OnInit {
   readonly formVoice = signal('');
   // Optional OpenRouter pricing ID, also params_json. Empty = auto-detect.
   readonly formPricingId = signal('');
+  // --- Request fields: what a row adds to every request ---------------------
+  // params_json.request_fields, typed as JSON. The server refuses what SRW fills
+  // in itself, and returns a warning for each setting the fields override.
+  readonly formRequestFields = signal('');
+  protected readonly requestFieldsExample = '{"service_tier": "ultrafast"}';
+  /** The row just added, when the server had warnings for it. */
+  readonly addedWithWarnings = signal<CatalogModel | null>(null);
+  /** The fields go out with a chat request, so only a row used for one takes them. */
+  readonly formTakesRequestFields = computed(() =>
+    this.formCapabilities().some((c) => API_SHAPE_CAPABILITIES.includes(c)),
+  );
+
+  hasRequestFields(m: CatalogModel): boolean {
+    return hasRequestFields(m.request_fields === undefined ? m.params_json : {request_fields: m.request_fields});
+  }
+
+  /** The server's warnings in the page's language; one this page does not know stays as sent. */
+  requestFieldsWarnings(m: CatalogModel): string[] {
+    return (m.request_fields_warnings ?? []).map((w) =>
+      REQUEST_FIELDS_WARNINGS.includes(w.code)
+        ? this.transloco.translate(`admin.catalog.requestFields.warning.${w.code}`, {field: w.field})
+        : w.message,
+    );
+  }
+
+  /** Hover text of the row's mark: the fields, then the warnings. */
+  requestFieldsHint(m: CatalogModel): string {
+    const fields = m.request_fields ?? m.params_json?.['request_fields'];
+    return [JSON.stringify(fields), ...this.requestFieldsWarnings(m)].join('\n');
+  }
+
   readonly clientProtocols = CLIENT_PROTOCOLS;
   /** API shape for a new endpoint-backed model (ignored for provider rows). */
   readonly formClientProtocol = signal('openai-chat');
@@ -2315,6 +2506,19 @@ export class AdminCatalogComponent implements OnInit {
   readonly pricingMode = signal<PricingMode>('auto');
   /** Free-text OpenRouter id, only meaningful while pricingMode() === 'map'. */
   readonly pricingDraft = signal('');
+  /** The own price as typed, only meaningful while pricingMode() === 'own'. */
+  readonly ownPrice = signal<RowPricesDraft>(rowPricesDraft(null));
+  protected readonly ownPriceFields: readonly {name: keyof RowPricesDraft; label: string; example: string}[] = [
+    {name: 'input', label: 'admin.catalog.ownPrice.input', example: 'e.g. 6'},
+    {name: 'output', label: 'admin.catalog.ownPrice.output', example: 'e.g. 30'},
+    {name: 'cachedInput', label: 'admin.catalog.ownPrice.cachedInput', example: 'e.g. 0.6'},
+    {name: 'cacheWrite', label: 'admin.catalog.ownPrice.cacheWrite', example: 'e.g. 7.5'},
+  ];
+
+  setOwnPrice(name: keyof RowPricesDraft, value: string): void {
+    this.ownPrice.update((draft) => ({...draft, [name]: value}));
+    this.pricingError.set(null);
+  }
   readonly pricingSaving = signal(false);
   readonly pricingError = signal<string | null>(null);
   // Exposed for the template (pure helpers, unit-tested in admin-models.pricing.spec.ts).
@@ -3019,6 +3223,11 @@ export class AdminCatalogComponent implements OnInit {
       this.formError.set(researchError);
       return;
     }
+    const requestFields = parseRequestFields(this.formTakesRequestFields() ? this.formRequestFields() : '');
+    if (!requestFields.ok) {
+      this.formError.set(this.transloco.translate('admin.catalog.requestFields.notAnObject'));
+      return;
+    }
     const voice = this.formVoice().trim();
     const pricingId = this.formPricingId().trim();
     // Both ride in the catalog row's params_json: voice is TTS-only, pricing_id
@@ -3031,6 +3240,7 @@ export class AdminCatalogComponent implements OnInit {
       params['ops'] = ['generate', 'edit'];
     }
     if (pricingId) params['pricing_id'] = pricingId;
+    if (requestFields.fields) params['request_fields'] = requestFields.fields;
     if (this.researchCapabilitiesSelected()) {
       params['provider'] = this.formSearchProvider();
       params['ops'] = this.formSearchOps();
@@ -3069,7 +3279,9 @@ export class AdminCatalogComponent implements OnInit {
         params_json: paramsJson,
       })
       .subscribe({
-        next: () => {
+        next: (created) => {
+          this.addedWithWarnings.set(created?.request_fields_warnings?.length ? created : null);
+          this.formRequestFields.set('');
           this.formModelId.set('');
           this.formServedModelId.set('');
           this.formDisplayLabel.set('');
@@ -3142,7 +3354,10 @@ export class AdminCatalogComponent implements OnInit {
         return `Priced from OpenRouter model ${pricingIdOf(m.params_json)}.`;
       case 'never':
         return 'Explicitly never priced — usage is metered, cost stays unknown.';
+      case 'own':
+        return this.transloco.translate('admin.catalog.ownPrice.cellHint');
       default:
+        if (this.hasRequestFields(m)) return this.transloco.translate('admin.catalog.ownPrice.notFromId');
         return (
           `Resolved from the model ID (${m.model_id}). Unpriced if OpenRouter ` +
           'publishes no model under that name.'
@@ -3154,6 +3369,7 @@ export class AdminCatalogComponent implements OnInit {
     this.pricingRow.set(m);
     this.pricingMode.set(pricingModeOf(m.params_json));
     this.pricingDraft.set(pricingIdOf(m.params_json));
+    this.ownPrice.set(rowPricesDraft(m.params_json));
     this.pricingError.set(null);
   }
 
@@ -3177,18 +3393,26 @@ export class AdminCatalogComponent implements OnInit {
       this.pricingError.set('Enter an OpenRouter model ID, or choose auto-detect.');
       return;
     }
+    const prices = mode === 'own' ? parseRowPrices(this.ownPrice()) : null;
+    if (mode === 'own' && !prices) {
+      this.pricingError.set(this.transloco.translate('admin.catalog.ownPrice.invalid'));
+      return;
+    }
     // undefined removes the key (auto), '' forces unpriced, else the mapping.
     const pricingId = mode === 'auto' ? undefined : mode === 'never' ? '' : id;
+    const paramsJson = prices
+      ? mergeRowPrices(row.params_json, prices)
+      : mergePricingId(mergeRowPrices(row.params_json, null), pricingId);
     this.pricingSaving.set(true);
     this.models
-      .updateModel(row.id, {params_json: mergePricingId(row.params_json, pricingId)})
+      .updateModel(row.id, {params_json: paramsJson})
       .subscribe({
         next: () => {
           this.pricingSaving.set(false);
           this.pricingRow.set(null);
         },
         error: (err) => {
-          this.pricingError.set(err?.error?.detail ?? 'Failed to save pricing source.');
+          this.pricingError.set(catalogErrorDetail(err, 'Failed to save pricing source.'));
           this.pricingSaving.set(false);
         },
       });
@@ -3196,7 +3420,7 @@ export class AdminCatalogComponent implements OnInit {
 
   // --- Edit: a row's own settings ------------------------------------------
   // The label, the served model id, the capabilities, the family, the context
-  // window and a TTS voice. The model ID and the provider stay as they are:
+  // window, a TTS voice and the request fields. The model ID and the provider stay as they are:
   // sessions, jobs, defaults and access lists name the model by its ID, so a
   // new ID is a new row. Pricing, API shape, colour, access and enabled keep
   // their own controls in the row.
@@ -3209,6 +3433,10 @@ export class AdminCatalogComponent implements OnInit {
   /** The context window as typed ("200k", "200000"); empty = family default. */
   readonly editContextText = signal('');
   readonly editVoice = signal('');
+  /** The request fields as typed (JSON); empty = none. */
+  readonly editRequestFields = signal('');
+  /** Saved, and still open to show what the server warned about. */
+  readonly editSaved = signal(false);
   readonly editSaving = signal(false);
   readonly editError = signal<string | null>(null);
 
@@ -3239,6 +3467,13 @@ export class AdminCatalogComponent implements OnInit {
   );
   readonly editTakesVoice = computed(() =>
     this.editCapabilities().some((c) => c === 'tts' || c === 'live_voice'),
+  );
+  /** A row used for chat requests, or one with fields left from such a use: the
+   *  server refuses to change that use while the row still has them. */
+  readonly editTakesRequestFields = computed(
+    () =>
+      this.editCapabilities().some((c) => API_SHAPE_CAPABILITIES.includes(c)) ||
+      !!this.editRequestFields().trim(),
   );
   /** The families to pick from, with the row's own even when the matrix lacks it. */
   readonly editFamilyOptions = computed(() => {
@@ -3275,6 +3510,8 @@ export class AdminCatalogComponent implements OnInit {
     // to the same number (128000 shows as "128k", which reads as 131072).
     this.editContextText.set(m.context_window == null ? '' : String(m.context_window));
     this.editVoice.set(voiceOf(m.params_json));
+    this.editRequestFields.set(requestFieldsText(m.params_json));
+    this.editSaved.set(false);
     this.editError.set(null);
   }
 
@@ -3305,6 +3542,13 @@ export class AdminCatalogComponent implements OnInit {
       this.editError.set(this.transloco.translate('admin.catalog.edit.invalidContextWindow'));
       return;
     }
+    if (
+      this.editRequestFields().trim() !== requestFieldsText(row.params_json) &&
+      !parseRequestFields(this.editRequestFields()).ok
+    ) {
+      this.editError.set(this.transloco.translate('admin.catalog.requestFields.notAnObject'));
+      return;
+    }
     const patch = catalogEditPatch(row, {
       displayLabel: this.editLabel(),
       servedModelId: this.editServedModelId(),
@@ -3312,6 +3556,7 @@ export class AdminCatalogComponent implements OnInit {
       family: this.editFamily(),
       contextWindow: this.editContextWindow(),
       voice: this.editVoice(),
+      requestFields: this.editRequestFields(),
     });
     if (!patch) {
       this.editRow.set(null);
@@ -3321,8 +3566,14 @@ export class AdminCatalogComponent implements OnInit {
     this.editSaving.set(true);
     this.editError.set(null);
     this.models.updateModel(row.id, patch).subscribe({
-      next: () => {
+      next: (saved) => {
         this.editSaving.set(false);
+        if (patch.params_json !== undefined && saved?.request_fields_warnings?.length) {
+          // Saved, with something to know: show it where the fields are.
+          this.openEdit(saved);
+          this.editSaved.set(true);
+          return;
+        }
         this.editRow.set(null);
       },
       error: (err) => {

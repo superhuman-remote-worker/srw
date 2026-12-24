@@ -345,6 +345,29 @@ class StrictUsagePublishResult:
     verified: int
 
 
+# Without the rates of a model whose catalog row has request fields and no price
+# of its own (``openrouter_pricing.has_own_price``): what is left there is the
+# plain model's price from before the fields, and a field like ``service_tier``
+# changes it. No price is right, that one is wrong (browser_live_talk.md §4.12).
+_USAGE_RATES_SQL = """
+SELECT r.category, r.resource, r.unit, r.rate_usd, r.effective_from
+FROM usage_rates r
+WHERE NOT (
+    r.category = 'llm'
+    AND EXISTS (
+        SELECT 1 FROM models m
+        WHERE m.model_id = r.resource
+          AND COALESCE(m.params_json -> 'request_fields', 'null'::jsonb)
+              NOT IN ('null'::jsonb, '""'::jsonb, '{}'::jsonb)
+          AND COALESCE(btrim(m.params_json ->> 'pricing_id'), '') = ''
+          AND COALESCE(
+              jsonb_typeof(m.params_json -> 'rate_usd_per_million_tokens'), 'null'
+          ) <> 'object'
+    )
+)
+"""
+
+
 class UsageRates:
     """Effective-dated rate resolver over the app-DB ``usage_rates`` table.
 
@@ -396,10 +419,7 @@ class UsageRates:
         if self._loaded_at >= 0 and (now - self._loaded_at) < max_age:
             return
         try:
-            rows = await self._pool.fetch(
-                "SELECT category, resource, unit, rate_usd, effective_from "
-                "FROM usage_rates"
-            )
+            rows = await self._pool.fetch(_USAGE_RATES_SQL)
             self._rows = [dict(r) for r in rows]
             self._loaded_at = now
         except Exception:

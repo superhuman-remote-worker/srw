@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from typing import Iterable, Mapping, Optional
 from urllib.parse import urlsplit
 
+from shared.request_fields import REQUEST_FIELDS_ENV_SUFFIX
 from shared.tls_pinning import TLS_PINNED_CERT_SUFFIX, TlsPin
 
 # Providers whose create_llm factory RAISES when no api_key resolves.
@@ -333,6 +334,7 @@ _DISPATCH_ENV_PREFIXES = (
 _DISPATCH_ENV_SUFFIXES = (
     "MODEL",
     "SERVED_MODEL",
+    REQUEST_FIELDS_ENV_SUFFIX,
     "BASE_URL",
     "API_KEY",
     "PROVIDER",
@@ -387,17 +389,19 @@ def served_model_from_env(
 
 
 def clear_served_model_env(prefixes: Optional[Iterable[str]] = None) -> None:
-    """Drop ``{PREFIX}_SERVED_MODEL`` from the process environment.
+    """Drop ``{PREFIX}_SERVED_MODEL`` and ``{PREFIX}_REQUEST_FIELDS`` from the
+    process environment.
 
     A served string belongs to the dispatch block that named it. Agent pods
     are reused, and a later block that pins its own ``{PREFIX}_MODEL`` may
     carry no served string, so every export seam clears these before
     applying a block — the previous model's upstream name must never pair
-    with the next model. The citation slot's provider comes from the same row
-    and is dropped with it.
+    with the next model. The row's request fields and the citation slot's
+    provider come from the same row and are dropped with it.
     """
     for prefix in _DISPATCH_ENV_PREFIXES if prefixes is None else prefixes:
         os.environ.pop(f"{prefix}_SERVED_MODEL", None)
+        os.environ.pop(f"{prefix}_{REQUEST_FIELDS_ENV_SUFFIX}", None)
         if prefix == "CITATION_LLM":
             os.environ.pop(CITATION_PROVIDER_ENV_KEY, None)
 

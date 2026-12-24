@@ -4588,7 +4588,9 @@ llm:
     # Each model may carry a free-form `params:` mapping that lands in the
     # catalog row's params_json — inference parameters, a `pricing_id` for
     # self-hosted models, `max_request_images` / `max_request_image_bytes` for
-    # a server that takes fewer images per request (config/README.md), anything
+    # a server that takes fewer images per request (config/README.md),
+    # `request_fields` that go out with every request and the row's own
+    # `rate_usd_per_million_tokens` (docs/models.md), anything
     # Settings → Models would let you type.
     #
     # `capability` on each model is optional and defaults to `chat`. Set it
@@ -4716,6 +4718,13 @@ llm:
     #     reasoningLevel: low
     #     params:                                   # -> models.params_json
     #       reasoning_effort: low
+    #   - provider: "openai"                        # one model, sold a second way
+    #     id: "gpt-6.2-sol-ultrafast"
+    #     servedModelId: "gpt-6.2-sol"
+    #     capabilities: [chat, auxiliary]
+    #     params:
+    #       request_fields: {service_tier: ultrafast}
+    #       rate_usd_per_million_tokens: {input: 10, output: 60}
     systemModels: []
 
     # -- Optional: default-model pins, one per workload kind. Each entry
