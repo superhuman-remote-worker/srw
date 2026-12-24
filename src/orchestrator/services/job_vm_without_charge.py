@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -36,23 +36,38 @@ from orchestrator.services.job_delete_check import (
     vm_records,
     works_in_the_parents_vm,
 )
-from orchestrator.services.vm_thread_legacy_absence import never_asked_for
+from orchestrator.services.vm_rootdisk_use import ROOTDISK_FOUND_KEY, names_the_disk
+from orchestrator.services.vm_thread_legacy_absence import (
+    is_the_owners_disk,
+    never_asked_for,
+)
 from orchestrator.services.vm_workspace_policy import vm_needs_release
 from orchestrator.services.vm_workspace_recovery_store import (
     _ENDED_JOB_STATUSES,
     JOB_WITHOUT_CHARGE_SQL,
-    WAITING_JOB_STATUSES,
     acquire_vm_cleanup_permit,
 )
 from shared.pinned_vm_creation_retirement import failed_vm_generation
 
 logger = logging.getLogger(__name__)
 
+#: How a person reads what has the name of the VM or of its disk.
+_NAMES = {
+    "VirtualMachine": ("the VM", "VM", ""),
+    "PersistentVolumeClaim": (
+        "the volume claim",
+        "disk",
+        ", with its DataVolume if there is one",
+    ),
+    "DataVolume": ("the DataVolume", "disk", ""),
+}
+
 #: A VM that was asked for and that nobody has seen yet.
 _ON_ITS_WAY = ("waiting_", "provisioning", "creating", "created")
 
 
-def _unknown() -> JobDeleteRefused:
+def _unknown(job_id: str, why: str) -> JobDeleteRefused:
+    logger.warning("Job %s is not deleted: %s", job_id, why)
     return JobDeleteRefused(
         "vm_check_failed",
         "The job was not deleted: it could not be checked whether its VM and its "
@@ -75,15 +90,6 @@ def _generations(context: Mapping[str, Any]) -> list[str]:
     return list(dict.fromkeys(generation for generation in seen if generation))
 
 
-def _disks(context: Mapping[str, Any]) -> set[str]:
-    named = {record.get("rootdisk_pvc_uid") for record in vm_records(context)}
-    named |= {
-        as_object(record.get("previous_rootdisk")).get("pvc_uid")
-        for record in vm_records(context)
-    }
-    return {uid for uid in named if uid}
-
-
 def _still_to_be_made(vm: Mapping[str, Any]) -> str | None:
     """The generation of a VM that nobody has seen yet, or ever will.
 
@@ -96,6 +102,45 @@ def _still_to_be_made(vm: Mapping[str, Any]) -> str | None:
     return failed_vm_generation(
         {**vm, "status": "failed", "provision_generation": known or str(uuid4())}
     )
+
+
+def _stage(vm: Mapping[str, Any]) -> str:
+    """How far the VM of this record is, for the Delete of its Job."""
+    if _still_to_be_made(vm) is not None:
+        return "asked_for"
+    if not vm or vm.get("status") == "deleted":
+        return "at_rest"
+    return "failed" if failed_vm_generation(vm) is not None else "there"
+
+
+def _given_up(generation: str) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    """From then on no answer to a request that is on its way counts."""
+
+    def change(context: dict[str, Any]) -> dict[str, Any]:
+        gone = {"status": "retiring_process_zero", "provision_generation": generation}
+        return {**context, "vm": as_object(context.get("vm")) | gone}
+
+    return change
+
+
+def _put_back(disk: str) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    """The last VM that has a name becomes the current record, with this disk."""
+
+    def change(context: dict[str, Any]) -> dict[str, Any]:
+        last = next(
+            record
+            for record in vm_records(context)
+            if _uuid(record.get("provision_generation"))
+        )
+        kept = {"status": "deleted", "rootdisk": "kept", "rootdisk_pvc_uid": disk}
+        vm = as_object(context.get("vm")) | last | kept
+        vm.pop(ROOTDISK_FOUND_KEY, None)
+        changed = {**context, "vm": vm}
+        if last == as_object(context.get("last_vm")):
+            del changed["last_vm"]
+        return changed
+
+    return change
 
 
 async def _lock(conn: Any, job_id: UUID, *disks: Any) -> None:
@@ -159,193 +204,151 @@ class JobVMWithoutCharge:
         async with self.db.acquire() as conn:
             return await has_no_charge(conn, job["id"])
 
-    async def _disk_left(
-        self, job_id: str, generation: str
-    ) -> Mapping[str, Any] | None:
-        """The disk that is there without a machine, or None when nothing is."""
+    async def _left(
+        self, job_id: str, context: Mapping[str, Any], generation: str
+    ) -> dict[str, Any]:
+        """What the cluster has under the name of the Job, and whether the Job may
+        take its disk (``ours``). Raises when that is not known."""
         seen = None
         if getattr(self.provisioner, "lifecycle_available", False):
-            seen = await self.provisioner.job_disk_without_vm(job_id, generation)
+            seen = await self.provisioner.what_is_left_of_job_vm(job_id, generation)
         if seen is None:
-            raise _unknown()
-        return seen if seen["pvc_uid"] else None
+            raise _unknown(job_id, "the VM controller does not say what is left of it")
+        disk = seen["pvc_uid"]
+        if disk is None:
+            return {**seen, "ours": True}
+        async with self.db.acquire() as conn:
+            ours = await is_the_owners_disk(
+                conn,
+                "job",
+                job_id,
+                {"context": context},
+                rootdisk_pvc_uid=disk,
+                made_by=seen["made_by"],
+                made_at=seen["made_at"],
+            )
+        return {**seen, "ours": ours}
 
     async def begin(self, job: Mapping[str, Any]) -> Mapping[str, Any] | None:
         """The Job as the Delete goes on with it, None when it is gone.
 
         Raises :class:`JobDeleteRefused` when the row could not go in the end. The Job
-        is then as it was, unless its VM is still to be made: that is given up
-        together with the Job, and the next Delete goes on once no request for it
-        can be on its way any more (``vm_thread_legacy_absence``).
+        is then as it was. A Job that waits for a VM ends here, in one step with
+        what its record says from now on. A VM that is still to be made is given up,
+        and the next Delete goes on once no request for it can be on its way any
+        more (``vm_thread_legacy_absence``). The Delete asks again after that proof:
+        it may have found a disk.
         """
         if not await self._is_one(job):
             return job
-        job_id = str(job["id"])
-        vm = as_object(as_object(job.get("context")).get("vm"))
-        if (generation := _still_to_be_made(vm)) is not None:
-            await self._refuse_an_unknown_disk(job, generation)
-            await self._give_up(job_id, vm, generation)
-        elif await never_asked_for(self.db, job_id, vm) is not None:
-            # An older version left it ``deleted``. ``job_without_failed_vm`` comes
-            # next and knows it, but not with the UID of a disk in it.
+        job_id, context = str(job["id"]), as_object(job.get("context"))
+        vm = as_object(context.get("vm"))
+        stage, waits = _stage(vm), job["status"] not in _ENDED_JOB_STATUSES
+        never_made = await never_asked_for(self.db, job_id, vm)
+        if never_made is not None:
+            # Also when an older version left it ``deleted``.
+            stage = "failed"
+        elif stage in ("asked_for", "failed"):
+            never_made = _still_to_be_made(vm) or failed_vm_generation(vm)
+        if stage == "there":
+            # Its VM is there, and its clean-up asks for everything else.
+            disk = vm.get("rootdisk_pvc_uid")
+            if not disk or names_the_disk(vm_records(context), disk) is not False:
+                return job
+        generation = never_made or next(iter(_generations(context)), None)
+        if generation is None:
             return job
-        elif not vm or vm.get("status") == "deleted":
-            if vm.get("rootdisk") != "kept":
-                await self._put_back_the_disk(job)
+        seen = await self._left(job_id, context, generation)
+        stranger, disk = seen["stranger"], seen["pvc_uid"]
+        if stranger and not (never_made and stranger["kind"] == "DataVolume"):
+            # That one may still get its claim, and the proof comes after that.
+            raise self._not_ours(job_id, **stranger)
+        at_rest, kept = stage == "at_rest", vm.get("rootdisk") == "kept"
+        if seen["machine"] and at_rest and not kept:
+            raise _unknown(
+                job_id, "its VM is gone, and something of its machine is still there"
+            )
+        if disk and not seen["ours"] and not (seen["machine"] and never_made):
+            # With a late VM on it, the proof that comes next decides.
+            raise self._not_ours(
+                job_id, "PersistentVolumeClaim", f"agent-vm-{job_id}-rootdisk", disk
+            )
+        if stage == "asked_for" or stage == "failed" and waits:
+            await self._takes_over(job, _given_up(never_made))
+        elif (
+            at_rest
+            and disk
+            and not seen["machine"]
+            and not (kept and vm.get("rootdisk_pvc_uid") == disk)
+        ):
+            # Of an earlier VM, or an older version did not write that it was kept.
+            # The clean-up looks for it in the current record.
+            await self._takes_over(job, _put_back(disk), disk)
         else:
             return job
         return await self.db.get_job(job_id)
 
-    async def _refuse_an_unknown_disk(
-        self, job: Mapping[str, Any], generation: str
-    ) -> None:
-        """The clean-up of a VM that was never made does not take such a disk.
-
-        A machine that is there does not hold the Delete: that clean-up ends it.
-        """
-        job_id = str(job["id"])
-        seen = None
-        if getattr(self.provisioner, "lifecycle_available", False):
-            seen = await self.provisioner.job_disk_without_vm(job_id, generation)
-        if seen is None or not seen["pvc_uid"]:
-            return
-        async with self.db.acquire() as conn:
-            await self._knows(conn, job_id, as_object(job.get("context")), seen)
-
-    async def _knows(
+    async def _takes_over(
         self,
-        conn: Any,
-        job_id: str,
-        context: Mapping[str, Any],
-        seen: Mapping[str, Any],
+        job: Mapping[str, Any],
+        change: Callable[[dict[str, Any]], dict[str, Any]],
+        disk: str | None = None,
     ) -> None:
-        """Raises for a disk that no record of the Job names."""
-        disk, made_by = seen["pvc_uid"], seen["made_by"]
-        if disk in _disks(context) or made_by in _generations(context):
-            return
-        if not await conn.fetchval(
-            "SELECT EXISTS(SELECT 1 FROM vm_workspace_cleanup_admissions "
-            "WHERE owner_kind='job' AND owner_id=$1 AND pvc_uid=$2) "
-            "OR EXISTS(SELECT 1 FROM managed_repository_process_zero_receipts "
-            "WHERE owner_kind='job' AND owner_id=$1 AND scope='vm' "
-            "AND runtime_incarnation=$3)",
-            UUID(job_id),
-            UUID(disk),
-            made_by,
-        ):
-            raise self._not_ours(job_id, disk)
-
-    async def _give_up(
-        self, job_id: str, seen: Mapping[str, Any], generation: str
-    ) -> None:
+        """End the Job if it waits, and change its record. Both, or neither: until
+        this is done the Job starts as if nobody had asked for its Delete."""
         from shared.worker_queue import hold_worker_batch_for_preflight
 
-        owner = UUID(job_id)
+        job_id, generations = str(job["id"]), _generations(as_object(job["context"]))
+        owner, waits = UUID(job_id), job["status"] not in _ENDED_JOB_STATUSES
+        stage = _stage(as_object(as_object(job["context"]).get("vm")))
         async with self.db.acquire() as conn, conn.transaction():
-            await _lock(conn, owner)
-            lane = await conn.fetchval(
-                "SELECT execution_lane FROM jobs WHERE id=$1", owner
-            )
-            if lane == "stateless":
+            await _lock(conn, owner, disk)
+            if waits and job.get("execution_lane") == "stateless":
                 await hold_worker_batch_for_preflight(conn, job_id=owner)
             row = await conn.fetchrow(
                 "SELECT status::text AS status,context FROM jobs WHERE id=$1 FOR UPDATE",
                 owner,
             )
             await refuse_a_delete_that_cannot_finish(conn, owner)
-            vm = as_object(as_object((row or {}).get("context")).get("vm"))
+            context = as_object((row or {}).get("context"))
             if (
                 row is None
-                or vm.get("provision_generation") != seen.get("provision_generation")
-                or _still_to_be_made(vm) is None
+                or _generations(context) != generations
+                or _stage(as_object(context.get("vm"))) != stage
                 or not await has_no_charge(conn, owner)
             ):
                 raise vm_in_use("its VM came up meanwhile")
-            if row["status"] not in _ENDED_JOB_STATUSES and (
-                row["status"] not in WAITING_JOB_STATUSES
-                or not await self.db.cancel_job_on_conn(conn, owner)
+            if row["status"] not in _ENDED_JOB_STATUSES and not (
+                waits
+                and await self.db.cancel_job_on_conn(conn, owner, while_it_waits=True)
             ):
                 raise vm_in_use("the job goes on")
-            # From here on no answer to a request that is on its way counts.
             await conn.execute(
-                "UPDATE jobs SET context=jsonb_set(context,'{vm}',"
-                "context->'vm'||$2::jsonb),updated_at=now() WHERE id=$1",
+                "UPDATE jobs SET context=$2::jsonb,updated_at=now() WHERE id=$1",
                 owner,
-                json.dumps(
-                    {
-                        "status": "retiring_process_zero",
-                        "provision_generation": generation,
-                    }
-                ),
+                json.dumps(change(context)),
             )
-        logger.info(
-            "Job %s is deleted while it waits for its VM; generation %s is given up",
-            job_id,
-            generation,
-        )
+        logger.info("The VM of job %s goes with its delete", job_id)
 
-    async def _put_back_the_disk(self, job: Mapping[str, Any]) -> None:
-        """Name a disk that is there in the current record.
-
-        It is of an earlier VM, or an older version did not write that it was
-        kept. The next start would take it over from this record as well.
-        """
-        job_id, context = str(job["id"]), as_object(job.get("context"))
-        generations = _generations(context)
-        if not generations:
-            return
-        left = await self._disk_left(job_id, generations[0])
-        if left is None:
-            return
-        disk = left["pvc_uid"]
-        owner = UUID(job_id)
-        async with self.db.acquire() as conn, conn.transaction():
-            await _lock(conn, owner, disk)
-            row = await conn.fetchrow(
-                "SELECT context FROM jobs WHERE id=$1 FOR UPDATE", owner
-            )
-            if row is None or _generations(as_object(row["context"])) != generations:
-                raise vm_in_use("the job got another VM meanwhile")
-            context = as_object(row["context"])
-            await self._knows(conn, job_id, context, left)
-            put_aside = {key: as_object(context.get(key)) for key in ("vm", "last_vm")}
-            named = next(
-                key
-                for key, record in put_aside.items()
-                if record.get("provision_generation")
-            )
-            context["vm"] = (
-                put_aside["vm"]
-                | put_aside[named]
-                | {
-                    "status": "deleted",
-                    "rootdisk": "kept",
-                    "rootdisk_pvc_uid": disk,
-                }
-            )
-            if named == "last_vm":
-                del context["last_vm"]
-            await conn.execute(
-                "UPDATE jobs SET context=$2::jsonb WHERE id=$1",
-                owner,
-                json.dumps(context),
-            )
-
-    def _not_ours(self, job_id: str, disk: str) -> JobDeleteRefused:
-        name = f"agent-vm-{job_id}-rootdisk"
+    def _not_ours(
+        self, job_id: str, kind: str, name: str, uid: Any
+    ) -> JobDeleteRefused:
+        what, its, also = _NAMES[kind]
         logger.warning(
-            "Job %s cannot be deleted: the disk %s (UID %s) has its name, and no "
-            "record says that a VM of this job had it. It is not touched; delete it "
-            "by hand if nobody needs it",
+            "Job %s cannot be deleted: %s %s (UID %s) has the name of its %s, and no "
+            "record says that it is of this job. It is not touched; delete it by hand "
+            "if nobody needs it",
             job_id,
+            what,
             name,
-            disk,
+            uid,
+            its,
         )
         return JobDeleteRefused(
             "vm_disk_unknown",
-            f"The job was not deleted: the disk {name} in the cluster has its name, "
-            "but SRW does not know it. An administrator has to look at it and delete "
-            "it. Then delete the job again.",
+            f"The job was not deleted: {what} {name} (UID {uid}) has the name of its "
+            f"{its}, but SRW does not know whose it is. An administrator has to look "
+            f"at it and delete it{also}. Then delete the job again.",
         )
 
     async def ends(self, job: Mapping[str, Any]) -> EndsWithItsVM | None:
@@ -368,14 +371,16 @@ class JobVMWithoutCharge:
             return None
         job_id = str(job["id"])
         if pinned:
-            if not await self.db.cancel_job(job_id, prune_checkpoints=False):
+            if not await self.db.cancel_job(
+                job_id, prune_checkpoints=False, for_delete=True
+            ):
                 raise vm_in_use("the job goes on")
             return None
         try:
             identity = await self.provisioner.capture_vm_teardown_identity(job_id)
         except Exception as exc:
-            logger.warning("The VM of job %s cannot be read: %s", job_id, exc)
-            raise _unknown() from exc
+            logger.info("The VM of job %s cannot be read: %s", job_id, exc)
+            raise _unknown(job_id, "its VM cannot be read") from exc
         await self.recovery_store.take_back_job_vm_cleanup(job_id, identity)
         await self.recovery_store.withdraw_unsent_job_vm_delete(job_id, identity)
         return EndsWithItsVM(
@@ -390,16 +395,34 @@ class JobVMWithoutCharge:
         job = await self.db.get_job(job_id)
         if job is None or not await self._is_one({**job, "id": job_id}):
             return None
-        generations = _generations(as_object(job.get("context")))
+        from orchestrator.database.postgres import JobVMAuditNotReady
+
+        context = as_object(job.get("context"))
+        generations = _generations(context)
         if not generations:
             return None
-        if await self._disk_left(job_id, generations[0]) is not None:
-            raise _unknown()
-        return {
+        seen = await self._left(job_id, context, generations[0])
+        if seen["stranger"]:
+            raise self._not_ours(job_id, **seen["stranger"])
+        if seen["machine"] or seen["pvc_uid"]:
+            raise _unknown(
+                job_id,
+                "its VM is gone, and "
+                + ("something of its machine" if seen["machine"] else "its disk")
+                + " is still there",
+            )
+        proof = {
             "provision_generation": generations[0],
             "rootdisk": "absent",
             "observed_at": datetime.now(timezone.utc).isoformat(),
         }
+        # What the row will be asked for, while everything else is still there.
+        async with self.db.acquire() as conn, conn.transaction():
+            try:
+                await evidence_on_conn(conn, UUID(job_id), proof)
+            except JobDeleteRefused as exc:
+                raise JobVMAuditNotReady(str(exc)) from exc
+        return proof
 
 
 async def evidence_on_conn(

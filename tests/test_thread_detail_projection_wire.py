@@ -140,7 +140,8 @@ def test_detail_route_returns_the_redacted_owner_projection() -> None:
 
 def test_detail_route_hides_the_record_of_the_vm_before() -> None:
     row = _raw_row()
-    vm = {"status": "provisioning", "replaced_vm": {"ssh_host": "10.1.2.3"}}
+    before = {"replaced_vm": {"ssh_host": "10.1.2.3"}, "rootdisk_found": True}
+    vm = {"status": "provisioning", **before}
     row["metadata"] = json.dumps({"vm": vm})
     body = _client(_Store(), row).get(f"/api/persistent/threads/{THREAD_ID}").json()
 

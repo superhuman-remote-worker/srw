@@ -573,7 +573,7 @@ async def test_what_comes_between_the_question_and_the_first_step(
     job = await made("nothing", lane)
     await job.waits()
     before = await job.as_it_is()
-    give_up = JobVMWithoutCharge._give_up
+    takes_over = JobVMWithoutCharge._takes_over
 
     async def opened_meanwhile(*args):
         await db.execute(
@@ -584,9 +584,9 @@ async def test_what_comes_between_the_question_and_the_first_step(
             UUID(job.owner),
             uuid4(),
         )
-        return await give_up(*args)
+        return await takes_over(*args)
 
-    monkeypatch.setattr(JobVMWithoutCharge, "_give_up", opened_meanwhile)
+    monkeypatch.setattr(JobVMWithoutCharge, "_takes_over", opened_meanwhile)
 
     assert await job.answer() == (503, "vm_in_use")
 

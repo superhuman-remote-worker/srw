@@ -351,7 +351,7 @@ async def test_a_late_vm_on_files_that_were_put_back_needs_an_operator(
 async def test_files_put_back_under_the_disk_of_a_failed_creation_stay(
     db, monkeypatch, tmp_path, then
 ):
-    """The disk itself names that creation. The person's Delete takes them."""
+    """Nobody knows whose they are. A Resume takes them, and a Delete does not."""
     job = await _job(db, monkeypatch)
     repaired = job.breaks("vm")
     await job.fails_to_start()
@@ -359,6 +359,12 @@ async def test_files_put_back_under_the_disk_of_a_failed_creation_stay(
     files = job.disk_uid
     repaired()
 
+    if then == "delete":
+        status, detail = await job.delete()
+        assert (status, detail["code"]) == (409, "vm_disk_unknown")
+        assert files in detail["message"]
+        assert job.disk_uid == files and await job.status() == "failed"
+        return
     await _goes_on(job, then, tmp_path, "a_disk", files)
 
 
@@ -382,9 +388,16 @@ async def test_without_an_answer_of_the_controller_nothing_changes(
         for method in ("get", "delete", "request"):
             once.setattr(client, method, silent)
         for _ in range(2):
-            _asked_to_wait(await job.goes_on(then, tmp_path), then)
+            if then == "resume":
+                _asked_to_wait(await job.goes_on(then, tmp_path), then)
+                continue
+            # A Delete asks first whose disk is there.
+            status, detail = await job.delete()
+            assert (status, detail["code"]) == (503, "vm_check_failed")
     assert job.disk_uid == made
-    assert (await job.record())["status"] == "retiring_process_zero"
+    assert (await job.record())["status"] == (
+        "retiring_process_zero" if then == "resume" else "failed"
+    )
     repaired()
 
     await _goes_on(job, then, tmp_path, before, disk)
@@ -423,7 +436,7 @@ async def test_a_request_on_its_way_is_waited_for(
 
     _asked_to_wait(await job.goes_on(then, tmp_path), then)
 
-    assert job.requests == asked
+    assert job.requests == asked + (["GET"] if then == "delete" else [])
     assert (await job.record())["status"] == "failed"
     assert await job.status() == "failed"
 
@@ -711,8 +724,8 @@ async def test_a_disk_that_needs_an_update_is_not_deleted(db, monkeypatch):
 async def test_a_disk_that_the_database_does_not_know(
     db, monkeypatch, tmp_path, lane, then
 ):
-    """An operator put it there, or the database was restored. Nobody says that
-    it is empty, so only the person's Delete takes it."""
+    """An operator put it there, or the database was restored. The next VM takes it.
+    A Delete does not, and names it, however many starts have failed."""
     job = await _job(db, monkeypatch, "nothing", lane)
     job.cluster.make_disk(job.owner, None)
     job.cluster.volume_is_back(job.owner)
@@ -730,5 +743,7 @@ async def test_a_disk_that_the_database_does_not_know(
         assert await job.start()
         assert (await job.record())["rootdisk_pvc_uid"] == job.disk_uid == disk
         return
-    assert await job.delete() == (200, "deleted")
-    await _is_deleted(job)
+    status, detail = await job.delete()
+    assert (status, detail["code"]) == (409, "vm_disk_unknown")
+    assert disk in detail["message"]
+    assert job.disk_uid == disk and await job.row() is not None

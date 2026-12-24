@@ -43,6 +43,8 @@ from orchestrator.services.vm_lifecycle_auth import (
     verify_payload,
 )
 from orchestrator.services.vm_rootdisk_use import (
+    ROOTDISK_FOUND_KEY,
+    DiskThatStays,
     of_a_new_disk,
     of_the_disk_before,
     of_the_vm_before,
@@ -156,6 +158,9 @@ class _VMTeardownProbe:
     # controller did not say.
     rootdisk_made_by: str | None = None
     rootdisk_made_at: str | None = None
+    # What has the name of the VM or of its disk and is not of this creation:
+    # ``kind``, ``name`` and ``uid``, for the person who has to look for it.
+    stranger: Mapping[str, Any] | None = None
     # How the guest ended, as far as the controller saw it. Never a proof.
     guest_stop: GuestStop = "unknown"
 
@@ -1726,10 +1731,13 @@ class VMProvisioner:
         workspace_storage: Mapping[str, Any] | None = None,
         controller_scope: Mapping[str, Any] | None = None,
         launcher_node: Mapping[str, str] | None = None,
+        any_generation: bool = False,
     ) -> _VMTeardownProbe:
         """Probe the exact backend without collapsing absence into transport loss.
 
         ``launcher_node``: also ask for how long that node has been in contact.
+        ``any_generation``: a VM of another creation is ``superseded``, and named,
+        also where the answers are signed. Otherwise it is ``unknown`` there.
         """
 
         result: Mapping[str, Any] | None
@@ -1759,6 +1767,7 @@ class VMProvisioner:
                 exact_absence=True,
                 **({"workspace_storage": binding} if binding is not None else {}),
                 **({"launcher_node": launcher_node} if launcher_node else {}),
+                **({"any_generation": True} if any_generation else {}),
             )
         else:
             return _VMTeardownProbe("unknown")
@@ -1786,7 +1795,16 @@ class VMProvisioner:
             return _VMTeardownProbe("unknown")
         observed_generation = _provision_generation(result.get("provision_generation"))
         if observed_generation != generation:
-            return _VMTeardownProbe("superseded")
+            vm_uid = _safe_vm_uid(result.get("vm_uid"))
+            return _VMTeardownProbe(
+                "superseded",
+                stranger=vm_uid
+                and {
+                    "kind": "VirtualMachine",
+                    "name": f"agent-vm-{job_id}",
+                    "uid": vm_uid,
+                },
+            )
         status = str(result.get("status") or "")
         rootdisk_known = result.get("rootdisk_identity_known") is True
         # A VM may boot after retirement started, before readiness ever stored
@@ -1852,6 +1870,7 @@ class VMProvisioner:
                 vmi_absent=result.get("vmi_absent") is True,
                 launcher_absent=result.get("launcher_absent") is True,
                 retained_rootdisk=result.get("retained_rootdisk"),
+                stranger=result.get("rootdisk_stranger"),
                 **contact,
                 guest_stop=_guest_stop(result.get("guest_stop")),
                 **machine,
@@ -4413,28 +4432,37 @@ class VMProvisioner:
             ),
         )
 
-    async def job_disk_without_vm(
+    async def what_is_left_of_job_vm(
         self, job_id: str, generation: str
-    ) -> dict[str, str | None] | None:
-        """The disk with the name of this Job, when no machine with it is left.
+    ) -> dict[str, Any] | None:
+        """What the cluster has under the name of this Job. None: it is not known.
 
-        ``pvc_uid`` None: there is none. ``made_by``: the creation that is written
-        on it. None: the controller does not say so, or a machine is there.
+        ``machine``: a VM of this creation, or what is left of its machine.
+        ``stranger``: a VM of another creation, a claim with the label of somebody
+        else, or a DataVolume without a claim. ``pvc_uid`` None: there is no disk.
+        ``made_by``, ``made_at``: the creation that is written on it, and its time.
         """
-        seen = await self._probe_vm_teardown_identity(job_id, generation)
+        seen = await self._probe_vm_teardown_identity(
+            job_id, generation, any_generation=True
+        )
+        left = {
+            "machine": seen.disposition == "present"
+            or seen.disposition == "absent"
+            and not (seen.runtime_absence_known and seen.machine_absent),
+            "stranger": seen.stranger,
+            "pvc_uid": seen.identity and seen.identity.rootdisk_pvc_uid,
+            "made_by": seen.rootdisk_made_by,
+            "made_at": seen.rootdisk_made_at,
+        }
+        if left["machine"] or left["stranger"]:
+            return left
         if (
             seen.disposition != "absent"
             or seen.identity is None
-            or not seen.runtime_absence_known
-            or not seen.vmi_absent
-            or not seen.launcher_absent
             or not seen.rootdisk_identity_known
         ):
             return None
-        return {
-            "pvc_uid": seen.identity.rootdisk_pvc_uid,
-            "made_by": seen.rootdisk_made_by,
-        }
+        return left
 
     async def prove_legacy_vm_absent(
         self,
@@ -4442,7 +4470,7 @@ class VMProvisioner:
         *,
         provision_generation: str,
         entity_type: str = "thread",
-    ) -> str | None:
+    ) -> Literal["gone"] | DiskThatStays | None:
         """Delete a legacy-failed VM generation, then prove it absent.
 
         A legacy create that failed with an unknown transport outcome may still
@@ -4455,7 +4483,7 @@ class VMProvisioner:
         behind goes under this proof's own clean-up admission. One that it did
         not make is kept, and a VM that would take it along is not deleted.
 
-        Says what became of the disk: ``gone``, or the UID of the one that stays.
+        Says what became of the disk: ``gone``, or which one stays.
         None: nothing is proven, ask again. Raises ``VMTakesDiskAlong`` when that
         does not help.
         """
@@ -4546,7 +4574,9 @@ class VMProvisioner:
         await legacy_absence.complete_clean_up_of_absent_vm(
             store, owner_id, generation, owner_kind=entity_type
         )
-        return disk if stays else "gone"
+        if not stays:
+            return "gone"
+        return DiskThatStays(disk, before.rootdisk_made_by, before.rootdisk_made_at)
 
     async def release_vm(
         self,
@@ -5359,8 +5389,12 @@ class VMProvisioner:
         workspace_storage: Mapping[str, Any] | None = None,
         retained_ready_stop_candidate: Mapping[str, Any] | None = None,
         launcher_node: Mapping[str, str] | None = None,
+        any_generation: bool = False,
     ) -> Optional[dict]:
-        """Query VM status via the co-located VM controller."""
+        """Query VM status via the co-located VM controller.
+
+        ``any_generation``: also an answer about another VM with this name.
+        """
         if self._http_client is None:
             return None
 
@@ -5438,6 +5472,7 @@ class VMProvisioner:
             result = unsigned_payload(data)
             if (
                 self._lifecycle_hmac_secret is not None
+                and not any_generation
                 and _provision_generation(result.get("provision_generation"))
                 != generation
             ):
@@ -5551,6 +5586,7 @@ class VMProvisioner:
             # A PVC name is reusable.  Only the newly admitted immutable UID
             # may authenticate this incarnation's rootdisk for metering.
             "rootdisk_pvc_uid": None,
+            ROOTDISK_FOUND_KEY: None,
             "network_profile_evidence": None,
             "identity_authenticated": False,
             "identity_provision_generation": None,

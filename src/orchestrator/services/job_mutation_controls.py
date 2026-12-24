@@ -605,9 +605,14 @@ class JobControlOperations:
             settle_failed_vm = getattr(d, "job_without_failed_vm", None)
             if settle_failed_vm is not None:
                 try:
-                    job = dict(await settle_failed_vm(job) or job)
+                    settled = await settle_failed_vm(job)
                 except FailedVMNotSettled as exc:
                     raise _workspace_not_released(job_id, exc) from exc
+                if settled is not None and settled is not job:
+                    job = dict(settled)
+                    if without_charge is not None:
+                        # That one may have found a disk that nobody knows.
+                        job = dict(await without_charge.begin(job) or job)
             if job.get("status") not in _TEARDOWN_TERMINAL_STATUSES:
                 # A job that is not finished (one waiting for review above
                 # all) keeps its workspace, and nothing below releases it for

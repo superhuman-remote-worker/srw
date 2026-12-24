@@ -52,7 +52,13 @@ from types import SimpleNamespace
 from typing import Any, Literal
 from uuid import UUID
 
-from orchestrator.services.vm_rootdisk_use import of_the_vm_before
+from orchestrator.services.job_delete_check import vm_records
+from orchestrator.services.vm_rootdisk_use import (
+    ROOTDISK_FOUND_KEY,
+    DiskThatStays,
+    names_the_disk,
+    of_the_vm_before,
+)
 from orchestrator.services.vm_workspace_recovery_store import (
     CleanupPermit,
     acquire_vm_cleanup_permit,
@@ -78,6 +84,7 @@ __all__ = [
     "admit_disk_of_absent_vm",
     "complete_clean_up_of_absent_vm",
     "failed_job_vm_generation",
+    "is_the_owners_disk",
     "job_without_failed_vm",
     "legacy_failed_vm_marker_generation",
     "never_asked_for",
@@ -323,6 +330,69 @@ def _refuses_the_delete(
     return None if _made_since_the_start(vm, made_at) else DISK_STAYS
 
 
+def _records(owner_kind: str, row: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Every VM record of the owner, newest first."""
+    records = {"vm": _failed_vm(owner_kind, row)}
+    if owner_kind == "job":
+        records["last_vm"] = _object(row.get("context")).get("last_vm")
+    return vm_records(records)
+
+
+async def is_the_owners_disk(
+    conn: Any,
+    owner_kind: str,
+    owner_id: str,
+    row: Mapping[str, Any],
+    *,
+    rootdisk_pvc_uid: str,
+    made_by: str | None,
+    made_at: str | None = None,
+) -> bool:
+    """Whether a VM of this owner ran on this disk, or a creation of it made the disk.
+
+    Asked before a permanent Delete takes the disk with the owner's name. One that
+    somebody put there is not the owner's before a VM of the owner has run on it.
+    ``made_by``, ``made_at``: as the controller says it. A clean-up counts as proof
+    only when no record says that the disk was found, and the reservation of a
+    creation never: it is written before any VM runs.
+    """
+    records = _records(owner_kind, row)
+    if not records:
+        return False
+    # A creation that is still going on is asked like one that failed.
+    last = {**records[0], "status": "failed"}
+    failed = failed_vm_generation(last)
+    if failed is not None and not _refuses_the_delete(
+        last,
+        generation=failed,
+        rootdisk_pvc_uid=rootdisk_pvc_uid,
+        made_by=made_by,
+        made_at=made_at,
+    ):
+        return True
+    named = names_the_disk(records, rootdisk_pvc_uid)
+    if named or made_by in {
+        record["provision_generation"]
+        for record in records
+        if record.get("provision_generation")
+    }:
+        return True
+    return await conn.fetchval(
+        "SELECT EXISTS(SELECT 1 FROM managed_repository_process_zero_receipts "
+        "WHERE owner_kind=$1 AND owner_id=$2 AND scope='vm' "
+        "AND runtime_incarnation=$3) "
+        "OR $4 AND EXISTS(SELECT 1 FROM vm_workspace_cleanup_admissions "
+        "WHERE owner_kind=$1 AND owner_id=$2 AND pvc_uid=$5 "
+        "AND source<>ALL($6::text[]))",
+        owner_kind,
+        UUID(owner_id),
+        made_by,
+        named is None,
+        UUID(rootdisk_pvc_uid),
+        list(CREATION_SOURCES),
+    )
+
+
 async def _end_reservations_on_conn(conn: Any, owner_kind: str, owner_id: str) -> None:
     """The creation that failed takes no disk any more.
 
@@ -433,7 +503,7 @@ async def _put_back(
     *,
     runtime_generation: str | None,
     generation: str,
-    disk: str | None,
+    disk: DiskThatStays | None,
 ) -> bool:
     """Undo the attempt: the record of the VM before it is the current one again.
 
@@ -441,7 +511,8 @@ async def _put_back(
     says that the disk is there, which is enough for the next VM. A Job without
     any of it has no VM now, and its failed record is put aside.
     ``disk``: the one that stays. The record names it, also if it is another one
-    than that VM had, or no Delete would find it.
+    than that VM had, or no Delete would find it. One that is not known to be the
+    owner's is only found: ``ROOTDISK_FOUND_KEY``.
     False, changing nothing, unless the marker is still that of this generation,
     which has its receipt, and a Session is the same open pinned life.
     """
@@ -470,7 +541,18 @@ async def _put_back(
         if vm.get("status") != "suspended":
             vm["status"] = "deleted"
         if disk is not None:
-            vm |= {"rootdisk": "kept", "rootdisk_pvc_uid": disk}
+            vm.pop(ROOTDISK_FOUND_KEY, None)
+            vm |= {"rootdisk": "kept", "rootdisk_pvc_uid": disk.pvc_uid}
+            if not await is_the_owners_disk(
+                conn,
+                owner_kind,
+                owner_id,
+                row,
+                rootdisk_pvc_uid=disk.pvc_uid,
+                made_by=disk.made_by,
+                made_at=disk.made_at,
+            ):
+                vm[ROOTDISK_FOUND_KEY] = True
         if owner_kind == "thread":
             await conn.execute(
                 "UPDATE threads SET metadata=jsonb_set(metadata,'{vm}',$2::jsonb),"

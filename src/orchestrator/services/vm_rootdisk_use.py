@@ -2,13 +2,18 @@
 
 The VM controller makes a disk anew when its DataVolume is ``Failed``. That is
 right after a failed import, and never for a disk with somebody's files on it.
+
+A disk can have the name of the owner's disk without being its own: somebody put it
+there. A record that has to name such a disk says so (``ROOTDISK_FOUND_KEY``), and
+so does every later one until a VM of the owner has run on it. The next VM takes the
+disk. A permanent Delete does not.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 import json
-from typing import Any
+from typing import Any, NamedTuple
 
 from shared.pinned_vm_creation_retirement import REPLACED_VM_KEY
 from shared.vm_disk_unusable import DISK_UNUSABLE
@@ -16,6 +21,19 @@ from shared.vm_disk_unusable import DISK_UNUSABLE
 # What a new VM's record keeps about the disk of the one before, whose own
 # fields it clears.
 _PREVIOUS = "previous_rootdisk"
+
+#: In a record that names a disk: no VM of the owner is known to have run on it, and
+#: no creation of the owner to have made it.
+ROOTDISK_FOUND_KEY = "rootdisk_found"
+
+
+class DiskThatStays(NamedTuple):
+    """A disk that a creation which failed did not make, as the controller says it.
+    ``made_by``: the creation that is written on it. ``made_at``: when it was made."""
+
+    pvc_uid: str
+    made_by: str | None
+    made_at: str | None
 
 
 def _ran(record: Mapping[str, Any]) -> bool:
@@ -35,13 +53,28 @@ def _known(record: Mapping[str, Any]) -> dict[str, Any] | None:
     before = record.get(_PREVIOUS)
     pvc_uid = record.get("rootdisk_pvc_uid")
     if pvc_uid:
-        used = _ran(record) or _means(before, pvc_uid)
-        return {"pvc_uid": pvc_uid, "used": used}
+        ran = _ran(record)
+        found = (
+            record.get(ROOTDISK_FOUND_KEY) or not ran and _only_found(before, pvc_uid)
+        )
+        return {
+            "pvc_uid": pvc_uid,
+            "used": ran or _means(before, pvc_uid),
+            **({"found": True} if found else {}),
+        }
     if before:
         return dict(before)
     if record.get("rootdisk") == "kept":
         return {"pvc_uid": None, "used": True}
     return None
+
+
+def _only_found(before: Mapping[str, Any] | None, pvc_uid: str) -> bool:
+    """Whether a VM that has not run yet took over a disk that nobody knows. Its
+    creation did not make it, or nothing would be known of a disk before."""
+    if not before or before["pvc_uid"] is None:
+        return False
+    return before["pvc_uid"] != pvc_uid or bool(before.get("found"))
 
 
 def _means(known: Mapping[str, Any] | None, pvc_uid: str) -> bool:
@@ -53,6 +86,17 @@ def of_a_new_disk(made_by: object, generation: str) -> dict[str, Any]:
     """What a VM's record forgets once its creation has made the disk itself:
     what is older cannot mean this one."""
     return {_PREVIOUS: None} if made_by == generation else {}
+
+
+def names_the_disk(records: Iterable[Mapping[str, Any]], pvc_uid: str) -> bool | None:
+    """Whether these records, newest first, name this disk as the owner's own.
+
+    False: it was only found there (``ROOTDISK_FOUND_KEY``). None: no record knows it.
+    """
+    for record in records:
+        if (known := _known(record)) and known["pvc_uid"] == pvc_uid:
+            return not known.get("found")
+    return None
 
 
 def _is_new(record: Mapping[str, Any], pvc_uid: str) -> bool:

@@ -3745,6 +3745,11 @@ class VMController:
                     else {}
                 ),
                 **await self._rootdisk_made_by(rootdisk, rootdisk_uid),
+                **(
+                    await self._rootdisk_stranger(rootdisk)
+                    if rootdisk_uid is None
+                    else {}
+                ),
             }
         if workspace_storage is not None:
             self._retained_storage().verify_vm(vm, workspace_storage, job_id)
@@ -5795,6 +5800,30 @@ class VMController:
             "rootdisk_made_by": made_by or "unmarked",
             **({"rootdisk_made_at": made_at} if made_at is not None else {}),
         }
+
+    async def _rootdisk_stranger(self, name: str) -> dict[str, dict[str, object]]:
+        """What has the name of this disk without being the disk of its owner.
+
+        A claim with the label of somebody else, or a DataVolume without a claim.
+        Empty when there is nothing, when it is going, or when it cannot be read.
+        """
+        try:
+            claim = await self._cleanup_carrier_pvc(name)
+            volume = await self._get_dv(name)
+        except Exception as exc:
+            log.warning("It is not known what has the name of disk %s: %s", name, exc)
+            return {}
+        for kind, item in (
+            ("PersistentVolumeClaim", claim),
+            ("DataVolume", volume),
+        ):
+            if item is not None and not (
+                _metadata_value(item, "deletionTimestamp")
+                or _metadata_value(item, "deletion_timestamp")
+            ):
+                uid = _metadata_value(item, "uid")
+                return {"rootdisk_stranger": {"kind": kind, "name": name, "uid": uid}}
+        return {}
 
     async def _exact_rootdisk_identity(
         self,
