@@ -62680,6 +62680,10 @@ class PostgresDB:
             for r in rows
         ]
 
+    #: A model that is only a part of voices (``shared.live_voice.row``) is no
+    #: chat, dictation or read-aloud model for anybody.
+    _NOT_ONLY_FOR_VOICES = "COALESCE(params_json #>> '{live_voice,only}', '') <> 'true'"
+
     async def list_models_by_capability_alphabetical(
         self, capability: str, *, include_restricted: bool = False
     ) -> List[Dict[str, Any]]:
@@ -62697,14 +62701,15 @@ class PostgresDB:
         restricted model is never a system default (restricted_models.md
         decision 6). A per-user fallback passes ``include_restricted=True``
         and filters with ``model_allowed`` itself, so a user a restricted row
-        is open to can still fall back to it.
+        is open to can still fall back to it. A row that is marked as a model
+        for voices only is never one.
         """
         access_clause = "" if include_restricted else "AND access = 'everyone' "
         async with self.acquire() as conn:
             rows = await conn.fetch(
                 f"SELECT {self._MODEL_FIELDS} FROM models "
                 "WHERE $1 = ANY(capabilities) AND enabled = TRUE "
-                f"{access_clause}"
+                f"AND {self._NOT_ONLY_FOR_VOICES} {access_clause}"
                 "ORDER BY display_label ASC, created_at ASC",
                 capability,
             )
@@ -62727,7 +62732,7 @@ class PostgresDB:
             rows = await conn.fetch(
                 "SELECT cap, COUNT(*)::INT AS n "
                 "FROM models, unnest(capabilities) AS cap "
-                "WHERE enabled = TRUE "
+                f"WHERE enabled = TRUE AND {self._NOT_ONLY_FOR_VOICES} "
                 "GROUP BY cap"
             )
         counts: Dict[str, int] = {c: 0 for c in self._CATALOG_CAPABILITIES}

@@ -833,6 +833,7 @@ async def _apply_model_row(
         ROW_PRICES_KEY,
         row_prices_problem,
     )
+    from shared.live_voice.row import ROW_KEY, row_problem
     from shared.request_fields import REQUEST_FIELDS_KEY
     from shared.runtime.core.model_registry import (
         request_fields_row_problem,
@@ -860,6 +861,8 @@ async def _apply_model_row(
             if provider_kind == "endpoint"
             else None,
         )
+    if problem is None and params.get(ROW_KEY) is not None:
+        problem = row_problem(params[ROW_KEY], fields.get("capabilities"))
     if problem:
         # What Admin → Models refuses to save, the values cannot bring in.
         logger.error(
