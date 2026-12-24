@@ -291,16 +291,18 @@ class Stand:
                 helpers.append(asyncio.create_task(answer(message["delegation"]["id"])))
             elif kind == "error":
                 failed = True
-                error = message["error"]
-                text = f"{error['code']} {error['message']}"
-                journal.append({"kind": "error", "speaker": None, "text": text})
+                text = message["error"]["message"]
+                if self.fault != "hides-the-failure":
+                    journal.append({"kind": "error", "speaker": "", "text": text})
             elif kind == "session.closed":
                 break
         await ws.close()
         for helper in helpers:
             helper.cancel()
         row["seconds"] = message["usage"]["seconds"]
-        row["close_reason"] = row["close_reason"] or message["reason"]
+        # The driver knows six reasons and writes any other as this one.
+        reason = message["reason"].replace("voice_failed", "unknown")
+        row["close_reason"] = row["close_reason"] or reason
         cost = {"quantity": row["seconds"], "ref_id": row["job_id"]}
         self.costs[row["id"]] = [cost] * (2 if self.fault == "billed-twice" else 1)
         ends = "failed" if failed and self.fault != "calls-it-done" else "completed"
@@ -419,6 +421,8 @@ FAULTS = {
     "forgets": ("answer", "the words only the job knows are heard"),
     "billed-twice": ("end", "it cost one row"),
     "keeps-sound": ("end", "the gateway wrote no file"),
+    "calls-it-done": ("stage", "its job is marked as failed"),
+    "hides-the-failure": ("stage", "the talk's record names the failure"),
     "fails-on-hangup": ("hangup", "its job ended well"),
     "tells-the-other-room": ("two", "has no word of the other"),
     "words-stay": ("delete", "no row of the talk or the job is left"),

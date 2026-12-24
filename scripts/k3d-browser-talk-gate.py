@@ -1362,8 +1362,11 @@ class Gate(base.LiveGate):
             row = await self.ended(talk, job_failed=True)
             self.check(
                 "the talk's record names the failure",
-                "voice_failed" in json.dumps([row, await self.journal(talk)]),
-                row,
+                [(e["kind"], e["text"]) for e in await self.journal(talk)].count(
+                    ("error", fatal[0].get("message") if fatal else None)
+                )
+                == 1,
+                (row, await self.journal(talk)),
             )
 
     async def two(self) -> None:
