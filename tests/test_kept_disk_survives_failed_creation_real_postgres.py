@@ -141,6 +141,7 @@ class Session(Hosting):
     def runs(self, vm, disk):
         """Its VM was made, on this disk."""
         assert (vm["status"], vm["rootdisk_pvc_uid"]) == ("created", disk)
+        assert vm["error_code"] is None
         assert vm["vm_uid"]
         assert ("virtualmachines", f"agent-vm-{self.owner}") in self.cluster.objects
         assert self.disk_uid == disk

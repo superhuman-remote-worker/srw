@@ -3592,7 +3592,7 @@ class TestPersistentRootdiskEnabled:
         )
 
     @staticmethod
-    def _failed_rootdisk(controller, phase, annotations):
+    def _failed_rootdisk(controller, phase, annotations, volume="Failed"):
         """A DataVolume that reads Failed, with its claim as given."""
         read = controller.core_api.read_namespaced_persistent_volume_claim.side_effect
 
@@ -3605,7 +3605,7 @@ class TestPersistentRootdiskEnabled:
 
         controller.core_api.read_namespaced_persistent_volume_claim.side_effect = claim
         controller.k8s_client.get_namespaced_custom_object.side_effect = _dv_phase(
-            "Failed"
+            volume
         )
 
     @staticmethod
@@ -3645,6 +3645,34 @@ class TestPersistentRootdiskEnabled:
         self._nothing_was_changed(controller)
         # Nor is anything left open that End or Delete would have to wait for.
         controller._acquire_workspace_cleanup_reservation.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("volume", ["Succeeded", "ImportInProgress"])
+    async def test_a_rootdisk_whose_volume_is_lost_is_not_adopted(
+        self, controller, volume
+    ):
+        """CDI leaves the DataVolume of an imported disk as it was."""
+        marks = {"cdi.kubevirt.io/storage.pod.phase": "Succeeded"}
+        self._failed_rootdisk(controller, "Lost", marks, volume)
+
+        with patch("vm_controller.controller.VM_PERSISTENT_ROOTDISK", True):
+            with pytest.raises(RuntimeError, match="^The disk of this VM can't be"):
+                await controller._do_create(SAMPLE_JOB_CONFIG)
+
+        self._nothing_was_changed(controller)
+        controller._acquire_workspace_cleanup_reservation.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("claim", ["Bound", "Pending", "", None])
+    async def test_a_rootdisk_whose_claim_is_not_lost_is_adopted(
+        self, controller, claim
+    ):
+        self._failed_rootdisk(controller, claim, None, "Succeeded")
+
+        with patch("vm_controller.controller.VM_PERSISTENT_ROOTDISK", True):
+            result = await controller._do_create(SAMPLE_JOB_CONFIG)
+
+        assert result["status"] == "created"
 
     @pytest.mark.asyncio
     async def test_a_rootdisk_the_orchestrator_calls_used_is_not_replaced(
@@ -3691,8 +3719,8 @@ class TestPersistentRootdiskEnabled:
         assert (response.status, answer["status"]) == (500, "failed")
         assert answer["error_code"] == "disk_unusable"
         assert answer["error"] == (
-            "The disk of this VM can't be used: its storage volume is gone. "
-            "An operator has to look at it before the VM can start"
+            "The disk of this VM can't be used. It may still hold files, so it was "
+            "not replaced. An operator has to look at it before the VM can start."
         )
 
     @pytest.mark.asyncio

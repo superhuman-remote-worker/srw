@@ -1,7 +1,8 @@
 """A VM's disk that was used is not replaced by an empty one, on real PostgreSQL.
 
-CDI calls a disk Failed when its import failed, and also when it was finished
-and its volume is lost. Only the first one is made anew. The provisioner, the
+CDI calls a disk Failed when its import failed, and also when it is a finished
+clone whose volume is lost. Only the first one is made anew. It says nothing of
+the lost volume of an imported disk; that is refused too. The provisioner, the
 controller's HTTP handlers, the route by which the controller asks, and the
 store are the real ones; Kubernetes is faked.
 """
@@ -20,6 +21,7 @@ import httpx
 import pytest
 
 from orchestrator.services.dispatch_guards import vm_provisioning_decision
+from orchestrator.services.vm_rootdisk_use import of_the_vm_before
 from orchestrator.services.workspace_suspension import WorkspaceSuspensionService
 from tests.test_job_vm_final_save_real_postgres import _delete_by_person
 from tests.test_session_vm_never_made_real_postgres import Installation, Namespace
@@ -36,11 +38,17 @@ from vm_controller import controller as controller_module
 
 db = _db_fixture
 
-GONE = (
-    "The disk of this VM can't be used: its storage volume is gone. "
-    "An operator has to look at it before the VM can start"
+UNUSABLE = (
+    "The disk of this VM can't be used. It may still hold files, so it was not "
+    "replaced. An operator has to look at it before the VM can start."
 )
+# The marks of CDI 1.60 to 1.66 on the claim of a finished disk, and what its
+# DataVolume reads while the volume is lost.
 POD = "cdi.kubevirt.io/storage.pod.phase"
+FINISHED = {
+    "import": ({POD: "Succeeded"}, "Succeeded"),
+    "clone": ({"cdi.kubevirt.io/clonePhase": "Succeeded"}, "Failed"),
+}
 FATAL = "cdi.kubevirt.io/storage.import.fatalError"
 
 TEMPLATE = """\
@@ -87,11 +95,12 @@ class Cluster(Namespace):
     def import_failed(self, owner):
         self.disk_reads(owner, "Failed", "Bound", **{POD: "Failed", FATAL: "true"})
 
-    def volume_lost(self, owner):
-        self.disk_reads(owner, "Failed", "Lost", **{POD: "Succeeded"})
+    def volume_lost(self, owner, made_by="import"):
+        marks, reads = FINISHED[made_by]
+        self.disk_reads(owner, reads, "Lost", **marks)
 
-    def volume_is_back(self, owner):
-        self.disk_reads(owner, "Succeeded", "Bound", **{POD: "Succeeded"})
+    def volume_is_back(self, owner, made_by="import"):
+        self.disk_reads(owner, "Succeeded", "Bound", **FINISHED[made_by][0])
 
 
 class Hosting(Installation):
@@ -269,6 +278,17 @@ NEVER = {"ssh_verified_at": None, "registered_at": None}
         ),
         # Kept, and nobody says which one.
         ({"rootdisk": "kept", **NEVER}, False),
+        (
+            {
+                "rootdisk_pvc_uid": P,
+                "previous_rootdisk": {"pvc_uid": None, "used": True},
+                **NEVER,
+            },
+            False,
+        ),
+        # Its creation made the disk itself.
+        ({"rootdisk_pvc_uid": P, "previous_rootdisk": None, **NEVER}, True),
+        ({"rootdisk_pvc_uid": P, "previous_rootdisk": None, **READY}, False),
         # The answer of the first create was lost: nothing ever ran.
         ({"status": "failed", **NEVER}, True),
         ({"rootdisk_pvc_uid": OTHER, **READY}, True),
@@ -301,6 +321,37 @@ async def test_the_record_that_a_resume_of_a_job_puts_aside_counts(db, monkeypat
     hosting = await _owner(db, monkeypatch, "job")
 
     assert (await hosting.asks())["reason"] == "disk_unusable"
+
+
+@pytest.mark.parametrize(
+    ("newer", "older", "used"),
+    [
+        # The later VM was never ready, and the one before it was.
+        ({**NEVER}, {"rootdisk_pvc_uid": P, **READY}, True),
+        ({**NEVER}, {"rootdisk_pvc_uid": P, **NEVER}, False),
+        ({**NEVER}, {"rootdisk_pvc_uid": OTHER, **READY}, False),
+        # A disk was kept, and nobody says which one: it may be this one ...
+        ({**NEVER}, {"rootdisk": "kept"}, True),
+        # ... but not when the later VM got a new one.
+        ({"previous_rootdisk": None, **NEVER}, {"rootdisk": "kept"}, False),
+        ({"previous_rootdisk": None, **READY}, {"rootdisk": "kept"}, True),
+    ],
+)
+def test_the_next_record_keeps_what_any_of_them_says(newer, older, used):
+    newer = {"rootdisk_pvc_uid": P, **newer}
+
+    kept = of_the_vm_before(newer, older)["previous_rootdisk"]
+
+    assert kept == {"pvc_uid": P, "used": used}
+
+
+@pytest.mark.asyncio
+async def test_a_new_disk_is_not_the_one_that_was_kept(db, monkeypatch):
+    hosting = await _owner(db, monkeypatch, "job")
+    vm = {"rootdisk_pvc_uid": hosting.disk_uid, "previous_rootdisk": None, **NEVER}
+    await _write(db, "job", hosting.owner, vm=vm, last_vm={"rootdisk": "kept"})
+
+    assert (await hosting.asks())["allowed"]
 
 
 @pytest.mark.asyncio
@@ -341,7 +392,7 @@ async def test_a_used_disk_is_still_taken_over(db, monkeypatch, kind):
 
 
 def _is_refused(hosting, vm, disk):
-    assert (vm["status"], vm["error"]) == ("failed", GONE)
+    assert (vm["status"], vm["error"]) == ("failed", UNUSABLE)
     assert vm["error_code"] == "disk_unusable"
     assert hosting.disk_uid == disk
     assert hosting.cluster.deleted == []
@@ -352,13 +403,14 @@ def _is_refused(hosting, vm, disk):
 
 @pytest.mark.asyncio
 @BOTH
-@pytest.mark.parametrize("known_by", ["controller", "orchestrator"])
+@pytest.mark.parametrize("known_by", ["import", "clone", "orchestrator"])
 async def test_a_used_disk_whose_volume_is_gone_stays(db, monkeypatch, kind, known_by):
-    """Either of them is enough. It is asked once, and no pass asks again."""
+    """The claim is enough, and so are the records. It is asked once, and no pass
+    asks again."""
     hosting = await _owner(db, monkeypatch, kind)
     disk = hosting.disk_uid
-    if known_by == "controller":
-        hosting.cluster.volume_lost(hosting.owner)
+    if known_by != "orchestrator":
+        hosting.cluster.volume_lost(hosting.owner, known_by)
         await _write(db, kind, hosting.owner)
     else:
         hosting.cluster.import_failed(hosting.owner)
@@ -444,25 +496,33 @@ async def test_a_failed_import_is_still_made_anew(db, monkeypatch, kind):
     assert (vm["status"], vm.get("error_code")) == ("created", None)
     assert hosting.disk_uid not in {None, first}
     assert vm["rootdisk_pvc_uid"] == hosting.disk_uid
+    # Nothing that was known about the one before is held against this one.
+    assert vm["previous_rootdisk"] is None
     assert await hosting.clean_ups(hosting.owner) == [
         ("controller_failed_dv_recreate", "recreated", False)
     ]
 
 
 @pytest.mark.asyncio
-async def test_a_job_starts_on_its_disk_when_the_volume_is_back(db, monkeypatch):
+@pytest.mark.parametrize("made_by", FINISHED)
+async def test_a_job_starts_on_its_disk_when_the_volume_is_back(
+    db, monkeypatch, made_by
+):
+    """A Session does too, after End and Resume:
+    tests/test_kept_disk_survives_failed_creation_real_postgres.py."""
     hosting = await _owner(db, monkeypatch, "job")
     disk = hosting.disk_uid
-    hosting.cluster.volume_lost(hosting.owner)
+    hosting.cluster.volume_lost(hosting.owner, made_by)
     assert not await hosting.start()
     await _resume_after_a_failed_start(hosting)
-    hosting.cluster.volume_is_back(hosting.owner)
+    hosting.cluster.volume_is_back(hosting.owner, made_by)
 
     assert await hosting.start()
 
     vm = await hosting.record()
     assert (vm["status"], vm.get("error_code")) == ("created", None)
     assert vm["rootdisk_pvc_uid"] == hosting.disk_uid == disk
+    assert vm["previous_rootdisk"] == {"pvc_uid": disk, "used": True}
 
 
 @pytest.mark.asyncio

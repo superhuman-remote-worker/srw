@@ -96,7 +96,7 @@ class _CreationLockBusy(Exception):
 
 
 class RootdiskUnusable(RuntimeError):
-    """The disk was used, and is not replaced although it cannot be used."""
+    """The disk cannot be used, and is not replaced: it may hold files."""
 
     def __init__(self):
         super().__init__(DISK_UNUSABLE_TEXT)
@@ -660,14 +660,27 @@ def _metadata_value(value: object, key: str, default=None):
     return _object_value(_metadata(value), key, default)
 
 
+def _claim_phase(pvc: object) -> object:
+    return _object_value(_object_value(pvc, "status"), "phase")
+
+
+def _rootdisk_is_lost(pvc: object) -> str | None:
+    """Why no VM can start on this disk, or None: its volume is gone.
+
+    The DataVolume does not say it (CDI v1.60 to v1.66). That of an imported
+    disk stays ``Succeeded``, that of a clone becomes ``Failed``.
+    """
+    return "its claim is Lost" if _claim_phase(pvc) == "Lost" else None
+
+
 def _rootdisk_was_used(pvc: object) -> str | None:
     """Why the disk of a ``Failed`` DataVolume may have files on it, or None.
 
-    CDI (read in v1.66) also sets ``Failed`` for a finished disk whose
-    PersistentVolume is gone: its claim is ``Lost``. A claim that was filled
-    carries one of the three marks. A claim that cannot be read counts as used.
+    ``Failed`` is a failed import, and also a finished clone whose volume is
+    gone: its claim is ``Lost``. A claim that was filled carries one of the
+    three marks. A claim that cannot be read counts as used.
     """
-    phase = _object_value(_object_value(pvc, "status"), "phase")
+    phase = _claim_phase(pvc)
     if phase not in ("Pending", "Bound"):
         return f"its claim is {phase or 'unreadable'}"
     marks = _metadata_value(pvc, "annotations") or {}
@@ -3099,6 +3112,10 @@ class VMController:
             result["ssh_host_key_fingerprint"] = ssh_host_key_fingerprint
         if rootdisk_pvc_uid is not None:
             result["rootdisk_pvc_uid"] = rootdisk_pvc_uid
+        if VM_PERSISTENT_ROOTDISK and workspace_storage is None:
+            result.update(
+                await self._rootdisk_made_by(_rootdisk_name(job_id), rootdisk_pvc_uid)
+            )
         if workspace_storage is not None:
             result["workspace_storage"] = {
                 **workspace_storage,
@@ -6644,15 +6661,19 @@ class VMController:
                 raise RuntimeError(
                     "rootdisk carries cleanup metadata without an exact carrier"
                 )
-            if source == "controller_failed_dv_recreate" and (
-                used := _rootdisk_was_used(exact_pvc)
-            ):
+            look = (
+                _rootdisk_was_used
+                if source == "controller_failed_dv_recreate"
+                else _rootdisk_is_lost
+            )
+            if reason := look(exact_pvc):
                 log.error(
-                    "rootdisk %s (PVC %s) is not replaced: the DataVolume is "
-                    "Failed, but %s",
+                    "rootdisk %s (PVC %s) can't be used and is not replaced: "
+                    "the DataVolume is %s, and %s",
                     log_name,
                     exact_pvc_uid,
-                    used,
+                    (exact_dv.get("status") or {}).get("phase"),
+                    reason,
                 )
                 raise RootdiskUnusable
             reservation = await self._acquire_workspace_cleanup_reservation(

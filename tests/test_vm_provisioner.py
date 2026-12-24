@@ -1326,6 +1326,8 @@ class TestFreshProvisionReset:
         assert ctx["ssh_probe_attempts"] == 0
         assert ctx["ssh_probe_error"] is None
         assert ctx["ssh_probe_failed_at"] is None
+        # Why the last VM did not start says nothing about this one.
+        assert ctx["error_code"] is None
         assert ctx["ssh_host_key_fingerprint"] is None
         assert ctx["vm_uid"] is None
         assert ctx["rootdisk_pvc_uid"] is None

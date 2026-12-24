@@ -6,7 +6,7 @@ right after a failed import, and never for a disk with somebody's files on it.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 import json
 from typing import Any
 
@@ -49,6 +49,29 @@ def _means(known: Mapping[str, Any] | None, pvc_uid: str) -> bool:
     return bool(known and known["used"] and known["pvc_uid"] in (None, pvc_uid))
 
 
+def of_a_new_disk(made_by: object, generation: str) -> dict[str, Any]:
+    """What a VM's record forgets once its creation has made the disk itself:
+    what is older cannot mean this one."""
+    return {_PREVIOUS: None} if made_by == generation else {}
+
+
+def _is_new(record: Mapping[str, Any], pvc_uid: str) -> bool:
+    return (
+        record.get("rootdisk_pvc_uid") == pvc_uid
+        and record.get(_PREVIOUS, False) is None
+    )
+
+
+def _used(records: Iterable[Mapping[str, Any]], pvc_uid: str) -> bool:
+    """Whether any of these records, newest first, says so."""
+    for record in records:
+        if _means(_known(record), pvc_uid):
+            return True
+        if _is_new(record, pvc_uid):
+            return False
+    return False
+
+
 def _vm(record: Mapping[str, Any]) -> dict[str, Any] | None:
     """The VM this record names, or the last one before a creation that failed."""
     if not record.get("vm_uid"):
@@ -58,10 +81,12 @@ def _vm(record: Mapping[str, Any]) -> dict[str, Any] | None:
 
 def of_the_vm_before(*records: Mapping[str, Any] | None) -> dict[str, Any]:
     """What the record of the next VM says about the ones before, newest first."""
-    known = next((known for r in records if r and (known := _known(r))), None)
-    last = next((last for r in records if r and (last := _vm(r))), None)
+    told = [record for record in records if record]
+    known = next((known for r in told if (known := _known(r))), None)
+    if known and known["pvc_uid"]:
+        known["used"] = _used(told, known["pvc_uid"])
+    last = next((last for r in told if (last := _vm(r))), None)
     return {
-        "error_code": None,
         **({_PREVIOUS: known} if known else {}),
         **({REPLACED_VM_KEY: last} if last else {}),
     }
@@ -85,7 +110,7 @@ async def was_used(db: Any, *, owner_kind: str, owner_id: str, pvc_uid: str) -> 
     """Whether the records say so, or cannot say no."""
     try:
         records = await _records(db, owner_kind, owner_id)
-        return any(_means(_known(record), pvc_uid) for record in records if record)
+        return _used([record for record in records if record], pvc_uid)
     except (AttributeError, KeyError, TypeError, ValueError):
         return True
 

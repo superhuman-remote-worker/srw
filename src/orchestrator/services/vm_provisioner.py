@@ -41,7 +41,11 @@ from orchestrator.services.vm_lifecycle_auth import (
     unsigned_payload,
     verify_payload,
 )
-from orchestrator.services.vm_rootdisk_use import of_the_vm_before, start_was_refused
+from orchestrator.services.vm_rootdisk_use import (
+    of_a_new_disk,
+    of_the_vm_before,
+    start_was_refused,
+)
 from shared.vm_disk_unusable import DISK_UNUSABLE
 
 logger = logging.getLogger(__name__)
@@ -4969,6 +4973,9 @@ class VMProvisioner:
                     rootdisk_pvc_uid := _safe_vm_uid(data.get("rootdisk_pvc_uid"))
                 ) is not None:
                     identity_updates["rootdisk_pvc_uid"] = rootdisk_pvc_uid
+                    identity_updates |= of_a_new_disk(
+                        data.get("rootdisk_made_by"), response_generation
+                    )
                 if (
                     host_key_fingerprint := _safe_ssh_host_key_fingerprint(
                         data.get("ssh_host_key_fingerprint")
@@ -5447,6 +5454,7 @@ class VMProvisioner:
             "snapshot_attempts": 0,
             "save_retry_at": None,
             "unsaved_reported": None,
+            "error_code": None,
             "ssh_host": None,
             "ssh_port": None,
             "ssh_registration_id": None,

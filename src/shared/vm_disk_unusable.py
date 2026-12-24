@@ -6,8 +6,7 @@ Job's and the Session's page.
 
 DISK_UNUSABLE = "disk_unusable"
 
-# No full stop: the Job's page puts it into a longer text.
 DISK_UNUSABLE_TEXT = (
-    "The disk of this VM can't be used: its storage volume is gone. "
-    "An operator has to look at it before the VM can start"
+    "The disk of this VM can't be used. It may still hold files, so it was not "
+    "replaced. An operator has to look at it before the VM can start."
 )

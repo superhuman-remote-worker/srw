@@ -28,6 +28,7 @@ from typing import Any, Callable, Literal, Mapping, Optional, Protocol
 
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 from shared.backend_kinds import LITE_BACKENDS
+from shared.vm_disk_unusable import DISK_UNUSABLE_TEXT
 from shared.workspace_contract import (
     WorkspaceContractError,
     resolve_workspace_contract,
@@ -483,12 +484,13 @@ async def fail_vm_parked_job(
     park visible (cockpit/API) and lets loop failure handling advance. See
     knowledge-base/knowledge/issues/vm_ssh_readiness_probe_unroutable_from_orchestrator.md.
     """
-    await dependencies.store.update_job_status(
-        job_id,
-        status="failed",
-        error_message=(
-            f"VM provisioning failed: {vm_error}. "
-            "Use Resume to retry through guarded workspace cleanup. "
+    error_message = f"VM provisioning failed: {vm_error}"
+    if vm_error != DISK_UNUSABLE_TEXT:
+        # A Resume does not help a disk that an operator has to look at.
+        error_message += (
+            ". Use Resume to retry through guarded workspace cleanup. "
             "If retirement proof is unavailable, operator recovery is required."
-        ),
+        )
+    await dependencies.store.update_job_status(
+        job_id, status="failed", error_message=error_message
     )
