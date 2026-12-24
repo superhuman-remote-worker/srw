@@ -7137,6 +7137,7 @@ class PostgresDB:
 
         One whose end an older version left with a broad claim is nominated on
         both lanes: that claim refuses the reaper too, and the end takes it over.
+        While a completion command still runs, a claim like it can be that one's.
         """
         cursor = UUID(after_id) if after_id is not None else None
         async with self.acquire() as conn:
@@ -7161,8 +7162,18 @@ class PostgresDB:
                         j.context ? '_job_terminal_vm_cleanup'
                         OR j.context ? '_stateless_cancel_cleanup_pending'
                         OR (
-                            (j.status IN ('failed','completed')
-                             OR j.completion_outcome_kind='blocked_undelivered')
+                            (
+                                (j.status IN ('failed','completed')
+                                 AND j.execution_lane='stateless')
+                                OR (
+                                    (j.status IN ('failed','completed') OR
+                                     j.completion_outcome_kind='blocked_undelivered')
+                                    AND NOT EXISTS (
+                                        SELECT 1 FROM job_completion_sweep_exclusions c
+                                        WHERE c.job_id=j.id
+                                    )
+                                )
+                            )
                             AND EXISTS (
                                 SELECT 1 FROM vm_workspace_cleanup_admissions legacy
                                 WHERE legacy.owner_kind='job' AND legacy.owner_id=j.id

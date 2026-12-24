@@ -68,6 +68,10 @@ from tests.test_vm_lifecycle_cleanup_real_postgres import (
     postgres_db_fixture,  # noqa: F401
     profiled_idle_image_policy,  # noqa: F401
 )
+from tests.test_vm_workspace_recovery_real_postgres import (
+    checkpoint_row_counts,
+    prepare_checkpoint_rows,
+)
 
 BROAD = "completion_workspace_teardown"
 PURGE = {"purge_disk": True}
@@ -462,7 +466,9 @@ async def test_a_row_that_is_stuck_already_is_freed(
     elif by == "end":
         assert (await job.teardown())["actions"] == ["vm released"]
     else:
+        await prepare_checkpoint_rows(db, job.owner, checkpoint_count=2)
         await job.delete()
+        assert await checkpoint_row_counts(db, job.owner) == (0, 0, 0)
 
     assert job.store.saves == ([] if by == "person" else ["strict"])
     assert job.controller.deletes == [PURGE]
@@ -610,6 +616,22 @@ async def test_with_commands_on_nothing_changes(db, monkeypatch, tmp_path, shape
     await job.end_without_teardown()
     routed = Mock(side_effect=AssertionError("only with commands off"))
     monkeypatch.setattr(legacy, "routes_terminal_vm_to_archive", routed)
+    release, nominated = job.containers.release_workspace, []
+
+    async def while_the_container_goes(*args, **kwargs):
+        # The old container had no volume of its own.
+        await _unchecked(
+            db,
+            "UPDATE vm_workspace_cleanup_admissions SET pvc_uid=NULL WHERE owner_id=$1",
+            job.owner,
+        )
+        nominated.append(await db.list_terminal_vm_cleanup_jobs())
+        return await release(*args, **kwargs)
+
+    if shape == "pinned_upgraded":
+        monkeypatch.setattr(
+            job.containers, "release_workspace", while_the_container_goes
+        )
 
     result = await _finalize(
         db,
@@ -626,6 +648,8 @@ async def test_with_commands_on_nothing_changes(db, monkeypatch, tmp_path, shape
         "vm released",
     ]
     assert job.archived == 0
+    # The pass of every minute leaves a pinned Job to its command.
+    assert nominated == [[]] * (shape == "pinned_upgraded")
     assert (job.store.saves, job.controller.deletes) == (["strict"], [PURGE])
     # The first one is that of the old container alone.
     assert await _admissions(db, job.owner) == [

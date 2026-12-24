@@ -1064,8 +1064,13 @@ async def test_a_leftover_completion_admission_stays_while_the_workspace_is_not_
         prune = partial(db.delete_checkpoint_thread, str(job), strict=True)
     else:
         prune = partial(db.prepare_stateless_job_for_delete, str(job))
-    with pytest.raises(RuntimeError, match=_REFUSAL.get(change, _BLOCKED)):
-        await prune()
+    if change == "vm_nonempty":
+        # Delete releases the VM first, which settles this admission or refuses,
+        # and prunes after that.
+        assert await prune() is True
+    else:
+        with pytest.raises(RuntimeError, match=_REFUSAL.get(change, _BLOCKED)):
+            await prune()
 
     async with db.acquire() as conn:
         assert (
@@ -1379,7 +1384,7 @@ async def test_the_repair_takes_no_lock_when_the_refusing_admission_cannot_be_th
     db, monkeypatch, case
 ):
     if case == "vm_job":
-        # A VM Delete: the refusing admission is the legacy row, the job a VM.
+        # A VM Job: the refusing admission is the legacy row.
         (
             job,
             parent,
@@ -1388,7 +1393,7 @@ async def test_the_repair_takes_no_lock_when_the_refusing_admission_cannot_be_th
             _provisioner,
         ) = await _stranded_terminal_completion_parent(db, "completed")
         await _change_proof(db, job, parent, "vm_nonempty")
-        prune = partial(db.prepare_stateless_job_for_delete, str(job))
+        prune = partial(db.delete_checkpoint_thread, str(job), strict=True)
     else:
         # The cancel settle loop's prune while the cancel replay owns the row.
         (
