@@ -97,7 +97,10 @@ pushed.
   with `chat_template_kwargs.enable_thinking: false` Gemma 4's template
   pre-fills an empty thought block and the model, a few turns into a call,
   emits nothing but more thought markers. Now and then Gemma still writes
-  channel markup into a reply; the engine drops it before the TTS.
+  channel markup into a reply; the engine drops it before the TTS. In a voice of
+  three models of its own (`docs/api.md`) set `thinking: server` for it, or say it
+  once on its catalog row (Admin → Models), so that no voice sends the switch:
+  `{"live_voice": {"not_taken": ["chat_template_kwargs"]}}`.
 - **Prefix cache (WP4):** Gemma 4's sliding-window layers kept llama.cpp
   from reusing the cached prompt except around its window checkpoints: each
   turn's ~50 new tokens took ~0.45 s, first token ~0.5 s. The `llm` service
