@@ -297,6 +297,8 @@ class TestGiveVoice:
                 None,
             ),
             (404, {"code": "no_pipeline"}, 409, "no_pipeline", None),
+            (409, {"code": "odd-4"}, 409, "odd-4", None),
+            (409, {"code": f"odd {KEY}"}, 409, "gateway_refused", None),
             (500, {"code": "unknown-5"}, 502, "gateway_failed", None),
         ],
     )

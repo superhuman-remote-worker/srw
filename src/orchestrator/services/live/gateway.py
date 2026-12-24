@@ -231,6 +231,7 @@ class OpenedTest:
         await self._client.aclose()
 
 
+_CODE = re.compile(r"[a-z0-9_\-]{1,80}")
 #: The path of a field, as the gateway names one it refuses.
 _FIELD = re.compile(r"[a-z_]+(?:\[\d+\])?(?:\.[a-z_]+(?:\[\d+\])?){0,5}")
 
@@ -244,6 +245,9 @@ def _voice_refused(response: httpx.Response) -> GatewayRefused:
     at = str(error.get("param") or "").removeprefix("pipeline.")
     if not _FIELD.fullmatch(at):
         at = None
+    if code not in VOICE_REASONS and response.status_code == 409:
+        code = code if _CODE.fullmatch(str(code)) else "gateway_refused"
+        return GatewayRefused(409, code, "The voice gateway refused the voice", at)
     if code not in VOICE_REASONS:
         refused = _refused(response)
         refused.at = at
@@ -276,7 +280,8 @@ class VoiceGatewayClient:
             engine, "/live/sessions", body, timeout=OPEN_TIMEOUT_SECONDS
         )
         if response.status_code not in (200, 201):
-            raise _refused(response) if model else _voice_refused(response)
+            own = model is None and _error(response).get("code") in VOICE_REASONS
+            raise _voice_refused(response) if own else _refused(response)
         opened = _opened(response)
         if opened is None or (session_id and opened.session_id != session_id):
             raise GatewayRefused(
