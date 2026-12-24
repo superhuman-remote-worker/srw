@@ -82,6 +82,7 @@ from tests.test_container_idle_release_real_postgres import (
 from tests.test_container_idle_release_store_real_postgres import (
     ELAPSED,
     INHERITS,
+    SNAPSHOT,
     advance_to,
     insert_job,
     recorded_job,
@@ -788,6 +789,47 @@ async def test_wake_drops_a_release_whose_pod_went_before_it_saved_anything(
     last = context["last_idle_release"]
     assert (last["release_id"], last["phase"]) == (record.release_id, phase)
     assert (last["outcome"], last["reason"]) == ("abandoned", "pod_gone")
+
+
+@pytest.mark.asyncio
+async def test_wake_checks_the_archive_of_a_release_whose_pod_went_after_the_verify(
+    db, monkeypatch
+):
+    """The Pod went between the verify and the release's own delete. Its
+    processes had stopped before the capture, so the archive is whole, and the
+    restore takes no other one."""
+    w = await waiting_pod_job(db)
+    record = await record_idle_release(db, job_id=str(w.job_id), wait_seconds=1)
+    assert isinstance(record, IdleReleaseRecord)
+    await advance_to(db, w.job_id, record, "verified")
+    checksum = SNAPSHOT["checksum_sha256"]
+    await db.merge_snapshot_context(
+        str(w.job_id), {"status": "available", "checksum_sha256": checksum}
+    )
+    monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED")
+    extract = FakeExtract(db)
+    service = suspension_for(db, w, extract)
+    assert await service.settle_container_suspension(
+        WorkspaceOwner.job(str(w.job_id)),
+        runtime_incarnation=w.runtime,
+        suspended_at=datetime.now(timezone.utc).isoformat(),
+        snapshot_restore_required=True,
+    )
+    assert (await context_of(db, w))["idle_release"]["phase"] == "verified"
+    w.restore = restorable(w, monkeypatch)
+
+    assert await wake(db, w, service, inline=True) == WakeResult(WakeState.WAKING)
+
+    context = await context_of(db, w)
+    assert_restored(context, w)
+    [call] = extract.calls
+    assert call["expected_checksum_sha256"] == checksum
+    last = context["last_idle_release"]
+    assert (last["release_id"], last["outcome"], last["reason"]) == (
+        record.release_id,
+        "released",
+        "ok",
+    )
 
 
 @pytest.mark.asyncio

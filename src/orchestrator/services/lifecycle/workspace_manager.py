@@ -416,6 +416,9 @@ class WorkspaceInstanceManager:
         # The jobs the last pass left out because a child runs on their Pod:
         # each is said once for as long as that lasts.
         self._idle_jobs_kept_by_a_child: set[str] = set()
+        # The same for the due jobs with unfinished work that got no turn. One
+        # that got a turn is named by the release.
+        self._idle_jobs_with_unfinished_work: set[str] = set()
         # What the tick wakes an interrupted restore with (``WakeDependencies``:
         # the dispatcher's store and suspension service, and its preflight
         # timeout). Without it the tick continues no restore.
@@ -620,7 +623,8 @@ class WorkspaceInstanceManager:
         which of them get a turn and in which order; their ids are submitted
         in that order until ``container_idle_release_max_per_tick()`` were
         accepted. A refused submission (already queued, queue full) does not
-        count.
+        count. The due jobs with unfinished work come last: one that is left
+        without a turn is said once in the log while that work lasts.
 
         Returns how many were queued. With the switch off or no service it
         returns 0 before it reads anything; without a candidate there is no
@@ -700,12 +704,15 @@ class WorkspaceInstanceManager:
             candidates.setdefault(job_id, None)
         self._idle_jobs_kept_by_a_child = kept_by_a_child
         if not candidates:
+            self._idle_jobs_with_unfinished_work = set()
             return 0
+        unfinished: dict[str, str] = {}
         try:
             due = await due_idle_release_job_ids(
                 self._db,
                 job_ids=list(candidates),
                 wait_seconds=container_idle_wait_seconds(),
+                unfinished=unfinished,
             )
         except Exception:
             logger.exception(
@@ -715,6 +722,7 @@ class WorkspaceInstanceManager:
             return 0
         limit = container_idle_release_max_per_tick()
         queued = 0
+        without_a_turn = dict(unfinished)
         for job_id in due:
             if queued >= limit:
                 break
@@ -728,6 +736,17 @@ class WorkspaceInstanceManager:
                 break
             if accepted:
                 queued += 1
+                without_a_turn.pop(job_id, None)
+        said = self._idle_jobs_with_unfinished_work & unfinished.keys()
+        for job_id, work in without_a_turn.items():
+            if job_id not in said:
+                logger.info(
+                    "Idle release of job %s: skipped (completion_open), "
+                    "unfinished work without a turn: %s",
+                    job_id,
+                    work,
+                )
+        self._idle_jobs_with_unfinished_work = said | without_a_turn.keys()
         return queued
 
     async def list_instances(self) -> list[Instance]:

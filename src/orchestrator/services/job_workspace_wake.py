@@ -328,10 +328,10 @@ async def _settle_open_release(
         status == "suspended"
         and workspace.get(WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY) is True
     ):
-        if record.phase != "settling":
-            # The Pod went another way before the release got to it. What is
-            # restored can be older than the files that Pod had, so the
-            # history must not call it released.
+        if record.phase not in ("verified", "settling"):
+            # The Pod went another way before the release had a verified
+            # archive. What is restored can be older than the files that Pod
+            # had, so the history must not call it released.
             if await abandon_idle_release(
                 store,
                 job_id=job_id,
@@ -346,9 +346,12 @@ async def _settle_open_release(
                     record.phase,
                 )
             return None
-        # The release deleted the Pod; only its last write is missing. When
-        # another capture replaced the archive after the release's verify, its
-        # record goes, and the restore runs without an expected checksum.
+        # The archive was taken after the Pod's processes had stopped, and it
+        # was verified, so nothing is missing in it, whoever deleted the Pod.
+        # Only the release's last write is missing: with it the restore asks
+        # for that archive's checksum. When another capture replaced the
+        # archive after the verify, the record goes, and the restore runs
+        # without an expected checksum.
         logger.info(
             "Wake of job %s finishes release %s, whose last write is missing",
             job_id,

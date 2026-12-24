@@ -4037,7 +4037,9 @@ class TestIdleReleaseQueue:
         with patch(self._PREFILTER, prefilter):
             assert await mgr.queue_idle_releases(instances) == 2
         assert self._submitted(service) == [ids[9], ids[8]]
-        prefilter.assert_awaited_once_with(db, job_ids=ids, wait_seconds=7 * 60)
+        prefilter.assert_awaited_once_with(
+            db, job_ids=ids, wait_seconds=7 * 60, unfinished={}
+        )
 
     @pytest.mark.asyncio
     async def test_a_failing_pre_filter_queues_nothing(self, caplog):
@@ -4223,6 +4225,68 @@ class TestIdleReleaseQueue:
             assert await mgr.queue_idle_releases([_waiting_job(_job_id(1))]) == 1
             assert await mgr.queue_idle_releases([with_child]) == 0
         assert len(lines()) == 2
+
+    @pytest.mark.asyncio
+    async def test_unfinished_work_without_a_turn_is_said_once(self, caplog):
+        """Three releases that wait for their Pod take the three turns."""
+        service = _release_service()
+        mgr, _ = _manager_with(service)
+        caplog.set_level(logging.INFO, logger=self._LOGGER)
+        instances = [_waiting_job(_job_id(n)) for n in range(1, 6)]
+        *settling, first, second = [i.bound_to for i in instances]
+        work = {first: "command", second: "worker_batch"}
+
+        async def due(_db, *, job_ids, unfinished, **_):
+            unfinished.update(work)
+            return job_ids
+
+        def lines():
+            return [
+                r.getMessage()
+                for r in caplog.records
+                if r.name == self._LOGGER and "completion_open" in r.getMessage()
+            ]
+
+        said = [
+            f"Idle release of job {first}: skipped (completion_open), "
+            "unfinished work without a turn: command",
+            f"Idle release of job {second}: skipped (completion_open), "
+            "unfinished work without a turn: worker_batch",
+        ]
+        with patch(self._PREFILTER, due):
+            for _ in range(3):
+                assert await mgr.queue_idle_releases(instances) == 3
+            assert self._submitted(service) == settling * 3
+            assert lines() == said
+
+            # One Pod went. The turn it left names the first job itself, and
+            # the second stays said, also when the Pod count goes up again.
+            assert await mgr.queue_idle_releases(instances[1:]) == 3
+            assert self._submitted(service)[-1] == first
+            assert await mgr.queue_idle_releases(instances) == 3
+            assert lines() == said
+
+            # The second job's work was finished, and later it has some again.
+            del work[second]
+            assert await mgr.queue_idle_releases(instances) == 3
+            work[second] = "command"
+            assert await mgr.queue_idle_releases(instances) == 3
+        assert lines() == [*said, said[1].replace("worker_batch", "command")]
+
+    @pytest.mark.asyncio
+    async def test_unfinished_work_with_a_turn_is_left_to_the_turn(self, caplog):
+        service = _release_service()
+        mgr, _ = _manager_with(service)
+        caplog.set_level(logging.INFO, logger=self._LOGGER)
+        instances = [_waiting_job(_job_id(n)) for n in range(1, 4)]
+
+        async def due(_db, *, job_ids, unfinished, **_):
+            unfinished[job_ids[-1]] = "command"
+            return job_ids
+
+        with patch(self._PREFILTER, due):
+            assert await mgr.queue_idle_releases(instances) == 3
+        assert not [r for r in caplog.records if "completion_open" in r.getMessage()]
 
     @pytest.mark.asyncio
     async def test_no_service_queues_nothing_with_the_switch_on(self):

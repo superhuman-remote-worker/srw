@@ -312,14 +312,16 @@ async def test_states(writes, row, expected, restored):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["verified", "settling"])
 @pytest.mark.parametrize("job_status", ["paused", "pending_review", "created"])
-async def test_open_release_records(writes, job_status):
-    # A finished release whose last write is missing: finished, then restored.
+async def test_open_release_records(writes, job_status, phase):
+    # The archive is whole and the Pod is gone: finished, then restored. It is
+    # the finished record that makes the restore ask for the checksum.
     store = FakeStore(
         job(
             status=job_status,
             ws=workspace("suspended", marker=True),
-            idle_release=release_record("settling"),
+            idle_release=release_record(phase),
             snapshot={"status": "available", "checksum_sha256": CHECKSUM},
         )
     )
@@ -338,6 +340,7 @@ async def test_open_release_records(writes, job_status):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["verified", "settling"])
 @pytest.mark.parametrize(
     "snapshot",
     [
@@ -349,9 +352,9 @@ async def test_open_release_records(writes, job_status):
     ids=["another-archive", "capturing", "capture-failed", "no-snapshot-record"],
 )
 async def test_a_release_whose_archive_may_be_replaced_ends_without_its_checksum(
-    writes, snapshot
+    writes, snapshot, phase
 ):
-    context = {"idle_release": release_record("settling")}
+    context = {"idle_release": release_record(phase)}
     if snapshot is not None:
         context["snapshot"] = snapshot
     store = FakeStore(job(ws=workspace("suspended", marker=True), **context))
@@ -375,12 +378,13 @@ async def test_a_release_whose_archive_may_be_replaced_ends_without_its_checksum
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("moved", [True, False], ids=["dropped", "drop-refused"])
-@pytest.mark.parametrize("phase", ["recorded", "quiesced", "captured", "verified"])
+@pytest.mark.parametrize("phase", ["recorded", "quiesced", "captured"])
 async def test_a_release_that_never_took_its_pod_is_not_called_released(
     writes, phase, moved
 ):
     """The Pod went another way (it crashed, for example) before the release
-    settled. The restore is the same; the history says what happened."""
+    had a verified archive. The restore is the same; the history says what
+    happened."""
     writes.abandon.return_value = moved
     store = FakeStore(
         job(

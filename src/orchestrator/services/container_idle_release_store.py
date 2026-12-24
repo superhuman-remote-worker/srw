@@ -860,7 +860,11 @@ async def _end_the_released_pods_episode(
 
 
 async def due_idle_release_job_ids(
-    pool, *, job_ids: list[str], wait_seconds: int
+    pool,
+    *,
+    job_ids: list[str],
+    wait_seconds: int,
+    unfinished: dict[str, str] | None = None,
 ) -> list[str]:
     """Which of ``job_ids`` get a release turn, in the order to offer them.
 
@@ -886,8 +890,10 @@ async def due_idle_release_job_ids(
     4. the due jobs of groups 2 and 3 that have unfinished execution work
        (:mod:`~orchestrator.services.workspace_sleep_gate`), in the same
        order. :func:`record_idle_release` refuses them without a write, so
-       nothing else would move them back. They are still offered, and logged,
-       when a turn is left.
+       nothing else would move them back. They are still offered, and
+       :func:`record_idle_release` logs them, when a turn is left. For the
+       other case ``unfinished`` receives each of them with the kind of its
+       work, so that the caller can name them.
 
     Ties go by id; every time is the database's clock. One read-only
     statement without locks; ids that are not UUIDs are left out, and
@@ -962,7 +968,10 @@ async def due_idle_release_job_ids(
                 continue
             if dropped_at is not None and dropped_at >= entered_at:
                 tried_at = dropped_at
-        group = blocked if unfinished_work_in_row(row, context) is not None else due
+        work = unfinished_work_in_row(row, context)
+        if work is not None and unfinished is not None:
+            unfinished[job_id] = work
+        group = due if work is None else blocked
         group.append(
             (tried_at is not None, tried_at or entered_at, str(row["id"]), job_id)
         )

@@ -1331,7 +1331,7 @@ async def test_jobs_with_unfinished_work_do_not_take_every_turn(db, caplog):
 
     due = await due_idle_release_job_ids(db, job_ids=[*stuck, fourth], wait_seconds=1)
 
-    # They stay on offer, oldest wait first, and the log names them.
+    # They stay on offer, oldest wait first, and a turn names them in the log.
     assert due == [fourth, *stuck]
     caplog.set_level(logging.INFO, logger=STORE_LOGGER)
     assert isinstance(
@@ -1370,10 +1370,16 @@ async def test_releases_whose_pod_does_not_go_do_not_take_every_turn(db):
     # Its settle was not admitted yet: this one is finished or dropped first.
     opened, record = await recorded_job(db)
     await advance_to(db, opened, record, "settling")
+    unfinished = {}
 
     assert await due_idle_release_job_ids(
-        db, job_ids=[*pending, blocked, due, str(opened)], wait_seconds=1
+        db,
+        job_ids=[*pending, blocked, due, str(opened)],
+        wait_seconds=1,
+        unfinished=unfinished,
     ) == [str(opened), due, *pending, blocked]
+    # The caller can name the job that is left without a turn.
+    assert unfinished == {blocked: "command"}
 
 
 # --- idle_release_age_seconds ---------------------------------------------
