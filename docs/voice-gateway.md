@@ -292,8 +292,11 @@ call) to Asterisk, so Asterisk needs an address on your LAN:
   names none gets. It also adds the models behind the `cascade` profiles, each at
   its own server and with its profile's key, as `<model>-voice`: with them people
   [put a voice together](api.md#a-voice-of-three-models). They are offered in
-  voices only; `voiceGateway.catalog.stages: false` leaves them out. The endpoint's URL is the gateway's in-cluster `http://`
-  Service: editing it in Settings → Models needs "allow insecure".
+  voices only; `voiceGateway.catalog.stages: false` leaves them out. When a
+  talking model's server has thinking off already, add
+  `"not_taken": ["chat_template_kwargs"]` to `live_voice` on its row. The
+  endpoint's URL is the gateway's in-cluster `http://` Service: editing it in
+  Settings → Models needs "allow insecure".
 - The phone-line driver's pods reach the gateway's in-cluster Service: the
   Service admits `srw.gpt-live-sip/v1` (annotation `srw.io/driver-egress`) and
   the driver pod's egress is pinned to the gateway's pods. The gateway admits

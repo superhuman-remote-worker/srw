@@ -98,6 +98,8 @@ if (!existsSync(resolve(DIST_ROOT, 'index.html'))) {
  * @property {number} [testHolds]   a test in writing says no more after this many lines
  * @property {object} [testEnds]    how one ends early: fields of its last line
  * @property {{status: number, detail: unknown}} [refuseTest]  the answer to starting one
+ * @property {'own' | 'other'} [sharedVoice]  the first voice is shared with everybody, and is this person's or somebody else's
+ * @property {'none' | 'set' | 'broken'} [defaultVoices]  what an admin finds as the two voices of the installation
  * @property {{status: number, detail: unknown}} [refuseSave]  the answer to saving a voice or an automation
  */
 const gateway = new FakeGateway();
@@ -109,7 +111,7 @@ let state = freshState();
 function freshState(scenario = {}) {
   gateway.reset({refuse: scenario.closeHelloWith ?? null});
   voices = new FakeVoices({...scenario, none: scenario.noVoices});
-  models = new FakeModels();
+  models = new FakeModels(scenario);
   tests = new FakeTests(scenario);
   return {
     scenario,

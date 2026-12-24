@@ -23,7 +23,8 @@ import {VoiceUse} from '../../core/models/voice.model';
               <a [routerLink]="['/experts', use.id]">{{ use.label }}</a>
             }
             @case ('default') {
-              <span class="type">{{ 'voicePipelines.uses.type.default' | transloco }}</span> {{ use.label }}
+              <span class="type">{{ 'voicePipelines.uses.type.default' | transloco }}</span>
+              {{ defaultRows.includes(use.id) ? ('admin.providers.defaults.kind.' + use.id | transloco) : use.label }}
             }
             @default { <span class="type">{{ use.type }}</span> {{ use.label }} }
           }
@@ -40,4 +41,6 @@ import {VoiceUse} from '../../core/models/voice.model';
 })
 export class VoiceUsesComponent {
   readonly uses = input.required<readonly VoiceUse[]>();
+  /** Named as their rows in Admin → Defaults are. */
+  protected readonly defaultRows: readonly string[] = ['live_voice', 'live_voice_fallback'];
 }

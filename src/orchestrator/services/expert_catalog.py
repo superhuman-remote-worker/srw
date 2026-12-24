@@ -331,6 +331,7 @@ def _voice_detail(row: dict[str, Any]) -> dict[str, Any]:
         "expert_type": row["expert_type"],
         "driver": LIVE_DRIVER,
         "source": "global" if row.get("is_global") else "user",
+        "is_global": bool(row.get("is_global")),
         "scope": _scope_of(row),
         "storage_kind": "db",
         "owner_id": str(row["owner_id"]) if row.get("owner_id") else None,
@@ -521,6 +522,7 @@ class ExpertCatalogService:
                         if r.get("managed_key")
                         else ("global" if r["is_global"] else "user")
                     ),
+                    "is_global": bool(r["is_global"]),
                     "storage_kind": "db",
                     "managed_key": r.get("managed_key"),
                     "owner_id": str(r["owner_id"]) if r.get("owner_id") else None,
@@ -790,6 +792,7 @@ class ExpertCatalogService:
                     if row.get("managed_key")
                     else ("global" if row.get("is_global") else "user")
                 ),
+                "is_global": bool(row.get("is_global")),
                 "storage_kind": "db",
                 "managed_key": row.get("managed_key"),
                 "workspace_preference": (row.get("manifest") or {})

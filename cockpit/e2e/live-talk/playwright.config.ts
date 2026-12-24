@@ -77,7 +77,10 @@ export default defineConfig({
     {name: 'webkit', testMatch: ['live-talk.spec.ts', 'live-talk-direct.spec.ts'], use: {...devices['Desktop Safari']}},
     ...SIZES.map((size) => ({
       name: `layout-${size.name}`,
-      testMatch: ['live-talk-layout.spec.ts', 'voice-models.spec.ts', 'voice-pipelines.spec.ts', 'voice-stages.spec.ts', 'voice-tests.spec.ts'],
+      testMatch: [
+        'live-talk-layout.spec.ts', 'voice-defaults.spec.ts', 'voice-models.spec.ts', 'voice-pipelines.spec.ts', 'voice-stages.spec.ts',
+        'voice-tests.spec.ts',
+      ],
       use: {
         ...devices['touch' in size ? 'Pixel 5' : 'Desktop Chrome'],
         viewport: size.viewport,

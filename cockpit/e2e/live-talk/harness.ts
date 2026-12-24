@@ -38,6 +38,10 @@ export interface Scenario {
   voiceWarning?: string;
   /** The person is an admin, of an installation with an ElevenLabs endpoint. */
   admin?: boolean;
+  /** The first voice is shared with everybody, and is this person's or somebody else's. */
+  sharedVoice?: 'own' | 'other';
+  /** What an admin finds as the two voices of the installation; `broken`: a voice that is not shared anymore. */
+  defaultVoices?: 'none' | 'set' | 'broken';
 }
 
 export interface Talk {

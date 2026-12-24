@@ -17,6 +17,7 @@ import {
   SubscriptionDiscoveryResult,
   SubscriptionImportResult,
 } from '../models/api.model';
+import {DefaultVoiceChoice, DefaultVoices} from '../models/voice.model';
 import {environment} from '../environment';
 import {AdminModelsService} from './admin-models.service';
 import {ModelService} from './model.service';
@@ -98,6 +99,7 @@ export type DefaultModelKind =
   | 'search_fallback'
   | 'rerank'
   | 'live_voice'
+  | 'live_voice_fallback'
   | 'image_generation';
 
 export const DEFAULT_MODEL_KINDS: DefaultModelKind[] = [
@@ -131,6 +133,7 @@ const EMPTY_DEFAULTS: Record<DefaultModelKind, string | null> = {
   search_fallback: null,
   rerank: null,
   live_voice: null,
+  live_voice_fallback: null,
   image_generation: null,
 };
 
@@ -351,11 +354,17 @@ export class AdminProvidersService {
       .subscribe((rec) => this.defaults.set({...EMPTY_DEFAULTS, ...rec}));
   }
 
-  setDefault(kind: DefaultModelKind, model: string): Observable<{kind: string; model: string | null}> {
+  /** The voice of the installation and its backup, and which lines that one can help. */
+  getDefaultVoices(): Observable<DefaultVoices> {
+    return this.http.get<DefaultVoices>(`${this.baseUrl}/admin/providers/defaults/live-voices`);
+  }
+
+  /** `model` is a catalog id, empty to clear it; the two live voices take a stored voice too. */
+  setDefault(kind: DefaultModelKind, model: string | DefaultVoiceChoice): Observable<{kind: string; model: string | null}> {
     return this.http
       .put<{kind: string; model: string | null}>(
         `${this.baseUrl}/admin/providers/defaults/${kind}`,
-        {model},
+        typeof model === 'string' ? {model} : model,
       )
       .pipe(
         tap(() => {
