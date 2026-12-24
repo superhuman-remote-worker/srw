@@ -697,18 +697,23 @@ or more), and the accept stays as it is:
   takes an earlier one away.
 - **Both have their places from the push on**, so a talk with a backup can always
   go on with it. When the backup takes over, the first voice's places are free
-  again. A server that both use counts once.
+  again. A server that both use counts once. This has a price: a backup on a server
+  with `max_talks: 1` is taken by a talk that may never need it, and callers whose
+  line uses that voice hear the busy tone meanwhile.
 - **The same voice twice is no backup**: the same profile and voice, or three
   equal stages.
 
-It takes over at the first turn that a stage of the first voice fails, or when
-that voice stops altogether. Speech over the voice, a tap and a sound without words
-are no failures. The backup gets the conversation as the caller heard it, and the
-requests the back office still works on: an answer that comes meanwhile is said
-once. It answers the caller's last words by itself. Only when the recognition
-failed are they lost, and it asks for them again. It stays until the talk ends, and
-from then on the talk is one [without a backup](#when-a-stage-fails). The next talk
-begins with the first voice again.
+It takes over at the first turn that a stage of the first voice fails, when that
+voice stops altogether, or at once when its talking model has no room for the
+instructions. Speech over the voice, a tap and a sound without words are no
+failures. Sound the first voice has already made is played to its end, and a caller
+who is speaking finishes, before the voices change. The backup gets the conversation
+as the caller heard it, and the requests the back office still works on: an answer
+that comes meanwhile is said once. It answers the caller's last words by itself, or
+goes on with a reply that broke off. Only when the recognition failed are the words
+lost, and it asks for them again. It stays until the talk ends, and from then on the
+talk is one [without a backup](#when-a-stage-fails). The next talk begins with the
+first voice again.
 
 SRW hears of it as an `error` that does not end the talk, once, instead of
 `stage_failed`:

@@ -18,7 +18,12 @@ from urllib.parse import quote
 import aiohttp
 from aiohttp import web
 
-from shared.live_voice.push import MAX_PUSH_BYTES, check_push
+from shared.live_voice.push import (
+    MAX_PUSH_BYTES,
+    PIPELINE_VERSION,
+    check_push,
+    is_installed,
+)
 from shared.live_voice.schema import Refused
 from voice_gateway.audio_socket import SocketSource, call_headers
 from voice_gateway.config import Config
@@ -225,7 +230,7 @@ class Gateway:
         ``live_voice``: SRW's Admin → Models tests the endpoint and imports
         the profiles from it, whatever they are named. ``pipeline`` says that
         a talk may bring a voice of its own, and which message (``push``)."""
-        ability = {"pipeline": 1} if self.own_voices else {}
+        ability = {"pipeline": PIPELINE_VERSION} if self.own_voices else {}
         return web.json_response(
             {
                 "object": "list",
@@ -499,14 +504,43 @@ class Gateway:
             raise ProtocolError(
                 400, "invalid_pipeline", str(exc), exc.at or None
             ) from None
-        if "backup" in push:  # the next commit's engine
-            raise ProtocolError(
-                400, "invalid_pipeline", "backup is not built yet", "backup"
+        voice = self.voice(push, "model")
+        if (part := push.get("backup")) is not None:
+            backup = self.voice(part, "backup.model")
+            if not backup.fits(part["instructions"]):
+                raise ProtocolError(
+                    400,
+                    "instructions_too_long",
+                    "The backup's instructions leave no room for a talk in its "
+                    "talking model's window.",
+                    "backup.instructions",
+                )
+            voice = cascade.WithBackup(
+                voice, backup, part["instructions"], part.get("voice")
             )
-        voice = cascade.pushed_voice(push, self.config.pipeline_defaults)
         await session.push(push["model"], voice)
-        logger.info("call %s has a voice of its own", session.id)
+        logger.info(
+            "call %s has a voice of its own%s",
+            session.id,
+            "" if part is None else " and a backup",
+        )
         return web.Response(status=200)
+
+    def voice(self, part: dict, at: str) -> cascade.CascadeFactory:
+        """One voice of a push: put together, or named and installed here."""
+        if not is_installed(part):
+            return cascade.pushed_voice(part, self.config.pipeline_defaults)
+        voice = self.engines.get(part["model"])
+        if voice is None:
+            raise ProtocolError(400, "model_not_found", "unknown model profile", at)
+        if not isinstance(voice, cascade.CascadeFactory):
+            raise ProtocolError(
+                400,
+                "invalid_pipeline",
+                f"{at} is a profile that cannot hand a talk over or take one",
+                at,
+            )
+        return voice
 
     async def control(self, request: web.Request) -> web.Response:
         session = self.session(request)
