@@ -595,6 +595,12 @@ You name the voice in one of three places, always with the same two values:
 - The job runs with the rights of its owner: they need to see the voice and to be
   allowed its model, and the model of the line whoever speaks on it. GPT-Live speaks only on a line at OpenAI, and an installed
   voice only on a line of the gateway it is installed in.
+- A voice may name another version of GPT-Live than its line. A talk from a page
+  has the voice's version, if that model stands at the same provider as the line's
+  (a talk uses the line's key). A phone call has the line's version: OpenAI has
+  fixed it before SRW gets the call. `voice_warnings` says so in the answer to the
+  job and in every read of the automation, and the job keeps it as a note
+  (`context.live_session.notes`).
 - Persona, facts, `voice_prompt` and `prompt` share 48,000 characters with SRW's
   own rules for the voice.
 

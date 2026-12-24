@@ -62,6 +62,7 @@ from orchestrator.services.live.instructions import (
     NO_LIVE_VOICE,
     LiveVoice,
     LiveVoiceError,
+    another_model_speaks,
     catalog_voice,
     find_live_entry,
     idle_instruction,
@@ -79,7 +80,11 @@ from orchestrator.services.live.line_voices import (
     primary_voice,
     usable_voice,
 )
-from orchestrator.services.live.own_voices import TalkVoice, give_voices
+from orchestrator.services.live.own_voices import (
+    TalkVoice,
+    give_voices,
+    voice_warnings,
+)
 from orchestrator.services.live.pods import LivePodClient, LivePodError
 from orchestrator.services.live.store import LiveSessionStore
 from orchestrator.services.live.voices import (
@@ -165,6 +170,11 @@ class LiveAdmission:
     #: The page's own connection with the engine, when no line rings.
     direct: DirectTalk | None = None
 
+    def talk_model(self, voice: LiveVoice) -> str:
+        """The model this talk runs on when it has this voice."""
+        line_model = line_model_of(self.connector)
+        return talk_model(line_model, voice, from_page=self.direct is not None)
+
     @property
     def job_inputs(self) -> dict[str, Any]:
         """What the job's configuration is resolved with, and nothing for a
@@ -186,8 +196,7 @@ class LiveAdmission:
         """The same of the backup, for the case that it goes on in the talk."""
         if self.spare is None:
             return None
-        model = talk_model(line_model_of(self.connector), self.spare)
-        return await self._spoken(self.backup, self.spare, model)
+        return await self._spoken(self.backup, self.spare, self.talk_model(self.spare))
 
     async def _spoken(
         self, named: NamedVoice | None, voice: LiveVoice, model: str
@@ -254,7 +263,19 @@ class LiveAdmission:
         for voice, who in ((self.voice, "voice"), (self.spare, "backup voice")):
             if voice is not None and voice.cut:
                 await self.sessions.note_on_job(conn, job_id, _cut_note(voice, who))
-        return None
+        return await self._say_who_speaks(conn, job_id)
+
+    async def _say_who_speaks(self, conn: Any, job_id: str) -> dict[str, Any]:
+        """On the job, and in the answer to whoever made it: the call has another
+        model than its voice names. Nobody chose a default voice for this job."""
+        if self.direct is not None or (self.speaker and self.speaker.default):
+            return {}
+        warning = another_model_speaks(
+            self.voice_label, line_model_of(self.connector), self.voice
+        )
+        if warning is not None:
+            await self.sessions.note_on_job(conn, job_id, warning)
+        return voice_warnings([warning])
 
     async def _choose_voices(self, agent: Mapping[str, Any]) -> None:
         """Who speaks and who goes on when that voice fails. A talk that was set
@@ -277,7 +298,8 @@ class LiveAdmission:
             return
         if spare is None:
             return
-        if same_voice(line_model_of(self.connector), self.voice, spare):
+        line_model, from_page = line_model_of(self.connector), self.direct is not None
+        if same_voice(line_model, self.voice, spare, from_page=from_page):
             self.no_backup = "it is the same voice"
         else:
             self.spare = spare
@@ -304,6 +326,7 @@ class LiveAdmission:
             line_voice=self.line_voice,
             grants=self.grants,
             briefing=self.briefing,
+            from_page=self.direct is not None,
         )
 
     def begin_with_backup(self, problem: str) -> None:
@@ -361,6 +384,7 @@ async def settle_voice(
     line_voice: str | None,
     grants: Mapping[str, Any] | None,
     briefing: str = "",
+    from_page: bool = False,
 ) -> LiveVoice:
     """The voice a job with this resolved configuration speaks with on this
     line. :class:`LiveVoiceError`: the expert cannot hold a talk at all.
@@ -394,13 +418,15 @@ async def settle_voice(
             label=EXPERTS_VOICE,
             line_model=line_model,
             grants=grants,
+            from_page=from_page,
         )
         default = usable.default_voice
     if voice.own is not None:
         # Its settings are whole, its voice's name included.
         called = named.name if named is not None else None
         return replace(voice, model=own_voice_name(called)) if called else voice
-    if default is None and talk_model(line_model, voice) == line_model:
+    speaks = talk_model(line_model, voice, from_page=from_page)
+    if default is None and speaks == line_model:
         default = line_voice
     return with_default_voice(voice, default)
 
@@ -517,7 +543,7 @@ async def prepare_live_session(
     connector_id = ids[0] if ids else None
     if connector_id is None or connector_id not in {str(i) for i in datasource_ids}:
         raise HTTPException(403, "One or more selected connectors are unavailable")
-    admission = await admit_session(
+    return await admit_session(
         dependencies.db,
         connector_id=str(connector_id),
         alias=alias,
@@ -531,9 +557,8 @@ async def prepare_live_session(
         fired=dependencies.fired,
         unattended=dependencies.fired and not dependencies.attended,
         gateway=dependencies.gateway,
+        direct=dependencies.direct,
     )
-    admission.direct = dependencies.direct
-    return admission
 
 
 async def admit_session(
@@ -551,6 +576,7 @@ async def admit_session(
     fired: bool = False,
     unattended: bool = False,
     gateway: VoiceGatewayClient | None = None,
+    direct: DirectTalk | None = None,
 ) -> LiveAdmission:
     """The session of a live job on one of its connectors, for a REST job and
     a Job manifest alike: the connector is a line whose model the job's user
@@ -594,6 +620,7 @@ async def admit_session(
         "line_model": line_model_of(connector),
         "grants": grants,
         "gateway": gateway,
+        "from_page": direct is not None,
     }
     backup, no_backup = await backup_voice(db, **line)
     named, primary, failure, switched = None, None, None, None
@@ -654,6 +681,7 @@ async def admit_session(
         backup=backup,
         no_backup=no_backup,
         switched=switched,
+        direct=direct,
     )
 
 
@@ -663,7 +691,7 @@ def _accepts(
     """What an engine accepts the session with, for the talk's voice or its
     backup; the instructions end with the engine's delegation rules, the page's
     briefing and the call's date and time (``now``, the handoff by default)."""
-    model = talk_model(line_model_of(admission.connector), voice)
+    model = admission.talk_model(voice)
     accept: dict[str, Any] = {
         "instructions": with_call_time(
             with_briefing(

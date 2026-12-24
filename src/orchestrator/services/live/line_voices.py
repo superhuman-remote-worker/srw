@@ -56,10 +56,12 @@ async def usable_voice(
     line_model: str,
     grants: Mapping[str, Any] | None,
     gateway: VoiceGatewayClient | None = None,
+    from_page: bool = False,
 ) -> NamedVoice:
     """The voice a job names, if this user's job can speak with it on this
     line; :class:`VoiceRefused` otherwise. With ``gateway`` a voice of its own
-    is refused too when the line's gateway cannot take one now."""
+    is refused too when the line's gateway cannot take one now. ``from_page``:
+    SRW makes the talk itself (``voices.check_engine``)."""
     named = await find_voice(
         db, voice, user_id=user_id, project_ids=[project_id] if project_id else []
     )
@@ -69,6 +71,7 @@ async def usable_voice(
         label=named.label,
         line_model=line_model,
         grants=grants,
+        from_page=from_page,
     )
     if usable.own is not None and gateway is not None:
         await ready_gateway(db, gateway, line_model=line_model, label=named.label)
@@ -133,6 +136,7 @@ async def line_default(
     line_model: str,
     grants: Mapping[str, Any] | None,
     gateway: VoiceGatewayClient | None = None,
+    from_page: bool = False,
 ) -> NamedVoice | None:
     """The default voice of this kind for a job on this line. ``None``: there is
     none. :class:`VoiceRefused`: there is one, and it cannot speak here."""
@@ -147,6 +151,7 @@ async def line_default(
         line_model=line_model,
         grants=grants,
         gateway=gateway,
+        from_page=from_page,
     )
     return replace(usable, default=True)
 
@@ -157,11 +162,17 @@ async def primary_voice(
     line_model: str,
     grants: Mapping[str, Any] | None,
     gateway: VoiceGatewayClient | None = None,
+    from_page: bool = False,
 ) -> NamedVoice | None:
     """The voice for a job that has none, or ``None``: the line's model speaks."""
     try:
         primary = await line_default(
-            db, PRIMARY, line_model=line_model, grants=grants, gateway=gateway
+            db,
+            PRIMARY,
+            line_model=line_model,
+            grants=grants,
+            gateway=gateway,
+            from_page=from_page,
         )
     except VoiceRefused as exc:
         logger.info("The primary voice is passed over on this line: %s", exc)
@@ -170,10 +181,11 @@ async def primary_voice(
         return None
     model = primary.voice.engine.get("model")
     if primary.voice == Voice({"model": model}) and (
-        model == line_model or (is_gpt_live(model) and is_gpt_live(line_model))
+        model == line_model
+        or (not from_page and is_gpt_live(model) and is_gpt_live(line_model))
     ):
-        # The line's own model, which every GPT-Live line keeps: nothing would
-        # change but the voice's name that an expert may have for it.
+        # The line's own model, which every call on a GPT-Live line keeps: nothing
+        # would change but the voice's name that an expert may have for it.
         return None
     return replace(primary, voice=replace(primary.voice, primary=True))
 
@@ -184,12 +196,18 @@ async def backup_voice(
     line_model: str,
     grants: Mapping[str, Any] | None,
     gateway: VoiceGatewayClient | None = None,
+    from_page: bool = False,
 ) -> tuple[NamedVoice | None, str | None]:
     """``(the voice that goes on when another one fails, why it cannot)``; both
     are ``None`` in an installation without one."""
     try:
         backup = await line_default(
-            db, BACKUP, line_model=line_model, grants=grants, gateway=gateway
+            db,
+            BACKUP,
+            line_model=line_model,
+            grants=grants,
+            gateway=gateway,
+            from_page=from_page,
         )
         if backup is not None and has_stages(backup.voice.engine):
             # With every default, as the job freezes the voice it has.

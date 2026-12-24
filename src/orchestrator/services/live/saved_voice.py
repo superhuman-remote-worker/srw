@@ -37,6 +37,7 @@ from orchestrator.services.live.exchange import line_engine
 from orchestrator.services.live.instructions import (
     LiveVoice,
     LiveVoiceError,
+    another_model_speaks,
     talk_model,
 )
 from orchestrator.services.live.gateway import VoiceGatewayClient
@@ -54,6 +55,7 @@ from orchestrator.services.live.voices import (
     EXPERTS_VOICE,
     NamedVoice,
     VoiceRefused,
+    check_engine,
     speaks_as,
 )
 from shared.job_phases import PHASES_KEY
@@ -97,6 +99,7 @@ async def automation_voice(
     expert_id: str | None,
     config_override: Mapping[str, Any] | None,
     gateway: VoiceGatewayClient | None = None,
+    from_page: bool = False,
 ) -> tuple[LiveVoice | None, NamedVoice | None]:
     """``(the voice its job would speak with, whose it is)``: the one it names,
     or the installation's primary voice (``voice.primary``), else ``None``: its
@@ -115,7 +118,12 @@ async def automation_voice(
     line_model = line_model_of(connector)
     project_ids = [project_id] if project_id else []
     grants = await resolve_model_grants(db, user_id=owner_id, project_ids=project_ids)
-    line = {"line_model": line_model, "grants": grants, "gateway": gateway}
+    line = {
+        "line_model": line_model,
+        "grants": grants,
+        "gateway": gateway,
+        "from_page": from_page,
+    }
     inputs = {key: shape[key] for key in (VOICE, VOICE_PROMPT) if shape.get(key)}
     asked = bool(inputs)
     if VOICE in inputs:
@@ -157,6 +165,7 @@ async def automation_voice(
             line_model=line_model,
             line_voice=await line_default_voice(db, connector),
             grants=grants,
+            from_page=from_page,
         )
     except LiveVoiceError as exc:
         if not asked:
@@ -181,10 +190,13 @@ async def voice_of(
     shape: Mapping[str, Any] | None = None,
     *,
     gateway: VoiceGatewayClient | None = None,
+    from_page: bool = False,
 ) -> LiveVoice | None:
     """The voice a talk on this stored automation speaks with, as
     :func:`automation_voice` says it; ``shape`` instead of its own."""
-    voice, _speaker = await _stored_voice(db, automation, connector, shape, gateway)
+    voice, _speaker = await _stored_voice(
+        db, automation, connector, shape, gateway=gateway, from_page=from_page
+    )
     return voice
 
 
@@ -194,6 +206,7 @@ async def backup_of(
     connector: Mapping[str, Any],
     *,
     gateway: VoiceGatewayClient,
+    from_page: bool = False,
 ) -> NamedVoice | None:
     """The installation's backup voice, if it can speak on this automation's line
     for its owner."""
@@ -207,7 +220,11 @@ async def backup_of(
         db, user_id=owner_id, project_ids=[project_id] if project_id else []
     )
     backup, _why = await backup_voice(
-        db, line_model=line_model_of(connector), grants=grants, gateway=gateway
+        db,
+        line_model=line_model_of(connector),
+        grants=grants,
+        gateway=gateway,
+        from_page=from_page,
     )
     return backup
 
@@ -217,7 +234,7 @@ async def _stored_voice(
     automation: Mapping[str, Any],
     connector: Mapping[str, Any],
     shape: Mapping[str, Any] | None = None,
-    gateway: VoiceGatewayClient | None = None,
+    **asked: Any,
 ) -> tuple[LiveVoice | None, NamedVoice | None]:
     """:func:`automation_voice` of a stored one; ``shape`` instead of its own."""
     owner_id = str(automation["owner_id"])
@@ -234,7 +251,7 @@ async def _stored_voice(
             str(automation["expert_id"]) if automation.get("expert_id") else None
         ),
         config_override=automation.get("config_override"),
-        gateway=gateway,
+        **asked,
     )
 
 
@@ -281,24 +298,45 @@ async def voice_if_none(
 
 async def read_voice(db: Any, automation: Mapping[str, Any]) -> dict[str, Any]:
     """What a read of a live automation says of its voice: ``voice_if_none``, and
-    ``voice_warnings`` when its next talk could not be held for want of room."""
+    ``voice_warnings`` when its next talk could not be held for want of room, or
+    would not have the model its voice names."""
     return {
         "voice_if_none": await voice_if_none(db, automation),
-        **voice_warnings([await _no_room(db, automation)]),
+        **voice_warnings(await _warnings(db, automation)),
     }
 
 
-async def _no_room(db: Any, automation: Mapping[str, Any]) -> str | None:
+async def _warnings(db: Any, automation: Mapping[str, Any]) -> list[str | None]:
     connector = await db.get_datasource(str(automation.get("trigger_connector_id")))
     try:
         voice, speaker = await _stored_voice(db, automation, connector or {})
     except Exception:
         # A voice that is gone is a refusal, which the start of a talk tells.
-        return None
+        return []
     if voice is None:
-        return None
+        return []
     label = speaker.label if speaker is not None else EXPERTS_VOICE
-    return await no_room_for(db, voice.own, voice.instructions, label=label)
+    found = [await no_room_for(db, voice.own, voice.instructions, label=label)]
+    line_model = line_model_of(connector or {})
+    call = another_model_speaks(label, line_model, voice)
+    if call is None or (speaker is not None and speaker.default):
+        return found
+    found.append(call)
+    try:
+        await check_engine(
+            db,
+            {"model": voice.model},
+            label=label,
+            line_model=line_model,
+            grants=None,
+            from_page=True,
+        )
+    except VoiceRefused as exc:
+        text = str(exc)
+        found.append(
+            f"A talk from a page cannot have it either: {text[:1].lower()}{text[1:]}"
+        )
+    return found
 
 
 async def checked_live_shape(

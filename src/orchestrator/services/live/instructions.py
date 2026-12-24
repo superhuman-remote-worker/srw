@@ -66,6 +66,7 @@ __all__ = [
     "LiveVoice",
     "LiveVoiceError",
     "NO_LIVE_VOICE",
+    "another_model_speaks",
     "briefing_section",
     "build_live_voice",
     "call_time_section",
@@ -492,14 +493,30 @@ def spoken_name(voice: LiveVoice, model: str) -> str:
     return voice.label or voice.voice
 
 
-def talk_model(line_model: str, voice: LiveVoice) -> str:
-    """The live voice model a talk on this line runs on. A GPT-Live line keeps
-    its own version (a call that arrives at OpenAI has it already); a line of
-    the voice gateway speaks with whichever voice the job has, one installed there
-    or one of its own."""
-    if is_gpt_live(line_model) or not voice.model:
+def talk_model(line_model: str, voice: LiveVoice, *, from_page: bool = False) -> str:
+    """The live voice model a talk on this line runs on. A line of the voice
+    gateway speaks with whichever voice the job has, one installed there or one of
+    its own. On a GPT-Live line a call keeps the line's version, which it has
+    already when it arrives at OpenAI; a talk ``from_page`` is made by SRW, with
+    the version its voice names."""
+    if not voice.model:
+        return line_model
+    if is_gpt_live(line_model) and not (from_page and is_gpt_live(voice.model)):
         return line_model
     return voice.model
+
+
+def another_model_speaks(label: str, line_model: str, voice: LiveVoice) -> str | None:
+    """For a person: a phone call is not spoken by the model this voice names.
+    ``None`` when it is, or when the voice names none."""
+    speaks = talk_model(line_model, voice)
+    if speaks == (voice.model or line_model):
+        return None
+    return (
+        f"{label} names the model {voice.model!r}, but a phone call on this line is "
+        f"spoken by the line's own, {speaks!r}: OpenAI has fixed the model before SRW "
+        "gets the call."
+    )
 
 
 def catalog_voice(row: Mapping[str, Any] | None) -> str | None:
