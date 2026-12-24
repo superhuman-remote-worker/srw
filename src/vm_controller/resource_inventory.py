@@ -244,8 +244,11 @@ def normalize_inventory(raw, *, namespace, label_keys, protocol=1):
             _map(value.get("spec", {})),
             _map(value.get("status", {})),
         )
+        # Kubernetes says ``Lost`` when the volume is gone, or is another claim's.
+        # One such claim must not make the rest of the cluster unreadable.
+        phase = status.get("phase") or "Pending"
         pv_name, class_name = (
-            spec.get("volumeName") or None,
+            None if phase == "Lost" else spec.get("volumeName") or None,
             spec.get("storageClassName") or None,
         )
         if pv_name is not None:
@@ -261,7 +264,7 @@ def normalize_inventory(raw, *, namespace, label_keys, protocol=1):
                 "storage_class_uid": _meta(classes[class_name]).get("uid")
                 if class_name in classes
                 else None,
-                "phase": status.get("phase") or "Pending",
+                "phase": phase,
             }
         )
     for name in sorted(required_pvs):

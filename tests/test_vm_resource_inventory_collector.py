@@ -209,6 +209,63 @@ async def test_collects_complete_scope_without_serializing_private_fields():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("volume", ["gone", "another_claims", "elsewhere", "not_named"])
+@pytest.mark.parametrize("phase", ["Lost", "Bound"])
+async def test_a_lost_volume_does_not_hide_the_rest_of_the_cluster(volume, phase):
+    """These are the cases in which Kubernetes calls a claim ``Lost``.
+
+    While a claim reads ``Bound``, the same is a contradiction as before."""
+    collector, pages, _ = fixture()
+    claim = str(uuid4())
+    pages["pvcs"] = [
+        page(
+            [
+                {
+                    "metadata": {"uid": claim, "name": "root", "namespace": "workers"},
+                    "spec": {} if volume == "not_named" else {"volumeName": "pv-1"},
+                    "status": {"phase": phase},
+                }
+            ]
+        )
+    ]
+    if volume in ("another_claims", "elsewhere"):
+        namespace = "workers" if volume == "another_claims" else "other"
+        pages["pvs"] = [
+            page(
+                [
+                    {
+                        "metadata": {"uid": str(uuid4()), "name": "pv-1"},
+                        "spec": {
+                            "claimRef": {"uid": str(uuid4()), "namespace": namespace}
+                        },
+                    }
+                ]
+            )
+        ]
+
+    snapshot = await collector.collect(1)
+
+    if phase == "Bound":
+        assert (snapshot["complete"], snapshot["reason"]) == (
+            False,
+            "identity_unproven",
+        )
+        return
+    assert snapshot["complete"] is True, snapshot["reason"]
+    assert len(snapshot["nodes"]) == 1
+    assert snapshot["pvcs"] == [
+        {
+            "uid": claim,
+            "name": "root",
+            "pv_uid": None,
+            "pv_name": None,
+            "storage_class_uid": None,
+            "phase": "Lost",
+        }
+    ]
+
+
+@pytest.mark.asyncio
 async def test_mixed_cluster_keeps_non_vm_node_and_its_external_demand():
     from shared.vm_resource_accounting import account_inventory
     from shared.vm_resource_admission import ResourceVector

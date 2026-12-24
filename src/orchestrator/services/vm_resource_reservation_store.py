@@ -18,6 +18,7 @@ from orchestrator.services.vm_creation_retry_store import (
 from shared.kubernetes_quantities import normalize_byte_quantity
 from shared.vm_creation_issuance import canonical_configuration_digest
 from shared.vm_creation_retry import canonical_request_digest
+from shared.vm_disk_unusable import DISK_UNUSABLE
 from shared.vm_resource_accounting import ReservationCharge, account_inventory
 from shared.vm_resource_admission import (
     ResourceAdmissionError,
@@ -252,6 +253,18 @@ def _node_document(node):
             "allocatable": allocatable,
         },
     }
+
+
+def _disk_is_lost(snapshot, waiter):
+    """Whether this VM is to start on a kept disk whose volume is gone.
+
+    Waiting does not help it, so nobody waits behind it either.
+    """
+    placement = _json(waiter["placement"])
+    retained = isinstance(placement, dict) and placement.get("retained_pvc_uid")
+    return bool(retained) and any(
+        item["uid"] == retained and item["phase"] == "Lost" for item in snapshot["pvcs"]
+    )
 
 
 def _fit(snapshot, waiter, accounting, headroom):
@@ -1907,6 +1920,8 @@ class VMResourceReservationStore:
             row["resource_version"] != 2 for row in reservations
         ):
             raise ResourceAdmissionError("legacy_occupancy_unclassified")
+        if _disk_is_lost(snapshot, target):
+            return {"action": DISK_UNUSABLE}
         expected = _row_vector(expected_waiter, six=inventory.protocol == 2)
         charges = [
             ReservationCharge(
@@ -1961,7 +1976,7 @@ class VMResourceReservationStore:
             if (
                 row["state"] == "nonfit"
                 and row["evaluated_snapshot_id"] == observation["snapshot_id"]
-            ):
+            ) or _disk_is_lost(snapshot, row):
                 continue
             identity = str(row["request_id"])
             fit, impossible = _fit(snapshot, row, accounting, self.headroom)
