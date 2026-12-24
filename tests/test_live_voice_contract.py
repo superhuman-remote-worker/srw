@@ -198,6 +198,8 @@ def test_the_frozen_voice_shows_every_default_and_nothing_that_was_not_set():
     assert engine["barge_in"]["min_words"] == 2
     assert "mhm" in engine["barge_in"]["backchannels"]
     assert engine["hold_phrases"][1] == "Ich bin gleich so weit."
+    assert engine["checking_phrases"] == ["Einen Moment, ich schaue nach."]
+    assert engine["person_phrases"] == ["Einen Moment, ich frage nach."]
     assert engine["tts"] == {"model": "piper-thorsten"}
     # It may be copied into another job as it is.
     assert check_engine(engine, VOICES[1]["servers"]) == engine
@@ -205,6 +207,8 @@ def test_the_frozen_voice_shows_every_default_and_nothing_that_was_not_set():
     engine = finished_engine(check_engine(VOICES[2]["engine"], VOICES[2]["servers"]))
     assert engine["filler"] == "Let me look."
     assert engine["hold_phrases"][1] == "I'm almost there."
+    assert engine["checking_phrases"] == ["One moment, I'll check."]
+    assert engine["person_phrases"] == ["One moment, I'll ask."]
     assert engine["barge_in"]["backchannels"] == []
 
 

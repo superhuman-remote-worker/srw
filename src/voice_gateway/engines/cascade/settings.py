@@ -15,16 +15,19 @@ This module imports nothing heavy, so a config check runs without Pipecat.
 
 from __future__ import annotations
 
+import ipaddress
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from shared.live_voice.push import ELEVENLABS_RATES
 from shared.live_voice.schema import (
     APIS,
     BACKCHANNELS,
     BARGE_IN,
+    CHECKING_PHRASES,
     FAILED_TALK,
     FAILED_TURN,
     FILLERS,
@@ -33,6 +36,7 @@ from shared.live_voice.schema import (
     HOLD_MAX_CHARS,
     HOLD_PHRASES,
     LLM,
+    PERSON_PHRASES,
     SETTINGS,
     TALK,
     TURN,
@@ -91,8 +95,24 @@ class LlmSettings(Stage):
     #: a system message mid-conversation, else "user".
     note_role: str = "system"
     #: Prefill the fixed prompt prefix (rules, instructions, tool) while the
-    #: greeting plays, so the caller's first turn hits a warm cache.
+    #: greeting plays, so the caller's first turn hits a warm cache. Not set:
+    #: ``own_server``.
     prewarm: bool = True
+
+
+#: Names that only a network of one's own knows, beside those without a dot.
+_OWN_NAMES = (".local", ".localhost", ".internal", ".lan", ".home.arpa", ".svc")
+
+
+def own_server(base_url: str) -> bool:
+    """Whether a model server stands in a network of the operator's own, by its
+    address alone. Only there a warm-up is known to help: a provider outside
+    takes money for it, and some refuse an answer of one token."""
+    host = (urlsplit(base_url).hostname or "").rstrip(".")
+    try:
+        return not ipaddress.ip_address(host).is_global
+    except ValueError:
+        return "." not in host or host.endswith(_OWN_NAMES)
 
 
 def answer_tokens(llm: LlmSettings) -> int:
@@ -155,6 +175,11 @@ class CascadeSettings:
     llm: LlmSettings
     tts: TtsSettings
     language: str = "de"
+    #: What the rules tell the voice to say when it hands a request on: that
+    #: it checks, or that it asks for a person. Empty: its own words.
+    checking_phrases: tuple[str, ...] = CHECKING_PHRASES["de"]
+    person_phrases: tuple[str, ...] = PERSON_PHRASES["de"]
+    #: Said when it hands a request on without a word. Empty: nothing.
     filler: str = FILLERS["de"]
     turn: TurnSettings = TurnSettings()
     barge_in: BargeInSettings = BargeInSettings()
@@ -368,7 +393,7 @@ def _llm(raw, label: str, base: Path | None) -> LlmSettings:
         if raw.get("context_window") is None
         else _integer(raw, "context_window", label, 1024, 1024, 100_000_000),
         note_role=role,
-        prewarm=_boolean(raw, "prewarm", label, True),
+        prewarm=_boolean(raw, "prewarm", label, own_server(stage["base_url"])),
     )
 
 
@@ -489,15 +514,19 @@ def _sentences(raw: dict, key: str, label: str, default: str) -> str:
     return value.strip()
 
 
-def _hold_phrases(raw: dict, label: str, language: str) -> tuple[str, ...]:
-    value = raw.get("hold_phrases")
+def _phrases(
+    raw: dict, key: str, label: str, default: tuple[str, ...], most: int | None = None
+) -> tuple[str, ...]:
+    value = raw.get(key)
     if value is None:
-        return HOLD_PHRASES[language]
+        return default
     if not isinstance(value, list):
-        raise ConfigError(f"{label}.hold_phrases must be a list of sentences")
-    phrases = tuple(_phrase(p, f"{label}.hold_phrases[]") for p in value)
+        raise ConfigError(f"{label}.{key} must be a list of sentences")
+    if most is not None and len(value) > most:
+        raise ConfigError(f"{label}.{key} must have at most {most} sentences")
+    phrases = tuple(_phrase(p, f"{label}.{key}[]") for p in value)
     if not all(phrases):
-        raise ConfigError(f"{label}.hold_phrases must not hold an empty sentence")
+        raise ConfigError(f"{label}.{key} must not hold an empty sentence")
     return phrases
 
 
@@ -506,6 +535,8 @@ _PROFILE_KEYS = {
     "llm",
     "tts",
     "language",
+    "checking_phrases",
+    "person_phrases",
     "filler",
     "turn",
     "barge_in",
@@ -556,6 +587,13 @@ def _talk(raw: dict, label: str, base: Path | None) -> dict:
         raise ConfigError(f"{label}.filler must be a string (empty for none)")
     return {
         "language": language,
+        **{
+            key: _phrases(raw, key, label, default[language], TALK[key]["maxItems"])
+            for key, default in (
+                ("checking_phrases", CHECKING_PHRASES),
+                ("person_phrases", PERSON_PHRASES),
+            )
+        },
         "filler": filler.strip(),
         "turn": _turn(raw.get("turn", {}), f"{label}.turn", base),
         "barge_in": _barge_in(raw.get("barge_in", {}), f"{label}.barge_in", language),
@@ -566,7 +604,7 @@ def _talk(raw: dict, label: str, base: Path | None) -> dict:
         "hold_later_secs": _number(
             raw, "hold_later_secs", label, *_limits(TALK, "hold_later_secs")
         ),
-        "hold_phrases": _hold_phrases(raw, label, language),
+        "hold_phrases": _phrases(raw, "hold_phrases", label, HOLD_PHRASES[language]),
         "hold_longer": _phrase(
             raw.get("hold_longer", HOLD_LONGER[language]), f"{label}.hold_longer"
         ),
@@ -637,7 +675,7 @@ def _pushed_llm(stage: Mapping) -> LlmSettings:
         extra_body=fields,
         context_window=stage.get("context_window"),
         note_role=stage.get("note_role", "system"),
-        prewarm=stage.get("prewarm", True),
+        prewarm=stage.get("prewarm", own_server(stage["base_url"])),
     )
 
 
