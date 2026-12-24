@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Protocol
@@ -30,7 +31,7 @@ from orchestrator.services.manifest_runtime_ownership import (
 )
 from orchestrator.services.job_delete_check import JobDeleteRefused
 from orchestrator.services.job_mutation_target import PinnedJobMutationTarget
-from orchestrator.services.job_vm_final_save import JobVMSaveDue
+from orchestrator.services.job_vm_final_save import JobVMCleanupStuck, JobVMSaveDue
 from orchestrator.services.vm_provisioner import VMTeardownUnproven
 from orchestrator.services.vm_thread_legacy_absence import FailedVMNotSettled
 from orchestrator.services.vm_workspace_policy import vm_needs_release
@@ -39,6 +40,8 @@ from orchestrator.services.completion_teardown_replay import (
 )
 
 TERMINAL_VM_CLEANUP_TIMEOUT_SECONDS = 900
+#: The first pause of a clean-up that only a person can free. It doubles, up to an hour.
+STUCK_VM_CLEANUP_PAUSE_SECONDS = 60
 HARNESS_PAUSE_UNSUPPORTED_DETAIL = (
     "This job's harness does not support pause; cancel it instead."
 )
@@ -296,6 +299,8 @@ class JobControlOperations:
         self._terminal_vm_cleanup_cursor: str | None = None
         # Jobs whose VM is being stopped from outside: each is warned of once.
         self._waiting_vm_cleanups: set[str] = set()
+        # Jobs whose clean-up is stuck: the tries so far, and when the next is due.
+        self._stuck_vm_cleanups: dict[str, tuple[int, float]] = {}
 
     @property
     def commands_enabled(self) -> bool:
@@ -309,15 +314,21 @@ class JobControlOperations:
         keep snapshot and exact admission replay single-flight across replicas.
         """
         d = self.dependencies
+        now = time.monotonic()
+        # They do not take the places of those that can be freed.
+        paused = [job for job, (_, due) in self._stuck_vm_cleanups.items() if due > now]
+        but = {"without": paused} if paused else {}
         candidates = await d.store.list_terminal_vm_cleanup_jobs(
             limit=limit,
             after_id=self._terminal_vm_cleanup_cursor,
+            **but,
         )
         if not candidates and self._terminal_vm_cleanup_cursor is not None:
             self._terminal_vm_cleanup_cursor = None
             candidates = await d.store.list_terminal_vm_cleanup_jobs(
                 limit=limit,
                 after_id=None,
+                **but,
             )
         if not candidates:
             return 0
@@ -439,7 +450,12 @@ class JobControlOperations:
                             )
                         )
                     return 0
-                if fresh["status"] == "cancelled":
+                if (
+                    fresh["status"] == "cancelled"
+                    # That one ended by itself. Nobody cancelled it, so its
+                    # children go on.
+                    and fresh.get("completion_outcome_kind") != "blocked_undelivered"
+                ):
                     if not await self.cascade_cancel_to_children(job_id):
                         return 0
                     if fresh.get("execution_lane") == "pinned":
@@ -456,9 +472,25 @@ class JobControlOperations:
                 ):
                     return 0
                 self._waiting_vm_cleanups.discard(job_id)
+                self._stuck_vm_cleanups.pop(job_id, None)
                 return 1
         except (JobVMSaveDue, FailedVMNotSettled) as due:
             d.logger.info("VM of ended job %s is kept: %s", job_id, due)
+        except JobVMCleanupStuck as stuck:
+            tries, _ = self._stuck_vm_cleanups.get(job_id, (0, 0.0))
+            pause = min(STUCK_VM_CLEANUP_PAUSE_SECONDS * 2 ** min(tries, 6), 3600)
+            self._stuck_vm_cleanups[job_id] = (tries + 1, time.monotonic() + pause)
+            d.logger.log(
+                logging.INFO if tries else logging.WARNING,
+                "The VM of ended job %s is not released: %s. Make sure that nothing "
+                "works in the VM any more, then close that clean-up, and what is open "
+                "under it, in vm_workspace_cleanup_admissions (completed_at, outcome "
+                "'completed'): the VM is saved and released after that. Next try in "
+                "%d min",
+                job_id,
+                stuck,
+                pause // 60,
+            )
         except Exception as exc:
             if not isinstance(exc, VMTeardownUnproven) or (
                 exc.wait_s is None and exc.by_hand is None
