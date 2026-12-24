@@ -1,6 +1,6 @@
 import { CUSTOM_ELEMENTS_SCHEMA, signal, ɵresolveComponentResources } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
-import { RouterLink, provideRouter } from '@angular/router';
+import { Router, RouterLink, provideRouter } from '@angular/router';
 import { TranslocoPipe, TranslocoService, TranslocoTestingModule } from '@jsverse/transloco';
 import { readFileSync } from 'node:fs';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -128,6 +128,35 @@ describe('LiveTalkBarComponent', () => {
     fixture.detectChanges();
     expect(text('.state')).toBe(words);
     expect(text('.level')).toBe(icon);
+  });
+
+  it('says it before the next talk too, when the transcript of the last one was left open', () => {
+    const { text, part, live, fixture, tap } = mount(talk());
+    tap('.transcript-toggle');
+    live.talk.set(talk({ phase: 'connecting', jobId: null, startedAt: null }));
+    fixture.detectChanges();
+    expect(part('.panel')).toBeNull();
+    expect(text('.note')).toBe(en.liveTalk.notice);
+  });
+
+  it('says it only while one talks', () => {
+    const { part, live, fixture, tap } = mount(talk());
+    live.lines.set([{ id: '1', speaker: 'assistant', text: 'Hello.', final: true }]);
+    tap('.transcript-toggle');
+    live.talk.set(talk({ phase: 'ended', endedAt: Date.now(), outcome: 'The talk is over.' }));
+    fixture.detectChanges();
+    expect(part('app-live-transcript')).not.toBeNull();
+    expect(part('.note')).toBeNull();
+  });
+
+  it('gets out of the way of the job it opens', () => {
+    const { part, tap, fixture } = mount(talk());
+    tap('.transcript-toggle');
+    const go = vi.spyOn(TestBed.inject(Router), 'navigateByUrl').mockResolvedValue(true);
+    part('.panel .job-link')!.click();
+    fixture.detectChanges();
+    expect(String(go.mock.calls[0][0])).toBe('/jobs/job-1');
+    expect(part('.panel')).toBeNull();
   });
 
   it('mutes, interrupts only while the voice speaks, and ends', () => {

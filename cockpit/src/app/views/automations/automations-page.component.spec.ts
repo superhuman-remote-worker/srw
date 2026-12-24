@@ -490,6 +490,25 @@ describe('live automations', () => {
     expect(body.job_shape.workspace).toEqual({template: {ref: {name: 'clinic', scope: {kind: 'Account', name: 'me'}}}});
   });
 
+  it('sends back the parts of the job shape it does not know, when only the name changes', () => {
+    const {component, automationsServiceMock} = setup();
+    const jobShape = {
+      primary_connector: 'original', execution: {connectors: {original: {ref: {uid: 'phone-1'}}}},
+      voice: 'front-desk-voice', voice_prompt: 'Breakfast ends at half past ten.', of_a_later_version: {kept: [1, 2]},
+    };
+    component.openEditor({id: 'a-1', trigger_type: 'live', trigger_connector_id: 'phone-1', name: 'Front desk',
+      expert: 'scholar', prompt: 'Help', enabled: true, autonomy: 'review', priority: 5, max_fires_per_day: 100,
+      catchup_window_seconds: 0, project_id: null, job_shape: jobShape} as unknown as Automation);
+    component.updateEditor('name', 'Front desk, evenings');
+    component.saveEditor();
+    const [id, body] = automationsServiceMock.update.mock.calls[0];
+    expect([id, body.name]).toEqual(['a-1', 'Front desk, evenings']);
+    // The alias of the line goes along as a field of its own, as before.
+    const {primary_connector, ...kept} = jobShape;
+    expect(body.job_shape).toEqual(kept);
+    expect(body.primary_connector).toBe(primary_connector);
+  });
+
   it('labels a live row with its connector and never runs it manually', () => {
     const {component, automationsServiceMock} = setup();
     const row = {id: 'a-1', trigger_type: 'live', trigger_connector_id: 'phone-1'} as Automation;
