@@ -662,6 +662,17 @@ class TestPrompt:
         assert "Do not start with a holding sentence again" in prompt
         assert "never that you connect or forward" in DELEGATE_DESCRIPTION
 
+    def test_a_question_the_facts_do_not_answer_is_handed_on_not_refused(self):
+        # Gemma 4 12B said "I can't answer that" to most general questions, and
+        # nobody had asked the back office (measured 2026-12-24).
+        prompt = " ".join(system_prompt("Persona", "de").split())
+        assert (
+            "or asks something the facts do not answer, call `delegate` in the same "
+            "reply, whatever the question is about: the back office can find out "
+            "anything, general knowledge too. Never say that you do not know or "
+            "cannot help before it has answered."
+        ) in prompt
+
     def test_a_voice_s_own_sentences_stand_in_the_rules(self):
         def rule(**more) -> str:
             prompt = " ".join(system_prompt("Persona", "de", **more).split())
