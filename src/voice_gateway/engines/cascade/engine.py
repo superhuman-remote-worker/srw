@@ -161,8 +161,10 @@ MAX_FAILURES = 2
 #: Handovers refused since the caller's last words after which the LLM is not
 #: asked again (a confused model called ``delegate`` 35 times in 0.3 s).
 MAX_REFUSED = 3
-#: The longest the call stays open to say that it ends.
+#: The longest the call stays open to say that it ends, and the silence
+#: after which nothing more of it will come.
 GOODBYE_SECS = 15.0
+GOODBYE_GAP_SECS = 1.0
 #: How long the phrases wait for the LLM's prefix, which may never come.
 PREFIX_SECS = 10.0
 #: A holding sentence said this recently covers a new request too.
@@ -254,13 +256,24 @@ class CascadeEngine:
         self._refused = 0
         #: Whether the LLM's request in flight replies to the caller.
         self._for_caller = False
-        #: The call is ending because a stage failed; whether the voice can
-        #: no longer say so.
+        #: The call is ending because a stage failed; whether nothing more of
+        #: its goodbye will come (the voice failed too, or a tap ended it).
         self._ending: asyncio.Task | None = None
-        self._voiceless = asyncio.Event()
+        self._goodbye_over = asyncio.Event()
         self._lost_turn = LostTurn()
         self._prewarm: list[asyncio.Task] = []
         self._tts: SpeechTTS | None = None
+        #: The sentences whose sound other calls may reuse: the profile's own
+        #: and the greeting (the first exact words, before the caller spoke).
+        self._phrases = {
+            settings.filler,
+            *HOLDING_PHRASES.get(settings.language, ()),
+            *(s for p in settings.hold_phrases for s in sentences(p)),
+            *sentences(settings.hold_longer),
+            *sentences(settings.failed_turn),
+            *sentences(settings.failed_talk),
+        }
+        self._opening = True
         #: Set once the voice first played audio (the greeting).
         self._greeted = asyncio.Event()
         self.output: CallOutput | None = None
@@ -301,7 +314,11 @@ class CascadeEngine:
                 return
             # One TTS request per sentence: a TTS that answers once a
             # request is synthesised starts with the first sentence.
-            await self._say_when_free(speak(Utterance(sentences(words), again=True)))
+            said = sentences(words)
+            if self._opening:
+                self._opening = False
+                self._phrases.update(said)
+            await self._say_when_free(speak(Utterance(said, again=True)))
             return
         message = {"role": "developer", "content": note(kind, content)}
         silent = kind == "thinking"
@@ -318,7 +335,10 @@ class CascadeEngine:
 
     async def interrupt(self, session: Session) -> None:
         """A tap while the voice speaks: what speech over the voice does, but
-        no caller turn begins, so the voice waits for the caller's words."""
+        no caller turn begins, so the voice waits for the caller's words. A
+        call that is only saying goodbye ends with it."""
+        if self._ending is not None:
+            self._goodbye_over.set()
         if self._ready.is_set() and self._worker is not None and not self._stopped:
             await self._worker.queue_frame(
                 InterruptionWorkerFrame(), FrameDirection.UPSTREAM
@@ -422,6 +442,7 @@ class CascadeEngine:
             language=settings.language,
             http=self._http,
             timings=self.timings,
+            phrases=self._phrases,
             on_failure=self._failed,
             on_answer=self._worked,
         )
@@ -557,6 +578,7 @@ class CascadeEngine:
                 await self._failed(StageFailure("llm", SAME_HANDOVER))
             return
         self._worked("llm")
+        self._answer_owed = None
         self.timings.delegated()
         self._touch()
         pending = _Delegation(params.result_callback, params.tool_call_id)
@@ -658,8 +680,9 @@ class CascadeEngine:
         owed = self._answer_owed
         if owed is None or self._llm is None or self._llm.started <= self._owed_after:
             return
-        if spoke or called:
+        if spoke:
             self._answer_owed = None
+        if spoke or called:  # a call may still be refused (``_delegate``)
             return
         if not self._asked_again:
             self._asked_again = True
@@ -707,7 +730,7 @@ class CascadeEngine:
         stage = failure.stage
         if self._ending is not None:
             if stage == "tts":
-                self._voiceless.set()
+                self._goodbye_over.set()
             return
         logger.warning(
             "call %s: %s%s",
@@ -729,8 +752,11 @@ class CascadeEngine:
             self._sorry = stage
             await self._lost_turn.end()
         elif failure.kind == SAME_HANDOVER:
-            # With a request open the caller waits for its answer.
-            self._sorry = None if self._pending else stage
+            if self._answer_owed is not None:  # handed over instead of said
+                answer, self._answer_owed = self._answer_owed, None
+                self._held.append(speak(Utterance(sentences(answer), again=True)))
+            elif not self._pending:  # else the caller waits for an answer
+                self._sorry = stage
         elif stage == "llm" and not self._for_caller:
             self._owed = True  # a note or an answer: the LLM is asked again
         elif utterance is not None and utterance.again:
@@ -759,15 +785,24 @@ class CascadeEngine:
                 await self._queue(frame)
             try:
                 async with asyncio.timeout(GOODBYE_SECS):
-                    while not self._voiceless.is_set() and (
-                        self._last_said is None
-                        or self._last_said[1] != words[-1]
-                        or self.output.speaking()
-                    ):
-                        await asyncio.sleep(0.05)
+                    await self._goodbye_said(words[-1])
             except TimeoutError:
                 pass
         await self._session.fail(str(failure))
+
+    async def _goodbye_said(self, last: str) -> None:
+        """Until the goodbye's last sentence was heard. An interruption that
+        was already under way may have dropped it: then until the voice has
+        nothing left to say."""
+        busy = time.monotonic()
+        while not self._goodbye_over.is_set():
+            await asyncio.sleep(0.05)
+            if self.output.speaking() or self._llm.generating:
+                busy = time.monotonic()
+            elif self._last_said is not None and self._last_said[1] == last:
+                return
+            elif time.monotonic() - busy >= GOODBYE_GAP_SECS:
+                return
 
     # -- the line ----------------------------------------------------------
 
@@ -912,6 +947,7 @@ class CascadeEngine:
         if speaker == "assistant":
             self._last_said = (time.monotonic(), text)
         else:
+            self._opening = False
             self._refused = 0
             if self._sorry == "stt":
                 self._sorry = None

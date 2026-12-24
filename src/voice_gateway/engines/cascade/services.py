@@ -17,15 +17,17 @@ Nothing here logs what was said; errors carry status codes only.
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import logging
 import re
+import secrets
 import struct
 import time
 from collections import OrderedDict
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import aclosing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 
 import aiohttp
 import openai
@@ -288,7 +290,7 @@ def _llm_failure(exc: Exception, answered: bool) -> StageFailure:
     if isinstance(exc, TimeoutError | openai.APITimeoutError):
         return StageFailure("llm", NO_ANSWER, cause=exc)
     if isinstance(exc, openai.APIConnectionError):
-        return StageFailure("llm", NOT_REACHED, cause=exc)
+        return StageFailure("llm", CUT_OFF if answered else NOT_REACHED, cause=exc)
     if isinstance(exc, openai.APIError):  # an error inside the stream
         return StageFailure("llm", ERROR, permanent=is_permanent(exc.body), cause=exc)
     if isinstance(exc, ValueError):
@@ -668,6 +670,25 @@ class SpokenTextAggregator(SimpleTextAggregator):
         await super().reset()
 
 
+#: Lets two keys be told apart in this process and says nothing outside it.
+_FINGERPRINT_KEY = secrets.token_bytes(32)
+
+
+def voice_identity(stage: TtsSettings, voice: str, language: str) -> str:
+    """Everything that decides how a text sounds: the whole stage, so that no
+    setting is forgotten, with the voice this call uses. Of the API key it
+    holds a fingerprint (another account may have another voice behind the
+    same name)."""
+    parts = {f.name: getattr(stage, f.name) for f in fields(stage)}
+    key = (parts.pop("api_key") or "").encode()
+    parts |= {
+        "key": hmac.digest(_FINGERPRINT_KEY, key, "sha256").hex(),
+        "voice": voice,
+        "language": language,
+    }
+    return json.dumps(parts, sort_keys=True, default=repr)
+
+
 class PhraseCache:
     """Synthesised audio of short texts, shared by the process's calls.
 
@@ -675,27 +696,15 @@ class PhraseCache:
     llama.cpp takes about a second for "Einen Moment, ich schaue nach.")
     makes the caller wait for every piece; the filler, the greeting and the
     holding phrases the rules prescribe recur in every call, so the second
-    time they play at once. The voice's own speech, in memory only (A5), and
-    never the caller's.
+    time they play at once. Only sentences known beforehand are kept, in
+    memory only (A5): never what the LLM said in a talk, and never the
+    caller's voice.
     """
 
     def __init__(self, max_entries: int = 64, max_chars: int = 80):
         self.max_entries = max_entries
         self.max_chars = max_chars
         self._entries: OrderedDict[tuple, bytes] = OrderedDict()
-
-    def key(self, stage: TtsSettings, voice: str, text: str) -> tuple | None:
-        if not stage.cache_phrases or len(text) > self.max_chars:
-            return None
-        extra = tuple(sorted((k, repr(v)) for k, v in stage.extra_body.items()))
-        return (
-            stage.base_url,
-            stage.model,
-            voice,
-            stage.speed,
-            extra,
-            _same(text),
-        )
 
     def get(self, key: tuple | None) -> bytes | None:
         if key is None or key not in self._entries:
@@ -771,6 +780,7 @@ class SpeechTTS(TTSService):
         language: str,
         http: aiohttp.ClientSession,
         timings: Timings,
+        phrases: set[str],
         on_failure: Callable[[StageFailure, Utterance | None], Awaitable[None]],
         on_answer: Callable[[str], None],
         **kwargs,
@@ -802,6 +812,10 @@ class SpeechTTS(TTSService):
         self._on_failure = on_failure
         self._on_answer = on_answer
         self._utterance = Utterance()
+        self._identity = voice_identity(settings, voice, language)
+        #: The sentences whose sound may be kept for other calls; the engine
+        #: adds the greeting when it comes.
+        self._phrases = phrases
         #: Sentences this call prepared for the case that a stage fails, kept
         #: whatever the phrase cache does.
         self._prepared: dict[str, bytes] = {}
@@ -872,7 +886,7 @@ class SpeechTTS(TTSService):
         if utterance.failed:
             return
         self._timings.tts_requested()
-        key = PHRASES.key(self._stage, self._voice, text)
+        key = self._key(text)
         cached = self._prepared.get(_same(text)) or PHRASES.get(key)
         if cached is not None:
             self._timings.tts_first_audio(0)
@@ -959,11 +973,22 @@ class SpeechTTS(TTSService):
             if response is not None:
                 response.release()
 
+    def _key(self, text: str) -> tuple | None:
+        """Where the phrase cache has this text, None if it is not kept."""
+        text = _same(text)
+        if (
+            not self._stage.cache_phrases
+            or text not in self._phrases
+            or len(text) > PHRASES.max_chars
+        ):
+            return None
+        return (self._identity, text)
+
     def uncached(self, texts) -> list[str]:
         """The texts the phrase cache would keep and does not have yet."""
         out = []
         for text in texts:
-            key = PHRASES.key(self._stage, self._voice, text)
+            key = self._key(text)
             if key is not None and PHRASES.get(key) is None:
                 out.append(text)
         return out
@@ -972,7 +997,7 @@ class SpeechTTS(TTSService):
         """Synthesise phrases into the cache without playing them."""
         for text in self.uncached(texts):
             if (pcm := await self._made(text)) is not None:
-                PHRASES.put(PHRASES.key(self._stage, self._voice, text), pcm)
+                PHRASES.put(self._key(text), pcm)
 
     def has(self, texts) -> bool:
         """Whether this call holds the sound of all these sentences itself
@@ -982,7 +1007,7 @@ class SpeechTTS(TTSService):
     def recall(self, texts) -> bool:
         """Take the sentences the phrase cache has for this call; ``has``."""
         for text in texts:
-            pcm = PHRASES.get(PHRASES.key(self._stage, self._voice, text))
+            pcm = PHRASES.get(self._key(text))
             if pcm is not None:
                 self._prepared.setdefault(_same(text), pcm)
         return self.has(texts)
@@ -994,7 +1019,7 @@ class SpeechTTS(TTSService):
             if self.has([text]) or not (pcm := await self._made(text)):
                 continue
             self._prepared[_same(text)] = pcm
-            PHRASES.put(PHRASES.key(self._stage, self._voice, text), pcm)
+            PHRASES.put(self._key(text), pcm)
 
     async def _made(self, text: str) -> bytes | None:
         """A sentence's sound, or None: a cold phrase only costs latency. A
