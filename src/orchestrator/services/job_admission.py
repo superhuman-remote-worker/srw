@@ -401,10 +401,6 @@ async def admit_job(
                 datasource_ids=datasources.datasource_ids,
                 effective_user_id=scope.user_id,
                 project_id=config.project_id,
-                config_name=config.config_name,
-                expert_id=config.expert_id,
-                expert_row=config.expert_row,
-                config_override=officer.config_override,
                 dependencies=live_dependencies,
             )
             if live is not None:

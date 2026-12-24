@@ -387,9 +387,8 @@ class ManifestExecutionService:
                 execution,
                 live_connector_id,
                 datasource_ids,
-                config_name=config_name,
-                expert_row=srw_expert_row(private, expert_type="worker"),
-                config_override=config_override,
+                user_id=str(user["id"]),
+                project_id=project_id,
             )
             context["live_session"] = live.context_value
         # Domain authority and datasource locks stay in the common insertion
@@ -439,24 +438,11 @@ class ManifestExecutionService:
         return job["id"]
 
     async def _live_session(
-        self,
-        execution,
-        connector_id,
-        datasource_ids,
-        *,
-        config_name,
-        expert_row,
-        config_override,
+        self, execution, connector_id, datasource_ids, *, user_id, project_id
     ):
         """A live-session Job's session (live_session_jobs §3.3): the same
         rules as REST admission, against the manifest's own connectors."""
-        from orchestrator.services.live.admission import (
-            LiveAdmission,
-            resolve_live_voice,
-        )
-        from orchestrator.services.live.instructions import LiveVoiceError
-        from orchestrator.services.live.store import LiveSessionStore
-        from shared.connectors.builtin import spec_for_type
+        from orchestrator.services.live.admission import admit_session
 
         if connector_id is None or connector_id not in datasource_ids:
             raise HTTPException(
@@ -464,36 +450,14 @@ class ManifestExecutionService:
                 "execution.session.connector must name an srw.datasource/v1 "
                 "connector of this Job.",
             )
-        connector = await self.db.get_datasource(connector_id)
-        spec = spec_for_type((connector or {}).get("type"))
-        if connector is None or spec is None or not spec.live:
-            raise HTTPException(
-                422, "execution.session.connector is not a live connector."
-            )
-        try:
-            voice = await resolve_live_voice(
-                self.db,
-                config_name=config_name,
-                expert_id=None,
-                expert_row=expert_row,
-                config_override=config_override,
-            )
-        except LiveVoiceError as exc:
-            raise HTTPException(422, str(exc)) from None
-        sessions = LiveSessionStore(self.db)
-        async with self.db.acquire() as conn:
-            session = await sessions.ensure_session(
-                conn,
-                connector_id=connector_id,
-                provider_session_id=execution["session"]["id"],
-                origin="manifest",
-            )
-        if session.get("job_id") is not None:
-            raise HTTPException(409, "This live session is already bound to a job.")
-        if session["status"] not in ("ringing", "active"):
-            raise HTTPException(409, f"This live session is {session['status']}.")
-        return LiveAdmission(
-            session=session, connector=connector, voice=voice, sessions=sessions
+        return await admit_session(
+            self.db,
+            connector_id=connector_id,
+            alias=execution["session"]["connector"],
+            provider_session_id=execution["session"]["id"],
+            origin="manifest",
+            user_id=user_id,
+            project_id=project_id,
         )
 
     async def secret(self, ref, authority, *, materialize):

@@ -340,27 +340,20 @@ class TestAdmit:
     async def test_a_live_session_job_with_phases_carries_them(
         self, snapshot, monkeypatch
     ):
-        seen: dict = {}
-
-        async def live_session(self, *args, config_override, **kwargs):
-            seen["override"] = deepcopy(config_override)
+        async def live_session(self, *args, **kwargs):
             raise _Stop
 
         monkeypatch.setattr(ManifestExecutionService, "_live_session", live_session)
         service, db, prepared, user = _srw_job_service(phases=True, live=True)
         with pytest.raises(_Stop):
             await service.admit(prepared, {}, user)
-        assert seen["override"][PHASES_KEY] is True
         assert snapshot.await_args.kwargs["config_override"][PHASES_KEY] is True
 
     @pytest.mark.asyncio
     async def test_a_live_session_job_that_omits_the_setting_plans_in_phases(
         self, snapshot, monkeypatch
     ):
-        seen: dict = {}
-
-        async def live_session(self, *args, config_override, **kwargs):
-            seen["override"] = deepcopy(config_override)
+        async def live_session(self, *args, **kwargs):
             raise _Stop
 
         monkeypatch.setattr(ManifestExecutionService, "_live_session", live_session)
@@ -368,4 +361,3 @@ class TestAdmit:
         with pytest.raises(_Stop):
             await service.admit(prepared, {}, user)
         assert snapshot.await_args.kwargs["config_override"].get(PHASES_KEY) is True
-        assert seen["override"].get(PHASES_KEY) is True

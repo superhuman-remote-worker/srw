@@ -46,6 +46,7 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "LiveVoice",
     "LiveVoiceError",
+    "NO_LIVE_VOICE",
     "build_live_voice",
     "call_time_section",
     "catalog_voice",
@@ -143,6 +144,11 @@ GPT_LIVE_IDLE_INSTRUCTION = (
 DEFAULT_FALLBACK = (
     "Tell the caller: I have noted your request. A colleague will get back to "
     "you as soon as possible."
+)
+
+NO_LIVE_VOICE = (
+    "This expert has no live voice: a live job's expert names one subagent "
+    "roster entry with driver: live"
 )
 
 
@@ -326,8 +332,5 @@ def live_voice_of(agent: Mapping[str, Any]) -> LiveVoice:
     """The live voice of a resolved agent config, or :class:`LiveVoiceError`."""
     found = find_live_entry(agent)
     if found is None:
-        raise LiveVoiceError(
-            "This expert has no live voice: a live job's expert names one "
-            "subagent roster entry with driver: live"
-        )
+        raise LiveVoiceError(NO_LIVE_VOICE)
     return build_live_voice(*found)
