@@ -1848,54 +1848,6 @@ async def test_the_end_of_a_pinned_session_gets_through(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("machine", ["off", "unreachable"])
-async def test_the_permanent_delete_of_a_stateless_session_gets_through(
-    db, monkeypatch, machine
-):
-    from orchestrator.services import thread_retirement
-    from orchestrator.services.vm_workspace_policy import vm_needs_release
-
-    thread, identity = await _session(db)
-    await db.execute(
-        "UPDATE threads SET execution_lane='stateless' WHERE id=$1", thread
-    )
-    monkeypatch.setattr(
-        vm_provisioner_module,
-        "retire_managed_repository_processes",
-        AsyncMock(return_value=False),
-    )
-    controller = ControllerFake(identity)
-    controller.connect(db)
-    await controller.query_status(str(thread), entity_type="thread")
-    controller.vmi_present = machine == "unreachable"
-
-    async def delete():
-        return await thread_retirement.archive_and_cleanup_workspace(
-            str(thread),
-            "threads",
-            reclaim_volume=True,
-            dependencies=SimpleNamespace(
-                store=db,
-                vm_provisioner=controller,
-                recovery_store=VMWorkspaceRecoveryStore(db),
-                container_provisioner=SimpleNamespace(is_available=False),
-                docker_provisioner=None,
-                get_container_context=lambda _row: {},
-                get_vm_context=lambda _row: {},
-                vm_needs_release=vm_needs_release,
-            ),
-        )
-
-    for _ in range(3):
-        with pytest.raises(RuntimeError, match="retry_pending"):
-            await delete()
-    assert controller.deletes == [{"purge_disk": False}]
-    await _session_time_passes(db, thread, STOP_WITHOUT_GUEST_SETTLE_S)
-    assert await delete() == ["thread vm released"]
-    assert controller.deletes == [{"purge_disk": False}, {"purge_disk": True}]
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("other", ["generation", "vm_uid", "unknown"])
 async def test_a_node_noted_for_another_vm_is_not_used(db, monkeypatch, caplog, other):
     owner, _route, identity, controller, manager, reconciler = await _switched_off(

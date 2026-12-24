@@ -1297,11 +1297,6 @@ class TestEndThreadReroute:
             AsyncMock(return_value=False),
         )
         monkeypatch.setattr(
-            thread_retirement_module,
-            "release_thread_resources",
-            AsyncMock(),
-        )
-        monkeypatch.setattr(
             officer_conference_module, "conclude_conference_if_any", AsyncMock()
         )
         db.get_project_officer = AsyncMock(return_value=_post_row(thread_id=THREAD_ID))
@@ -1362,11 +1357,6 @@ class TestEndThreadReroute:
             AsyncMock(return_value=False),
         )
         monkeypatch.setattr(
-            thread_retirement_module,
-            "release_thread_resources",
-            AsyncMock(),
-        )
-        monkeypatch.setattr(
             officer_conference_module, "conclude_conference_if_any", AsyncMock()
         )
         monkeypatch.setattr(
@@ -1410,11 +1400,7 @@ class TestEndThreadReroute:
             "thread_turn_in_flight",
             AsyncMock(return_value=False),
         )
-        release = AsyncMock()
         conclude = AsyncMock()
-        monkeypatch.setattr(
-            thread_retirement_module, "release_thread_resources", release
-        )
         monkeypatch.setattr(
             officer_conference_module, "conclude_conference_if_any", conclude
         )
@@ -1443,7 +1429,7 @@ class TestEndThreadReroute:
             retirement_generation=RETIREMENT_GENERATION,
             retirement_settle_status="ended",
         )
-        release.assert_not_awaited()
+        db.settle_pinned_thread_retirement.assert_not_awaited()
         conclude.assert_not_awaited()
         db.end_thread.assert_not_awaited()
 
@@ -1462,11 +1448,6 @@ class TestEndThreadReroute:
             thread_retirement_module,
             "thread_turn_in_flight",
             AsyncMock(return_value=False),
-        )
-        monkeypatch.setattr(
-            thread_retirement_module,
-            "release_thread_resources",
-            AsyncMock(),
         )
         monkeypatch.setattr(
             officer_conference_module, "conclude_conference_if_any", AsyncMock()
@@ -1498,11 +1479,6 @@ class TestEndThreadReroute:
             thread_retirement_module,
             "thread_turn_in_flight",
             AsyncMock(return_value=False),
-        )
-        monkeypatch.setattr(
-            thread_retirement_module,
-            "release_thread_resources",
-            AsyncMock(),
         )
         monkeypatch.setattr(
             officer_conference_module, "conclude_conference_if_any", AsyncMock()
@@ -1650,11 +1626,6 @@ class TestEndThreadReroute:
             thread_retirement_module,
             "thread_turn_in_flight",
             AsyncMock(return_value=False),
-        )
-        monkeypatch.setattr(
-            thread_retirement_module,
-            "release_thread_resources",
-            AsyncMock(),
         )
         monkeypatch.setattr(
             officer_conference_module, "conclude_conference_if_any", AsyncMock()

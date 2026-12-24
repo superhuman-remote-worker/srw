@@ -243,7 +243,8 @@ class VMInstanceManager:
         # Open clean-ups that need a person, each named once in the log.
         self._reported_admissions: set[UUID] = set()
         # Ended Jobs whose VM or disk stays because it is not saved, likewise,
-        # each with its last claim: another end is named again.
+        # each with its last claim: another end is named again. And the VMs of
+        # ended Sessions that stay for their disk, with their generation.
         self._reported_unsaved: set[tuple[str, str | None]] = set()
         # The strict saves of Jobs that wait: how many this pass may still make,
         # and when each Job had its last one.
@@ -527,7 +528,18 @@ class VMInstanceManager:
         pass has made enough of them. An ordinary save would free its VM now,
         but the disk would then stay for good: nothing proves later that its
         files were saved.
+
+        The VM of an ended Session that does not answer and may take its disk
+        along waits too. ``give_up`` could not free it.
         """
+        if inst.metadata.get("scope") == "thread":
+            if (
+                await self.attempts_exhausted(inst)
+                and not await self.is_reachable(inst)
+                and await self._session_vm_stays(inst)
+            ):
+                return self._save_later(inst)
+            return "save"
         if not self._is_ended_job(inst):
             if (
                 inst.metadata.get("scope") != "job"
@@ -578,7 +590,7 @@ class VMInstanceManager:
                     identity
                     or inst.metadata.get("_completion_lifecycle_vm_identity")
                     or await self._provisioner.capture_vm_teardown_identity(
-                        inst.bound_to, entity_type="job"
+                        inst.bound_to, entity_type=self._owner_kind(inst)
                     )
                 )
                 return await self._provisioner.vm_takes_its_disk(
@@ -587,6 +599,53 @@ class VMInstanceManager:
         except Exception:
             logger.exception("Disk of VM %s could not be asked for", inst.id)
             return None
+
+    @staticmethod
+    def _owner_kind(inst: Instance) -> str:
+        return "thread" if inst.metadata.get("scope") == "thread" else "job"
+
+    async def _session_vm_stays(
+        self, inst: Instance, identity: VMTeardownIdentity | None = None
+    ) -> bool:
+        """Whether the VM of an ended Session is left as it is, because its disk
+        may go with it. Named once in the log for each VM.
+
+        Then a person decides: Delete takes both. An open clean-up refuses that
+        Delete, so a keep that an older version admitted for this VM and never
+        sent is taken back.
+        """
+        takes_disk = await self._takes_its_disk(inst, identity)
+        if takes_disk is False:
+            return False
+        named = (str(inst.bound_to), inst.metadata.get("provision_generation"))
+        if named not in self._reported_unsaved:
+            self._reported_unsaved.add(named)
+            logger.warning(
+                "VM of ended session %s stays: "
+                + (
+                    "its disk would go with it. Delete the session to free the VM"
+                    if takes_disk
+                    else "nobody says whether its disk would go with it. If this "
+                    "lasts, the VM controller may be older than this orchestrator"
+                ),
+                inst.bound_to,
+            )
+        if inst.metadata.get("open_vm_delete") == "keep":
+            store = self._workspace_recovery_store
+            keep = await store.open_lifecycle_vm_delete(
+                owner_kind="thread",
+                owner_id=UUID(str(inst.bound_to)),
+                identity=identity
+                or await self._provisioner.capture_vm_teardown_identity(
+                    inst.bound_to, entity_type="thread"
+                ),
+                purge_disk=False,
+            )
+            if keep is not None:
+                await store.withdraw_unsent_lifecycle_vm_delete(
+                    keep.admission_id, purge_disk=False, decided_anew=True
+                )
+        return True
 
     async def _report_unsaved(
         self, job_id: Any, message: str | None, *, claim: str | None, reported: Any
@@ -801,7 +860,7 @@ class VMInstanceManager:
         the owner may have run on that VM since. The ordinary path runs again,
         so the VM is saved once more and ``delete`` repeats the same request.
         """
-        owner_kind = "thread" if inst.metadata.get("scope") == "thread" else "job"
+        owner_kind = self._owner_kind(inst)
         if (
             _is_stateless_instance(inst)
             or not inst.bound_to
@@ -851,6 +910,8 @@ class VMInstanceManager:
                 inst.metadata["open_vm_delete"] = "keep"
                 return "none"
             if owner_kind == "thread":
+                # Any purge is from an older version. ``settle_open_deletes`` takes
+                # it back or finishes it, and no keep is admitted over it.
                 return "none"
             if (
                 not retiring
@@ -1155,8 +1216,9 @@ class VMInstanceManager:
         return None
 
     async def drain(self, inst: Instance, grace_s: int) -> None:
-        # Drift drain wants a fresh image. An ended owner's old disk is not worth
-        # keeping; ``delete`` keeps the one of an owner that has not ended.
+        # Drift drain wants a fresh image. ``delete`` decides about the disk: it
+        # goes only when a Job has ended and its files are proven saved, and
+        # never for a Session.
         if _is_stateless_instance(inst):
             return
         await self.delete(inst, grace_s, purge_disk=True)
@@ -1164,18 +1226,21 @@ class VMInstanceManager:
     async def delete(
         self, inst: Instance, grace_s: int, purge_disk: bool = True
     ) -> bool:
-        """Delete the VM, and its disk only when its owner has ended.
+        """Delete the VM, and its disk only when it is of a Job that has ended.
 
-        An owner that has not ended may come back, and the disk is its
-        workspace: the next VM attaches it. False means the VM is not confirmed
-        gone: the delete was refused, failed, or has only been accepted.
+        A Job that has not ended may come back, and so may a Session even when
+        it has ended: the disk is the workspace, and the next VM attaches it.
+        The disk of a Session goes only when a person deletes the Session.
+
+        False means the VM is not confirmed gone: the delete was refused,
+        failed, or has only been accepted.
         """
         return await self._delete_in_scope(
             inst,
             source="delete",
             purge_disk=(
                 purge_disk
-                and self._is_terminal(inst)
+                and self._is_ended_job(inst)
                 and inst.metadata.get("open_vm_delete") != "keep"
             ),
         )
@@ -1219,7 +1284,7 @@ class VMInstanceManager:
         ) and not await self._permit_external(permit):
             return False
         try:
-            owner_kind = "thread" if inst.metadata.get("scope") == "thread" else "job"
+            owner_kind = self._owner_kind(inst)
             identity = inst.metadata.get("_completion_lifecycle_vm_identity")
             if not isinstance(identity, VMTeardownIdentity):
                 async with asyncio.timeout(LIFECYCLE_EXTERNAL_TIMEOUT_SECONDS):
@@ -1227,6 +1292,10 @@ class VMInstanceManager:
                         bound,
                         entity_type=owner_kind,
                     )
+            if owner_kind == "thread" and await self._session_vm_stays(inst, identity):
+                if isinstance(permit, LifecycleActionPermit):
+                    permit.skip("vm_takes_its_disk", settled=True)
+                return False
             left_open = inst.metadata.get("open_vm_delete")
             if (
                 stop_without_guest
@@ -1353,7 +1422,10 @@ class VMInstanceManager:
           whose guest does not answer is stopped from outside.
         - A purge that is done, VM and disk proven gone, is closed.
         - A delete that was never sent is taken back once its owner went on,
-          or when its owner is an ended Job whose disk may not go.
+          or when it is a purge and the disk may not go: of an ended Job whose
+          files are not saved, or of a Session.
+        - A purge of an ended Session that was sent is repeated. Only an older
+          version admitted one.
 
         A purge that took the VM but not the disk of an owner that went on is
         never repeated: the disk holds its work. It is named once in the log.
@@ -1417,8 +1489,8 @@ class VMInstanceManager:
                 gone = await self._provisioner.captured_vm_and_disk_are_gone(
                     owner_id, identity
                 )
-            if not gone:
-                # The reaper repeats the purge of an ended owner.
+            if not gone and (owner_kind, row["owner_status"]) != ("thread", "ended"):
+                # The reaper repeats the purge of an ended Job.
                 self._report_open_delete(row)
                 return False
         if owner_kind == "job":
@@ -1662,8 +1734,7 @@ class VMInstanceManager:
         **Jobs only, deliberately.** A thread's terminal status is ``ended``,
         which is also exactly the state a suspended-but-resumable session sits
         in — a kept disk there is the session's workspace waiting for a resume,
-        not a leak. Session disks are reclaimed by ``release_thread_vm`` on an
-        explicit end.
+        not a leak. The disk of a Session goes when a person deletes it.
 
         The marker is cleared only after a delete the provisioner accepted, so
         a failed purge stays on the worklist instead of being silently

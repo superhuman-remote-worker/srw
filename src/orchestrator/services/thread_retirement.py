@@ -4034,185 +4034,74 @@ async def _release_job_container(
 
 
 async def archive_and_cleanup_workspace(
-    entity_id: str,
-    entity_type: str = "jobs",
+    job_id: str,
     *,
-    reclaim_volume: bool = True,
     by_person: bool = False,
     dependencies: ThreadRetirementDependencies,
 ) -> list[str]:
-    """Retire workspace compute under its admitted storage policy.
+    """Retire a Job's workspace compute under its admitted storage policy.
 
-    Centralized cleanup for job completion, cancellation, cascade cleanup and
-    thread end. Provisioners handle snapshot-before-delete where required.
-    Typed never-Ready VM Cancel retention skips snapshot capture, keeps the
-    exact rootdisk and releases compute; permanent Delete needs separate
-    durable purge authority.
+    Centralized cleanup for job completion, cancellation and cascade cleanup.
+    Provisioners handle snapshot-before-delete where required. Typed
+    never-Ready VM Cancel retention skips snapshot capture, keeps the exact
+    rootdisk and releases compute; permanent Delete needs separate durable
+    purge authority.
+
+    Not for a Session: End and Delete of one go through ``pinned_retirement``
+    or ``reconcile_stateless_thread_retirement``.
 
     Args:
-        entity_id: Job or thread UUID.
-        entity_type: "jobs" or "threads".
-        reclaim_volume: Threads only — whether the workspace PVC dies with the
-            pod. The caller owns this decision because "release a thread's
-            workspace" covers two different intents: a thread whose status is
-            ``ended`` is still RESUMABLE (``resume_thread`` requires exactly
-            that status, and the agent's idle-archive sets it automatically
-            after 30 idle minutes), so tearing its volume down would silently
-            destroy a workspace the user can still reopen. Only a genuine
-            permanent delete passes True. Job storage policy is selected from
-            its cleanup authority, including typed VM Cancel retention.
-        by_person: Jobs only — a person deletes the Job for good. A VM whose
-            guest does not answer is then stopped from outside. For threads
-            ``reclaim_volume`` says the same.
+        job_id: Job UUID.
+        by_person: A person deletes the Job for good. A VM whose guest does not
+            answer is then stopped from outside.
 
     Returns:
         List of action descriptions for logging.
     """
 
-    postgres_db = dependencies.store
-    container_provisioner = dependencies.container_provisioner
-    vm_provisioner = dependencies.vm_provisioner
-    recovery_store = dependencies.recovery_store
-    docker_provisioner = dependencies.docker_provisioner
-    _get_container_context = dependencies.get_container_context
-    _get_vm_context = dependencies.get_vm_context
-    _vm_needs_release = dependencies.vm_needs_release
-
     actions: list[str] = []
-
-    if entity_type == "threads":
-        thread = await postgres_db.get_thread(entity_id)
-        if not thread:
-            return actions
-        metadata = thread.get("metadata") or {}
-        if isinstance(metadata, str):
-            try:
-                metadata = json.loads(metadata)
-            except (json.JSONDecodeError, TypeError):
-                metadata = {}
-        ws_ctx = metadata.get("workspace_container") or {}
-        vm_ctx = metadata.get("vm") or {}
-
-        # Workspace container cleanup (snapshot + delete)
-        if ws_ctx.get("status") not in ("deleted", "deleting", "released", None):
-            if ws_ctx.get("provisioner") == "docker":
-                released = await docker_provisioner.release_thread_workspace(entity_id)
-                if not released:
-                    raise RuntimeError(
-                        "Docker thread workspace authority retirement is incomplete"
-                    )
-                actions.append("docker thread workspace authority retired")
-            elif container_provisioner.is_available:
-                # reclaim_volume=False snapshots + deletes the pod but KEEPS the
-                # PVC, so a resumable `ended` thread comes back to its own files
-                # instead of an empty volume (see the docstring above).
-                teardown_identity = (
-                    await container_provisioner.capture_terminal_workspace_identity(
-                        WorkspaceOwner.session(entity_id)
-                    )
-                )
-                released = await container_provisioner.release_workspace(
-                    WorkspaceOwner.session(entity_id),
-                    reclaim_volume=reclaim_volume,
-                    teardown_identity=teardown_identity,
-                    strict=True,
-                )
-                if not released:
-                    raise RuntimeError(
-                        "Kubernetes thread workspace exact teardown is incomplete"
-                    )
-                actions.append(
-                    "k8s thread workspace released"
-                    + ("" if reclaim_volume else " (volume kept)")
-                )
-
-        # VM cleanup (snapshot + delete)
-        if _vm_needs_release(vm_ctx):
-            if vm_provisioner.lifecycle_available:
-                teardown_identity = await vm_provisioner.capture_vm_teardown_identity(
-                    entity_id,
-                    entity_type="thread",
-                )
-                cleanup = await acquire_vm_cleanup_permit(
-                    recovery_store,
-                    owner_kind="thread",
-                    owner_id=entity_id,
-                    identity=teardown_identity,
-                    source="thread_terminal_vm_release",
-                    purge_disk=True,
-                )
-                if not cleanup.allowed:
-                    raise RuntimeError("thread VM cleanup held for workspace recovery")
-                disposition = completed_cleanup_outcome(cleanup)
-                if disposition is None:
-                    outcome = await vm_provisioner.release_vm_captured(
-                        entity_id,
-                        teardown_identity,
-                        ssh_host=vm_ctx.get("ssh_host"),
-                        ssh_port=vm_ctx.get("ssh_port"),
-                        entity_type="thread",
-                        purge_disk=True,
-                        **({"stop_without_guest": True} if reclaim_volume else {}),
-                        **vm_cleanup_kwargs(cleanup),
-                    )
-                    disposition = outcome.disposition
-                    if disposition in {"completed", "identity_superseded"}:
-                        await complete_vm_cleanup_permit(
-                            recovery_store,
-                            cleanup,
-                            outcome=disposition,
-                        )
-                if disposition != "completed":
-                    raise RuntimeError(
-                        "Thread VM exact teardown remains " + str(disposition)
-                    )
-                actions.append("thread vm released")
-
-    else:
-        job = await postgres_db.get_job(entity_id)
-        if not job:
-            return actions
-        raw_context = job.get("context") or {}
-        if isinstance(raw_context, str):
-            try:
-                raw_context = json.loads(raw_context)
-            except (TypeError, ValueError):
-                raw_context = {}
-        if (
-            job.get("parent_job_id")
-            and isinstance(raw_context, dict)
-            and raw_context.get("inherits_parent_workspace") is True
-        ):
-            # Inherited subjobs carry a diagnostic copy of the root runtime,
-            # but the stable Pod/VM/Docker owner remains the root job. A child
-            # terminal transition owns only its worktree/claim—not namespace-
-            # wide credential retirement or compute deletion.
-            actions.append("inherited workspace retained by root owner")
-            return actions
-        # The old container of an upgraded Job goes first and the VM last. Both
-        # archives have the same name, and the later work is in the VM: the
-        # upgrade copies nothing. Each side gets a try of its own.
-        failures: list[Exception] = []
+    job = await dependencies.store.get_job(job_id)
+    if not job:
+        return actions
+    raw_context = job.get("context") or {}
+    if isinstance(raw_context, str):
         try:
-            actions += await _release_job_container(
-                entity_id, job, dependencies=dependencies
-            )
-        except Exception as exc:
-            failures.append(exc)
-        try:
-            actions += await _release_job_vm(
-                {**job, "id": entity_id},
-                raw_context,
-                by_person=by_person,
-                keep_disk=bool(failures) and not by_person,
-                dependencies=dependencies,
-            )
-        except Exception as exc:
-            failures.append(exc)
-        if len(failures) > 1:
-            raise RuntimeError("; ".join(map(str, failures))) from failures[-1]
-        if failures:
-            raise failures[0]
+            raw_context = json.loads(raw_context)
+        except (TypeError, ValueError):
+            raw_context = {}
+    if (
+        job.get("parent_job_id")
+        and isinstance(raw_context, dict)
+        and raw_context.get("inherits_parent_workspace") is True
+    ):
+        # Inherited subjobs carry a diagnostic copy of the root runtime,
+        # but the stable Pod/VM/Docker owner remains the root job. A child
+        # terminal transition owns only its worktree/claim—not namespace-
+        # wide credential retirement or compute deletion.
+        actions.append("inherited workspace retained by root owner")
+        return actions
+    # The old container of an upgraded Job goes first and the VM last. Both
+    # archives have the same name, and the later work is in the VM: the
+    # upgrade copies nothing. Each side gets a try of its own.
+    failures: list[Exception] = []
+    try:
+        actions += await _release_job_container(job_id, job, dependencies=dependencies)
+    except Exception as exc:
+        failures.append(exc)
+    try:
+        actions += await _release_job_vm(
+            {**job, "id": job_id},
+            raw_context,
+            by_person=by_person,
+            keep_disk=bool(failures) and not by_person,
+            dependencies=dependencies,
+        )
+    except Exception as exc:
+        failures.append(exc)
+    if len(failures) > 1:
+        raise RuntimeError("; ".join(map(str, failures))) from failures[-1]
+    if failures:
+        raise failures[0]
 
     return actions
 
@@ -4227,8 +4116,7 @@ async def detach_agent_session(
 
     Gives the agent the chance to run its full terminate path — final
     memory capture (memory_bugs.md B11) and the workspace git push —
-    BEFORE ``_release_thread_resources`` tears down the workspace and
-    pod. Without this, the user-facing DELETE deleted the pod outright
+    BEFORE the caller tears down the workspace and pod. Without this, the user-facing DELETE deleted the pod outright
     and the session's final extraction died with it (the agent kept
     heartbeating through the grace period, then got SIGKILLed).
 
@@ -4292,96 +4180,6 @@ async def detach_agent_session(
             e,
         )
         return False
-
-
-async def release_thread_resources(
-    thread_id: str,
-    *,
-    reclaim_volume: bool = False,
-    require_workspace_retirement: bool = False,
-    dependencies: ThreadRetirementDependencies,
-) -> None:
-    """Release a thread's workspace container/VM and agent pod.
-
-    Centralized so the user-facing DELETE, the agent-facing status flip,
-    and the orphan reaper share one teardown sequence. Each step swallows
-    its own exception — a failure in snapshotting must not block the
-    agent-pod delete and vice versa, otherwise resources leak.
-
-    ``reclaim_volume`` decides whether the workspace PVC dies with the pod, and
-    defaults to False because most callers here do NOT mean "destroy this
-    user's data". A thread reaching ``ended`` is resumable — ``resume_thread``
-    accepts exactly that status, the idle-archive writes it after 30 idle
-    minutes, and the orphan sweeper writes it whenever an agent pod merely goes
-    offline. With PVC-backed session workspaces, reclaiming on those paths would
-    permanently delete a workspace the user can still reopen, so only the
-    permanent-delete branch of ``end_thread`` passes True. The safe default also
-    means a future caller that forgets the argument leaks a volume (recoverable)
-    rather than destroying one (not).
-    """
-
-    agent_provisioner = dependencies.agent_provisioner
-    persistent_provisioner = dependencies.persistent_provisioner
-    logger = dependencies.logger
-    _detach_agent_session = partial(detach_agent_session, dependencies=dependencies)
-    _archive_and_cleanup_workspace = partial(
-        archive_and_cleanup_workspace, dependencies=dependencies
-    )
-
-    # Let a live session agent terminate cleanly (final memory capture +
-    # git push) while its workspace still exists. No-op in seconds for
-    # agent-initiated endings (already terminated → "already_idle") and
-    # for the orphan reaper (agent not in 'session' status).
-    await _detach_agent_session(thread_id)
-
-    workspace_error: Exception | None = None
-    try:
-        await _archive_and_cleanup_workspace(
-            thread_id, entity_type="threads", reclaim_volume=reclaim_volume
-        )
-    except Exception as exc:
-        workspace_error = exc
-        logger.exception("Workspace cleanup failed for thread %s", thread_id)
-
-    # BOTH provisioners, not either/or: a thread can have pods from both over
-    # its lifetime — pool pods (agent_provisioner) from normal attach, and a
-    # dedicated persistent-<tid> pod + PVC from the officer watchdog's respawn
-    # path. The old elif skipped the persistent cleanup whenever the pool
-    # provisioner was available, leaking a 10Gi PVC per respawned officer on
-    # retirement (k3d smoke, open item 7). Both deletes are idempotent no-ops
-    # when nothing matches.
-    try:
-        if agent_provisioner.is_available:
-            await agent_provisioner.delete_agent_pod_by_thread(thread_id)
-    except Exception:
-        logger.exception("Agent pod cleanup failed for thread %s", thread_id)
-    try:
-        if persistent_provisioner.is_available:
-            await persistent_provisioner.delete_agent_pod(thread_id)
-            # The pod is stateless and always goes; its PVC is the workspace
-            # itself, so it follows the same rule as the container workspace
-            # above — an `ended` thread is RESUMABLE (idle-archive and the
-            # orphan sweeper both write that status without any user intent to
-            # destroy data), and only a permanent delete reclaims the volume.
-            # Deleting it unconditionally here meant an idle timeout or a mere
-            # agent-pod crash wiped the workspace of any thread served by this
-            # provisioner (magic-link wake, officer-watchdog respawn). The cost
-            # is that the retirement leak noted above now drains on the
-            # permanent delete rather than on every end — the right way round:
-            # a leaked volume is recoverable, a deleted one is not.
-            if reclaim_volume:
-                await persistent_provisioner.delete_agent_pvc(thread_id)
-    except Exception:
-        logger.exception("Persistent pod cleanup failed for thread %s", thread_id)
-
-    # The supported End path must not report a terminal transition while a
-    # static workspace can still hold a live repo-scoped ssh-agent, or while a
-    # Pod/VM delete has not proved the captured compute incarnation gone.  The
-    # background orphan path retains its historical best-effort behavior so a
-    # failed snapshot cannot block unrelated agent-pod cleanup; its error stays
-    # visible for lifecycle reconciliation.
-    if require_workspace_retirement and workspace_error is not None:
-        raise workspace_error
 
 
 async def suspend_thread_resources(
@@ -4481,10 +4279,10 @@ async def suspend_thread_resources_inner(
         "workspace alive (reconciler will reap) but deleting the agent pod",
         thread_id,
     )
-    # Pods from BOTH provisioners (see _release_thread_resources), but NOT the
-    # persistent PVC: suspend serves resumable threads, and for a dedicated
-    # pod that PVC is the workspace itself. It is reclaimed at retirement by
-    # the release path.
+    # Pods from BOTH provisioners: a thread can have a pool pod from a normal
+    # attach and a dedicated persistent one from the officer watchdog's respawn.
+    # But NOT the persistent PVC: suspend serves resumable threads, and for a
+    # dedicated pod that PVC is the workspace itself.
     try:
         if agent_provisioner.is_available:
             await agent_provisioner.delete_agent_pod_by_thread(thread_id)
@@ -4504,33 +4302,10 @@ class ThreadRetirementOperations:
     dependencies: ThreadRetirementDependencies
 
     async def archive_and_cleanup_workspace(
-        self,
-        entity_id: str,
-        entity_type: str = "jobs",
-        *,
-        reclaim_volume: bool = True,
-        by_person: bool = False,
+        self, job_id: str, *, by_person: bool = False
     ) -> list[str]:
         return await archive_and_cleanup_workspace(
-            entity_id,
-            entity_type,
-            reclaim_volume=reclaim_volume,
-            by_person=by_person,
-            dependencies=self.dependencies,
-        )
-
-    async def release_thread_resources(
-        self,
-        thread_id: str,
-        *,
-        reclaim_volume: bool = False,
-        require_workspace_retirement: bool = False,
-    ) -> None:
-        await release_thread_resources(
-            thread_id,
-            reclaim_volume=reclaim_volume,
-            require_workspace_retirement=require_workspace_retirement,
-            dependencies=self.dependencies,
+            job_id, by_person=by_person, dependencies=self.dependencies
         )
 
     async def suspend_thread_resources(self, thread_id: str) -> None:
@@ -4570,7 +4345,6 @@ __all__ = [
     "detach_agent_session",
     "end_thread_flow",
     "idle_release_stop_reason",
-    "release_thread_resources",
     "reconcile_stateless_thread_retirement",
     "stateless_retirement_marker",
     "suspend_thread_resources",

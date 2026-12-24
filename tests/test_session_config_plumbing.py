@@ -62,14 +62,10 @@ from orchestrator.schemas import job_create as job_create_module
 from orchestrator.schemas import thread_admission as thread_admission_module
 from orchestrator.security import access as access_module
 from orchestrator.services import agent_cloud_mounts as agent_cloud_mounts_module
-from orchestrator.services import agent_provisioner as agent_provisioner_module
 from orchestrator.services import container_provisioner as container_provisioner_module
 from orchestrator.services import deployment_gates as deployment_gates_module
 from orchestrator.services import dispatch_credentials as dispatch_credentials_module
 from orchestrator.services import officer_conference as officer_conference_module
-from orchestrator.services import (
-    persistent_provisioner as persistent_provisioner_module,
-)
 from orchestrator.services import (
     pinned_agent_authority as pinned_agent_authority_module,
 )
@@ -103,7 +99,6 @@ from orchestrator.services import thread_retirement as thread_retirement_module
 from orchestrator.services import (
     thread_workspace_delivery as thread_workspace_delivery_module,
 )
-from orchestrator.services import vm_provisioner as vm_provisioner_module
 from orchestrator.services import workspace_tier_policy as workspace_tier_policy_module
 import fastapi as fastapi_module
 import functools
@@ -3187,37 +3182,6 @@ class TestDetachAgentSession:
         ):
             assert await control_seams.detach_agent_session("t1") is False
 
-    @pytest.mark.asyncio
-    async def test_release_runs_detach_before_workspace_cleanup(self):
-        """Ordering pin: the agent must get its terminate (git push needs
-        the workspace alive) before the workspace archive/cleanup step."""
-        order: list = []
-
-        async def _detach(thread_id, timeout=150.0, **_kwargs):
-            order.append("detach")
-            return True
-
-        async def _archive(thread_id, entity_type, *, reclaim_volume=True, **_kwargs):
-            order.append("workspace")
-
-        provisioner = SimpleNamespace(
-            is_available=True,
-            delete_agent_pod_by_thread=AsyncMock(
-                side_effect=lambda tid: order.append("pod") or True
-            ),
-        )
-        with (
-            patch.object(thread_retirement_module, "detach_agent_session", _detach),
-            patch.object(
-                thread_retirement_module,
-                "archive_and_cleanup_workspace",
-                _archive,
-            ),
-            patch.object(agent_provisioner_module, "agent_provisioner", provisioner),
-        ):
-            await control_seams.release_thread_resources("t1")
-        assert order == ["detach", "workspace", "pod"]
-
 
 class TestEndedSessionKeepsItsVolume:
     """THE session-durability invariant, end to end: **an ended thread is
@@ -3226,15 +3190,11 @@ class TestEndedSessionKeepsItsVolume:
 
     Now that session workspaces are PVC-backed, every teardown path that used to
     be a harmless pod delete is a potential data-destruction path. Three callers
-    reach the same teardown for entirely different reasons: the user-facing
-    DELETE (soft end vs ?permanent=true), the agent's idle-archive after 30 idle
-    minutes, and the stale-agent sweeper when a pod merely goes offline. Only
-    the first of those, with ?permanent=true, means "destroy this user's data" —
-    and ``resume_thread`` requires exactly the 'ended' status the other two
-    write. The whole chain is pinned here (end_thread →
-    _release_thread_resources → _archive_and_cleanup_workspace →
-    release_workspace) because a default flipped at any one link silently
-    deletes workspaces at the far end.
+    end a session for entirely different reasons: the user-facing DELETE (soft
+    end vs ?permanent=true), the agent's idle-archive after 30 idle minutes, and
+    the stale-agent sweeper when a pod merely goes offline. Only the first of
+    those, with ?permanent=true, means "destroy this user's data" — and
+    ``resume_thread`` requires exactly the 'ended' status the other two write.
     """
 
     thread_id = "50000000-0000-4000-8000-000000000001"
@@ -3507,11 +3467,6 @@ class TestEndedSessionKeepsItsVolume:
             patch.object(
                 officer_conference_module, "conclude_conference_if_any", AsyncMock()
             ),
-            patch.object(
-                thread_retirement_module,
-                "release_thread_resources",
-                AsyncMock(),
-            ) as release,
             patch.object(orch_main.app.state.resources, "postgres_db", db),
             patch.object(
                 snapshot_service_module,
@@ -3531,7 +3486,6 @@ class TestEndedSessionKeepsItsVolume:
 
         assert exc.value.status_code == 409
         db.begin_stateless_thread_workspace_retirement.assert_not_awaited()
-        release.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_waiting_duplicate_end_does_not_retire_freshly_resumed_thread(self):
@@ -3551,7 +3505,6 @@ class TestEndedSessionKeepsItsVolume:
         }
         resumed = {**initial, "status": "created"}
         begin = AsyncMock(return_value=True)
-        release = AsyncMock()
         db = SimpleNamespace(
             begin_stateless_thread_workspace_retirement=begin,
             finish_stateless_thread_workspace_retirement=AsyncMock(return_value=True),
@@ -3579,11 +3532,6 @@ class TestEndedSessionKeepsItsVolume:
             patch.object(
                 officer_conference_module, "conclude_conference_if_any", AsyncMock()
             ),
-            patch.object(
-                thread_retirement_module,
-                "release_thread_resources",
-                release,
-            ),
             patch.object(orch_main.app.state.resources, "postgres_db", db),
             pytest.raises(HTTPException) as exc,
         ):
@@ -3593,176 +3541,6 @@ class TestEndedSessionKeepsItsVolume:
 
         assert exc.value.status_code == 409
         begin.assert_not_awaited()
-        release.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_release_defaults_to_keeping_the_volume(self):
-        """The default is the safe one, so a caller that forgets the argument
-        leaks a volume (recoverable) rather than destroying one (not).
-
-        The two live callers both pass it explicitly today — end_thread forwards
-        ?permanent, the stale-agent sweeper hardcodes False — so this pins the
-        fallback the next caller will inherit. It matters because that caller is
-        most likely another "the agent went offline" path, which says nothing
-        about the user's intent to keep their files."""
-        captured: dict = {}
-
-        async def _archive(thread_id, entity_type, *, reclaim_volume=True, **_kwargs):
-            captured["entity_type"] = entity_type
-            captured["reclaim_volume"] = reclaim_volume
-
-        with (
-            patch.object(
-                thread_retirement_module,
-                "detach_agent_session",
-                AsyncMock(),
-            ),
-            patch.object(
-                thread_retirement_module,
-                "archive_and_cleanup_workspace",
-                _archive,
-            ),
-            patch.object(
-                agent_provisioner_module,
-                "agent_provisioner",
-                SimpleNamespace(is_available=False),
-            ),
-            patch.object(
-                persistent_provisioner_module,
-                "persistent_provisioner",
-                SimpleNamespace(is_available=False),
-            ),
-        ):
-            await control_seams.release_thread_resources("t1")
-
-        assert captured == {"entity_type": "threads", "reclaim_volume": False}
-
-    @pytest.mark.asyncio
-    async def test_release_forwards_an_explicit_reclaim(self):
-        captured: dict = {}
-
-        async def _archive(thread_id, entity_type, *, reclaim_volume=True, **_kwargs):
-            captured["reclaim_volume"] = reclaim_volume
-
-        with (
-            patch.object(
-                thread_retirement_module,
-                "detach_agent_session",
-                AsyncMock(),
-            ),
-            patch.object(
-                thread_retirement_module,
-                "archive_and_cleanup_workspace",
-                _archive,
-            ),
-            patch.object(
-                agent_provisioner_module,
-                "agent_provisioner",
-                SimpleNamespace(is_available=False),
-            ),
-            patch.object(
-                persistent_provisioner_module,
-                "persistent_provisioner",
-                SimpleNamespace(is_available=False),
-            ),
-        ):
-            await control_seams.release_thread_resources("t1", reclaim_volume=True)
-
-        assert captured["reclaim_volume"] is True
-
-    @pytest.mark.asyncio
-    async def test_archive_forwards_the_decision_to_the_provisioner(self):
-        """The last link: the flag has to survive all the way to the k8s call
-        that actually deletes the PVC, keyed on the session owner."""
-        # Same import path main.py uses — `services.*` and `orchestrator.services.*`
-        # load as distinct modules, and the dataclass equality below needs the
-        # class identity to match.
-        from orchestrator.services.workspace_lifecycle import WorkspaceOwner
-
-        for reclaim in (False, True):
-            thread = {
-                "id": "t1",
-                "metadata": {"workspace_container": {"status": "ready"}},
-            }
-            provisioner = SimpleNamespace(
-                is_available=True,
-                capture_terminal_workspace_identity=AsyncMock(
-                    return_value=SimpleNamespace(
-                        pod_uid="pod-uid", pvc_uid="pvc-uid", service_uid="svc-uid"
-                    )
-                ),
-                release_workspace=AsyncMock(return_value=True),
-            )
-            with (
-                patch.object(
-                    orch_main.app.state.resources,
-                    "postgres_db",
-                    SimpleNamespace(get_thread=AsyncMock(return_value=thread)),
-                ),
-                patch.object(
-                    container_provisioner_module, "container_provisioner", provisioner
-                ),
-                patch.object(
-                    vm_provisioner_module,
-                    "vm_provisioner",
-                    SimpleNamespace(is_available=False),
-                ),
-            ):
-                await control_seams.archive_and_cleanup_workspace(
-                    "t1", entity_type="threads", reclaim_volume=reclaim
-                )
-
-            provisioner.release_workspace.assert_awaited_once_with(
-                WorkspaceOwner.session("t1"),
-                reclaim_volume=reclaim,
-                teardown_identity=(
-                    provisioner.capture_terminal_workspace_identity.return_value
-                ),
-                strict=True,
-            )
-
-    @pytest.mark.asyncio
-    async def test_archive_refuses_false_kubernetes_teardown_result(self):
-        from orchestrator.services.workspace_lifecycle import WorkspaceOwner
-
-        thread = {
-            "id": "t1",
-            "metadata": {"workspace_container": {"status": "ready"}},
-        }
-        identity = SimpleNamespace(
-            pod_uid="pod-uid", pvc_uid="pvc-uid", service_uid="svc-uid"
-        )
-        provisioner = SimpleNamespace(
-            is_available=True,
-            capture_terminal_workspace_identity=AsyncMock(return_value=identity),
-            release_workspace=AsyncMock(return_value=False),
-        )
-        with (
-            patch.object(
-                orch_main.app.state.resources,
-                "postgres_db",
-                SimpleNamespace(get_thread=AsyncMock(return_value=thread)),
-            ),
-            patch.object(
-                container_provisioner_module, "container_provisioner", provisioner
-            ),
-            patch.object(
-                vm_provisioner_module,
-                "vm_provisioner",
-                SimpleNamespace(is_available=False),
-            ),
-        ):
-            with pytest.raises(RuntimeError, match="exact teardown is incomplete"):
-                await control_seams.archive_and_cleanup_workspace(
-                    "t1", entity_type="threads", reclaim_volume=False
-                )
-
-        provisioner.release_workspace.assert_awaited_once_with(
-            WorkspaceOwner.session("t1"),
-            reclaim_volume=False,
-            teardown_identity=identity,
-            strict=True,
-        )
 
 
 @pytest.fixture(autouse=True)

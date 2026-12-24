@@ -197,10 +197,9 @@ VM_PERSISTENT_ROOTDISK = os.environ.get(
 ).strip().lower() in ("1", "true", "yes")
 # Orphan backstop for rootdisks whose entity the orchestrator no longer knows
 # (a dev DB reset, a deleted row) — the orchestrator's own kept-disk sweep
-# cannot see those. OFF by default on purpose: the controller has no DB, so it
-# cannot tell a leaked disk from the workspace of a session that has been
-# suspended for a long weekend. Enable it only where sessions are short-lived
-# or capacity is tight.
+# cannot see those. OFF by default. The controller has no DB, so it asks the
+# orchestrator before each delete, which refuses the disk of a session that
+# still exists and of a job whose files are not saved.
 VM_ROOTDISK_GC_ENABLED = os.environ.get(
     "VM_ROOTDISK_GC_ENABLED", "false"
 ).strip().lower() in ("1", "true", "yes")

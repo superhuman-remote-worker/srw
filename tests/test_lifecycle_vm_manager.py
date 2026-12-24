@@ -672,9 +672,10 @@ class TestStatelessVMLifecycleRefusal:
         provisioner.release_vm_captured.assert_awaited_once_with(
             "thread-stateless",
             provisioner.capture_vm_teardown_identity.return_value,
-            purge_disk=True,
+            purge_disk=False,
             entity_type="thread",
             capture_snapshot=False,
+            record_deleted_status=False,
         )
 
     @pytest.mark.asyncio
@@ -1098,6 +1099,7 @@ class TestDelete:
 
     @pytest.mark.asyncio
     async def test_thread_vm_uses_exact_retirement_release(self):
+        """The VM of an ended Session goes. Its disk stays for a Resume."""
         mgr, provisioner, *_ = _make_manager()
         inst = Instance(
             kind="vm",
@@ -1112,9 +1114,10 @@ class TestDelete:
         provisioner.release_vm_captured.assert_awaited_once_with(
             "thread-1",
             provisioner.capture_vm_teardown_identity.return_value,
-            purge_disk=True,
+            purge_disk=False,
             entity_type="thread",
             capture_snapshot=False,
+            record_deleted_status=False,
         )
 
     @pytest.mark.asyncio

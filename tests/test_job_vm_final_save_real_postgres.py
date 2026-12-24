@@ -1811,8 +1811,11 @@ PERSON = "a person deletes for good"
 REPEATS = "computes or repeats a purge that was admitted elsewhere"
 OLD = "goes on with a purge that the version before Task 5.11 admitted"
 CARRIES_OUT = "does what an admission of its caller says"
-SESSION = "the disk of a Session"
-OTHER = "no disk with files of an ended Job"
+#: The disk of a Session goes only when a person deletes the Session.
+DELETE = "a Session's disk, and only when a person deletes the Session"
+FAILED_UPGRADE = "the VM of an upgrade that failed: the Session keeps its old one"
+UNUSED = "a Session's disk; only tests call it"
+OTHER = "no disk with files of an ended Job or of a Session"
 
 PURGES = {
     "completion_effects.run_completion_workspace_teardown"
@@ -1823,16 +1826,16 @@ PURGES = {
     "job_vm_final_save.admit_job_disk_purge": PERSON,
     "job_vm_final_save.free_ended_job_vm": ASKED,
     "job_vm_final_save.purge_job_vm_disk": PERSON,
-    "pinned_retirement.PinnedRetirementOperations._admit_vm_cleanup": SESSION,
+    # End keeps a lasting disk. A VM that owns its disk still takes it along then:
+    # that is part 2 of Task 5.11c.
+    "pinned_retirement.PinnedRetirementOperations._admit_vm_cleanup": DELETE,
     "pinned_retirement.PinnedRetirementOperations"
-    "._cleanup_pinned_thread_retirement": SESSION,
+    "._cleanup_pinned_thread_retirement": DELETE,
+    "pinned_retirement.PinnedRetirementOperations._purge_cancelled_resume_disk": DELETE,
     "pinned_retirement.PinnedRetirementOperations"
-    "._purge_cancelled_resume_disk": SESSION,
-    "pinned_retirement.PinnedRetirementOperations"
-    "._recover_captured_sandbox_process_zero": SESSION,
-    "pinned_retirement.PinnedRetirementOperations._settle_vm_creation_source": SESSION,
+    "._recover_captured_sandbox_process_zero": DELETE,
+    "pinned_retirement.PinnedRetirementOperations._settle_vm_creation_source": DELETE,
     "postgres.PostgresDB.quiesce_cancelled_stateless_vm_parent": REPEATS,
-    "thread_retirement.archive_and_cleanup_workspace": SESSION,
     "vm_job_cancel_retention._ready_purge_replay_on_conn": REPEATS,
     "vm_job_cancel_retention.acquire_cancel_retention": REPEATS,
     "vm_job_cancel_retention.initial_ready_retention_candidate": REPEATS,
@@ -1858,20 +1861,21 @@ PURGES = {
     "vm_provisioner.VMProvisioner._stop_without_guest": CARRIES_OUT,
     "vm_provisioner.VMProvisioner.captured_vm_and_disk_are_gone": CARRIES_OUT,
     "vm_provisioner.VMProvisioner.delete_orphan_vm_captured": CARRIES_OUT,
-    "vm_provisioner.VMProvisioner.delete_thread_vm": SESSION,
-    "vm_provisioner.VMProvisioner.delete_thread_vm_exact": SESSION,
+    "vm_provisioner.VMProvisioner.delete_thread_vm": UNUSED,
+    "vm_provisioner.VMProvisioner.delete_thread_vm_exact": UNUSED,
     "vm_provisioner.VMProvisioner.delete_vm": CARRIES_OUT,
     "vm_provisioner.VMProvisioner.delete_vm_captured": CARRIES_OUT,
-    "vm_provisioner.VMProvisioner.prove_legacy_thread_vm_absent": SESSION,
+    # It proves that a VM is absent, and deletes nothing.
+    "vm_provisioner.VMProvisioner.prove_legacy_thread_vm_absent": OTHER,
     "vm_provisioner.VMProvisioner.release_vm_captured": CARRIES_OUT,
     "vm_provisioner.VMProvisioner.revalidate_vm_teardown_identity": CARRIES_OUT,
-    "vm_thread_cleanup_refusal_recovery.recover_completed_thread_vm_refusal": SESSION,
-    "vm_thread_retained_disk_purge._intent": SESSION,
-    "vm_thread_retained_disk_purge._validated_candidate": SESSION,
-    "vm_thread_retained_resume.handoff_on_conn": SESSION,
-    "vm_upgrade_abort_cleanup.is_open_upgrade_abort_admission": SESSION,
-    "vm_upgrade_abort_cleanup.release_aborted_upgrade_vm": SESSION,
-    "vm_upgrade_abort_cleanup.upgrade_abort_purged_disk": SESSION,
+    "vm_thread_cleanup_refusal_recovery.recover_completed_thread_vm_refusal": DELETE,
+    "vm_thread_retained_disk_purge._intent": DELETE,
+    "vm_thread_retained_disk_purge._validated_candidate": DELETE,
+    "vm_thread_retained_resume.handoff_on_conn": DELETE,
+    "vm_upgrade_abort_cleanup.is_open_upgrade_abort_admission": FAILED_UPGRADE,
+    "vm_upgrade_abort_cleanup.release_aborted_upgrade_vm": FAILED_UPGRADE,
+    "vm_upgrade_abort_cleanup.upgrade_abort_purged_disk": FAILED_UPGRADE,
     "vm_workspace_recovery_store.VMWorkspaceRecoveryStore"
     "._open_job_terminal_release": REPEATS,
     "vm_workspace_recovery_store.VMWorkspaceRecoveryStore"
@@ -1889,7 +1893,7 @@ PURGES = {
     "vm_workspace_recovery_store.VMWorkspaceRecoveryStore"
     ".withdraw_unsent_job_vm_delete": OTHER,
     "vm_workspace_recovery_store"
-    ".acquire_pinned_thread_retirement_cleanup_permit": SESSION,
+    ".acquire_pinned_thread_retirement_cleanup_permit": DELETE,
     "vm_workspace_recovery_store.acquire_vm_cleanup_permit": CARRIES_OUT,
     # The Job is paused, and the disk goes only after its own save.
     "workspace_suspension.WorkspaceSuspensionService.suspend_workspace": OTHER,
@@ -1934,7 +1938,8 @@ def _purging_functions():
 
 def test_every_purge_of_a_job_disk_is_known():
     """A new function of the orchestrator that names ``purge_disk`` fails here
-    until somebody decides which rule holds for it.
+    until somebody decides which rule holds for it. A Job's disk needs the proof
+    of its save or a person; a Session's only a person who deletes the Session.
 
     It does not see a ``purge_disk`` that is passed by position or in
     ``**kwargs``, nor a dict whose value for it is a variable. Nor the operator

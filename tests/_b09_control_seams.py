@@ -555,12 +555,6 @@ async def detach_agent_session(*args: Any, **kwargs: Any) -> Any:
     )
 
 
-async def release_thread_resources(*args: Any, **kwargs: Any) -> Any:
-    return await controls_composition.thread_retirement_operations(
-        main.app.state.resources
-    ).release_thread_resources(*args, **kwargs)
-
-
 async def suspend_thread_resources(*args: Any, **kwargs: Any) -> Any:
     return await controls_composition.thread_retirement_operations(
         main.app.state.resources

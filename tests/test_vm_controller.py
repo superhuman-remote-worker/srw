@@ -4427,7 +4427,9 @@ class TestGcRootdisks:
                 "uid": f"dv-uid-{name}",
                 "labels": {
                     "srw.io/rootdisk": "true",
-                    "srw.io/owner-kind": "job",
+                    "srw.io/owner-kind": (
+                        "thread" if name.startswith("agent-vm-thread-") else "job"
+                    ),
                     "srw.io/owner-id": name[len("agent-vm-") : -len("-rootdisk")],
                 },
                 "creationTimestamp": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -4548,15 +4550,22 @@ class TestGcRootdisks:
         )
 
     @pytest.mark.asyncio
-    async def test_a_disk_the_orchestrator_refuses_stays(self, controller, caplog):
-        """The files of an ended Job that nobody could save, for one. One line in
-        each pass, and no lease that another loop would go on with."""
-        self._wire(controller, [self._dv("agent-vm-j1-rootdisk", 100)], [])
+    @pytest.mark.parametrize(
+        ("owner", "reason"),
+        [("j1", "disk_not_saved"), ("thread-1", "session_not_deleted")],
+    )
+    async def test_a_disk_the_orchestrator_refuses_stays(
+        self, controller, caplog, owner, reason
+    ):
+        """The files of an ended Job that nobody could save, or the disk of a
+        Session that still exists. One line in each pass, and no lease that
+        another loop would go on with."""
+        self._wire(controller, [self._dv(f"agent-vm-{owner}-rootdisk", 100)], [])
         controller._acquire_workspace_cleanup_reservation = (
             VMController._acquire_workspace_cleanup_reservation.__get__(controller)
         )
         controller._workspace_cleanup_authority_request = AsyncMock(
-            return_value={"allowed": False, "reason": "disk_not_saved"}
+            return_value={"allowed": False, "reason": reason}
         )
         with (
             patch("vm_controller.controller.VM_ROOTDISK_ORPHAN_HOURS", 72),
@@ -4569,7 +4578,7 @@ class TestGcRootdisks:
         )
         controller.coordination_api.create_namespaced_lease.assert_not_called()
         [line] = [r.getMessage() for r in caplog.records if "rootdisk GC" in r.message]
-        assert "agent-vm-j1-rootdisk" in line and "disk_not_saved" in line
+        assert f"agent-vm-{owner}-rootdisk" in line and reason in line
 
     @pytest.mark.asyncio
     async def test_pin_authority_failure_aborts_orphan_gc(self, controller):

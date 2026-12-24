@@ -1989,6 +1989,9 @@ class VMWorkspaceRecoveryStore:
         always: it is from when the Job waited, and a Delete of the Job does not
         accept a disk that was kept under this source.
 
+        A purge of a Session's disk is always taken back: only a person's Delete
+        takes that, and it does not come this way.
+
         False when the clean-up may still go on, or when something was sent or
         recorded for it: the VM retires, it was stopped from outside, or the
         controller holds a child of it. For an owner that has not ended also
@@ -2028,7 +2031,7 @@ class VMWorkspaceRecoveryStore:
             if owner is None:
                 return False
             ended_job = owner_kind == "job" and owner["status"] in _ENDED_JOB_STATUSES
-            if decided_anew:
+            if decided_anew or (owner_kind == "thread" and purge_disk):
                 may_go_on = False
             elif ended_job:
                 may_go_on = purge_disk and (
@@ -2449,6 +2452,10 @@ class VMWorkspaceRecoveryStore:
         saved (``job_vm_final_save``); an open one was granted under this rule
         and is only repeated. ``store_configured`` is False when there is no
         snapshot store at all.
+
+        The controller's own sweep never takes the disk of a Session that still
+        exists, ended or asleep: only a person's Delete does, and that comes
+        with its parent. An open one from before this rule is only repeated.
 
         ``purge_successor`` is ``(keep_digest, successor_request_id)``: when
         ``request_id`` already holds exactly that keep admission for this owner,
@@ -2884,6 +2891,13 @@ class VMWorkspaceRecoveryStore:
                 and await self._disk_delete_was_asked_for(conn, owner_id, pvc_uid)
             ):
                 return CleanupPermit(allowed=False, reason=refusal)
+        if (
+            owner_kind == "thread"
+            and source == "controller_rootdisk_delete"
+            and parent_id is None
+            and session is not None
+        ):
+            return CleanupPermit(allowed=False, reason="session_not_deleted")
         admission_id = uuid4()
         await conn.execute(
             "INSERT INTO vm_workspace_cleanup_admissions "
