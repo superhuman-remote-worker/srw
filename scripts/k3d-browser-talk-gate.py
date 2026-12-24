@@ -1357,7 +1357,7 @@ class Gate(base.LiveGate):
                 f"{stage} off is named to the page, which is then closed",
                 len(fatal) == 1
                 and (page.reason, page.close_code) == ("voice_failed", 1011),
-                (page.errors, page.reason, page.close_code),
+                (page.errors, page.reason, page.close_code, page.ws.exception()),
             )
             row = await self.ended(talk, job_failed=True)
             self.check(
