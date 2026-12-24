@@ -137,6 +137,14 @@ In the phone-line connector, set the **greeting delay** (`greeting_delay_ms`) to
 0: the gateway speaks the greeting as soon as it gets it, while GPT-Live needs
 the default wait.
 
+A line can hang up by itself when nobody speaks any more: set `idle_hangup_s` in
+the phone-line connector (1 to 600 seconds; 0, the default, never). It never
+hangs up while the back office works on a question. With more than the 8 seconds
+of `idle_nudge_ms`, the voice first asks whether anybody is still there, twice by
+default (`idle_nudge_max`), and the time runs from the last time it asked;
+`idle_nudge_max: 0` ends the call without asking. The job sees a normal end and
+does its follow-up as usual. This works for GPT-Live lines too.
+
 ### Date, time and waiting for the back office
 
 The voice is told the call's date, weekday and local time, and the dates of the
