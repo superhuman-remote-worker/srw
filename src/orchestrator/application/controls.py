@@ -57,6 +57,7 @@ from orchestrator.services import (
     job_freeze_notifications as job_freeze_notification_service,
     job_mutation_controls,
     job_start_bundle,
+    job_vm_without_charge,
     job_workspace_authority,
     job_workspace_history_cleanup,
     job_workspace_runtime,
@@ -554,6 +555,13 @@ def job_mutation_operations(
                     store=resources.postgres_db,
                     vm_provisioner=vm_provisioner_module.vm_provisioner,
                 )
+            ),
+            job_vm_without_charge=job_vm_without_charge.JobVMWithoutCharge(
+                resources.postgres_db,
+                vm_workspace_recovery_store_module.VMWorkspaceRecoveryStore(
+                    resources.postgres_db
+                ),
+                vm_provisioner_module.vm_provisioner,
             ),
         )
     )

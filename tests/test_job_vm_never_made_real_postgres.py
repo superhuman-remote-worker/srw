@@ -197,8 +197,6 @@ async def _job(db, monkeypatch, before="nothing", lane="pinned"):
             job = await used._owner(db, monkeypatch, "job")
         # Its disk outlives its VM.
         monkeypatch.setenv("VM_PERSISTENT_ROOTDISK", "true")
-        # The audit of the row itself needs a charged VM.
-        monkeypatch.setattr(db, "delete_job", AsyncMock(return_value=True))
     await db.execute(
         "UPDATE jobs SET execution_lane=$2 WHERE id=$1", UUID(job.owner), lane
     )
@@ -211,13 +209,9 @@ def no_wait(monkeypatch):
     monkeypatch.setattr(legacy, "LEGACY_VM_ABSENCE_SETTLE_DELAY_SECONDS", 0)
 
 
-async def _is_deleted(job, before):
-    assert job.disk_uid is None
-    if before == "nothing":
-        assert await job.row() is None
-    else:
-        job.db.delete_job.assert_awaited_once()
-        assert not await job.open_clean_ups()
+async def _is_deleted(job):
+    assert job.disk_uid is None and await job.row() is None
+    assert not await job.open_clean_ups()
 
 
 @pytest.mark.asyncio
@@ -231,7 +225,7 @@ async def test_it_can_be_deleted(db, monkeypatch, how, before, lane):
 
     assert await job.delete() == (200, "deleted")
 
-    await _is_deleted(job, before)
+    await _is_deleted(job)
 
 
 @pytest.mark.asyncio
@@ -283,7 +277,7 @@ async def _goes_on(job, then, tmp_path, before, disk):
     answer = await job.goes_on(then, tmp_path)
     if then == "delete":
         assert answer == (200, "deleted")
-        await _is_deleted(job, before)
+        await _is_deleted(job)
         return
     assert answer == (200, "queued")
     assert job.disk_uid == disk
@@ -328,7 +322,6 @@ async def test_files_put_back_under_the_disk_of_a_failed_creation_stay(
 ):
     """The disk itself names that creation. The person's Delete takes them."""
     job = await _job(db, monkeypatch)
-    monkeypatch.setattr(db, "delete_job", AsyncMock(return_value=True))
     repaired = job.breaks("vm")
     await job.fails_to_start()
     job.cluster.put_claim_back(job.owner)
@@ -498,7 +491,7 @@ async def test_a_cancelled_one_is_cleaned_up_and_can_be_deleted(
     assert legacy.failed_job_vm_generation(await job.row()) is None
 
     assert await job.delete() == (200, "deleted")
-    await _is_deleted(job, before)
+    await _is_deleted(job)
 
 
 # --- a disk that cannot be used ----------------------------------------------
@@ -528,7 +521,7 @@ async def test_a_refused_disk_stays_until_the_person_deletes_the_job(
         return
 
     assert await job.delete() == (200, "deleted")
-    await _is_deleted(job, "a_disk")
+    await _is_deleted(job)
 
 
 # --- what is stuck today -----------------------------------------------------
@@ -648,7 +641,7 @@ async def test_a_second_import_whose_vm_was_refused(
 
     if then == "delete":
         assert answer == (200, "deleted")
-        await _is_deleted(job, "a_disk")
+        await _is_deleted(job)
         await job.controller_goes_on()
         assert not await job.controller._list_workspace_cleanup_carriers()
         return
@@ -672,8 +665,7 @@ async def test_a_disk_that_needs_an_update_is_not_deleted(db, monkeypatch):
     status, detail = await job.delete()
 
     assert (status, detail["code"]) == (409, "job_disk_delete_needs_update")
-    assert job.disk_uid == disk
-    db.delete_job.assert_not_awaited()
+    assert job.disk_uid == disk and await job.row() is not None
 
 
 @pytest.mark.asyncio
@@ -701,6 +693,5 @@ async def test_a_disk_that_the_database_does_not_know(
         assert await job.start()
         assert (await job.record())["rootdisk_pvc_uid"] == job.disk_uid == disk
         return
-    monkeypatch.setattr(db, "delete_job", AsyncMock(return_value=True))
     assert await job.delete() == (200, "deleted")
-    await _is_deleted(job, "a_disk")
+    await _is_deleted(job)

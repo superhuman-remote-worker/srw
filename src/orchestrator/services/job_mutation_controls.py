@@ -28,6 +28,7 @@ from orchestrator.services.manifest_runtime_ownership import (
     require_srw_runtime,
     uses_srw_runtime,
 )
+from orchestrator.services.job_delete_check import JobDeleteRefused
 from orchestrator.services.job_mutation_target import PinnedJobMutationTarget
 from orchestrator.services.job_vm_final_save import JobVMSaveDue
 from orchestrator.services.vm_provisioner import VMTeardownUnproven
@@ -278,6 +279,8 @@ class JobControlDependencies:
     job_without_failed_vm: (
         Callable[[Mapping[str, Any]], Awaitable[Mapping[str, Any] | None]] | None
     ) = None
+    #: ``job_vm_without_charge.JobVMWithoutCharge``
+    job_vm_without_charge: Any = None
 
 
 class JobControlOperations:
@@ -540,6 +543,13 @@ class JobControlOperations:
                 raise HTTPException(
                     status_code=409, detail="Job has child jobs; delete them first"
                 )
+            # Before the first step: nothing is taken from a job that stays.
+            ask = getattr(store, "refuse_a_delete_that_cannot_finish", None)
+            if ask is not None:
+                await ask(job_id)
+            without_charge = getattr(d, "job_vm_without_charge", None)
+            if without_charge is not None:
+                job = dict(await without_charge.begin(job) or job)
             settle_failed_vm = getattr(d, "job_without_failed_vm", None)
             if settle_failed_vm is not None:
                 try:
@@ -556,7 +566,12 @@ class JobControlOperations:
                 await self._refuse_delete_of_kept_workspace(job_id)
 
             stateless = job.get("execution_lane") == "stateless"
-            if stateless and not await store.prepare_stateless_job_for_delete(job_id):
+            with_vm = (
+                await without_charge.ends(job) if without_charge is not None else None
+            )
+            if stateless and not await store.prepare_stateless_job_for_delete(
+                job_id, **({"with_vm": with_vm} if with_vm is not None else {})
+            ):
                 raise HTTPException(
                     status_code=409,
                     detail="Stateless job changed while deletion was being prepared",
@@ -675,6 +690,9 @@ class JobControlOperations:
                     },
                 )
             await self._refuse_delete_of_kept_workspace(job_id)
+            vm_proof = (
+                None if without_charge is None else await without_charge.proof(job_id)
+            )
 
             if d.snapshot_service.is_available:
                 try:
@@ -754,6 +772,8 @@ class JobControlOperations:
             }
             if stateless:
                 delete_kwargs["prepared_stateless"] = True
+            if vm_proof is not None:
+                delete_kwargs["vm_proof"] = vm_proof
             delete_result = await store.delete_job(job_id, **delete_kwargs)
             if isinstance(delete_result, dict):
                 success = bool(delete_result.get("deleted"))
@@ -779,6 +799,11 @@ class JobControlOperations:
             raise HTTPException(
                 status_code=503,
                 detail="Job checkpoint cleanup is incomplete; retry deletion",
+            ) from exc
+        except JobDeleteRefused as exc:
+            raise HTTPException(
+                status_code=exc.status,
+                detail={"code": exc.code, "message": exc.message},
             ) from exc
         except JobVMAuditNotReady as exc:
             raise HTTPException(

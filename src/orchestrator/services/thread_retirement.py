@@ -67,6 +67,7 @@ from orchestrator.services.job_vm_final_save import (
     only_the_archive_has_the_vm,
     purge_job_vm_disk,
 )
+from orchestrator.services.job_delete_check import has_no_charge
 from orchestrator.services.vm_provisioner import VMTeardownUnproven
 from orchestrator.services.vm_workspace_recovery_store import (
     WAITING_JOB_STATUSES,
@@ -3685,6 +3686,11 @@ async def _release_retained_job_vm(
         raise VMTeardownUnproven(str(disposition), outcome)
 
 
+async def _has_no_charge(store: Any, job_id: str) -> bool:
+    async with store.acquire() as conn:
+        return await has_no_charge(conn, job_id)
+
+
 async def _release_job_vm(
     job: Mapping[str, Any],
     raw_context: Any,
@@ -3806,6 +3812,8 @@ async def _release_job_vm(
                 and job.get("execution_lane") == "stateless"
                 and not job.get("parent_job_id")
                 and vm_ctx.get("workspace_storage") is None
+                # What keeps the disk of a cancelled Job stands on its charge.
+                and not (by_person and await _has_no_charge(postgres_db, entity_id))
             ):
                 from orchestrator.services.vm_job_retained_resume import (
                     acquire_retained_terminal_cleanup,

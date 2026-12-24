@@ -1708,6 +1708,7 @@ async def _job_delete(db, controller, owner):
 
     from orchestrator.services import thread_retirement
     from orchestrator.services.job_mutation_controls import JobControlOperations
+    from orchestrator.services.job_vm_without_charge import JobVMWithoutCharge
     from orchestrator.services.vm_workspace_policy import vm_needs_release
 
     person = await db.fetchval(
@@ -1738,6 +1739,9 @@ async def _job_delete(db, controller, owner):
             snapshot_service=SimpleNamespace(is_available=False),
             vector_db=SimpleNamespace(acquire=vector_connection),
             resolve_job_notifications=AsyncMock(),
+            job_vm_without_charge=JobVMWithoutCharge(
+                db, VMWorkspaceRecoveryStore(db), controller
+            ),
         )
     )
 

@@ -1057,7 +1057,14 @@ async def test_repository_pair_needs_exact_undelivered_history(
 
 
 @pytest.mark.asyncio
-async def test_vm_job_without_source_history_stays_live_on_final_delete(db):
+@pytest.mark.parametrize(
+    "proof", [None, {"provision_generation": None, "rootdisk": "absent"}]
+)
+async def test_vm_job_that_nobody_can_account_for_stays_live_on_final_delete(db, proof):
+    """Its record says ``deleted`` and names no VM, and no receipt or charge does.
+
+    What a VM without a charge needs instead: ``test_uncharged_vm_job_delete``.
+    """
     owner = uuid4()
     await db.execute(
         "INSERT INTO jobs(id,description,status,context) VALUES "
@@ -1066,7 +1073,7 @@ async def test_vm_job_without_source_history_stays_live_on_final_delete(db):
         owner,
     )
     with pytest.raises(JobVMAuditNotReady):
-        await db.delete_job(str(owner))
+        await db.delete_job(str(owner), vm_proof=proof)
     assert await db.fetchval("SELECT count(*) FROM jobs WHERE id=$1", owner) == 1
 
 

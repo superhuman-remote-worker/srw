@@ -699,18 +699,22 @@ async def test_prepare_delete_fences_queue_before_job_and_strictly_prunes():
         if normalized.startswith("UPDATE run_queue"):
             calls.append("queue_close")
             return {"state": "done", "lease_token": 8}
+        if normalized.startswith("SELECT parent_job_id"):
+            calls.append("can_it_finish")
+            return None
         if normalized.startswith("UPDATE jobs"):
             calls.append("job_cancel")
             return {"id": UUID(JOB_ID)}
         raise AssertionError(normalized)
 
     conn.fetchrow = AsyncMock(side_effect=fetchrow)
+    conn.execute = AsyncMock()
     conn.fetch = AsyncMock(return_value=[])
     db = _db_with_conn(conn)
     db.quiesce_cancelled_stateless_vm_parent = AsyncMock(return_value=False)
 
     assert await db.prepare_stateless_job_for_delete(JOB_ID)
-    assert calls == ["queue_lock", "queue_close", "job_cancel"]
+    assert calls == ["queue_lock", "queue_close", "can_it_finish", "job_cancel"]
     db.delete_checkpoint_thread.assert_awaited_once_with(JOB_ID, strict=True)
     # The fence is the delete decision: it revokes the Job's leases (C2) and
     # requests the revoke of its minted credentials (C5).
@@ -731,11 +735,14 @@ async def test_prepare_delete_prune_failure_retains_fenced_job_for_retry():
             return {"unit_kind": "worker_batch", "state": "done"}
         if normalized.startswith("UPDATE run_queue"):
             return {"state": "done", "lease_token": 8}
+        if normalized.startswith("SELECT parent_job_id"):
+            return None
         if normalized.startswith("UPDATE jobs"):
             return {"id": UUID(JOB_ID)}
         raise AssertionError(normalized)
 
     conn.fetchrow = AsyncMock(side_effect=fetchrow)
+    conn.execute = AsyncMock()
     conn.fetch = AsyncMock(return_value=[])
     db = _db_with_conn(conn)
     db.quiesce_cancelled_stateless_vm_parent = AsyncMock(return_value=False)

@@ -351,6 +351,24 @@ _REAPABLE_JOB_STATUSES = _ENDED_JOB_STATUSES | {
 WAITING_JOB_STATUSES = frozenset(
     {"created", "paused", "pending_review", "reviewing", "waiting_for_reply"}
 )
+#: None of this Job's VMs was ever charged, for a SELECT from ``jobs``. Its records
+#: say so, not the setting. A creation that is still on its way to a charge, and
+#: the disk of a workspace of its own, count as one.
+JOB_WITHOUT_CHARGE_SQL = """(
+    NOT EXISTS(SELECT 1 FROM vm_job_creation_owners o WHERE o.job_id=jobs.id)
+    AND NOT EXISTS(SELECT 1 FROM vm_creation_retries r WHERE r.job_id=jobs.id)
+    AND NOT COALESCE(jobs.context,'{}'::jsonb)
+        ?| ARRAY['_vm_creation_pending','_vm_job_retained_resume']
+    AND COALESCE(jobs.context #>> '{vm,creation_request_id}',
+                 jobs.context #>> '{last_vm,creation_request_id}',
+                 jobs.context #>> '{vm,workspace_storage}',
+                 jobs.context #>> '{last_vm,workspace_storage}') IS NULL)"""
+#: A pinned agent works on the Job, for a SELECT from ``jobs``. One that died keeps
+#: its row for days, with the Job in it.
+AGENT_WORKS_SQL = (
+    "EXISTS(SELECT 1 FROM agents a WHERE a.current_job_id=jobs.id "
+    "AND a.status NOT IN ('offline','failed'))"
+)
 #: Why the VM of an ended Job may not go: a child that runs works in it.
 CHILD_USES_VM = "child_uses_vm"
 # The process stop of a clean-up has begun. It is claimed under the owner's row
@@ -2411,8 +2429,9 @@ class VMWorkspaceRecoveryStore:
 
         False when nothing is open, when a child of the controller or a proof
         refers to it, or when an older version may still be at it. Also for a
-        cancelled Job of the shared pool: PostgreSQL admits no new clean-up there
-        but the one that keeps the disk, so the open one is finished first.
+        cancelled Job of the shared pool with a charge: PostgreSQL admits no new
+        clean-up there but the one that keeps the disk, so the open one is
+        finished first.
         """
         owner_id = UUID(str(job_id))
         requests = []
@@ -2449,7 +2468,8 @@ class VMWorkspaceRecoveryStore:
                     )
                 may_go = await conn.fetchval(
                     "SELECT status::text=ANY($2) AND NOT "
-                    "(status::text='cancelled' AND execution_lane='stateless') "
+                    "(status::text='cancelled' AND execution_lane='stateless' "
+                    f"AND NOT {JOB_WITHOUT_CHARGE_SQL}) "
                     "FROM jobs WHERE id=$1 FOR UPDATE",
                     owner_id,
                     sorted(_ENDED_JOB_STATUSES | WAITING_JOB_STATUSES),

@@ -5609,22 +5609,43 @@ class PostgresDB:
         status: str,
         deletion_reason: str,
         retire_expired_ide_tabs: bool = False,
+        vm_proof: Mapping[str, Any] | None = None,
     ) -> None:
-        """Freeze every typed generation and cascaded terminal field before Delete."""
+        """Freeze every typed generation and cascaded terminal field before Delete.
+
+        ``vm_proof``: see :meth:`delete_job`.
+        """
+        from orchestrator.services.vm_workspace_recovery_store import AGENT_WORKS_SQL
+
+        without_charge = None
         owner = await conn.fetchrow(
             "SELECT * FROM vm_job_creation_owners WHERE job_id=$1 FOR UPDATE",
             job_id,
         )
         if owner is None:
-            if await conn.fetchval(
+            if not await conn.fetchval(
                 "SELECT jsonb_typeof(context->'vm')='object' "
-                "AND context->'vm'<>'{}'::jsonb FROM jobs WHERE id=$1",
+                "AND context->'vm'<>'{}'::jsonb "
+                "OR jsonb_typeof(context->'last_vm')='object' "
+                "AND context->'last_vm'<>'{}'::jsonb FROM jobs WHERE id=$1",
                 job_id,
             ):
-                raise JobVMAuditNotReady(
-                    "VM Job has no classifiable creation source history"
-                )
-            return
+                return
+            from orchestrator.services.job_delete_check import JobDeleteRefused
+            from orchestrator.services.job_vm_without_charge import evidence_on_conn
+
+            try:
+                without_charge = await evidence_on_conn(conn, job_id, vm_proof)
+            except JobDeleteRefused as exc:
+                raise JobVMAuditNotReady(str(exc)) from exc
+            if without_charge is None:
+                return
+            # The same tombstone, with no creation to name.
+            owner = await conn.fetchrow(
+                "INSERT INTO vm_job_creation_owners(job_id,live_job_id) "
+                "VALUES($1,$1) RETURNING *",
+                job_id,
+            )
         if owner["live_job_id"] != job_id or owner["deleted_at"] is not None:
             raise JobVMAuditNotReady("VM Job audit owner is already retired")
         if status not in {"completed", "cancelled", "failed"}:
@@ -5644,16 +5665,23 @@ class PostgresDB:
             ):
                 raise JobVMAuditNotReady("VM Job worker queue is not closed")
         if await conn.fetchval(
-            f"SELECT assigned_agent_id IS NOT NULL OR "
+            # An ended pinned Job names its last agent for good, and an approved
+            # one the clean-up that the background owes its VM. Without a charge
+            # the agent itself says whether it still works on it, and the proof
+            # that there is nothing left to clean up.
+            f"SELECT $2::boolean AND (assigned_agent_id IS NOT NULL OR "
+            "context ? '_job_terminal_vm_cleanup') OR "
             f"({_completion_control_active_sql('context')}) OR "
-            "context ? '_job_terminal_vm_cleanup' OR "
             "COALESCE(context->'vm'->>'status','') NOT IN ('deleted','') "
             "FROM jobs WHERE id=$1",
             job_id,
+            without_charge is None,
         ):
             raise JobVMAuditNotReady("VM Job still has active workspace authority")
         if await conn.fetchval(
-            "SELECT EXISTS(SELECT 1 FROM agents WHERE current_job_id=$1)",
+            "SELECT EXISTS(SELECT 1 FROM agents WHERE current_job_id=$1)"
+            if without_charge is None
+            else f"SELECT {AGENT_WORKS_SQL} FROM jobs WHERE id=$1",
             job_id,
         ):
             raise JobVMAuditNotReady("VM Job still has an agent writer")
@@ -5695,7 +5723,7 @@ class PostgresDB:
             "WHERE owner_kind='job' AND job_id=$1 ORDER BY request_id FOR SHARE",
             job_id,
         )
-        if not retries:
+        if not retries and without_charge is None:
             raise JobVMAuditNotReady("VM Job audit owner has no source")
         request_ids = [row["request_id"] for row in retries]
         await conn.fetch(
@@ -5818,7 +5846,7 @@ class PostgresDB:
                     )
                 physical_identities.add((retry["provision_generation"], vm_uid))
 
-        if retire_expired_ide_tabs:
+        if retire_expired_ide_tabs and without_charge is None:
             from orchestrator.services.vm_idle_access import VMIdleAccessStore
 
             if not await VMIdleAccessStore.close_expired_job_ide_tabs_on_conn(
@@ -5868,6 +5896,7 @@ class PostgresDB:
                 else r["evidence"]
                 for r in recoveries
             ],
+            **({"without_charge": without_charge} if without_charge else {}),
         }
         result = await conn.execute(
             "UPDATE vm_job_creation_owners SET deleted_at=transaction_timestamp(),"
@@ -5887,6 +5916,7 @@ class PostgresDB:
         deletion_actor_user_id: str | None = None,
         deletion_reason: str = "database_delete",
         return_claim_state: bool = False,
+        vm_proof: Mapping[str, Any] | None = None,
     ) -> bool | Dict[str, bool]:
         """Delete a job while retaining and auditing any Officer claim.
 
@@ -5898,6 +5928,8 @@ class PostgresDB:
             return_claim_state: Return the deletion result together with claim
                 retention truth captured inside this transaction. The default
                 preserves the historical boolean collaborator contract.
+            vm_proof: ``JobVMWithoutCharge.proof``. A Job whose VM ran without a
+                charge does not go without it.
 
         Returns:
             A boolean by default. With ``return_claim_state``, a mapping with
@@ -5948,7 +5980,7 @@ class PostgresDB:
                 )
                 # Cleanup takes VM owner/PVC advisory locks before the Job
                 # row. Join that order before final deletion locks the owner.
-                if await conn.fetchval(
+                if vm_proof is not None or await conn.fetchval(
                     "SELECT EXISTS(SELECT 1 FROM vm_job_creation_owners WHERE job_id=$1)",
                     uuid_val,
                 ):
@@ -6059,6 +6091,7 @@ class PostgresDB:
                         status=str(deleting_job["status"]),
                         deletion_reason=str(deletion_reason or "database_delete"),
                         retire_expired_ide_tabs=prepared_stateless,
+                        vm_proof=vm_proof,
                     )
                     # Deletion is never a release. This update and the jobs
                     # DELETE share the transaction, so a fault cannot leave an
@@ -6188,6 +6221,15 @@ class PostgresDB:
                     uuid_val,
                 )
             )
+
+    async def refuse_a_delete_that_cannot_finish(self, job_id: str) -> None:
+        """See ``job_delete_check``: raises ``JobDeleteRefused``."""
+        from orchestrator.services.job_delete_check import (
+            refuse_a_delete_that_cannot_finish,
+        )
+
+        async with self.acquire() as conn:
+            await refuse_a_delete_that_cannot_finish(conn, job_id)
 
     async def job_workspace_delete_blocker(self, job_id: str) -> str | None:
         """Ask the row-delete guard's workspace question before Delete deletes.
@@ -7950,7 +7992,9 @@ class PostgresDB:
                 )
             )
 
-    async def prepare_stateless_job_for_delete(self, job_id: str) -> bool:
+    async def prepare_stateless_job_for_delete(
+        self, job_id: str, *, with_vm: Any = None
+    ) -> bool:
         """Fence a stateless worker and prune its checkpoint before row deletion.
 
         Permanent deletion cannot use the terminal prune's best-effort order.
@@ -7966,6 +8010,10 @@ class PostgresDB:
         settles; the Delete service completes that prune before removing the jobs
         row.
 
+        ``with_vm`` (``job_vm_without_charge.EndsWithItsVM``) admits the clean-up of
+        the Job's VM in the same transaction. When that is refused, or the Delete
+        could not finish (``job_delete_check``), it raises, and the Job is as it was.
+
         Returns ``False`` if the row no longer exists on the stateless lane.
         Strict checkpoint failures raise and deliberately leave a cancelled,
         fenced jobs row so the DELETE request can be retried safely.
@@ -7978,6 +8026,9 @@ class PostgresDB:
         from orchestrator.services.completion_teardown_replay import (
             legacy_completion_cleanup_identity,
         )
+        from orchestrator.services.job_delete_check import (
+            refuse_a_delete_that_cannot_finish,
+        )
         from shared.worker_queue import hold_worker_batch_for_preflight
 
         class _DeleteCASLostError(Exception):
@@ -7986,9 +8037,15 @@ class PostgresDB:
         try:
             async with self.acquire() as conn:
                 async with conn.transaction():
+                    if with_vm is not None:
+                        await with_vm.lock(conn)
                     # Creates a durable done tombstone when absent; a live
                     # generation is token-bumped before its jobs row changes.
                     await hold_worker_batch_for_preflight(conn, job_id=job_uuid)
+                    await conn.execute(
+                        "SELECT 1 FROM jobs WHERE id=$1 FOR UPDATE", job_uuid
+                    )
+                    await refuse_a_delete_that_cannot_finish(conn, job_uuid)
                     row = await conn.fetchrow(
                         """
                         UPDATE jobs
@@ -8028,6 +8085,8 @@ class PostgresDB:
                     )
                     if row is None:
                         raise _DeleteCASLostError
+                    if with_vm is not None:
+                        await with_vm.admit(conn)
                     # The delete decision is durable here, before workspace
                     # teardown: revoke the Job's credential leases now
                     # (connector drivers C2), so the audit names the delete.
@@ -8071,7 +8130,7 @@ class PostgresDB:
         try:
             await self.delete_checkpoint_thread(job_id, strict=True)
         except _CheckpointPruneBlocked:
-            if not row.get("vm_cleanup_open"):
+            if not row.get("vm_cleanup_open") and with_vm is None:
                 raise
             # The workspace step goes on with that clean-up, and says how long it
             # takes or who must help. Delete prunes after that.

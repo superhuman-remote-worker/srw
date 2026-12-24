@@ -4410,6 +4410,29 @@ class VMProvisioner:
             ),
         )
 
+    async def job_disk_without_vm(
+        self, job_id: str, generation: str
+    ) -> dict[str, str | None] | None:
+        """The disk with the name of this Job, when no machine with it is left.
+
+        ``pvc_uid`` None: there is none. ``made_by``: the creation that is written
+        on it. None: the controller does not say so, or a machine is there.
+        """
+        seen = await self._probe_vm_teardown_identity(job_id, generation)
+        if (
+            seen.disposition != "absent"
+            or seen.identity is None
+            or not seen.runtime_absence_known
+            or not seen.vmi_absent
+            or not seen.launcher_absent
+            or not seen.rootdisk_identity_known
+        ):
+            return None
+        return {
+            "pvc_uid": seen.identity.rootdisk_pvc_uid,
+            "made_by": seen.rootdisk_made_by,
+        }
+
     async def prove_legacy_vm_absent(
         self,
         owner_id: str,

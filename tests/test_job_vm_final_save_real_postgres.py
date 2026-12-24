@@ -159,7 +159,17 @@ def _start(db, controller, *, commands=False, reachable=True):
 
 
 async def _ended_job(db, status="completed", **controller):
+    """An ended Job whose VM ran without a charge."""
     owner, _route, identity = await _waiting_job(db)
+    async with db.acquire() as conn, conn.transaction():
+        await conn.execute("SET LOCAL session_replication_role=replica")
+        for table in ("vm_creation_retries", "vm_job_creation_owners"):
+            await conn.execute(f"DELETE FROM {table} WHERE job_id=$1", owner)
+        await conn.execute(
+            "UPDATE jobs SET context=context #- '{vm,creation_request_id}' "
+            "#- '{vm,creation_preflight}' WHERE id=$1",
+            owner,
+        )
     await _set_status(db, owner, status)
     return owner, identity, ControllerFake(identity, **controller)
 
@@ -1207,9 +1217,8 @@ async def test_an_unsent_clean_up_does_not_hold_an_unsaved_vm(
         assert await _all_admissions(db, owner) == [
             ("job_terminal_vm_release", "completed")
         ]
-    # The audit of the row itself needs a charged VM.
-    monkeypatch.setattr(db, "delete_job", AsyncMock(return_value=True))
     assert (await _delete_by_person(db, controller, owner))["status"] == "deleted"
+    assert await db.get_job(str(owner)) is None
     assert not controller.vm_present and not controller.disk_present
     assert all(outcome for _source, outcome in await _all_admissions(db, owner))
 
@@ -1227,8 +1236,8 @@ async def test_a_persons_delete_does_not_wait_for_an_unsent_clean_up(
     _start(db, controller)
     await _open_unsent(db, owner, identity, left)
     if by == "delete_job":
-        monkeypatch.setattr(db, "delete_job", AsyncMock(return_value=True))
         await _delete_by_person(db, controller, owner)
+        assert await db.get_job(str(owner)) is None
     else:
         await JobControlOperations(
             SimpleNamespace(
@@ -1497,6 +1506,7 @@ def _archive(db, controller):
 
 def _controls(db, controller):
     from orchestrator.services.job_mutation_controls import JobControlOperations
+    from orchestrator.services.job_vm_without_charge import JobVMWithoutCharge
 
     @asynccontextmanager
     async def vector_connection():
@@ -1510,6 +1520,9 @@ def _controls(db, controller):
             snapshot_service=SimpleNamespace(is_available=False),
             vector_db=SimpleNamespace(acquire=vector_connection),
             resolve_job_notifications=AsyncMock(),
+            job_vm_without_charge=JobVMWithoutCharge(
+                db, VMWorkspaceRecoveryStore(db), controller
+            ),
         )
     )
 
@@ -1543,15 +1556,11 @@ async def test_delete_takes_the_kept_disk_and_the_row_uncharged(db, monkeypatch,
         expected = "ready" if left == "running" else "deleted"
         assert (await _vm(db, owner))["status"] == expected
     assert controller.disk_present
-    # The audit of the row itself needs a charged VM.
-    row = AsyncMock(return_value=True)
-    monkeypatch.setattr(db, "delete_job", row)
 
     assert (await _delete_by_person(db, controller, owner))["status"] == "deleted"
 
-    row.assert_awaited_once()
+    assert await db.get_job(str(owner)) is None
     assert not controller.disk_present
-    assert (await _vm(db, owner)).get("rootdisk") is None
     assert all(outcome for _source, outcome in await _all_admissions(db, owner))
 
 
@@ -1862,7 +1871,8 @@ async def test_a_delete_goes_on_where_the_minute_pass_gave_up(db, monkeypatch):
     assert controller.disk_present
     await _time_passes(db, owner, STOP_WITHOUT_GUEST_SETTLE_S)
 
-    await said()  # The audit of the row itself needs a charged VM.
+    assert (await _delete_by_person(db, controller, owner))["status"] == "deleted"
+    assert await db.get_job(str(owner)) is None
     assert not controller.disk_present
     assert await _all_admissions(db, owner) == [
         ("job_terminal_vm_release", "completed"),
@@ -2018,9 +2028,6 @@ async def _vm_admissions(db, owner):
 
 def _clicks(db, monkeypatch, controller, owner, *, charged):
     """What a person gets who deletes the Job: the end, or the refusal."""
-    if not charged:
-        # The audit of the row itself needs a charged VM.
-        monkeypatch.setattr(db, "delete_job", AsyncMock(return_value=True))
 
     async def click():
         try:
@@ -2044,10 +2051,10 @@ async def _background(db, controller, owner, reconciler):
 async def _nothing_is_left(db, controller, owner, *, charged):
     assert not controller.disk_present and not controller.vm_present
     assert all(outcome for _source, outcome in await _all_admissions(db, owner))
-    if not charged:
-        return
-    assert not await db.fetchval("SELECT EXISTS(SELECT 1 FROM jobs WHERE id=$1)", owner)
-    assert await db.fetchval("SELECT state FROM vm_resource_reservations") == "released"
+    assert await db.get_job(str(owner)) is None
+    if charged:
+        state = await db.fetchval("SELECT state FROM vm_resource_reservations")
+        assert state == "released"
 
 
 async def _end(db, owner, status, lane):
@@ -2068,8 +2075,8 @@ async def _delete_during_a_recycle(db, monkeypatch, status, lane, node, *, charg
     click = _clicks(db, monkeypatch, controller, owner, charged=charged)
     # PostgreSQL gives a cancelled Job of the shared pool no other clean-up, so
     # its recycle is finished as what it is. The Delete of one that waits cancels
-    # it first.
-    taken_back = lane == "pinned" or status == "failed"
+    # it first. Without a charge PostgreSQL has no such rule.
+    taken_back = lane == "pinned" or status == "failed" or not charged
 
     if node == "healthy":
         said = await click()
@@ -2701,6 +2708,7 @@ PURGES = {
     "job_vm_final_save.admit_job_disk_purge": PERSON,
     "job_vm_final_save.free_ended_job_vm": ASKED,
     "job_vm_final_save.purge_job_vm_disk": PERSON,
+    "job_vm_without_charge.EndsWithItsVM.admit": PERSON,
     # End keeps a lasting disk. A VM that owns its disk still takes it along then:
     # that is part 2 of Task 5.11c.
     "pinned_retirement.PinnedRetirementOperations._admit_vm_cleanup": DELETE,

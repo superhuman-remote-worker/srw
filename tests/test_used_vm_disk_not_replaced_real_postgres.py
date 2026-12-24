@@ -611,13 +611,11 @@ async def test_the_job_can_be_deleted_as_after_any_failed_start(db, monkeypatch)
     hosting.cluster.volume_lost(hosting.owner)
     assert not await hosting.start()
     await db.execute("UPDATE jobs SET status='failed' WHERE id=$1", UUID(hosting.owner))
-    # The audit of the row itself needs a charged VM.
-    monkeypatch.setattr(db, "delete_job", AsyncMock(return_value=True))
 
     answer = await _delete_by_person(db, hosting.provisioner, hosting.owner)
 
     assert answer["status"] == "deleted"
-    assert hosting.disk_uid is None
+    assert hosting.disk_uid is None and await db.get_job(hosting.owner) is None
     assert all(outcome for _s, outcome, _c in await hosting.clean_ups(hosting.owner))
 
 
