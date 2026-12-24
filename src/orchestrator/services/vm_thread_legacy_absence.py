@@ -69,6 +69,7 @@ from shared.pinned_vm_creation_retirement import (
     RESERVATION_ABANDONED,
     UNFINISHED_CREATION,
     failed_vm_generation,
+    is_durable_creation,
     legacy_failed_vm_generation,
 )
 from shared.vm_lifecycle_auth import MAX_FUTURE_SKEW_SECONDS, MAX_MESSAGE_AGE_SECONDS
@@ -232,12 +233,7 @@ async def never_asked_for(db: Any, job_id: str, vm: Mapping[str, Any]) -> str | 
     receipt that nothing of it runs. Older versions left such a record
     ``deleted``, as it was for the VM before. That one has its receipt.
     """
-    if (
-        vm.get("status") not in (None, "deleted")
-        # A durable creation has records of its own.
-        or vm.get("creation_preflight") is not None
-        or vm.get("creation_request") is not None
-    ):
+    if vm.get("status") not in (None, "deleted") or is_durable_creation(vm):
         return None
     generation = failed_vm_generation({**vm, "status": "failed"})
     if generation is not None and vm.get("status") == "deleted":
