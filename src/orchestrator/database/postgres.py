@@ -178,6 +178,7 @@ from shared.db_url import build_postgres_url, postgres_database_name
 from shared.job_freeze_types import AUTO_REDISPATCH_FREEZE_TYPES
 from shared.job_steering import context_delivery_key, queued_reply_key
 from shared.pinned_session_identity import PinnedJobRecipient, PinnedSessionBinding
+from shared.pinned_vm_creation_retirement import ONLY_WANTED_VM_SQL
 from shared.pinned_workspace_evidence import (
     canonical_virtual_binding,
     has_pinned_physical_workspace_evidence,
@@ -555,6 +556,14 @@ _VM_DELETE_COUNTS_REMOVED_NODE_SQL = (
     "(COALESCE(context #> '{vm,stop_without_guest}', "
     "context #> '{last_vm,stop_without_guest}', '{}'::jsonb) "
     "?& ARRAY['deleted_by_person', 'removed_at'])"
+)
+
+# A Resume puts the record of a VM aside. One that only says that a VM is to be made
+# stays: the next pass of the dispatcher makes it, with what the upgrade wrote there,
+# and PostgreSQL would refuse to drop it. For a CASE whose ``$2`` is the key.
+_KEEPS_A_WANTED_VM_SQL = (
+    f"WHEN $2::text='vm' AND {ONLY_WANTED_VM_SQL} "
+    "THEN jsonb_set(context,'{vm,status}','null'::jsonb)"
 )
 
 #: The clean-ups of a Job's VM or disk that its Resume waits for.
@@ -15412,6 +15421,7 @@ class PostgresDB:
             "SET context = CASE "
             "        WHEN $2::text='workspace_container' AND (context->'workspace_container' ? 'recovery_cleanup' "
             f"            OR {container_retained_projection_sql('context')}) THEN context "
+            f"        {_KEEPS_A_WANTED_VM_SQL} "
             "        WHEN COALESCE(context, '{}'::jsonb) ? $2::text "
             "        THEN (COALESCE(context, '{}'::jsonb) - $2::text) "
             "             || jsonb_build_object('last_' || $2::text, context -> $2::text) "
@@ -40657,6 +40667,7 @@ class PostgresDB:
                                 WHEN $2::text='workspace_container' AND ($4::boolean
                                     OR context->'workspace_container' ? 'recovery_cleanup'
                                     OR {container_retained_projection_sql("context")}) THEN context
+                                {_KEEPS_A_WANTED_VM_SQL}
                                 WHEN COALESCE(context, '{{}}'::jsonb) ? $2::text
                                 THEN (COALESCE(context, '{{}}'::jsonb) - $2::text)
                                      || jsonb_build_object(
@@ -40917,6 +40928,7 @@ class PostgresDB:
                         SET context = CASE
                                 WHEN $2::text='workspace_container' AND (context->'workspace_container' ? 'recovery_cleanup'
                                     OR {container_retained_projection_sql("context")}) THEN context
+                            {_KEEPS_A_WANTED_VM_SQL}
                             WHEN COALESCE(context, '{{}}'::jsonb) ? $2::text
                             THEN (COALESCE(context, '{{}}'::jsonb) - $2::text)
                                  || jsonb_build_object(

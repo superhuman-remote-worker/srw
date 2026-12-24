@@ -84,7 +84,10 @@ from orchestrator.services.vm_workspace_recovery_store import (
     completed_cleanup_outcome,
     lifecycle_vm_cleanup_identity,
 )
-from shared.pinned_vm_creation_retirement import failed_vm_generation
+from shared.pinned_vm_creation_retirement import (
+    failed_vm_generation,
+    vm_was_only_wanted,
+)
 from shared.vm_resource_admission import ResourceAdmissionError
 from shared.workspace_contract import WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY
 
@@ -2401,6 +2404,7 @@ class VMInstanceManager:
         if (
             vm_ctx.get("status") in _TORN_DOWN_VM_STATUSES | _PARKED_VM_STATUSES
             or failed_vm_generation(vm_ctx) is not None
+            or vm_was_only_wanted(vm_ctx)
         ):
             return None
         # Identity: prefer a backend-native id when present, otherwise

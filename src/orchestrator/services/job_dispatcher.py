@@ -1022,9 +1022,12 @@ async def _preflight_job(
                 provision_attempts,
                 max_provision_attempts,
             )
+            # The end of a VM that is gone is proven. PostgreSQL lets no other
+            # status follow, and the next VM starts from this one.
+            parked = {} if vm_ctx.get("status") == "deleted" else {"status": "failed"}
             await dependencies.store.merge_vm_context(
                 job_id,
-                {"status": "failed", "error": park_error},
+                {**parked, "error": park_error},
             )
             await dependencies.fail_vm_parked_job(job_id, park_error)
             return None

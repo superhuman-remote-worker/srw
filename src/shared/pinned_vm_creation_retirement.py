@@ -81,6 +81,13 @@ _LEGACY_FAILED_VM_AUTHORITY_FIELDS = (
     "_canvas_workspace_generation",
 )
 
+#: Without any of these a record names neither a VM nor a creation.
+VM_AUTHORITY_FIELDS = (
+    "provision_generation",
+    "vm_name",
+    *_LEGACY_FAILED_VM_AUTHORITY_FIELDS,
+)
+
 #: A creation that nobody finished, if its record names no VM. Without a status
 #: it was begun; ``provisioning`` is written just before the request is sent, and
 #: ``ssh_unreachable`` when the controller then knows no VM. All three also stand
@@ -121,6 +128,29 @@ def failed_vm_generation(vm) -> str | None:
     except (TypeError, ValueError):
         return None
     return canonical if canonical == generation else None
+
+
+def vm_was_only_wanted(vm) -> bool:
+    """Whether this record says that a VM is to be made, and none was ever begun.
+
+    So it is after an upgrade from a container, until the dispatcher asks for the
+    VM; ``failed`` when it gave up before that. There is nothing to stop, and
+    PostgreSQL never lets such a record go. ``ONLY_WANTED_VM_SQL`` is the same.
+    """
+    return (
+        isinstance(vm, Mapping)
+        and vm.get("requested") is True
+        and vm.get("status") in (None, "failed")
+        and not any(key in vm for key in VM_AUTHORITY_FIELDS)
+    )
+
+
+#: ``vm_was_only_wanted`` for the ``context`` of a Job.
+ONLY_WANTED_VM_SQL = (
+    "(context #> '{vm,requested}'='true'::jsonb "
+    "AND COALESCE(context #>> '{vm,status}','failed')='failed' "
+    f"AND NOT context->'vm' ?| ARRAY[{','.join(map(repr, VM_AUTHORITY_FIELDS))}])"
+)
 
 
 def legacy_failed_vm_generation(vm) -> str | None:

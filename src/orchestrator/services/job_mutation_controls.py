@@ -21,6 +21,7 @@ from fastapi import HTTPException
 from typing_extensions import NotRequired, TypedDict
 
 from shared.operator_pause_hold import operator_pause_hold_present
+from shared.pinned_vm_creation_retirement import vm_was_only_wanted
 from orchestrator.database.postgres import (
     JobCheckpointPruneNotReady,
     JobVMAuditNotReady,
@@ -474,6 +475,13 @@ class JobControlOperations:
                         # Checkpoint pruning precedes workspace retirement.
                         await d.store.delete_checkpoint_thread(job_id)
                 await d.archive_and_cleanup_workspace(job_id)
+                if marker is not None and vm_was_only_wanted(fresh_context.get("vm")):
+                    # No clean-up of a VM will ever finish it: there was none.
+                    return int(
+                        await d.store.delete_job_context_keys(
+                            job_id, ["_job_terminal_vm_cleanup"]
+                        )
+                    )
                 if (
                     marker is not None
                     and not await d.store.complete_terminal_vm_cleanup_marker(
