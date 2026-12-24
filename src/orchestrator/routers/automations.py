@@ -69,6 +69,7 @@ from orchestrator.services.live.saved_voice import (
     VOICE,
     VOICE_PROMPT,
     checked_live_shape,
+    live_jobs_project,
     refuse_voice_outside_live,
 )
 from orchestrator.services.live.start import (
@@ -431,15 +432,6 @@ def _live_taken(holder: dict[str, Any]) -> HTTPException:
     )
 
 
-def _live_jobs_project(
-    owner: dict[str, Any] | None, project_id: str | None
-) -> str | None:
-    """The project a live automation's jobs run in: its own, else its owner's
-    default one, where admission puts a job request that names none."""
-    project = project_id or (owner or {}).get("default_project_id")
-    return str(project) if project else None
-
-
 async def _require_available_line(
     db: Any, connector_id: str, *, owner: dict[str, Any] | None, project_id: str | None
 ) -> None:
@@ -503,7 +495,7 @@ async def _require_stored_line(db: Any, row: dict[str, Any]) -> None:
         db,
         str(row.get("trigger_connector_id") or ""),
         owner=owner,
-        project_id=_live_jobs_project(owner, project_id),
+        project_id=live_jobs_project(owner, project_id),
     )
 
 
@@ -539,7 +531,7 @@ async def _live_trigger_connector(
         connectors={primary_connector: connectors[primary_connector]}
     )
     owner = await db.get_user(owner_id)
-    project_id = _live_jobs_project(owner, project_id)
+    project_id = live_jobs_project(owner, project_id)
     ids = await resolve_execution_connectors(
         db, selection, owner_id=owner_id, project_id=project_id
     )
@@ -701,7 +693,7 @@ async def create_automation(
             dependencies.store,
             shape,
             owner_id=str(caller["id"]),
-            project_id=_live_jobs_project(
+            project_id=live_jobs_project(
                 await dependencies.store.get_user(str(caller["id"])), body.project_id
             ),
             connector_id=trigger_connector_id,
@@ -994,7 +986,7 @@ async def update_automation(
                 dependencies.store,
                 fields.get("job_shape", current_shape),
                 owner_id=str(row["owner_id"]),
-                project_id=_live_jobs_project(
+                project_id=live_jobs_project(
                     await dependencies.store.get_user(str(row["owner_id"])), project_id
                 ),
                 connector_id=trigger_connector_id,

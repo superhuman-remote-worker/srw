@@ -88,6 +88,9 @@ class LiveAdmissionDependencies:
     #: What the page that starts the talk tells the voice; browser_live_talk.md
     #: §4.1. Empty for every other way in.
     briefing: str = ""
+    #: A page waits for the answer of a live automation's start: a broken voice
+    #: is refused, where a phone that rings gets a failed job.
+    attended: bool = False
 
 
 @dataclass
@@ -107,7 +110,11 @@ class LiveAdmission:
     voice_prompt: str = ""
     #: The user's model grants (``None``: an admin), for a voice's model.
     grants: Mapping[str, Any] | None = None
-    #: A live automation fired: a broken voice fails the job, it is not refused.
+    #: A live automation fired. Texts that do not fit were refused when it was
+    #: saved; what a later edit or a page's briefing pushes out is cut and noted.
+    fired: bool = False
+    #: It fired with nobody there to read a refusal: a broken voice fails the
+    #: job instead.
     unattended: bool = False
     #: Why no talk can be held: the job is made and marked as failed.
     failure: str | None = None
@@ -158,7 +165,7 @@ class LiveAdmission:
                     grants=self.grants,
                     briefing=self.briefing,
                 )
-            if self.voice.cut and self.job_inputs and not self.unattended:
+            if self.voice.cut and self.job_inputs and not self.fired:
                 raise VoiceRefused(too_long(self.voice))
         except LiveVoiceError as exc:
             raise HTTPException(422, str(exc)) from None
@@ -365,6 +372,8 @@ async def prepare_live_session(
     if named is None:
         return None
     alias, provider_session_id = named
+    # A reserved key only the server writes: a live automation fired.
+    fired = bool((command.context or {}).get("automation_id"))
     from orchestrator.schemas.execution_selection import ExecutionSelection
 
     one = ExecutionSelection(connectors={alias: command.execution.connectors[alias]})
@@ -387,8 +396,8 @@ async def prepare_live_session(
         briefing=dependencies.briefing,
         voice=command.voice,
         voice_prompt=command.voice_prompt or "",
-        # A reserved key only the server writes: a live automation fired.
-        unattended=bool((command.context or {}).get("automation_id")),
+        fired=fired,
+        unattended=fired and not dependencies.attended,
     )
 
 
@@ -404,6 +413,7 @@ async def admit_session(
     briefing: str = "",
     voice: Any = None,
     voice_prompt: str = "",
+    fired: bool = False,
     unattended: bool = False,
 ) -> LiveAdmission:
     """The session of a live job on one of its connectors, for a REST job and
@@ -492,6 +502,7 @@ async def admit_session(
         named=named,
         voice_prompt=voice_prompt.strip(),
         grants=grants,
+        fired=fired,
         unattended=unattended,
         failure=failure,
     )

@@ -18,13 +18,16 @@ import pytest
 import pytest_asyncio
 
 from orchestrator.application import catalogue as catalogue_composition
+from orchestrator.application import live as live_composition
 from orchestrator.application.sessions import (
     thread_datasource_authorization_dependencies,
 )
-from orchestrator.services.live import pods
+from orchestrator.services.live import pods, start
+from orchestrator.services.live.inbound import start_inbound
 from orchestrator.services.live.instructions import (
     GPT_LIVE_RULES,
     LIVE_VOICE_RULES,
+    MAX_BRIEFING_CHARS,
     MAX_INSTRUCTION_CHARS,
 )
 from orchestrator.services.live.pods import LivePodClient
@@ -36,6 +39,7 @@ from orchestrator.services.manifest_execution_snapshot import (
 from orchestrator.services.thread_datasource_authorization import (
     authorize_thread_datasource_selection,
 )
+from shared.runtime.live.webhook import IncomingCall
 from tests.test_live_start_postgres import (  # noqa: F401 (fixtures)
     KEY,
     VOICE,
@@ -177,6 +181,7 @@ async def room(desk, monkeypatch):  # noqa: F811
                 "project_id": desk.project,
                 "trigger_type": "live",
                 "expert": shape.pop("expert", "receptionist"),
+                "expert_id": shape.pop("expert_id", None),
                 "prompt": "Answer at the desk",
                 "primary_connector": "line",
                 "job_shape": {
@@ -188,9 +193,26 @@ async def room(desk, monkeypatch):  # noqa: F811
             headers=owner,
         )
 
+    async def ring(automation: dict) -> None:
+        """The phone rings on the automation's line, as its webhook says."""
+        inbound = live_composition.live_inbound_dependencies(desk.app.state.resources)
+        connector = str(automation["trigger_connector_id"])
+        session = await inbound.sessions.insert_incoming(
+            connector,
+            IncomingCall(
+                webhook_id=f"wh_{uuid4().hex}",
+                event_id=None,
+                event_type="live.session.incoming",
+                session_id=f"rtc_{uuid4().hex}",
+                sip_headers=(),
+            ),
+        )
+        await start_inbound(session, await desk.db.get_datasource(connector), inbound)
+
     return SimpleNamespace(
         desk=desk,
         db=desk.db,
+        ring=ring,
         owner=owner,
         stored=stored,
         rename=rename,
@@ -441,12 +463,12 @@ class TestTheVoiceOfAnAutomation:
 
     @pytest.mark.asyncio
     async def test_a_voice_that_broke_later_leaves_a_failed_job(self, room):
+        """The phone rings and nobody is there to read a refusal."""
         row = await room.stored(_voice())
         made = (await room.automation(voice=str(row["id"]))).json()
         await _catalog(room.desk, SECOND, enabled=False)
         handoffs = len(room.desk.pod.handoffs)
-        response = await room.desk.start(made["id"])
-        assert response.status_code == 502, response.text
+        await room.ring(made)
         automation = await room.db.get_automation(made["id"])
         job = await room.db.get_job(str(automation["last_job_id"]))
         assert job["status"] == "failed"
@@ -508,13 +530,115 @@ class TestTheVoiceOfAnAutomation:
         # How the voice speaks and SRW's rules are never what is cut.
         assert CALM in text and LIVE_VOICE_RULES in text
         assert len(text) <= MAX_INSTRUCTION_CHARS
-        context = (await room.db.get_job(started.json()["job_id"]))["context"]
-        context = json.loads(context) if isinstance(context, str) else context
-        [note] = context["live_session"]["notes"]
+        [note] = await _notes(room, started)
         assert "left out" in note
 
 
-def _receptionist_like(facts: str) -> dict:
+async def _notes(room, started: httpx.Response) -> list[str]:
+    context = (await room.db.get_job(started.json()["job_id"]))["context"]
+    context = json.loads(context) if isinstance(context, str) else context
+    return context["live_session"].get("notes") or []
+
+
+class TestAPageStartsATalk:
+    """``POST /api/automations/{id}/live-sessions`` with a job's own voice."""
+
+    async def _refused(self, room, automation: dict) -> str:
+        """Why the page got no talk; nothing was made and no place was asked for."""
+        before = vars(await room.desk.made())
+        refused = await room.desk.start(automation["id"])
+        assert refused.status_code == 409, refused.text
+        assert refused.json()["detail"]["code"] == "voice_refused"
+        assert vars(await room.desk.made()) == before
+        assert room.desk.gateway.creates == [] and room.desk.pod.rejects == []
+        return refused.json()["detail"]["message"]
+
+    @pytest.mark.asyncio
+    async def test_the_place_is_taken_at_the_jobs_voice(self, room):
+        """The line's own voice is in use and the job's is free, and the other
+        way round."""
+        own = (await room.automation(voice=_inline(_voice()))).json()
+        plain = (await room.automation()).json()
+        room.desk.gateway.full = {VOICE}
+        started = await room.desk.start(own["id"])
+        assert started.status_code == 201, started.text
+        [create] = room.desk.gateway.creates
+        assert create["model"] == room.desk.pod.handoffs[-1]["model"] == SECOND
+        busy = await room.desk.start(plain["id"])
+        assert busy.json()["detail"]["code"] == "busy"
+
+        room.desk.gateway.full = {SECOND}
+        busy = await room.desk.start(own["id"])
+        assert (busy.status_code, busy.json()["detail"]["code"]) == (409, "busy")
+        assert (await room.desk.start(plain["id"])).status_code == 201
+
+    @pytest.mark.asyncio
+    async def test_a_voice_that_cannot_run_is_refused_before_a_job(self, room):
+        row = await room.stored(_voice())
+        named = (await room.automation(voice=str(row["id"]))).json()
+        clerk = await room.stored(
+            {"phases": True, **_receptionist_like("Pool: 9", engine={"model": SECOND})}
+        )
+        experts = await room.automation(
+            expert="worker_base", expert_id=str(clerk["id"])
+        )
+        assert experts.status_code == 201, experts.text
+        await _catalog(room.desk, SECOND, enabled=False)
+        for automation, name in (
+            (named, row["name"]),
+            (experts.json(), "The voice of this job's expert"),
+        ):
+            message = await self._refused(room, automation)
+            assert name in message and f"{SECOND!r} is switched off" in message
+
+        await _catalog(room.desk, SECOND)
+        await room.db.execute(
+            "UPDATE experts SET owner_id = $1 WHERE id = $2",
+            UUID(await room.desk.person()),
+            row["id"],
+        )
+        assert MISSING in await self._refused(room, named)
+
+    @pytest.mark.asyncio
+    async def test_one_that_breaks_while_the_talk_starts_leaves_no_job_either(
+        self, room, monkeypatch
+    ):
+        """The job's admission asks again, and knows that a page waits."""
+        named = (await room.automation(voice=_inline(_voice()))).json()
+        monkeypatch.setattr(start, "voice_of", AsyncMock(return_value=None))
+        await _catalog(room.desk, SECOND, enabled=False)
+        refused = await room.desk.start(named["id"])
+        assert refused.status_code == 422, refused.text
+        assert "is switched off" in refused.text
+        assert (await room.desk.made()).jobs == 0
+        assert len(room.desk.pod.rejects) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_briefing_takes_its_room_from_the_facts(self, room):
+        """Texts that fitted when the automation was saved never refuse a talk
+        for what the page adds; the order of the parts stays."""
+        long = _receptionist_like("F" * 44_000)
+        row = await room.stored({"phases": True, **long})
+        made = await room.automation(
+            expert="worker_base", expert_id=str(row["id"]), voice=_inline(_voice())
+        )
+        assert made.status_code == 201, made.text
+        briefing = f"{KNOWS}\n" + "b" * (MAX_BRIEFING_CHARS - len(KNOWS) - 1)
+        started = await room.desk.start(made.json()["id"], briefing=briefing)
+        assert started.status_code == 201, started.text
+        text = room.desk.pod.handoffs[-1]["accept"]["instructions"]
+        places = [
+            text.index(part)
+            for part in ("## Facts", CALM, LIVE_VOICE_RULES, KNOWS, "## Date and time")
+        ]
+        assert places == sorted(places)
+        assert "b" * (MAX_BRIEFING_CHARS - len(KNOWS) - 1) in text
+        assert len(text) <= MAX_INSTRUCTION_CHARS
+        [note] = await _notes(room, started)
+        assert "left out" in note
+
+
+def _receptionist_like(facts: str, **live) -> dict:
     return {
         "delegation": {"enabled": True},
         "tools": {"delegation": ["delegate_agent"]},
@@ -522,7 +646,12 @@ def _receptionist_like(facts: str) -> dict:
             "roster": {
                 "voice": {
                     "driver": "live",
-                    "live": {"persona": "Desk.", "facts": facts, "greeting": "Hello."},
+                    "live": {
+                        "persona": "Desk.",
+                        "facts": facts,
+                        "greeting": "Hello.",
+                        **live,
+                    },
                 }
             }
         },

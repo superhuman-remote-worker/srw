@@ -1,10 +1,12 @@
-"""The check of a live automation's voice when the automation is saved.
+"""The voice a live automation's jobs speak with, before there is a job.
 
-It renders the job the automation would start, as its owner, and asks the same
-functions the start asks (``admission.usable_voice``, ``settle_voice``): a voice
-that is gone, off, restricted or made for another kind of line is refused by its
-name, and so are texts that cannot fit together. A voice that breaks later fails
-the job of that talk instead.
+:func:`automation_voice` renders the job the automation would start, as its
+owner, and asks the same functions the start asks (``admission.usable_voice``,
+``settle_voice``): a voice that is gone, off, restricted or made for another kind
+of line is refused by its name. It is asked when the automation is saved, which
+also refuses texts that cannot fit together (:func:`checked_live_shape`), and
+when a page starts a talk (``start.py``). A voice that breaks before a phone
+rings fails the job of that call instead.
 
 Design: knowledge-base/knowledge/features/browser_live_talk.md §4.11 step 2.
 """
@@ -30,8 +32,8 @@ from orchestrator.services.live.admission import (
     too_long,
     usable_voice,
 )
-from orchestrator.services.live.instructions import LiveVoiceError
-from orchestrator.services.live.voices import VoiceRefused
+from orchestrator.services.live.instructions import LiveVoice, LiveVoiceError
+from orchestrator.services.live.voices import NamedVoice, VoiceRefused
 from shared.job_phases import PHASES_KEY
 
 #: The keys of ``job_shape`` a live automation's voice stands in.
@@ -50,6 +52,118 @@ def refuse_voice_outside_live(shape: Mapping[str, Any]) -> None:
             )
 
 
+def live_jobs_project(owner: Mapping[str, Any] | None, project_id: Any) -> str | None:
+    """The project a live automation's jobs run in: its own, else its owner's
+    default one, where admission puts a job request that names none."""
+    project = project_id or (owner or {}).get("default_project_id")
+    return str(project) if project else None
+
+
+async def automation_voice(
+    db: Any,
+    shape: Mapping[str, Any],
+    *,
+    owner_id: str,
+    project_id: str | None,
+    connector: Mapping[str, Any],
+    expert: str,
+    expert_id: str | None,
+    config_override: Mapping[str, Any] | None,
+) -> tuple[LiveVoice | None, NamedVoice | None]:
+    """``(the voice its job would speak with, the voice it names)``.
+    :class:`VoiceRefused` for a voice that cannot speak. An automation that names
+    no voice is refused only for its expert's own one: whatever else its job
+    would be refused for is the job's admission to say, and the first is
+    ``None``."""
+    from orchestrator.services.manifest_execution_snapshot import (
+        prepare_srw_snapshot,
+        srw_snapshot_config,
+    )
+    from orchestrator.services.model_grants import resolve_model_grants
+
+    line_model = line_model_of(connector)
+    project_ids = [project_id] if project_id else []
+    grants = await resolve_model_grants(db, user_id=owner_id, project_ids=project_ids)
+    inputs: dict[str, Any] = {}
+    named = None
+    if shape.get(VOICE) is not None:
+        named = await usable_voice(
+            db,
+            shape[VOICE],
+            user_id=owner_id,
+            project_id=project_id,
+            line_model=line_model,
+            grants=grants,
+        )
+        inputs[VOICE] = named
+    if shape.get(VOICE_PROMPT):
+        inputs[VOICE_PROMPT] = shape[VOICE_PROMPT]
+    try:
+        selection = await _job_configuration(
+            db,
+            owner_id=owner_id,
+            project_id=project_id,
+            expert=expert,
+            expert_id=expert_id,
+            config_override=config_override,
+        )
+        snapshot = await prepare_srw_snapshot(
+            db,
+            work_kind="Job",
+            work_id=str(uuid4()),
+            owner_id=owner_id,
+            project_ids=project_ids,
+            description="",
+            datasource_ids=[],
+            policy_revisions={},
+            **selection,
+            **inputs,
+        )
+        blob, _policy = srw_snapshot_config({"harness_adapter": "srw/v1", **snapshot})
+        voice = await settle_voice(
+            db,
+            blob["agent"],
+            named=named,
+            line_model=line_model,
+            line_voice=await line_default_voice(db, connector),
+            grants=grants,
+        )
+    except LiveVoiceError as exc:
+        if not inputs:
+            return None, None
+        raise VoiceRefused(str(exc)) from None
+    except (HTTPException, ExpertSelectionError, DefaultExpertUnavailable) as exc:
+        if not inputs:
+            return None, None
+        if isinstance(exc, HTTPException):
+            raise
+        raise HTTPException(422, str(exc)) from None
+    return voice, named
+
+
+async def voice_of(
+    db: Any, automation: Mapping[str, Any], connector: Mapping[str, Any]
+) -> LiveVoice | None:
+    """The voice a talk on this stored automation speaks with, as
+    :func:`automation_voice` says it."""
+    owner_id = str(automation["owner_id"])
+    voice, _named = await automation_voice(
+        db,
+        automation.get("job_shape") or {},
+        owner_id=owner_id,
+        project_id=live_jobs_project(
+            await db.get_user(owner_id), automation.get("project_id")
+        ),
+        connector=connector,
+        expert=str(automation.get("expert") or "worker_base"),
+        expert_id=(
+            str(automation["expert_id"]) if automation.get("expert_id") else None
+        ),
+        config_override=automation.get("config_override"),
+    )
+    return voice
+
+
 async def checked_live_shape(
     db: Any,
     shape: Mapping[str, Any],
@@ -62,84 +176,25 @@ async def checked_live_shape(
     config_override: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
     """The ``job_shape`` to store: a stored voice by its id, which a rename does
-    not break. 422 names what cannot run. An automation that names no voice is
-    refused only for its expert's own one; whatever else its job would be
-    refused for stays the start's to say, as before."""
-    from orchestrator.services.manifest_execution_snapshot import (
-        prepare_srw_snapshot,
-        srw_snapshot_config,
-    )
-    from orchestrator.services.model_grants import resolve_model_grants
-
-    connector = await db.get_datasource(connector_id) or {}
-    line_model = line_model_of(connector)
-    project_ids = [project_id] if project_id else []
-    grants = await resolve_model_grants(db, user_id=owner_id, project_ids=project_ids)
-    checked, inputs, named = dict(shape), {}, None
+    not break. 422 names what cannot run."""
+    checked = dict(shape)
     try:
-        if shape.get(VOICE) is not None:
-            named = await usable_voice(
-                db,
-                shape[VOICE],
-                user_id=owner_id,
-                project_id=project_id,
-                line_model=line_model,
-                grants=grants,
-            )
-            inputs[VOICE] = named
-            checked[VOICE] = named.expert_id or shape[VOICE]
-        if shape.get(VOICE_PROMPT):
-            inputs[VOICE_PROMPT] = shape[VOICE_PROMPT]
-        try:
-            selection = await _job_configuration(
-                db,
-                owner_id=owner_id,
-                project_id=project_id,
-                expert=expert,
-                expert_id=expert_id,
-                config_override=config_override,
-            )
-            snapshot = await prepare_srw_snapshot(
-                db,
-                work_kind="Job",
-                work_id=str(uuid4()),
-                owner_id=owner_id,
-                project_ids=project_ids,
-                description="",
-                datasource_ids=[],
-                policy_revisions={},
-                **selection,
-                **inputs,
-            )
-            blob, _policy = srw_snapshot_config(
-                {"harness_adapter": "srw/v1", **snapshot}
-            )
-            voice = await settle_voice(
-                db,
-                blob["agent"],
-                named=named,
-                line_model=line_model,
-                line_voice=await line_default_voice(db, connector),
-                grants=grants,
-            )
-        except LiveVoiceError as exc:
-            if not inputs:
-                return checked
-            raise VoiceRefused(str(exc)) from None
-        except (
-            HTTPException,
-            ExpertSelectionError,
-            DefaultExpertUnavailable,
-        ) as exc:
-            if not inputs:
-                return checked
-            if isinstance(exc, HTTPException):
-                raise
-            raise HTTPException(422, str(exc)) from None
-        if voice.cut and inputs:
+        voice, named = await automation_voice(
+            db,
+            shape,
+            owner_id=owner_id,
+            project_id=project_id,
+            connector=await db.get_datasource(connector_id) or {},
+            expert=expert,
+            expert_id=expert_id,
+            config_override=config_override,
+        )
+        if voice is not None and voice.cut and (named or shape.get(VOICE_PROMPT)):
             raise VoiceRefused(too_long(voice))
     except VoiceRefused as exc:
         raise HTTPException(422, str(exc)) from None
+    if named is not None:
+        checked[VOICE] = named.expert_id or shape[VOICE]
     return checked
 
 
@@ -188,4 +243,12 @@ def _object(value: Any) -> dict[str, Any]:
     return dict(value) if isinstance(value, Mapping) else {}
 
 
-__all__ = ["VOICE", "VOICE_PROMPT", "checked_live_shape", "refuse_voice_outside_live"]
+__all__ = [
+    "VOICE",
+    "VOICE_PROMPT",
+    "automation_voice",
+    "checked_live_shape",
+    "live_jobs_project",
+    "refuse_voice_outside_live",
+    "voice_of",
+]
