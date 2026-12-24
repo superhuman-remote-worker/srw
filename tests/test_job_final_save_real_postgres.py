@@ -2775,6 +2775,22 @@ async def test_the_orphan_sweep_notes_a_volume_nobody_knows_about(
         assert "pvc" in w.cluster.resources
 
 
+@pytest.mark.asyncio
+async def test_without_a_store_a_left_volume_is_not_looked_at(db, monkeypatch):
+    """The sweep finds it every minute, and there may be hundreds."""
+    w = await ended_asleep(db, monkeypatch)
+    await job_final_save.drop_final_save(db, job_id=str(w.job_id))
+    w.snapshots.is_available, w.snapshots.needs_reprobe = False, False
+    looked = AsyncMock(return_value=True)
+    monkeypatch.setattr(w.provisioner, "_claim_is_foreign", looked)
+
+    assert not await w.provisioner.note_unsaved_job_volume(
+        w.owner, w.cluster.resources["pvc"]
+    )
+
+    looked.assert_not_awaited()
+
+
 async def ends_once_more(db, w, monkeypatch, tmp_path, files):
     """The Job is resumed, gets a new and empty home, and is cancelled."""
     await runs_on_a_new_pod(db, monkeypatch, tmp_path, w)

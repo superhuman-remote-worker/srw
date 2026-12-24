@@ -10431,6 +10431,7 @@ class ContainerProvisioner:
         if (
             owner.kind != "job"
             or self._db is None
+            or not store_is_configured(self._snapshot_service)
             or await self._claim_is_foreign(owner, claim)
         ):
             return False
