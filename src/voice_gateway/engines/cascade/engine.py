@@ -50,6 +50,15 @@ calls no tool (Gemma 4 sometimes reasons after an answer and stops there,
 says nothing either, the voice speaks the answer as it came. An answer to
 an earlier request while a later one is open may rightly be left unsaid for
 now, so it gets no such net.
+
+A stage that fails is heard (``_failed``; browser_live_talk.md §4.11). The
+caller of a turn without a reply gets one prepared sentence, words of the
+voice's own are said again, a note or an answer goes to the LLM again. The
+same stage failing twice in a row, or in a way no second try can help, ends
+the call: one prepared sentence if the voice can still speak, then
+``Session.fail``. The voice prepares both sentences once the greeting was
+played; when the voice is the broken part and they are missing, nothing is
+said. An empty transcription and an interruption are no failures.
 """
 
 from __future__ import annotations
@@ -76,7 +85,6 @@ from pipecat.frames.frames import (
     FunctionCallResultProperties,
     LLMMessagesAppendFrame,
     LLMRunFrame,
-    TTSSpeakFrame,
 )
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
@@ -87,6 +95,7 @@ from pipecat.processors.aggregators.llm_response_universal import (
     LLMUserAggregatorParams,
 )
 from pipecat.services.llm_service import FunctionCallParams
+from pipecat.turns.empty_user_turn import DEFAULT_EMPTY_USER_TURN_INTERRUPTED_PROMPT
 from pipecat.turns.user_stop import (
     SpeechTimeoutUserTurnStopStrategy,
     TurnAnalyzerUserTurnStopStrategy,
@@ -95,6 +104,11 @@ from pipecat.turns.user_turn_strategies import UserTurnStrategies
 from pipecat.workers.runner import WorkerRunner
 
 from voice_gateway.engines.cascade.clauses import sentences
+from voice_gateway.engines.cascade.failures import (
+    EMPTY,
+    SAME_HANDOVER,
+    StageFailure,
+)
 from voice_gateway.engines.cascade.prompt import (
     ADDITION_OPEN,
     COVERED,
@@ -108,7 +122,9 @@ from voice_gateway.engines.cascade.prompt import (
 from voice_gateway.engines.cascade.services import (
     SpeechTTS,
     TranscriptionSTT,
+    Utterance,
     VoiceLLM,
+    speak,
 )
 from voice_gateway.engines.cascade.settings import CascadeSettings
 from voice_gateway.engines.cascade.timings import Timings
@@ -122,6 +138,7 @@ from voice_gateway.engines.cascade.turns import (
     CallerTranscripts,
     CallVAD,
     HeardAssistant,
+    LostTurn,
     is_backchannel,
 )
 from voice_gateway.interfaces import SAMPLE_RATE
@@ -134,6 +151,15 @@ logger = logging.getLogger(__name__)
 SETTLE_SECS = 0.3
 #: How often the engine looks at the line.
 WATCH_SECS = 0.1
+#: Failures of one stage in a row that end the call.
+MAX_FAILURES = 2
+#: Handovers refused since the caller's last words after which the LLM is not
+#: asked again (a confused model called ``delegate`` 35 times in 0.3 s).
+MAX_REFUSED = 3
+#: The longest the call stays open to say that it ends.
+GOODBYE_SECS = 15.0
+#: How long the phrases wait for the LLM's prefix, which may never come.
+PREFIX_SECS = 10.0
 #: A holding sentence said this recently covers a new request too.
 HELD_RECENTLY_SECS = 10.0
 
@@ -212,7 +238,20 @@ class CascadeEngine:
         self._llm: VoiceLLM | None = None
         self._audioless = False
         self._stopped = False
-        self._prewarm: asyncio.Task | None = None
+        #: Failures in a row per stage, and the stage whose failure left the
+        #: caller without a reply and is not explained yet.
+        self._failures = {"stt": 0, "llm": 0, "tts": 0}
+        self._sorry: str | None = None
+        #: Handovers refused since the caller's last words.
+        self._refused = 0
+        #: Whether the LLM's request in flight replies to the caller.
+        self._for_caller = False
+        #: The call is ending because a stage failed; whether the voice can
+        #: no longer say so.
+        self._ending: asyncio.Task | None = None
+        self._voiceless = asyncio.Event()
+        self._lost_turn = LostTurn()
+        self._prewarm: list[asyncio.Task] = []
         self._tts: SpeechTTS | None = None
         #: Set once the voice first played audio (the greeting).
         self._greeted = asyncio.Event()
@@ -241,6 +280,8 @@ class CascadeEngine:
             if kind != "thinking":
                 self._say("assistant", content)
             return
+        if self._ending is not None:
+            return
         if kind == "commentary" and delegation_id in self._pending:
             await self._answered(delegation_id, content)
             return
@@ -252,9 +293,7 @@ class CascadeEngine:
                 return
             # One TTS request per sentence: a TTS that answers once a
             # request is synthesised starts with the first sentence.
-            await self._say_when_free(
-                [TTSSpeakFrame(sentence) for sentence in sentences(words)]
-            )
+            await self._say_when_free(speak(Utterance(sentences(words), again=True)))
             return
         message = {"role": "developer", "content": note(kind, content)}
         silent = kind == "thinking"
@@ -273,8 +312,11 @@ class CascadeEngine:
         self._stopped = True
         self._pending.clear()
         self._held.clear()
-        if self._prewarm is not None:
-            self._prewarm.cancel()
+        for task in self._prewarm:
+            task.cancel()
+        # ``Session.fail`` ends here too, from the task that ends the call.
+        if self._ending not in (None, asyncio.current_task()):
+            self._ending.cancel()
         if self._watch is not None:
             self._watch.cancel()
         if self._runner is not None:
@@ -324,7 +366,8 @@ class CascadeEngine:
                 self._watch = asyncio.create_task(self._watch_line())
                 if self.settings.llm.prewarm:
                     prefix = LLMContext(tools=self.context.tools)
-                    self._prewarm = asyncio.create_task(self._prewarm_all(prefix))
+                    self._prewarm.append(asyncio.create_task(self._llm.prewarm(prefix)))
+                self._prewarm.append(asyncio.create_task(self._prewarm_voice()))
 
             await self._runner.run()
         except asyncio.CancelledError:
@@ -363,6 +406,8 @@ class CascadeEngine:
             language=settings.language,
             http=self._http,
             timings=self.timings,
+            on_failure=self._failed,
+            on_answer=self._worked,
         )
         self.output = output = CallOutput(
             audio,
@@ -377,6 +422,8 @@ class CascadeEngine:
             language=settings.language,
             http=self._http,
             timings=self.timings,
+            on_failure=self._failed,
+            on_answer=self._worked,
         )
         caller = CallerTranscripts(
             barge_in=settings.barge_in,
@@ -395,10 +442,12 @@ class CascadeEngine:
                 user_turn_strategies=UserTurnStrategies(
                     start=[
                         BargeInStart(
-                            barge_in=settings.barge_in, voice_audible=output.audible
+                            barge_in=settings.barge_in,
+                            voice_audible=output.audible,
+                            closing=lambda: self._ending is not None,
                         )
                     ],
-                    stop=[stop],
+                    stop=[stop, self._lost_turn],
                 ),
             ),
             _realtime_service_mode=False,
@@ -428,6 +477,7 @@ class CascadeEngine:
             timings=self.timings,
             prepare=self._prepare,
             on_reply=self._replied,
+            on_failure=self._failed,
         )
         llm.register_function(
             DELEGATE_TOOL, self._delegate, cancel_on_interruption=False
@@ -436,17 +486,20 @@ class CascadeEngine:
             [CallInput(audio, params), stt, caller, user, llm, tts, output, assistant]
         )
 
-    async def _prewarm_all(self, prefix: LLMContext) -> None:
-        """The LLM's fixed prefix, then, once the greeting has been played
+    async def _prewarm_voice(self) -> None:
+        """After the LLM's fixed prefix, and once the greeting has been played
         (a TTS server with one slot would make it wait), the audio of the
-        filler and the holding phrases that are not cached yet."""
-        await self._llm.prewarm(prefix)
-        if self._tts is None:
-            return
-        phrases = [self.settings.filler] if self.settings.filler else []
-        holding = HOLDING_PHRASES.get(self.settings.language, ())
-        phrases += [p for p in holding if p not in phrases]
-        if not self._tts.uncached(phrases):
+        filler and the holding phrases that are not cached yet, and of the
+        two sentences for a stage that fails."""
+        phrases = []
+        if self._prewarm:
+            await asyncio.wait({self._prewarm[0]}, timeout=PREFIX_SECS)
+            phrases = [self.settings.filler] if self.settings.filler else []
+            holding = HOLDING_PHRASES.get(self.settings.language, ())
+            phrases += [p for p in holding if p not in phrases]
+        failed = sentences(self.settings.failed_turn)
+        failed += sentences(self.settings.failed_talk)
+        if self._tts.recall(failed) and not self._tts.uncached(phrases):
             return
         try:
             await asyncio.wait_for(self._greeted.wait(), timeout=5)
@@ -457,6 +510,7 @@ class CascadeEngine:
                 break
             await asyncio.sleep(0.1)
         await self._tts.prewarm(phrases)
+        await self._tts.prepare(failed)
 
     def _audio_out(self) -> None:
         self._greeted.set()
@@ -474,11 +528,19 @@ class CascadeEngine:
         except ProtocolError:
             # No caller words since the last delegation: the back office
             # already has this request.
+            self._refused += 1
+            again = self._refused < MAX_REFUSED
             await params.result_callback(
                 "Not handed over again: the back office already has this request "
-                "and its answer will follow."
+                "and its answer will follow.",
+                properties=None
+                if again
+                else FunctionCallResultProperties(run_llm=False),
             )
+            if not again:
+                await self._failed(StageFailure("llm", SAME_HANDOVER))
             return
+        self._worked("llm")
         self.timings.delegated()
         self._touch()
         pending = _Delegation(params.result_callback, params.tool_call_id)
@@ -492,9 +554,9 @@ class CascadeEngine:
         elif self.settings.filler and not heard:
             self._call_holds += 1
             pending.filler = self.settings.filler
-            await params.llm.push_frame(
-                TTSSpeakFrame(self.settings.filler, append_to_context=False)
-            )
+            filler = Utterance([self.settings.filler], spare=True)
+            for frame in speak(filler, append_to_context=False):
+                await params.llm.push_frame(frame)
         logger.info("call %s delegated", self._session.id)
 
     async def _answered(self, delegation_id: str, content: str) -> None:
@@ -538,8 +600,19 @@ class CascadeEngine:
                 pending.tool_call_id, pending.filler
             ):
                 pending.filler = None
+        if self._ending is not None:
+            return False
         messages = context.messages
         last = messages[-1] if messages else None
+        role = last.get("role") if isinstance(last, dict) else None
+        if self._sorry == "stt" and (
+            role == "user"
+            or (
+                role == "developer"
+                and last.get("content") == DEFAULT_EMPTY_USER_TURN_INTERRUPTED_PROMPT
+            )
+        ):
+            return False  # part of the turn is lost: the caller is asked again
         before = messages[-2] if len(messages) > 1 else None
         run = not (
             self._pending
@@ -552,14 +625,20 @@ class CascadeEngine:
         )
         if run:
             self._owed = False
+            self._for_caller = role == "user"
         return run
 
-    def _replied(self, spoke: bool, called: bool) -> None:
+    async def _replied(self, spoke: bool, called: bool) -> None:
         """An LLM request ran to its end: the net under an unsaid answer.
 
         Only a request sent after the answer counts (a reply already
         running when it came is about something else). The retry and the
         answer itself wait for the line like any speech of the voice's own."""
+        if self._llm.ran_out and self._for_caller:
+            await self._failed(StageFailure("llm", EMPTY))
+            return
+        if spoke or not called:  # a call counts once it was handed on
+            self._worked("llm")
         owed = self._answer_owed
         if owed is None or self._llm is None or self._llm.started <= self._owed_after:
             return
@@ -583,7 +662,7 @@ class CascadeEngine:
             "call %s: the reply to an answer said nothing twice; speaking it",
             self._session.id,
         )
-        self._held.append([TTSSpeakFrame(sentence) for sentence in sentences(owed)])
+        self._held.append(speak(Utterance(sentences(owed), again=True)))
 
     def _said_before_call(self, tool_call_id: str, text: str) -> bool:
         """Put ``text`` into the context in front of the tool call, as an
@@ -599,6 +678,80 @@ class CascadeEngine:
                 self.context.set_messages(messages)
                 return True
         return False
+
+    # -- a stage failed ----------------------------------------------------
+
+    async def _failed(
+        self, failure: StageFailure, utterance: Utterance | None = None
+    ) -> None:
+        """A stage failed. The only place that hears of it, and the only one
+        that decides what follows (``utterance``: what the TTS was saying)."""
+        if self._stopped:
+            return
+        stage = failure.stage
+        if self._ending is not None:
+            if stage == "tts":
+                self._voiceless.set()
+            return
+        logger.warning(
+            "call %s: %s%s",
+            self._session.id,
+            failure,
+            f" ({failure.cause})" if failure.cause else "",
+        )
+        # Until the caller was told, it is still the same failed turn (two
+        # stretches of one sentence that both could not be transcribed).
+        if self._sorry != stage:
+            self._failures[stage] += 1
+        if failure.permanent or self._failures[stage] >= MAX_FAILURES:
+            self._sorry = None
+            self._held.clear()
+            self._ending = asyncio.create_task(self._give_up(failure))
+            return
+        self._session.problem("stage_failed", str(failure))
+        if stage == "stt":
+            self._sorry = stage
+            await self._lost_turn.end()
+        elif failure.kind == SAME_HANDOVER:
+            # With a request open the caller waits for its answer.
+            self._sorry = None if self._pending else stage
+        elif stage == "llm" and not self._for_caller:
+            self._owed = True  # a note or an answer: the LLM is asked again
+        elif utterance is not None and utterance.again:
+            unsaid = Utterance(utterance.sentences[utterance.said :], again=True)
+            self._held.appendleft(speak(unsaid))
+        elif utterance is None or not utterance.spare:
+            self._sorry = stage
+
+    def _worked(self, stage: str) -> None:
+        """A stage gave a good answer."""
+        self._failures[stage] = 0
+        # What was not transcribed stays lost until the caller speaks again.
+        if self._sorry == stage != "stt":
+            self._sorry = None
+
+    def _can_say(self, words: list[str], failed: str) -> bool:
+        return bool(words) and (failed != "tts" or self._tts.has(words))
+
+    async def _give_up(self, failure: StageFailure) -> None:
+        """End the call: say so if the voice still can, then close. A task of
+        its own, because closing waits for the pipeline to stop."""
+        words = sentences(self.settings.failed_talk)
+        if self._can_say(words, failure.stage):
+            self._last_said = None
+            for frame in speak(Utterance(words, spare=True)):
+                await self._queue(frame)
+            try:
+                async with asyncio.timeout(GOODBYE_SECS):
+                    while not self._voiceless.is_set() and (
+                        self._last_said is None
+                        or self._last_said[1] != words[-1]
+                        or self.output.speaking()
+                    ):
+                        await asyncio.sleep(0.05)
+            except TimeoutError:
+                pass
+        await self._session.fail(str(failure))
 
     # -- the line ----------------------------------------------------------
 
@@ -651,8 +804,14 @@ class CascadeEngine:
             )
 
     async def _look_at_the_line(self) -> None:
-        if not self._line_free():
+        if self._ending is not None or not self._line_free():
             return
+        if self._sorry is not None:
+            stage, self._sorry = self._sorry, None
+            words = sentences(self.settings.failed_turn)
+            if self._can_say(words, stage):
+                await self._release(speak(Utterance(words, spare=True)))
+                return
         if self._held:
             await self._release(self._held.popleft())
             return
@@ -675,10 +834,10 @@ class CascadeEngine:
             if phrase:
                 self._call_holds += 1
                 await self._release(
-                    [
-                        TTSSpeakFrame(sentence, append_to_context=False)
-                        for sentence in sentences(phrase)
-                    ]
+                    speak(
+                        Utterance(sentences(phrase), spare=True),
+                        append_to_context=False,
+                    )
                 )
 
     def _hold_phrase(self) -> str | None:
@@ -717,6 +876,10 @@ class CascadeEngine:
     def _say(self, speaker: str, text: str) -> None:
         if speaker == "assistant":
             self._last_said = (time.monotonic(), text)
+        else:
+            self._refused = 0
+            if self._sorry == "stt":
+                self._sorry = None
         try:
             self._session.transcript(speaker, text)
         except ProtocolError:

@@ -71,8 +71,22 @@ HOLD_LONGER = {
     "de": "Es dauert leider etwas länger, bitte bleiben Sie dran.",
     "en": "This is taking a little longer, please stay on the line.",
 }
+#: Said when a stage failed: once for a turn that got no reply
+#: (``failed_turn``), once before the talk ends (``failed_talk``).
+FAILED_TURN = {
+    "de": "Das habe ich gerade nicht verstanden, bitte noch einmal.",
+    "en": "Sorry, I didn't catch that, please say it again.",
+}
+FAILED_TALK = {
+    "de": "Entschuldigung, es gibt eine Störung. Bitte versuchen Sie es später noch einmal.",
+    "en": "Sorry, there is a technical problem. Please try again later.",
+}
 #: The phrase cache's limit (``services.PhraseCache``).
 HOLD_MAX_CHARS = 80
+#: How long a stage may be silent (``timeout_secs``): a little more than the
+#: slowest good answer measured (recognition about 1 s on a CPU, a voice once
+#: 7 s on an overloaded one), and still short enough for a talk.
+STAGE_TIMEOUT_SECS = 8.0
 
 
 #: The formats a stage can speak, its default first (``formats``).
@@ -95,6 +109,8 @@ class Stage:
     extra_body: dict = field(default_factory=dict)
     #: The format it speaks, one of ``APIS``.
     api: str = ""
+    #: The longest it may take to begin its answer, and to go on with it.
+    timeout_secs: float = STAGE_TIMEOUT_SECS
 
 
 @dataclass(frozen=True)
@@ -193,6 +209,10 @@ class CascadeSettings:
     hold_phrases: tuple[str, ...] = HOLD_PHRASES["de"]
     #: Empty: none.
     hold_longer: str = HOLD_LONGER["de"]
+    #: Said when a stage failed and the turn got no reply. Empty: nothing.
+    failed_turn: str = FAILED_TURN["de"]
+    #: Said before the talk ends because its voice cannot go on.
+    failed_talk: str = FAILED_TALK["de"]
 
 
 def _mapping(raw, label: str, allowed: set[str]) -> dict:
@@ -305,7 +325,14 @@ def _extra_body(raw: dict, label: str) -> dict:
     return dict(value)
 
 
-_STAGE_KEYS = {"api", "base_url", "model", "api_key_file", "extra_body"}
+_STAGE_KEYS = {
+    "api",
+    "base_url",
+    "model",
+    "api_key_file",
+    "extra_body",
+    "timeout_secs",
+}
 
 
 def _stage(raw, label: str, extra: set[str], base: Path | None) -> dict:
@@ -320,6 +347,9 @@ def _stage(raw, label: str, extra: set[str], base: Path | None) -> dict:
         "model": _text(raw, "model", label),
         "api_key": _key(raw, label, base),
         "extra_body": _extra_body(raw, label),
+        "timeout_secs": _number(
+            raw, "timeout_secs", label, STAGE_TIMEOUT_SECS, 0.5, 60.0
+        ),
     }
 
 
@@ -450,6 +480,14 @@ def _phrase(value, label: str) -> str:
     return value.strip()
 
 
+def _sentences(raw: dict, key: str, label: str, default: str) -> str:
+    """Text the voice prepares; empty for none."""
+    value = raw.get(key, default)
+    if not isinstance(value, str):
+        raise ConfigError(f"{label}.{key} must be a string")
+    return value.strip()
+
+
 def _hold_phrases(raw: dict, label: str, language: str) -> tuple[str, ...]:
     value = raw.get("hold_phrases")
     if value is None:
@@ -477,6 +515,8 @@ _PROFILE_KEYS = {
     "hold_later_secs",
     "hold_phrases",
     "hold_longer",
+    "failed_turn",
+    "failed_talk",
 }
 
 
@@ -518,4 +558,6 @@ def parse_settings(name: str, raw: dict, base: Path | None = None) -> CascadeSet
         hold_longer=_phrase(
             raw.get("hold_longer", HOLD_LONGER[language]), f"{label}.hold_longer"
         ),
+        failed_turn=_sentences(raw, "failed_turn", label, FAILED_TURN[language]),
+        failed_talk=_sentences(raw, "failed_talk", label, FAILED_TALK[language]),
     )

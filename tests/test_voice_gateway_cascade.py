@@ -29,6 +29,7 @@ from pipecat.audio.vad.vad_analyzer import VADAnalyzer  # noqa: E402
 
 from voice_gateway.config import Line  # noqa: E402
 from voice_gateway.engines.cascade import parse_settings  # noqa: E402
+from voice_gateway.engines.cascade.clauses import sentences  # noqa: E402
 from voice_gateway.engines.cascade.engine import CascadeEngine  # noqa: E402
 from voice_gateway.engines.cascade.fileport import FileAudioPort  # noqa: E402
 from pipecat.processors.aggregators import async_tool_messages  # noqa: E402
@@ -46,6 +47,8 @@ from voice_gateway.engines.cascade.services import (  # noqa: E402
     strip_markup,
 )
 from voice_gateway.engines.cascade.settings import (  # noqa: E402
+    FAILED_TALK,
+    FAILED_TURN,
     HOLD_LONGER,
     HOLD_PHRASES,
 )
@@ -58,6 +61,7 @@ INSTRUCTIONS = (
 )
 GREETING = 'Greet the caller now with exactly these words, then listen: "Guten Tag, hier ist das Hotel."'
 FILLER = "Einen Moment, ich schaue nach."
+PREPARED = [*sentences(FAILED_TURN["de"]), *sentences(FAILED_TALK["de"])]
 GREETING_2 = (
     "Greet the caller now with exactly these words, then listen: "
     '"Guten Tag, hier ist das Hotel am 12. März. Ich bin eine KI."'
@@ -102,6 +106,8 @@ class Fakes:
         #: Requests for the hold sentences (prewarmed at the first
         #: delegation), kept out of ``tts_inputs`` too.
         self.hold_requests = 0
+        #: Requests for the sentences prepared for a failure, kept out too.
+        self.prepared_requests = 0
         self.ms_per_char = 40
         #: So many of the next sentences are answered without any audio.
         self.silent = 0
@@ -177,6 +183,8 @@ class Fakes:
             self.filler_requests += 1
         elif body["input"] in (*HOLD_PHRASES["de"], HOLD_LONGER["de"]):
             self.hold_requests += 1
+        elif body["input"] in PREPARED:
+            self.prepared_requests += 1
         else:
             self.tts_inputs.append(body["input"])
             if self.silent:
@@ -408,21 +416,23 @@ async def test_short_sentences_play_back_to_back(call, fakes):
 @pytest.mark.asyncio
 async def test_the_voice_comes_back_after_sentences_without_sound(call, fakes):
     # Pipecat stops asking a TTS for good after three such sentences in a
-    # row; the caller then heard nothing for the rest of the call.
+    # row; the caller then heard nothing for the rest of the call. Words of
+    # which nothing was heard are said again.
     fakes.silent = 3
     say = "Greet the caller now with exactly these words, then listen: "
-    await call.append("instructions", say + '"Guten Tag. Hier ist das Hotel. Hallo."')
-    await call.until(lambda: len(fakes.tts_inputs) == 3)
+    words = ["Guten Tag.", "Hier ist das Hotel.", "Hallo."]
+    await call.append("instructions", say + f'"{" ".join(words)}"')
+    await call.until(lambda: len(call.transcripts("assistant")) == 3)
     await call.quiet()
-    assert call.port.played_ms() == 0
+    assert fakes.tts_inputs == words * 2
+    assert [t.strip() for t in call.transcripts("assistant")] == words
 
     fakes.stt_texts = ["Hallo, ist da jemand?"]
     fakes.llm_replies = ["Ja, ich bin da."]
     call.port.say(tone(1.0))
-    await call.until(lambda: call.transcripts("assistant"))
+    await call.until(lambda: len(call.transcripts("assistant")) == 4)
     await call.quiet()
-    assert fakes.tts_inputs[3:] == ["Ja, ich bin da."]
-    assert call.port.played_ms() > 0
+    assert fakes.tts_inputs[6:] == ["Ja, ich bin da."]
 
 
 @pytest.mark.asyncio
