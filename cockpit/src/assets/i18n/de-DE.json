@@ -795,6 +795,7 @@
       "voiceUnavailable": "Eine Stimme, die für Sie nicht verfügbar ist",
       "voicesFailed": "Die Stimmen konnten nicht geladen werden.",
       "voicesNone": "Noch keine Stimmen. Sie legen sie unter Anpassen → Sprach-Pipelines an.",
+      "savedWithWarnings": "Gespeichert. Das Formular bleibt deswegen offen:",
       "voiceKnows": "Was die Stimme wissen soll",
       "voiceKnowsInfo": "Was die Stimme wissen soll: ihre Rolle, Fakten, Öffnungszeiten, Preise. Wie sie spricht, gehört zur Sprach-Pipeline.",
       "voiceKnowsPlaceholder": "Zum Beispiel: „Du antwortest für ein kleines Hotel. Frühstück gibt es von 7 bis 10:30 Uhr. Das Schwimmbad schließt um 21 Uhr.“",
@@ -4115,7 +4116,9 @@
     "setting": {
       "notSet": "Nicht gesetzt",
       "notSetCounts": "Nicht gesetzt ({{value}})",
-      "nothing": "Es wird nichts gesagt",
+      "nothing": "Weggelassen",
+      "leaveOut": "Weglassen",
+      "reset": "Zurücksetzen",
       "none": "Keine",
       "on": "An",
       "off": "Aus",
@@ -4258,8 +4261,18 @@
           "label": "Wörter, die nicht unterbrechen",
           "hint": "Je Zeile eines, etwa „ja“ und „mhm“."
         },
+        "checking_phrases": {
+          "label": "Wenn sie etwas nachschaut",
+          "hint": "Je Zeile einer, höchstens 5 mit je 80 Zeichen. Das Modell wählt einen aus.",
+          "nothing": "In eigenen Worten"
+        },
+        "person_phrases": {
+          "label": "Wenn jemand einen Menschen sprechen möchte",
+          "hint": "Je Zeile einer, höchstens 5 mit je 80 Zeichen. Versprechen Sie nichts: Ob durchgestellt wird, entscheidet sich danach.",
+          "nothing": "In eigenen Worten"
+        },
         "filler": {
-          "label": "Wenn sie im Backoffice nachfragt",
+          "label": "Wenn sie eine Frage wortlos weitergibt",
           "hint": "Höchstens 80 Zeichen."
         },
         "hold_after_secs": {
@@ -4293,7 +4306,7 @@
       "title": "Das Gespräch",
       "turns": "Pausen und Unterbrechungen",
       "sentences": "Feste Sätze",
-      "sentencesInfo": "Was die Stimme Wort für Wort sagt, ohne ein Modell zu fragen."
+      "sentencesInfo": "Was die Stimme Wort für Wort sagt."
     },
     "talk": {
       "title": "Mit ihr sprechen",

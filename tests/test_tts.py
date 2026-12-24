@@ -2085,6 +2085,35 @@ class TestListAccountVoices:
         assert out == {"backend": None, "voices": []}
         db.resolve_catalog_model.assert_not_awaited()
 
+    @pytest.mark.asyncio
+    async def test_the_voices_of_another_account_or_address_are_never_kept_for_it(
+        self, elevenlabs
+    ):
+        from orchestrator.services.tts import list_model_voices
+
+        async def listed(key, address):
+            row = {
+                "model_id": "eleven_v3",
+                "provider_kind": "endpoint",
+                "endpoint_base_url": address,
+                "api_key": key,
+            }
+            db = MagicMock(resolve_catalog_model=AsyncMock(return_value=row))
+            out = await list_model_voices("eleven_v3", grants=None, postgres_db=db)
+            return [voice["id"] for voice in out["voices"]]
+
+        everywhere, in_europe = (
+            "https://api.elevenlabs.io",
+            "https://api.eu.residency.elevenlabs.io",
+        )
+        elevenlabs.voices = ["v-first"]
+        assert await listed("key-one", everywhere) == ["v-first"]
+        elevenlabs.voices = ["v-second"]
+        assert await listed("key-two", everywhere) == ["v-second"]
+        elevenlabs.voices = ["v-third"]
+        assert await listed("key-one", in_europe) == ["v-third"]
+        assert await listed("key-one", everywhere) == ["v-first"]
+
     def test_preserves_snake_case_identifiers(self):
         from orchestrator.services.tts import _strip_markdown_for_speech
 

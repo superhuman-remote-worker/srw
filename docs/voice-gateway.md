@@ -340,7 +340,9 @@ office sends it) waits until the caller has finished and the voice is silent.
 ### What the voice says when it looks something up
 
 When a caller wants something looked up or done, the voice says one short sentence
-and hands the request on to the back office. A profile can set the sentences:
+and hands the request on to the back office. It does the same with every question its
+instructions do not answer, general ones too: whether there is an answer is for the
+back office to say. A profile can set the sentences:
 
 ```yaml
   checking_phrases: ["Ich sehe kurz nach.", "Einen Augenblick, das prüfe ich."]

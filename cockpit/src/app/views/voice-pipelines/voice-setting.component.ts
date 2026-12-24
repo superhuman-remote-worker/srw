@@ -1,5 +1,6 @@
 import {ChangeDetectionStrategy, Component, computed, inject, input, linkedSignal, output} from '@angular/core';
 import {TranslocoService} from '@jsverse/transloco';
+import {AppButtonComponent} from '../../ui/button';
 import {AppFormFieldComponent} from '../../ui/form-field';
 import {AppInputComponent} from '../../ui/input';
 import {AppSelectComponent} from '../../ui/select';
@@ -18,9 +19,12 @@ let nextId = 0;
   selector: 'app-voice-setting',
   standalone: true,
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [AppFormFieldComponent, AppInputComponent, AppSelectComponent, AppTextareaComponent],
+  imports: [AppButtonComponent, AppFormFieldComponent, AppInputComponent, AppSelectComponent, AppTextareaComponent],
   template: `
     <app-form-field [forId]="id" [label]="label()" [hint]="hint()" [error]="refusal()">
+      @if (leaving(); as action) {
+        <app-button formFieldAction variant="ghost" size="sm" (clicked)="changed.emit(action.value)">{{ leavingLabel(action.key) }}</app-button>
+      }
       @switch (control()) {
         @case ('choice') {
           <app-select [inputId]="id" [value]="chosen()" [invalid]="!!refusal()" [disabled]="readOnly()" (changed)="choose($event)">
@@ -73,6 +77,15 @@ export class VoiceSettingComponent {
     computation: (value, before) => (before && same(this.meant(before.value), value) ? before.value : written(value)),
   });
   private readonly problem = computed(() => problemOf(this.node(), this.value()));
+  private readonly isNothing = computed(() => this.value() === '' || isEmptyList(this.value()));
+  /** Sentences that count when none are set can be left out: an empty field means "not set". */
+  protected readonly leaving = computed(() => {
+    const [control, counts] = [this.control(), this.counts()];
+    if (this.readOnly() || (control !== 'lines' && control !== 'text')) return null;
+    if (this.isNothing()) return {key: 'reset', value: undefined};
+    if (this.value() !== undefined || !counts || isEmptyList(counts)) return null;
+    return {key: 'leaveOut', value: control === 'lines' ? [] : ''};
+  });
 
   // Read in the template, so that they follow the language.
 
@@ -94,12 +107,15 @@ export class VoiceSettingComponent {
     const text = (key: string, value?: string) => this.transloco.translate(`voicePipelines.setting.${key}`, {value});
     const value = this.value();
     // Set to nothing on purpose, which is something else than not set.
-    if (value === '') return text('nothing');
-    if (Array.isArray(value) && !value.length) return text('none');
+    if (this.isNothing()) return this.said('nothing') ?? text(value === '' ? 'nothing' : 'none');
     const counts = this.counts();
     if (counts === undefined) return text('notSet');
     const shown = Array.isArray(counts) ? counts.join(' / ') : typeof counts === 'number' ? this.number(counts) : this.optionLabel(counts);
     return shown ? text('notSetCounts', shown) : text('notSet');
+  }
+
+  protected leavingLabel(key: string): string {
+    return (key === 'leaveOut' ? this.said('nothing') : null) ?? this.transloco.translate(`voicePipelines.setting.${key}`);
   }
 
   protected refusal(): string {
@@ -155,6 +171,10 @@ export class VoiceSettingComponent {
 function written(value: unknown): string {
   if (Array.isArray(value)) return value.join('\n');
   return value === undefined || value === null ? '' : String(value);
+}
+
+function isEmptyList(value: unknown): boolean {
+  return Array.isArray(value) && !value.length;
 }
 
 function same(a: unknown, b: unknown): boolean {
