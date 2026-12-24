@@ -484,6 +484,30 @@ before.json`, again with the change deployed, and then with `--compare`. Keep
 driver and MCP connectors switched on, and prints how to clean up after an
 interrupted run.
 
+Talks from a page have a gate too. It plays the page, with sound, and the three
+models behind the voice; the sign-in, the voice gateway, the line, the job and
+the databases are the ones of the cluster:
+
+```bash
+python scripts/k3d-browser-talk-gate.py                          # prints the plan
+python scripts/k3d-browser-talk-gate.py --run --confirm LOCAL-K3D-DISPOSABLE \
+  --voice gate-models --one-place-voice gate-one-place \
+  --models-host 172.18.0.1
+python scripts/k3d-browser-talk-gate.py --run --confirm LOCAL-K3D-DISPOSABLE \
+  --only phone --advertise-host 192.168.1.20
+```
+
+`--help` prints the two profiles the gateway's Helm values must hold; their
+address and `--models-host` are the same address of your machine. `--only`
+takes phases by name. The page and the models are written in Python with
+aiohttp alone, so the project's environment is enough.
+
+`--only real` asks a voice with real models 30 questions and compares the times
+with the design's limits. It needs a recording of each question (the plan lists
+the file names and what to say) and the name of the hardware. An interrupted
+run is cleaned up with `--gate-id btg-… --sweep --run --confirm
+LOCAL-K3D-DISPOSABLE`.
+
 The release archives are built by `scripts/release/build_cli.sh VERSION
 COMMIT OUT_DIR` (six archives, `checksums.txt` and the installer). The same
 sources, version, commit and Go toolchain give the same bytes.

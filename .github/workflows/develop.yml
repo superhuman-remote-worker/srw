@@ -968,6 +968,7 @@ jobs:
           if git diff --name-only "$BASE" HEAD -- 'src/voice_gateway/' \
             'src/shared/runtime/live/' 'tests/test_voice_gateway_*' 'tests/_fake_asterisk.py' \
             'tests/_meeting_client.py' 'tests/_voice_venv.py' 'docs/voice-gateway.md' \
+            'tests/_fake_voice_models.py' 'scripts/k3d_live_gate.py' 'scripts/k3d-browser-talk-gate.py' \
             'requirements/' 'scripts/lock_dependencies.py' '.github/workflows/develop.yml' | grep -q .; then
             echo "voice=true" >> "$GITHUB_OUTPUT"
           else
@@ -3120,6 +3121,7 @@ jobs:
           tests/test_voice_gateway_places.py tests/test_voice_gateway_meeting.py
           tests/test_voice_gateway_config.py tests/test_voice_gateway_asterisk_render.py
           tests/test_voice_gateway_asterisk_media.py tests/test_voice_gateway_asterisk_source.py
+          tests/test_voice_gateway_browser_talk_gate.py
 
   # SRW's voice gateway (local phone lines): its pipeline tests first, then
   # the image; the chart pins its digest.
