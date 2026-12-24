@@ -173,12 +173,34 @@ BARGE_IN = {
         "items": _text(80, minLength=1, pattern=r"\S"),
     },
 }
+
+
+def _handover_phrases(description: str) -> dict:
+    return {
+        "type": "array",
+        "maxItems": 5,  # they stand in the talking model's rules
+        "items": _text(HOLD_MAX_CHARS, minLength=1, pattern=r"\S"),
+        "description": description,
+    }
+
+
 #: The talk itself. The sentences' defaults follow the language.
 TALK = {
     "language": {"enum": list(LANGUAGES), "default": "de"},
     "turn": _object(TURN),
     "barge_in": _object(BARGE_IN),
-    "filler": _text(HOLD_MAX_CHARS, description="Said when it looks something up."),
+    "checking_phrases": _handover_phrases(
+        "What it may say when it looks something up; it picks one. "
+        "None: in its own words."
+    ),
+    "person_phrases": _handover_phrases(
+        "What it may say when the caller wants a person; it picks one. No "
+        "promise: whether they are put through is decided afterwards."
+    ),
+    "filler": _text(
+        HOLD_MAX_CHARS,
+        description="Said when it looks something up and said nothing itself.",
+    ),
     "hold_after_secs": _number(0.0, 60.0, default=6.0),
     "hold_max": _integer(0, 10, default=2, **ADVANCED),
     "hold_later_secs": _number(0.0, 120.0, default=15.0, **ADVANCED),
@@ -223,7 +245,17 @@ GERMAN_BACKCHANNELS = (
     "ah okay",
 )
 BACKCHANNELS = {"de": GERMAN_BACKCHANNELS, "en": ()}
-#: Said when a request is handed to the back office.
+#: What the talking model is told to say when it hands a request on: that it
+#: checks, or that it asks for a person (never that it puts them through).
+CHECKING_PHRASES = {
+    "de": ("Einen Moment, ich schaue nach.",),
+    "en": ("One moment, I'll check.",),
+}
+PERSON_PHRASES = {
+    "de": ("Einen Moment, ich frage nach.",),
+    "en": ("One moment, I'll ask.",),
+}
+#: Said when a request is handed on and the talking model said nothing.
 FILLERS = {"de": "Einen Moment, ich schaue nach.", "en": "One moment."}
 #: What the voice says while the back office takes long (``hold_phrases``):
 #: short, so the phrase cache keeps their audio.
@@ -257,6 +289,8 @@ FAILED_TALK = {
     "en": "Sorry, there is a technical problem. Please try again later.",
 }
 SENTENCES = {
+    "checking_phrases": CHECKING_PHRASES,
+    "person_phrases": PERSON_PHRASES,
     "filler": FILLERS,
     "hold_phrases": HOLD_PHRASES,
     "hold_longer": HOLD_LONGER,

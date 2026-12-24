@@ -69,8 +69,14 @@ class Voice(Faults):
         self.pitch = pitch
         #: What its talking model says before the connection breaks.
         self.breaks_after: str | None = None
+        #: How its server refuses the warm-up, and only that: an error's code.
+        self.refuses_warm_up: str | None = None
 
     async def completions(self, request):
+        if self.refuses_warm_up and not (body := await request.json()).get("stream"):
+            self.prewarms.append(body)
+            error = {"message": "no", "code": self.refuses_warm_up}
+            return web.json_response({"error": error}, status=400)
         if self.breaks_after is None or not (await request.json()).get("stream"):
             return await super().completions(request)
         response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
@@ -739,6 +745,24 @@ async def test_an_interruption_a_tap_or_a_cough_does_not_switch(monkeypatch):
         assert talk.errors() == []
         assert talk.voices() == [FIRST]
         assert not talk.backup.stt_calls and not talk.backup.prewarms
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", ["invalid_request_error", "unsupported_model"])
+async def test_a_warm_up_its_server_refuses_says_nothing_about_the_voice(
+    monkeypatch, code
+):
+    # The warm-up asks for one token, which some models refuse; a turn does not.
+    async with two_voices(monkeypatch) as talk:
+        talk.first.refuses_warm_up = code
+        await talk.begin(talk.push)
+        await talk.greeted()
+        assert len(talk.first.prewarms) == 1
+        talk.first.llm_replies = [FIRST_REPLY]
+        await talk.speak()
+        await talk.until(lambda: FIRST_REPLY in talk.said())
+        await talk.quiet()
+        assert talk.errors() == [] and talk.voices() == [FIRST]
 
 
 @pytest.mark.asyncio
