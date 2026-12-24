@@ -140,6 +140,11 @@ export function sessionDuration(call: LiveSession, now: number): string | null {
         : call.usage_seconds;
   }
   if (!Number.isFinite(seconds) || seconds < 0) return null;
+  return clockTime(seconds);
+}
+
+/** `0:42`, `12:05`, `1:01:01`. */
+export function clockTime(seconds: number): string {
   const total = Math.floor(seconds);
   const minutes = Math.floor(total / 60);
   const remainder = String(total % 60).padStart(2, '0');
