@@ -7,8 +7,10 @@ the gateway's rules look for words with them too.
 
 from __future__ import annotations
 
+import asyncio
 import re
-from collections.abc import Iterable, Mapping, Sequence
+import uuid
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from functools import lru_cache
 
 from shared.live_voice.tryout import DEFAULT_ANSWER
@@ -70,4 +72,46 @@ def prepared(script: Mapping, heard: str, language: str) -> str:
     ]
 
 
-__all__ = ["match_answer", "matches", "prepared", "says"]
+class PreparedJob:
+    """The job of a talk that has none: it hears the caller, and answers what the
+    voice hands over from its ``script`` after ``delay_s``. ``say(delegation_id,
+    text)`` gives the voice an answer. The gateway plays it for its own voices,
+    SRW for GPT-Live."""
+
+    def __init__(
+        self,
+        script: Mapping,
+        language: str,
+        say: Callable[[str, str], Awaitable[None]],
+    ):
+        self._script, self._language, self._say = script, language, say
+        self._heard: list[str] = []
+        self._answers: set[asyncio.Task] = set()
+
+    def hear(self, event: Mapping) -> None:
+        """One event of the talk."""
+        if event["type"] == "session.input_transcript.delta":
+            self._heard.append(event["delta"])
+        elif event["type"] == "session.delegation.created":
+            # Only what was said since: the rest belongs to the request before.
+            heard, self._heard = "".join(self._heard), []
+            task = asyncio.create_task(self._answer(event["delegation"]["id"], heard))
+            self._answers.add(task)
+            task.add_done_callback(self._answers.discard)
+
+    async def _answer(self, delegation_id: str, heard: str) -> None:
+        await asyncio.sleep(self._script["delay_s"])
+        await self._say(delegation_id, prepared(self._script, heard, self._language))
+
+    def stop(self) -> None:
+        for task in self._answers:
+            task.cancel()
+
+
+def append(kind: str, content: str, **more: str) -> dict:
+    """The command that gives a voice something to say or to follow."""
+    command = {"type": f"session.{kind}.append", "event_id": uuid.uuid4().hex}
+    return {**command, "content": content, **more}
+
+
+__all__ = ["PreparedJob", "append", "match_answer", "matches", "prepared", "says"]
