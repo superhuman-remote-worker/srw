@@ -25049,6 +25049,8 @@ class PostgresDB:
         before that, so the one that asks here does not count.
         ``made_by`` is the creation the claim itself says it was made by: a
         creation of this job that ended before it recorded its claim made it.
+        That holds until a later one had its Pod on a claim it recorded: from
+        then on, another claim with that mark is a restored copy.
         A claim that says a creation made it is always judged, and one that
         the job's creation only took over by its name is the job's once a Pod
         of the job was made on it.
@@ -25079,7 +25081,7 @@ class PostgresDB:
         async with self.acquire() as conn:
             return await conn.fetchval(
                 "WITH creations AS (SELECT id, pvc_uid, external_effects, "
-                "runtime_incarnation "
+                "runtime_incarnation, reservation_generation "
                 "FROM managed_repository_workspace_creation_reservations "
                 "WHERE owner_kind = $4 AND owner_id = $1 "
                 "AND scope = 'workspace_container'), "
@@ -25094,8 +25096,12 @@ class PostgresDB:
                 "WHERE external_effects ? 'pod') "
                 "OR EXISTS(SELECT 1 FROM recorded WHERE pvc_uid IS NOT NULL)) "
                 "AND NOT EXISTS(SELECT 1 FROM recorded WHERE pvc_uid = $2) "
-                "AND NOT EXISTS(SELECT 1 FROM creations "
-                "WHERE id = $3 AND pvc_uid IS NULL)",
+                "AND NOT EXISTS(SELECT 1 FROM creations maker "
+                "WHERE maker.id = $3 AND maker.pvc_uid IS NULL "
+                "AND NOT EXISTS(SELECT 1 FROM creations later "
+                "WHERE later.reservation_generation > maker.reservation_generation "
+                "AND later.runtime_incarnation IS NOT NULL "
+                "AND later.pvc_uid IS NOT NULL))",
                 owner_uuid,
                 claim_uuid,
                 creation_uuid,

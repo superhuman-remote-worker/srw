@@ -915,6 +915,110 @@ async def test_a_claim_the_job_made_without_a_record_is_its_own(
     assert w.removed[-1] == ("pvc", made) and w.cluster.resources == {}
 
 
+async def given_up_before_it_recorded_its_claim(db, monkeypatch, tmp_path):
+    """The job slept on a claim that is lost. The creation of its wake made a
+    new one, was cut off before it recorded it, and was given up. Returns the
+    job, its wake service and the id of that creation."""
+    w = await job_asleep(db, monkeypatch, lane="pinned", volume=True)
+    lose_the_claim(w, "gone")
+    service = suspension_for(db, w, FakeExtract(db))
+    await wake(db, w, service, inline=True)
+    await person_resumes(db, tmp_path, monkeypatch, w)
+    record = w.provisioner._record_workspace_creation_resource
+    reached = asyncio.Event()
+
+    async def cut_off(*args, resource_kind, **kwargs):
+        if resource_kind == "pvc":
+            reached.set()
+            await asyncio.Event().wait()
+        return await record(*args, resource_kind=resource_kind, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(w.provisioner, "_record_workspace_creation_resource", cut_off)
+        waking = asyncio.create_task(wake(db, w, service, inline=True))
+        async with asyncio.timeout(20):
+            await reached.wait()
+        waking.cancel()
+        await asyncio.gather(waking, return_exceptions=True)
+    await past_the_open_call(db, w)
+    asleep = (await context_of(db, w))["workspace_container"]
+    assert await service._give_up_restore_creation(w.owner, asleep)
+    [creation] = await restore_reservations(db, w)
+    assert creation["settled_at"] is not None and creation["pvc_uid"] is None
+    assert w.new_claims == [the_claim(w)]
+    return w, service, str(creation["id"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("copied", ["before_the_end", "after_the_end"])
+async def test_a_copy_of_a_claim_that_was_made_without_a_record_is_left(
+    db, monkeypatch, tmp_path, copied
+):
+    """The next wake ran on that claim and recorded it. A restored copy still
+    has the mark of the creation that was given up."""
+    w, service, creation = await given_up_before_it_recorded_its_claim(
+        db, monkeypatch, tmp_path
+    )
+    await wakes(db, w, service)
+    own = the_claim(w)
+    assert w.new_claims == [own]
+    controls = await end_controls(db, w, commands_on=False)
+    copy = a_claim(w, str(uuid4()))
+    copy.metadata.annotations = {WORKSPACE_CREATION_RESERVATION_ANNOTATION: creation}
+
+    if copied == "before_the_end":
+        w.cluster.resources["pvc"] = copy
+    await cancel(db, w, controls)
+    await sweep(w)
+    if copied == "after_the_end":
+        assert w.removed[-1] == ("pvc", own)
+        w.cluster.resources["pvc"] = copy
+    assert (await delete(db, w, controls))["status"] == "deleted"
+
+    assert await db.get_job(str(w.job_id)) is None
+    assert w.cluster.resources == {"pvc": copy}
+    assert ("pvc", copy.metadata.uid) not in w.removed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("then", ["ended", "refused", "woke"])
+async def test_a_claim_that_was_made_without_a_record_goes_with_the_job(
+    db, monkeypatch, tmp_path, then
+):
+    """Also when the next wake went on with it, with or without a Pod."""
+    w, service, creation = await given_up_before_it_recorded_its_claim(
+        db, monkeypatch, tmp_path
+    )
+    own = the_claim(w)
+    if then == "woke":
+        await wakes(db, w, service)
+    elif then == "refused":
+        refuse_pod_creations(w)
+        await wake(db, w, service, inline=True)
+        [later] = [
+            row
+            for row in await restore_reservations(db, w)
+            if str(row["id"]) != creation
+        ]
+        assert (str(later["pvc_uid"]), later["runtime_incarnation"]) == (own, None)
+
+    async def foreign(claim):
+        return await db.job_workspace_claim_is_foreign(
+            str(w.job_id), pvc_uid=claim, made_by=creation
+        )
+
+    # Only a Pod on a recorded claim says which one the job works on.
+    assert await foreign(own) is False
+    assert await foreign(str(uuid4())) is (then == "woke")
+
+    controls = await end_controls(db, w, commands_on=False)
+    await cancel(db, w, controls)
+    await past_the_open_call(db, w)
+    await sweep(w)
+    assert (await delete(db, w, controls))["status"] == "deleted"
+    assert w.cluster.resources == {} and ("pvc", own) in w.removed
+
+
 @pytest.mark.asyncio
 async def test_the_claim_a_pod_was_made_on_is_the_one_its_creation_recorded(
     db, monkeypatch

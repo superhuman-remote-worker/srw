@@ -535,6 +535,42 @@ async def test_a_claim_a_creation_made_without_a_record_is_the_sessions_own(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("by", ["person", "account"])
+@pytest.mark.parametrize("how", ["from_a_snapshot", "file_by_file"])
+async def test_a_copy_of_a_claim_that_was_made_without_a_record_is_left(
+    database, actor, monkeypatch, caplog, how, by
+):
+    """The creation that made the claim has no record of it, and a later one
+    ran its Pod on it. A restored copy still has the mark of the first."""
+    case = await end_resume.ready_session(
+        database, actor, monkeypatch, pvc_enabled=True
+    )
+    idle_protocol.with_deletable_snapshots(case)
+    assert await end_resume.end(case, database) == ENDED
+    await without_the_record_of_its_claim(database, case)
+    await end_resume.resume_until_ready(case, database, actor)
+    assert await end_resume.end(case, database) == ENDED
+    claim = another_claim(case)
+    if how == "file_by_file":
+        claim.spec.data_source = None
+    deletes = claim_deletes(case, monkeypatch)
+
+    if by == "account":
+        await retire_the_account(database, case, actor, caplog)
+        assert await database.get_thread(case.thread_id) is None
+        (warning,) = left_behind(caplog, case)
+        assert claim.metadata.name in warning
+        assert (case.cluster.objects, deletes) == ({"pvc": claim}, [])
+        return
+    for _ in range(2):
+        await assert_refused(database, case, force=True)
+    assert (case.cluster.objects, deletes) == ({"pvc": claim}, [])
+    own_claim_back(claim, case.pvc_uid)
+    assert await idle.end_or_delete(database, case, permanent=True) == DELETED
+    assert (case.cluster.objects, deletes) == ({}, [case.pvc_uid])
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("by", ["person", "account", "sweep"])
 async def test_a_session_whose_pod_failed_ends_beside_a_claim_from_a_snapshot(
     database, actor, monkeypatch, caplog, by

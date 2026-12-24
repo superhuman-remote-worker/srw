@@ -398,6 +398,21 @@ kubectl -n srw logs deploy/srw-orchestrator | grep -i provision
 kubectl -n srw get secret srw-session-jwt
 ```
 
+## A session never starts, and End and Delete answer 503
+
+**Symptom.** A new session never starts. **End** and **Delete** answer `503` with
+"Stateless workspace creation and restore must reach exact Ready authority before
+retirement". The orchestrator's log says `Workspace capacity quota exceeded`.
+
+**Cause.** The storage quota for workspaces is full
+(`workspace.resourceQuota.enabled`, off by default), so the session gets no volume.
+The default limit is 60 volume claims. A session uses one or two, and an ended session
+keeps them until it is deleted.
+
+**Fix.** Delete another session, or raise `workspace.resourceQuota.maxCount` or
+`maxStorage`. The first **Delete** of the stuck session then still answers `503`,
+because it finishes the start of the workspace first. The second one works.
+
 ## Self-registered users are stuck at "Failed to send email"
 
 **Symptom.** A user registers on the Keycloak sign-in page and lands on
