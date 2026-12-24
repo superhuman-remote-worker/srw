@@ -17,6 +17,8 @@
   {"set": ["turn.vad_model_file", "/models/vad.onnx"], "at": "engine.turn.vad_model_file", "reason": "is not a field here (they are: vad_confidence, vad_start_secs, vad_stop_secs, vad_min_volume, smart_turn, smart_turn_stop_secs, speech_timeout_secs)"},
   {"set": ["language", "fr"], "at": "engine.language", "reason": "must be one of de, en"},
   {"set": ["hold_phrases", ["Gleich.", ""]], "at": "engine.hold_phrases[1]", "reason": "must not be empty"},
+  {"set": ["checking_phrases", ["One.", "Two.", "Three.", "Four.", "Five.", "Six."]], "at": "engine.checking_phrases", "reason": "must have at most 5 entries"},
+  {"set": ["person_phrases", "One moment."], "at": "engine.person_phrases", "reason": "must be a list"},
   {"drop": "llm.model", "at": "engine.llm.model", "reason": "is missing"},
   {"drop": "tts.voice", "at": "engine.tts.voice", "reason": "is missing: an ElevenLabs voice id"},
   {"drop": "stt", "at": "engine.stt", "reason": "is missing"}

@@ -40,6 +40,7 @@ from tests.test_live_start_postgres import (  # noqa: F401 (fixtures)
     desk,
     pg,
 )
+from tests.test_live_voices_postgres import host_manifests, manifest_job
 from voice_gateway import server
 from voice_gateway.audio_socket import SocketSettings, SocketSource
 from voice_gateway.config import Config
@@ -433,6 +434,55 @@ class TestATalkWithItsOwnModels:
         assert push["model"] == "own:Alma" == house.desk.pod.handoffs[0]["model"]
 
     @pytest.mark.asyncio
+    async def test_a_manifests_job_speaks_with_it_too(self, house, monkeypatch):
+        host_manifests(house.desk, monkeypatch)
+        session = house.gateway.real.incoming_call(None, []).id
+        job = manifest_job(house.desk, _inline(engine()), session)
+        made = await house.desk.client.post(
+            "/api/manifests/apply",
+            json={"source": json.dumps(job), "format": "json"},
+            headers=house.owner,
+        )
+        assert made.status_code == 200, made.text
+        [push] = house.pushes()
+        assert push["tts"]["voice"] == "alma-7"
+        assert push["llm"]["api_key"] == KEYS["llm"]
+        assert house.desk.pod.handoffs[-1]["model"] == push["model"]
+        # The manifest's own answer and its stored form have no key in them.
+        stored = await house.db.fetch("SELECT to_jsonb(j)::text AS row FROM jobs j")
+        for key in KEYS.values():
+            assert key not in made.text
+            assert not any(key in row["row"] for row in stored)
+
+    @pytest.mark.asyncio
+    async def test_the_entrys_other_model_is_no_part_of_it(self, house):
+        """A voice speaks with its engine. The model every roster entry has
+        would only tell the reader of the job something untrue."""
+        roster = {"voice": {"driver": "live", "llm": {"model": "other-7"}}}
+        for live, voice in (
+            ({"engine": engine(), "facts": "Pool: 9"}, {}),
+            ({"facts": "Pool: 9"}, {"voice": _inline(engine())}),
+        ):
+            roster["voice"]["live"] = live
+            config = {"subagents": {"roster": roster}}
+            if voice:
+                config |= {
+                    "delegation": {"enabled": True},
+                    "tools": {"delegation": ["delegate_agent"]},
+                }
+            expert = await house.stored(config=config)
+            response = await house.ask(
+                config_name="worker_base", expert_id=str(expert["id"]), **voice
+            )
+            assert response.status_code == 200, response.text
+            async with house.db.acquire() as conn:
+                execution = await read_execution(conn, "Job", response.json()["id"])
+            blob, _policy = srw_snapshot_config(execution)
+            entry = blob["agent"]["subagents"]["roster"]["voice"]
+            assert entry["live"]["engine"]["llm"]["model"] == "gemma-4-12b-it"
+            assert "llm" not in entry
+
+    @pytest.mark.asyncio
     async def test_a_page_rings_for_it_without_an_installed_voice(self, house):
         voice = await house.stored()
         page = await house.automation(str(voice["id"]))
@@ -673,6 +723,18 @@ class TestWhenItCannotSpeak:
         assert page.status_code == 409, page.text
         assert "cannot take one" in page.json()["detail"]["message"]
         assert (await house.desk.made()).jobs == before
+
+    @pytest.mark.asyncio
+    async def test_an_experts_own_voice_is_asked_for_too(self, house):
+        """Before anything is made, as for a voice the automation names."""
+        connector = await house.desk.line()
+        own = {"subagents": {"roster": {"voice": {"live": {"engine": engine()}}}}}
+        automation = await house.desk.new_automation(connector, config_override=own)
+        house.gateway.real.own_voices = False
+        page = await house.desk.start(automation)
+        assert page.status_code == 409, page.text
+        assert "The voice of this job's expert" in page.json()["detail"]["message"]
+        assert (await house.desk.made()).jobs == 0
 
     @pytest.mark.asyncio
     async def test_a_gateway_that_is_away_is_503_for_a_page(self, house, monkeypatch):

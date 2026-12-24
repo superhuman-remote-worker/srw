@@ -34,6 +34,8 @@ export interface Scenario {
   /** How a test in writing ends early. */
   testEnds?: {reason: string} & Record<string, unknown>;
   refuseTest?: {status: number; detail: unknown};
+  /** What the server says of an automation's texts for the voice once they are longer than 60 characters. */
+  voiceWarning?: string;
   /** The person is an admin, of an installation with an ElevenLabs endpoint. */
   admin?: boolean;
 }

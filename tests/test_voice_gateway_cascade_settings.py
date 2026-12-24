@@ -41,6 +41,8 @@ from voice_gateway.engines.cascade.settings import (
     FAILED_TURN,
     HOLD_LONGER,
     HOLD_PHRASES,
+    PipelineDefaults,
+    pushed_settings,
 )
 from voice_gateway.engines.cascade.timings import Timings
 from voice_gateway.errors import ConfigError
@@ -116,6 +118,48 @@ class TestSpeechRequest:
 def _parsed(stage: str, **changes):
     raw = profile()[stage] | changes
     return getattr(parse_settings("p", profile(**{stage: raw})), stage)
+
+
+class TestTheLanguageOfARecognition:
+    """OpenAI: for ``gpt-transcribe`` a list replaces the single field, and
+    both together are not allowed."""
+
+    def sent(self, model: str, **body) -> list[tuple[str, str]]:
+        stage = _parsed("stt", model=model, extra_body=body)
+        form = transcription_request(stage, language="de").form
+        return [field for field in form if field[0].startswith("language")]
+
+    def test_only_gpt_transcribe_gets_a_list(self):
+        for model in ("gpt-transcribe", "gpt-transcribe-2026-08-26"):
+            assert self.sent(model) == [("languages[]", "de")]
+        for model in ("whisper-1", "gpt-4o-transcribe", "Systran/faster-whisper-small"):
+            assert self.sent(model) == [("language", "de")]
+
+    def test_a_field_of_the_profile_takes_its_place(self):
+        model = "gpt-transcribe"
+        assert self.sent(model, languages=["de", "en"]) == [
+            ("languages[]", "de"),
+            ("languages[]", "en"),
+        ]
+        assert self.sent(model, language="en") == [("language", "en")]
+        assert self.sent(model, languages=None) == []
+        assert self.sent(model, language=None) == []
+        assert self.sent("whisper-1", language=None) == []
+
+    def test_a_model_that_takes_no_language_gets_neither(self):
+        push = {
+            "model": "own:front-desk",
+            "stt": {"api": "openai-transcriptions", "not_taken": ["language"]},
+            "llm": {"api": "openai-chat"},
+            "tts": {"api": "openai-speech"},
+        }
+        for stage in ("stt", "llm", "tts"):
+            push[stage] |= {"base_url": "http://voice:8000/v1", "model": "m"}
+        for model in ("gpt-transcribe", "whisper-1"):
+            push["stt"]["model"] = model
+            stt = pushed_settings(push, PipelineDefaults()).stt
+            form = dict(transcription_request(stt, language="de").form)
+            assert not {"language", "languages[]"} & form.keys()
 
 
 class TestFailures:
@@ -283,6 +327,59 @@ class TestParseSettings:
         assert settings.hold_phrases == HOLD_PHRASES["de"]
         assert settings.hold_longer == HOLD_LONGER["de"]
 
+    @pytest.mark.parametrize(
+        "server, own",
+        [
+            ("http://127.0.0.1:18451", True),
+            ("http://192.168.7.4:8000", True),
+            ("http://100.64.3.2:8000", True),  # a VPN's range
+            ("http://[fd00::7]:8000", True),
+            ("http://localhost:8000", True),
+            ("http://llm:8000", True),
+            ("http://llm.voice.svc:8000", True),
+            ("http://llm.voice.svc.cluster.local", True),
+            ("https://box.home.arpa", True),
+            ("https://api.openai.com", False),
+            ("https://llm.example", False),
+            ("http://203.0.114.9:8000", False),
+            ("http://[2a01::7]", False),
+        ],
+    )
+    def test_only_an_own_server_is_warmed_up_unless_it_is_set(self, server, own):
+        def warmed(**more) -> list[bool]:
+            stage = {"base_url": f"{server}/v1", "model": "m", **more}
+            pushed = {"model": "own:front-desk"} | {
+                name: {"api": api, "voice": "v", **stage}
+                for name, api in (
+                    ("stt", "openai-transcriptions"),
+                    ("llm", "openai-chat"),
+                    ("tts", "openai-speech"),
+                )
+            }
+            return [
+                parse_settings("p", profile(llm=stage)).llm.prewarm,
+                pushed_settings(pushed, PipelineDefaults()).llm.prewarm,
+            ]
+
+        assert warmed() == [own, own]
+        assert warmed(prewarm=True) == [True, True]
+        assert warmed(prewarm=False) == [False, False]
+
+    def test_the_sentences_for_a_handover_follow_the_language_and_the_profile(self):
+        german, english = (
+            parse_settings("p", profile(language=language)) for language in ("de", "en")
+        )
+        assert german.checking_phrases == ("Einen Moment, ich schaue nach.",)
+        assert german.person_phrases == ("Einen Moment, ich frage nach.",)
+        assert english.checking_phrases == ("One moment, I'll check.",)
+        assert english.person_phrases == ("One moment, I'll ask.",)
+        own = parse_settings(
+            "p", profile(checking_phrases=[" Ich sehe nach. ", "Moment."])
+        )
+        assert own.checking_phrases == ("Ich sehe nach.", "Moment.")
+        assert own.person_phrases == german.person_phrases
+        assert parse_settings("p", profile(person_phrases=[])).person_phrases == ()
+
     def test_hold_sentences_follow_the_language_and_the_profile(self):
         english = parse_settings("p", profile(language="en"))
         assert english.hold_phrases == HOLD_PHRASES["en"]
@@ -434,6 +531,10 @@ class TestParseSettings:
             ({"hold_phrases": ["Moment.", "  "]}, "empty sentence"),
             ({"hold_phrases": ["x" * 81]}, "at most 80 characters"),
             ({"hold_longer": 5}, "hold_longer must be a string"),
+            ({"checking_phrases": "Moment."}, "checking_phrases must be a list"),
+            ({"person_phrases": [" "]}, "person_phrases must not hold an empty"),
+            ({"person_phrases": ["x" * 81]}, "at most 80 characters"),
+            ({"checking_phrases": ["Eins."] * 6}, "at most 5 sentences"),
             ({"colour": "blue"}, "unknown fields: colour"),
             (
                 {"stt": {"base_url": "http://x/v1", "model": "m", "beam": 5}},
@@ -561,6 +662,36 @@ class TestPrompt:
         assert "Do not start with a holding sentence again" in prompt
         assert "never that you connect or forward" in DELEGATE_DESCRIPTION
 
+    def test_a_question_the_facts_do_not_answer_is_handed_on_not_refused(self):
+        # Gemma 4 12B said "I can't answer that" to most general questions, and
+        # nobody had asked the back office (measured 2026-12-24).
+        prompt = " ".join(system_prompt("Persona", "de").split())
+        assert (
+            "or asks something the facts do not answer, call `delegate` in the same "
+            "reply, whatever the question is about: the back office can find out "
+            "anything, general knowledge too. Never say that you do not know or "
+            "cannot help before it has answered."
+        ) in prompt
+
+    def test_a_voice_s_own_sentences_stand_in_the_rules(self):
+        def rule(**more) -> str:
+            prompt = " ".join(system_prompt("Persona", "de", **more).split())
+            start = prompt.index("only that you are checking or asking")
+            return prompt[start : prompt.index(" Never add a second", start)]
+
+        first, person = "only that you are checking or asking: ", "wants a person, "
+        assert rule() == (
+            first + '"Einen Moment, ich schaue nach.", or when the caller '
+            f'{person}"Einen Moment, ich frage nach."'
+        )
+        assert rule(checking=("Ich sehe nach.", "Moment."), person=("Ich frage",)) == (
+            first + 'one of these, not always the same: "Ich sehe nach.", "Moment.", '
+            f'or when the caller {person}"Ich frage".'
+        )
+        assert rule(checking=(), person=()) == (
+            first + f"in your own words, or when the caller {person}in your own words."
+        )
+
     def test_late_words_go_to_the_back_office_as_an_addition(self):
         # Owner 2026-10-22: a caller cut off at a pause ("Montag bis …
         # Mittwoch") hands on the rest at once, without a new holding line.
@@ -653,6 +784,7 @@ class TestTimings:
             "first_audio_ms": 1200,
             "delegated": False,
             "answer_ms": None,
+            "repaired": False,
         }
 
     def test_the_greeting_and_later_pieces_do_not_count(self):

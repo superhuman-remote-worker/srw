@@ -795,6 +795,7 @@
       "voiceUnavailable": "A voice that is not available to you",
       "voicesFailed": "The voices couldn't be loaded.",
       "voicesNone": "No voices yet. You make them under Customize → Voice pipelines.",
+      "savedWithWarnings": "Saved. The form stays open because of this:",
       "voiceKnows": "What the voice should know",
       "voiceKnowsInfo": "What the voice should know: its role, facts, opening hours, prices. How it speaks belongs to the voice pipeline.",
       "voiceKnowsPlaceholder": "For example: “You answer for a small hotel. Breakfast is from 7 to 10:30. The pool closes at 9 pm.”",
@@ -945,6 +946,10 @@
       "steering": "Steering:",
       "followUps": "Follow-ups after the session",
       "voice": "Voice: {{name}}",
+      "backup": {
+        "start": "The backup voice {{name}} spoke from the start, because the first one failed: {{reason}}",
+        "since": "The backup voice {{name}} spoke from {{time}}, because the first one failed: {{reason}}"
+      },
       "direction": {
         "inbound": "Incoming",
         "outbound": "Outgoing",
@@ -4008,7 +4013,8 @@
       "none": "Nothing uses this voice yet.",
       "type": {
         "automation": "Automation",
-        "expert": "Expert"
+        "expert": "Expert",
+        "default": "System default"
       }
     },
     "editor": {
@@ -4110,7 +4116,9 @@
     "setting": {
       "notSet": "Not set",
       "notSetCounts": "Not set ({{value}})",
-      "nothing": "Nothing is said",
+      "nothing": "Left out",
+      "leaveOut": "Leave out",
+      "reset": "Reset",
       "none": "None",
       "on": "On",
       "off": "Off",
@@ -4253,8 +4261,18 @@
           "label": "Words that don't interrupt",
           "hint": "One per line, such as “yes” and “mhm”."
         },
+        "checking_phrases": {
+          "label": "When it looks something up",
+          "hint": "One per line, up to 5 with 80 characters each. The model picks one.",
+          "nothing": "In its own words"
+        },
+        "person_phrases": {
+          "label": "When somebody asks for a person",
+          "hint": "One per line, up to 5 with 80 characters each. Promise nothing: whether they are put through is decided afterwards.",
+          "nothing": "In its own words"
+        },
         "filler": {
-          "label": "When it asks the back office",
+          "label": "When it hands a question on without a word",
           "hint": "Up to 80 characters."
         },
         "hold_after_secs": {
@@ -4288,7 +4306,7 @@
       "title": "The talk",
       "turns": "Pauses and interruptions",
       "sentences": "Fixed sentences",
-      "sentencesInfo": "What the voice says word for word, without asking a model."
+      "sentencesInfo": "What the voice says word for word."
     },
     "talk": {
       "title": "Talk with it",

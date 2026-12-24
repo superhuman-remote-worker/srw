@@ -337,6 +337,63 @@ Each sentence is at most 80 characters, so its audio is kept after the first
 call. Anything else the voice says on its own (the greeting, a line the back
 office sends it) waits until the caller has finished and the voice is silent.
 
+### What the voice says when it looks something up
+
+When a caller wants something looked up or done, the voice says one short sentence
+and hands the request on to the back office. It does the same with every question its
+instructions do not answer, general ones too: whether there is an answer is for the
+back office to say. A profile can set the sentences:
+
+```yaml
+  checking_phrases: ["Ich sehe kurz nach.", "Einen Augenblick, das prüfe ich."]
+  person_phrases: ["Einen Moment, ich frage nach."]
+  filler: "Einen Moment, ich schaue nach."
+```
+
+| Setting | Said when | Default (`de`, `en`) |
+|---|---|---|
+| `checking_phrases` | It looks something up. The model picks one | "Einen Moment, ich schaue nach.", "One moment, I'll check." |
+| `person_phrases` | The caller wants a person. The model picks one | "Einen Moment, ich frage nach.", "One moment, I'll ask." |
+| `filler` | The model handed the request on without a word. The gateway says it | "Einen Moment, ich schaue nach.", "One moment." |
+
+Each list takes up to 5 sentences of at most 80 characters, and their audio is kept.
+With several, the voice varies. With an empty list (`[]`) the model uses its own words.
+A sentence in `person_phrases` must not promise that the caller is put through: that is
+decided afterwards.
+
+### A request the model forgets to hand on
+
+A small model sometimes says that it is checking and forgets to hand the request
+on, and the caller would wait for nothing. When a reply ends with such a sentence, the
+gateway hands on what the caller said last, as if the model had done it. It asks the
+model nothing and says nothing more.
+
+Only the wording counts, never the meaning. The reply must end with one of the
+sentences the voice was given (`checking_phrases`, `person_phrases`, `filler`) in the
+same words; case and punctuation do not matter. A sentence with an answer or a question
+after it stands as it is. When a model likes to say it in another way, add that sentence to
+`checking_phrases`. With empty lists only `filler` is compared.
+
+The gateway's log has a line for each: "the model said it was checking and forgot to
+hand the request on; done for it (2 in this call)". The list of turns at the end of a
+call marks them with `repaired`. When it happens often, try a larger model.
+
+### The warm-up of the talking model
+
+While the greeting plays, the gateway asks the talking model for one token, so that its
+server has read the instructions before the caller says something. A server of your own
+keeps them, and the first answer comes sooner.
+
+A server outside is not asked, because the request costs money and some models refuse an
+answer of one token. "Of your own" is told by the address alone: a private IP address, a
+name without a dot, or one that ends with `.svc`, `.local`, `.internal`, `.lan`,
+`.home.arpa` or `.localhost`. For a server of your own with a public name set
+`prewarm: true` on the talking model (in a voice from the catalog:
+`params_json.live_voice.prewarm`); `false` turns the warm-up off.
+
+A warm-up that is refused with 400 changes nothing: the voice talks on, and no backup
+takes over.
+
 ## Check a line
 
 ```bash
@@ -676,14 +733,14 @@ The fields of a stage:
 | `timeout_secs`, `max_talks` | all | As in a profile |
 | `context_window` | `llm` | [The model's window](#a-talk-longer-than-the-models-window) in tokens |
 | `note_role` | `llm` | The role of the gateway's notes in the conversation: `system` (default), or `user` or `developer` for a model that takes no system message there |
-| `prewarm` | `llm` | Lets the server read the instructions while the greeting plays; default `true` |
+| `prewarm` | `llm` | [Lets the server read the instructions](#the-warm-up-of-the-talking-model) while the greeting plays. Not set: only a server in a network of your own |
 | `voice` | `tts` | The voice's name, at ElevenLabs its id (required there) |
 | `response_format`, `sample_rate` | `tts` | As in a profile |
 
-Beside the stages: `language` (`de`, `en`), `turn`, `barge_in`, `filler`,
-`hold_after_secs`, `hold_max`, `hold_later_secs`, `hold_phrases`, `hold_longer`,
-`failed_turn` and `failed_talk`, as in a profile. What is missing has the
-profile's default.
+Beside the stages: `language` (`de`, `en`), `turn`, `barge_in`, `checking_phrases`,
+`person_phrases`, `filler`, `hold_after_secs`, `hold_max`, `hold_later_secs`,
+`hold_phrases`, `hold_longer`, `failed_turn` and `failed_talk`, as in a profile. What
+is missing has the profile's default.
 
 `settings` by format:
 
@@ -696,9 +753,16 @@ profile's default.
 
 A setting its model does not take is not refused: it is not sent, and the log
 says so once. SRW knows this for the ElevenLabs models, `gpt-transcribe` and
-`tts-1` (`src/shared/live_voice/models.py`). A JSON Schema of the whole message is
+`tts-1` (`src/shared/live_voice/models.py`). `gpt-transcribe` is sent the language as
+`languages`, every other model in this format as `language`. A JSON Schema of the whole message is
 `PUSH_SCHEMA` in `src/shared/live_voice/push.py`, and complete examples stand in
 `tests/live_voice/voices.json`.
+
+OpenAI [ends some of these models](https://developers.openai.com/api/docs/deprecations):
+`whisper-1`, `gpt-4o-transcribe` and `gpt-4o-mini-transcribe` on 26 February 2027 (use
+`gpt-transcribe`), and `tts-1`, `tts-1-hd` and `gpt-4o-mini-tts` on 6 January 2027. What
+it names in place of the three speech models does not speak this format: a voice then
+needs another provider or a server of your own.
 
 Errors have the body `{"error": {"code": "…", "message": "…"}}`. The message can
 be shown to a person and never repeats a value.
@@ -726,8 +790,9 @@ in the gateway's configuration: `turn.vad_model_file` and `playout_lead_ms`.
 ### A backup voice
 
 A second voice that goes on when the first one fails, before the greeting or in
-the middle of the talk. It stands in the same message as `backup` (`pipeline` 2
-or more), and the accept stays as it is:
+the middle of the talk. SRW sends the one an admin sets for the installation
+([When a voice fails](api.md#when-a-voice-fails)). It stands in the same message as
+`backup` (`pipeline` 2 or more), and the accept stays as it is:
 
 ```json
 {

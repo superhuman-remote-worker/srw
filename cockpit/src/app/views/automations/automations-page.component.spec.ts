@@ -667,6 +667,50 @@ describe('live automations', () => {
     });
   });
 
+  describe('texts too long for the model that speaks', () => {
+    const WARNING = "The model 'gemma-4-12b-it' reads 12,288 tokens at once; these texts leave no room for a talk.";
+    const row = (voice_warnings?: string[]) => ({
+      id: 'a-1', trigger_type: 'live', trigger_connector_id: 'phone-1', name: 'Live', expert: 'scholar', prompt: 'Help',
+      job_shape: {voice: 'v-warm', voice_prompt: 'A long price list.', execution: {connectors: {empfang: {ref: {kind: 'Connector', uid: 'phone-1'}}}}},
+      config_override: {}, catchup_window_seconds: 0,
+      voice_if_none: null, ...(voice_warnings && {voice_warnings}),
+    }) as unknown as Automation;
+
+    it('says so when the automation is opened, until something it was said of changes', () => {
+      for (const [field, value] of [['voicePrompt', 'Shorter.'], ['voice', ''], ['expert', 'critic'], ['primaryConnectorId', 'phone-2']] as const) {
+        const {component, automationsServiceMock} = setup();
+        automationsServiceMock.get.mockReturnValue(of(row([WARNING])));
+        component.openEditor({...row(), voice_if_none: undefined});
+        component.updateEditor('name', 'Another name');
+        expect(component.voiceWarnings()).toEqual([WARNING]);
+        component.updateEditor(field, value);
+        expect(component.voiceWarnings()).toEqual([]);
+      }
+    });
+
+    it('keeps the form open after a save that got one, on what was stored', () => {
+      const {component, automationsServiceMock} = setup();
+      component.openEditor(row());
+      automationsServiceMock.update.mockReturnValue(of(row([WARNING])));
+      component.saveEditor();
+      expect(component.editor()).toMatchObject({mode: 'edit', id: 'a-1'});
+      expect(component.voiceWarnings()).toEqual([WARNING]);
+      expect(component.savedWithWarnings()).toBe(true);
+      component.updateEditor('voicePrompt', 'Shorter.');
+      expect(component.savedWithWarnings()).toBe(false);
+      automationsServiceMock.update.mockReturnValue(of(row()));
+      component.saveEditor();
+      expect(component.editor()).toBeNull();
+    });
+
+    it('does not say "saved" of one that was only opened', () => {
+      const {component} = setup();
+      component.openEditor(row([WARNING]));
+      expect(component.voiceWarnings()).toEqual([WARNING]);
+      expect(component.savedWithWarnings()).toBe(false);
+    });
+  });
+
   it('labels a live row with its connector and never runs it manually', () => {
     const {component, automationsServiceMock} = setup();
     const row = {id: 'a-1', trigger_type: 'live', trigger_connector_id: 'phone-1'} as Automation;

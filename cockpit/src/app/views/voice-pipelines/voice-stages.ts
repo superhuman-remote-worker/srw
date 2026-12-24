@@ -41,7 +41,7 @@ export interface VoiceProblem {
 /** What the form draws by itself, with lists of what there is. */
 const DRAWN_APART = new Set(['model', 'voice', 'voice_label']);
 
-/** The settings of a stage or of the talk, the parts inside it included, and those few people need last. */
+/** The settings of a stage or of the talk, the parts inside it included. */
 export function settingsOf(schema: JsonSchema | undefined, part: VoiceStage | 'talk'): VoiceSetting[] {
   if (!schema) return [];
   const found: VoiceSetting[] = [];
@@ -57,7 +57,7 @@ export function settingsOf(schema: JsonSchema | undefined, part: VoiceStage | 't
     }
   };
   walk(parseSchema(schema), part === 'talk' ? '' : part);
-  return found.sort((a, b) => Number(a.advanced) - Number(b.advanced));
+  return found;
 }
 
 export function valueAt(engine: object, path: string): unknown {

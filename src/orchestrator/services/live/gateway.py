@@ -25,7 +25,7 @@ gets this request: a page's talk on a GPT-Live line has another
 
 ``"pipeline": true`` instead of ``model`` when the talk brings a voice of its own
 (docs/voice-gateway.md, "A voice of its own for a talk"). ``GET {api_base}/models``
-says whether the gateway takes one (:meth:`VoiceGatewayClient.own_voices`), and
+says whether the gateway takes one (:meth:`VoiceGatewayClient.about`), and
 ``POST {api_base}/live/sessions/{id}/pipeline`` gives it (``give_voice``). That
 message holds the keys of the voice's models: it has a handler of its own, and
 only a status and a code of the answer go any further.
@@ -110,13 +110,15 @@ VOICE_REASONS = {
 
 
 class GatewayRefused(Exception):
-    """The gateway made no session, or no test. ``status`` and ``code`` are what SRW answers
-    its own caller with; ``str(exc)`` is a sentence to show."""
+    """The gateway made no session, or no test. ``status`` and ``code`` are what SRW
+    answers its own caller with; ``str(exc)`` is a sentence to show. ``at``: the
+    field of a voice's message that the gateway names (``backup.model``)."""
 
-    def __init__(self, status: int, code: str, message: str):
+    def __init__(self, status: int, code: str, message: str, at: str | None = None):
         super().__init__(message)
         self.status = status
         self.code = code
+        self.at = at
 
 
 @dataclass(frozen=True)
@@ -235,6 +237,7 @@ class OpenedTest:
         await self._client.aclose()
 
 
+_CODE = re.compile(r"[a-z0-9_\-]{1,80}")
 #: The path of a field, as the gateway names one it refuses.
 _FIELD = re.compile(r"[a-z_]+(?:\[\d+\])?(?:\.[a-z_]+(?:\[\d+\])?){0,5}")
 
@@ -244,13 +247,21 @@ def _voice_refused(response: httpx.Response) -> GatewayRefused:
     code and ``param``, the name of a field, go any further."""
     error = _error(response)
     code = error.get("code")
-    if code not in VOICE_REASONS:
-        return _refused(response)
-    status, reason = VOICE_REASONS[code]
+    # A test's message holds the voice one level lower (``pipeline``).
     at = str(error.get("param") or "").removeprefix("pipeline.")
-    if code == "invalid_pipeline" and _FIELD.fullmatch(at):
+    if not _FIELD.fullmatch(at):
+        at = None
+    if code not in VOICE_REASONS and response.status_code == 409:
+        code = code if _CODE.fullmatch(str(code)) else "gateway_refused"
+        return GatewayRefused(409, code, "The voice gateway refused the voice", at)
+    if code not in VOICE_REASONS:
+        refused = _refused(response)
+        refused.at = at
+        return refused
+    status, reason = VOICE_REASONS[code]
+    if code == "invalid_pipeline" and at:
         reason += f" (it refuses engine.{at})"
-    return GatewayRefused(status, code, reason)
+    return GatewayRefused(status, code, reason, at)
 
 
 class VoiceGatewayClient:
@@ -284,7 +295,8 @@ class VoiceGatewayClient:
         if response.status_code not in (200, 201):
             if test is not None and response.status_code != 404:
                 raise _test_refused(response)
-            raise _refused(response) if model or test else _voice_refused(response)
+            own = not (model or test) and _error(response).get("code") in VOICE_REASONS
+            raise _voice_refused(response) if own else _refused(response)
         opened = _opened(response)
         if opened is None or (session_id and opened.session_id != session_id):
             raise GatewayRefused(

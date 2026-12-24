@@ -135,7 +135,37 @@ describe('VoiceSettingComponent', () => {
     TestBed.resetTestingModule();
     expect(draw('hold_phrases', [], ['One moment.']).prop('app-textarea', 'placeholder')).toBe('None');
     TestBed.resetTestingModule();
-    expect(draw('filler', '', 'One moment.').prop('app-textarea', 'placeholder')).toBe('Nothing is said');
+    expect(draw('filler', '', 'One moment.').prop('app-textarea', 'placeholder')).toBe('Left out');
+  });
+
+  it('leaves out what would count, and takes that back', () => {
+    const action = (drawn: ReturnType<typeof draw>) => drawn.root.querySelector('app-button')?.textContent?.trim() ?? null;
+    for (const [path, counts, nothing, word] of [
+      ['filler', 'One moment.', '', 'Leave out'],
+      ['hold_phrases', ['One moment.'], [], 'Leave out'],
+      ['checking_phrases', ["One moment, I'll check."], [], 'In its own words'],
+    ] as const) {
+      const unset = draw(path, undefined, counts);
+      expect(action(unset)).toBe(word);
+      unset.root.querySelector('app-button')!.dispatchEvent(new CustomEvent('clicked'));
+      expect(unset.events['changed']).toEqual([nothing]);
+      TestBed.resetTestingModule();
+      const left = draw(path, nothing, counts);
+      expect(action(left)).toBe('Reset');
+      left.root.querySelector('app-button')!.dispatchEvent(new CustomEvent('clicked'));
+      expect(left.events['changed']).toEqual([undefined]);
+      TestBed.resetTestingModule();
+      // Typed over, somebody else's, or nothing there to leave out.
+      expect(action(draw(path, path === 'filler' ? 'Hm.' : ['Hm.'], counts))).toBeNull();
+      TestBed.resetTestingModule();
+      expect(action(draw(path, undefined, counts, {readOnly: true}))).toBeNull();
+      TestBed.resetTestingModule();
+      expect(action(draw(path, undefined, path === 'filler' ? undefined : []))).toBeNull();
+      TestBed.resetTestingModule();
+    }
+    expect(action(draw('llm.temperature', undefined, 0.3))).toBeNull();
+    TestBed.resetTestingModule();
+    expect(draw('checking_phrases', [], ['x']).prop('app-textarea', 'placeholder')).toBe('In its own words');
   });
 });
 
