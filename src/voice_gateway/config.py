@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 import yaml
 
 from voice_gateway.engines import build_engines
+from voice_gateway.engines.cascade.settings import PipelineDefaults, pipeline_defaults
 from voice_gateway.errors import ConfigError
 
 __all__ = ["Config", "ConfigError", "Line", "load_config"]
@@ -42,6 +43,8 @@ class Config:
     # Talks at once in the whole gateway, beside each model server's own
     # ``max_talks`` (places.py); None: no limit.
     max_sessions: int | None = None
+    # The operator's part of the voices pushed for a talk.
+    pipeline_defaults: PipelineDefaults = PipelineDefaults()
 
     @property
     def source(self) -> dict:
@@ -109,6 +112,7 @@ def load_config(path: str | Path) -> Config:
         "source",
         "sources",
         "max_sessions",
+        "pipeline_defaults",
     }
     if raw.keys() - allowed:
         raise ConfigError("config contains unknown fields")
@@ -226,4 +230,5 @@ def load_config(path: str | Path) -> Config:
         sources,
         path.parent.absolute(),
         max_sessions,
+        pipeline_defaults(raw.get("pipeline_defaults", {}), path.parent),
     )

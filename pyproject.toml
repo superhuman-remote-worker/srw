@@ -603,6 +603,16 @@ ignore_imports = [
 ]
 
 [[tool.importlinter.contracts]]
+name = "The voice contract uses the standard library only"
+# The voice gateway's image carries shared.live_voice and nothing else of shared.
+type = "forbidden"
+source_modules = ["shared.live_voice"]
+forbidden_modules = [
+  "agent", "orchestrator", "mcp_server", "vm_controller", "voice_gateway",
+  "aiohttp", "httpx", "jsonschema", "pydantic", "yaml",
+]
+
+[[tool.importlinter.contracts]]
 name = "MCP, VM controller and voice gateway do not depend on shared runtime"
 type = "forbidden"
 source_modules = ["mcp_server", "vm_controller", "voice_gateway"]

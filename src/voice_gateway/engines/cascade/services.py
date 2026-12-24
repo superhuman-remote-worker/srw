@@ -25,7 +25,13 @@ import secrets
 import struct
 import time
 from collections import OrderedDict
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Collection,
+)
 from contextlib import aclosing
 from dataclasses import dataclass, field, fields
 
@@ -76,14 +82,16 @@ from voice_gateway.engines.cascade.formats import (
     speech_request,
     transcription_request,
 )
-from voice_gateway.engines.cascade.prompt import HANDED_ON
+from voice_gateway.engines.cascade.prompt import HANDED_ON, delegate_schema
 from voice_gateway.engines.cascade.settings import (
     LlmSettings,
     Stage,
     SttSettings,
     TtsSettings,
+    answer_tokens,
 )
 from voice_gateway.engines.cascade.timings import Timings
+from voice_gateway.engines.cascade.window import Window, characters
 from voice_gateway.interfaces import SAMPLE_RATE
 
 # Settings and statuses only, like the rest of the gateway.
@@ -156,6 +164,7 @@ class TranscriptionSTT(SegmentedSTTService):
         timings: Timings,
         on_failure: Callable[[StageFailure], Awaitable[None]],
         on_answer: Callable[[str], None],
+        on_silence: Callable[[], Awaitable[None]],
         **kwargs,
     ):
         super().__init__(
@@ -170,6 +179,7 @@ class TranscriptionSTT(SegmentedSTTService):
         self._timings = timings
         self._on_failure = on_failure
         self._on_answer = on_answer
+        self._on_silence = on_silence
 
     async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame | None, None]:
         started = time.monotonic()
@@ -182,6 +192,7 @@ class TranscriptionSTT(SegmentedSTTService):
         self._timings.stt((time.monotonic() - started) * 1000)
         text = cut_loop(" ".join(text.split()))
         if not text or text.lower().rstrip(".!") in WHISPER_PHANTOMS:
+            await self._on_silence()
             return
         yield TranscriptionFrame(text, "", time_now_iso8601())
 
@@ -198,7 +209,10 @@ class TranscriptionSTT(SegmentedSTTService):
             async with (
                 asyncio.timeout(self._stage.timeout_secs),
                 self._http.post(
-                    request.url, data=form, headers=request.headers
+                    request.url,
+                    data=form,
+                    headers=request.headers,
+                    allow_redirects=request.redirects,
                 ) as response,
             ):
                 answered = True
@@ -356,6 +370,30 @@ class VoiceLLM(OpenAILLMService):
         self.started = 0
         self._held = ""
         self._markup = 0
+        window = settings.context_window
+        self._window = window and Window(window, answer_tokens(settings))
+        #: Characters of the last request, to be set against its tokens.
+        self._asked = 0
+
+    async def close(self) -> None:
+        """Its connections, and with them the key in their headers."""
+        await self._client.close()
+
+    def shorten(self, context, open_calls: Collection[str]) -> int:
+        """Leave out the oldest turns of a talk that outgrows the model's
+        window; how many messages went."""
+        if not self._window:
+            return 0
+        self._compose_system_instruction()
+        fixed = characters(self._settings.system_instruction) + characters(
+            delegate_schema()
+        )
+        before = context.messages
+        messages = self._window.cut(before, fixed, open_calls)
+        if messages is None:
+            return 0
+        context.set_messages(messages)
+        return len(before) - len(messages)
 
     async def prewarm(self, context) -> None:
         """One 1-token completion over the call's fixed prefix; the server's
@@ -367,10 +405,12 @@ class VoiceLLM(OpenAILLMService):
             convert_developer_to_user=not self.supports_developer_role,
         )
         params = self.build_chat_completion_params(params)
+        asked = self._asked
         params.pop("stream_options", None)
         params.update({"stream": False, self._stage.max_tokens_field: 1})
         try:
-            await self._client.chat.completions.create(**params)
+            answer = await self._client.chat.completions.create(**params)
+            self._counted(asked, answer.usage)
         except Exception as exc:  # noqa: BLE001 - a cold cache only costs latency
             failure = _llm_failure(exc, False)
             if failure.permanent:  # no use to wait for the caller's first words
@@ -379,7 +419,12 @@ class VoiceLLM(OpenAILLMService):
     def build_chat_completion_params(self, params_from_context) -> dict:
         params = super().build_chat_completion_params(params_from_context)
         params["messages"] = note_messages(params["messages"], self._stage.note_role)
+        self._asked = characters(params["messages"]) + characters(params.get("tools"))
         return chat_params(self._stage, params)
+
+    def _counted(self, asked: int, usage) -> None:
+        if self._window and usage is not None:
+            self._window.counted(asked, usage.prompt_tokens)
 
     async def _process_context(self, context):
         self.spoke = False
@@ -443,6 +488,7 @@ class VoiceLLM(OpenAILLMService):
                 if chunk is None:
                     return
                 deadline = asyncio.get_running_loop().time() + self._stage.timeout_secs
+                self._counted(self._asked, chunk.usage)
                 if chunk.choices:
                     self._chosen = True
                     self._finish = chunk.choices[0].finish_reason or self._finish
@@ -1044,4 +1090,5 @@ class SpeechTTS(TTSService):
             params=request.params,
             json=request.json,
             headers=request.headers,
+            allow_redirects=request.redirects,
         )

@@ -145,13 +145,14 @@ def exact_words(content: str) -> str | None:
     return words or None
 
 
+#: How a note begins that the voice keeps in mind and does not say.
+FOR_LATER = "Back office note for later replies (do not answer it now): "
+
+
 def note(kind: str, content: str) -> str:
     """A job append as the voice LLM reads it."""
     if kind == "thinking":
-        return (
-            "Back office note for later replies (do not answer it now): "
-            + content.strip()
-        )
+        return FOR_LATER + content.strip()
     if kind == "instructions":
         return "Back office instruction, follow it now: " + content.strip()
     return (

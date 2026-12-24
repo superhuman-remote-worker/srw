@@ -12,14 +12,39 @@ from __future__ import annotations
 import importlib.util
 from pathlib import Path
 
-from voice_gateway.engines.cascade.settings import CascadeSettings, parse_settings
+from shared.live_voice.engine import instructions_fit
+from voice_gateway.engines.cascade.settings import (
+    CascadeSettings,
+    PipelineDefaults,
+    answer_tokens,
+    parse_settings,
+    pushed_settings,
+)
 from voice_gateway.errors import ConfigError
 
-__all__ = ["CascadeSettings", "cascade_kind", "parse_settings"]
+__all__ = [
+    "CascadeSettings",
+    "available",
+    "cascade_kind",
+    "parse_settings",
+    "preload",
+    "pushed_voice",
+]
+
+
+def available() -> bool:
+    """Whether the cascade can run here."""
+    return importlib.util.find_spec("pipecat") is not None
+
+
+def preload() -> None:
+    """Import the pipeline before the first call. That takes most of a
+    second, in which every running call would hear nothing."""
+    importlib.import_module("voice_gateway.engines.cascade.engine")
 
 
 class CascadeFactory:
-    """One profile: makes an engine per call."""
+    """One voice, a profile's or a talk's own: makes an engine per call."""
 
     def __init__(self, settings: CascadeSettings):
         self.settings = settings
@@ -30,9 +55,14 @@ class CascadeFactory:
         )
 
     def preload(self) -> None:
-        """Import the pipeline before the first call. That takes most of a
-        second, in which every running call would hear nothing."""
-        importlib.import_module("voice_gateway.engines.cascade.engine")
+        preload()
+
+    def fits(self, instructions: str) -> bool:
+        """Whether a talk with these instructions has room in the window."""
+        llm, prompt = self.settings.llm, self.settings.prompt
+        return instructions_fit(
+            prompt + instructions, llm.context_window, answer_tokens(llm)
+        )
 
     def __call__(self):
         from voice_gateway.engines.cascade.engine import CascadeEngine
@@ -40,10 +70,16 @@ class CascadeFactory:
         return CascadeEngine(self.settings)
 
 
+def pushed_voice(push: dict, defaults: PipelineDefaults) -> CascadeFactory:
+    """The voice of one talk, from a message ``shared.live_voice.check_push``
+    let through."""
+    return CascadeFactory(pushed_settings(push, defaults))
+
+
 def cascade_kind(name: str, settings: dict, base: Path) -> CascadeFactory:
     """The ``cascade`` profile kind: validate settings, return a per-call factory."""
     parsed = parse_settings(name, settings, base)
-    if importlib.util.find_spec("pipecat") is None:
+    if not available():
         raise ConfigError(
             f"profile {name}: the cascade engine needs the gateway's voice "
             "requirements (pipecat-ai) installed"

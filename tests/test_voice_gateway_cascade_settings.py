@@ -10,9 +10,9 @@ from pathlib import Path
 
 import pytest
 
+from shared.live_voice import models
 from voice_gateway.config import load_config
 from voice_gateway.engines import build_engines
-from voice_gateway.engines.cascade import formats
 from voice_gateway.engines.cascade import cascade_kind, parse_settings
 from voice_gateway.engines.cascade.clauses import clause_end, sentences
 from voice_gateway.engines.cascade.failures import (
@@ -251,7 +251,7 @@ class TestChatParams:
 
     def test_a_model_is_not_sent_what_it_does_not_take(self, monkeypatch):
         table = {"openai-chat": {"gem": ("temperature",), "gemma-9": ()}}
-        monkeypatch.setattr(formats, "NOT_TAKEN", table)
+        monkeypatch.setattr(models, "NOT_TAKEN", table)
         assert "temperature" not in self.sent()
         assert left_out(_parsed("llm")) == ["temperature"]
         # The longest name that fits counts.
