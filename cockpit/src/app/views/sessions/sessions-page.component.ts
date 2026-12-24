@@ -18,7 +18,7 @@ import {Thread} from '../../core/models/api.model';
 import {DEFAULT_PERMISSION_MODE} from '../../core/models/permission-mode';
 import {VMCreationWaitComponent} from '../../core/components/vm-creation-wait.component';
 import {workspaceCreationMessageKey, workspaceCreationMessageParams} from '../../core/util/workspace-creation';
-import {workspaceLifecycleReasonKey} from '../../core/util/vm-lifecycle';
+import {waitingMessageQuestionKey, workspaceLifecycleReasonKey, workspaceStorageLost} from '../../core/util/vm-lifecycle';
 import {SidebarToggleComponent} from '../../shell/sidebar-toggle/sidebar-toggle.component';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
 import {AppBadgeComponent} from '../../ui/badge';
@@ -240,13 +240,17 @@ const ENDING_POLL_MAX_MS = 15_000;
                   {{ workspaceCreationMessageKey(creation) | transloco: workspaceCreationMessageParams(creation) }}
                 </div>
               } @else if (thread.container_lifecycle; as lifecycle) {
-                <!-- Asleep is the tag above; a wake or a held release is a line. -->
+                <!-- Asleep is the tag above; a wake or a held release is a line.
+                     Without its storage nothing starts: the reason alone. -->
                 @if (lifecycle.state === 'waking' || lifecycle.state === 'release_held') {
                   <div class="session-workspace-creation" data-testid="session-container-lifecycle" role="status"
-                       [class.attention]="lifecycle.state === 'release_held'">
-                    {{ ('jobs.lifecycle.state.' + lifecycle.state) | transloco }}
+                       [class.attention]="lifecycle.state === 'release_held' || workspaceStorageLost(lifecycle)">
+                    @if (!workspaceStorageLost(lifecycle)) {
+                      {{ ('jobs.lifecycle.state.' + lifecycle.state) | transloco }}
+                      @if (lifecycle.reason_code) { · }
+                    }
                     @if (lifecycle.reason_code) {
-                      · {{ workspaceLifecycleReasonKey(lifecycle.reason_code) | transloco }}
+                      {{ workspaceLifecycleReasonKey(lifecycle.reason_code) | transloco }}
                     }
                   </div>
                 }
@@ -314,7 +318,7 @@ const ENDING_POLL_MAX_MS = 15_000;
         [title]="'common.delete' | transloco"
         (closed)="confirmForceOpen.set(false)"
       >
-        <p>{{ 'sessions.confirmForceDelete' | transloco }}</p>
+        <p>{{ forceMessageKey() | transloco }}</p>
         <div appDialogActions>
           <app-button variant="secondary" (clicked)="confirmForceOpen.set(false)">
             {{ 'common.cancel' | transloco }}
@@ -646,6 +650,7 @@ export class SessionsPageComponent implements OnInit {
     readonly workspaceCreationMessageKey = workspaceCreationMessageKey;
     readonly workspaceCreationMessageParams = workspaceCreationMessageParams;
     readonly workspaceLifecycleReasonKey = workspaceLifecycleReasonKey;
+    readonly workspaceStorageLost = workspaceStorageLost;
     private readonly http = inject(HttpClient);
     private readonly router = inject(Router);
     private readonly toast = inject(AppToastService);
@@ -684,6 +689,8 @@ export class SessionsPageComponent implements OnInit {
     // Themed delete-confirmation dialogs (replace the native confirm()).
     confirmDeleteOpen = signal(false);
     confirmForceOpen = signal(false);
+    /** The question of the force dialog; set each time it opens. */
+    readonly forceMessageKey = signal('sessions.confirmForceDelete');
     pendingDelete = signal<Thread | null>(null);
 
     /**
@@ -1070,6 +1077,9 @@ export class SessionsPageComponent implements OnInit {
             ) {
                 // Live/mid-turn session — escalate to a force-delete confirm.
                 this.pendingDelete.set(thread);
+                this.forceMessageKey.set(
+                    waitingMessageQuestionKey(e, thread.container_lifecycle) ?? 'sessions.confirmForceDelete',
+                );
                 this.confirmForceOpen.set(true);
                 return;
             }

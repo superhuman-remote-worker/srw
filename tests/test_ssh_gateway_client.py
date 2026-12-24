@@ -556,6 +556,9 @@ _EXPECTED_EXIT_CODES = {
     "ended": 69,
     "never_provisioned": 69,
     "unreachable": 69,
+    # A Session that wakes on a volume that is not there.
+    "volume_missing": 69,
+    "volume_replaced": 69,
     # 77 EX_NOPERM -- policy refusals.
     "denied": 77,
     "vm_unsupported": 77,

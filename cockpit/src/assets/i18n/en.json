@@ -835,6 +835,8 @@
     "confirmForceDelete": "The agent is still working on a turn in this session. Delete anyway? The in-flight turn will be lost.",
     "confirmEndMidTurn": "The agent is still working on a turn. End the session anyway? The in-flight turn and any queued input will be lost.",
     "confirmEndStatelessBusy": "The agent is still finishing its current turn. End the session anyway? The unfinished turn will be stopped.",
+    "confirmStorageGone": "The storage of this workspace is gone, and a message is still waiting for it. Continue anyway? The message will be discarded.",
+    "confirmStorageReplaced": "The storage of this workspace was replaced, and a message is still waiting for it. Ask an administrator before you delete it. Continue anyway? The message will be discarded.",
     "turnsOne": "turn",
     "turnsMany": "turns",
     "filter": {
@@ -5701,6 +5703,7 @@
       "project.not_found": "That project no longer exists.",
       "project_archived": "This project is archived. Unarchive it before creating new work.",
       "permission.denied": "You don't have permission to do that.",
+      "volume_replaced": "The storage of this workspace was replaced. Ask an administrator before you delete it.",
       "nothing_staged": "There are no staged changes left to act on — they were applied or rejected somewhere else.",
       "no_protected_mount": "This session no longer has a protected cloud mount, so its staged changes cannot be applied.",
       "job_state_conflict": "The job's workspace changed while this request ran. Reload the job and try again.",

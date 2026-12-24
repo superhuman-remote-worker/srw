@@ -835,6 +835,8 @@
     "confirmForceDelete": "Der Agent arbeitet in dieser Sitzung noch an einem Zug. Trotzdem löschen? Der laufende Zug geht verloren.",
     "confirmEndMidTurn": "Der Agent arbeitet noch an einem Zug. Sitzung trotzdem beenden? Der laufende Zug und alle eingereihten Eingaben gehen verloren.",
     "confirmEndStatelessBusy": "Der Agent schließt seinen aktuellen Zug noch ab. Sitzung trotzdem beenden? Der unfertige Zug wird abgebrochen.",
+    "confirmStorageGone": "Der Speicher dieses Arbeitsbereichs ist nicht mehr da, und eine Nachricht wartet noch darauf. Trotzdem fortfahren? Die Nachricht wird verworfen.",
+    "confirmStorageReplaced": "Der Speicher dieses Arbeitsbereichs wurde ersetzt, und eine Nachricht wartet noch darauf. Bitten Sie einen Administrator um Hilfe, bevor Sie ihn löschen. Trotzdem fortfahren? Die Nachricht wird verworfen.",
     "turnsOne": "Zug",
     "turnsMany": "Züge",
     "filter": {
@@ -5701,6 +5703,7 @@
       "project.not_found": "Dieses Projekt existiert nicht mehr.",
       "project_archived": "Dieses Projekt ist archiviert. Heben Sie die Archivierung auf, bevor Sie neue Arbeit anlegen.",
       "permission.denied": "Dafür fehlt dir die Berechtigung.",
+      "volume_replaced": "Der Speicher dieses Arbeitsbereichs wurde ersetzt. Bitten Sie einen Administrator um Hilfe, bevor Sie ihn löschen.",
       "nothing_staged": "Es sind keine bereitgestellten Änderungen mehr vorhanden — sie wurden anderswo übernommen oder verworfen.",
       "no_protected_mount": "Diese Session hat keinen geschützten Cloud-Mount mehr, ihre bereitgestellten Änderungen können also nicht übernommen werden.",
       "job_state_conflict": "Der Arbeitsbereich des Jobs hat sich während dieser Anfrage geändert. Lade den Job neu und versuche es noch einmal.",

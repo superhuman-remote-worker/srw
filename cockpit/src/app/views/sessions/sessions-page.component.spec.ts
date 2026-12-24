@@ -751,6 +751,28 @@ describe('SessionsPageComponent', () => {
             );
         });
 
+        // No turn runs there: the question must not say that one does.
+        it('asks about the lost storage when only a message waits for it', async () => {
+            const refusal = () => throwError(() => new HttpErrorResponse({
+                status: 409,
+                error: {detail: {code: 'stateless_end_busy', queue_state: 'queued', pending_input: true}},
+            }));
+            const lifecycle = {state: 'waking', since: null, reason_code: 'volume_missing'};
+            component.deleteSession(makeThread({id: 't-gone', execution_lane: 'stateless', container_lifecycle: lifecycle}));
+            mockHttp.delete.mockReturnValueOnce(refusal());
+
+            await component.confirmDelete();
+
+            expect(component.confirmForceOpen()).toBe(true);
+            expect(component.forceMessageKey()).toBe('sessions.confirmStorageGone');
+
+            // The next one, of a session that works, has the usual question.
+            component.deleteSession(makeThread({id: 't-busy', execution_lane: 'stateless'}));
+            mockHttp.delete.mockReturnValueOnce(refusal());
+            await component.confirmDelete();
+            expect(component.forceMessageKey()).toBe('sessions.confirmForceDelete');
+        });
+
         // Guard (holds before and after): a Delete refused because the
         // session changed underneath it (e.g. a just-Resumed workspace) shows
         // the server's own reason, arms no retry and is never replayed.
@@ -1219,6 +1241,8 @@ describe('SessionsPageComponent (rendered): a fenced permanent delete', () => {
                 container_lifecycle: containerView({state: 'waking', reason_code: 'cluster_refused'})}),
             makeThread({id: 't-held', status: 'suspended',
                 container_lifecycle: containerView({state: 'release_held', reason_code: 'release_failed'})}),
+            makeThread({id: 't-gone', status: 'created',
+                container_lifecycle: containerView({state: 'waking', reason_code: 'volume_missing'})}),
             makeThread({id: 't-waking-creating', status: 'created',
                 container_lifecycle: containerView({state: 'waking', reason_code: null}),
                 workspace_creation: {stage: 'scheduling', state: 'waiting_capacity',
@@ -1240,6 +1264,11 @@ describe('SessionsPageComponent (rendered): a fenced permanent delete', () => {
         expect(held.textContent).toContain('jobs.lifecycle.state.release_held');
         expect(held.textContent).toContain('jobs.lifecycle.reason.releaseFailed');
         expect(held.classList.contains('attention')).toBe(true);
+
+        // Nothing starts without its storage: the reason alone.
+        const gone = card(host, 't-gone').querySelector('[data-testid="session-container-lifecycle"]')!;
+        expect(gone.textContent!.trim()).toBe('jobs.lifecycle.reason.volumeMissing');
+        expect(gone.classList.contains('attention')).toBe(true);
 
         // The creation line wins: one line, and it is the creation's.
         const creating = card(host, 't-waking-creating');

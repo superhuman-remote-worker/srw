@@ -101,6 +101,22 @@ def session_end_cleanup_hold_sql(alias: str) -> str:
     )
 
 
+def session_end_snapshot_name(
+    thread_id: UUID, *, terminal_token: int, runtime_incarnation: str
+) -> str:
+    """The name of the snapshot that the End ``terminal_token`` stores of the
+    Pod ``runtime_incarnation``: the same for each try, so that an End that was
+    cut off finds it in the store."""
+
+    return str(
+        uuid5(
+            thread_id,
+            f"srw:session-end-terminal-snapshot:v1:{terminal_token}:"
+            f"{runtime_incarnation}",
+        )
+    )
+
+
 def session_end_snapshot_generation(
     thread_id: str, metadata: Mapping[str, Any]
 ) -> str | None:
@@ -119,8 +135,6 @@ def session_end_snapshot_generation(
     token, runtime = marker.get("terminal_token"), marker.get("runtime_incarnation")
     if type(token) is not int or token <= 0 or not isinstance(runtime, str):
         return None
-    return str(
-        uuid5(
-            UUID(thread_id), f"srw:session-end-terminal-snapshot:v1:{token}:{runtime}"
-        )
+    return session_end_snapshot_name(
+        UUID(thread_id), terminal_token=token, runtime_incarnation=runtime
     )

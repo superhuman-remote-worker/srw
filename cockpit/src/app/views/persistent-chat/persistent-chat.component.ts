@@ -72,7 +72,7 @@ import {buildDelegateBatchMembers, DelegateBatchMember} from '../../core/models/
 import {toolCardViewFromEvent} from '../../core/tools/tool-card-adapters';
 import {ApiService, IdeSessionStatus} from '../../core/services/api.service';
 import {VmIdeTab, reserveVmIdeTab} from '../../core/util/vm-ide-tab';
-import {workspaceLifecycleReasonKey, workspaceLifecycleSince} from '../../core/util/vm-lifecycle';
+import {workspaceLifecycleReasonKey, workspaceLifecycleSince, workspaceStorageLost} from '../../core/util/vm-lifecycle';
 import {workspaceCreationMessageKey, workspaceCreationMessageParams} from '../../core/util/workspace-creation';
 import {I18nService} from '../../core/services/i18n.service';
 import {FileHandlingService} from '../../core/services/file-handling.service';
@@ -1427,10 +1427,13 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
       <!-- A VM Session's lifecycle, else a container Session's (asleep,
            waking, release held). Only the container line says since when
            and, while asleep with no message waiting, how to bring it back;
-           the VM line is as it was. -->
+           the VM line is as it was. Without its storage nothing starts: the
+           reason alone. -->
       @if (statusLifecycle(); as lifecycle) {
         <div class="vm-lifecycle" role="status">
-          {{ ('jobs.lifecycle.state.' + lifecycle.state) | transloco }}
+          @if (!storageLost(lifecycle)) {
+            {{ ('jobs.lifecycle.state.' + lifecycle.state) | transloco }}
+          }
           @if (!chat.workspaceLifecycle()) {
             @if (lifecycleSince(lifecycle); as since) {
               · {{ 'jobs.lifecycle.since' | transloco: {time: (since | date:'shortTime')} }}
@@ -1440,7 +1443,8 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
             · {{ 'jobs.lifecycle.idleAt' | transloco }} {{ lifecycle.idle_expires_at | date:'shortTime' }}
           }
           @if (lifecycle.reason_code) {
-            · {{ lifecycleReasonKey(lifecycle.reason_code) | transloco }}
+            @if (!storageLost(lifecycle)) { · }
+            {{ lifecycleReasonKey(lifecycle.reason_code) | transloco }}
           }
           @if (lifecycle.next_retry_at) {
             · {{ 'jobs.lifecycle.nextRetry' | transloco }} {{ lifecycle.next_retry_at | date:'shortTime' }}
@@ -3649,14 +3653,16 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
     /** The status line's lifecycle: a VM Session's, else a container
      *  Session's. The VM gates (IDE, SSH, menus) read the VM one alone. */
     readonly statusLifecycle = computed(() => this.chat.workspaceLifecycle() ?? this.chat.containerLifecycle());
+    readonly storageLost = workspaceStorageLost;
     /** A container Session's workspace is asleep or on its way back, so a
      *  message waits for it rather than for an agent. */
-    readonly containerWaking = computed(() => !this.chat.workspaceLifecycle() &&
+    readonly containerWaking = computed(() => !this.chat.workspaceLifecycle() && !this.containerHeld() &&
         ['suspended', 'waking'].includes(this.chat.containerLifecycle()?.state ?? ''));
-    /** A container Session's idle release is held: a message waits until the
-     *  release works, and the status line gives the reason. */
+    /** A container Session's idle release is held, or its storage is lost: a
+     *  message waits until that is over, and the status line gives the reason. */
     readonly containerHeld = computed(() => !this.chat.workspaceLifecycle() &&
-        this.chat.containerLifecycle()?.state === 'release_held');
+        (this.chat.containerLifecycle()?.state === 'release_held' ||
+            workspaceStorageLost(this.chat.containerLifecycle())));
     readonly workspaceCreationMessageKey = workspaceCreationMessageKey;
     readonly workspaceCreationMessageParams = workspaceCreationMessageParams;
     private idePollingTimer: ReturnType<typeof setInterval> | null = null;

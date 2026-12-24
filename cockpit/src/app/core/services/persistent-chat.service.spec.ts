@@ -9809,6 +9809,33 @@ describe('PersistentChatService — stateless End (busy, retryable, pending retr
     }
   });
 
+  it('asks about the lost storage when only a message waits for it', async () => {
+    const confirmSpy = vi.spyOn(globalThis, 'confirm').mockReturnValue(false);
+    try {
+      const ctx = createService();
+      ctx.mockHttp.get.mockImplementation(
+        sessionGetWithMeta(() => ({
+          execution_lane: 'stateless',
+          container_lifecycle: { state: 'waking', since: null, reason_code: 'volume_missing' },
+        })),
+      );
+      await ctx.service.connect('thread-storage-gone');
+      fireSseOpen(ctx.sseInstances[0]);
+      ctx.mockHttp.delete.mockReturnValue(
+        throwError(() => ({
+          status: 409,
+          error: { detail: { code: 'stateless_end_busy', queue_state: 'queued', pending_input: true } },
+        })),
+      );
+
+      await expect(ctx.service.endSession()).resolves.toBe('kept');
+
+      expect(confirmSpy).toHaveBeenCalledExactlyOnceWith('sessions.confirmStorageGone');
+    } finally {
+      confirmSpy.mockRestore();
+    }
+  });
+
   it('leaves a busy stateless session running, never retrying, when the user declines', async () => {
     const confirmSpy = vi.spyOn(globalThis, 'confirm').mockReturnValue(false);
     try {

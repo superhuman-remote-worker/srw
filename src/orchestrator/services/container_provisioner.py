@@ -200,9 +200,6 @@ WORKSPACE_RESTORE_REFUSALS_KEY = "restore_refusals"
 # become ready within the restore start deadline or stopped before it was
 # ready, for one released Pod (written by the database's give-back).
 WORKSPACE_RESTORE_START_TIMEOUTS_KEY = "restore_start_timeouts"
-# A wake stopped because the claim the files are on is gone, for one released
-# Pod (written by the database's record of the missing volume).
-WORKSPACE_RESTORE_VOLUME_MISSING_KEY = "restore_volume_missing"
 # How long a give-back of a Session's unstarted restore Pod waits for that
 # Pod's retirement within one ensure pass; a retirement still waiting for the
 # Pod's process zero then continues on a later pass or in the cleanup sweep.
@@ -10230,11 +10227,11 @@ class ContainerProvisioner:
         expected_runtime_incarnation: str,
         intent_generation: int | None = None,
         _recovery_receipt: ContainerRecoveryCleanup | None = None,
-        respect_job_end_hold: bool = False,
+        respect_end_snapshot_hold: bool = False,
     ) -> WorkspaceCleanupOutcome:
         """Idempotently reconcile one durable cleanup intent to settlement.
 
-        ``respect_job_end_hold`` is the background clean-up's: it leaves a
+        ``respect_end_snapshot_hold`` is the background clean-up's: it leaves a
         finished job's intent to the request that ended the job while that
         request holds it for its snapshot read, and an ending Session's to
         its End until that has its snapshot or the Pod has stopped. The
@@ -10253,7 +10250,7 @@ class ContainerProvisioner:
                 expected_runtime_incarnation=expected_runtime_incarnation,
                 intent_generation=intent_generation,
                 _recovery_receipt=_recovery_receipt,
-                respect_job_end_hold=respect_job_end_hold,
+                respect_end_snapshot_hold=respect_end_snapshot_hold,
             )
 
     async def _end_snapshot_hold_blocks(
@@ -10404,7 +10401,7 @@ class ContainerProvisioner:
         expected_runtime_incarnation: str,
         intent_generation: int | None = None,
         _recovery_receipt: ContainerRecoveryCleanup | None = None,
-        respect_job_end_hold: bool = False,
+        respect_end_snapshot_hold: bool = False,
     ) -> WorkspaceCleanupOutcome:
         """Reconcile after taking the dedicated cross-replica mutation guard."""
 
@@ -10465,7 +10462,9 @@ class ContainerProvisioner:
             )
         if str(intent.get("target_disposition") or "") == "ambiguous":
             return _WORKSPACE_CLEANUP_RETRYABLE
-        if respect_job_end_hold and await self._end_snapshot_hold_blocks(owner, intent):
+        if respect_end_snapshot_hold and await self._end_snapshot_hold_blocks(
+            owner, intent
+        ):
             return _WORKSPACE_CLEANUP_RETRYABLE
 
         if (
@@ -11019,7 +11018,7 @@ class ContainerProvisioner:
                         owner,
                         expected_runtime_incarnation=str(intent["runtime_incarnation"]),
                         intent_generation=int(intent["intent_generation"]),
-                        respect_job_end_hold=True,
+                        respect_end_snapshot_hold=True,
                     )
                 else:
                     outcome = await self.reconcile_ide_cleanup_intent(

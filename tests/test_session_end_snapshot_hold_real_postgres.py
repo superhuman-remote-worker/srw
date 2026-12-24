@@ -230,7 +230,7 @@ async def test_the_cleanup_leaves_the_pod_while_the_end_reads_the_home_folder(
             WorkspaceOwner.session(case.thread_id),
             expected_runtime_incarnation=str(intent["runtime_incarnation"]),
             intent_generation=int(intent["intent_generation"]),
-            respect_job_end_hold=True,
+            respect_end_snapshot_hold=True,
         )
         seen.append(late.settled)
         return "pod" in case.cluster.objects

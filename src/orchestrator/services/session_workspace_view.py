@@ -19,11 +19,16 @@ from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Any
 
-from orchestrator.services.ssh_gateway_targets import workspace_restore_on_its_way
+from orchestrator.services.ssh_gateway_targets import (
+    STATE_VOLUME_MISSING,
+    STATE_VOLUME_REPLACED,
+    workspace_restore_on_its_way,
+)
 from shared.session_retirement import (
     CLAIM_RETIREMENT_KEY,
     WORKSPACE_RETIREMENT_PENDING_KEY,
 )
+from shared.workspace_disk import RESTORE_VOLUME_MISSING_KEY
 
 #: A wake whose restore Pod the cluster refused waits for its next try.
 REASON_CLUSTER_REFUSED = "cluster_refused"
@@ -31,10 +36,10 @@ REASON_CLUSTER_REFUSED = "cluster_refused"
 #: ready) was given back and waits for its new Pod.
 REASON_START_TIMED_OUT = "start_timed_out"
 #: A wake asks for no Pod: the volume the files are on is gone.
-REASON_VOLUME_MISSING = "volume_missing"
+REASON_VOLUME_MISSING = STATE_VOLUME_MISSING
 #: The same, and another claim has the name of that volume, as after a restore
 #: from a backup: the files may be in it.
-REASON_VOLUME_REPLACED = "volume_replaced"
+REASON_VOLUME_REPLACED = STATE_VOLUME_REPLACED
 #: An idle release held after failing past its point of no return.
 REASON_RELEASE_FAILED = "release_failed"
 #: The same, when its last failure was the snapshot store's.
@@ -53,10 +58,6 @@ _RESTORE_REFUSALS_KEY = "restore_refusals"
 #: (``PostgresDB.give_back_unstarted_stateless_restore_creation``;
 #: ``container_provisioner.WORKSPACE_RESTORE_START_TIMEOUTS_KEY``).
 _RESTORE_START_TIMEOUTS_KEY = "restore_start_timeouts"
-#: The volume a wake did not find, for one released Pod
-#: (``PostgresDB.record_stateless_restore_volume_missing``;
-#: ``container_provisioner.WORKSPACE_RESTORE_VOLUME_MISSING_KEY``).
-_RESTORE_VOLUME_MISSING_KEY = "restore_volume_missing"
 #: ``container_provisioner.WORKSPACE_RUNTIME_CREATION_KEY``.
 _RUNTIME_CREATION_KEY = "_runtime_creation"
 #: The thread statuses of a Session that is not asleep, ended or releasing.
@@ -181,12 +182,7 @@ def session_container_lifecycle(thread: Mapping[str, Any]) -> dict[str, Any] | N
         if workspace_restore_on_its_way(workspace):
             return _view("waking", reason_code=_waking_reason(workspace))
         if asleep:
-            return _view(
-                "waking",
-                reason_code=_volume_reason(
-                    workspace, workspace.get("_runtime_incarnation")
-                ),
-            )
+            return _view("waking", reason_code=wake_volume_reason(workspace))
     return None
 
 
@@ -209,7 +205,7 @@ def _held_release(record: Any) -> dict[str, Any] | None:
 
 def _waking_reason(workspace: Mapping[str, Any]) -> str | None:
     """Why a restore that is on its way waits: its volume is gone
-    (:func:`_volume_reason`), else the later of a counted refusal
+    (:func:`wake_volume_reason`), else the later of a counted refusal
     (``cluster_refused``) and a counted give-back of a restore Pod that did
     not start in time (``start_timed_out``), or None.
 
@@ -217,11 +213,9 @@ def _waking_reason(workspace: Mapping[str, Any]) -> str | None:
     comes first. A record without an ordered time for the other two keeps the
     refusal first.
     """
-    creation = workspace.get(_RUNTIME_CREATION_KEY)
-    if isinstance(creation, Mapping):
-        volume_reason = _volume_reason(workspace, creation.get("replaces_uid"))
-        if volume_reason is not None:
-            return volume_reason
+    volume_reason = wake_volume_reason(workspace)
+    if volume_reason is not None:
+        return volume_reason
     refused = _restore_count(workspace, _RESTORE_REFUSALS_KEY)
     timed_out = _restore_count(workspace, _RESTORE_START_TIMEOUTS_KEY)
     if refused is not None and timed_out is not None:
@@ -242,11 +236,22 @@ def _waking_reason(workspace: Mapping[str, Any]) -> str | None:
     return None
 
 
-def _volume_reason(workspace: Mapping[str, Any], released: Any) -> str | None:
-    """The reason when a wake of the released Pod ``released`` did not find its
-    volume: ``volume_replaced`` when another claim has its name, else
-    ``volume_missing``."""
-    missing = workspace.get(_RESTORE_VOLUME_MISSING_KEY)
+def wake_volume_reason(workspace: Mapping[str, Any]) -> str | None:
+    """The reason when the last wake of this workspace did not find its volume:
+    ``volume_replaced`` when another claim has its name, else
+    ``volume_missing``.
+
+    The record counts only for the Pod that is released now: the one an armed
+    restore replaces, or the one the asleep record still names. Read by the
+    view and by the SSH admit (``session_workspace_access``).
+    """
+    creation = workspace.get(_RUNTIME_CREATION_KEY)
+    released = (
+        creation.get("replaces_uid")
+        if isinstance(creation, Mapping)
+        else workspace.get("_runtime_incarnation")
+    )
+    missing = workspace.get(RESTORE_VOLUME_MISSING_KEY)
     if (
         not isinstance(missing, Mapping)
         or not isinstance(released, str)

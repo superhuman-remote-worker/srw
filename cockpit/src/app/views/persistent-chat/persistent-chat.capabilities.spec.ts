@@ -999,6 +999,11 @@ describe('container session workspace state', () => {
       lines = statusLines(host);
       expect(lines[0]).toContain('jobs.lifecycle.state.release_held');
       expect(lines[0]).toContain('jobs.lifecycle.reason.storeUnreachable');
+
+      // Nothing starts without its storage: the reason alone.
+      chat.containerLifecycle.set(view({state: 'waking', reason_code: 'volume_missing'}));
+      fixture.detectChanges();
+      expect(statusLines(host)[0].trim()).toBe('jobs.lifecycle.reason.volumeMissing');
     } finally {
       fixture.destroy();
       TestBed.resetTestingModule();
@@ -1093,6 +1098,12 @@ describe('container session workspace state', () => {
       expect(host.querySelector('.queued-busy')).toBeNull();
       expect(host.textContent).not.toContain('chat.queue.busy');
       expect(host.textContent).not.toContain('chat.queue.wakingHint');
+
+      // A wake without its storage: nothing brings the workspace back.
+      chat.containerLifecycle.set(view({state: 'waking', reason_code: 'volume_replaced'}));
+      fixture.detectChanges();
+      expect(text('.queued-line')).toBe('chat.queue.waiting');
+      expect(host.querySelector('.queued-busy')).toBeNull();
 
       chat.queueState.set({state: 'queued', park_reason: null, parked_at: null, retryable: false,
         attempts: 0, pending_input: true, pool_stalled: true});

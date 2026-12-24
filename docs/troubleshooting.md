@@ -837,6 +837,53 @@ files may stay now, for example under a longer period, puts the record right.
 Neither works while the period is `0`, because nothing is looked at then. Set
 the longest period, 3650 days, restart the orchestrator, and set `0` again.
 
+## The storage of a workspace is gone or was replaced
+
+**Symptom.** A session that was asleep does not start again. It shows **The
+storage of this workspace is gone.** or **The storage of this workspace was
+replaced. Ask an administrator before you delete it.**, and an SSH connection is
+refused with the same reason. A Job whose workspace is on a volume says the same
+in its panel.
+
+**Cause.** The files are on a volume, and the volume claim they were on is not
+there. *Gone* means that it was deleted, or is being deleted. *Replaced* means
+that another claim has its name. After a restore from a backup every claim has a
+new UID under its old name, so the files are probably in that claim. SRW does not
+start the workspace on it, because only the UID proves whose files it holds.
+
+**Fix.** Look for the claim before anybody ends or deletes the session. Its name is
+`pvc-ws-thread-` with the first 12 characters of the session's id (`pvc-workspace-`
+and those of the Job's id for a Job). For a session, the orchestrator's log says
+once which UID SRW wants. The second command shows the claim that is there:
+
+```bash
+kubectl -n srw logs deploy/srw-orchestrator | grep "cannot wake"
+kubectl -n <workspace-namespace> get pvc <claim> \
+  -o custom-columns=NAME:.metadata.name,UID:.metadata.uid,DELETED:.metadata.deletionTimestamp,PV:.spec.volumeName
+kubectl get pv | grep <claim>
+```
+
+1. Copy the files out, and check the copy.
+   - The claim has another UID: mount it in a pod of your own.
+   - The claim is being deleted (`DELETED` has a time): no new pod can mount it.
+     Keep its volume first with
+     `kubectl patch pv <PV> -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'`
+     and copy the files from the volume when the claim is gone.
+   - There is no claim: a volume in `Released` still has the files. Without one
+     they are gone.
+2. Remove the other claim, if there is one:
+   `kubectl -n <workspace-namespace> delete pvc <claim>`. This deletes the files
+   in it.
+3. End or delete the session, and go on in a new one with the copied files.
+
+In another order files can be lost: Delete of a session that was asleep can remove
+the other claim. While that claim is there, Delete of an ended session is refused
+with 409.
+
+If the claim that SRW wants is there again, do not end the session: the next
+message or SSH connection starts its workspace. A message that was set aside in
+the meantime (**This message couldn't be processed**) needs **Retry**.
+
 ## A Job shows "Workspace start needs attention"
 
 **Symptom.** A Job whose workspace was asleep was resumed, or its IDE was

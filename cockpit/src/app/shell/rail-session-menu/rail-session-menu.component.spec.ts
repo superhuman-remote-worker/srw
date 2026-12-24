@@ -146,6 +146,25 @@ describe('RailSessionMenuComponent', () => {
       expect(component.forceMessageKey()).toBe('sessions.confirmEndStatelessBusy');
     });
 
+    it('asks about the lost storage when only a message waits for it', async () => {
+      const refusal = () => throwError(() => ({
+        status: 409,
+        error: {detail: {code: 'stateless_end_busy', queue_state: 'queued', pending_input: true}},
+      }));
+      const {component, http} = create();
+      const gone = thread({container_lifecycle: {state: 'waking', reason_code: 'volume_replaced'}});
+      http.delete.mockReturnValueOnce(refusal());
+      component.target.set(gone);
+      await component.end();
+      expect(component.forceMessageKey()).toBe('sessions.confirmStorageReplaced');
+
+      http.delete.mockReturnValueOnce(refusal());
+      component.requestDelete();
+      await component.confirmDelete();
+      expect(component.pendingForce()?.action).toBe('delete');
+      expect(component.forceMessageKey()).toBe('sessions.confirmStorageReplaced');
+    });
+
     it('reports the retirement fence as retryable, not as a failure', async () => {
       const {component, http, toast} = create();
       http.delete.mockReturnValueOnce(throwError(() => ({status: 503})));

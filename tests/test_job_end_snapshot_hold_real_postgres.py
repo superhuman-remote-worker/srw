@@ -177,7 +177,7 @@ async def reconcile_held(w, intent):
         WorkspaceOwner.job(str(intent["owner_id"])),
         expected_runtime_incarnation=str(intent["runtime_incarnation"]),
         intent_generation=int(intent["intent_generation"]),
-        respect_job_end_hold=True,
+        respect_end_snapshot_hold=True,
     )
 
 
@@ -524,7 +524,7 @@ async def test_the_tick_delete_of_a_held_job_end_deletes_nothing_and_the_request
 
     async def recorded_reconcile(owner, **kwargs):
         outcome = await reconcile(owner, **kwargs)
-        outcomes.append((kwargs.get("respect_job_end_hold"), outcome))
+        outcomes.append((kwargs.get("respect_end_snapshot_hold"), outcome))
         return outcome
 
     monkeypatch.setattr(
@@ -623,7 +623,7 @@ async def test_in_the_gap_after_the_job_ended_the_sweep_leaves_the_workspace_alo
             w.owner,
             expected_runtime_incarnation=w.runtime,
             intent_generation=int(admitted["intent_generation"]),
-            respect_job_end_hold=True,
+            respect_end_snapshot_hold=True,
         )
         == RETRYABLE
     )

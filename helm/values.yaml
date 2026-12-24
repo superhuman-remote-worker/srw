@@ -3765,7 +3765,7 @@ workspace:
   #     the job, or end or delete the Session and start a new one; after a
   #     restore from a backup copy the files out of the restored claim first,
   #     because deleting a sleeping Session may remove it. While another claim
-  #     has the name, deleting an ended Session answers 503: an operator
+  #     has the name, deleting an ended Session answers 409: an operator
   #     removes that claim first.
   # Pinned Sessions (Sessions with their own agent Pod instead of the
   # stateless executors, see agent.stateless) are the exception for now:

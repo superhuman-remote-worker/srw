@@ -1753,7 +1753,7 @@ class WorkspaceInstanceManager:
                     owner,
                     expected_runtime_incarnation=runtime_incarnation,
                     intent_generation=int(intent["intent_generation"]),
-                    respect_job_end_hold=True,
+                    respect_end_snapshot_hold=True,
                 )
             if isinstance(
                 permit, LifecycleActionPermit
@@ -1848,7 +1848,7 @@ class WorkspaceInstanceManager:
                 owner,
                 expected_runtime_incarnation=runtime,
                 intent_generation=int(intent["intent_generation"]),
-                respect_job_end_hold=True,
+                respect_end_snapshot_hold=True,
             )
             if permit is not None and not await self._permit_external(permit):
                 return False

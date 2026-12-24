@@ -61,6 +61,7 @@ import {
 import { choiceBackend, choiceRequestFields } from '../../views/workspaces/workspace-template-utils';
 import { ApiService } from './api.service';
 import type { SessionQueueState, SessionUnknownToolResultDecision } from '../models/api.model';
+import { waitingMessageQuestionKey } from '../util/vm-lifecycle';
 import { ErrorMessageService } from './error-message.service';
 import { SessionSubmissions } from './session-submissions';
 import { projectSubmissions, restoredPrompt } from './submission-history';
@@ -6220,7 +6221,12 @@ export class PersistentChatService {
         // any running turn; the user was told to End — don't ask about a turn.
         const proceed =
           this.workspaceUpgradeFailed() ||
-          confirm(this.transloco.translate('sessions.confirmEndStatelessBusy'));
+          confirm(
+            this.transloco.translate(
+              waitingMessageQuestionKey(err, this.containerLifecycle()) ??
+                'sessions.confirmEndStatelessBusy',
+            ),
+          );
         return proceed ? this.endSession(true) : 'kept';
       }
       if (this.executionLane() === 'stateless' && this._isRetryableEndFence(err)) {

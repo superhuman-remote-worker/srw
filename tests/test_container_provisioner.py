@@ -3159,7 +3159,7 @@ async def test_dark_reconciler_finishes_every_committed_generation():
     assert cleanup_call.kwargs == {
         "expected_runtime_incarnation": runtime,
         "intent_generation": 1,
-        "respect_job_end_hold": True,
+        "respect_end_snapshot_hold": True,
     }
 
 

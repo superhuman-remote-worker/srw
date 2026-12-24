@@ -269,6 +269,7 @@ from shared.operator_pause_hold import (
     operator_pause_hold_present_sql,
 )
 from shared.workspace_disk import (
+    RESTORE_VOLUME_MISSING_KEY,
     RESUME_REQUIRED,
     SavedVolumeUnproven,
     WorkspaceDiskFullReport,
@@ -521,10 +522,6 @@ def restore_refusal_pause_seconds(given_back: int) -> int:
 # did not become ready within the restore start deadline, or stopped before
 # it was ready, for one released Pod (``replaces_uid``).
 _RESTORE_START_TIMEOUTS_KEY = "restore_start_timeouts"
-
-# A Session's wake stopped before its restore was armed because the claim its
-# files are on is gone, for one released Pod (``replaces_uid``).
-_RESTORE_VOLUME_MISSING_KEY = "restore_volume_missing"
 
 # The creation reservation a cleanup record ``i`` was handed off from, by its
 # number: ``lifecycle_fingerprint.cancelled_creation_generation``, written
@@ -25962,7 +25959,7 @@ class PostgresDB:
                 }
                 workspace[_STATELESS_RUNTIME_CREATION_KEY] = next_marker
                 # The caller found the claim: it is not missing any more.
-                workspace.pop(_RESTORE_VOLUME_MISSING_KEY, None)
+                workspace.pop(RESTORE_VOLUME_MISSING_KEY, None)
                 metadata["workspace_container"] = workspace
                 result = await conn.execute(
                     """
@@ -26024,7 +26021,7 @@ class PostgresDB:
                     marker
                 )
                 # A Pod is asked for only on a volume that is there.
-                workspace.pop(_RESTORE_VOLUME_MISSING_KEY, None)
+                workspace.pop(RESTORE_VOLUME_MISSING_KEY, None)
                 metadata["workspace_container"] = workspace
                 result = await conn.execute(
                     "UPDATE threads SET metadata = $2::jsonb, "
@@ -26557,7 +26554,7 @@ class PostgresDB:
                     )
                 except RuntimeError:
                     return False
-                recorded = workspace.get(_RESTORE_VOLUME_MISSING_KEY)
+                recorded = workspace.get(RESTORE_VOLUME_MISSING_KEY)
                 asleep = (
                     runtime == replaces_uid and workspace.get("status") == "suspended"
                 )
@@ -26573,12 +26570,12 @@ class PostgresDB:
                     and recorded.get("other_claim_uid") == other_claim_uid
                 ):
                     return False
-                workspace[_RESTORE_VOLUME_MISSING_KEY] = {
+                workspace[RESTORE_VOLUME_MISSING_KEY] = {
                     "replaces_uid": replaces_uid,
                     "at": row["database_now"].isoformat(),
                 }
                 if other_claim_uid is not None:
-                    workspace[_RESTORE_VOLUME_MISSING_KEY]["other_claim_uid"] = (
+                    workspace[RESTORE_VOLUME_MISSING_KEY]["other_claim_uid"] = (
                         other_claim_uid
                     )
                 metadata["workspace_container"] = workspace
@@ -26606,7 +26603,7 @@ class PostgresDB:
         except RuntimeError:
             return False
         binding = metadata.get("_workspace_binding")
-        missing = workspace.get(_RESTORE_VOLUME_MISSING_KEY)
+        missing = workspace.get(RESTORE_VOLUME_MISSING_KEY)
         return bool(
             marker is not None
             and _unattempted_restore_of(workspace, marker, released)
@@ -54326,7 +54323,7 @@ class PostgresDB:
                         # deadline were an earlier restore's; this one counts
                         # its own.
                         next_workspace.pop(_RESTORE_START_TIMEOUTS_KEY, None)
-                        next_workspace.pop(_RESTORE_VOLUME_MISSING_KEY, None)
+                        next_workspace.pop(RESTORE_VOLUME_MISSING_KEY, None)
                         if (
                             resume_replaces_uid is not None
                             and volume_uid_from_backing(settled_backing) is not None

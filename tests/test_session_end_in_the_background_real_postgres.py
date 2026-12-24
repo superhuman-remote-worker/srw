@@ -186,7 +186,7 @@ async def test_the_cleanup_leaves_a_pod_it_has_not_seen_stop(
         WorkspaceOwner.session(case.thread_id),
         expected_runtime_incarnation=str(intent["runtime_incarnation"]),
         intent_generation=int(intent["intent_generation"]),
-        respect_job_end_hold=True,
+        respect_end_snapshot_hold=True,
     )
 
     assert not late.settled
@@ -285,7 +285,7 @@ async def test_many_held_ends_do_not_hide_the_one_whose_pod_has_stopped(monkeypa
     assert (first, second, third) == (hold.NOTHING_DONE, hold.DONE, hold.NOTHING_DONE)
     (call,) = provisioner.reconcile_workspace_cleanup_intent.await_args_list
     assert call.args[0].id == stopped["owner_id"]
-    assert call.kwargs["respect_job_end_hold"] is True
+    assert call.kwargs["respect_end_snapshot_hold"] is True
 
 
 # --- An archive that End has read counts -------------------------------------

@@ -25,6 +25,39 @@ export function workspaceLifecycleReasonKey(reason: string): string {
 }
 
 /**
+ * Whether the workspace waits for storage that is gone or was replaced:
+ * nothing starts then, whatever the state says, until a person finds it.
+ */
+export function workspaceStorageLost(lifecycle: WorkspaceLifecycleView | null | undefined): boolean {
+  return lifecycle?.reason_code === 'volume_missing' || lifecycle?.reason_code === 'volume_replaced';
+}
+
+/**
+ * The question before a stateless End or Delete is forced
+ * (`409 stateless_end_busy`) when no turn can run, because all that is busy is
+ * a message that waits for lost storage; null for the usual question.
+ */
+export function waitingMessageQuestionKey(
+  err: unknown,
+  lifecycle: WorkspaceLifecycleView | null | undefined,
+): string | null {
+  if (!workspaceStorageLost(lifecycle)) return null;
+  const detail = (err as {
+    error?: {detail?: {code?: unknown; queue_state?: unknown; pending_input?: unknown}};
+  } | null)?.error?.detail;
+  if (
+    detail?.code !== 'stateless_end_busy' ||
+    detail.queue_state === 'leased' ||
+    detail.pending_input !== true
+  ) {
+    return null;
+  }
+  return lifecycle?.reason_code === 'volume_replaced'
+    ? 'sessions.confirmStorageReplaced'
+    : 'sessions.confirmStorageGone';
+}
+
+/**
  * When the workspace entered its state, as a date the date pipe can format;
  * null when the view has no time or one that is not a date (the pipe throws
  * on such a string).

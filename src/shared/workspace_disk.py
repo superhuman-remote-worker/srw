@@ -295,6 +295,14 @@ def volume_from_backing(backing_id: Any) -> tuple[str, str] | None:
         return None
 
 
+#: The key of a Session's ``workspace_container`` record under which a wake
+#: says that it did not find the volume the files are on:
+#: ``{"replaces_uid", "at"[, "other_claim_uid"]}``, for one released Pod
+#: (written by the orchestrator's
+#: ``PostgresDB.record_stateless_restore_volume_missing``).
+RESTORE_VOLUME_MISSING_KEY = "restore_volume_missing"
+
+
 class SavedVolumeUnproven(Exception):
     """No record proves that a Session's files are on the claim it is bound to.
 

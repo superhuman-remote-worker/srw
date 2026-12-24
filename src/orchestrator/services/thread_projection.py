@@ -28,7 +28,6 @@ from orchestrator.services.container_provisioner import (
     WORKSPACE_CREATION_RESERVATION_CONTEXT_KEY,
     WORKSPACE_RESTORE_REFUSALS_KEY,
     WORKSPACE_RESTORE_START_TIMEOUTS_KEY,
-    WORKSPACE_RESTORE_VOLUME_MISSING_KEY,
     WORKSPACE_RUNTIME_CREATION_KEY,
     WORKSPACE_RUNTIME_INCARNATION_KEY,
 )
@@ -54,6 +53,7 @@ from shared.session_retirement import (
 )
 from shared.session_pending_memory import SESSION_PENDING_MEMORY_KEY
 from shared.tool_catalog import TOOL_REGISTRY
+from shared.workspace_disk import RESTORE_VOLUME_MISSING_KEY
 from shared.workspace_upgrade import (
     SEED_FROM_KEY,
     VM_UPGRADE_SEED_KEY,
@@ -170,7 +170,7 @@ def redact_thread_metadata(thread: dict[str, Any]) -> dict[str, Any]:
         SEED_FROM_KEY,
         WORKSPACE_RESTORE_REFUSALS_KEY,
         WORKSPACE_RESTORE_START_TIMEOUTS_KEY,
-        WORKSPACE_RESTORE_VOLUME_MISSING_KEY,
+        RESTORE_VOLUME_MISSING_KEY,
         WORKSPACE_RUNTIME_CREATION_KEY,
         WORKSPACE_CREATION_RESERVATION_CONTEXT_KEY,
         WORKSPACE_CREATION_CLAIM_TOKEN_CONTEXT_KEY,

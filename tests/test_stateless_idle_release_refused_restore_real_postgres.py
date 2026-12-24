@@ -1240,7 +1240,7 @@ async def test_a_delete_after_a_refusal_takes_away_no_claim_that_is_not_the_sess
     for _ in range(2):
         with pytest.raises(HTTPException) as kept:
             await idle.end_or_delete(database, case, permanent=True)
-        assert kept.value.status_code == 503
+        assert (kept.value.status_code, kept.value.detail) == idle.DELETE_REFUSED
         assert case.cluster.objects["pvc"] is claim
         # Refused before anything was written: Resume is still open.
         assert await database.get_thread(case.thread_id) == before

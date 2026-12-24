@@ -684,6 +684,92 @@ async def test_admit_on_a_sleeping_session_with_a_volume_wakes_it(gateway, lease
     assert leases.calls == []
 
 
+def without_its_volume(status, *, armed, released=POD_UID, **other):
+    """Asleep on a volume, or its restore armed; a wake of the Pod
+    ``released`` found that the volume is not there."""
+    thread = asleep(status)
+    thread["metadata"]["_workspace_binding"] = {
+        "backing_id": "k8s-pvc:agent-workspaces:workspace-22222222"
+    }
+    workspace = thread["metadata"]["workspace_container"]
+    workspace["restore_volume_missing"] = {
+        "replaces_uid": released,
+        "at": "2026-12-24T03:00:00+00:00",
+        **other,
+    }
+    if armed:
+        workspace.update(
+            {
+                "status": "deleted",
+                "_runtime_incarnation": None,
+                "_runtime_creation": {
+                    "mode": "restore",
+                    "attempted": False,
+                    "replaces_uid": POD_UID,
+                },
+            }
+        )
+    return thread
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "armed"),
+    [("suspended", False), ("awaiting_user", False), ("awaiting_user", True)],
+    ids=["asleep", "woken", "restore-armed"],
+)
+@pytest.mark.parametrize(
+    ("other", "state"),
+    [
+        ({}, "volume_missing"),
+        ({"other_claim_uid": NEW_POD_UID}, "volume_replaced"),
+    ],
+)
+async def test_a_session_whose_volume_is_gone_is_not_told_to_reconnect(
+    gateway, leases, status, armed, other, state
+):
+    """No reconnect helps. The ensure still runs, for a claim that is there
+    again: its pass clears the record and the next connection waits."""
+    store = Store(leases, without_its_volume(status, armed=armed, **other))
+    store.wake_suspended_stateless_thread_for_access.return_value = (
+        status == "suspended"
+    )
+    scheduled = []
+
+    answer = await call(gateway, route(gateway, store, scheduled=scheduled))
+
+    assert answer == {"state": state}
+    assert scheduled == [THREAD]
+    assert leases.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("armed", "state"), [(False, "waking"), (True, "restoring")])
+async def test_a_missing_volume_of_an_earlier_pod_does_not_stop_a_connection(
+    gateway, leases, armed, state
+):
+    thread = without_its_volume("awaiting_user", armed=armed, released=NEW_POD_UID)
+    store = Store(leases, thread)
+
+    assert await call(gateway, route(gateway, store, scheduled=[])) == {"state": state}
+
+
+@pytest.mark.asyncio
+async def test_a_wake_that_loses_to_an_end_says_ended_also_without_the_volume(
+    gateway, leases
+):
+    thread = without_its_volume("suspended", armed=False)
+    ended = {**thread, "status": "ended"}
+    store = Store(leases, thread, ended)
+    store.wake_suspended_stateless_thread_for_access.return_value = False
+    scheduled = []
+
+    answer = await call(gateway, route(gateway, store, scheduled=scheduled))
+
+    assert answer == {"state": "ended"}
+    assert scheduled == []
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("backing_id", ["docker:22222222", "", None])
 async def test_admit_on_a_session_bound_to_no_pod_answers_live_and_takes_no_lease(

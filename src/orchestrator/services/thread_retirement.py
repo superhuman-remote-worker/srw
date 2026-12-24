@@ -13,24 +13,25 @@ import logging
 import os
 import time
 from typing import Any, Literal
-from uuid import UUID, uuid5
+from uuid import UUID
 
 from fastapi import HTTPException
 import httpx
 
 from orchestrator.database.postgres import OfficerPostLifecycleConflict
+from orchestrator.database.session_end_snapshot_hold import session_end_snapshot_name
 from orchestrator.services import (
     officer_post_lifecycle as officer_post_lifecycle_service,
 )
 from orchestrator.services.cloud import SessionFolderHandle
 from orchestrator.services.cloud.errors import FeatureNotAvailable
+from orchestrator.services.cloud_mount_sidecar import recorded_sidecar_plan
 from orchestrator.services.cloud_stage_authority import (
     _capture_cloud_stage_authority,
     _retirement_stage_event_from_receipt as retirement_stage_event_from_receipt,
 )
 from orchestrator.services.container_idle_settings import container_idle_wait_seconds
 from orchestrator.services.container_provisioner import (
-    WORKSPACE_RESTORE_VOLUME_MISSING_KEY,
     WORKSPACE_RUNTIME_INCARNATION_KEY,
     WorkspaceCleanupOutcome,
     WorkspaceRuntimeAuthorityError,
@@ -42,6 +43,7 @@ from orchestrator.services.pinned_retirement import PinnedRetirementOperations
 from orchestrator.services.pinned_k8s_effect import PINNED_AUTHORITY_FINALIZER
 from orchestrator.services.session_provisioner import ensure_session_workspace
 from orchestrator.services.session_runtime_admission import thread_runtime_authority
+from orchestrator.services.session_workspace_view import REASON_VOLUME_REPLACED
 from orchestrator.services.snapshot_service import snapshot_limit_seconds
 from orchestrator.services.stateless_workspace_gate import (
     declared_thread_workspace_backend,
@@ -69,7 +71,11 @@ from orchestrator.services.vm_workspace_recovery_store import (
     complete_vm_cleanup_permit,
 )
 from shared.pinned_session_identity import PinnedSessionBinding
-from shared.workspace_disk import volume_from_backing, volume_uid_from_backing
+from shared.workspace_disk import (
+    RESTORE_VOLUME_MISSING_KEY,
+    volume_from_backing,
+    volume_uid_from_backing,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -518,7 +524,7 @@ def _restore_stopped_without_its_volume(workspace: Any) -> str | None:
     if not isinstance(workspace, Mapping):
         return None
     creation = workspace.get("_runtime_creation")
-    missing = workspace.get(WORKSPACE_RESTORE_VOLUME_MISSING_KEY)
+    missing = workspace.get(RESTORE_VOLUME_MISSING_KEY)
     if (
         not isinstance(creation, Mapping)
         or not isinstance(missing, Mapping)
@@ -590,7 +596,8 @@ async def _refuse_a_delete_over_another_claim(
 
     A Delete does not take it away (after a restore from a backup the files
     may be in it), and must not capture it either: the captured UID stays, and
-    the Delete could not finish once that claim is gone.
+    the Delete could not finish once that claim is gone. 409, not a retryable
+    503: only an operator who takes that claim away helps.
     """
 
     volume = volume_from_backing(backing_id)
@@ -611,8 +618,14 @@ async def _refuse_a_delete_over_another_claim(
     if isinstance(retired, Mapping) and str(retired.get("pvc_uid")) == other_claim:
         return
     raise HTTPException(
-        status_code=503,
-        detail="Settled workspace permanent cleanup is incomplete",
+        status_code=409,
+        detail={
+            "code": REASON_VOLUME_REPLACED,
+            "message": (
+                "The storage of this workspace was replaced. "
+                "Ask an administrator before you delete it."
+            ),
+        },
     )
 
 
@@ -711,7 +724,6 @@ async def reconcile_stateless_thread_retirement(
     _build_agent_cloud_mount = dependencies.build_agent_cloud_mount
     _stateless_retirement_marker = stateless_retirement_marker
 
-    from orchestrator.services.agent_cloud_mounts import recorded_delivery
     from orchestrator.services.stateless_session_retirement import (
         ShellRetirementUnavailable,
         retire_stateless_session_shell,
@@ -1510,7 +1522,15 @@ async def reconcile_stateless_thread_retirement(
                         await postgres_db.get_thread(thread_id)
                     ),
                 }
-            if pod_is_dead and recorded_delivery(current_metadata):
+            # A client in the workspace keeps such files in the home folder, on
+            # the volume. The caches of the Pod's own sidecars went with it.
+            if pod_is_dead and any(
+                mount.get("access") != "read_only"
+                for mount in (recorded_sidecar_plan(current_metadata) or {}).get(
+                    "mounts"
+                )
+                or ()
+            ):
                 logger.warning(
                     "Session %s falls asleep after its workspace stopped by "
                     "itself: files of its cloud folder that were not uploaded "
@@ -1859,11 +1879,8 @@ async def reconcile_stateless_thread_retirement(
                 status_code=503,
                 detail="Required snapshot identity is malformed",
             )
-        return str(
-            uuid5(
-                thread_uuid,
-                f"srw:session-end-terminal-snapshot:v1:{terminal_token}:{runtime}",
-            )
+        return session_end_snapshot_name(
+            thread_uuid, terminal_token=terminal_token, runtime_incarnation=runtime
         )
 
     async def _snapshot_ack() -> bool:
@@ -3539,6 +3556,12 @@ async def _end_thread_flow_owned(
                         status_code=503,
                         detail="Terminal workspace snapshot cleanup is unavailable",
                     )
+                # The files were on a volume, so the Delete goes on. An archive
+                # from before stays without a record, and the clean-up takes
+                # none of those.
+                store_was_silent = not snapshot_service.is_available and getattr(
+                    snapshot_service, "needs_reprobe", False
+                )
                 if (
                     snapshot_service.is_available
                     and not await snapshot_service.delete_snapshot(
@@ -3599,6 +3622,14 @@ async def _end_thread_flow_owned(
                     )
                 await _delete_auxiliary_state(fresh_thread)
                 await postgres_db.delete_thread(thread_id)
+                if store_was_silent:
+                    logger.warning(
+                        "Session %s was deleted while the snapshot store did not "
+                        "answer: archives of it may still be in the bucket under "
+                        "threads/%s/, and nothing removes them any more",
+                        thread_id,
+                        thread_id,
+                    )
                 return {"status": "deleted"}
             return {"status": "ended"}
     except asyncio.TimeoutError as exc:

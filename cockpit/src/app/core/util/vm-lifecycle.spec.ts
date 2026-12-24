@@ -1,5 +1,11 @@
 import {describe, expect, it} from 'vitest';
-import {jobRunsInVm, workspaceLifecycleReasonKey, workspaceLifecycleSince} from './vm-lifecycle';
+import {
+  jobRunsInVm,
+  waitingMessageQuestionKey,
+  workspaceLifecycleReasonKey,
+  workspaceLifecycleSince,
+  workspaceStorageLost,
+} from './vm-lifecycle';
 
 describe('workspaceLifecycleReasonKey', () => {
   it('maps the reasons a container workspace is held for', () => {
@@ -52,6 +58,39 @@ describe('workspaceLifecycleSince', () => {
     expect(workspaceLifecycleSince({state: 'suspended', since: 42 as unknown as string})).toBeNull();
     expect(workspaceLifecycleSince(null)).toBeNull();
     expect(workspaceLifecycleSince(undefined)).toBeNull();
+  });
+});
+
+describe('workspaceStorageLost', () => {
+  it('knows the two reasons that no start follows', () => {
+    expect(workspaceStorageLost({state: 'waking', reason_code: 'volume_missing'})).toBe(true);
+    expect(workspaceStorageLost({state: 'waking', reason_code: 'volume_replaced'})).toBe(true);
+    expect(workspaceStorageLost({state: 'waking', reason_code: 'cluster_refused'})).toBe(false);
+    expect(workspaceStorageLost({state: 'waking'})).toBe(false);
+    expect(workspaceStorageLost(null)).toBe(false);
+    expect(workspaceStorageLost(undefined)).toBe(false);
+  });
+});
+
+describe('waitingMessageQuestionKey', () => {
+  const busy = (detail: Record<string, unknown>) =>
+    ({status: 409, error: {detail: {code: 'stateless_end_busy', queue_state: 'queued', pending_input: true, ...detail}}});
+  const gone = {state: 'waking', reason_code: 'volume_missing'};
+
+  it('names the storage when only a message waits for it', () => {
+    expect(waitingMessageQuestionKey(busy({}), gone)).toBe('sessions.confirmStorageGone');
+    expect(waitingMessageQuestionKey(busy({}), {state: 'waking', reason_code: 'volume_replaced'}))
+      .toBe('sessions.confirmStorageReplaced');
+  });
+
+  it('leaves the usual question when a turn may run or the storage is there', () => {
+    // The list can be older than the refusal: the claim is back and a turn runs.
+    expect(waitingMessageQuestionKey(busy({queue_state: 'leased'}), gone)).toBeNull();
+    expect(waitingMessageQuestionKey(busy({pending_input: false, pending_control: true}), gone)).toBeNull();
+    expect(waitingMessageQuestionKey(busy({}), {state: 'waking', reason_code: 'cluster_refused'})).toBeNull();
+    expect(waitingMessageQuestionKey(busy({}), null)).toBeNull();
+    expect(waitingMessageQuestionKey({status: 409, error: {detail: {code: 'turn_in_flight'}}}, gone)).toBeNull();
+    expect(waitingMessageQuestionKey(null, gone)).toBeNull();
   });
 });
 

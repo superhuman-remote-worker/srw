@@ -27,6 +27,7 @@ import {
 import {PersistentChatService, endRefusedForUploads} from '../../core/services/persistent-chat.service';
 import {classifyResumeError} from '../../core/services/resume-error';
 import {SessionListService} from '../../core/services/session-list.service';
+import {waitingMessageQuestionKey} from '../../core/util/vm-lifecycle';
 import {AppButtonComponent} from '../../ui/button';
 import {copyText} from '../../ui/copy-field/copy-text';
 import {AppDialogComponent} from '../../ui/dialog';
@@ -440,7 +441,8 @@ export class RailSessionMenuComponent implements AfterViewInit, OnDestroy {
       const busy = force ? null : busyCode(e);
       if (busy) {
         const messageKey =
-          busy === 'turn_in_flight' ? 'sessions.confirmEndMidTurn' : 'sessions.confirmEndStatelessBusy';
+          waitingMessageQuestionKey(e, thread.container_lifecycle) ??
+          (busy === 'turn_in_flight' ? 'sessions.confirmEndMidTurn' : 'sessions.confirmEndStatelessBusy');
         this.pendingForce.set({thread, action: 'end', messageKey});
         return;
       }
@@ -463,7 +465,9 @@ export class RailSessionMenuComponent implements AfterViewInit, OnDestroy {
       );
     } catch (e) {
       if (!force && busyCode(e)) {
-        this.pendingForce.set({thread, action: 'delete', messageKey: 'sessions.confirmForceDelete'});
+        const messageKey =
+          waitingMessageQuestionKey(e, thread.container_lifecycle) ?? 'sessions.confirmForceDelete';
+        this.pendingForce.set({thread, action: 'delete', messageKey});
         return;
       }
       if ((e as {status?: number})?.status === 503) {

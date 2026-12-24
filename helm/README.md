@@ -1373,8 +1373,15 @@ until a try works. A permanent Delete with force ends the Session.
 finished, or cancelled if it had not stopped anything yet. Workspaces that
 are asleep still come back.
 
+**Before you go back to an earlier version** that does not put Sessions on a
+volume to sleep, switch idle release off and wake every Session that is asleep on
+a volume, with a message or an SSH connection. Do not end them instead: an
+earlier version cannot resume a Session that was ended while it slept on a
+volume.
+
 **When something looks wrong.** See
 [A workspace does not go to sleep](../docs/troubleshooting.md#a-workspace-does-not-go-to-sleep),
+[The storage of a workspace is gone or was replaced](../docs/troubleshooting.md#the-storage-of-a-workspace-is-gone-or-was-replaced),
 [A Job shows "Workspace start needs attention"](../docs/troubleshooting.md#a-job-shows-workspace-start-needs-attention)
 and
 [The IDE says it opened from the Git repository](../docs/troubleshooting.md#the-ide-says-it-opened-from-the-git-repository).
