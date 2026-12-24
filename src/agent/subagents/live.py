@@ -19,6 +19,10 @@ driver:
 * speaks the main agent's answer (``message_agent(reply_to=…)`` → a
   ``commentary`` append with the delegation id) and its steering
   (``message_agent`` without ``reply_to`` → an ``instructions`` append);
+* hands over a question asked before the job had joined the same way, with a
+  word that it waited: the pod keeps it open (``drivers/gpt-live-sip``, the
+  early question) unless it had to give it up (a ``fallback`` row), which makes
+  it a follow-up;
 * takes an answer to a later question as settling the earlier ones still
   open (``covered``): a caller who pauses is cut off, and the voice hands on
   the rest as the next question, which the main agent answers with
@@ -209,6 +213,15 @@ def voice_failure_reason(message: str) -> str:
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _journal_time(value: Any) -> Optional[datetime]:
+    """A journal row's ``created_at``."""
+    try:
+        at = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+    return at if at.tzinfo is not None else None
 
 
 @dataclass(frozen=True)
@@ -1118,6 +1131,7 @@ class LiveVoiceDriver:
                     {
                         "delegation_id": str(row["delegation_id"]),
                         "turn": len(self.transcript.turns),
+                        "asked_at": _journal_time(row.get("created_at")),
                     }
                 )
             elif kind in ("answer", "follow_up") and row.get("delegation_id"):
@@ -1159,7 +1173,11 @@ class LiveVoiceDriver:
                 # there: nothing to answer live, but it is a follow-up.
                 self._note_follow_up(item["delegation_id"], upto_turn=item["turn"])
                 continue
-            await self._raise_question(item["delegation_id"], upto_turn=item["turn"])
+            await self._raise_question(
+                item["delegation_id"],
+                upto_turn=item["turn"],
+                asked_at=item["asked_at"],
+            )
 
     def _request_upto(self, upto_turn: Optional[int]) -> str:
         """What the caller said since the previous delegation (advances the mark)."""
@@ -1236,8 +1254,14 @@ class LiveVoiceDriver:
         }
 
     async def _raise_question(
-        self, delegation_id: str, *, upto_turn: Optional[int] = None
+        self,
+        delegation_id: str,
+        *,
+        upto_turn: Optional[int] = None,
+        asked_at: Optional[datetime] = None,
     ) -> None:
+        """Ask the main agent. ``asked_at``: when the caller asked, for a question
+        from the journal; the time for an answer begins now all the same."""
         if delegation_id in self.questions:
             return
         request = self._request_upto(upto_turn)
@@ -1246,7 +1270,8 @@ class LiveVoiceDriver:
             "delegation_id": delegation_id,
             "request": request,
             "transcript_tail": self.transcript.render(last=_TRANSCRIPT_TAIL_TURNS),
-            "asked_at": now.isoformat(),
+            "asked_at": (asked_at or now).isoformat(),
+            "waited_s": int((now - asked_at).total_seconds()) if asked_at else 0,
             "answer_by": (
                 now + timedelta(seconds=self.settings.answer_timeout_s)
             ).isoformat(),

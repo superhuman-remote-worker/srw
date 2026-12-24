@@ -429,7 +429,7 @@ curl -sS -X POST "https://api.example.com/api/automations" \
 | `prompt` | Required. What each job should do. |
 | `autonomy` | `full`, `review` (default), `partial`, `guided` or `dependent`. |
 | `config_override` | Settings for each job the automation starts. `{"phases": true}` makes each job plan in phases, for long work; without the key each job follows its expert. A value that is neither true nor false is refused with `422`, and so is `false` on an automation that answers live sessions (`trigger_type: live`). Reads show a credential in `llm.extra_headers` as `***`; sent back unchanged, it keeps the stored value. |
-| `job_shape` | The connectors and the workspace of each job, for every trigger type: `{"execution": {"connectors": {"<alias>": {"ref": {"name": "…"}}}}, "workspace": …}`, written as on a [job request](#create-a-job). The connectors you name are the job's whole selection; without `execution` each job gets your default connectors. Leave `workspace` out for the project's default, or send `null` for no workspace. For `trigger_type: live` this decides how soon the agent can help: the voice speaks at once, but the agent can answer its questions only after the workspace has started, which took 40 to 60 seconds in our tests and about 10 with `null`. SRW does not follow the expert's `workspacePreference` here: send the workspace you want. A connector you cannot use is refused with `422` when you save, and a run whose connectors you have lost since is not started (`last_status` says why). For `trigger_type: live` it also takes `voice` and `voice_prompt`: see [Choose the voice of a live job](#choose-the-voice-of-a-live-job). A `PATCH` replaces the whole `job_shape`, so send its other keys again. |
+| `job_shape` | The connectors and the workspace of each job, for every trigger type: `{"execution": {"connectors": {"<alias>": {"ref": {"name": "…"}}}}, "workspace": …}`, written as on a [job request](#create-a-job). The connectors you name are the job's whole selection; without `execution` each job gets your default connectors. Leave `workspace` out for the project's default, or send `null` for no workspace. For `trigger_type: live` this decides [how soon the agent answers](#how-soon-the-agent-answers-in-a-live-job). A connector you cannot use is refused with `422` when you save, and a run whose connectors you have lost since is not started (`last_status` says why). For `trigger_type: live` it also takes `voice` and `voice_prompt`: see [Choose the voice of a live job](#choose-the-voice-of-a-live-job). A `PATCH` replaces the whole `job_shape`, so send its other keys again. |
 | `project_id` | Runs the jobs in a project. You need at least the editor role on it. |
 | `network_tier` | The network of each job the automation starts (see [Network](#network)). Leave it out for the project's default at each run. It is checked when you save the automation and again each time it starts a job; a `PATCH` with `null` removes it. |
 | `enabled` | `false` creates the automation paused. |
@@ -546,6 +546,26 @@ To try again after such an answer or after `fire_limit`, use a new
 | `502` | `handoff_failed` | The job was created and the voice could not take the talk, or its provider refused it. `detail` has its `job_id` and `session_id`. |
 | `502`, `503` | `gateway_refused`, `gateway_failed`, `gateway_unreachable`, `line_not_ready`, `stopping` | The voice gateway or the line's connector did not answer as it should, or SRW is restarting. |
 
+### How soon the agent answers in a live job
+
+The voice speaks at once. Questions it cannot answer itself go to the job's agent,
+which joins the talk when the job has started: after about 10 seconds without a
+workspace, and after 40 to 60 seconds in our tests when a workspace has to start
+first. A question asked before that is not lost: the voice says that the answer
+takes a little longer, and the agent answers it when it joins. The voice gives a
+question up only when the job is over, or has not joined 90 seconds after the talk
+began. It then says that somebody will get back to the caller (the expert's
+`live.texts.fallback`), and the report of a job that still runs lists the question
+as a follow-up.
+
+A live job gets the project's workspace unless you say otherwise, and SRW does not
+follow the expert's `workspacePreference`. For a desk that only answers
+questions, ask for no workspace:
+
+| Job request with `live_session` | `job_shape` of a live automation | Manifest of a live Job |
+|---|---|---|
+| `"workspace": null` | `"workspace": null` | `spec.execution.workspace: null` |
+
 ### Choose the voice of a live job
 
 A live job talks with a person: on the phone, or from a page. What the
@@ -637,6 +657,13 @@ is `409`, and `detail.blockers` lists them (`type` is `automation`, `expert` or
 `default`). For the same reason an expert in use cannot be turned into a voice, or a
 voice into an ordinary expert.
 
+An admin can share a voice with everybody: `PUT /api/experts/{id}` with
+`{"is_global": true}`, or the same field when it is created. Everybody can choose it
+then, and only an admin can change it. Its owner can take it back with `false`, unless
+it is a default voice or other people's automations or experts name it; the `409` lists
+them in `detail.blockers`. Every other kind of expert, and a voice that should stand in
+the shared catalog, is shared with a manifest (`scope: {kind: Catalog, name: shared}`).
+
 #### When a voice fails
 
 An admin can set two voices for the whole installation, in Admin → Defaults or here:
@@ -654,7 +681,7 @@ curl -X PUT "https://api.example.com/api/admin/providers/defaults/live_voice_fal
 
 Name a stored voice with `expert` or a live voice model with `model`; `{"model": ""}`
 clears the setting. A voice that not everybody can use is refused: it must be shared
-with everybody, and none of its models may be restricted.
+with everybody (`is_global`), and none of its models may be restricted.
 `GET /api/admin/providers/defaults/live-voices` says who the two are, in `problem` why
 one of them cannot speak now, and in `backup_helped_7_days` how many talks the backup
 had to help. The backup also has `lines`, every line of the installation with `helps`:

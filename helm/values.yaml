@@ -4240,8 +4240,8 @@ codexProxy:
 #   (agent.pool.buffer and minAgents of at least the number of lines, with
 #   maxAgents above them plus what jobs and chat use): reservedJobSlots does
 #   not hold a slot for a new job, and a chat session can take a warm agent.
-#   Without one, the caller hears the line's no-job fallback until an agent
-#   starts.
+#   Without one, the caller's questions wait until an agent has started. The
+#   voice says so meanwhile, and gives them up after 90 seconds.
 # * Model servers (STT, voice LLM, TTS) are not part of the chart: a profile
 #   names OpenAI-compatible URLs, like any catalog endpoint.
 voiceGateway:

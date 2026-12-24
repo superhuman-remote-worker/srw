@@ -108,7 +108,7 @@ async def open_voice(db: Any, setting: Mapping[str, str]) -> NamedVoice:
         if not row.get("is_global"):
             raise VoiceRefused(
                 f"{named.label} is not shared with everybody, so it can't be a "
-                "system default"
+                "system default. Share it first: Customize → Voice pipelines."
             )
     else:
         model = setting["model"]

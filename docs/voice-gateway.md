@@ -56,8 +56,9 @@ A web page or a device can talk to the same voices without a phone: see
   call is a live job, and a live job waits for an agent like any job. Set
   `agent.pool.buffer` and `agent.pool.minAgents` to at least the number of lines
   and `agent.pool.maxAgents` above them plus what your other jobs and chat
-  sessions use. Without a warm agent the caller hears the line's no-job
-  fallback text until an agent has started.
+  sessions use. Without a warm agent the caller's questions wait until an
+  agent has started, and the voice says so. After 90 seconds it gives them up
+  with the line's fallback text.
 
 ## Configure
 

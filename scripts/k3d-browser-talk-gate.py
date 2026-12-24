@@ -46,7 +46,7 @@ gateway of k3d's Docker network will do):
 
 Each line has a pod of its own, and an installation runs only so many of them
 (connectors.servicePods.maxInstallation): the gate needs one place, and one
-more while idle, busy or phone runs.
+more while early, idle, busy or phone runs.
 
   .venv/bin/python scripts/k3d-browser-talk-gate.py              # the plan
   .venv/bin/python scripts/k3d-browser-talk-gate.py --run \\
@@ -61,6 +61,10 @@ check passed):
                 voice was told what the page knows
   control       the job is asked for words it was never told, and says so
   answer        the same question once the job knows them: they are heard
+  early         the question is asked before the job is there: it is answered
+                once, when the job has come. A second time with a job that has a
+                workspace to start first (40 to 60 s): the voice says that it
+                takes longer, and answers something else meanwhile
   interrupt     a tap, then speech, silences a long reply; its end is never
                 heard, and the next question is answered
   end           the page ends the talk: the session, its cost row, its job, and
@@ -165,6 +169,7 @@ PHASES = {
     "greeting": "said once, in the sound and in the journal",
     "control": "the job is asked for words it was never told",
     "answer": "the same question once the job knows them: they are heard",
+    "early": "a question asked before the job is there is answered when it comes",
     "interrupt": "a tap and speech silence the voice; its rest is never heard",
     "end": "the page ends the talk: session, cost row, job, no sound on disk",
     "hangup": "the page is closed in the middle of a reply; the job ends well",
@@ -181,7 +186,10 @@ PHASES = {
 #: Phases that need an automation whose text the gate may write.
 OWN_TEXT = ("greeting", "control", "answer")
 #: Phases with a line of their own, which needs the gate's project.
-OWN_LINE = ("idle", "busy", "phone")
+OWN_LINE = ("early", "idle", "busy", "phone")
+#: ``no_job_fallback_s`` of the line of ``early``: a job without a workspace is
+#: there after 6 to 9 s, and the line's own 8 s would come after it.
+EARLY_LINE_S = 3
 #: How long the line of ``idle`` waits before it hangs up.
 IDLE_S = 12
 PHONE_SCENARIOS = ("no-automation", "cancel", "human", "missed")
@@ -366,7 +374,9 @@ def plan(args: argparse.Namespace) -> tuple[list[str], dict[str, str]]:
         out["busy"] = "needs --one-place-voice"
     if args.automation:
         out |= dict.fromkeys(OWN_TEXT, "changes the automation's text")
-        out["idle"] = "needs a line of the gate's own: --voice"
+        out |= dict.fromkeys(
+            ("early", "idle"), "needs a line of the gate's own: --voice"
+        )
     return [name for name in names if name not in out], out
 
 
@@ -399,8 +409,8 @@ def refusal(args: argparse.Namespace) -> str | None:
         return "--run needs a line: --voice, --connector or --automation"
     if args.automation and set(names) & set(OWN_TEXT):
         return f"{', '.join(OWN_TEXT)} write the automation's text: not --automation"
-    if "idle" in names and not args.voice:
-        return "idle makes a line of its own: it needs --voice"
+    if {"early", "idle"} & set(names) and not args.voice:
+        return "early and idle make a line of their own: they need --voice"
     if "busy" in names and not args.one_place_voice:
         return "busy needs --one-place-voice, a voice that takes one talk"
     if "gateway-gone" in names and not args.restart_gateway:
@@ -431,7 +441,9 @@ LIVE_VOICES_SQL = (
 def session_sql(session_id: str) -> str:
     return (
         "SELECT json_build_object('status', status, 'job_id', job_id, 'attached', "
-        "attached_at IS NOT NULL, 'close_reason', close_reason, 'error', error, "
+        "attached_at IS NOT NULL, 'attached_at', extract(epoch FROM attached_at), "
+        "'accepted_at', extract(epoch FROM accepted_at), "
+        "'close_reason', close_reason, 'error', error, "
         "'seconds', usage_seconds, 'place', metadata->>'place') "
         f"FROM live_sessions WHERE id = {sql_literal(session_id)};\n"
     )
@@ -440,7 +452,8 @@ def session_sql(session_id: str) -> str:
 def journal_sql(session_id: str) -> str:
     return (
         "SELECT coalesce(json_agg(json_build_object('kind', kind, 'speaker', speaker, "
-        "'text', coalesce(text, ''), 'delegation', delegation_id) ORDER BY id), '[]') "
+        "'text', coalesce(text, ''), 'delegation', delegation_id, 'event', event_id, "
+        "'at', extract(epoch FROM created_at)) ORDER BY id), '[]') "
         f"FROM live_session_events WHERE session_id = {sql_literal(session_id)};\n"
     )
 
@@ -698,6 +711,8 @@ class Gate(base.LiveGate):
         self.start_token: dict[str, str] = {}
         self.jobs_token: dict[str, str] = {}
         self._used: set[str] = set()
+        #: The line of each automation the gate made.
+        self.lines: dict[str, str] = {}
         self.greeting_words, self.secret = self.words(), self.words()
 
     def words(self) -> str:
@@ -854,7 +869,7 @@ class Gate(base.LiveGate):
         live = {}
         if self.scripted:
             live["greeting"] = GREETING.format(words=self.greeting_words)
-        return await self.create(
+        automation = await self.create(
             f"the automation of the {name}",
             "/api/automations",
             {
@@ -869,6 +884,8 @@ class Gate(base.LiveGate):
                 "job_shape": self.shape(LINE_ALIAS, line),
             },
         )
+        self.lines[automation] = line
+        return automation
 
     @contextlib.asynccontextmanager
     async def another_line(self, name: str, voice: str, **config: Any) -> Any:
@@ -948,22 +965,17 @@ class Gate(base.LiveGate):
             )
         return talk
 
-    async def open_talk(self, place: str, *, briefing: str = "") -> Talk:
-        """Start a talk, hear the greeting and wait for the job."""
+    async def begin(self, place: str, *, briefing: str = "") -> Talk:
+        """Start a talk and be let in, nothing more."""
         started, key = time.monotonic(), uuid.uuid4().hex
         status, answer = await self.ask_for_a_talk(place, briefing=briefing, key=key)
         if status != 201:
             raise RuntimeError(f"the talk did not start: HTTP {status} {answer}")
         talk = await self.connect(answer, place, key)
         talk.started = started
-        page = talk.page
-        if not await page.until(lambda: page.loud or page.closed.is_set(), 30):
-            raise RuntimeError(
-                f"nothing was heard in 30 s; the page was told {page.said}, "
-                f"{page.errors}"
-            )
-        greeted = page.loud[0] - started if page.loud else 0.0
+        return talk
 
+    async def job_is_there(self, talk: Talk) -> None:
         async def attached() -> bool:
             row = await self.session(talk)
             if row.get("attached"):
@@ -976,6 +988,18 @@ class Gate(base.LiveGate):
                 f"no job attached to the talk in {self.args.attach_timeout:.0f} s: "
                 f"{await self.session(talk)}"
             )
+
+    async def open_talk(self, place: str, *, briefing: str = "") -> Talk:
+        """Start a talk, hear the greeting and wait for the job."""
+        talk = await self.begin(place, briefing=briefing)
+        started, page = talk.started, talk.page
+        if not await page.until(lambda: page.loud or page.closed.is_set(), 30):
+            raise RuntimeError(
+                f"nothing was heard in 30 s; the page was told {page.said}, "
+                f"{page.errors}"
+            )
+        greeted = page.loud[0] - started if page.loud else 0.0
+        await self.job_is_there(talk)
         await page.quiet()
         print(
             f"  talk: job {talk.job_id}, greeting after {greeted:.1f} s, job there "
@@ -1182,6 +1206,113 @@ class Gate(base.LiveGate):
             "the voice itself was not told them",
             ASK_SECRET in first and not holds(first, self.secret),
             first[:300],
+        )
+        await self.finish(talk)
+
+    async def early(self) -> None:
+        """The person speaks as soon as the page is let in, as people do."""
+        async with self.another_line(
+            "early", self.args.voice, no_job_fallback_s=EARLY_LINE_S
+        ):
+            await self.tell_the_job(SECRET.format(words=self.secret))
+            await self.early_question("without a workspace", wait=False)
+            shape = self.shape(LINE_ALIAS, self.lines[self.automation])
+            del shape["workspace"]  # the project's default, which has to start
+            await self.change(
+                "the automation",
+                f"/api/automations/{self.automation}",
+                {"job_shape": shape},
+            )
+            await self.early_question("with a workspace to start", wait=True)
+
+    async def early_question(self, name: str, *, wait: bool) -> None:
+        """``wait``: the job takes long enough for a second question."""
+        talk = await self.begin("early")
+        page, about = talk.page, f"{name}: "
+        await page.say(
+            self.models.question(self.speech, ASK_SECRET, delegate(ASK_SECRET))
+        )
+
+        async def row_of(*kinds: str) -> dict[str, Any] | None:
+            rows = await self.journal(talk)
+            return next(
+                (r for r in rows if r["kind"] in kinds and r["delegation"]), None
+            )
+
+        asked = await self.poll(lambda: row_of("delegation"), 20)
+        if asked is None:
+            raise RuntimeError(f"the voice handed nothing over; {page.said}")
+        if wait:
+            line = await self.poll(lambda: row_of("instruction"), EARLY_LINE_S + 15)
+            self.check(
+                about + "the driver says that it takes longer",
+                line and line["speaker"] == "recorder",
+                await self.journal(talk),
+            )
+            words = self.words()
+            await self.check_answer(
+                about + "the voice answers something else meanwhile",
+                talk,
+                "Is there a garden?",
+                f"Yes, behind the {words}.",
+                words,
+            )
+            self.check(
+                about + "all that before the job was there",
+                not (await self.session(talk)).get("attached"),
+                await self.session(talk),
+            )
+            told_to_wait = line and await page.until(
+                lambda: any(
+                    line["text"] in str(messages[-1].get("content"))
+                    for messages in self.models.llm_requests
+                ),
+                30,
+            )
+            self.check(about + "the voice is told so, in a pause", told_to_wait)
+        await self.job_is_there(talk)
+        answered = await self.unless_stuck(
+            talk.job_id,
+            page.until(
+                lambda: holds(page.voice_said(), self.secret) or page.closed.is_set(),
+                self.args.answer_timeout,
+            ),
+        )
+        heard_after = time.monotonic() - talk.started
+        if answered:
+            await page.quiet(timeout=20, after=time.monotonic())
+        await asyncio.sleep(3)  # a second time would come now
+        row, rows = await self.session(talk), await self.journal(talk)
+        about_it = [r for r in rows if r["delegation"] == asked["delegation"]]
+        began = row["accepted_at"]
+        print(
+            f"  early, {name}: handed over after {asked['at'] - began:.1f} s, job "
+            f"there after {row['attached_at'] - began:.1f} s, answer after "
+            f"{heard_after:.1f} s"
+        )
+        self.check(
+            about + "it was asked before the job was there",
+            asked["at"] < row["attached_at"],
+            row,
+        )
+        sound = await page.words()
+        self.check(
+            about + "the job's answer is heard once",
+            times_said(sound, self.secret) == 1,
+            f"{times_said(sound, self.secret)} times; the page was told {page.said}",
+        )
+        self.check(
+            about + "it is the job's answer to that question",
+            any(
+                r["kind"] == "answer" and holds(r["text"], self.secret)
+                for r in about_it
+            ),
+            about_it,
+        )
+        self.check(
+            about + "nobody told the person not to wait",
+            not any(r["kind"] in ("fallback", "follow_up") for r in rows),
+            about_it,
         )
         await self.finish(talk)
 

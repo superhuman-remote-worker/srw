@@ -1690,21 +1690,28 @@ class SubagentRuntime:
             for q in run.questions
             if q.get("status") == "open" and q is not question
         ]
+        view = {
+            key: question.get(key)
+            for key in (
+                "delegation_id",
+                "request",
+                "transcript_tail",
+                "asked_at",
+                "answer_by",
+            )
+        }
+        if question.get("waited_s", 0) > 0:
+            view["waited"] = (
+                f"The caller asked this {question['waited_s']} s ago, before it "
+                "could reach you, and still waits: answer it first. "
+                "transcript_tail includes what was said since."
+            )
         return {
             "result": "question",
             "handle": run.handle,
             "subagent_type": run.subagent_type,
             "status": run.status,
-            "question": {
-                key: question.get(key)
-                for key in (
-                    "delegation_id",
-                    "request",
-                    "transcript_tail",
-                    "asked_at",
-                    "answer_by",
-                )
-            },
+            "question": view,
             "other_open_questions": still_open,
             "how_to_answer": (
                 "message_agent(handle, message=<the answer in plain words for "

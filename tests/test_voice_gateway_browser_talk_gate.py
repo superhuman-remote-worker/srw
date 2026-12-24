@@ -17,6 +17,7 @@ import importlib.util
 import json
 import re
 import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -36,15 +37,24 @@ _spec = importlib.util.spec_from_file_location("k3d_browser_talk_gate", _SCRIPT)
 gate = sys.modules[_spec.name] = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(gate)
 
+
+class Journal(list):
+    """A talk's rows, each with what every row has."""
+
+    def append(self, row: dict) -> None:
+        super().append({"delegation": None, "event": None, "at": time.time(), **row})
+
+
 KEY = "gateway-key"
 VOICE, ONE_PLACE = "gate-models", "gate-one-place"
 
 
 class Stand:
-    """SRW around the gateway. ``fault`` is what it does wrong."""
+    """SRW around the gateway. ``fault`` is what it does wrong. ``joins`` is when
+    a job is there: without a workspace, and with one to start first."""
 
-    def __init__(self, run, fault: str = "") -> None:
-        self.run, self.fault = run, fault
+    def __init__(self, run, fault: str = "", joins=(0.3, 0.3)) -> None:
+        self.run, self.fault, self.joins = run, fault, joins
         self.fixtures: dict[str, tuple[str, dict]] = {}
         self.deleted: list[str] = []
         self.tokens: dict[str, list[str]] = {}
@@ -162,6 +172,8 @@ class Stand:
             "job_id": job,
             "status": "active",
             "attached": False,
+            "attached_at": None,
+            "accepted_at": time.time(),
             "close_reason": None,
             "error": None,
             "seconds": None,
@@ -230,7 +242,10 @@ class Stand:
     # -- the line's pod and the job ----------------------------------------------
 
     async def talk(self, row: dict, greeting: str, automation: dict, config: dict):
-        journal, count = row["journal"], 0
+        journal, count = Journal(), 0
+        row["journal"] = journal
+        there = asyncio.Event()
+        starts = "workspace" not in automation["job_shape"]
         ws = await self.http.ws_connect(
             self.api.make_url(f"/v1/live/sessions/{row['provider']}/attach"),
             headers={"Authorization": f"Bearer {KEY}"},
@@ -243,8 +258,9 @@ class Stand:
             await ws.send_json({**event, "content": content, **more})
 
         async def attach() -> None:
-            await asyncio.sleep(0.3)
-            row["attached"] = True
+            await asyncio.sleep(self.joins[starts])
+            row["attached"], row["attached_at"] = True, time.time()
+            there.set()
             if self.fault == "greets-twice":
                 await append("instructions", f'Say exactly: "{greeting}"')
 
@@ -253,6 +269,13 @@ class Stand:
                 r["text"] for r in reversed(journal) if r["speaker"] == "caller"
             )
             await asyncio.sleep(0.5)
+            if not there.is_set():
+                early = asyncio.create_task(not_there_yet(delegation))
+                helpers.append(early)
+                await there.wait()
+                early.cancel()
+                if self.fault == "gives-up":
+                    return
             text = "I do not know that."
             known = re.search(r"code word for the key box is: ([a-z ]+)", known_text())
             if "read back" in asked:
@@ -262,8 +285,32 @@ class Stand:
             if self.fault == "tells-the-other-room":
                 told = [s for s in self.sessions.values() if s is not row]
                 text += " ".join(r["text"] for s in told for r in s["journal"])
-            journal.append({"kind": "answer", "speaker": "job", "text": text})
+            journal.append(
+                {
+                    "kind": "answer",
+                    "speaker": "job",
+                    "text": text,
+                    "delegation": delegation,
+                }
+            )
             await append("commentary", text, delegation_id=delegation)
+            if self.fault == "says-it-twice":
+                await append("commentary", text)
+
+        async def not_there_yet(delegation: str) -> None:
+            """The driver's word about a question whose job is on its way."""
+            await asyncio.sleep(config.get("no_job_fallback_s", 8))
+            if self.fault == "says-nothing":
+                return
+            about = {"speaker": "recorder", "delegation": delegation}
+            if self.fault == "gives-up":
+                text = "Tell the caller that a colleague will call."
+                journal.append({"kind": "fallback", "text": text, **about})
+                await append("commentary", text, delegation_id=delegation)
+                return
+            text = "Tell the caller that the answer takes a little longer."
+            journal.append({"kind": "instruction", "text": text, **about})
+            await append("instructions", text, delegation_id=delegation)
 
         def known_text() -> str:
             return automation["prompt"]
@@ -288,6 +335,8 @@ class Stand:
                     {"kind": "transcript", "speaker": speaker, "text": message["delta"]}
                 )
             elif kind == "session.delegation.created":
+                handed = {"text": "", "delegation": message["delegation"]["id"]}
+                journal.append({"kind": "delegation", "speaker": "", **handed})
                 helpers.append(asyncio.create_task(answer(message["delegation"]["id"])))
             elif kind == "error":
                 failed = True
@@ -342,14 +391,14 @@ class Stand:
             row = self.sessions.get(quoted[0])
             return str((1 + len(row["journal"]) if row else 0))
         if "FROM live_session_events" in sql:
-            return json.dumps(self.sessions[quoted[-1]]["journal"])
+            return json.dumps([*self.sessions[quoted[-1]]["journal"]])
         assert "FROM live_sessions" in sql, sql
         row = self.sessions[quoted[-1]]
         return json.dumps({k: v for k, v in row.items() if k != "journal"})
 
 
 @contextlib.asynccontextmanager
-async def stand_in(monkeypatch, *argv: str, fault: str = ""):
+async def stand_in(monkeypatch, *argv: str, fault: str = "", joins=(0.3, 0.3)):
     args = gate.parser().parse_args(
         ["--run", "--confirm", gate.base.LOCAL_CONFIRMATION, "--model", "cheap-model"]
         + ["--voice", VOICE, "--one-place-voice", ONE_PLACE]
@@ -358,7 +407,7 @@ async def stand_in(monkeypatch, *argv: str, fault: str = ""):
     assert gate.refusal(args) is None
     args.models_host, args.models_port = "127.0.0.1", 0
     run = gate.Gate(args)
-    stand, loop = Stand(run, fault), asyncio.get_running_loop()
+    stand, loop = Stand(run, fault, joins), asyncio.get_running_loop()
 
     def call(method, path, body=None, *, headers=None):
         waiting = stand.call(method, path, body, headers)
@@ -394,7 +443,11 @@ async def stand_in(monkeypatch, *argv: str, fault: str = ""):
 async def finished(monkeypatch, phases: str, fault: str = "") -> gate.Gate:
     """One run of the gate, to its end."""
     more = ["--answer-timeout", "8"] if fault else []
-    async with stand_in(monkeypatch, "--only", phases, *more, fault=fault) as pair:
+    joins = (0.3, 0.3)
+    if phases == "early":
+        joins = (8.0, 16.0) if fault else (15.0, 45.0)
+    asked = ("--only", phases, *more)
+    async with stand_in(monkeypatch, *asked, fault=fault, joins=joins) as pair:
         run, stand = pair
         status = await asyncio.wait_for(run.run(), 110)
         assert status == bool(run.failed)
@@ -407,7 +460,8 @@ async def test_every_phase_passes_against_the_real_gateway(monkeypatch):
     """At once, as talks are real time: each run has a gateway of its own."""
     monkeypatch.setattr(gate, "IDLE_S", 6)
     groups = ("rights,greeting,control,answer,idle", "interrupt,end,hangup", "stage")
-    groups += ("reload,two", "delete,busy")
+    # A question at second 2, and the job at second 15 and at second 45.
+    groups += ("reload,two", "delete,busy", "early")
     here = {name for group in groups for name in group.split(",")}
     assert set(gate.PHASES) - here == {"gateway-gone", "phone", "real"}
     runs = await asyncio.gather(*(finished(monkeypatch, group) for group in groups))
@@ -415,6 +469,10 @@ async def test_every_phase_passes_against_the_real_gateway(monkeypatch):
 
 
 FAULTS = {
+    # First, as they take longest.
+    "gives-up": ("early", "without a workspace: the job's answer is heard once"),
+    "says-it-twice": ("early", "without a workspace: the job's answer is heard once"),
+    "says-nothing": ("early", "the driver says that it takes longer"),
     "any-scope": ("rights", "with jobs:write alone: refused"),
     "greets-twice": ("greeting", "the greeting was heard once"),
     "no-briefing": ("greeting", "the voice knows what the page told it"),

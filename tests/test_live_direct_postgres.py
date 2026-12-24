@@ -25,6 +25,7 @@ from orchestrator.services.live import direct as direct_talk
 from orchestrator.services.live import retire
 from orchestrator.services.live.instructions import (
     GPT_LIVE_IDLE_INSTRUCTION,
+    WAITING_INSTRUCTION,
     GPT_LIVE_RULES,
     LIVE_VOICE_RULES,
 )
@@ -203,6 +204,7 @@ class TestStart:
             "accept": {"instructions": "", "voice": None},
             "greeting_instruction": "",
             "idle_instruction": GPT_LIVE_IDLE_INSTRUCTION,
+            "waiting_instruction": WAITING_INSTRUCTION,
             "texts": handoff["texts"],
             "limits": {"max_duration_s": 900, "no_job_fallback_s": 8},
             "transfer_target": None,
