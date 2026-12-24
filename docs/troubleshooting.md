@@ -859,15 +859,20 @@ start the workspace on it, because only the UID proves whose files it holds.
 
 **Fix.** Look for the claim before anybody ends or deletes the session. Its name is
 `pvc-ws-thread-` with the first 12 characters of the session's id (`pvc-workspace-`
-and those of the Job's id for a Job). For a session, the orchestrator's log says
-once which UID SRW wants. The second command shows the claim that is there:
+and those of the Job's id for a Job). For a session, one replica of the
+orchestrator logs once which UID SRW wants, so the first command reads the logs of
+all of them. The second command shows the claim that is there:
 
 ```bash
-kubectl -n srw logs deploy/srw-orchestrator | grep "cannot wake"
+kubectl -n srw logs -l app.kubernetes.io/component=orchestrator --prefix --tail=-1 \
+  | grep "cannot wake"
 kubectl -n <workspace-namespace> get pvc <claim> \
   -o custom-columns=NAME:.metadata.name,UID:.metadata.uid,DELETED:.metadata.deletionTimestamp,PV:.spec.volumeName
 kubectl get pv | grep <claim>
 ```
+
+A session that was ended while it was awake: try **Resume** first. It goes on with
+the claim that has the name now.
 
 1. Copy the files out, and check the copy.
    - The claim has another UID: mount it in a pod of your own.
@@ -875,8 +880,8 @@ kubectl get pv | grep <claim>
      Keep its volume first with
      `kubectl patch pv <PV> -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'`
      and copy the files from the volume when the claim is gone.
-   - There is no claim: a volume in `Released` still has the files. Without one
-     they are gone.
+   - There is no claim: a volume in `Released` still has the files. Set `Retain`
+     on it first, as above. Without such a volume they are gone.
 2. Remove the other claim, if there is one:
    `kubectl -n <workspace-namespace> delete pvc <claim>`. This deletes the files
    in it.
@@ -887,8 +892,9 @@ leaves that claim where it is. The deletion of an account leaves it too; the
 orchestrator's log then names it (`leaves volume claim`).
 
 If the claim that SRW wants is there again, do not end the session: the next
-message or SSH connection starts its workspace. A message that was set aside in
-the meantime (**This message couldn't be processed**) needs **Retry**.
+message or SSH connection starts its workspace. If one SSH connection still fails
+with exit code 69, connect again. A message that was set aside in the meantime
+(**This message couldn't be processed**) needs **Retry**.
 
 A Job goes on itself, so step 3 is not needed. After steps 1 and 2 press **Resume**
 in the app: the Job goes on from its Git repository, without the files that were
