@@ -66,6 +66,9 @@ export interface Automation {
   /** The voice a live automation has while its shape names none, as it is
    *  stored. Only when one automation is read or written, not in a list. */
   voice_if_none?: VoiceIfNone | null;
+  /** Why its next talk could not be held: texts too long for the model that
+   *  speaks. Only when one automation is read or written, and only with one. */
+  voice_warnings?: string[];
 }
 
 /** Either a name and a model, or the problem: why the expert's voice cannot speak.

@@ -6,7 +6,7 @@ import { AppBadgeComponent } from '../../ui/badge';
 import { AppButtonComponent } from '../../ui/button';
 import { AppIconComponent } from '../../ui/icon';
 import { AppIconButtonComponent } from '../../ui/icon-button';
-import { TranscriptBubble, clockTime } from '../../views/jobs/live-session-timeline';
+import { clockTime, talkTimeline } from '../../views/jobs/live-session-timeline';
 import { LiveTranscriptComponent } from '../../views/jobs/live-transcript.component';
 
 const STATE_ICONS = { listening: 'hearing', thinking: 'more_horiz', speaking: 'graphic_eq' };
@@ -61,19 +61,14 @@ export class LiveTalkBarComponent {
     const { input, voice } = this.live.level();
     return Math.min(1, Math.sqrt(this.live.state() === 'speaking' ? voice : input) * 1.6);
   });
-  readonly timeline = computed<TranscriptBubble[]>(() => {
-    const bubbles: TranscriptBubble[] = [];
-    this.live.lines().forEach(({ speaker, text }, id) => {
-      const who = speaker === 'user' ? 'caller' : 'assistant';
-      const last = bubbles.at(-1);
-      // The gateway sends sentences; one that goes on from the last begins with the space between.
-      if (last?.speaker === who && /^\s/.test(text)) last.text += text;
-      else bubbles.push({ type: 'transcript', id, speaker: who, text: text.trimStart() });
-    });
-    return bubbles;
-  });
+  /** The page of a voice's test shows what was said itself. */
+  readonly timeline = computed(() => (this.live.talk()?.automationId ? talkTimeline(this.live.lines()) : []));
+  readonly notice = computed(() => (this.live.talk()?.automationId ? 'liveTalk.notice' : 'voicePipelines.talk.notice'));
   readonly panelShown = computed(
-    () => this.transcriptOpen() && (this.live.talk()?.phase === 'talking' || this.timeline().length > 0),
+    () =>
+      this.transcriptOpen() &&
+      !!this.live.talk()?.automationId &&
+      (this.live.talk()?.phase === 'talking' || this.timeline().length > 0),
   );
 
   constructor() {

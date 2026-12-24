@@ -25,7 +25,12 @@ function create(rows: Voice[] = [voice()], admin = false) {
   const injector = Injector.create({providers: [
     {provide: ApiService, useValue: api},
     {provide: Router, useValue: router},
-    {provide: ModelService, useValue: {load: vi.fn(), liveVoiceModels: signal([{id: 'gpt-live-1.1', label: 'GPT-Live 1.1', configured: true}])}},
+    {provide: ModelService, useValue: {
+      load: vi.fn(), liveVoiceModels: signal([{id: 'gpt-live-1.1', label: 'GPT-Live 1.1', configured: true}]),
+      models: signal([{group: 'House', provider: 'x', configured: true, models: ['gemma-4-12b-it'], labels: {'gemma-4-12b-it': 'Gemma 4'}}]),
+      whisperModels: signal([{id: 'scribe_v3', label: 'Scribe v3', configured: true}]),
+      ttsModels: signal([{id: 'kokoro-82m', label: 'Kokoro', configured: true}]),
+    }},
     {provide: UserService, useValue: {currentUser: signal({id: 'u-1', is_admin: admin}), currentUserId: signal('u-1')}},
     {provide: ViewportService, useValue: {isMobile: signal(false)}},
     {provide: TranslocoService, useValue: {translate: (key: string) => key}},
@@ -45,6 +50,8 @@ describe('VoicePipelinesListComponent', () => {
     [{model: 'gpt-live-1.1', voice: 'marin', voice_label: 'Marin, calm'}, 'GPT-Live 1.1 · Marin, calm'],
     [{model: 'gpt-live-1.1', voice: 'marin'}, 'GPT-Live 1.1 · marin'],
     [{model: 'cascade-off'}, 'cascade-off'],
+    [{stt: {model: 'scribe_v3'}, llm: {model: 'gemma-4-12b-it'}, tts: {model: 'kokoro-82m', voice: 'af_heart'}}, 'Scribe v3 · Gemma 4 · Kokoro · af_heart'],
+    [{stt: {model: 'only-for-voices'}, llm: {model: 'gemma-4-12b-it'}}, 'only-for-voices · Gemma 4'],
     [null, ''],
   ])('says what %j is made of', (engine, words) => {
     const {c} = create();

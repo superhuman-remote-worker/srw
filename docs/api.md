@@ -429,7 +429,7 @@ curl -sS -X POST "https://api.example.com/api/automations" \
 | `prompt` | Required. What each job should do. |
 | `autonomy` | `full`, `review` (default), `partial`, `guided` or `dependent`. |
 | `config_override` | Settings for each job the automation starts. `{"phases": true}` makes each job plan in phases, for long work; without the key each job follows its expert. A value that is neither true nor false is refused with `422`, and so is `false` on an automation that answers live sessions (`trigger_type: live`). Reads show a credential in `llm.extra_headers` as `***`; sent back unchanged, it keeps the stored value. |
-| `job_shape` | The connectors and the workspace of each job, for every trigger type: `{"execution": {"connectors": {"<alias>": {"ref": {"name": "…"}}}}, "workspace": …}`, written as on a [job request](#create-a-job). The connectors you name are the job's whole selection; without `execution` each job gets your default connectors. Leave `workspace` out for the project's default, or send `null` for no workspace. For `trigger_type: live` this decides how soon the agent can help: the voice speaks at once, but the agent can answer its questions only after the workspace has started, which took 40 to 60 seconds in our tests and about 10 with `null`. SRW does not follow the expert's `workspacePreference` here: send the workspace you want. A connector you cannot use is refused with `422` when you save, and a run whose connectors you have lost since is not started (`last_status` says why). For `trigger_type: live` it also takes `voice` and `voice_prompt`: see [Choose the voice of a live job](#choose-the-voice-of-a-live-job). A `PATCH` replaces the whole `job_shape`, so send its other keys again. |
+| `job_shape` | The connectors and the workspace of each job, for every trigger type: `{"execution": {"connectors": {"<alias>": {"ref": {"name": "…"}}}}, "workspace": …}`, written as on a [job request](#create-a-job). The connectors you name are the job's whole selection; without `execution` each job gets your default connectors. Leave `workspace` out for the project's default, or send `null` for no workspace. For `trigger_type: live` this decides [how soon the agent answers](#how-soon-the-agent-answers-in-a-live-job). A connector you cannot use is refused with `422` when you save, and a run whose connectors you have lost since is not started (`last_status` says why). For `trigger_type: live` it also takes `voice` and `voice_prompt`: see [Choose the voice of a live job](#choose-the-voice-of-a-live-job). A `PATCH` replaces the whole `job_shape`, so send its other keys again. |
 | `project_id` | Runs the jobs in a project. You need at least the editor role on it. |
 | `network_tier` | The network of each job the automation starts (see [Network](#network)). Leave it out for the project's default at each run. It is checked when you save the automation and again each time it starts a job; a `PATCH` with `null` removes it. |
 | `enabled` | `false` creates the automation paused. |
@@ -545,6 +545,26 @@ To try again after such an answer or after `fire_limit`, use a new
 | `501` | `webrtc_unavailable` | This GPT-Live line cannot be talked to from a page: its driver's image is too old, or its provider cannot keep the voice's instructions from the page (Azure). The message says which. |
 | `502` | `handoff_failed` | The job was created and the voice could not take the talk, or its provider refused it. `detail` has its `job_id` and `session_id`. |
 | `502`, `503` | `gateway_refused`, `gateway_failed`, `gateway_unreachable`, `line_not_ready`, `stopping` | The voice gateway or the line's connector did not answer as it should, or SRW is restarting. |
+
+### How soon the agent answers in a live job
+
+The voice speaks at once. Questions it cannot answer itself go to the job's agent,
+which joins the talk when the job has started: after about 10 seconds without a
+workspace, and after 40 to 60 seconds in our tests when a workspace has to start
+first. A question asked before that is not lost: the voice says that the answer
+takes a little longer, and the agent answers it when it joins. The voice gives a
+question up only when the job is over, or has not joined 90 seconds after the talk
+began. It then says that somebody will get back to the caller (the expert's
+`live.texts.fallback`), and the report of a job that still runs lists the question
+as a follow-up.
+
+A live job gets the project's workspace unless you say otherwise, and SRW does not
+follow the expert's `workspacePreference`. For a desk that only answers
+questions, ask for no workspace:
+
+| Job request with `live_session` | `job_shape` of a live automation | Manifest of a live Job |
+|---|---|---|
+| `"workspace": null` | `"workspace": null` | `spec.execution.workspace: null` |
 
 ### Choose the voice of a live job
 
@@ -790,8 +810,8 @@ installation that can take one, with the models and keys of the catalog.
 | `situations` | Up to 50 sentences. `say`; `handover` is `must`, `must_not` or `either`; `must_say` and `must_not_say` are words the answer needs or must not have (`143\|one hundred and forty-three` for either); `answer` is what the agent would say. |
 | `answers`, `answer` | Prepared answers for what has none of its own, as in [the gateway's `script`](voice-gateway.md#trying-a-voice-out). |
 
-Without `test`, SRW uses `hotel-de`. An installed voice does not tell SRW its
-language, so name `hotel-en` for an English one, or set `engine.language`. With
+Without `test`, SRW uses the hotel in the voice's language: `engine.language`, or
+what the gateway says of an installed voice, and German when nobody says it. With
 `knows.example` and no `situations`, the example's own are used.
 `GET /api/experts/voice-tests` lists the examples in full.
 
@@ -810,6 +830,23 @@ its time or [what went wrong](voice-gateway.md#a-quick-look-at-each-server).
 What is tested with situations is whether the voice hands over, and what it says.
 Hearing, speed and sound are not part of it (`not_tested`).
 
+For those, talk with it: `POST /api/experts/voice-tests/talk` with the same `live`,
+and with `offer` if the voice is GPT-Live. No job starts here either: what the voice
+hands over gets one of the prepared answers of `test`, `delay_s` later. The answer
+(`201`) is
+
+```json
+{"transport": {"type": "websocket", "url": "wss://…", "version": 1, "ticket": "…"},
+ "delay_s": 7.0, "max_duration_s": 300}
+```
+
+`transport` is used as in
+[a talk with an automation](#talk-to-an-automation-from-a-page). Over the gateway's
+socket the page is also told how long each turn took
+([`timing`](voice-gateway.md#messages-from-the-gateway)). The talk ends when its page
+leaves, and after `max_duration_s` at the latest. The talk's seconds are on your
+account's use like those of a test in writing.
+
 | Status | `code` | When |
 |---|---|---|
 | 422 | `voice_refused` | You cannot use a model of the voice, a setting is wrong, or a part of `test.knows` cannot be used. `field` says which: an automation that is gone or not yours is never replaced by the example. |
@@ -819,6 +856,9 @@ Hearing, speed and sound are not part of it (`not_tested`).
 | 409 | `no_voice_tests` | The voice gateway is older than this. |
 | 409 | `no_pipeline` | No voice gateway here can take a voice of three models of its own. |
 | 409 | `busy`, `test_running` | Calls have every place, or another test runs. |
+| 409 | `offer_required` | A talk with GPT-Live needs the page's `offer`. |
+| 501 | `webrtc_unavailable` | The voice's provider would let the page change its instructions. |
+| 502 | `talk_refused`, `talk_not_followed` | GPT-Live refused the talk, or SRW could not follow it and ended it. |
 
 A token needs the scope `admin`, the same as for saving a voice.
 `GET` needs `jobs:read`.

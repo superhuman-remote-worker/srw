@@ -104,6 +104,8 @@ class Fakes:
         #: Seconds between the streamed words of a reply, and between what is
         #: said with a call and the call.
         self.word_delay = 0.0
+        #: Seconds each server takes before its answer.
+        self.slow = {"stt": 0.0, "llm": 0.0, "tts": 0.0}
         self.call_delay = 0.0
         #: Why a reply of words ends.
         self.finish = "stop"
@@ -124,6 +126,7 @@ class Fakes:
         form = await request.post()
         assert form["model"] == "stt-model" and form["language"] == "de"
         self.stt_calls += 1
+        await asyncio.sleep(self.slow["stt"])
         text = self.stt_texts.pop(0) if self.stt_texts else ""
         return web.json_response({"text": text})
 
@@ -145,6 +148,7 @@ class Fakes:
                 }
             )
         self.llm_requests.append(body)
+        await asyncio.sleep(self.slow["llm"])
         reply = self.llm_replies.pop(0) if self.llm_replies else "Gern."
         response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
         await response.prepare(request)
@@ -195,6 +199,7 @@ class Fakes:
             self.prepared_requests += 1
         else:
             self.tts_inputs.append(body["input"])
+            await asyncio.sleep(self.slow["tts"])
             if self.silent:
                 self.silent -= 1
                 return web.Response(content_type="audio/pcm")
@@ -1180,6 +1185,96 @@ async def test_the_back_offices_line_takes_the_next_hold_sentences_place(fakes):
         assert 550 <= quiet[0] < 1750 and quiet[1] >= 1750, quiet
     finally:
         await call.close()
+
+
+#: What a line's driver sends about a request whose job has not joined yet
+#: (drivers/gpt-live-sip, the early question): no exact words, and the request's id.
+TAKES_LONGER = "Tell the caller that the answer takes longer, reference 7741."
+
+
+@pytest.mark.asyncio
+async def test_a_line_about_an_open_request_leaves_it_open(fakes):
+    call = Call(
+        fakes,
+        fakes.base,
+        hold_after_secs=0.8,
+        hold_max=2,
+        hold_later_secs=2.0,
+        hold_longer="",
+    )
+    await call.accept()
+    try:
+        fakes.stt_texts = ["Was haben wir für Zimmer 12 vereinbart?"]
+        said_of_it = "Das dauert noch etwas, fragen Sie ruhig weiter."
+        fakes.llm_replies = [("delegate", "Absprache zu Zimmer 12"), said_of_it]
+        call.port.say(tone(1.0))
+        await call.until(lambda: len(delegation_ids(call)) == 1)
+        await call.until(lambda: call.transcripts("assistant"))
+        [request] = delegation_ids(call)
+        await call.append("instructions", TAKES_LONGER, request)
+        await call.until(lambda: len(call.port.voice_starts) == 3, timeout=10)
+        said = [t.strip() for t in call.transcripts("assistant")]
+        # In a hold sentence's place, in the voice's words, and the hold
+        # sentences go on: the caller still waits.
+        assert said[:2] == [FILLER, said_of_it] and said[2] in HOLD_PHRASES["de"]
+        quiet = [quiet_before(call, said, n) for n in (1, 2)]
+        assert 550 <= quiet[0] < 1750 and quiet[1] >= 1750, quiet
+        assert list(call.engine._pending) == [request]
+        assert call.engine._shown == "thinking"
+        told = fakes.llm_requests[1]["messages"][-1]
+        assert TAKES_LONGER in told["content"] and "follow it now" in told["content"]
+        # The answer is that request's result, as if nothing had been said.
+        fakes.llm_replies = ["Sie können bis 14:20 Uhr bleiben."]
+        await call.append("commentary", "Abreise 14:20.", request)
+        await call.until(lambda: "14:20" in "".join(call.transcripts("assistant")))
+        assert call.engine._pending == {}
+        last = fakes.llm_requests[-1]["messages"][-1]
+        assert "Abreise 14:20." in last["content"]
+        assert "tell the caller this now" not in last["content"]
+    finally:
+        await call.close()
+
+
+@pytest.mark.asyncio
+async def test_a_note_about_something_else_does_not_wait_for_a_hold(fakes):
+    call = Call(fakes, fakes.base, hold_after_secs=60)
+    await call.accept()
+    try:
+        await _delegated(call, fakes, "Was haben wir für Zimmer 12 vereinbart?")
+        fakes.llm_replies = ["Übrigens, die Sauna öffnet um zehn."]
+        await call.append("instructions", "Mention that the sauna opens at 10.")
+        await call.until(
+            lambda: "Sauna" in "".join(call.transcripts("assistant")), timeout=10
+        )
+    finally:
+        await call.close()
+
+
+@pytest.mark.asyncio
+async def test_a_late_answer_is_said_once_after_what_was_said_meanwhile(call, fakes):
+    request = await _delegated(call, fakes, "Was haben wir für Zimmer 12 vereinbart?")
+    fakes.llm_replies = ["Das dauert noch etwas."]
+    await call.append("instructions", TAKES_LONGER, request)
+    await call.until(lambda: len(call.transcripts("assistant")) == 2, timeout=12)
+    await call.quiet()
+    fakes.stt_texts = ["Gibt es Parkplätze?", "Und wann öffnet die Sauna am Sonntag?"]
+    fakes.llm_replies = ["Ja, hinter dem Haus."]
+    call.port.say(tone(1.0))
+    await call.until(lambda: "hinter" in "".join(call.transcripts("assistant")))
+    await call.quiet()
+    before = len(call.port.voice_starts)
+    # The answer comes while the caller asks the next thing.
+    fakes.llm_replies = ["Sie können bis 14:20 bleiben, die Sauna öffnet um zehn."]
+    call.port.say(tone(2.0))
+    await call.until(lambda: call.engine._caller_speaking)
+    await call.append("commentary", "Abreise 14:20.", request)
+    await call.until(lambda: "14:20" in "".join(call.transcripts("assistant")))
+    await asyncio.sleep(1.5)
+    await call.quiet()
+    said = "".join(call.transcripts("assistant"))
+    assert said.count("14:20") == 1
+    # Not into the caller's words.
+    assert call.port.voice_starts[before] > call.port.clip_ends[-1]
 
 
 @pytest.mark.asyncio

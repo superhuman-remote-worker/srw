@@ -60,6 +60,7 @@ from orchestrator.services.live.gateway import VOICE_REASONS, VoiceGatewayClient
 from orchestrator.services.live.instructions import (
     MAX_INSTRUCTION_CHARS,
     NO_LIVE_VOICE,
+    WAITING_INSTRUCTION,
     LiveVoice,
     LiveVoiceError,
     catalog_voice,
@@ -694,6 +695,7 @@ def handoff_body(
         **accepts,
         "greeting_instruction": voice.greeting_instruction,
         "idle_instruction": idle_instruction(accepts["model"]),
+        "waiting_instruction": WAITING_INSTRUCTION,
         "texts": {"fallback": voice.fallback},
         "limits": {
             "max_duration_s": int(config.get("max_duration_s") or 900),

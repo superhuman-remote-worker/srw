@@ -56,8 +56,9 @@ A web page or a device can talk to the same voices without a phone: see
   call is a live job, and a live job waits for an agent like any job. Set
   `agent.pool.buffer` and `agent.pool.minAgents` to at least the number of lines
   and `agent.pool.maxAgents` above them plus what your other jobs and chat
-  sessions use. Without a warm agent the caller hears the line's no-job
-  fallback text until an agent has started.
+  sessions use. Without a warm agent the caller's questions wait until an
+  agent has started, and the voice says so. After 90 seconds it gives them up
+  with the line's fallback text.
 
 ## Configure
 
@@ -340,7 +341,9 @@ office sends it) waits until the caller has finished and the voice is silent.
 ### What the voice says when it looks something up
 
 When a caller wants something looked up or done, the voice says one short sentence
-and hands the request on to the back office. A profile can set the sentences:
+and hands the request on to the back office. It does the same with every question its
+instructions do not answer, general ones too: whether there is an answer is for the
+back office to say. A profile can set the sentences:
 
 ```yaml
   checking_phrases: ["Ich sehe kurz nach.", "Einen Augenblick, das prüfe ich."]
@@ -558,6 +561,7 @@ clock, which is ahead of the listener by your queue and your network.
 | `{"type": "transcript", "id": "…", "speaker": "user", "text": "…", "final": true}` | What was said, one whole piece at a time. `speaker` is a side: `user` for your sound, `assistant` for the voice. The voice's sentences come when they start to play, not when they were heard |
 | `{"type": "flush"}` | The voice was interrupted: drop all sound you have queued, at once, then answer with `flushed`. Sound that arrives after `flush` is new and is played |
 | `{"type": "error", "code": "…", "message": "…", "fatal": false}` | Something failed. Unless `fatal` is true the talk goes on |
+| `{"type": "timing", "turn": 1, …}` | Only in a talk to try a voice: how long a turn took, in milliseconds. It comes with the first sound, and again with the same `turn` when more is known: `first_audio_ms` (the end of your speech to the first sound), `answer_ms` (the same to the answer that came back, when the turn was handed over: `delegated`), and what the first sound waited for: `turn_wait_ms` (the end of the turn; `stt_ms` is a part of it), `llm_first_text_ms` (`llm_first_token_ms` is a part of it) and `tts_first_audio_ms`. `null`: not known, or not yet |
 | `{"type": "closed", "reason": "…"}` | The last frame; the gateway then closes the socket |
 
 `reason` is one of:
@@ -989,7 +993,8 @@ how it hears people, and whether it hands over what it must are not tested
 `pipeline` if the voice brings its own, makes a [talk](#make-a-talk) with the
 gateway itself as the far side. It accepts at once, lets the voice greet, and
 answers what is handed over from `script` after `delay_s`. For the page it is a talk
-like any other. It ends after `max_duration_s`, and it is the one test of the
+like any other, except that it is told how long each turn took (`timing`). It ends
+after `max_duration_s`, and it is the one test of the
 gateway: a call that needs its servers ends it with the error `test_ended`.
 
 ## Privacy

@@ -16,7 +16,7 @@ from uuid import UUID
 import httpx
 import pytest
 
-from orchestrator.services.live import direct, inbound, pods
+from orchestrator.services.live import direct, gateway, inbound, pods, start
 from orchestrator.services.live.admission import LiveAdmission, hand_off
 from orchestrator.services.live.direct import DirectTalk, create_request
 from orchestrator.services.live.inbound import LiveTaskRegistry
@@ -160,8 +160,9 @@ class TestHandOff:
             **PAGE_HANDOFF,
             "accepted_at": accepted_at,
             "idle_instruction": sent["idle_instruction"],
+            "waiting_instruction": sent["waiting_instruction"],
         }
-        assert sent["idle_instruction"]
+        assert sent["idle_instruction"] and sent["waiting_instruction"]
         # The shape of the file's time, which the driver reads.
         shape = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{6})?\+00:00"
         assert re.fullmatch(shape, accepted_at)
@@ -297,6 +298,12 @@ class TestAnAnswerThatIsAskedForAgain:
         assert "OFFER" not in str(registry.kept)
         await asyncio.sleep(0.1)
         assert registry.kept == {}
+
+
+def test_a_repeated_request_waits_for_the_longest_start():
+    """Until the talk is there, or a talk that no pod took is ended."""
+    longest = direct.CREATE_TIMEOUT_SECONDS + pods.HANDOFF_TIMEOUT_SECONDS
+    assert longest + gateway.HANG_UP_TIMEOUT_SECONDS < start.REPEAT_WAIT_SECONDS
 
 
 class TestARefusedAdmission:

@@ -6,7 +6,8 @@ assistant context. How the protocol's appends map onto it:
 
 - ``instructions`` with quoted exact words (the greeting) are spoken as they
   are, sentence by sentence; while a request is open they are the back
-  office's line about it and take the next hold sentence's place. Other
+  office's line about it and take the next hold sentence's place, and so do
+  instructions that name an open request, which the LLM phrases. Other
   instructions become a note the LLM acts on now.
 - ``commentary`` with an open delegation's id is that ``delegate`` call's
   result, which the LLM phrases for the caller; any other ``commentary`` is
@@ -265,7 +266,8 @@ class CascadeEngine:
         #: call; the last hold sentence said.
         self._holds = 0
         self._call_holds = 0
-        #: The back office's line about the open request, for the next hold.
+        #: The back office's line about the open request as it came (exact words or
+        #: an instruction), for the next hold.
         self._status: str | None = None
         #: A note went into the context while the caller spoke and no LLM
         #: request has taken it in yet.
@@ -342,6 +344,9 @@ class CascadeEngine:
 
     async def start(self, session: Session, accept_body: dict) -> None:
         self._session = session
+        self.timings.changed = lambda number, turn: session.timing(
+            number, turn.as_dict()
+        )
         if session.audio is None:
             # A call without media (the scripted source): speak appends as
             # transcript, like the scripted engine.
@@ -365,12 +370,15 @@ class CascadeEngine:
         if kind == "commentary" and delegation_id in self._pending:
             await self._answered(delegation_id, content)
             return
-        if kind == "instructions" and (words := exact_words(content)):
-            if self._pending and self.settings.hold_after_secs:
+        words = exact_words(content) if kind == "instructions" else None
+        about_a_request = kind == "instructions" and delegation_id in self._pending
+        if self._pending and self.settings.hold_after_secs:
+            if words or about_a_request:
                 # Said at once, it followed the filler: two holding
                 # sentences in a row (owner 2026-10-23).
-                self._status = words
+                self._status = content
                 return
+        if words:
             # One TTS request per sentence: a TTS that answers once a
             # request is synthesised starts with the first sentence.
             said = sentences(words)
@@ -674,7 +682,7 @@ class CascadeEngine:
             return
         self._worked("llm")
         self._answer_owed = None
-        self.timings.delegated()
+        self.timings.delegated(delegation_id)
         self._touch()
         pending = _Delegation(params.result_callback, params.tool_call_id)
         # An addition to an open request: the caller has heard a holding
@@ -703,6 +711,7 @@ class CascadeEngine:
         at = order.index(delegation_id)
         for older in order[:at]:
             await self._settle(older, COVERED, run_llm=False)
+        self.timings.answered(delegation_id)
         later = order[at + 1 :]
         self._hold_reset()
         self._touch()
@@ -827,6 +836,7 @@ class CascadeEngine:
             "call %s: the reply to an answer said nothing twice; speaking it",
             self._session.id,
         )
+        self.timings.answer_is_next()
         self._held.append(speak(Utterance(sentences(owed), again=True)))
 
     def _said_before_call(self, tool_call_id: str, text: str) -> bool:
@@ -888,6 +898,7 @@ class CascadeEngine:
         elif failure.kind == SAME_HANDOVER:
             if self._answer_owed is not None:  # handed over instead of said
                 answer, self._answer_owed = self._answer_owed, None
+                self.timings.answer_is_next()
                 self._held.append(speak(Utterance(sentences(answer), again=True)))
             elif not self._pending:  # else the caller waits for an answer
                 self._sorry = stage
@@ -1170,13 +1181,18 @@ class CascadeEngine:
         if not self._pending:
             self._hold_reset()
         elif after and time.monotonic() - self._last_busy >= after:
-            phrase, self._status = self._status, None
-            if phrase:
+            line, self._status = self._status, None
+            phrase = exact_words(line) if line else self._hold_phrase()
+            if line:
                 self._holds += 1
-            else:
-                phrase = self._hold_phrase()
-            if phrase:
+            if line or phrase:
                 self._call_holds += 1
+            if line and not phrase:
+                message = {"role": "developer", "content": note("instructions", line)}
+                await self._release(
+                    [LLMMessagesAppendFrame(messages=[message], run_llm=True)]
+                )
+            elif phrase:
                 await self._release(
                     speak(
                         Utterance(sentences(phrase), spare=True),
@@ -1216,6 +1232,7 @@ class CascadeEngine:
     def _say(self, speaker: str, text: str) -> None:
         if speaker == "assistant":
             self._last_said = (time.monotonic(), text)
+            self.timings.sentence_out(self.output.pending_ms() if self.output else 0)
             if self._words is not None:
                 left = self._words.sentences[self._words_begun :]
                 if text in left:

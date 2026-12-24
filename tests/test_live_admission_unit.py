@@ -55,6 +55,7 @@ from orchestrator.services.live.instructions import (
     MAX_BRIEFING_CHARS,
     MAX_GREETING_CHARS,
     MAX_INSTRUCTION_CHARS,
+    WAITING_INSTRUCTION,
     LiveVoice,
     LiveVoiceError,
     briefing_section,
@@ -245,7 +246,7 @@ class TestEngineRules:
     def test_the_idle_instructions_are_steering_not_exact_words(self):
         # An append with "exactly" and quotes is spoken verbatim by the
         # gateway (prompt.exact_words); the pod clips appends.
-        for text in (IDLE_INSTRUCTION, GPT_LIVE_IDLE_INSTRUCTION):
+        for text in (IDLE_INSTRUCTION, GPT_LIVE_IDLE_INSTRUCTION, WAITING_INSTRUCTION):
             assert "exactly" not in text.lower()
             assert len(text) <= MAX_APPEND_CHARS
 
@@ -1049,6 +1050,7 @@ class TestHandoffBody:
             },
             "greeting_instruction": "GREET",
             "idle_instruction": GPT_LIVE_IDLE_INSTRUCTION,
+            "waiting_instruction": WAITING_INSTRUCTION,
             "texts": {"fallback": "FALLBACK"},
             "limits": {"max_duration_s": 900, "no_job_fallback_s": 8},
             "transfer_target": None,

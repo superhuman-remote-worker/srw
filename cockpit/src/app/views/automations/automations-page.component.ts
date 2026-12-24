@@ -4,6 +4,7 @@ import {
   ElementRef,
   Injector,
   OnInit,
+  afterNextRender,
   computed,
   inject,
   signal,
@@ -121,6 +122,11 @@ type RecommendedBackend = NonNullable<ExpertDetail['workspace_preference']>['bac
 
 const SOFT_CAP = 20;
 const INLINE_VOICE = 'inline';
+
+/** What the server's word on the texts for the voice depends on. */
+function voicePart({expert, primaryConnectorId, voice, voicePrompt}: EditorState): string {
+  return JSON.stringify([expert, primaryConnectorId, voice, voicePrompt]);
+}
 
 /**
  * Whether the caller may change an automation: Save, Run now, Delete and the
@@ -241,6 +247,14 @@ export class AutomationsPageComponent implements OnInit {
     const {name, model, problem} = saved.answer;
     return {name: name && (model && model !== name ? `${name} · ${model}` : name), problem};
   });
+  /** What the server says of the texts for the voice, with the form it said it of. */
+  private readonly savedWarnings = signal<{form: string; texts: string[]; justSaved: boolean} | null>(null);
+  readonly voiceWarnings = computed(() => {
+    const [saved, editor] = [this.savedWarnings(), this.editor()];
+    return saved && editor && saved.form === voicePart(editor) ? saved.texts : [];
+  });
+  /** The form stays open after a save the server warned of. */
+  readonly savedWithWarnings = computed(() => this.voiceWarnings().length > 0 && !!this.savedWarnings()?.justSaved);
   readonly voiceOptions = computed<SelectOption[]>(() => {
     const voices = this.voices();
     const options = Array.isArray(voices) ? voices.map((voice) => ({value: voice.id, label: voice.display_name})) : [];
@@ -291,13 +305,19 @@ export class AutomationsPageComponent implements OnInit {
     });
   }
 
-  /** A list's row does not say who would speak: one read of the automation does. */
-  private loadVoiceIfNone(automation: Automation): void {
-    const {expert, primaryConnectorId: line} = this.editor()!;
+  /** A list's row does not say who would speak, nor whether the texts leave
+   *  room for a talk: one read of the automation does. */
+  private loadVoiceFacts(automation: Automation): void {
+    const editor = this.editor()!;
+    const {expert, primaryConnectorId: line} = editor;
     const generation = this.editorGeneration;
-    const read$ = automation.voice_if_none !== undefined ? of(automation) : this.service.get(automation.id);
-    read$.pipe(map((row) => row.voice_if_none), catchError(() => of(null))).subscribe((answer) => {
-      if (answer && generation === this.editorGeneration) this.savedVoiceIfNone.set({expert, line, answer});
+    const known = automation.voice_if_none !== undefined;
+    const read$ = known ? of(automation) : this.service.get(automation.id);
+    read$.pipe(catchError(() => of(null))).subscribe((row) => {
+      if (!row || generation !== this.editorGeneration) return;
+      const {voice_if_none: answer, voice_warnings: texts} = row;
+      if (answer) this.savedVoiceIfNone.set({expert, line, answer});
+      if (texts?.length) this.savedWarnings.set({form: voicePart(editor), texts, justSaved: false});
     });
   }
 
@@ -639,6 +659,7 @@ export class AutomationsPageComponent implements OnInit {
     this.errorMessage.set(null);
     this.voiceErrors.set({});
     this.savedVoiceIfNone.set(null);
+    this.savedWarnings.set(null);
     this.connectorContext.set(`automation:${++this.editorGeneration}`);
     this.loadConnectors(automation?.project_id ?? prefillProjectId);
     if (automation) {
@@ -677,7 +698,7 @@ export class AutomationsPageComponent implements OnInit {
         projectId: automation.project_id,
         showAdvanced: false,
       });
-      if (automation.trigger_type === 'live') this.loadVoiceIfNone(automation);
+      if (automation.trigger_type === 'live') this.loadVoiceFacts(automation);
     } else {
       this.editor.set({
         mode: 'create',
@@ -859,8 +880,14 @@ export class AutomationsPageComponent implements OnInit {
         ? this.service.create(body)
         : this.service.update(e.id!, body);
     op$.subscribe({
-      next: () => {
-        this.closeEditor();
+      next: (saved) => {
+        if (saved?.voice_warnings?.length) {
+          this.openEditor(saved);
+          this.savedWarnings.update((said) => said && {...said, justSaved: true});
+          // Save stands below it, on a phone by more than a screen.
+          const page = this.host?.nativeElement;
+          if (page) afterNextRender({read: () => page.querySelector('.voice-warnings')?.scrollIntoView({block: 'center'})}, {injector: this.injector});
+        } else this.closeEditor();
         this.refreshList();
       },
       error: (err) => {
