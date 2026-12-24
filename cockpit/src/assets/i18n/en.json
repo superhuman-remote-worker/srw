@@ -1668,6 +1668,37 @@
         "saveFailed": "The default could not be saved.",
         "emptyCatalog": "No models in the catalog yet. Add a provider key or endpoint above, then pick a default.",
         "auxiliaryGroup": "Auxiliary (helper)",
+        "voices": {
+          "failed": "The voices couldn't be loaded.",
+          "hint": {
+            "live_voice": "Speaks where neither the job nor its expert has a voice. None: the voice of the line's own model.",
+            "live_voice_fallback": "Goes on when the voice of a talk fails, whoever chose that one. None: the talk ends and its job is marked as failed."
+          },
+          "group": {
+            "shared": "Put together here, shared with everybody",
+            "installed": "Installed in the voice gateway",
+            "gptLive": "GPT-Live",
+            "private": "Put together here, not shared: can't be chosen"
+          },
+          "cannot": "{{name}} (can't be chosen anymore)",
+          "problem": "It can't speak now: {{problem}}",
+          "helped": "Talks of the last 7 days in which the backup voice had to go on: {{talks}}. If there are many, one of the voices in use has a problem.",
+          "same": "This is the live voice too. When that one fails, it fails here as well.",
+          "duty": "SRW doesn't test the backup voice by itself. Talk with it now and then, so that it works when it is needed.",
+          "lines": {
+            "title": "Where the backup voice can help",
+            "always": "At any time",
+            "start": "Before the greeting only",
+            "never": "Not at all",
+            "startWhy": "These talks run at OpenAI. Nobody can take over there once they have begun.",
+            "nowhere": "On no line, while it can't speak.",
+            "none": "There is no voice line yet."
+          },
+          "private": {
+            "title": "Voices that aren't shared: {{n}}",
+            "how": "Only a voice that everybody may use can stand here. Open one and switch on “Share with everybody”."
+          }
+        },
         "kind": {
           "chat": "Chat (cluster-wide default)",
           "builder": "Builder (job authoring / UI helper)",
@@ -1683,6 +1714,7 @@
           "search_fallback": "Search fallback",
           "rerank": "Rerank (memory recall ordering)",
           "live_voice": "Live voice",
+          "live_voice_fallback": "Backup live voice",
           "image_generation": "Image generation (agent image tool)"
         }
       },
@@ -3866,7 +3898,7 @@
   },
   "workspaces": {
     "tier": {"container": "Container", "vm": "VM", "virtual": "Virtual (cloud files)"},
-    "scope": {"mine": "Mine", "shared": "Shared", "project": "Project: {{name}}"},
+    "scope": {"mine": "Mine", "someone": "Somebody else's", "shared": "Shared", "project": "Project: {{name}}"},
     "vm": {
       "notInstalled": "VMs aren't enabled on this installation.",
       "notAllowed": "Your account can't use VMs."
@@ -3956,6 +3988,7 @@
       "failed": "The voices couldn't be loaded.",
       "colName": "Name",
       "colEngine": "Made of",
+      "shared": "shared with everybody",
       "colScope": "Saved to",
       "colActions": "Actions"
     },
@@ -4017,8 +4050,14 @@
         "default": "System default"
       }
     },
+    "sharing": {
+      "label": "Share with everybody",
+      "what": "When this is on, everybody in this installation can choose the voice and only admins can change it; it takes effect at once, without saving.",
+      "failed": "The sharing couldn't be changed."
+    },
     "editor": {
       "notEditable": "You can't edit this voice. Duplicate it to make your own.",
+      "sharedByMe": "This voice is shared with everybody, so only an admin can change it. Take the sharing back to change it yourself.",
       "copyName": "{{name}} (copy)",
       "tests": "Try it out",
       "cannotSpeak": "Something in the settings is still missing or not possible. Until then this voice can't speak."

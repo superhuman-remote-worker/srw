@@ -9,6 +9,7 @@ import {AppToastService} from '../../../ui/toast';
 import {AppSelectComponent} from '../../../ui/select';
 import {AppFormFieldComponent} from '../../../ui/form-field';
 import {AppInputComponent} from '../../../ui/input';
+import {DefaultVoicesComponent} from './default-voices.component';
 
 @Component({
   selector: 'app-admin-defaults',
@@ -16,6 +17,7 @@ import {AppInputComponent} from '../../../ui/input';
   changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [
     TranslocoPipe,
+    DefaultVoicesComponent,
     HelmManagedBadgeComponent,
     AppSelectComponent,
     AppFormFieldComponent,
@@ -32,6 +34,9 @@ import {AppInputComponent} from '../../../ui/input';
         } @else {
           <div class="defaults-form">
             @for (kind of defaultKinds; track kind) {
+              @if (kind === 'live_voice') {
+                <app-default-voices />
+              } @else {
               <app-form-field
                 [label]="('admin.providers.defaults.kind.' + kind) | transloco"
               >
@@ -44,7 +49,7 @@ import {AppInputComponent} from '../../../ui/input';
                   (changed)="setDefault(kind, $event ?? '', select)"
                 >
                   <option value="">
-                    {{ ((kind === 'search_fallback' || kind === 'live_voice' || kind === 'image_generation')
+                    {{ ((kind === 'search_fallback' || kind === 'image_generation')
                       ? 'admin.providers.defaults.none'
                       : 'admin.providers.defaults.unset') | transloco }}
                   </option>
@@ -116,6 +121,7 @@ import {AppInputComponent} from '../../../ui/input';
                     <p class="default-warning" role="alert">{{ error | transloco }}</p>
                   }
                 </div>
+              }
               }
             }
           </div>
@@ -276,7 +282,6 @@ export class AdminDefaultsComponent implements OnInit {
  *  listed (chat, browser, citation) offer the chat rows. */
 const HELPER_KIND_CAPABILITY: Partial<Record<DefaultModelKind, CatalogCapability>> = {
   embedding: 'embedding',
-  live_voice: 'live_voice',
   image_generation: 'image_generation',
   rerank: 'rerank',
   vision: 'vision',
