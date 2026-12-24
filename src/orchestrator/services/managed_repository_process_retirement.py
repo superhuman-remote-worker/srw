@@ -101,8 +101,14 @@ def whole_workspace_agent_retirement_command(home_path: str) -> str:
 class WorkspaceSilent(Exception):
     """Nothing answered at the endpoint: no connection, or no answer in time.
 
-    An endpoint that answers and refuses is not silent. Neither is one that we
-    could not ask, because our key cannot be read or we have no route.
+    An endpoint that answers and refuses is not silent.
+    """
+
+
+class WorkspaceNotAsked(Exception):
+    """We could not ask: no address, host key, own key or route.
+
+    That is neither the silence of the endpoint nor an answer of it.
     """
 
 
@@ -113,6 +119,12 @@ def _is_silence(exc: Exception) -> bool:
         return exc.errno in {errno.EHOSTUNREACH, errno.EHOSTDOWN}
     lost = getattr(asyncssh, "ConnectionLost", None)
     return isinstance(lost, type) and isinstance(exc, lost)
+
+
+def _is_answer(exc: Exception) -> bool:
+    """Whether an SSH server was there and refused."""
+    refused = getattr(asyncssh, "Error", None)
+    return isinstance(refused, type) and isinstance(exc, refused)
 
 
 async def retire_managed_repository_processes(
@@ -127,7 +139,8 @@ async def retire_managed_repository_processes(
     """Retire and independently prove zero on one pinned runtime endpoint.
 
     ``silence_raises``: raise :class:`WorkspaceSilent` for an endpoint that does
-    not answer, instead of the False that every failure gives.
+    not answer, and :class:`WorkspaceNotAsked` when we could not ask it, instead
+    of the False that every failure gives.
     """
 
     return await _run_pinned(
@@ -392,6 +405,8 @@ async def run_pinned_workspace_command(
         or not host_key_fingerprint.startswith("SHA256:")
     ):
         logger.warning("%s refused without exact SSH authority", operation)
+        if silence_raises:
+            raise WorkspaceNotAsked
         return None
     if (
         isinstance(timeout_seconds, bool)
@@ -428,6 +443,8 @@ async def run_pinned_workspace_command(
             logger.warning("%s failed", operation, exc_info=True)
         if silence_raises and _is_silence(exc):
             raise WorkspaceSilent from None
+        if silence_raises and not _is_answer(exc):
+            raise WorkspaceNotAsked from None
         return None
     finally:
         if connection is not None:
@@ -437,6 +454,7 @@ async def run_pinned_workspace_command(
 
 
 __all__ = [
+    "WorkspaceNotAsked",
     "WorkspaceSilent",
     "retire_managed_repository_processes",
     "run_pinned_workspace_command",

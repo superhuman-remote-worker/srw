@@ -15,6 +15,7 @@ from uuid import UUID, uuid4
 from fastapi import HTTPException
 
 from orchestrator.services.vm_creation_retry_store import (
+    disk_is_gone,
     VMCreationRetryConflict,
     VMCreationRetryStore,
     _json,
@@ -363,6 +364,8 @@ class VMCreationPreflightStore:
                 old.get("provision_generation"),
             )
         ):
+            return {"expected_pvc_uid": None}
+        if await disk_is_gone(conn, job["id"], old):
             return {"expected_pvc_uid": None}
         if not pvc or old.get("identity_authenticated") is not True:
             raise VMCreationRetryConflict("creation_request_unproven")

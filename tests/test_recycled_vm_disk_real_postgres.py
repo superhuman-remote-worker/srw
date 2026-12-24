@@ -19,6 +19,8 @@ from orchestrator.services.vm_provisioning_cleanup import recycle_provisioning_v
 from orchestrator.services.vm_workspace_recovery_store import (
     VMWorkspaceRecoveryStore,
 )
+from tests.test_job_end_saves_first_real_postgres import _unchecked
+from tests.test_job_vm_final_save_real_postgres import _delete_by_person
 from tests.test_used_vm_disk_not_replaced_real_postgres import (
     Hosting,
     _resume_after_a_failed_start,
@@ -27,11 +29,13 @@ from tests.test_used_vm_disk_not_replaced_real_postgres import (
 from tests.test_vm_lifecycle_cleanup_real_postgres import (
     _schema,
     _schema_applied,  # noqa: F401
+    controller_settings,  # noqa: F401
     db as _db_fixture,
     pg_dsn,  # noqa: F401
     postgres_db_fixture,  # noqa: F401
     profiled_idle_image_policy,  # noqa: F401
 )
+from tests.test_vm_not_replaced_real_postgres import _offered, _report, _running_job
 
 db = _db_fixture
 
@@ -91,6 +95,42 @@ async def test_a_failed_import_is_made_anew_after_a_recycle(
         assert await recycle() == "completed"
     vm = await hosting.record()
     assert (vm["rootdisk"], vm["rootdisk_pvc_uid"]) == ("kept", first)
+    await _resume_after_a_failed_start(hosting)
+
+    assert await hosting.start()
+
+    assert hosting.disk_uid not in {None, first}
+
+
+async def _reported_without_a_vm(db, monkeypatch):
+    """A Job whose agent lost its workspace, and no VM is on record for it."""
+    owner, controller = await _running_job(db, monkeypatch, "pinned")
+    controller.vm_present = controller.disk_present = False
+    await _unchecked(db, "UPDATE jobs SET context=context-'vm' WHERE id=$1", owner)
+    await _report(db, owner, "pinned")
+    assert str(owner) in await _offered(db)
+    return owner, controller
+
+
+@pytest.mark.asyncio
+async def test_a_job_without_a_vm_can_be_deleted_after_its_report(db, monkeypatch):
+    owner, controller = await _reported_without_a_vm(db, monkeypatch)
+    monkeypatch.setattr(db, "delete_job", AsyncMock(return_value=True))
+
+    answer = await _delete_by_person(db, controller, owner)
+
+    assert answer["status"] == "deleted"
+
+
+@pytest.mark.asyncio
+async def test_a_failed_import_is_made_anew_after_a_report_without_a_vm(
+    db, monkeypatch
+):
+    owner, _controller = await _reported_without_a_vm(db, monkeypatch)
+    hosting = Hosting(db, monkeypatch, "job", owner)
+    assert await hosting.start()
+    first = hosting.disk_uid
+    hosting.cluster.import_failed(hosting.owner)
     await _resume_after_a_failed_start(hosting)
 
     assert await hosting.start()

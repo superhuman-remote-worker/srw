@@ -18,6 +18,7 @@ import httpx
 
 from orchestrator.services.workspace_binding import CANVAS_WORKSPACE_GENERATION_KEY
 from orchestrator.services.managed_repository_process_retirement import (
+    WorkspaceNotAsked,
     WorkspaceSilent,
     retire_managed_repository_processes,
 )
@@ -3188,8 +3189,8 @@ class VMProvisioner:
         guest may only be silent for a moment, so this is asked, right before the
         stop from outside, whether it was silent for long enough. A guest that
         answers and refuses, or that could not be asked, is never stopped that
-        way. The result says "guest_silent" or "guest_refused" then. Its owner
-        also learns when the disk is gone with a VM that is gone.
+        way. The result says "guest_silent", "guest_refused" or "guest_not_asked"
+        then. Its owner also learns when the disk is gone with a VM that is gone.
 
         The Delete of a Job by a person is remembered in the VM's record until
         its clean-up ends or the Job goes on. So a pass of the background that
@@ -3453,17 +3454,17 @@ class VMProvisioner:
                 return VMTeardownResult("remote_operation_busy", False)
             return None if claimed else VMTeardownResult("process_zero_unproven", False)
 
-        async def guest_not_stopped(*, silent: bool = False) -> VMTeardownResult:
+        async def guest_not_stopped(
+            answer: str = "guest_not_asked",
+        ) -> VMTeardownResult:
             running_too = stop_without_guest or (kept and noted is not None)
             if (
                 when_silent is not None
                 and same_cluster
                 and not (running_too or probe.machine_absent)
             ):
-                if not silent:
-                    return VMTeardownResult("guest_refused", False)
-                if not await when_silent():
-                    return VMTeardownResult("guest_silent", False)
+                if answer != "guest_silent" or not await when_silent():
+                    return VMTeardownResult(answer, False)
                 running_too = True
             if not same_cluster or not (running_too or probe.machine_absent):
                 return VMTeardownResult("process_zero_unproven", False)
@@ -3490,7 +3491,7 @@ class VMProvisioner:
 
         # Where its disk is to go too, its guest is still asked first, further down.
         if deleted_by_hand and not contained and classification != "matched":
-            return await claim_refused() or await guest_not_stopped(silent=True)
+            return await claim_refused() or await guest_not_stopped("guest_silent")
         if not known:
             return VMTeardownResult("identity_unknown", False)
         if classification == "completed":
@@ -3686,7 +3687,7 @@ class VMProvisioner:
                 return await guest_not_stopped()
             # Never learn a new host key from the candidate endpoint. The SSH
             # actuator authenticates the captured, controller-admitted pin.
-            silent = False
+            retired, answer = False, "guest_refused"
             try:
                 retired = await retire_managed_repository_processes(
                     host=effective_ssh_host,
@@ -3696,7 +3697,9 @@ class VMProvisioner:
                     **({"silence_raises": True} if when_silent is not None else {}),
                 )
             except WorkspaceSilent:
-                retired, silent = False, True
+                answer = "guest_silent"
+            except WorkspaceNotAsked:
+                answer = "guest_not_asked"
             if not retired:
                 if initial_ready_stop and await self._attempt_pre_ssh_positive_stop(
                     job_id, identity, parent_cleanup
@@ -3716,7 +3719,7 @@ class VMProvisioner:
                                 else {"record_deleted_status": False}
                             ),
                         )
-                return await guest_not_stopped(silent=silent)
+                return await guest_not_stopped(answer)
         reprobe = await self._probe_vm_teardown_identity(job_id, generation)
         if (
             self._classify_captured_probe(

@@ -31,9 +31,9 @@ from orchestrator.services.container_provisioner import (
 )
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 from orchestrator.services.vm_provisioning_cleanup import (
-    VM_IS_REPLACED,
     recycle_provisioning_vm,
     replace_vm_mark,
+    silent_vm_text,
 )
 from shared.workspace_disk import (
     WORKSPACE_DISK_FULL_REASON,
@@ -1076,6 +1076,14 @@ async def complete_job_legacy(
                     "actions": ["vm recovery: duplicate skipped"],
                 }
 
+            # A command checked who reports when it was accepted. Without one, a
+            # late report of an earlier agent would speak about the VM of today.
+            reported_by = (
+                str(body.agent_id)
+                if legacy_pinned_completion and body.agent_id
+                else None
+            )
+
             async def _hold_with_its_vm(
                 source: str, reason: str, failure: Exception | None = None
             ) -> dict[str, Any]:
@@ -1089,6 +1097,7 @@ async def complete_job_legacy(
                     operator_hold=True,
                     hold_source=source,
                     reason=reason,
+                    reported_by=reported_by,
                     completion_commands_enabled=COMPLETION_COMMANDS_ENABLED,
                 ):
                     await _raise_completion_control_race()
@@ -1145,23 +1154,15 @@ async def complete_job_legacy(
                     f"Job {job_id}: workspace unavailable — attempting VM recovery"
                 )
                 if not vm_ctx:
-                    # Nothing to stop: the next dispatch makes the first VM.
+                    # Nothing to stop: the next dispatch makes the first VM. It
+                    # stays without a record. One without a VM blocks a Delete,
+                    # and a disk that it names as kept would count as used.
                     if not await postgres_db.pause_job(
                         job_id,
+                        reported_by=reported_by,
                         completion_commands_enabled=COMPLETION_COMMANDS_ENABLED,
                     ):
                         await _raise_completion_control_race()
-                    await postgres_db.merge_job_context(
-                        job_id,
-                        {
-                            "vm": {
-                                "requested": True,
-                                "recovering": True,
-                                "previous_error": "workspace_unavailable",
-                                "rootdisk": "kept",
-                            }
-                        },
-                    )
                     _trigger_dispatch()
                     return _vm_recovered(True)
                 # One write, before anything is stopped: the Job never runs on
@@ -1170,9 +1171,10 @@ async def complete_job_legacy(
                 # guest does not answer now.
                 if not await postgres_db.pause_job(
                     job_id,
-                    reason=VM_IS_REPLACED,
+                    reason=silent_vm_text(vm_provisioner),
                     vm_generation=identity.provision_generation,
                     vm_updates=replace_vm_mark(identity),
+                    reported_by=reported_by,
                     completion_commands_enabled=COMPLETION_COMMANDS_ENABLED,
                 ):
                     await _raise_completion_control_race()

@@ -39,6 +39,7 @@ from orchestrator.services.job_mutation_controls import (
 )
 from orchestrator.services.vm_provisioning_cleanup import (
     VM_CANNOT_BE_REPLACED,
+    VM_IS_ASKED_AGAIN,
     VM_IS_REPLACED,
 )
 from shared.operator_pause_hold import (
@@ -1043,7 +1044,9 @@ async def test_a_cancel_takes_the_text_of_a_hold_away(db, by, lane):
 
 
 @CANCELS
-@pytest.mark.parametrize("text", [VM_IS_REPLACED, VM_CANNOT_BE_REPLACED])
+@pytest.mark.parametrize(
+    "text", [VM_IS_REPLACED, VM_IS_ASKED_AGAIN, VM_CANNOT_BE_REPLACED]
+)
 @pytest.mark.asyncio
 async def test_a_cancel_takes_away_what_is_said_while_a_vm_is_replaced(
     db, by, lane, text

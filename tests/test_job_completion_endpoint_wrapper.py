@@ -2113,10 +2113,15 @@ async def test_vm_recovery_pauses_then_retires_the_exact_vm(
         job["context"]["vm"] |= updates
         return True
 
+    async def hold(_job_id, *, vm_generation, vm_updates, **_kwargs):
+        # The end of the VM and the hold are one write.
+        assert job["context"]["vm"]["retirement_cleanup_pending"] is True
+        return await merge(_job_id, vm_generation, vm_updates)
+
     database.job = job
     database.pause_job = AsyncMock(side_effect=pause)
     database.merge_vm_context_if_provision_generation = merge
-    database.hold_paused_job = AsyncMock(return_value=True)
+    database.hold_paused_job = AsyncMock(side_effect=hold)
     _patch_normal_route_dependencies(
         monkeypatch,
         database=database,
@@ -2194,7 +2199,7 @@ async def test_vm_recovery_pauses_then_retires_the_exact_vm(
     assert database.hold_paused_job.await_count == int(vm_owned_its_disk)
     if expected_reset:
         assert vm["status"] == "deleted"
-        assert vm["rootdisk"] == (None if vm_owned_its_disk else "kept")
+        assert vm["rootdisk"] == ("gone" if vm_owned_its_disk else "kept")
         assert vm["retirement_cleanup_pending"] is False
         _assert_dispatch_triggered_once(job_dispatcher_module.trigger_dispatch)
     else:

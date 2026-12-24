@@ -269,6 +269,7 @@ from shared.operator_pause_hold import (
     operator_pause_hold_merged_feedback_sql,
     operator_pause_hold_present_sql,
 )
+from shared.vm_replacement import vm_replacement_open_sql
 from shared.workspace_disk import (
     RESTORE_VOLUME_MISSING_KEY,
     RESUME_REQUIRED,
@@ -550,6 +551,14 @@ _VM_DELETE_COUNTS_REMOVED_NODE_SQL = (
     "(COALESCE(context #> '{vm,stop_without_guest}', "
     "context #> '{last_vm,stop_without_guest}', '{}'::jsonb) "
     "?& ARRAY['deleted_by_person', 'removed_at'])"
+)
+
+
+#: A held Job is offered to the dispatcher only while its old VM is replaced.
+_NOT_HELD_OR_VM_REPLACED_SQL = (
+    f"(NOT {operator_pause_hold_present_sql('j.context')} "
+    f"OR ({vm_replacement_open_sql('j.context')} "
+    f"AND NOT {worker_execution_held_sql('j.context')}))"
 )
 
 
@@ -8026,6 +8035,7 @@ class PostgresDB:
         reason: str | None = None,
         vm_generation: str | None = None,
         vm_updates: Mapping[str, Any] | None = None,
+        reported_by: str | None = None,
     ) -> bool:
         """Pause a running job. Clears assigned_agent_id so the agent is freed.
 
@@ -8037,7 +8047,8 @@ class PostgresDB:
         ``hold_source`` names another cause of the same hold, and ``reason`` is
         what the Job's page says about it until the Job runs again.
         ``vm_updates`` go into the record of the Job's VM in the same write, and
-        only while that is the VM of ``vm_generation``.
+        only while that is the VM of ``vm_generation``. ``reported_by``: pause it
+        only while it is assigned to this agent.
 
         Args:
             job_id: Job UUID as string
@@ -8088,6 +8099,9 @@ class PostgresDB:
             vm_guard = (
                 f" AND context->'vm'->>'provision_generation' = ${len(values)}::text"
             )
+        if reported_by is not None:
+            values.append(UUID(reported_by))
+            vm_guard += f" AND assigned_agent_id = ${len(values)}::uuid"
 
         async with self.acquire() as conn:
             if not completion_commands_enabled:
@@ -8140,6 +8154,8 @@ class PostgresDB:
         paused_by: str | None,
         hold_source: str = "public_pause",
         reason: str | None = None,
+        vm_generation: str | None = None,
+        vm_updates: Mapping[str, Any] | None = None,
     ) -> bool:
         """Stamp the operator pause hold on a job a system pause already parked.
 
@@ -8148,8 +8164,10 @@ class PostgresDB:
         would be redispatched. The operator's pause still applies: hold it in
         place. Queue-first lock order; a stateless unit already re-admitted is
         closed in the same transaction. False when the row is not paused or is
-        already held (the caller re-reads). ``hold_source`` and ``reason``: see
-        :meth:`pause_job`.
+        already held (the caller re-reads). ``hold_source``, ``reason`` and
+        ``vm_updates``: see :meth:`pause_job`. With ``vm_updates`` the new hold
+        takes the place of an earlier one: whoever set that does not know yet
+        what the new one says.
         """
 
         try:
@@ -8161,6 +8179,13 @@ class PostgresDB:
         hold = operator_pause_hold_jsonb_sql(
             hold_id_parameter="$2", source_parameter="$3", paused_by_parameter="$4"
         )
+        context = "COALESCE(context, '{}'::jsonb)"
+        guard = f"NOT {operator_pause_hold_present_sql('context')}"
+        vm_values: list[Any] = []
+        if vm_updates is not None:
+            context = "jsonb_set(context, '{vm}', context->'vm' || $6::jsonb)"
+            guard = "context->'vm'->>'provision_generation' = $7::text"
+            vm_values = [json.dumps(dict(vm_updates)), vm_generation]
         async with self.acquire() as conn:
             async with conn.transaction():
                 await conn.fetchrow(
@@ -8171,7 +8196,7 @@ class PostgresDB:
                     f"""
                     UPDATE jobs
                        SET context = jsonb_set(
-                               COALESCE(context, '{{}}'::jsonb),
+                               {context},
                                '{{{OPERATOR_PAUSE_HOLD_CONTEXT_KEY}}}',
                                {hold},
                                true
@@ -8180,7 +8205,7 @@ class PostgresDB:
                            updated_at = CURRENT_TIMESTAMP
                      WHERE id = $1::uuid
                        AND status = 'paused'
-                       AND NOT {operator_pause_hold_present_sql("context")}
+                       AND {guard}
                        AND NOT EXISTS (SELECT 1 FROM srw_execution_specs execution
                            WHERE execution.work_kind='Job' AND execution.work_id=jobs.id
                              AND execution.harness_adapter <> 'srw/v1')
@@ -8191,6 +8216,7 @@ class PostgresDB:
                     hold_source,
                     paused_by,
                     reason,
+                    *vm_values,
                 )
                 if row is None:
                     return False
@@ -40931,8 +40957,9 @@ class PostgresDB:
                       j.context->'{_LEASE_RECOVERY_CONTEXT_KEY}'->>'state', ''
                   ) <> 'tripped'
                   -- An operator pause parks the same shape as a preemption;
-                  -- only an explicit resume lifts its durable hold.
-                  AND NOT {operator_pause_hold_present_sql("j.context")}
+                  -- only an explicit resume lifts its durable hold. Meanwhile the
+                  -- dispatcher only ends the replacement of its VM.
+                  AND {_NOT_HELD_OR_VM_REPLACED_SQL}
                   {completion_exclusion}
                   {control_guard}
                   -- Mode A: skip jobs whose cloud-folder baseline is still
@@ -41027,7 +41054,7 @@ class PostgresDB:
                   AND j.freeze_data IS NULL
                   -- Same boundary as the pinned lane: an operator pause is
                   -- re-admitted only after an explicit resume lifts its hold.
-                  AND NOT {operator_pause_hold_present_sql("j.context")}
+                  AND {_NOT_HELD_OR_VM_REPLACED_SQL}
                   {completion_exclusion}
                   {control_guard}
                   AND COALESCE(

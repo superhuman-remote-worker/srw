@@ -98,6 +98,47 @@ def _creation_intent(row):
     }
 
 
+async def disk_is_gone(conn, job_id: UUID, old: dict) -> bool:
+    """Whether the end of this VM proved that its disk is gone with it.
+
+    Only what that clean-up wrote counts (``vm_provisioning_cleanup``), and that it
+    is complete. A person resumed the Job since, so the next VM gets a new disk.
+    """
+    from orchestrator.services.vm_provisioner import rootdisk_went
+
+    if not (
+        old.get("rootdisk") == "gone"
+        and rootdisk_went(old)
+        and old.get("status") == "deleted"
+        and old.get("identity_authenticated") is True
+        and old.get("identity_provision_generation") == old.get("provision_generation")
+    ):
+        return False
+    cleanups = await conn.fetch(
+        "SELECT source,intent_digest FROM vm_workspace_cleanup_admissions "
+        "WHERE owner_kind='job' AND owner_id=$1 AND pvc_uid=$2 "
+        "AND completed_at IS NOT NULL AND outcome='completed'",
+        job_id,
+        UUID(old["rootdisk_pvc_uid"]),
+    )
+    return any(
+        cleanup["intent_digest"]
+        == cleanup_intent_digest(
+            {
+                "owner_kind": "job",
+                "owner_id": str(job_id),
+                "provision_generation": old["provision_generation"],
+                "vm_uid": old.get("vm_uid"),
+                "pvc_uid": old["rootdisk_pvc_uid"],
+                "purge_disk": False,
+                "resource": "vm_workspace",
+                "source": cleanup["source"],
+            }
+        )
+        for cleanup in cleanups
+    )
+
+
 class VMCreationRetryStore:
     def __init__(self, db, *, _resource_waiter_writer=None):
         self.db = db
@@ -451,9 +492,12 @@ class VMCreationRetryStore:
         old = (_json(job["context"]) or {}).get("last_vm") or {}
         if pvc_uid is None:
             if (
-                old.get("rootdisk_pvc_uid")
-                or evidence
+                evidence
                 or proposal.get("predecessor_cleanup_admission_id")
+                or (
+                    old.get("rootdisk_pvc_uid")
+                    and not await disk_is_gone(conn, job["id"], old)
+                )
             ):
                 raise VMCreationRetryConflict("retained_disk_changed")
             return {}, None

@@ -52,6 +52,7 @@ from shared.operator_pause_hold import (
     operator_pause_hold_present,
     operator_pause_hold_present_sql,
 )
+from shared.vm_replacement import vm_replacement_open
 from shared.workspace_recovery import RecoveryAttemptDisposition
 
 logger = logging.getLogger(__name__)
@@ -1063,8 +1064,9 @@ async def claim_worker_batch(
                 operator_pause_hold_present(job_context)
                 or bool(job.get("operator_pause_held_ancestor"))
             )
-            if "_vm_creation_pending" in job_context:
-                # A stale enqueuer may reopen the held row. Close it under our
+            if "_vm_creation_pending" in job_context or vm_replacement_open(vm_context):
+                # A stale enqueuer may reopen the held row, or a message queues a
+                # job whose old VM may still run. Close it under our
                 # queue/job locks so it cannot starve the next runnable job.
                 # Undo only this tentative claim's increment, retaining every
                 # genuine prior worker attempt and publishing no worker lease.

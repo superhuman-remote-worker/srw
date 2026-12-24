@@ -2144,17 +2144,23 @@ class VMWorkspaceRecoveryStore:
         except asyncpg.IntegrityConstraintViolationError:
             return False
 
-    async def only_other_vms_are_silent(self, job_id: str, since: float) -> bool:
+    async def only_other_vms_are_silent(
+        self, job_id: str, since: float, *, tried_since: float
+    ) -> bool:
         """Whether the VM of another Job is silent too, and none has answered.
 
         Then the fault may be the network and not the VM. Only what is recorded
-        counts, all since ``since``: a silent try in the same recovery of another
-        Job, an answer in one, and a VM that became ready over SSH.
+        counts. Another VM is silent when its last try was, and that was after
+        ``tried_since``: its next one may only be due later. One that was already
+        stopped from outside is not asked any more. An answer counts since
+        ``since``, and so does a VM that became ready over SSH.
         """
         async with self.db.acquire() as conn:
             return await conn.fetchval(
                 "SELECT EXISTS(SELECT 1 FROM jobs WHERE id<>$1 AND status='paused' "
-                "AND (context->'vm'->'guest_silence'->>'last')::float8>=$2::float8) "
+                "AND (context->'vm'->'guest_silence'->>'last')::float8>=$4::float8 "
+                "AND context->'vm'->'stop_without_guest'->>'generation' "
+                "IS DISTINCT FROM context->'vm'->>'provision_generation') "
                 "AND NOT EXISTS(SELECT 1 FROM jobs WHERE id<>$1 "
                 "AND ((context->'vm'->>'guest_answered_at')::float8>$2::float8 "
                 "OR context->'vm'->>'ssh_verified_at' COLLATE \"C\">$3)) "
@@ -2163,6 +2169,7 @@ class VMWorkspaceRecoveryStore:
                 UUID(str(job_id)),
                 since,
                 datetime.fromtimestamp(since, timezone.utc).isoformat(),
+                tried_since,
             )
 
     async def withdraw_unsent_job_vm_delete(self, job_id: str, identity: Any) -> bool:

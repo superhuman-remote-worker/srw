@@ -89,7 +89,9 @@ from orchestrator.services.workspace_lifecycle import (
 from orchestrator.services.workspace_suspension import (
     WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY,
 )
+from shared.operator_pause_hold import operator_pause_hold_present
 from shared.runtime.core.loader import canonical_config_name
+from shared.vm_replacement import vm_replacement_open
 from shared.workspace_contract import resolve_workspace_runtime
 from shared.workspace_contract import workspace_runtime_authority_digest
 
@@ -716,6 +718,29 @@ async def _preflight_job(
     job_id = str(job["id"])
     stateless_worker = job.get("execution_lane") == "stateless"
     if await handle_creation_pending(job, db=dependencies.store):
+        return None
+    if operator_pause_hold_present(job.get("context")):
+        # It is offered while its VM is being replaced: that goes on until the old
+        # VM is gone and its disk is free. A held job starts nothing, also when it
+        # was paused after it was read.
+        vm_ctx = _get_vm_context(job)
+        if vm_replacement_open(vm_ctx):
+            now = time.time()
+            await handle_provisioning_wait(
+                vm_provisioning_decision(
+                    vm_ctx,
+                    provision_attempts=0,
+                    max_provision_attempts=1,
+                    now=now,
+                    timeout_s=0,
+                ),
+                job_id,
+                vm_ctx,
+                db=dependencies.store,
+                provisioner=dependencies.vm_provisioner,
+                recovery_store=VMWorkspaceRecoveryStore(dependencies.store),
+                now=now,
+            )
         return None
     (
         workspace_action,

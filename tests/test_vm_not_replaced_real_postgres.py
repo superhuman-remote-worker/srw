@@ -125,13 +125,14 @@ def _disk(monkeypatch, controller, disk):
         )
 
 
-async def _report(db, owner, lane, error=LOST):
+async def _report(db, owner, lane, error=LOST, *, agent_id=None):
     """The agent says that it cannot reach the VM."""
     body = JobCompleteRequest(
         should_stop=True,
         goal_achieved=False,
         error=error,
         lease_token=LEASE if lane == "stateless" else None,
+        agent_id=agent_id,
     )
     if lane != "pinned_command":
         return await b08_helpers.complete_job_legacy(

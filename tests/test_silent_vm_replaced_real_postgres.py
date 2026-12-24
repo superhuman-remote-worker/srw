@@ -9,12 +9,13 @@ controller, the guest and the clock are faked.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import logging
 import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 import pytest
@@ -22,25 +23,43 @@ from fastapi import HTTPException
 
 from orchestrator.services import (
     dispatch_guards,
+    job_dispatcher,
     legacy_job_completion,
+    manifest_execution_snapshot,
     vm_provisioning_cleanup,
 )
 from orchestrator.services import managed_repository_process_retirement as retirement
 from orchestrator.services import vm_provisioner as vm_provisioner_module
+from orchestrator.services.job_controls import JobControlOperations
+from orchestrator.services.job_workspace_runtime import resume_missing_workspace
 from orchestrator.services.vm_creation_preflight import VMCreationPreflightStore
+from orchestrator.services.vm_creation_retry_store import (
+    VMCreationRetryConflict,
+    VMCreationRetryStore,
+)
 from orchestrator.services.vm_provisioner import STOP_WITHOUT_GUEST_SETTLE_S
 from orchestrator.services.vm_workspace_recovery_store import (
     VMWorkspaceRecoveryStore,
     acquire_vm_cleanup_permit,
 )
 from shared.operator_pause_hold import OPERATOR_PAUSE_HOLD_CONTEXT_KEY
+from shared.worker_queue import claim_worker_batch
+from tests import test_b11_job_dispatcher as dispatch_tests
+from tests import test_vm_creation_effects_real_postgres as creation_effects
+from tests import test_vm_creation_preflight_real_postgres as creation_preflight
+from tests.test_job_control_operations import _operations
 from tests.test_job_end_saves_first_real_postgres import (
     Killed,
     _admissions,
     _open_admissions,
     _unchecked,
 )
-from tests.test_job_vm_final_save_real_postgres import _context, _delete_by_person
+from tests.test_job_vm_final_save_real_postgres import (
+    _context,
+    _delete_by_person,
+    _start,
+)
+from tests.test_vm_creation_configuration import controller as creation_controller
 from tests.test_vm_lifecycle_cleanup_real_postgres import (
     ControllerFake,
     _marker,
@@ -64,6 +83,8 @@ from tests.test_vm_not_replaced_real_postgres import (
     _resume,
     _running_job,
 )
+from vm_controller import controller as vm_controller
+from vm_controller.creation_configuration import resolve_creation_configuration
 
 RECYCLE = "dispatcher_vm_recycle"
 OLD_RECOVERY = "legacy_vm_recovery_release"
@@ -87,7 +108,7 @@ class Guest:
     """What the stop program of a VM answers over SSH.
 
     ``stops``: its processes are gone. ``refuses``: it answers, and not with
-    that. ``silent``: no connection, or no answer.
+    that. ``silent``: no connection, or no answer. ``fault``: we could not ask.
     """
 
     def __init__(self, monkeypatch):
@@ -101,15 +122,21 @@ class Guest:
         self.asked += 1
         if self.says == "silent" and silence_raises:
             raise retirement.WorkspaceSilent
+        if self.says == "fault" and silence_raises:
+            raise retirement.WorkspaceNotAsked
         return self.says == "stops"
 
 
 class Dispatcher:
-    """What the dispatcher does with the VM of one Job, tick by tick."""
+    """What the dispatcher does with the VM of one Job, tick by tick.
 
-    def __init__(self, db, clock, owner, controller):
+    ``says``: what this guest answers, when it is not the same for all.
+    """
+
+    def __init__(self, db, clock, owner, controller, *, guest=None, says=None):
         self.db, self.clock = db, clock
         self.owner, self.controller = owner, controller
+        self.guest, self.says = guest, says
         self.began = clock.now
 
     async def decision(self):
@@ -126,6 +153,8 @@ class Dispatcher:
         if str(self.owner) not in await _offered(self.db):
             return None
         decision = await self.decision()
+        if self.says is not None:
+            self.guest.says = self.says
         await vm_provisioning_cleanup.handle_provisioning_wait(
             decision,
             str(self.owner),
@@ -244,6 +273,83 @@ async def _page(db, owner):
     return (await db.get_job(str(owner)))["error_message"]
 
 
+async def _pause(db, owner):
+    """A person's Pause of a Job that already waits."""
+    return await db.hold_paused_job(str(owner), paused_by=str(uuid4()))
+
+
+def _external(monkeypatch, controller):
+    """The same controller, in another cluster: it is asked through NATS."""
+    monkeypatch.setenv("VM_MODE", "external")
+    monkeypatch.setattr(
+        vm_provisioner_module,
+        "nats_bridge",
+        SimpleNamespace(
+            is_available=True,
+            lifecycle_identity_authenticated=True,
+            query_vm_status=controller._query_http,
+            request_vm_delete=controller._delete_http,
+        ),
+    )
+
+
+def _person_deletes(db, monkeypatch, controller, owner):
+    """A person who clicks Delete until it is done, with the reaper beside them."""
+    monkeypatch.setattr(db, "delete_job", AsyncMock(return_value=True))
+    reaper, _reconciler, _store = _start(db, controller)
+
+    async def deleted():
+        try:
+            answer = await _delete_by_person(db, controller, owner)
+        except HTTPException as refused:
+            assert refused.status_code in {409, 503}, refused
+            await reaper.settle_open_deletes()
+            return False
+        return answer["status"] == "deleted"
+
+    return deleted
+
+
+def _dispatcher_deps(db, controller):
+    """The real dispatcher in front of this controller, on both lanes."""
+    controller.create_vm = AsyncMock(side_effect=AssertionError("a new VM"))
+    return dataclasses.replace(
+        dispatch_tests._deps(db, stateless_worker_enabled=True),
+        vm_provisioner=controller,
+        completion_control_boundary=SimpleNamespace(dispatch_guard_kwargs=dict),
+        check_vm_permission=AsyncMock(),
+    )
+
+
+async def _dispatch(deps):
+    # The rendered configuration of the Job is not what this is about.
+    options = AsyncMock(return_value={})
+    with patch.object(job_dispatcher, "vm_provisioning_options", options):
+        await dispatch_tests.dispatch_pending_jobs(dependencies=deps)
+        while tasks := list(deps.state.preflight_tasks):
+            await asyncio.gather(*tasks)
+
+
+async def _click_resume(db, tmp_path, owner):
+    """The real Resume, on the Job's own row as the route loads it."""
+    operations = _operations(tmp_path, store=db)
+    operations = JobControlOperations(
+        dataclasses.replace(
+            operations.dependencies,
+            get_vm_context=job_dispatcher._get_vm_context,
+            resume_missing_workspace=lambda job: resume_missing_workspace(
+                job, dependencies=SimpleNamespace(vm_mode=lambda: "same-cluster")
+            ),
+        )
+    )
+    with patch.object(
+        manifest_execution_snapshot, "srw_snapshot_config", return_value=({}, {})
+    ):
+        return await operations.resume_job_internal(
+            str(owner), user={"id": str(uuid4())}, job=await db.get_job(str(owner))
+        )
+
+
 # --- a VM that is silent ----------------------------------------------------
 
 
@@ -291,6 +397,31 @@ async def test_a_silent_vm_is_stopped_from_outside_and_the_job_goes_on(
         assert await db.claim_job_for_agent(str(owner), str(agent))
         job = await db.get_job(str(owner))
         assert (job["status"], job["error_message"]) == ("processing", None)
+
+
+@pytest.mark.asyncio
+@LANES
+async def test_the_page_promises_no_new_vm_where_nobody_can_stop_the_old_one(
+    db, monkeypatch, lane
+):
+    """With ``VM_MODE=external`` only the guest can stop its VM."""
+    owner, controller = await _running_job(db, monkeypatch, lane)
+    _external(monkeypatch, controller)
+    clock, guest = Clock(monkeypatch), Guest(monkeypatch)
+    guest.says = "silent"
+    await _report(db, owner, lane)
+    dispatcher = Dispatcher(db, clock, owner, controller)
+
+    await _for(3600, dispatcher)
+
+    page = await _page(db, owner)
+    assert "keeps asking it" in page and "an operator has to restart it" in page
+    assert "replacing" not in page
+    assert guest.asked > 5 and controller.deletes == []
+
+    guest.says = "stops"
+    await _ticks_until(_freed(db, owner), dispatcher)
+    assert REPLACED in await _page(db, owner)
 
 
 @pytest.mark.asyncio
@@ -395,18 +526,74 @@ async def test_a_try_that_asked_nobody_does_not_count(db, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_a_vm_without_a_known_key_was_not_asked(db, monkeypatch):
-    """That is our fault, not its silence: it may be healthy."""
+@pytest.mark.parametrize("missing", ["host key", "address", "route"])
+async def test_a_vm_that_we_cannot_ask_is_neither_silent_nor_heard(
+    db, monkeypatch, missing
+):
+    """That is our fault: it may be healthy, and it says nothing about others."""
     owner, controller = await _running_job(db, monkeypatch, "pinned")
-    await _set_vm(db, owner, ssh_host_key_fingerprint=None)
     clock, guest = Clock(monkeypatch), Guest(monkeypatch)
     guest.says = "silent"
+    if missing == "host key":
+        await _set_vm(db, owner, ssh_host_key_fingerprint=None)
+    elif missing == "address":
+        await _set_vm(db, owner, ssh_host=None, ssh_port=None)
+        controller.hides = {"pod_ip"}
+    else:
+        guest.says = "fault"
     await _report(db, owner, "pinned")
 
     await _for(3600, Dispatcher(db, clock, owner, controller))
 
-    assert guest.asked == 0
+    assert (guest.asked == 0) is (missing != "route")
     assert controller.deletes == [] and controller.vm_present
+    vm = await _vm(db, owner)
+    assert vm["retirement_last_result"] == "guest_not_asked"
+    assert vm.get("guest_answered_at") is None
+    assert not (vm["guest_silence"] or {}).get("tries")
+
+
+@pytest.mark.asyncio
+async def test_a_try_that_could_not_ask_does_not_start_the_time_again(db, monkeypatch):
+    owner, controller, guest, dispatcher = await _silent_job(db, monkeypatch)
+    guest.says = "fault"
+    await _for(90, dispatcher)
+    assert guest.asked == 2
+    guest.says = "silent"
+
+    silent_for = 90 + await _ticks_until(_stopped(controller), dispatcher)
+
+    # At 0, 180 and 420 seconds. The one at 60 was none.
+    assert guest.asked == 4
+    assert 420 <= silent_for <= 420 + 4 * TICK_S
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_that_another_pass_saw_is_not_overrun(db, monkeypatch):
+    """It is written while this pass waits for its own answer."""
+    owner, controller, guest, dispatcher = await _silent_job(db, monkeypatch)
+    await _for(90, dispatcher)
+    ask = guest.__call__
+
+    async def another_pass_is_refused(**endpoint):
+        silence = (await _vm(db, owner))["guest_silence"]
+        await _set_vm(db, owner, guest_silence={"vm_uid": silence["vm_uid"]})
+        return await ask(**endpoint)
+
+    monkeypatch.setattr(
+        vm_provisioner_module,
+        "retire_managed_repository_processes",
+        another_pass_is_refused,
+    )
+
+    async def asked_again():
+        return guest.asked == 3
+
+    await _ticks_until(asked_again, dispatcher)
+
+    assert dispatcher.passed >= 180 and controller.deletes == []
+    silence = (await _vm(db, owner))["guest_silence"]
+    assert (silence["tries"], silence["since"]) == (1, dispatcher.clock.now)
 
 
 @pytest.mark.asyncio
@@ -720,6 +907,301 @@ async def test_a_vm_that_is_no_longer_silent_does_not_count(db, monkeypatch, oth
     assert await _ticks_until(_stopped(controller_2), second) <= 180 + 2 * TICK_S
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("later", [30, 200, 430, 740, 1000])
+async def test_a_job_that_reports_later_is_in_the_same_outage(db, monkeypatch, later):
+    """The others are asked every five minutes by then, and not when it is."""
+    owner, controller, guest, first = await _silent_job(db, monkeypatch)
+    other, controller_2, second = await _another_silent_job(
+        db, monkeypatch, first.clock
+    )
+    await _for(later, first, second)
+    third_owner, controller_3, third = await _another_silent_job(
+        db, monkeypatch, first.clock
+    )
+    everybody = (first, second, third)
+
+    await _for(600, *everybody)
+
+    assert controller.deletes == controller_2.deletes == controller_3.deletes == []
+    guest.says = "stops"
+
+    async def all_free():
+        return all([await _freed(db, d.owner)() for d in everybody])
+
+    await _ticks_until(all_free, *everybody)
+    for job, vm in (
+        (owner, controller),
+        (other, controller_2),
+        (third_owner, controller_3),
+    ):
+        assert await _marker(db, job) is None
+        await _is_replaced(db, job, vm)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", ["stops", "refuses"])
+@pytest.mark.parametrize("later", [30, 200, 430, 740, 1000])
+async def test_an_outage_that_is_over_does_not_keep_a_dead_vm(
+    db, monkeypatch, later, answer
+):
+    """The network came back before this Job reported, or soon after it."""
+    _owner, controller, guest, first = await _silent_job(db, monkeypatch)
+    _other, controller_2, second = await _another_silent_job(
+        db, monkeypatch, first.clock
+    )
+    first.guest = second.guest = guest
+    await _for(later - 15, first, second)
+    first.says = second.says = answer
+    await _for(15, first, second)
+    guest.says = "silent"
+    _third, controller_3, third = await _another_silent_job(
+        db, monkeypatch, first.clock
+    )
+    third.guest, third.says = guest, "silent"
+
+    silent_for = await _ticks_until(_stopped(controller_3), first, second, third)
+
+    # Asked every five minutes at the most, each of them once more.
+    assert 180 <= silent_for <= 2 * (300 + TICK_S)
+    if answer == "refuses":
+        assert controller.deletes == controller_2.deletes == []
+
+
+@pytest.mark.asyncio
+async def test_a_fault_of_ours_is_no_answer_for_the_others(db, monkeypatch):
+    owner, controller, guest, first = await _silent_job(db, monkeypatch)
+    _other, controller_2, second = await _another_silent_job(
+        db, monkeypatch, first.clock
+    )
+    third_owner, controller_3, third = await _another_silent_job(
+        db, monkeypatch, first.clock
+    )
+    for dispatcher in (first, second, third):
+        dispatcher.guest, dispatcher.says = guest, "silent"
+    third.says = "fault"
+
+    await _for(1500, first, second, third)
+
+    assert controller.deletes == controller_2.deletes == controller_3.deletes == []
+
+
+# --- a person pauses the Job meanwhile ---------------------------------------
+
+
+@pytest.mark.asyncio
+@LANES
+@pytest.mark.parametrize("says", ["silent", "stops"])
+async def test_a_pause_does_not_leave_the_vm_half_replaced(
+    db, monkeypatch, tmp_path, lane, says
+):
+    owner, controller, guest, dispatcher = await _silent_job(db, monkeypatch, lane)
+    assert await _pause(db, owner)
+    await _for(30, dispatcher)
+    before = await _context(db, owner)
+
+    # Nobody drops the record of a VM that may still run.
+    with pytest.raises(HTTPException) as refused:
+        await _click_resume(db, tmp_path, owner)
+    assert refused.value.status_code == 409
+    assert "still replacing the VM" in refused.value.detail
+    assert await _context(db, owner) == before
+
+    guest.says = says
+    await _ticks_until(_freed(db, owner), dispatcher)
+
+    # Up to here, and no new VM while a person holds the Job.
+    vm = await _vm(db, owner)
+    assert vm["rootdisk"] == "kept" and controller.disk_present
+    assert controller.deletes == [KEEP]
+    assert await _open_admissions(db, owner) == []
+    context = await _context(db, owner)
+    assert context[OPERATOR_PAUSE_HOLD_CONTEXT_KEY]["source"] == "public_pause"
+    assert str(owner) not in await _offered(db)
+
+    result = await _click_resume(db, tmp_path, owner)
+
+    assert result["status"] == "queued"
+    assert str(owner) in await _offered(db)
+
+
+@pytest.mark.asyncio
+@LANES
+async def test_a_resume_meanwhile_says_to_try_again(db, monkeypatch, tmp_path, lane):
+    owner, _controller, _guest, _dispatcher = await _silent_job(db, monkeypatch, lane)
+    before = await db.get_job(str(owner))
+
+    with pytest.raises(HTTPException) as refused:
+        await _click_resume(db, tmp_path, owner)
+
+    assert refused.value.status_code == 409
+    assert "still replacing the VM" in refused.value.detail
+    assert "Try again" in refused.value.detail
+    assert await db.get_job(str(owner)) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("why", ["external", "only disk"])
+async def test_a_resume_names_what_a_person_can_do(db, monkeypatch, tmp_path, why):
+    """To try again would not help there."""
+    if why == "external":
+        owner, controller = await _running_job(db, monkeypatch, "pinned")
+        _external(monkeypatch, controller)
+        Clock(monkeypatch)
+        Guest(monkeypatch).says = "silent"
+        await _report(db, owner, "pinned")
+    else:
+        owner, _controller, _guest, dispatcher = await _left_open(
+            db, monkeypatch, disk="goes"
+        )
+        await dispatcher.tick()
+
+    with pytest.raises(HTTPException) as refused:
+        await _click_resume(db, tmp_path, owner)
+
+    assert refused.value.status_code == 409
+    assert refused.value.detail == await _page(db, owner)
+    assert ("operator" if why == "external" else "Deleting") in refused.value.detail
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lane", ["pinned", "stateless"])
+@pytest.mark.parametrize("says", ["silent", "stops"])
+async def test_the_real_dispatcher_goes_on_for_a_held_job_and_starts_nothing(
+    db, monkeypatch, lane, says
+):
+    owner, controller, guest, dispatcher = await _silent_job(db, monkeypatch, lane)
+    assert await _pause(db, owner)
+    guest.says = says
+    monkeypatch.setattr(job_dispatcher, "time", vm_provisioner_module.time)
+    deps = _dispatcher_deps(db, controller)
+
+    while not await _freed(db, owner)():
+        assert dispatcher.passed < 3600
+        dispatcher.clock.now += TICK_S
+        await _dispatch(deps)
+    for _ in range(5):
+        dispatcher.clock.now += TICK_S
+        await _dispatch(deps)
+
+    assert (await _vm(db, owner))["rootdisk"] == "kept"
+    assert controller.deletes == [KEEP]
+    assert (await db.get_job(str(owner)))["status"] == "paused"
+    controller.create_vm.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lane", ["pinned", "stateless"])
+async def test_a_job_whose_worker_was_lost_is_not_offered_for_it(db, monkeypatch, lane):
+    """Nobody knows what that worker still does in the VM: a person decides."""
+    owner, *_rest = await _silent_job(db, monkeypatch, lane)
+    assert await _pause(db, owner)
+    assert str(owner) in await _offered(db)
+
+    await db.execute(
+        "UPDATE jobs SET context=context||"
+        "jsonb_build_object('_worker_execution_hold',jsonb_build_object('version',1)) "
+        "WHERE id=$1",
+        owner,
+    )
+
+    assert str(owner) not in await _offered(db)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("paused", [True, False])
+async def test_a_pause_after_the_dispatcher_read_the_job_starts_no_vm(
+    db, monkeypatch, paused
+):
+    """The last look before a VM is made is at the row as it is now."""
+    owner, controller, guest, dispatcher = await _silent_job(db, monkeypatch)
+    guest.says = "stops"
+    await _ticks_until(_freed(db, owner), dispatcher)
+    deps = _dispatcher_deps(db, controller)
+    read = db.get_dispatchable_jobs
+
+    async def then_paused(**kwargs):
+        jobs = await read(**kwargs)
+        if paused:
+            await _pause(db, owner)
+        return jobs
+
+    monkeypatch.setattr(db, "get_dispatchable_jobs", then_paused)
+
+    await _dispatch(deps)
+
+    context = await _context(db, owner)
+    assert (OPERATOR_PAUSE_HOLD_CONTEXT_KEY in context) is paused
+    # Without the pause this dispatcher does make the next VM.
+    assert controller.create_vm.await_count == (not paused)
+
+
+@pytest.mark.asyncio
+@LANES
+@pytest.mark.parametrize("step", ["silent", "stopped", "freed"])
+async def test_a_delete_of_a_paused_job_ends_too(db, monkeypatch, lane, step):
+    owner, controller, _guest, dispatcher = await _silent_job(db, monkeypatch, lane)
+    assert await _pause(db, owner)
+    if step != "silent":
+        await _ticks_until(_stopped(controller), dispatcher)
+    if step == "freed":
+        await _ticks_until(_freed(db, owner), dispatcher)
+
+    await _ticks_until(_person_deletes(db, monkeypatch, controller, owner), dispatcher)
+
+    assert not controller.vm_present and not controller.disk_present
+
+
+@pytest.mark.asyncio
+async def test_a_worker_does_not_take_a_job_whose_vm_is_replaced(db, monkeypatch):
+    """A message for the Job queues it. The old VM may still work."""
+    owner, _controller, guest, dispatcher = await _silent_job(
+        db, monkeypatch, "stateless"
+    )
+    queue = (
+        "UPDATE run_queue SET state='queued',leased_by=NULL,leased_until=NULL,"
+        "run_after=now() WHERE unit_id=$1"
+    )
+    await _unchecked(db, queue, owner)
+    tries = "SELECT attempts_since_completion FROM run_queue WHERE unit_id=$1"
+    before = await db.fetchval(tries, owner)
+
+    assert await claim_worker_batch(db, pod_name="worker") is None
+
+    assert (await db.get_job(str(owner)))["status"] == "paused"
+    assert await db.fetchval(tries, owner) == before
+    assert (
+        await db.fetchval("SELECT state FROM run_queue WHERE unit_id=$1", owner)
+        == "done"
+    )
+    guest.says = "stops"
+    await _ticks_until(_freed(db, owner), dispatcher)
+    await _unchecked(db, queue, owner)
+    assert await claim_worker_batch(db, pod_name="worker")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disk", ["stays", "goes"])
+async def test_a_late_report_of_an_old_agent_says_nothing_about_the_new_vm(
+    db, monkeypatch, disk
+):
+    """With completion commands off nothing else asks who reports."""
+    owner, controller = await _running_job(db, monkeypatch, "pinned")
+    controller.owns_disk = disk == "goes"
+    Clock(monkeypatch)
+    Guest(monkeypatch).says = "silent"
+    before = await db.get_job(str(owner))
+
+    with pytest.raises(HTTPException) as refused:
+        await _report(db, owner, "pinned", agent_id=uuid4())
+
+    assert refused.value.status_code == 409
+    after = await db.get_job(str(owner))
+    assert after["status"] == "processing" and after["context"] == before["context"]
+    assert after["assigned_agent_id"] == before["assigned_agent_id"]
+    assert await _open_admissions(db, owner) == []
+
+
 # --- a VM that somebody deleted, with and without its disk --------------------
 
 
@@ -751,18 +1233,12 @@ async def test_a_vm_that_is_gone_is_replaced_when_its_stop_is_proven(
 @LANES
 async def test_a_job_stops_when_its_vm_and_its_disk_are_gone(db, monkeypatch, lane):
     """Its files are lost. Only a person starts it again, on an empty disk."""
-    owner, controller = await _running_job(db, monkeypatch, lane)
-    clock, guest = Clock(monkeypatch), Guest(monkeypatch)
-    guest.says = "silent"
-    await controller.query_status(str(owner))
-    controller.vm_present = controller.disk_present = False
-    await _report(db, owner, lane)
-    dispatcher = Dispatcher(db, clock, owner, controller)
+    owner, _controller, dispatcher = await _lost(db, monkeypatch, lane)
 
     await _ticks_until(_freed(db, owner), dispatcher)
 
     assert await _open_admissions(db, owner) == []
-    assert (await _vm(db, owner))["rootdisk"] is None
+    assert (await _vm(db, owner))["rootdisk"] == "gone"
     job = await db.get_job(str(owner))
     assert job["status"] == "paused"
     context = await _context(db, owner)
@@ -777,6 +1253,199 @@ async def test_a_job_stops_when_its_vm_and_its_disk_are_gone(db, monkeypatch, la
     assert await dispatcher.decision() == dispatch_guards.VM_PROVISION
     if lane != "stateless":
         assert str(owner) in await _offered(db)
+
+
+async def _lost(db, monkeypatch, lane="pinned"):
+    """A Job whose VM and disk somebody deleted, before the pass that sees it."""
+    owner, controller = await _running_job(db, monkeypatch, lane)
+    clock, guest = Clock(monkeypatch), Guest(monkeypatch)
+    guest.says = "silent"
+    await controller.query_status(str(owner))
+    controller.vm_present = controller.disk_present = False
+    await _report(db, owner, lane)
+    return owner, controller, Dispatcher(db, clock, owner, controller)
+
+
+async def _waits_for_its_person(db, owner):
+    job, context = await db.get_job(str(owner)), await _context(db, owner)
+    assert job["status"] == "paused"
+    hold = context[OPERATOR_PAUSE_HOLD_CONTEXT_KEY]
+    assert hold["source"] == "workspace_recovery_unavailable"
+    assert "its disk with the files too" in job["error_message"]
+    assert context["vm"]["rootdisk"] == "gone"
+    assert context["vm"]["retirement_cleanup_pending"] is False
+    assert str(owner) not in await _offered(db)
+
+
+@pytest.mark.asyncio
+@LANES
+@pytest.mark.parametrize("dies", ["before", "after"])
+async def test_a_crash_while_the_loss_is_written_leaves_nothing_half_done(
+    db, monkeypatch, tmp_path, lane, dies
+):
+    owner, _controller, dispatcher = await _lost(db, monkeypatch, lane)
+    hold, died = db.hold_paused_job, []
+
+    async def killed(*args, **kwargs):
+        if died:
+            return await hold(*args, **kwargs)
+        died.append(1)
+        if dies == "after":
+            await hold(*args, **kwargs)
+        raise Killed
+
+    monkeypatch.setattr(db, "hold_paused_job", killed)
+    with pytest.raises(Killed):
+        await _for(3600, dispatcher)
+    # Whoever looks now sees all of it or nothing.
+    vm = await _vm(db, owner)
+    assert vm["retirement_cleanup_pending"] is (dies == "before")
+    context = await _context(db, owner)
+    assert (OPERATOR_PAUSE_HOLD_CONTEXT_KEY in context) is (dies == "after")
+
+    await _for(600, dispatcher)
+
+    await _waits_for_its_person(db, owner)
+    assert (await _click_resume(db, tmp_path, owner))["status"] == "queued"
+    assert str(owner) in await _offered(db)
+
+
+@pytest.mark.asyncio
+@LANES
+async def test_a_person_who_paused_the_job_is_told_that_the_files_are_gone(
+    db, monkeypatch, tmp_path, lane
+):
+    owner, _controller, dispatcher = await _lost(db, monkeypatch, lane)
+    assert await _pause(db, owner)
+
+    await _ticks_until(_freed(db, owner), dispatcher)
+
+    await _waits_for_its_person(db, owner)
+    assert (await _click_resume(db, tmp_path, owner))["status"] == "queued"
+    assert await _page(db, owner) is None
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_before_the_loss_is_written_stays_a_cancel(db, monkeypatch):
+    owner, _controller, dispatcher = await _lost(db, monkeypatch)
+    hold = db.hold_paused_job
+
+    async def cancelled_first(*args, **kwargs):
+        assert await db.cancel_job(str(owner))
+        return await hold(*args, **kwargs)
+
+    monkeypatch.setattr(db, "hold_paused_job", cancelled_first)
+
+    await _ticks_until(_freed(db, owner), dispatcher)
+
+    job, vm = await db.get_job(str(owner)), await _vm(db, owner)
+    assert (job["status"], job["error_message"]) == ("cancelled", None)
+    assert (vm["rootdisk"], vm["retirement_cleanup_pending"]) == ("gone", False)
+    assert OPERATOR_PAUSE_HOLD_CONTEXT_KEY not in await _context(db, owner)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lane", ["pinned", "stateless"])
+async def test_a_resume_after_the_loss_gets_a_new_disk(db, monkeypatch, tmp_path, lane):
+    """The whole start, through every function of the database that guards one."""
+    monkeypatch.setenv("VM_CREATION_RETRY_ENABLED", "true")
+    owner, _controller, dispatcher = await _lost(db, monkeypatch, lane)
+    await _ticks_until(_freed(db, owner), dispatcher)
+    old = await _vm(db, owner)
+    await _click_resume(db, tmp_path, owner)
+
+    monkeypatch.setattr(vm_controller, "VM_PERSISTENT_ROOTDISK", True)
+    store, begun = await _begin_next_vm(db, owner)
+    assert begun["expected_pvc_uid"] is None
+    [claim] = await store.claim_due(limit=1)
+    resolved = resolve_creation_configuration(
+        creation_controller(), claim["request"]
+    ) | {"creation_retry_protocol": 1}
+    admitted = await store.complete_resolution(claim, resolved)
+
+    assert admitted["expected_pvc_uid"] is None
+    assert (await _context(db, owner))["last_vm"] == old
+    generation = admitted["provision_generation"]
+    monkeypatch.setattr(
+        creation_effects,
+        "admitted_job",
+        AsyncMock(
+            return_value=(
+                owner,
+                generation,
+                {
+                    "request_digest": admitted["request_digest"],
+                    "controller_configuration_digest": resolved[
+                        "controller_configuration_digest"
+                    ],
+                    "expected_pvc_uid": None,
+                },
+            )
+        ),
+    )
+    monkeypatch.setattr(creation_effects, "admit", AsyncMock(return_value=admitted))
+    retry, row, carrier, seen = await creation_effects.observed_creation(
+        db, monkeypatch
+    )
+    await retry.settle_adopted(
+        request_id=str(row["request_id"]), carrier=carrier, observations=seen
+    )
+    vm = await _vm(db, owner)
+    assert vm["provision_generation"] == str(generation)
+    assert vm["rootdisk_pvc_uid"] == seen["rootdisk"]["pvc"]["metadata"]["uid"]
+    assert vm["rootdisk_pvc_uid"] != old["rootdisk_pvc_uid"]
+
+
+async def _begin_next_vm(db, owner):
+    request, fresh = creation_preflight.candidate(owner)
+    store = VMCreationPreflightStore(db)
+    return store, await store.begin(
+        job_id=str(owner), request=request, fresh_context=fresh
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "record",
+    [
+        {"rootdisk": None},
+        {"rootdisk": "kept"},
+        {"rootdisk": "gone", "rootdisk_goes_with_vm": None},
+        {"rootdisk": "gone", "rootdisk_goes_with_vm": str(uuid4())},
+        {"rootdisk": "gone", "vm_uid": str(uuid4())},
+        None,
+    ],
+    ids=["not said", "kept", "not noted", "another disk", "another vm", "not done"],
+)
+async def test_only_a_proven_loss_gives_a_new_disk(db, monkeypatch, tmp_path, record):
+    monkeypatch.setenv("VM_CREATION_RETRY_ENABLED", "true")
+    owner, _controller, dispatcher = await _lost(db, monkeypatch)
+    await _ticks_until(_freed(db, owner), dispatcher)
+    disk = (await _vm(db, owner))["rootdisk_pvc_uid"]
+    if record is None:
+        await _unchecked(
+            db,
+            "UPDATE vm_workspace_cleanup_admissions SET outcome='identity_superseded' "
+            "WHERE owner_id=$1",
+            owner,
+        )
+    else:
+        await _set_vm(db, owner, **record)
+    await _click_resume(db, tmp_path, owner)
+    old = (await _context(db, owner))["last_vm"]
+
+    try:
+        _store, begun = await _begin_next_vm(db, owner)
+    except VMCreationRetryConflict:
+        pass
+    else:
+        assert begun["expected_pvc_uid"] == disk
+
+    # Nor does the admission itself take "no disk" for an answer.
+    job = await db.get_job(str(owner)) | {"context": {"last_vm": old}}
+    async with db.acquire() as conn, conn.transaction():
+        with pytest.raises(VMCreationRetryConflict):
+            await VMCreationRetryStore(db)._own_predecessor(conn, job, None, {})
 
 
 # --- a recovery that an older version left open -------------------------------

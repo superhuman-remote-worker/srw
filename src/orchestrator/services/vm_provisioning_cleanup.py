@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any
 
@@ -22,6 +23,9 @@ SILENT_TRIES = 3
 SILENT_S = 180
 #: When other VMs are silent too and none answers, the fault may be the network.
 ALL_SILENT_S = 1800
+#: The longest pause between two tries, and what a try and its turn may take.
+RETRY_MAX_S = 300
+TRY_TAKES_S = 120
 #: The proof of a stop from outside runs from when the VM was first seen gone.
 SETTLE_POLL_S = 60
 
@@ -30,16 +34,38 @@ VM_IS_REPLACED = (
     "The VM of this job stopped answering. SRW is replacing it; the files stay on "
     "its disk."
 )
+#: The same where only the guest can stop its VM (``VM_MODE=external``).
+VM_IS_ASKED_AGAIN = (
+    "The VM of this job stopped answering. SRW keeps asking it; the files stay on "
+    "its disk. If it stays silent, an operator has to restart it."
+)
 VM_CANNOT_BE_REPLACED = (
     "The VM of this job stopped answering. Its files are only on that VM, so SRW "
     "keeps it. Deleting the job gives the files up."
 )
 #: Those of them that no hold comes with. They end when the Job is cancelled.
-WHILE_THE_VM_IS_REPLACED = (VM_IS_REPLACED, VM_CANNOT_BE_REPLACED)
+WHILE_THE_VM_IS_REPLACED = (
+    VM_IS_REPLACED,
+    VM_IS_ASKED_AGAIN,
+    VM_CANNOT_BE_REPLACED,
+)
 VM_AND_DISK_ARE_GONE = (
     "The VM of this job is gone, and its disk with the files too. The job waits "
     "for Resume."
 )
+
+
+def silent_vm_text(provisioner: Any) -> str:
+    """What the page says about a VM whose replacement starts now."""
+    return VM_IS_REPLACED if provisioner.mode == "same-cluster" else VM_IS_ASKED_AGAIN
+
+
+def resume_while_replaced_text(page: str | None) -> str:
+    """Why a Resume is refused meanwhile. Where trying again does not help, what
+    the page says."""
+    if page in {VM_IS_ASKED_AGAIN, VM_CANNOT_BE_REPLACED}:
+        return page
+    return "SRW is still replacing the VM of this job. Try again in a few minutes."
 
 
 def replace_vm_mark(identity: Any) -> dict[str, Any]:
@@ -192,6 +218,8 @@ async def recycle_provisioning_vm(
         async def silent_for_long() -> bool:
             """Count this silent try, and say whether the VM may be stopped now."""
             nonlocal silence
+            # Another pass may have had an answer while this one waited for its own.
+            silence = await _recorded_silence(db, job_id) or {}
             same = (
                 silence.get("vm_uid") == identity.vm_uid
                 and silence.get("admission_id") == str(cleanup.admission_id)
@@ -214,7 +242,9 @@ async def recycle_provisioning_vm(
             return (
                 silent_for_s >= ALL_SILENT_S
                 or not await recovery_store.only_other_vms_are_silent(
-                    job_id, silence["since"]
+                    job_id,
+                    silence["since"],
+                    tried_since=silence["since"] - RETRY_MAX_S - TRY_TAKES_S,
                 )
             )
 
@@ -272,19 +302,14 @@ async def recycle_provisioning_vm(
                     outcome=disposition,
                     provisioner=provisioner,
                 )
+            disk_went = False
             if silence is not None:
-                if (
-                    disposition == "completed"
-                    and await provisioner.rootdisk_went_with_vm("job", job_id) is True
-                ):
-                    # Before the write that lets the next VM start: only a person
-                    # goes on without the files.
-                    await db.hold_paused_job(
-                        job_id,
-                        paused_by=None,
-                        hold_source="workspace_recovery_unavailable",
-                        reason=VM_AND_DISK_ARE_GONE,
+                if disposition == "completed":
+                    disk_went = (
+                        await provisioner.rootdisk_went_with_vm("job", job_id) is True
                     )
+                    if disk_went:
+                        updates = {"rootdisk": "gone"}
                 stopped_outside = vm.get("stop_without_guest") or {}
                 if disposition == "guest_refused":
                     updates = {GUEST_SILENCE_KEY: {"vm_uid": identity.vm_uid}}
@@ -295,18 +320,33 @@ async def recycle_provisioning_vm(
                     # For the other Jobs whose VMs are silent.
                     updates["guest_answered_at"] = now
             if disposition in {"completed", "identity_superseded"}:
-                await db.merge_vm_context_if_provision_generation(
+                closed = {
+                    "retirement_cleanup_pending": False,
+                    "retirement_last_result": None,
+                    "retirement_retry_after": None,
+                    **({"status": "deleted"} if disposition == "completed" else {}),
+                    **({GUEST_SILENCE_KEY: None} if silence is not None else {}),
+                    **updates,
+                }
+                # One write lets the next VM start and holds the Job: only a
+                # person goes on without the files. A Job that ended is not held.
+                if disk_went and await db.hold_paused_job(
                     job_id,
-                    generation,
-                    {
-                        "retirement_cleanup_pending": False,
-                        "retirement_last_result": None,
-                        "retirement_retry_after": None,
-                        **({"status": "deleted"} if disposition == "completed" else {}),
-                        **({GUEST_SILENCE_KEY: None} if silence is not None else {}),
-                        **updates,
-                    },
+                    paused_by=None,
+                    hold_source="workspace_recovery_unavailable",
+                    reason=VM_AND_DISK_ARE_GONE,
+                    vm_generation=generation,
+                    vm_updates=closed,
+                ):
+                    return disposition
+                await db.merge_vm_context_if_provision_generation(
+                    job_id, generation, closed
                 )
+                if silence is not None and provisioner.mode != "same-cluster":
+                    # The guest did answer, so its VM is replaced after all.
+                    await db.update_job_status(
+                        job_id, error_message=VM_IS_REPLACED, expected_status="paused"
+                    )
                 return disposition
     except Exception as exc:
         # Controller exceptions can contain signed URLs. Record only the
@@ -318,7 +358,7 @@ async def recycle_provisioning_vm(
 
     attempts = vm.get("retirement_attempts")
     attempts = attempts if type(attempts) is int and attempts >= 0 else 0
-    delay = min(60 * 2 ** min(attempts, 3), 300)
+    delay = min(60 * 2 ** min(attempts, 3), RETRY_MAX_S)
     if wait_s is not None:
         delay = min(delay, wait_s, SETTLE_POLL_S)
     await db.merge_vm_context_if_provision_generation(
@@ -342,6 +382,13 @@ async def recycle_provisioning_vm(
         delay,
     )
     return disposition
+
+
+async def _recorded_silence(db: Any, job_id: str) -> dict[str, Any] | None:
+    context = (await db.get_job(job_id) or {}).get("context") or {}
+    if isinstance(context, str):
+        context = json.loads(context)
+    return (context.get("vm") or {}).get(GUEST_SILENCE_KEY)
 
 
 async def _take_over_old_recovery(
@@ -371,6 +418,9 @@ async def _take_over_old_recovery(
             )
         return "disk_goes_with_vm"
     taken = await recovery_store.take_over_old_vm_recovery(
-        job_id, identity, vm_updates=replace_vm_mark(identity), reason=VM_IS_REPLACED
+        job_id,
+        identity,
+        vm_updates=replace_vm_mark(identity),
+        reason=silent_vm_text(provisioner),
     )
     return "taken_over" if taken else None
