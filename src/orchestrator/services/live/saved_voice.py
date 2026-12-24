@@ -33,13 +33,13 @@ from orchestrator.services.live.admission import (
     too_long,
     usable_voice,
 )
+from orchestrator.services.live.exchange import line_engine
 from orchestrator.services.live.instructions import (
     LiveVoice,
     LiveVoiceError,
-    spoken_name,
     talk_model,
 )
-from orchestrator.services.live.voices import NamedVoice, VoiceRefused
+from orchestrator.services.live.voices import NamedVoice, VoiceRefused, speaks_as
 from shared.job_phases import PHASES_KEY
 
 logger = logging.getLogger(__name__)
@@ -199,10 +199,15 @@ async def voice_if_none(
         return None
     if voice is None:
         return None
-    model = talk_model(line_model_of(connector), voice)
+    line_model = line_model_of(connector)
+    speaks = "line" if voice.model is None else "expert"
+    _engine, problem = await line_engine(db, line_model)
+    if problem is not None:
+        return {"from": speaks, "name": None, "model": None, "problem": problem}
+    model = talk_model(line_model, voice)
     return {
-        "from": "line" if voice.model is None else "expert",
-        "name": spoken_name(voice, model),
+        "from": speaks,
+        "name": await speaks_as(db, voice, model),
         "model": model,
         "problem": None,
     }

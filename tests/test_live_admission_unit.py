@@ -1090,6 +1090,8 @@ def _sessions(transition_result=(True, {"status": "active"})) -> SimpleNamespace
     return SimpleNamespace(
         note_admission=AsyncMock(),
         transition=AsyncMock(return_value=transition_result),
+        # The label of the line's model, for who spoke.
+        db=SimpleNamespace(resolve_catalog_model=AsyncMock(return_value=None)),
     )
 
 

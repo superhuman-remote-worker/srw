@@ -31,7 +31,7 @@ from uuid import uuid4
 
 from fastapi import HTTPException
 
-from orchestrator.services.live.exchange import LivePinnedEndpoint, live_engine
+from orchestrator.services.live.exchange import line_engine
 from orchestrator.services.live.gateway import (
     BUSY_MESSAGE,
     VOICE_REASONS,
@@ -184,17 +184,9 @@ async def _ready_line(
             "line_not_ready",
             "The line's connector pod is not ready. Try again soon.",
         )
-    try:
-        engine = await live_engine(db, line_model) if line_model else None
-    except LivePinnedEndpoint as refusal:
-        raise _refusal(409, "no_live_voice_model", str(refusal)) from None
+    engine, problem = await line_engine(db, line_model)
     if engine is None:
-        raise _refusal(
-            409,
-            "no_live_voice_model",
-            f"The line's live voice model {line_model!r} is missing, switched off or has "
-            "no key (Admin → Models).",
-        )
+        raise _refusal(409, "no_live_voice_model", str(problem))
     own_voice = voice is not None and voice.own is not None
     if own_voice:
         # Asked before anything is made: the job would only fail.

@@ -49,6 +49,7 @@ from orchestrator.services.expert_catalog_contracts import (
 )
 from orchestrator.services.live.voices import (
     is_voice_expert,
+    known_as,
     refuse_missing_voice_models,
     refuse_unusable_voice,
     refuse_voice_as_expert,
@@ -338,7 +339,11 @@ class ExpertAuthoringService:
             body.config = self.catalog.validate_expert_fragment(body.config)
             _refuse_contradicting_extends(body.config, {}, expert_type=body.expert_type)
             await _refuse_unusable_voice(
-                self.store, body.config, body.prompts, name=body.name, source={}
+                self.store,
+                body.config,
+                body.prompts,
+                name=body.display_name or body.name,
+                source={},
             )
             await self.catalog.require_visible_roster_refs(body.config, user=user)
             await self.catalog.require_visible_skill_refs(body.config, user=user)
@@ -408,7 +413,7 @@ class ExpertAuthoringService:
                 self.store,
                 body.config,
                 body.prompts if body.prompts is not None else existing.get("prompts"),
-                name=existing["name"],
+                name=body.display_name or known_as(existing),
                 source=existing,
             )
             await self._refuse_change_of_kind(existing, body.config)
@@ -536,7 +541,7 @@ class ExpertAuthoringService:
             self.store,
             src["config"],
             src.get("prompts"),
-            name=src["name"],
+            name=known_as(src),
             source=src,
         )
         # The copier must see the skills the copy names (expert_skills.md D3).
@@ -608,7 +613,11 @@ class ExpertAuthoringService:
             body.config = self.catalog.validate_expert_fragment(body.config)
             _refuse_contradicting_extends(body.config, {}, expert_type=body.expert_type)
             await _refuse_unusable_voice(
-                self.store, body.config, body.prompts, name=body.name, source={}
+                self.store,
+                body.config,
+                body.prompts,
+                name=body.display_name or body.name,
+                source={},
             )
             await self.catalog.require_visible_roster_refs(body.config, user=user)
             await self.catalog.require_visible_skill_refs(body.config, user=user)

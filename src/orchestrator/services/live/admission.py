@@ -55,7 +55,6 @@ from orchestrator.services.live.instructions import (
     is_gpt_live,
     live_voice_of,
     own_voice_name,
-    spoken_name,
     talk_model,
     with_briefing,
     with_call_time,
@@ -71,6 +70,7 @@ from orchestrator.services.live.voices import (
     VoiceRefused,
     check_engine,
     find_voice,
+    speaks_as,
 )
 from shared.connectors.builtin import spec_for_type
 from shared.runtime.live.contract import SessionStatus
@@ -144,14 +144,15 @@ class LiveAdmission:
             inputs["voice_prompt"] = self.voice_prompt
         return inputs
 
-    def spoken_voice(self, model: str) -> dict[str, Any]:
+    async def spoken_voice(self, model: str) -> dict[str, Any]:
         """The voice of this talk for a person, as it is called now: a stored
         one may be renamed or deleted later. ``models``: the three of a voice
         of its own, whose ``model`` no catalog row has."""
         named = self.named
         spoken = {
             "id": named.expert_id if named else None,
-            "name": (named.name if named else None) or spoken_name(self.voice, model),
+            "name": (named.name if named else None)
+            or await speaks_as(self.sessions.db, self.voice, model),
         }
         if self.voice.own is not None:
             spoken["models"] = list(engine_models({"engine": self.voice.own}))
@@ -697,7 +698,7 @@ async def hand_off(
         project_id=job.get("project_id"),
         model=body["model"] or None,
         handoff=body,
-        voice=admission.spoken_voice(body["model"]),
+        voice=await admission.spoken_voice(body["model"]),
     )
     admission.failure = await _voice_problem(admission, body)
     if admission.failure is not None:

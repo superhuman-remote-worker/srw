@@ -313,7 +313,7 @@ class TestStart:
         assert session["metadata"] == {
             "place": PLACE,
             "started_by": desk.owner,
-            "voice": {"id": None, "name": VOICE},
+            "voice": {"id": None, "name": "Front desk voice"},
         }
         assert session["status"] == "active"
         assert session["provider_session_id"] == provider_id

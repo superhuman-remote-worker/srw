@@ -24,9 +24,11 @@ from fastapi import HTTPException
 from orchestrator.services.config_overrides import deep_merge_dicts
 from orchestrator.services.live.instructions import (
     MAX_INSTRUCTION_CHARS,
+    LiveVoice,
     catalog_voice,
     characters_too_long,
     is_gpt_live,
+    spoken_name,
 )
 from orchestrator.services.live.voice_models import (
     OwnVoice,
@@ -77,10 +79,20 @@ def _object(value: Any) -> dict[str, Any]:
     return dict(value) if isinstance(value, Mapping) else {}
 
 
-def missing_voice(name: str) -> VoiceRefused:
-    """One answer for a voice that is gone and one the user may not see."""
+def known_as(row: Mapping[str, Any]) -> str:
+    """What a person calls a stored expert. Its ``name`` may be made by SRW: the
+    page's and a manifest's have an id in it."""
+    metadata = (row.get("manifest") or {}).get("metadata") or {}
+    name = row.get("display_name") or metadata.get("name") or row.get("name")
+    return str(name or "without a name")
+
+
+def missing_voice(name: str | None) -> VoiceRefused:
+    """One answer for a voice that is gone and one the user may not see.
+    ``None``: it was chosen by its id, which tells a person nothing."""
+    which = called(name) if name else "The chosen voice"
     return VoiceRefused(
-        f"{called(name)} does not exist or is not shared with the user this job runs as"
+        f"{which} does not exist or is not shared with the user this job runs as"
     )
 
 
@@ -105,8 +117,7 @@ def refuse_voice_as_expert(row: Mapping[str, Any] | None) -> None:
     """422 where a job, a chat, a project or a default names a voice as its
     expert: it would run as a worker with every tool, silently."""
     if is_voice_expert(row):
-        name = row.get("display_name") or row.get("name") or "The expert"
-        raise HTTPException(422, f"{name}: {IS_A_VOICE}")
+        raise HTTPException(422, f"{known_as(row)}: {IS_A_VOICE}")
 
 
 def refuse_unusable_voice(
@@ -207,6 +218,16 @@ def named_voice(row: Mapping[str, Any], label: str) -> NamedVoice:
     )
 
 
+async def speaks_as(db: Any, voice: LiveVoice, model: str) -> str:
+    """:func:`~orchestrator.services.live.instructions.spoken_name`, with the
+    model's label (Admin → Models) where that names a voice by its model id."""
+    name = spoken_name(voice, model)
+    if name != model or is_gpt_live(model):
+        return name
+    row = await db.resolve_catalog_model(model, capability="live_voice")
+    return str((row or {}).get("display_label") or name)
+
+
 async def find_voice(
     db: Any,
     selection: Any,
@@ -224,11 +245,11 @@ async def find_voice(
         return _inline_voice(db, selection)
     wanted = selection.strip()
     user = await db.get_user(str(user_id)) if user_id else None
-    missing = missing_voice(wanted)
     try:
         expert_id = str(UUID(wanted))
     except ValueError:
         expert_id = None
+    missing = missing_voice(None if expert_id else wanted)
     if user_id is None:
         raise missing
     if expert_id is not None:
@@ -240,7 +261,7 @@ async def find_voice(
         )
         if row is None:
             raise missing
-        return named_voice(row, called(str(row.get("name") or wanted)))
+        return named_voice(row, called(known_as(row)))
     rows = [
         row
         for row in await db.list_experts_visible(
@@ -254,14 +275,14 @@ async def find_voice(
         if shipped is None and not rows:
             raise missing
         # An ordinary expert is refused here, and said to be one.
-        return named_voice(shipped or rows[0], called(wanted))
+        return named_voice(shipped or rows[0], called(known_as(shipped or rows[0])))
     for nearest in (
         [row for row in voices if str(row.get("owner_id")) == str(user_id)],
         [row for row in voices if row.get("project_ids")],
         voices,
     ):
         if len(nearest) == 1:
-            return named_voice(nearest[0], called(wanted))
+            return named_voice(nearest[0], called(known_as(nearest[0])))
         if nearest:
             break
     raise VoiceRefused(
@@ -380,6 +401,8 @@ __all__ = [
     "VoiceRefused",
     "called",
     "check_engine",
+    "known_as",
+    "speaks_as",
     "find_voice",
     "is_voice_expert",
     "missing_voice",

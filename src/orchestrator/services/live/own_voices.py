@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
-from orchestrator.services.live.exchange import LivePinnedEndpoint, live_engine
+from orchestrator.services.live.exchange import line_engine
 from orchestrator.services.live.gateway import GatewayRefused, VoiceGatewayClient
 from orchestrator.services.live.voice_models import VoiceRefused, own_voice
 from shared.live_voice import Refused, build_push
@@ -31,15 +31,9 @@ async def ready_gateway(
 ) -> dict[str, Any]:
     """The line's gateway, if it can take a voice of its own, or
     :class:`VoiceRefused`. ``label`` names the voice."""
-    try:
-        engine = await live_engine(db, line_model)
-    except LivePinnedEndpoint as exc:
-        raise VoiceRefused(f"{label} cannot speak on this line: {exc}") from None
+    engine, problem = await line_engine(db, line_model)
     if engine is None:
-        raise VoiceRefused(
-            f"{label} cannot speak on this line: the line's live voice model "
-            f"{line_model!r} is missing, switched off or has no key (Admin → Models)"
-        )
+        raise VoiceRefused(f"{label} cannot speak on this line. {problem}")
     try:
         able = await gateway.own_voices(engine)
     except GatewayRefused as exc:

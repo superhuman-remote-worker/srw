@@ -60,6 +60,11 @@ KNOWS = "The sauna is closed until 18:35 today."
 MISSING = "does not exist or is not shared"
 
 
+def _names(row: dict, text: str) -> bool:
+    """A refusal calls a voice what a person calls it, not by its technical name."""
+    return row["display_name"] in text and row["name"] not in text
+
+
 async def _catalog(desk, model: str, *, endpoint=None, **over) -> dict:  # noqa: F811
     previous = await desk.db.find_model_by_model_id(model)
     if previous is not None:
@@ -134,8 +139,9 @@ async def room(desk, monkeypatch):  # noqa: F811
     async def stored(config: dict, *, by: str | None = None, **over) -> dict:
         return await desk.db.create_expert(
             **{
+                # As the page makes them: a technical name and a person's.
                 "name": f"voice-{uuid4().hex[:8]}",
-                "display_name": "A voice",
+                "display_name": f"A voice {uuid4().hex[:8]}",
                 "expert_type": "worker",
                 "owner_id": by or desk.owner,
                 "config": config,
@@ -342,12 +348,12 @@ class TestWhoseVoice:
         row = await room.stored(_voice(), by=stranger)
         for name in (str(row["id"]), row["name"]):
             text = await room.refused(voice=name)
-            assert MISSING in text and name in text
+            assert MISSING in text and row["display_name"] not in text
+        assert row["name"] in text
         # One answer for a voice that is there and one that is not.
-        gone = str(uuid4())
-        assert (await room.refused(voice=gone)).replace(gone, "x") == (
-            await room.refused(voice=str(row["id"]))
-        ).replace(str(row["id"]), "x")
+        assert await room.refused(voice=str(uuid4())) == await room.refused(
+            voice=str(row["id"])
+        )
 
     @pytest.mark.asyncio
     async def test_a_shared_voice_is_used(self, room):
@@ -373,7 +379,7 @@ class TestWhoseVoice:
     async def test_an_ordinary_expert_is_no_voice(self, room):
         row = await room.stored({"phases": True})
         text = await room.refused(voice=str(row["id"]))
-        assert row["name"] in text and "no voice" in text
+        assert _names(row, text) and "no voice" in text
 
 
 class TestAVoiceThatCannotSpeakHere:
@@ -381,16 +387,16 @@ class TestAVoiceThatCannotSpeakHere:
     async def test_its_model_is_gone_off_or_no_voice(self, room):
         row = await room.stored(_voice(model="nobody-has-it"))
         text = await room.refused(voice=str(row["id"]))
-        assert row["name"] in text and "'nobody-has-it' does not exist" in text
+        assert _names(row, text) and "'nobody-has-it' does not exist" in text
 
         row = await room.stored(_voice())
         await _catalog(room.desk, SECOND, enabled=False)
         text = await room.refused(voice=str(row["id"]))
-        assert row["name"] in text and f"{SECOND!r} is switched off" in text
+        assert _names(row, text) and f"{SECOND!r} is switched off" in text
 
         await _catalog(room.desk, SECOND, capabilities=["chat"])
         text = await room.refused(voice=str(row["id"]))
-        assert row["name"] in text and "is no live voice model" in text
+        assert _names(row, text) and "is no live voice model" in text
 
     @pytest.mark.asyncio
     async def test_a_request_cannot_pose_as_an_automation_that_fired(
@@ -417,7 +423,7 @@ class TestAVoiceThatCannotSpeakHere:
         model = await room.db.find_model_by_model_id(SECOND)
         await room.db.update_model(str(model["id"]), access="restricted")
         text = await room.refused(voice=str(row["id"]))
-        assert row["name"] in text and "is not available to the user" in text
+        assert _names(row, text) and "is not available to the user" in text
         assert SECOND in text
 
     @pytest.mark.asyncio
@@ -425,18 +431,18 @@ class TestAVoiceThatCannotSpeakHere:
         gpt = await room.stored(_voice(model=GPT))
         installed = await room.stored(_voice())
         text = await room.refused(voice=str(gpt["id"]))
-        assert gpt["name"] in text and "needs a line at OpenAI" in text
+        assert _names(gpt, text) and "needs a line at OpenAI" in text
         text = await room.refused(
             voice=str(installed["id"]), connector=await room.desk.line(GPT)
         )
-        assert installed["name"] in text and "needs a line of the gateway" in text
+        assert _names(installed, text) and "needs a line of the gateway" in text
 
     @pytest.mark.asyncio
     async def test_it_stands_in_another_gateway(self, room):
         await _catalog(room.desk, SECOND, endpoint=await _elsewhere(room.desk))
         row = await room.stored(_voice())
         text = await room.refused(voice=str(row["id"]))
-        assert row["name"] in text and "another voice gateway" in text
+        assert _names(row, text) and "another voice gateway" in text
 
     @pytest.mark.asyncio
     async def test_facts_in_a_voice_are_refused_with_the_place_for_them(self, room):
@@ -519,7 +525,7 @@ class TestTheVoiceOfAnAutomation:
         automation = await room.db.get_automation(made["id"])
         job = await room.db.get_job(str(automation["last_job_id"]))
         assert job["status"] == "failed"
-        assert row["name"] in job["error_message"]
+        assert _names(row, job["error_message"])
         assert f"{SECOND!r} is switched off" in job["error_message"]
         assert automation["last_status"] == f"failed: {job['error_message']}"
         async with room.db.acquire() as conn:
@@ -603,7 +609,8 @@ class TestWhatAFormIsTold:
         # Not the chosen one: what would speak without it.
         line = {
             "from": "line",
-            "name": VOICE,
+            # The label of the model's catalog row.
+            "name": "Front desk voice",
             "model": VOICE,
             "problem": None,
         }
@@ -632,6 +639,30 @@ class TestWhatAFormIsTold:
         broken = await self._if_none(room, own.json())
         assert (broken["from"], broken["name"]) == ("expert", None)
         assert f"{SECOND!r} is switched off" in broken["problem"]
+
+    @pytest.mark.asyncio
+    async def test_a_line_whose_own_model_is_off_speaks_with_nobody(self, room):
+        """Every talk needs the line's own model, whichever voice it has. The
+        form says what the start would."""
+        plain = (await room.automation()).json()
+        clerk = await room.stored(
+            {"phases": True, **_receptionist_like("Pool: 9", engine={"model": SECOND})}
+        )
+        experts = await room.automation(
+            expert="worker_base", expert_id=str(clerk["id"])
+        )
+        model = await room.db.find_model_by_model_id(VOICE)
+        await room.db.update_model(str(model["id"]), enabled=False)
+        for automation, speaks in ((plain, "line"), (experts.json(), "expert")):
+            refused = await room.desk.start(automation["id"])
+            assert refused.status_code == 409, refused.text
+            assert await self._if_none(room, automation) == {
+                "from": speaks,
+                "name": None,
+                "model": None,
+                "problem": refused.json()["detail"]["message"],
+            }
+        assert f"{VOICE!r} is missing, switched off" in refused.text
 
     @pytest.mark.asyncio
     async def test_the_list_does_not_render_a_job_per_row(self, room):
@@ -667,7 +698,7 @@ class TestWhatAFormIsTold:
             "id": None,
             "name": "Anna, warm",
         }
-        assert await spoke() == {"id": None, "name": VOICE}
+        assert await spoke() == {"id": None, "name": "Front desk voice"}
 
 
 class TestAPageStartsATalk:
@@ -715,7 +746,7 @@ class TestAPageStartsATalk:
         assert experts.status_code == 201, experts.text
         await _catalog(room.desk, SECOND, enabled=False)
         for automation, name in (
-            (named, row["name"]),
+            (named, row["display_name"]),
             (experts.json(), "The voice of this job's expert"),
         ):
             message = await self._refused(room, automation)
@@ -1152,10 +1183,21 @@ class TestWhatUsesAVoice:
             {"type": "automation", "id": automation["id"], "label": automation["name"]},
             {"type": "expert", "id": str(reception["id"]), "label": "Front desk 5J"},
         ]
-        # The same is said before somebody tries, to those who may delete it.
+        # The same is said before somebody tries, to those who may delete it, and
+        # to who deletes the resource it is.
         blockers = refused.json()["detail"]["blockers"]
         shown = await room.desk.client.get(path, headers=room.owner)
         assert shown.json()["uses"] == blockers
+        row = await room.db.get_expert_by_id(str(voice["id"]))
+        resource = f"/api/resources/{row['manifest_uid']}"
+        stored = await room.desk.client.get(resource, headers=room.owner)
+        version = stored.json()["resourceVersion"]
+        refused = await room.desk.client.delete(
+            f"{resource}?expected_version={version}", headers=room.owner
+        )
+        assert refused.status_code == 409, refused.text
+        assert refused.json()["detail"]["blockers"] == blockers
+        assert "before deleting this resource" in refused.json()["detail"]["message"]
         await room.db.execute(
             "UPDATE experts SET owner_id = $1, is_global = true WHERE id = $2",
             UUID(await room.desk.person()),
