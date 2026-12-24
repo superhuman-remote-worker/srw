@@ -217,6 +217,9 @@ class SocketPort(MediaPort):
     def error(self, code: str, message: str, fatal: bool) -> None:
         self._tell(type="error", code=code, message=message, fatal=fatal)
 
+    def timing(self, turn: int, times: dict) -> None:
+        self._tell(type="timing", turn=turn, **times)
+
     def _tell(self, **message) -> None:
         if self.started.is_set():
             self._push(json.dumps(message, ensure_ascii=False))

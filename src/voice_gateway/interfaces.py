@@ -52,6 +52,11 @@ class Display(Protocol):
         """Something failed; the talk goes on unless ``fatal``."""
         ...
 
+    def timing(self, turn: int, times: dict) -> None:
+        """How long a turn took so far, again when a time is added. Only in a talk
+        to try a voice (``Session.timed``)."""
+        ...
+
 
 class CallSource(Protocol):
     """The real call's controls. Sources enter through Gateway.incoming_call().
