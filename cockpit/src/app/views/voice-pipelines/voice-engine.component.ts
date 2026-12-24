@@ -38,10 +38,11 @@ let nextId = 0;
 
       @if (nothing()) {
         <p class="missing" role="status">{{ 'voicePipelines.kind.' + kind + '.missing' | transloco }}</p>
+        @if (errors().model; as refusal) { <p class="refused" role="alert">{{ refusal }}</p> }
       } @else {
         <app-form-field [forId]="id('model')" [required]="true" [error]="errors().model ?? ''"
           [label]="(kind === 'pipeline' ? 'voicePipelines.form.installed' : 'voicePipelines.form.model') | transloco">
-          <app-select [inputId]="id('model')" [value]="model()" [disabled]="readOnly()" (changed)="set({model: $event ?? ''})">
+          <app-select [inputId]="id('model')" [value]="model()" [invalid]="!!errors().model" [disabled]="readOnly()" (changed)="set({model: $event ?? ''})">
             <option value="">{{ 'voicePipelines.form.choose' | transloco }}</option>
             @for (m of choices(); track m.id) { <option [value]="m.id">{{ m.label }}</option> }
             @if (unlisted(); as id) { <option [value]="id">{{ 'common.modelNotAvailable' | transloco: {model: id} }}</option> }
@@ -54,19 +55,19 @@ let nextId = 0;
           <app-form-field [forId]="id('voice')" [label]="'voicePipelines.form.voice' | transloco"
             [optional]="'voicePipelines.form.optional' | transloco" [hint]="'voicePipelines.form.voiceHint' | transloco"
             [error]="errors().voice ?? ''">
-            <app-input [inputId]="id('voice')" [value]="engine().voice ?? ''" placeholder="marin" [disabled]="readOnly()"
+            <app-input [inputId]="id('voice')" [value]="engine().voice ?? ''" placeholder="marin" [invalid]="!!errors().voice" [disabled]="readOnly()"
               (valueChange)="set({voice: $event})" />
           </app-form-field>
           <app-form-field [forId]="id('label')" [label]="'voicePipelines.form.voiceLabel' | transloco"
             [optional]="'voicePipelines.form.optional' | transloco" [hint]="'voicePipelines.form.voiceLabelHint' | transloco"
             [error]="errors().voice_label ?? ''">
-            <app-input [inputId]="id('label')" [value]="engine().voice_label ?? ''" [disabled]="readOnly()"
+            <app-input [inputId]="id('label')" [value]="engine().voice_label ?? ''" [invalid]="!!errors().voice_label" [disabled]="readOnly()"
               [placeholder]="'voicePipelines.form.voiceLabelPlaceholder' | transloco" (valueChange)="set({voice_label: $event})" />
           </app-form-field>
         </div>
         <app-form-field [forId]="id('eagerness')" [label]="'voicePipelines.form.eagerness' | transloco"
           [error]="errors().speech_eagerness ?? ''">
-          <app-select [inputId]="id('eagerness')" [value]="engine().speech_eagerness ?? ''" [disabled]="readOnly()"
+          <app-select [inputId]="id('eagerness')" [value]="engine().speech_eagerness ?? ''" [invalid]="!!errors().speech_eagerness" [disabled]="readOnly()"
             (changed)="set({speech_eagerness: eagernessOf($event)})">
             <option value="">{{ 'voicePipelines.form.eagernessOption.default' | transloco }}</option>
             @for (level of eagerness; track level) {
@@ -80,6 +81,7 @@ let nextId = 0;
   styles: [`
     :host { display: flex; flex-direction: column; gap: 0.75rem; }
     .what, .missing { margin: 0; font-size: 0.875rem; color: var(--text-secondary); }
+    .refused { margin: 0; font-size: 0.875rem; color: var(--danger); }
     .missing { padding: 0.5rem 0.75rem; border-radius: var(--radius-control); background: var(--warning-tint); color: var(--text-primary); }
     .row { display: flex; gap: 1rem; align-items: flex-start; }
     .row > * { flex: 1; min-width: 0; }

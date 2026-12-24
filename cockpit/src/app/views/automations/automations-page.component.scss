@@ -253,6 +253,12 @@
   opacity: 0.7;
 }
 
+.field-error {
+  font-size: 0.8rem;
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+
 /* Why a read-only editor has no Save (a project viewer's look at another
    member's automation, opened from the legion or the list). */
 .editor-read-only {

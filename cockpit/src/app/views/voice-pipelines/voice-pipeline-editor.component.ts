@@ -1,4 +1,4 @@
-import {ChangeDetectionStrategy, Component, OnInit, computed, inject, signal} from '@angular/core';
+import {ChangeDetectionStrategy, Component, ElementRef, Injector, OnInit, computed, inject, signal} from '@angular/core';
 import {HttpErrorResponse} from '@angular/common/http';
 import {ActivatedRoute, Router} from '@angular/router';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
@@ -7,6 +7,7 @@ import {VoiceDocument, VoiceItem, VoiceUse} from '../../core/models/voice.model'
 import {ApiService} from '../../core/services/api.service';
 import {ModelService} from '../../core/services/model.service';
 import {UserService} from '../../core/services/user.service';
+import {focusRefused} from '../../core/util/focus-refused';
 import {EditorHeaderComponent} from '../../shell/editor-header/editor-header.component';
 import {AppButtonComponent} from '../../ui/button';
 import {AppFormFieldComponent} from '../../ui/form-field';
@@ -70,7 +71,7 @@ export interface VoiceEditorNavigationState {
         <section class="card">
           <div class="row">
             <app-form-field forId="srw-voice-name" [required]="true" [label]="'voicePipelines.form.name' | transloco" [error]="fieldErrors().name ?? ''">
-              <app-input inputId="srw-voice-name" [value]="value().displayName" [disabled]="readOnly()" [maxLength]="200"
+              <app-input inputId="srw-voice-name" [value]="value().displayName" [invalid]="!!fieldErrors().name" [disabled]="readOnly()" [maxLength]="200"
                 (valueChange)="patch({displayName: $event}, 'name')" />
             </app-form-field>
             <app-form-field forId="srw-voice-scope" [label]="'workspaces.form.saveTo' | transloco">
@@ -132,14 +133,14 @@ export interface VoiceEditorNavigationState {
     :host { display: block; height: 100%; overflow-y: auto; --editor-width: 920px; }
     .editor { padding: 1rem 1.5rem 3rem; max-width: var(--editor-width); margin: 0 auto; }
     .head-actions { display: flex; gap: 0.5rem; }
-    .card { display: flex; flex-direction: column; gap: 0.75rem; background: var(--panel-bg); border: 1px solid var(--border-hairline); padding: 1.25rem; border-radius: var(--radius-surface, 8px); margin-bottom: 1rem; }
+    .card { display: flex; flex-direction: column; gap: 0.75rem; background: var(--panel-bg); border: 1px solid var(--border-hairline); padding: 1.25rem; border-radius: var(--radius-surface); margin-bottom: 1rem; }
     h2 { margin: 0; font-size: 1rem; }
     .row { display: flex; gap: 1rem; align-items: flex-start; }
     .row > * { flex: 1; min-width: 0; }
     .none { margin: 0; color: var(--text-muted); }
     .ask { margin: 1rem 0; overflow-wrap: anywhere; }
     .kinds { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }
-    .kind { display: flex; flex-direction: column; gap: 0.5rem; padding: 1.25rem; text-align: left; font: inherit; font-size: 0.875rem; color: var(--text-secondary); background: var(--panel-bg); border: 1px solid var(--border-color); border-radius: var(--radius-surface, 8px); cursor: pointer; }
+    .kind { display: flex; flex-direction: column; gap: 0.5rem; padding: 1.25rem; text-align: left; font: inherit; font-size: 0.875rem; color: var(--text-secondary); background: var(--panel-bg); border: 1px solid var(--border-color); border-radius: var(--radius-surface); cursor: pointer; }
     .kind strong { font-size: 1rem; color: var(--text-primary); }
     .kind:hover:enabled { border-color: var(--accent-color); }
     .kind:focus-visible { outline: 2px solid var(--accent-color); outline-offset: 2px; }
@@ -161,6 +162,8 @@ export interface VoiceEditorNavigationState {
 })
 export class VoicePipelineEditorComponent implements OnInit {
   private readonly api = inject(ApiService);
+  private readonly host = inject<ElementRef<HTMLElement>>(ElementRef, {optional: true});
+  private readonly injector = inject(Injector);
   private readonly models = inject(ModelService);
   private readonly router = inject(Router);
   private readonly route = inject(ActivatedRoute);
@@ -258,8 +261,8 @@ export class VoicePipelineEditorComponent implements OnInit {
     const missing: Partial<Record<VoiceField, string>> = {};
     if (!this.value().displayName.trim()) missing.name = this.transloco.translate('voicePipelines.errors.name');
     if (!document.spec.runtime.config.config.live.engine.model) missing.model = this.transloco.translate('voicePipelines.errors.model');
-    this.fieldErrors.set(missing);
-    if (Object.keys(missing).length) return;
+    if (Object.keys(missing).length) return this.refuse(missing);
+    this.fieldErrors.set({});
 
     this.saving.set(true);
     this.api.applyManifest(document, item ? {[expectedVersionKey(item.resource)]: item.resourceVersion} : undefined).subscribe({
@@ -305,12 +308,17 @@ export class VoicePipelineEditorComponent implements OnInit {
     }
     const detail = this.detail(error);
     const refusal = detail && fieldRefusal(detail);
-    if (refusal) this.fieldErrors.set({[refusal.field]: refusal.message});
+    if (refusal) this.refuse({[refusal.field]: refusal.message});
     else this.error.set(detail ?? this.transloco.translate('voicePipelines.errors.saveFailed'));
   }
 
   private nameTaken(): void {
-    this.fieldErrors.set({name: this.transloco.translate('voicePipelines.errors.nameTaken')});
+    this.refuse({name: this.transloco.translate('voicePipelines.errors.nameTaken')});
+  }
+
+  private refuse(errors: Partial<Record<VoiceField, string>>): void {
+    this.fieldErrors.set(errors);
+    focusRefused(this.host, this.injector);
   }
 
   /** The server's own words: a plain text, or a manifest's `{message, path}`. */

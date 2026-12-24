@@ -23,8 +23,9 @@ export interface LiveSession {
   to_number: string | null;
   /** Where a talk from a page is held; such a talk has no numbers. */
   place?: string | null;
-  /** The stored voice that speaks; absent when nobody chose one. */
-  voice?: {name: string} | null;
+  /** Who speaks, by the name it had when the talk began; `id` is null for a
+   *  voice that is not a stored one. Absent or null for an older talk. */
+  voice?: {id: string | null; name: string} | null;
 }
 
 export type LiveSessionEventKind =
