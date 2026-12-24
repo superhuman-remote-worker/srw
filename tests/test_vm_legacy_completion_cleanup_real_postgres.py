@@ -480,6 +480,21 @@ async def test_duplicate_callers_converge_on_one_successor(db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("charged", [True, False])
+async def test_a_cancelled_job_with_a_record_of_its_creation_stays(db, charged):
+    """What becomes of its disk is asked in the same way everywhere."""
+    state = await failed_ready(db, charged=charged)
+    await db.execute(
+        "UPDATE jobs SET status='cancelled' WHERE id=$1", UUID(state["job_id"])
+    )
+
+    permit = await exact_cleanup(state)
+
+    assert not permit.allowed
+    assert "counts as one with a charge" in permit.held_by
+
+
+@pytest.mark.asyncio
 async def test_owner_recheck_after_lock_wait_refuses_new_cancel(db):
     import asyncio
 

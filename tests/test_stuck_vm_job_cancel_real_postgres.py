@@ -10,6 +10,8 @@ Delete are the real ones.
 
 from __future__ import annotations
 
+from unittest.mock import AsyncMock
+
 import pytest
 
 from orchestrator.services import job_mutation_controls
@@ -22,6 +24,7 @@ from tests.test_ended_vm_job_release_real_postgres import (
     SHAPES,
     TOUCHED,
     UNDELIVERED,
+    WHY,
     Clock,
     _admissions,
     _children,
@@ -29,7 +32,11 @@ from tests.test_ended_vm_job_release_real_postgres import (
     _stuck,
 )
 from tests.test_job_end_saves_first_real_postgres import _open_admissions, _unchecked
-from tests.test_uncharged_vm_job_cancel_real_postgres import SAVED, _job
+from tests.test_uncharged_vm_job_cancel_real_postgres import (
+    SAVED,
+    _its_claim_is_old,
+    _job,
+)
 from tests.test_uncharged_vm_job_delete_real_postgres import (
     DELETED,
     LANES,
@@ -50,8 +57,20 @@ async def _stuck_job(db, monkeypatch, tmp_path, shape, touched=None):
     await _unchecked(db, "UPDATE jobs SET status='failed' WHERE id=$1", job.owner)
     if touched:
         await _unchecked(db, TOUCHED[touched], job.owner)
-    await job.agent_is("ready", None)
+    await _its_claim_is_old(job)
+    await _its_agent_is_free(job)
     return job
+
+
+async def _its_agent_is_free(job):
+    """The next heartbeat of the agent that did the work of a pinned Job."""
+    if "agent_id" in job.executor:
+        await job.agent_is("ready", None)
+
+
+async def _cancel(job):
+    assert await job.cancel() == "cancelled"
+    await _its_agent_is_free(job)
 
 
 async def _statuses(db, parent):
@@ -82,6 +101,7 @@ async def test_the_children_stop_while_the_clean_up_waits(
 
     answer = await controls.cancel(owner, job=await job.row())
     assert answer == {"status": "cancelled", "cleanup_pending": True}
+    await _its_agent_is_free(job)
     await controls.reconcile_terminal_vm_cleanups()
 
     assert await _statuses(db, owner) == ["cancelled"]
@@ -130,7 +150,7 @@ async def test_the_vm_of_a_stuck_job_goes_after_a_cancel(
 ):
     job = await _stuck_job(db, monkeypatch, tmp_path, shape)
     await prepare_checkpoint_rows(db, job.owner, checkpoint_count=2)
-    assert await job.cancel() == "cancelled"
+    await _cancel(job)
     assert await _admissions(db, job.owner) == [(BROAD, None)]
 
     await job.minutes()
@@ -146,7 +166,7 @@ async def test_a_stuck_job_that_was_cancelled_can_be_deleted(
     db, monkeypatch, tmp_path, lane
 ):
     job = await _stuck_job(db, monkeypatch, tmp_path, lane)
-    assert await job.cancel() == "cancelled"
+    await _cancel(job)
 
     assert await job.delete() == DELETED
 
@@ -161,7 +181,7 @@ async def test_no_vm_goes_after_a_cancel_without_the_proof(
 ):
     job = await _stuck_job(db, monkeypatch, tmp_path, lane, "sent")
     before = await _open_admissions(db, job.owner)
-    assert await job.cancel() == "cancelled"
+    await _cancel(job)
 
     await job.minutes()
 
@@ -181,8 +201,86 @@ async def test_a_stuck_child_does_not_hold_a_cancelled_parent(
         db, "UPDATE jobs SET parent_job_id=$2 WHERE id=$1", job.owner, parent
     )
 
-    assert await job.cancel() == "cancelled"
+    await _cancel(job)
 
     assert await job.controls().cascade_cancel_to_children(str(parent)) is True
 
     assert job.controller.vm_present
+
+
+GONE = (
+    "UPDATE jobs SET context=jsonb_set(context,'{vm,status}','\"deleted\"') WHERE id=$1"
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("what", ["disk_kept_by_name", "gone"])
+async def test_a_cancelled_job_without_a_vm_to_save_is_said_once(
+    db, monkeypatch, tmp_path, caplog, what
+):
+    """The old claim refuses the prune of its checkpoints then, on the shared pool."""
+    clock = Clock()
+    monkeypatch.setattr(job_mutation_controls, "time", clock)
+    job = await _stuck_job(db, monkeypatch, tmp_path, "stateless")
+    owner = str(job.owner)
+    await _unchecked(db, GONE if what == "gone" else TOUCHED[what], job.owner)
+    job.controller._storage_context = AsyncMock(return_value={})
+    await prepare_checkpoint_rows(db, job.owner, checkpoint_count=2)
+    kept = await checkpoint_row_counts(db, job.owner)
+    controls = job.controls()
+
+    answer = await controls.cancel(owner, job=await job.row())
+    assert answer == {"status": "cancelled", "cleanup_pending": True}
+
+    caplog.set_level("INFO")
+    for level in ("WARNING", "INFO"):
+        caplog.clear()
+        await controls.reconcile_terminal_vm_cleanups()
+        assert not any(record.exc_info for record in caplog.records)
+        [record] = [r for r in caplog.records if "is not released" in r.getMessage()]
+        assert record.levelname == level and owner in record.getMessage()
+        assert WHY["suspended" if what == "gone" else what] in record.getMessage()
+        due = controls._stuck_vm_cleanups[owner][1]
+        clock.now = due - 1
+        assert await controls.reconcile_terminal_vm_cleanups() == 0
+        assert controls._stuck_vm_cleanups[owner][1] == due
+        clock.now = due
+    assert await checkpoint_row_counts(db, job.owner) == kept
+    assert await _open_admissions(db, job.owner) == [(BROAD, None)]
+    assert (job.store.saves, job.controller.deletes) == ([], [])
+
+    if what == "gone":
+        # What the message asks for.
+        await db.execute(
+            "UPDATE vm_workspace_cleanup_admissions SET completed_at=now(),"
+            "outcome='completed' WHERE owner_id=$1",
+            job.owner,
+        )
+        assert await controls.reconcile_terminal_vm_cleanups() == 1
+        assert await checkpoint_row_counts(db, job.owner) == (0, 0, 0)
+        assert await db.stateless_cancel_cleanup_pending(owner) is False
+
+
+@pytest.mark.asyncio
+async def test_a_job_comes_back_only_for_children_that_the_cancel_reaches(
+    db, monkeypatch, tmp_path
+):
+    job = await _stuck_job(db, monkeypatch, tmp_path, "stateless", "sent")
+    owner = str(job.owner)
+    await job.controls().cancel(owner, job=await job.row())
+    reached = []
+    parent = job.owner
+
+    for _ in range(23):
+        await db.execute("UPDATE jobs SET status='completed' WHERE id<>$1", job.owner)
+        parent = await db.fetchval(
+            "INSERT INTO jobs(description,status,execution_lane,parent_job_id) "
+            "VALUES('below','processing','stateless',$1) RETURNING id",
+            parent,
+        )
+        nominated = await db.list_terminal_vm_cleanup_jobs(without=[owner])
+        found = await db.get_descendant_jobs(owner)
+        assert [row["id"] for row in nominated] == [owner] * len(found)
+        reached.append(len(found))
+
+    assert reached == [1] * 21 + [0] * 2

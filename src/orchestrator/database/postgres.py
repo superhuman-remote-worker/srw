@@ -7300,10 +7300,11 @@ class PostgresDB:
                          OR j.context ? '_job_terminal_vm_cleanup')
                     AND EXISTS (
                       WITH RECURSIVE below AS (
-                        SELECT id,status FROM jobs WHERE parent_job_id=j.id
-                        UNION
-                        SELECT child.id,child.status FROM jobs child
+                        SELECT id,status,0 AS depth FROM jobs WHERE parent_job_id=j.id
+                        UNION ALL
+                        SELECT child.id,child.status,below.depth+1 FROM jobs child
                         JOIN below ON child.parent_job_id=below.id
+                        WHERE below.depth < 20 -- as get_descendant_jobs
                       )
                       SELECT 1 FROM below
                       WHERE status NOT IN ('completed','failed','cancelled')
@@ -7612,8 +7613,8 @@ class PostgresDB:
             return False
 
         from types import SimpleNamespace
-        from orchestrator.services.completion_teardown_replay import (
-            legacy_completion_cleanup_identity,
+        from orchestrator.services.vm_legacy_completion_cleanup import (
+            open_legacy_completion_of_a_vm,
         )
         from orchestrator.services.vm_workspace_recovery_store import (
             _job_workspace_owner,
@@ -7693,6 +7694,14 @@ class PostgresDB:
                 # linked retained continuation, never a legacy cleanup hint.
                 return False
             vm = context.get("vm")
+            if (
+                not retention_only
+                and context.get("_stateless_cancel_cleanup_pending") is True
+                and await open_legacy_completion_of_a_vm(conn, owner_id, context)
+            ):
+                # What an older version left open refuses the strict prune too.
+                # Archive takes it over, or says why it cannot.
+                return True
             if not isinstance(vm, dict) or vm.get("workspace_storage") is not None:
                 # Retained storage needs its durable reservation proof, which
                 # this narrow purge-parent continuation does not infer.
@@ -7779,16 +7788,6 @@ class PostgresDB:
             ):
                 # Permanent Delete defers prune only for a linked retaining parent.
                 return False
-            if await conn.fetchval(
-                "SELECT EXISTS(SELECT 1 FROM vm_workspace_cleanup_admissions "
-                "WHERE owner_kind='job' AND owner_id=$1 AND request_id=$2 "
-                "AND completed_at IS NULL)",
-                owner_id,
-                legacy_completion_cleanup_identity(owner_id)[0],
-            ):
-                # What an older version left open refuses the strict prune too.
-                # Archive takes it over, or says why it cannot.
-                return True
             # Its purge, or the keep of a disk whose files could not be saved.
             expected = [
                 vm_cleanup_request_identity(
@@ -7894,7 +7893,19 @@ class PostgresDB:
         # The marker remains set until the orchestrator has also completed the
         # external workspace teardown. A strict failure is retried by the
         # settle loop and can never expose a half-pruned resume.
-        await self.delete_checkpoint_thread(job_id, strict=True)
+        try:
+            await self.delete_checkpoint_thread(job_id, strict=True)
+        except _CheckpointPruneBlocked:
+            from orchestrator.services.job_vm_final_save import JobVMCleanupStuck
+            from orchestrator.services.vm_legacy_completion_cleanup import (
+                why_a_job_without_its_vm_is_held,
+            )
+
+            async with self.acquire() as conn:
+                held_by = await why_a_job_without_its_vm_is_held(conn, job_uuid)
+            if held_by is None:
+                raise
+            raise JobVMCleanupStuck(held_by) from None
         return True
 
     async def complete_stateless_cancel_cleanup(self, job_id: str) -> bool:

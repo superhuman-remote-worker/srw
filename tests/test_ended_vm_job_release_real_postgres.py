@@ -675,6 +675,11 @@ async def _children(db, parent, workspace='{"workspace_container":{"status":"rea
             agent if (status, lane) == ("processing", "pinned") else None,
             workspace,
         )
+    await db.execute(
+        "UPDATE agents SET current_job_id=(SELECT id FROM jobs "
+        "WHERE assigned_agent_id=$1) WHERE id=$1",
+        agent,
+    )
 
 
 @pytest.mark.asyncio

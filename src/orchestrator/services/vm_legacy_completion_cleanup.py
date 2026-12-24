@@ -5,13 +5,19 @@ from __future__ import annotations
 import json
 from uuid import UUID
 
+from orchestrator.services.job_delete_check import has_no_charge
+from orchestrator.services.vm_workspace_policy import vm_needs_release
 from orchestrator.services.vm_workspace_recovery_store import (
     acquire_vm_cleanup_permit,
     vm_cleanup_request_identity,
 )
+from shared.pinned_vm_creation_retirement import vm_was_only_wanted
 from shared.vm_resource_admission import ResourceAdmissionError
 from shared.vm_creation_retry import canonical_request_digest
 from shared.vm_creation_issuance import canonical_configuration_digest
+
+
+NOT_RUNNING = "its VM is not recorded as running"
 
 
 class OldClaimStays(ResourceAdmissionError):
@@ -101,7 +107,7 @@ def _speaks_against_a_takeover(job):
     if context.get("inherits_parent_workspace") not in (None, False):
         return "it works in the VM of another job"
     if vm.get("status") != "ready" or vm.get("identity_authenticated") is not True:
-        return "its VM is not recorded as running"
+        return NOT_RUNNING
     if vm.get("workspace_storage") is not None:
         return "its disk belongs to a workspace of its own"
     if any(
@@ -115,6 +121,36 @@ def _speaks_against_a_takeover(job):
     ):
         return "a resume or a cancel of it is open"
     return None
+
+
+async def open_legacy_completion_of_a_vm(conn, owner_id, context):
+    """The open claim of an older version on this Job, if the Job has a VM."""
+    from orchestrator.services.completion_teardown_replay import (
+        legacy_completion_cleanup_identity,
+    )
+
+    if not has_vm_record({"context": context}) or vm_was_only_wanted(context["vm"]):
+        return None
+    return await conn.fetchval(
+        "SELECT id FROM vm_workspace_cleanup_admissions WHERE owner_kind='job' "
+        "AND owner_id=$1 AND request_id=$2 AND completed_at IS NULL",
+        owner_id,
+        legacy_completion_cleanup_identity(owner_id)[0],
+    )
+
+
+async def why_a_job_without_its_vm_is_held(conn, owner_id):
+    """What the open claim refuses when there is no VM left to release.
+
+    Nobody asks to take it over then. None if it is not that claim.
+    """
+    context = _document(
+        await conn.fetchval("SELECT context FROM jobs WHERE id=$1", owner_id)
+    )
+    claim = await open_legacy_completion_of_a_vm(conn, owner_id, context)
+    if claim is None or vm_needs_release(context["vm"]):
+        return None
+    return OldClaimStays(claim, NOT_RUNNING).held_by
 
 
 async def supersede_unissued_legacy_completion(
@@ -346,8 +382,8 @@ async def supersede_unissued_legacy_completion(
         require((charge is not None) == charged, charge_changed)
         # What becomes of the disk of a cancelled Job stands on its charge then.
         require(
-            not charged or not _was_cancelled(dict(job)),
-            "it was cancelled, and its VM has a charge",
+            not _was_cancelled(dict(job)) or await has_no_charge(conn, owner),
+            "it was cancelled, and its VM counts as one with a charge",
         )
         require(
             charge is None

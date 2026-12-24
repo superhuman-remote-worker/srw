@@ -1417,11 +1417,16 @@ class JobControlOperations:
                             status_code=503,
                             detail="Descendant workspace authority retirement is incomplete",
                         )
-                    if not await self.wait_for_stateless_cancel_settle(job_id):
-                        d.logger.error(
-                            "Stateless cancel cleanup timed out for job %s", job_id
-                        )
                     job["status"] = "cancelled"
+                    try:
+                        if not await self.wait_for_stateless_cancel_settle(job_id):
+                            d.logger.error(
+                                "Stateless cancel cleanup timed out for job %s", job_id
+                            )
+                    except JobVMCleanupStuck:
+                        # The pass over ended Jobs says what helps.
+                        await self._finish_cancel(job_id, job)
+                        return {"status": "cancelled", "cleanup_pending": True}
                     await self._finish_cancel(job_id, job)
                     return {"status": "cancelled"}
 
