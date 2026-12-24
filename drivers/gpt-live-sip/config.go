@@ -36,6 +36,10 @@ const (
 	defaultIdleNudgeMax = 2
 )
 
+// A page talk always ends after silence, after this long on a line without
+// idle_hangup_s: a page that vanished tells nobody.
+const pageIdleHangup = 60 * time.Second
+
 type limits struct {
 	MaxDuration int `json:"max_duration_s"`
 	Fallback    int `json:"no_job_fallback_s"`
@@ -81,7 +85,8 @@ type config struct {
 	// Zero turns the quiet-line nudge off (the test default).
 	idleNudge    time.Duration
 	idleNudgeMax int
-	// Zero, the default, never ends a call because the line is quiet.
+	// Zero, the default, never ends a phone call because the line is quiet
+	// (a page talk: pageIdleHangup).
 	idleHangup time.Duration
 }
 

@@ -848,7 +848,7 @@ class TestPrepareLiveSession:
         # The row is created with the dependencies' origin.
         insert = db.conn.fetchrow.await_args_list[0].args
         assert "INSERT INTO live_sessions" in insert[0]
-        assert insert[1:] == (UUID(CONNECTOR), "rtc_1", "manifest", "sip", "{}")
+        assert insert[1:] == (UUID(CONNECTOR), "rtc_1", "manifest", "sip", "{}", None)
 
     @pytest.mark.asyncio
     async def test_the_lines_catalog_voice_is_read_ahead(self):

@@ -91,6 +91,7 @@ from voice_gateway.engines.cascade.settings import (
     answer_tokens,
 )
 from voice_gateway.engines.cascade.timings import Timings
+from voice_gateway.engines.cascade.transport import MS_PER_CHAR, heard_prefix
 from voice_gateway.engines.cascade.window import Window, characters
 from voice_gateway.interfaces import SAMPLE_RATE
 
@@ -789,6 +790,8 @@ class Utterance:
     asked: int = 0
     said: int = 0
     failed: bool = False
+    #: Whether the sentence that failed had begun to sound.
+    broken: bool = False
     #: Whether the server gave a whole sentence of it, and whether it gave
     #: none for one.
     served: bool = False
@@ -850,6 +853,9 @@ class SpeechTTS(TTSService):
         self._on_failure = on_failure
         self._on_answer = on_answer
         self._utterance = Utterance()
+        #: Whether the conversation holds a sentence that broke off only as far
+        #: as it was heard: another voice goes on from there.
+        self.tell_breaks = False
         self._identity = voice_identity(settings, voice, language)
         #: The sentences whose sound may be kept for other calls; the engine
         #: adds the greeting when it comes.
@@ -963,6 +969,7 @@ class SpeechTTS(TTSService):
             if kept is not None:
                 PHRASES.put(key, bytes(kept))
         except StageFailure as failure:
+            utterance.broken = produced > 0
             await self._fail(failure)
         finally:
             self.durations[context_id] = produced / (SAMPLE_RATE * 2 / 1000)
@@ -1072,12 +1079,15 @@ class SpeechTTS(TTSService):
 
     async def append_to_audio_context(self, context_id: str, frame) -> None:
         """What a failure left unsaid does not count as said."""
-        if (
-            isinstance(frame, TTSTextFrame)
-            and self._utterance.failed
-            and not self.durations.get(context_id)
-        ):
-            frame.append_to_context = False
+        if isinstance(frame, TTSTextFrame) and self._utterance.failed:
+            heard_ms = self.durations.get(context_id)
+            if not heard_ms:
+                frame.append_to_context = False
+            elif self.tell_breaks:
+                part = heard_prefix(
+                    frame.text, heard_ms / (len(frame.text) * MS_PER_CHAR)
+                )
+                frame.text = f"{part or ''} …".strip()
         await super().append_to_audio_context(context_id, frame)
 
     def _request(self, text: str):

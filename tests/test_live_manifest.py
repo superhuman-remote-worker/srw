@@ -212,7 +212,7 @@ class TestLiveSessionOfAManifestJob:
         }
         _sql, *values = db.conn.fetchrow.await_args.args
         # A phone call without details, as the table's own defaults say.
-        assert values == [UUID(LINE), "rtc_123", "manifest", "sip", "{}"]
+        assert values == [UUID(LINE), "rtc_123", "manifest", "sip", "{}", None]
 
     @pytest.mark.asyncio
     async def test_an_active_session_named_first_by_the_webhook_is_taken(self):

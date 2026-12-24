@@ -323,6 +323,9 @@ wall display, a meeting client or a device opens a WebSocket, sends the sound
 of its microphone and plays the voice. The voice, the live job and its journal
 are the same as for a call. A gateway may serve phone lines, the socket, or both.
 
+A page that calls a line whose voice is GPT-Live needs no gateway: it talks to
+OpenAI directly. See [A line whose voice is GPT-Live](api.md#a-line-whose-voice-is-gpt-live).
+
 A talk has two halves:
 
 1. **A server** asks the gateway for a talk and gets an address and a ticket.
@@ -568,11 +571,14 @@ the accept names them. SRW does this for a voice a user put together.
 A gateway that can take one says so in `GET /v1/models`:
 
 ```json
-{"object": "list", "pipeline": 1, "data": [{"id": "cascade-gpu", "owned_by": "srw-voice-gateway", "…": "…"}]}
+{"object": "list", "pipeline": 2, "data": [{"id": "cascade-gpu", "owned_by": "srw-voice-gateway", "…": "…"}]}
 ```
 
 **Push only when `pipeline` is there and the models are `owned_by`
 `srw-voice-gateway`.** The message holds keys, and no other server may get it.
+The number says which message the gateway takes: 1 a voice, 2 a
+[backup voice](#a-backup-voice) beside it too. It only grows, so ask for "at
+least".
 
 ```http
 POST /v1/live/sessions/{session_id}/pipeline
@@ -599,7 +605,7 @@ the same, this talk gets the pushed voice.
 
 - **Only while it rings**, for 15 seconds. The same message again changes
   nothing, another one replaces the first.
-- **At most 64 KiB.**
+- **At most 512 KiB.**
 - **Unknown fields are refused**, files too: `api_key_file` and
   `turn.vad_model_file` belong to the operator's configuration.
 - **For this talk only.** The voice stands in no list, the gateway writes it
@@ -647,13 +653,15 @@ be shown to a person and never repeats a value.
 | Status | `code` | When |
 |---|---|---|
 | 400 | `invalid_body` | Not a JSON object |
-| 400 | `invalid_pipeline` | A field is unknown, missing or out of range. `param` in the error is its path (`tts.settings.speed`) |
+| 400 | `invalid_pipeline` | A field is unknown, missing or out of range. `param` in the error is its path (`tts.settings.speed`, `backup.tts.settings.speed`) |
+| 400 | `model_not_found` | A voice without stages is not installed here. `param` is `model` or `backup.model` |
+| 400 | `instructions_too_long` | The backup's instructions leave no room in its talking model's window. `param` is `backup.instructions` |
 | 401 | `invalid_api_key` | |
 | 404 | `session_id_not_found` | No such talk |
 | 404 | `no_pipeline` | This gateway cannot run a voice of its own |
 | 409 | `decision_already_made` | The talk was accepted or is over |
-| 409 | `busy` | A server of this voice takes no further talk. The talk rings on, so another voice can be pushed |
-| 413 | `pipeline_too_large` | More than 64 KiB |
+| 409 | `busy` | A server of this voice takes no further talk. The talk rings on, so another voice can be pushed. With `param` `backup` only the backup has no place: the same message without it is taken |
+| 413 | `pipeline_too_large` | More than 512 KiB |
 
 A phone call rings before anybody knows its voice. So while every installed
 voice is full, a caller hears the busy tone, even on a line whose own voice would
@@ -661,6 +669,66 @@ use other servers.
 
 The operator's own part, the same for every pushed voice, is `pipeline_defaults`
 in the gateway's configuration: `turn.vad_model_file` and `playout_lead_ms`.
+
+### A backup voice
+
+A second voice that goes on when the first one fails, before the greeting or in
+the middle of the talk. It stands in the same message as `backup` (`pipeline` 2
+or more), and the accept stays as it is:
+
+```json
+{
+  "model": "own:front-desk",
+  "stt": {"…": "…"}, "llm": {"…": "…"}, "tts": {"…": "…"},
+  "backup": {
+    "model": "own:night-desk",
+    "instructions": "You are the night desk of …",
+    "stt": {"…": "…"}, "llm": {"…": "…"}, "tts": {"…": "…"}
+  }
+}
+```
+
+- **Each of the two is put together or installed.** With the three stages it is
+  put together, with the same fields beside them. Without any stage `model` is
+  the name of a profile. So `{"model": "cascade-gpu", "backup": {"model":
+  "cascade-cpu", "instructions": "…"}}` gives an installed voice an installed
+  backup. An installed backup may name one of its profile's voices as `voice`.
+- **`instructions` is required** and is the backup's whole prompt, at most 48,000
+  characters. The accept carries the prompt of the first voice.
+- **The backup belongs to the voice of this message.** An accept that names
+  another one gets that voice without a backup, and a message without `backup`
+  takes an earlier one away.
+- **Both have their places from the push on**, so a talk with a backup can always
+  go on with it. When the backup takes over, the first voice's places are free
+  again. A server that both use counts once. This has a price: a backup on a server
+  with `max_talks: 1` is taken by a talk that may never need it, and callers whose
+  line uses that voice hear the busy tone meanwhile.
+- **The same voice twice is no backup**: the same profile and voice, or three
+  equal stages.
+
+It takes over at the first turn that a stage of the first voice fails, when that
+voice stops altogether, or at once when its talking model has no room for the
+instructions. Speech over the voice, a tap and a sound without words are no
+failures. Sound the first voice has already made is played to its end, and a caller
+who is speaking finishes, before the voices change. The backup gets the conversation
+as the caller heard it, and the requests the back office still works on: an answer
+that comes meanwhile is said once. It answers the caller's last words by itself, or
+goes on with a reply that broke off. Only when the recognition failed are the words
+lost, and it asks for them again. It stays until the talk ends, and from then on the
+talk is one [without a backup](#when-a-stage-fails). The next talk begins with the
+first voice again.
+
+SRW hears of it as an `error` that does not end the talk, once, instead of
+`stage_failed`:
+
+```json
+{"type": "error", "error": {"type": "voice_error", "code": "voice_switched", "param": "llm",
+  "message": "talking model: 401; own:night-desk goes on for own:front-desk"}}
+```
+
+`param` is the stage (`stt`, `llm`, `tts`), or null when the voice as a whole
+stopped. The message holds the stage and its status or kind, then the two names,
+never a server's own text. A page gets the same code and message.
 
 ## Privacy
 

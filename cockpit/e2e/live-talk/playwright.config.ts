@@ -61,12 +61,12 @@ export default defineConfig({
   projects: [
     {
       name: 'chromium',
-      testMatch: ['live-talk.spec.ts', 'live-talk-alone.spec.ts'],
+      testMatch: ['live-talk.spec.ts', 'live-talk-direct.spec.ts', 'live-talk-alone.spec.ts'],
       use: {...devices['Desktop Chrome'], ...MICROPHONE},
     },
     {
       name: 'firefox',
-      testMatch: ['live-talk.spec.ts'],
+      testMatch: ['live-talk.spec.ts', 'live-talk-direct.spec.ts'],
       use: {
         ...devices['Desktop Firefox'],
         // Without a sound card Firefox never starts an AudioContext, where the
@@ -74,7 +74,7 @@ export default defineConfig({
         launchOptions: {firefoxUserPrefs: {'media.cubeb.force_mock_context': true}},
       },
     },
-    {name: 'webkit', testMatch: ['live-talk.spec.ts'], use: {...devices['Desktop Safari']}},
+    {name: 'webkit', testMatch: ['live-talk.spec.ts', 'live-talk-direct.spec.ts'], use: {...devices['Desktop Safari']}},
     ...SIZES.map((size) => ({
       name: `layout-${size.name}`,
       testMatch: ['live-talk-layout.spec.ts', 'voice-pipelines.spec.ts'],

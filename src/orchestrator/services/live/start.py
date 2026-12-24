@@ -14,8 +14,9 @@ From the gateway's session to the handoff the work is a task of its own: a
 request that is dropped does not stop it between the job and the handoff.
 
 A line whose model is GPT-Live has no gateway: its page talks to OpenAI directly
-and must send its connection's ``offer`` (§4.15). That way is not built yet; the
-line is refused before anything is made.
+and must send its connection's ``offer`` (§4.15). Nothing rings then. The talk is
+recorded under an id of SRW's own, and the job's handoff asks the engine for it
+(``services/live/direct.py``).
 """
 
 from __future__ import annotations
@@ -31,6 +32,7 @@ from uuid import uuid4
 
 from fastapi import HTTPException
 
+from orchestrator.services.live import direct
 from orchestrator.services.live.exchange import LivePinnedEndpoint, live_engine
 from orchestrator.services.live.gateway import (
     BUSY_MESSAGE,
@@ -46,7 +48,7 @@ from orchestrator.services.live.inbound import (
 )
 from orchestrator.services.live.admission import line_model_of
 from orchestrator.services.live.instructions import is_gpt_live, talk_model
-from orchestrator.services.live.pods import pod_endpoint
+from orchestrator.services.live.pods import LivePodError, pod_endpoint
 from orchestrator.services.live.saved_voice import voice_of
 from orchestrator.services.live.voices import VoiceRefused
 from shared.runtime.live.contract import SessionStatus, refused_as_busy
@@ -58,6 +60,8 @@ MAX_PLACE_CHARS = 80
 #: decided (the pod answers a handoff within 14 s).
 REPEAT_WAIT_SECONDS = 20.0
 REPEAT_POLL_SECONDS = 0.25
+
+_NOT_READY = "The line's connector pod is not ready. Try again soon."
 
 
 @dataclass(frozen=True)
@@ -77,8 +81,8 @@ class PageStart:
 
     place: str | None = None
     briefing: str = ""
-    #: The page's WebRTC offer. It holds the visitor's network addresses: it
-    #: goes into no row, no log and no job.
+    #: The page's WebRTC offer, for a line whose voice is GPT-Live. It holds the
+    #: visitor's network addresses: it goes into no row, no log and no job.
     offer: str | None = field(default=None, repr=False)
 
 
@@ -91,6 +95,8 @@ class _Line:
     #: The gateway's address and key, which belong to the line's own model. A
     #: job's voice stands at the same gateway (``voices.check_engine``).
     engine: dict[str, Any] = field(repr=False)
+    #: The page talks to the engine itself; there is no gateway.
+    direct: bool = False
 
 
 def _refusal(status: int, code: str, message: str, **details: Any) -> HTTPException:
@@ -109,10 +115,16 @@ async def live_start_view(
         await live_connector(db, automation.get("trigger_connector_id")) or {}
     )
     offer_required = is_gpt_live(model)
-    return {
-        "available": bool(model) and audio_socket_enabled and not offer_required,
-        "offer_required": offer_required,
-    }
+    if offer_required:
+        try:
+            engine = await live_engine(db, model)
+        except LivePinnedEndpoint:
+            engine = None
+        # Without a usable model the start says what is wrong with it.
+        available = engine is None or direct.locks_pages_out(engine)
+    else:
+        available = bool(model) and audio_socket_enabled
+    return {"available": available, "offer_required": offer_required}
 
 
 async def _ready_line(
@@ -143,21 +155,15 @@ async def _ready_line(
         raise refusal.answer(409) from None
     # Without a voice the job's own admission says what is wrong with it.
     model = talk_model(line_model, voice) if voice is not None else line_model
-    if is_gpt_live(model):
-        if not start.offer:
-            raise _refusal(
-                409,
-                "offer_required",
-                "This line's voice is GPT-Live: a page talks to it directly and "
-                "sends its WebRTC offer with the start (field offer).",
-            )
+    to_the_engine = is_gpt_live(model)
+    if to_the_engine and not direct.is_offer(start.offer):
         raise _refusal(
-            501,
-            "webrtc_unavailable",
-            "This version cannot start a GPT-Live talk from a page yet. Use a line "
-            "whose voice runs in the voice gateway, or call this line by phone.",
+            409,
+            "offer_required",
+            "This line's voice is GPT-Live: a page talks to it directly and "
+            "sends its WebRTC offer, with sound in it, with the start (field offer).",
         )
-    if not dependencies.audio_socket_enabled:
+    if not to_the_engine and not dependencies.audio_socket_enabled:
         raise _refusal(
             409,
             "audio_socket_off",
@@ -165,11 +171,7 @@ async def _ready_line(
             "(voiceGateway.audioSocket.enabled).",
         )
     if await pod_endpoint(db, str(connector["id"])) is None:
-        raise _refusal(
-            503,
-            "line_not_ready",
-            "The line's connector pod is not ready. Try again soon.",
-        )
+        raise _refusal(503, "line_not_ready", _NOT_READY)
     try:
         engine = await live_engine(db, line_model) if line_model else None
     except LivePinnedEndpoint as refusal:
@@ -181,7 +183,37 @@ async def _ready_line(
             f"The line's live voice model {line_model!r} is missing, switched off or has "
             "no key (Admin → Models).",
         )
-    return _Line(connector=connector, model=model, engine=engine)
+    if to_the_engine:
+        await _refuse_without_webrtc(connector, engine, dependencies)
+    return _Line(connector=connector, model=model, engine=engine, direct=to_the_engine)
+
+
+async def _refuse_without_webrtc(
+    connector: Mapping[str, Any],
+    engine: Mapping[str, Any],
+    dependencies: LiveStartDependencies,
+) -> None:
+    """A page's own connection needs an engine that keeps the page out of the
+    talk's settings, and a driver that joins a talk it did not accept."""
+    if not direct.locks_pages_out(engine):
+        raise _refusal(
+            501,
+            "webrtc_unavailable",
+            "This line's voice cannot be talked to from a page: its provider would "
+            "let the page read and change the voice's instructions. Use a model at "
+            "OpenAI's own address, or call this line by phone.",
+        )
+    try:
+        transports = await dependencies.inbound.pods.transports(str(connector["id"]))
+    except LivePodError:
+        raise _refusal(503, "line_not_ready", _NOT_READY) from None
+    if direct.TRANSPORT not in transports:
+        raise _refusal(
+            501,
+            "webrtc_unavailable",
+            "The line's driver is from before talks from a page to GPT-Live. Update "
+            "its image, or call this line by phone.",
+        )
 
 
 def _session_id_for(automation_id: str, caller_id: str, key: str) -> str:
@@ -193,16 +225,24 @@ def _session_id_for(automation_id: str, caller_id: str, key: str) -> str:
     return "live_" + hashlib.sha256(text.encode()).hexdigest()[:32]
 
 
-def _answer(job_id: Any, session_id: Any, opened: OpenedSession) -> dict[str, Any]:
+def _answer(
+    job_id: Any, session_id: Any, connection: OpenedSession | str
+) -> dict[str, Any]:
+    """``connection`` is the gateway's session, or the engine's answer to the
+    page's offer."""
+    if isinstance(connection, str):
+        transport: dict[str, Any] = {"type": direct.TRANSPORT, "sdp": connection}
+    else:
+        transport = {
+            "type": TRANSPORT,
+            "url": connection.url,
+            "version": connection.version,
+            "ticket": connection.ticket,
+        }
     return {
         "job_id": str(job_id),
         "session_id": str(session_id),
-        "transport": {
-            "type": TRANSPORT,
-            "url": opened.url,
-            "version": opened.version,
-            "ticket": opened.ticket,
-        },
+        "transport": transport,
     }
 
 
@@ -232,7 +272,10 @@ async def _not_taken(db: Any, session: Mapping[str, Any]) -> HTTPException:
 
 
 async def _answer_again(
-    session: dict[str, Any] | None, line: _Line, dependencies: LiveStartDependencies
+    session: dict[str, Any] | None,
+    line: _Line,
+    start: PageStart,
+    dependencies: LiveStartDependencies,
 ) -> dict[str, Any]:
     """The first request's answer for a repeated one. That request may still be
     at work (in another copy of the orchestrator, or it was dropped)."""
@@ -260,6 +303,18 @@ async def _answer_again(
         raise await _not_taken(dependencies.inbound.db, session)
     if session["status"] != SessionStatus.ACTIVE:
         raise _refusal(409, "live_session_over", "The talk with this key is over")
+    if line.direct:
+        answer = dependencies.inbound.tasks.kept.get(
+            direct.answer_key(session["id"], start.offer or "")
+        )
+        if answer is None:
+            raise _refusal(
+                409,
+                "already_connected",
+                "The talk with this Idempotency-Key runs already. Only the page "
+                "that started it can be in it: send a new key to start another.",
+            )
+        return _answer(session["job_id"], session["id"], answer)
     try:
         opened = await dependencies.gateway.open_session(
             line.engine, model=line.model, session_id=session["provider_session_id"]
@@ -298,20 +353,29 @@ async def _start(
     inbound = dependencies.inbound
     db, sessions = inbound.db, inbound.sessions
     automation_id, connector_id = str(automation["id"]), str(line.connector["id"])
+    # The engine names a page's own talk later than SRW records it.
+    find = sessions.find_request if line.direct else sessions.find
     if wanted_id is not None:
         async with db.acquire() as conn:
-            earlier = await sessions.find(conn, connector_id, wanted_id)
+            earlier = await find(conn, connector_id, wanted_id)
         if earlier is not None:
-            return await _answer_again(earlier, line, dependencies)
-    try:
-        opened = await dependencies.gateway.open_session(
-            line.engine, model=line.model, session_id=wanted_id
-        )
-    except GatewayRefused as exc:
-        await db.record_live_automation_fire(
-            automation_id, job_id=None, status=f"refused: {exc}"
-        )
-        raise _refusal(exc.status, exc.code, str(exc)) from None
+            return await _answer_again(earlier, line, start, dependencies)
+    talk: direct.DirectTalk | None = None
+    opened: OpenedSession | None = None
+    if line.direct:
+        talk = direct.DirectTalk(offer=start.offer or "", engine=line.engine)
+        provider_session_id = wanted_id or f"live_{uuid4().hex}"
+    else:
+        try:
+            opened = await dependencies.gateway.open_session(
+                line.engine, model=line.model, session_id=wanted_id
+            )
+        except GatewayRefused as exc:
+            await db.record_live_automation_fire(
+                automation_id, job_id=None, status=f"refused: {exc}"
+            )
+            raise _refusal(exc.status, exc.code, str(exc)) from None
+        provider_session_id = opened.session_id
     # After the gateway's answer: a start it refused is none of the day's runs.
     # The row says who was first with this session, and only the first claims a
     # run: both or neither, so a repeat never ends the talk of the request
@@ -321,17 +385,19 @@ async def _start(
             session = await sessions.create_session(
                 conn,
                 connector_id=connector_id,
-                provider_session_id=opened.session_id,
+                provider_session_id=provider_session_id,
                 origin="api",
-                transport=TRANSPORT,
+                transport=direct.TRANSPORT if line.direct else TRANSPORT,
                 metadata={"place": start.place, "started_by": caller_id},
+                request_id=wanted_id if line.direct else None,
             )
             if session is None:
-                earlier = await sessions.find(conn, connector_id, opened.session_id)
+                earlier = await find(conn, connector_id, provider_session_id)
             elif not await db.claim_live_automation_fire(automation_id):
                 raise _DaySpent
     except _DaySpent:
-        await _turn_away(line, opened, dependencies)
+        if opened is not None:
+            await _turn_away(line, opened, dependencies)
         await db.record_live_automation_fire(
             automation_id, job_id=None, status="refused: daily fire limit reached"
         )
@@ -343,11 +409,14 @@ async def _start(
             "(max_fires_per_day) or try again tomorrow.",
         ) from None
     if session is None:
-        return await _answer_again(earlier, line, dependencies)
+        return await _answer_again(earlier, line, start, dependencies)
     inbound = replace(
         inbound,
         admit_as_owner=partial(
-            inbound.admit_as_owner, briefing=start.briefing, attended=True
+            inbound.admit_as_owner,
+            briefing=start.briefing,
+            attended=True,
+            direct=talk,
         ),
     )
     admitted = await admit_session(
@@ -356,13 +425,20 @@ async def _start(
     if admitted.job is None:
         raise admitted.refusal or HTTPException(500, "The talk could not be started")
     handed = admitted.job.get("live_session") or {}
-    if handed.get("status") in _NOT_TAKEN:
+    connection = opened if talk is None else talk.answer
+    if connection is None or handed.get("status") in _NOT_TAKEN:
         raise await _not_taken(
             db,
             await sessions.get(session["id"])
             or {**session, "job_id": admitted.job["id"]},
         )
-    return _answer(admitted.job["id"], session["id"], opened)
+    if talk is not None and wanted_id is not None:
+        inbound.tasks.keep(
+            direct.answer_key(session["id"], talk.offer),
+            connection,
+            direct.ANSWER_KEPT_SECONDS,
+        )
+    return _answer(admitted.job["id"], session["id"], connection)
 
 
 async def _outcome(*args: Any, **kwargs: Any) -> dict[str, Any] | HTTPException:

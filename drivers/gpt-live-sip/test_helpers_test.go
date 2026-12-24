@@ -224,7 +224,7 @@ type fixture struct {
 	adoptSessions                                          []map[string]any
 	journalFailures                                        int
 	hangupFailures                                         int
-	closeOnHangup                                          bool
+	closeOnHangup, ignoreClose                             bool
 	attachTimes                                            []time.Time
 	replay                                                 []map[string]any // sent on every attach
 }
@@ -352,8 +352,14 @@ func (f *fixture) engine(w http.ResponseWriter, r *http.Request) {
 			_ = json.Unmarshal(p, &cmd)
 			f.mu.Lock()
 			f.commands = append(f.commands, cmd)
-			mode := f.ackMode
+			mode, ignoreClose := f.ackMode, f.ignoreClose
 			f.mu.Unlock()
+			if cmd["type"] == "session.close" {
+				if !ignoreClose {
+					_ = sock.send(map[string]any{"type": "session.closed", "event_id": "closed_by_request", "reason": "close_requested", "usage": map[string]any{"seconds": 51.0}, "session": map[string]any{"instructions": "Persona 7741"}})
+				}
+				continue
+			}
 			kind := strings.Split(str(cmd["type"]), ".")[1]
 			id := str(cmd["event_id"])
 			if mode == "ack" {

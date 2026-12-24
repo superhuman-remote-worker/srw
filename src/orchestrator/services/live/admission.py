@@ -16,7 +16,8 @@ frozen configuration, which that transaction has just written: the talk
 speaks with what the job froze, a stored expert reached by reference
 included (browser_live_talk.md §4.11 "One resolution instead of two"). After
 creation :func:`hand_off` gives the session to the connector's pod, which
-accepts it at the engine; a handoff that fails marks the session failed, and
+accepts it at the engine (a page's GPT-Live talk is made there first,
+``services/live/direct.py``); a handoff that fails marks the session failed, and
 the job, which starts tactical, reads that and ends as failed with the reason
 (§4.11). An engine that no longer knows the session is a missed call instead:
 the person hung up while it rang.
@@ -40,6 +41,7 @@ from uuid import UUID
 
 from fastapi import HTTPException
 
+from orchestrator.services.live.direct import DirectTalk, hand_off_direct
 from orchestrator.services.live.instructions import (
     MAX_INSTRUCTION_CHARS,
     NO_LIVE_VOICE,
@@ -92,6 +94,8 @@ class LiveAdmissionDependencies:
     #: A page waits for the answer of a live automation's start: a broken voice
     #: is refused, where a phone that rings gets a failed job.
     attended: bool = False
+    #: The connection of a page that talks to GPT-Live itself (§4.15 there).
+    direct: DirectTalk | None = None
 
 
 @dataclass
@@ -119,6 +123,8 @@ class LiveAdmission:
     unattended: bool = False
     #: Why no talk can be held: the job is made and marked as failed.
     failure: str | None = None
+    #: The page's own connection with the engine, when no line rings.
+    direct: DirectTalk | None = None
 
     @property
     def job_inputs(self) -> dict[str, Any]:
@@ -396,7 +402,7 @@ async def prepare_live_session(
     connector_id = ids[0] if ids else None
     if connector_id is None or connector_id not in {str(i) for i in datasource_ids}:
         raise HTTPException(403, "One or more selected connectors are unavailable")
-    return await admit_session(
+    admission = await admit_session(
         dependencies.db,
         connector_id=str(connector_id),
         alias=alias,
@@ -410,6 +416,8 @@ async def prepare_live_session(
         fired=fired,
         unattended=fired and not dependencies.attended,
     )
+    admission.direct = dependencies.direct
+    return admission
 
 
 async def admit_session(
@@ -635,8 +643,15 @@ async def hand_off(
         handoff=body,
         voice=admission.spoken_voice(body["model"]),
     )
+    connector_id = str(admission.connector["id"])
+    began: dict[str, Any] = {}
     try:
-        await pods.handoff(str(admission.connector["id"]), body)
+        if admission.direct is not None:
+            began["accepted_at"] = await hand_off_direct(
+                admission.direct, body, connector_id, sessions, pods
+            )
+        else:
+            await pods.handoff(connector_id, body)
     except LivePodError as exc:
         logger.warning(
             "Live session %s not handed to its pod: %s (HTTP %s)",
@@ -665,5 +680,5 @@ async def hand_off(
             error=f"handoff failed: {type(exc).__name__}",
         )
         return row or admission.session
-    _, row = await sessions.transition(session_id, SessionStatus.ACTIVE)
+    _, row = await sessions.transition(session_id, SessionStatus.ACTIVE, **began)
     return row or admission.session
