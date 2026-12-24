@@ -4564,6 +4564,45 @@ async def test_idle_release_intent_is_refused_with_a_live_access_lease(db, monke
     )
 
 
+# The kinds of the release store suite's ``OPEN_WORK``.
+_OPEN_WORK = ("pending", "finalizing", "parked", "claim", "leased")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("work", _OPEN_WORK)
+async def test_the_settle_is_refused_over_open_work(db, monkeypatch, work):
+    from tests.test_container_idle_release_store_real_postgres import (
+        OPEN_WORK,
+        start_work,
+    )
+
+    assert _OPEN_WORK == OPEN_WORK
+    job_id, record = await _idle_release_job(db, monkeypatch)
+    await start_work(db, job_id, work)
+
+    await _assert_only_the_fence_refuses(
+        db, job_id, record.runtime_incarnation, _fence_of(record)
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("work", _OPEN_WORK)
+async def test_the_settle_is_admitted_once_the_work_is_gone(db, monkeypatch, work):
+    from tests.test_container_idle_release_store_real_postgres import (
+        remove_work,
+        start_work,
+    )
+
+    job_id, record = await _idle_release_job(db, monkeypatch)
+    settle = (db, job_id, record.runtime_incarnation, _fence_of(record))
+    await start_work(db, job_id, work)
+    assert await _prepare_idle_release_intent(*settle, require_idle_owner=True) is None
+
+    await remove_work(db, job_id)
+    intent = await _prepare_idle_release_intent(*settle, require_idle_owner=True)
+    assert intent is not None and intent["target_disposition"] == "suspended"
+
+
 @pytest.mark.asyncio
 async def test_idle_release_intent_is_refused_with_an_assigned_agent(db, monkeypatch):
     job_id, record = await _idle_release_job(db, monkeypatch)

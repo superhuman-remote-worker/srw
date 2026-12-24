@@ -22,9 +22,12 @@ run in a fixed order, each only after the one before it succeeded:
    the checksum the job's snapshot record names, before and after;
 6. settle: the Pod is retired through the cleanup protocol, admitted by the
    database only while the job, its idle episode, its leases and the
-   verified snapshot are what the record says.
+   verified snapshot are what the record says, and none of the job's
+   execution work is unfinished.
 
-Whenever a step fails, or a person acts in between, the release is dropped
+Whenever a step fails, a person acts in between, or a command of the job is
+still being finished
+(:mod:`~orchestrator.services.workspace_sleep_gate`), the release is dropped
 (:func:`~orchestrator.services.container_idle_release_store.abandon_idle_release`)
 and the Pod stays. A release whose settle the database admitted cannot be
 dropped any more; :meth:`ContainerIdleReleaseService.finish_interrupted`
@@ -89,6 +92,7 @@ from orchestrator.services.container_idle_release_store import (
     idle_release_authority,
     idle_release_from_context,
     idle_release_settle_admitted,
+    idle_release_stopped_by_open_work,
     record_idle_release,
 )
 from orchestrator.services.container_idle_settings import (
@@ -1723,21 +1727,29 @@ class ContainerIdleReleaseService:
 
         The switch goes first: turned off, the tick ends the episode, which
         also takes the authority away. An authority that cannot be read is
-        ``authority_unavailable``, not a person's act.
+        ``authority_unavailable``, not a person's act, and neither is
+        unfinished execution work of a job that is otherwise as recorded:
+        that is ``completion_open``.
         """
         if not container_idle_release_enabled():
             return "switch_off"
-        if authority is None:
-            try:
+        try:
+            if authority is None:
                 authority = await self._read_authority(job_id, record)
-            except Exception:
-                logger.warning(
-                    "Idle release authority of job %s could not be read",
-                    job_id,
-                    exc_info=True,
-                )
-                return "authority_unavailable"
-        return fallback if authority else "person_acted"
+            if authority:
+                return fallback
+            if await idle_release_stopped_by_open_work(
+                self._db, job_id=job_id, release_id=record.release_id
+            ):
+                return "completion_open"
+        except Exception:
+            logger.warning(
+                "Idle release authority of job %s could not be read",
+                job_id,
+                exc_info=True,
+            )
+            return "authority_unavailable"
+        return "person_acted"
 
     async def _advance(
         self,

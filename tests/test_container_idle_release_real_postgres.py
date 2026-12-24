@@ -26,6 +26,10 @@ from kubernetes.client.exceptions import ApiException
 
 from orchestrator.services import container_idle_release as release_module
 from orchestrator.services import container_lifecycle_view as lifecycle_view_module
+from orchestrator.services.completion_control import (
+    COMPLETION_CONTROL_CLAIM_KEY,
+    CompletionControl,
+)
 from orchestrator.services.container_idle_release import (
     ContainerIdleReleaseService,
     ReleaseOutcome,
@@ -33,6 +37,10 @@ from orchestrator.services.container_idle_release import (
 from orchestrator.services.container_idle_release_store import record_idle_release
 from orchestrator.services.ide_access_lease import IdeAccessLease
 from orchestrator.services.ide_session import ide_workspace_wake_state
+from orchestrator.services.job_completion_commands import (
+    CompletionFenceRejected,
+    accept_completion_command,
+)
 from orchestrator.services.job_workspace_quiesce import QuiesceResult
 from orchestrator.services.job_workspace_restore_record import record_restore_success
 from orchestrator.services.job_workspace_wake import (
@@ -49,6 +57,7 @@ from tests.test_container_idle_release_store_real_postgres import (
     FAR_WAIT,
     SNAPSHOT,
     _schema_applied,  # noqa: F401
+    add_worker_batch,
     advance_to,
     db as _db_fixture,
     open_lease,
@@ -589,6 +598,104 @@ async def test_resume_after_the_verify_deletes_nothing(db):
     last = (await job_row(db, w.job_id))["context"]["last_idle_release"]
     assert last["phase"] == "settling"
     assert set(last["durations_ms"]) == {"quiesce", "capture", "verify", "settle"}
+
+
+def control_that_claims(db, w):
+    """The control of a person's Resume; ``claim`` is the first half of it,
+    ``finish`` the second. Between them the job's row looks as before but for
+    the claim."""
+    control = CompletionControl(db, AsyncMock())
+    taken = []
+
+    async def claim(job_id):
+        taken.append(
+            await control.claim_job(
+                job_id,
+                source="public_resume",
+                expected_status="pending_review",
+                expected_lane="pinned",
+            )
+        )
+
+    async def finish():
+        [claimed] = taken
+        async with control.finish_claim(claimed) as (conn, _job):
+            await conn.execute("UPDATE jobs SET status='paused' WHERE id=$1", w.job_id)
+        row = await job_row(db, w.job_id)
+        assert row["status"] == "paused"
+        assert COMPLETION_CONTROL_CLAIM_KEY not in row["context"]
+
+    return SimpleNamespace(claim=claim, finish=finish)
+
+
+@pytest.mark.asyncio
+async def test_a_claim_taken_during_the_capture_keeps_the_pod(db):
+    w = await waiting_pod_job(db)
+    control = control_that_claims(db, w)
+    w.snapshots.hook = control.claim
+
+    outcome = await w.service.release_job(str(w.job_id))
+
+    assert outcome == ReleaseOutcome("abandoned", "completion_open")
+    assert w.snapshots.authority_answers == [False]
+    assert w.snapshots.checksums == []
+    await assert_nothing_deleted(db, w)
+    await control.finish()
+
+
+@pytest.mark.asyncio
+async def test_a_claim_taken_after_the_verify_keeps_the_pod(db):
+    w = await waiting_pod_job(db)
+    control = control_that_claims(db, w)
+    w.snapshots.verify_hook = control.claim
+
+    outcome = await w.service.release_job(str(w.job_id))
+
+    # Saved and verified; the database's check refused the settle.
+    assert len(w.snapshots.checksums) == 1 and len(w.snapshots.verifies) == 1
+    assert outcome == ReleaseOutcome("abandoned", "completion_open")
+    await assert_nothing_deleted(db, w)
+    last = (await job_row(db, w.job_id))["context"]["last_idle_release"]
+    assert (last["phase"], last["reason"]) == ("settling", "completion_open")
+    await control.finish()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lane", ["stateless", "pinned"])
+async def test_after_the_settle_a_late_report_is_refused(db, lane):
+    """The other order: the workspace fell asleep first. The worker (or the
+    agent) that ran the job before its wait reports late: its fence is gone,
+    so no command is written that nothing could finish."""
+    w = await waiting_pod_job(db)
+    fence = {"lease_token": None, "agent_id": str(uuid4())}
+    if lane == "stateless":
+        # Its batch ended when the job began to wait.
+        await add_worker_batch(db, w.job_id, "done")
+        fence = {"lease_token": 11, "agent_id": None}
+    assert await w.service.release_job(str(w.job_id)) == ReleaseOutcome(
+        "released", "ok"
+    )
+
+    with pytest.raises(CompletionFenceRejected):
+        await accept_completion_command(
+            db,
+            job_id=str(w.job_id),
+            payload={
+                "status": "completed",
+                "should_stop": True,
+                "result": {"summary": "late"},
+                "freeze_data": {"freeze_type": "job_complete"},
+            },
+            client_report_id=str(uuid4()),
+            requested_by="late-report",
+            **fence,
+        )
+
+    assert not await db.fetchval(
+        "SELECT count(*) FROM job_completion_commands WHERE job_id=$1", w.job_id
+    )
+    workspace = (await job_row(db, w.job_id))["context"]["workspace_container"]
+    assert workspace["status"] == "suspended"
 
 
 @pytest.mark.asyncio

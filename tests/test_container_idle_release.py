@@ -125,6 +125,8 @@ class World:
         # An exception in the list is raised.
         self.authority: list = [True]
         self.authority_calls: list[tuple[str, str]] = []
+        # Whether unfinished execution work alone took the authority away.
+        self.open_work: bool | BaseException = False
         self.identity = WorkspaceTeardownIdentity(
             pod_uid=POD_UID, pvc_uid=None, service_uid=None
         )
@@ -365,6 +367,13 @@ def world(monkeypatch):
             raise answer
         return answer
 
+    # Not in ``world.calls``: it only names why the authority is gone.
+    async def idle_release_stopped_by_open_work(pool, *, job_id, release_id):
+        assert (job_id, release_id) == (JOB_ID, world.record.release_id)
+        if isinstance(world.open_work, BaseException):
+            raise world.open_work
+        return world.open_work
+
     async def idle_release_age_seconds(pool, *, job_id, release_id):
         world.calls.append("age")
         if not world.stored_is(release_id):
@@ -431,6 +440,7 @@ def world(monkeypatch):
     for name, fake in (
         ("record_idle_release", record_idle_release),
         ("idle_release_authority", idle_release_authority),
+        ("idle_release_stopped_by_open_work", idle_release_stopped_by_open_work),
         ("idle_release_age_seconds", idle_release_age_seconds),
         ("advance_idle_release", advance_idle_release),
         ("abandon_idle_release", abandon_idle_release),
@@ -753,6 +763,21 @@ def _authority_unreadable_before_quiesce(world):
     world.authority = [ConnectionError("database gone")]
 
 
+def _open_work_before_quiesce(world):
+    world.authority = [False]
+    world.open_work = True
+
+
+def _open_work_unreadable_before_quiesce(world):
+    world.authority = [False]
+    world.open_work = ConnectionError("database gone")
+
+
+def _open_work_during_capture(world):
+    _person_during_capture(world)
+    world.open_work = True
+
+
 def _capture_failed(world):
     world.capture_result = False
     world.capture_writes = {"status": "capture_failed", "error": "rc=2"}
@@ -925,6 +950,24 @@ ABANDON_CASES = {
         "authority_unavailable",
         AFTER_IDENTITY + ["authority"],
         set(),
+    ),
+    "completion_open_before_quiesce": (
+        _open_work_before_quiesce,
+        "completion_open",
+        AFTER_IDENTITY + ["authority"],
+        set(),
+    ),
+    "open_work_unavailable_before_quiesce": (
+        _open_work_unreadable_before_quiesce,
+        "authority_unavailable",
+        AFTER_IDENTITY + ["authority"],
+        set(),
+    ),
+    "completion_open": (
+        _open_work_during_capture,
+        "completion_open",
+        AFTER_CAPTURE + ["authority"],
+        UP_TO_CAPTURE,
     ),
     "quiesce_survivors": (
         _quiesce_survivors,

@@ -289,6 +289,7 @@ from orchestrator.services.container_idle_release_store import (
     idle_release_snapshot,
 )
 from orchestrator.services.workspace_access_leases import live_access_lease_sql
+from orchestrator.services.workspace_sleep_gate import unfinished_execution_work_on_conn
 from orchestrator.services.ssh_handles import is_valid_handle, mint_ssh_handle
 
 
@@ -23805,9 +23806,10 @@ class PostgresDB:
         (``context.snapshot``) is ``available`` with that same SHA-256;
         ``workspace_idle_revision`` is still that revision; the job's status
         is the record's ``wait_status``, no agent is assigned and it still
-        waits for a person; its ready Pod is the record's; and no access
-        lease is live.  A missing owner row and a stale-predecessor call are
-        refused as well.
+        waits for a person; its ready Pod is the record's; no access lease
+        is live; and none of the job's execution work is unfinished
+        (``workspace_sleep_gate``).  A missing owner row and a
+        stale-predecessor call are refused as well.
         """
 
         if owner_kind not in {"job", "thread"} or scope not in {
@@ -24123,6 +24125,12 @@ class PostgresDB:
                         "WHERE owner_kind = 'job' AND owner_id = $1 "
                         f"AND {live_access_lease_sql()})",
                         owner_uuid,
+                    ):
+                        return None
+                    # Its own statement after the row lock, so that a command
+                    # accepted or a control claimed before it is seen.
+                    if await unfinished_execution_work_on_conn(
+                        conn, job_id=owner_uuid, context=state
                     ):
                         return None
 

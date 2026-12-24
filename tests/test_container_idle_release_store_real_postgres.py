@@ -20,12 +20,14 @@ from orchestrator.services.container_idle_release_store import (
     idle_release_authority,
     idle_release_from_context,
     idle_release_snapshot,
+    idle_release_stopped_by_open_work,
     record_idle_release,
 )
 from orchestrator.services.workspace_access_leases import (
     acquire_access_lease,
     close_access_lease,
 )
+from orchestrator.services.workspace_sleep_gate import unfinished_work_in_row
 from tests.test_container_idle_wait_real_postgres import (
     _schema_applied,  # noqa: F401
     db as _db_fixture,
@@ -137,6 +139,89 @@ async def set_workspace(db, job_id, **fields):
             key,
             value,
         )
+
+
+# --- unfinished execution work ---------------------------------------------
+
+#: Every kind of unfinished execution work: a completion command in each open
+#: state, the claim of a control, and a worker batch that a worker holds.
+OPEN_WORK = ("pending", "finalizing", "parked", "claim", "leased")
+
+
+async def add_command(db, job_id, state):
+    """A completion command of the job, in the shape ``state`` requires."""
+    await db.execute(
+        """
+        INSERT INTO job_completion_commands (
+            job_id, report_seq, client_report_id, payload, payload_digest,
+            origin, requested_by, state, attempts, max_attempts,
+            run_after, deadline_at, code_version,
+            outcome, finalized_at, error_code
+        ) VALUES (
+            $1, 1, $2, '{}'::jsonb, 'open-work', 'operator',
+            'sleep-real-pg', $3::text, 0, 5, now(),
+            now() + interval '1 hour', 'open-work-test',
+            CASE WHEN $3::text='done' THEN '{}'::jsonb END,
+            CASE WHEN $3::text='done' THEN now() END,
+            CASE WHEN $3::text='parked' THEN 'open-work-test' END
+        )
+        """,
+        job_id,
+        uuid4(),
+        state,
+    )
+
+
+async def add_worker_batch(db, job_id, state):
+    """The job's worker queue row; the job moves to the stateless lane."""
+    await db.execute("UPDATE jobs SET execution_lane='stateless' WHERE id=$1", job_id)
+    await db.execute(
+        "INSERT INTO run_queue(unit_id,unit_kind,state,lease_token,input_seq,"
+        "consumed_seq,leased_by,leased_until) "
+        "VALUES($1,'worker_batch',$2::text,11,1,0,"
+        "CASE WHEN $2::text='leased' THEN 'worker-pod' END,"
+        "CASE WHEN $2::text='leased' THEN now()+interval '1 hour' END)",
+        job_id,
+        state,
+    )
+
+
+async def add_control_claim(db, job_id, *, seconds_left):
+    """The marker ``CompletionControl.claim_job`` writes, with its expiry on
+    the database's clock."""
+    await db.execute(
+        "UPDATE jobs SET context=jsonb_set(context,'{_completion_control_claim}',"
+        "jsonb_build_object('version',1,'claim_id',$2::text,"
+        "'source','cancel_job','expires_epoch',"
+        "extract(epoch FROM clock_timestamp())+$3::float8)) WHERE id=$1",
+        job_id,
+        str(uuid4()),
+        float(seconds_left),
+    )
+
+
+async def start_work(db, job_id, kind):
+    """One of :data:`OPEN_WORK`, or its finished counterpart: ``done``,
+    ``expired_claim``, ``queued_unit``."""
+    if kind == "claim":
+        await add_control_claim(db, job_id, seconds_left=3600)
+    elif kind == "expired_claim":
+        await add_control_claim(db, job_id, seconds_left=-1)
+    elif kind == "leased":
+        await add_worker_batch(db, job_id, "leased")
+    elif kind == "queued_unit":
+        await add_worker_batch(db, job_id, "queued")
+    else:
+        await add_command(db, job_id, kind)
+
+
+async def remove_work(db, job_id):
+    await db.execute("DELETE FROM job_completion_commands WHERE job_id=$1", job_id)
+    await db.execute("DELETE FROM run_queue WHERE unit_id=$1", job_id)
+    await db.execute(
+        "UPDATE jobs SET context=context-'_completion_control_claim' WHERE id=$1",
+        job_id,
+    )
 
 
 # --- record_idle_release ---------------------------------------------------
@@ -396,6 +481,87 @@ async def test_the_inherit_flag_refuses_without_a_pod_name(db):
     assert await record_idle_release(db, job_id=job_id, wait_seconds=1) == (
         "shared_child"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("work", OPEN_WORK)
+async def test_open_work_refuses_the_record(db, work):
+    job_id = await eligible_job(db)
+    await start_work(db, job_id, work)
+
+    assert await record_idle_release(db, job_id=job_id, wait_seconds=1) == (
+        "completion_open"
+    )
+    assert "idle_release" not in (await job_row(db, job_id))["context"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("work", ["done", "expired_claim", "queued_unit"])
+async def test_finished_work_does_not(db, work):
+    job_id = await eligible_job(db)
+    await start_work(db, job_id, work)
+
+    assert isinstance(
+        await record_idle_release(db, job_id=job_id, wait_seconds=1),
+        IdleReleaseRecord,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("commands", ["true", "false"])
+async def test_a_command_counts_with_the_commands_switched_on_and_off(
+    db, monkeypatch, commands
+):
+    # A command accepted while they were on is still there after they went off.
+    monkeypatch.setenv("COMPLETION_COMMANDS_ENABLED", commands)
+    job_id = await eligible_job(db)
+    await start_work(db, job_id, "parked")
+    assert await record_idle_release(db, job_id=job_id, wait_seconds=1) == (
+        "completion_open"
+    )
+
+
+@pytest.mark.asyncio
+async def test_open_work_is_named_before_a_shared_child(db):
+    # Both hold the job; the answer is the first check that applies.
+    job_id = await eligible_job(db)
+    await insert_job(db, parent_id=job_id, context=INHERITS)
+    await start_work(db, job_id, "parked")
+    assert await record_idle_release(db, job_id=job_id, wait_seconds=1) == (
+        "completion_open"
+    )
+
+    await remove_work(db, job_id)
+    assert await record_idle_release(db, job_id=job_id, wait_seconds=1) == (
+        "shared_child"
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_worker_batch_is_read_without_its_lock(db):
+    # A worker's claim holds the queue row and then waits for the job's row,
+    # which the record holds: waiting for the queue row here is a deadlock.
+    job_id = await eligible_job(db)
+    await start_work(db, job_id, "leased")
+    async with db.acquire() as conn, conn.transaction():
+        await conn.fetchrow(
+            "SELECT 1 FROM run_queue WHERE unit_id=$1 FOR UPDATE", job_id
+        )
+        answer = await asyncio.wait_for(
+            record_idle_release(db, job_id=job_id, wait_seconds=1), 10
+        )
+    assert answer == "completion_open"
+
+
+def test_a_claim_is_measured_with_the_databases_clock():
+    # Long over on this machine's clock, still open on the one in the row.
+    context = {"_completion_control_claim": {"version": 1, "expires_epoch": 1000.0}}
+    row = {"command_open": False, "worker_batch_leased": False}
+
+    assert unfinished_work_in_row({**row, "now_epoch": 999.0}, context) == (
+        "control_claim"
+    )
+    assert unfinished_work_in_row({**row, "now_epoch": 1001.0}, context) is None
 
 
 @pytest.mark.asyncio
@@ -804,6 +970,35 @@ async def test_authority_ends_when_the_workspace_is_not_ready(db):
         record.episode_revision
     )
     assert not await authority(db, job_id, record)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("work", OPEN_WORK)
+async def test_the_authority_ends_with_open_work(db, work):
+    job_id, record = await recorded_job(db)
+    release = {"job_id": job_id, "release_id": record.release_id}
+    assert await authority(db, job_id, record)
+    assert not await idle_release_stopped_by_open_work(db, **release)
+
+    await start_work(db, job_id, work)
+    assert not await authority(db, job_id, record)
+    assert await idle_release_stopped_by_open_work(db, **release)
+
+    await remove_work(db, job_id)
+    assert await authority(db, job_id, record)
+
+
+@pytest.mark.asyncio
+async def test_open_work_is_not_the_reason_once_a_person_acted(db):
+    # The job was resumed and a worker runs it: the work came with the act.
+    job_id, record = await recorded_job(db)
+    assert await db.queue_job_for_resume(str(job_id))
+    await start_work(db, job_id, "leased")
+
+    assert not await authority(db, job_id, record)
+    assert not await idle_release_stopped_by_open_work(
+        db, job_id=job_id, release_id=record.release_id
+    )
 
 
 @pytest.mark.asyncio
