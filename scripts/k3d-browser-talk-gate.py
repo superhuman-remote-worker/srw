@@ -1298,18 +1298,19 @@ class Gate(base.LiveGate):
             asked["at"] < row["attached_at"],
             row,
         )
-        sound = await page.words()
+        heard = times_said(await page.words(), self.secret)
+        answers = [r["text"] for r in about_it if r["kind"] == "answer"]
+        # A job may name the words twice in its one answer.
+        named = sum(times_said(codes(text), self.secret) for text in answers)
         self.check(
             about + "the job's answer is heard once",
-            times_said(sound, self.secret) == 1,
-            f"{times_said(sound, self.secret)} times; the page was told {page.said}",
+            len(answers) == 1 and heard == named > 0,
+            f"{heard} times, {named} in {len(answers)} answers; the page was told "
+            f"{page.said}",
         )
         self.check(
             about + "it is the job's answer to that question",
-            any(
-                r["kind"] == "answer" and holds(r["text"], self.secret)
-                for r in about_it
-            ),
+            any(holds(text, self.secret) for text in answers),
             about_it,
         )
         self.check(

@@ -120,7 +120,7 @@ function freshState(scenario = {}) {
     /** Every change a page asked for: `{request, body}`. */
     saved: [],
     /** What was asked for a talk with a voice from its form. */
-    tests: [],
+    testTalks: [],
     /** Every /api request this file had no answer for: `METHOD /path`. */
     unmatched: [],
   };
@@ -236,7 +236,7 @@ async function answerApi(req, res, method, pathname, query) {
   }
   // A talk with a voice as its form has it: no job, and the gateway's own transport.
   if (pathname === '/api/experts/voice-tests/talk' && method === 'POST') {
-    state.tests.push(await readJson(req));
+    state.testTalks.push(await readJson(req));
     const {refusal} = state.scenario;
     if (refusal) return json(res, refusal.status, {detail: refusal.detail});
     return json(res, 201, {transport: newTalk().transport, delay_s: 7, max_duration_s: 300});

@@ -60,7 +60,7 @@ export interface FixtureState {
   starts: {automation: string; body: Record<string, unknown>; key: string | null}[];
   saved: {request: string; body: Record<string, unknown>}[];
   /** What was asked for a talk with a voice from its form. */
-  tests: Record<string, unknown>[];
+  testTalks: Record<string, unknown>[];
   unmatched: string[];
   talks: Talk[];
   /** The tests in writing, and whether the page left before the end. */

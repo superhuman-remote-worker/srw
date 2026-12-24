@@ -36,9 +36,9 @@ for (const [look, theme] of Object.entries(THEMES)) {
     await expect(bar(page).locator('.name')).toHaveText(t.talk.name);
     await expect(bar(page).locator('.note')).toHaveText(t.talk.notice);
     await assertBar(page, 'a test begins');
-    const {tests, starts, saved} = await fixtureState(page);
-    expect(tests).toHaveLength(1);
-    expect(tests[0]['live']).toMatchObject({prompt: 'Speak in half sentences 3V.', engine: {llm: {model: 'gemma-4-12b-it', temperature: 0.4}}});
+    const {testTalks, starts, saved} = await fixtureState(page);
+    expect(testTalks).toHaveLength(1);
+    expect(testTalks[0]['live']).toMatchObject({prompt: 'Speak in half sentences 3V.', engine: {llm: {model: 'gemma-4-12b-it', temperature: 0.4}}});
     expect([starts, saved], 'no job, and nothing stored').toEqual([[], []]);
 
     await transcript(page, 'a', 'user', 'Is the pool still open, and can we have breakfast a little earlier tomorrow?');
