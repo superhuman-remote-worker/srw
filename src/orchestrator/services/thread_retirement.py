@@ -3817,7 +3817,7 @@ async def _release_job_vm(
                 and not job.get("parent_job_id")
                 and vm_ctx.get("workspace_storage") is None
                 # What keeps the disk of a cancelled Job stands on its charge.
-                and not (by_person and await _has_no_charge(postgres_db, entity_id))
+                and not await _has_no_charge(postgres_db, entity_id)
             ):
                 from orchestrator.services.vm_job_retained_resume import (
                     acquire_retained_terminal_cleanup,

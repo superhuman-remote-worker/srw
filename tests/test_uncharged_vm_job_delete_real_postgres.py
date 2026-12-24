@@ -293,7 +293,9 @@ async def test_a_row_that_an_older_delete_left_behind_goes(
     if lane == "stateless":
         assert await db.prepare_stateless_job_for_delete(str(job.owner))
     await db.delete_checkpoint_thread(str(job.owner), strict=True)
-    await job.minutes()
+    if left == "row":
+        await job.minutes()
+    # The other click comes before the next minute, which would free that VM too.
     assert job.controller.vm_present is (left == "vm")
 
     assert await job.delete() == DELETED

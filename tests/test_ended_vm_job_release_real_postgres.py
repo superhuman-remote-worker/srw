@@ -358,11 +358,6 @@ async def test_a_job_that_ended_undelivered_frees_its_vm(
     answer = await job.report()
 
     assert answer["new_status"] == "cancelled"
-    if shape.startswith("stateless"):
-        # The rule for the disk of a cancelled Job holds its VM, as before.
-        assert "cancel retention remains held" in answer["actions"][-1]
-        assert await _admissions(db, job.owner) == []
-        return
     assert answer["actions"][-1] == "vm released"
     assert (job.store.saves, job.controller.deletes) == (["strict"], [PURGE])
     assert await _admissions(db, job.owner) == [(RELEASE, "completed")]

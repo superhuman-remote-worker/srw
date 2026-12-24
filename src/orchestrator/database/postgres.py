@@ -6501,6 +6501,7 @@ class PostgresDB:
         checkpoint.  The API performs that destructive step only after the
         agent has been asked to quiesce and workspace cleanup has returned.
         """
+        from orchestrator.services.job_delete_check import has_no_charge
 
         try:
             uuid_val = UUID(job_id)
@@ -6568,7 +6569,12 @@ class PostgresDB:
                     "retiring_process_zero",
                 } or (retry is not None and retry["ready_at"] is not None)
                 retain_ready = False
-                if ready_claim and vm.get("workspace_storage") is None:
+                if (
+                    ready_claim
+                    and vm.get("workspace_storage") is None
+                    # Without a charge its VM ends as that of any ended Job.
+                    and not await has_no_charge(conn, uuid_val)
+                ):
                     reservation = (
                         await conn.fetchrow(
                             "SELECT * FROM vm_resource_reservations WHERE request_id=$1 FOR UPDATE",
@@ -6650,6 +6656,21 @@ class PostgresDB:
                         revoke_execution_leases,
                     )
 
+                    if (
+                        vm
+                        and locked_job["assigned_agent_id"] is not None
+                        and await has_no_charge(conn, uuid_val)
+                    ):
+                        # It works on the Job until it says that it does not
+                        # (``CANCELLED_AGENT_WORKS_SQL``). One that has just taken
+                        # the Job may not have said yet that it does.
+                        await conn.execute(
+                            "UPDATE agents SET current_job_id=$1 WHERE id=$2 "
+                            "AND current_job_id IS NULL AND thread_id IS NULL "
+                            "AND status NOT IN ('offline','failed')",
+                            uuid_val,
+                            locked_job["assigned_agent_id"],
+                        )
                     await revoke_execution_leases(
                         conn, job_id=uuid_val, reason="job_cancelled"
                     )

@@ -71,6 +71,7 @@ from orchestrator.services.vm_provisioning_cleanup import (
     NOT_ASKED_KEY,
 )
 from orchestrator.services.vm_workspace_recovery_store import (
+    CANCELLED_AGENT_WORKS_SQL,
     KEEPS_THAT_DELETE_ACCEPTS,
     RETIRING_VM_STATUSES,
     VM_RECYCLE_SOURCES,
@@ -394,6 +395,9 @@ class VMInstanceManager:
         if inst.metadata.get("completion_lifecycle_deferred"):
             return False
         if inst.metadata.get("has_live_shared_child"):
+            return False
+        # The agent of a cancelled Job has not stopped yet.
+        if inst.metadata.get("agent_works"):
             return False
         ide_session_status = inst.metadata.get("ide_session_status")
         if ide_session_status in ("restoring", "active", "idle"):
@@ -2287,7 +2291,8 @@ class VMInstanceManager:
                            CASE WHEN status = ANY($1::text[])
                                  AND NOT COALESCE(
                                      context->'vm'->>'status', '') = ANY($2::text[])
-                                THEN {OTHER_WRITERS_SQL} END AS other_writers
+                                THEN {OTHER_WRITERS_SQL} END AS other_writers,
+                           {CANCELLED_AGENT_WORKS_SQL} AS agent_works
                     FROM jobs
                     WHERE context->'vm' IS NOT NULL
                       AND context->'vm' <> '{{}}'::jsonb
@@ -2333,6 +2338,7 @@ class VMInstanceManager:
                     "owner_updated_at": r.get("updated_at"),
                     "execution_lane": r.get("execution_lane"),
                     "job_dispatchable": dispatchable,
+                    "agent_works": r.get("agent_works") is True,
                     # Carried for the infra_transient reap carve-out: a job
                     # paused for a DB-blip retry must keep its VM, or the retry
                     # resumes into an empty workspace. (Defect 1b)
@@ -2441,6 +2447,7 @@ class VMInstanceManager:
             metadata["job_status"] = row.get("owner_status")
             metadata["job_updated_at"] = row.get("owner_updated_at")
             metadata["job_dispatchable"] = bool(row.get("job_dispatchable"))
+            metadata["agent_works"] = bool(row.get("agent_works"))
             metadata["job_freeze"] = row.get("job_freeze_data") or {}
         else:
             metadata["thread_status"] = row.get("owner_status")

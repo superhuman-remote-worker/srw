@@ -32,6 +32,7 @@ from uuid import UUID, uuid4
 from orchestrator.services.ssh_helpers import orchestrator_can_reach
 from orchestrator.services.vm_workspace_recovery_store import (
     _REAPABLE_JOB_STATUSES,
+    AGENT_USES_VM,
     CHILD_USES_VM,
     CleanupPermit,
     acquire_vm_cleanup_permit,
@@ -756,7 +757,8 @@ async def free_ended_job_vm(
     and :class:`JobVMSaveDue` is raised; after ``max_save_tries`` the VM goes and
     its disk stays, until a person deletes the Job. A clean-up that is open
     already is finished as what it is, unless the Job went on since. While a
-    child still works in the VM nothing is saved, counted or deleted.
+    child still works in the VM, or the agent of a cancelled Job, nothing is saved,
+    counted or deleted.
 
     ``by_person``: a person deletes the Job for good, so nothing is saved, and a
     VM whose guest does not answer is stopped from outside.
@@ -805,6 +807,8 @@ async def free_ended_job_vm(
     if not cleanup.allowed:
         if cleanup.reason == CHILD_USES_VM:
             raise await end.later(context, "a child of the job still works in it")
+        if cleanup.reason == AGENT_USES_VM:
+            raise await end.later(context, "the agent of the job still works in it")
         if not by_person and cleanup.reason in {
             "disk_not_saved",
             "job_not_ended",

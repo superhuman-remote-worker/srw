@@ -369,8 +369,15 @@ AGENT_WORKS_SQL = (
     "EXISTS(SELECT 1 FROM agents a WHERE a.current_job_id=jobs.id "
     "AND a.status NOT IN ('offline','failed'))"
 )
-#: Why the VM of an ended Job may not go: a child that runs works in it.
+#: A cancelled Job without a charge whose pinned agent has not stopped yet, for a
+#: SELECT from ``jobs``. With a charge the clean-up of a Cancel stops it itself.
+CANCELLED_AGENT_WORKS_SQL = (
+    f"(jobs.status='cancelled' AND {AGENT_WORKS_SQL} AND {JOB_WITHOUT_CHARGE_SQL})"
+)
+#: Why the VM of an ended Job may not go: a child that runs works in it, or the
+#: agent of the Job itself.
 CHILD_USES_VM = "child_uses_vm"
+AGENT_USES_VM = "agent_uses_vm"
 # The process stop of a clean-up has begun. It is claimed under the owner's row
 # lock before anything is sent, so another status proves that nothing was.
 RETIRING_VM_STATUSES = frozenset({"retiring_process_zero", "deleting", "deleted"})
@@ -3284,6 +3291,14 @@ class VMWorkspaceRecoveryStore:
             and await self._child_uses_job_vm(conn, owner_id)
         ):
             return CleanupPermit(allowed=False, reason=CHILD_USES_VM)
+        if (
+            owner_kind == "job"
+            and ended_owner_only
+            and await conn.fetchval(
+                f"SELECT {CANCELLED_AGENT_WORKS_SQL} FROM jobs WHERE id=$1", owner_id
+            )
+        ):
+            return CleanupPermit(allowed=False, reason=AGENT_USES_VM)
         active_cleanup = await conn.fetchrow(
             "SELECT id FROM vm_workspace_cleanup_admissions "
             "WHERE ((owner_kind=$1 AND owner_id=$2) "

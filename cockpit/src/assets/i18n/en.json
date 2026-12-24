@@ -5711,6 +5711,7 @@
       "workspace_start_failed": "The job's workspace could not start, and resuming again would fail the same way. Ask an administrator to check the workspace image and settings.",
       "workspace_retirement_refused": "The workspace that did not start could not be replaced yet. Try Resume again in a minute.",
       "workspace_retirement_unavailable": "This deployment cannot replace the job's workspace.",
+      "vm_check_failed": "It could not be checked whether the job's VM and its disk are gone, so the job was not deleted. Delete it again in a few minutes.",
       "job_workspace_kept": "This job still keeps its workspace. Cancel the job first; it can be deleted once its workspace is released, about a minute later.",
       "job_workspace_releasing": "The job's workspace is still being released. Try deleting the job again in a minute.",
       "job_running": "The job was not deleted: an agent still works on it. Cancel the job first, then delete it.",
