@@ -170,6 +170,9 @@ GOODBYE_GAP_SECS = 1.0
 PREFIX_SECS = 10.0
 #: A holding sentence said this recently covers a new request too.
 HELD_RECENTLY_SECS = 10.0
+#: What the owner reads when the pipeline ends without a hangup. Its kind only:
+#: an exception's own text may hold a key.
+STOPPED_WORKING = "The voice stopped working (see the gateway's log)"
 
 
 @dataclass
@@ -421,6 +424,14 @@ class CascadeEngine:
             raise
         except Exception as exc:
             logger.error("call %s cascade failed with %s", session.id, _crash(exc))
+        if self._stopped:
+            return
+        # Nobody would answer the caller any more. Not awaited here: closing
+        # the talk waits for this task.
+        if self._ending is None:
+            self._ending = asyncio.create_task(session.fail(STOPPED_WORKING))
+        else:
+            self._goodbye_over.set()
 
     async def _build(self, config: dict) -> Pipeline:
         settings, audio = self.settings, self._session.audio

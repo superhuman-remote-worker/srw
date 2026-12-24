@@ -895,6 +895,41 @@ async def test_a_cough_after_words_does_not_cut_the_turn(faults, tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["a model that does not load", "it ends by itself"])
+async def test_a_voice_that_stops_working_ends_the_talk(
+    faults, tmp_path, monkeypatch, caplog, fault
+):
+    """Without it the line stayed open and silent."""
+
+    def broken(turn):
+        raise RuntimeError(f"cannot read the model with {KEY}")
+
+    if fault.startswith("a model"):
+        monkeypatch.setattr(Call, "vad", None)
+        monkeypatch.setattr("voice_gateway.engines.cascade.engine.CallVAD", broken)
+    async with talking(faults, tmp_path) as talk:
+        if fault.startswith("it ends"):
+            await talk.greet()
+            await talk.engine._runner.cancel()
+        assert await talk.closed(3) == "voice_failed"
+        ((code, message),) = talk.errors()
+        assert code == "voice_failed" and message.startswith("The voice stopped")
+        assert await asyncio.wait_for(asyncio.shield(talk.engine._task), 5) is None
+        assert KEY not in json.dumps(talk.events)
+    if fault.startswith("a model"):  # the log says where, not with what
+        assert "RuntimeError" in caplog.text and "in broken" in caplog.text
+    assert KEY not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_hangup_is_no_voice_that_stopped(talk, faults):
+    await talk.greet()
+    async with talk.session.lock:
+        await talk.session.close("remote_hangup")
+    assert await talk.closed() == "remote_hangup" and talk.errors() == []
+
+
+@pytest.mark.asyncio
 async def test_the_goodbye_is_not_cut_off_by_the_caller(talk, faults):
     await talk.greet()
     faults.always["llm"] = 401

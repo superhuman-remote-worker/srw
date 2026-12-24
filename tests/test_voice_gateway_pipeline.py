@@ -27,6 +27,7 @@ need_pipecat()
 from aiohttp import web  # noqa: E402
 from aiohttp.test_utils import TestClient, TestServer  # noqa: E402
 from loguru import logger as pipecat_logger  # noqa: E402
+from pipecat.workers.runner import WorkerRunner  # noqa: E402
 
 from tests.test_voice_gateway_cascade import (  # noqa: E402
     GREETING,
@@ -607,8 +608,18 @@ async def test_a_key_is_not_sent_on_to_another_address(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("end", ["hangup", "the stop raises", "the caller leaves"])
+@pytest.mark.parametrize(
+    "end", ["hangup", "the stop raises", "the caller leaves", "the voice crashes"]
+)
 async def test_a_voice_is_gone_when_its_talk_ends(monkeypatch, end):
+    if end == "the voice crashes":
+        run = WorkerRunner.run
+
+        async def crashing(self, *args, **kwargs):
+            await run(self, *args, **kwargs)
+            raise RuntimeError("the pipeline broke")
+
+        monkeypatch.setattr(WorkerRunner, "run", crashing)
     async with house(monkeypatch) as home:
         push, providers = await home.voice(PUSH)
         talk = await home.ring()
@@ -623,8 +634,14 @@ async def test_a_voice_is_gone_when_its_talk_ends(monkeypatch, end):
                 raise RuntimeError("the pipeline did not stop")
 
             talk.engine._runner.cancel = broken
+        elif end == "the voice crashes":
+            ended = asyncio.create_task(talk.engine._runner.cancel())
         talk.engine = None  # the test holds it no longer
-        if end == "the caller leaves":
+        if end == "the voice crashes":
+            await ended
+            await talk.until(lambda: talk.session.state == "closed")
+            assert talk.session.close_reason == "voice_failed"
+        elif end == "the caller leaves":
             async with talk.session.lock:
                 await talk.session.close("remote_hangup")
         else:
