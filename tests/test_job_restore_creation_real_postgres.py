@@ -23,7 +23,6 @@ import logging
 import threading
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
@@ -578,13 +577,12 @@ async def test_a_job_restore_creation_cut_off_keeps_its_plan_after_the_setting_c
     ("after", "pod"),
     [("created", "deleted"), ("bound", "deleted"), ("bound", "drained")],
 )
-async def test_a_cut_off_creation_whose_pod_is_gone_is_counted_and_not_re_entered(
+async def test_a_cut_off_creation_whose_pod_is_gone_is_counted_and_closed(
     db, monkeypatch, after, pod
 ):
-    # Not put back to sleep: a Pod object that is gone ("deleted") never
-    # gives the process-zero receipt a cleanup settles on, and a Pod the
-    # projection does not name yet (the cut came after the bind) cannot be
-    # retired; asking would cancel the reservation for good.
+    # Nobody was let into the Pod of a wake that did not finish, so its
+    # absence is enough: the creation is closed, not entered again, and the
+    # next wake makes a new Pod.
     monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "5")
     w = await released_job(db, monkeypatch)
     pods_keep_their_finalizer(w)
@@ -596,7 +594,6 @@ async def test_a_cut_off_creation_whose_pod_is_gone_is_counted_and_not_re_entere
         drain(w)
 
     second = suspension_for(db, w, extract)
-    second._retire_unrestored_restore_pod = AsyncMock(return_value=True)
     assert await second.restore_workspace(str(w.job_id)) is False
 
     restore = await restore_record(db, w)
@@ -605,15 +602,26 @@ async def test_a_cut_off_creation_whose_pod_is_gone_is_counted_and_not_re_entere
     # Not re-entered: the fake cluster was asked for one Pod, ever.
     assert w.provisioner._core_api.create_namespaced_pod.call_count == 1
     assert w.restore.created == [created]
+    assert extract.calls == []
     [reservation] = await restore_reservations(db, w)
     assert reservation["id"] == cut_off_reservation["id"]
-    assert reservation["settled_at"] is None
-    assert extract.calls == []
+    assert reservation["cancel_requested_at"] is not None
+    assert reservation["settled_at"] is not None
+    assert "pod" not in w.cluster.resources
+    # Asleep: on the lost Pod where the record names it, else as before.
+    workspace = (await context_of(db, w))["workspace_container"]
+    assert (workspace["status"], workspace[MARKER]) == ("suspended", True)
+    assert workspace["_runtime_incarnation"] == (
+        created if after == "created" else w.runtime
+    )
     assert (await job_row(db, w.job_id))["status"] == "pending_review"
-    # Not retired: no cancellation was asked and no cleanup written.
-    second._retire_unrestored_restore_pod.assert_not_awaited()
-    assert reservation["cancel_requested_at"] is None
-    assert await cleanup_intents_of(db, w, created) == []
+
+    assert await second.restore_workspace(str(w.job_id)) is True
+
+    assert w.provisioner._core_api.create_namespaced_pod.call_count == 2
+    workspace = (await context_of(db, w))["workspace_container"]
+    assert (workspace["status"], workspace[MARKER]) == ("ready", False)
+    assert workspace["_runtime_incarnation"] == w.restore.created[-1] != created
 
 
 @pytest.mark.asyncio
@@ -1357,18 +1365,12 @@ async def test_a_pod_that_failed_to_start_is_counted(db, monkeypatch, pod):
     workspace = row["context"]["workspace_container"]
     assert workspace[MARKER] is True
     assert workspace["_runtime_incarnation"] == failed
-    if pod == "gone":
-        # A Pod object that is gone is not retired: no cleanup could settle
-        # it. The projection is as the creation left it.
-        assert workspace["status"] == "creating"
-        assert await cleanup_intents_of(db, w, failed) == []
-        assert w.restore.deleted == []
-    else:
-        # Put back to sleep: deleted with its own UID as the precondition
-        # (the fake asserts it), gone once its finalizer was released.
-        assert workspace["status"] == "suspended"
-        assert w.restore.deleted == [failed]
-        assert "pod" not in w.cluster.resources
+    # Put back to sleep: deleted with its own UID as the precondition (the
+    # fake asserts it), gone once its finalizer was released. A Pod that is
+    # gone already needs no delete: nobody was let into it.
+    assert workspace["status"] == "suspended"
+    assert w.restore.deleted == ([] if pod == "gone" else [failed])
+    assert "pod" not in w.cluster.resources
     assert row["status"] == "pending_review"
     assert extract.calls == []
     # The claimed restore work was released (its 30-second backoff is set).

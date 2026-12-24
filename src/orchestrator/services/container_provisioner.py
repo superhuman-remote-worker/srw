@@ -10113,6 +10113,8 @@ class ContainerProvisioner:
         reconciled as the lifecycle sweep would: live identity capture, then
         the finalizer protocol, which still waits for every container to be
         observed terminated before the receipt and the finalizer release.
+        A vanished Pod of a wake that never finished has nothing to read
+        either (``_close_vanished_wake_pod``).
         """
 
         read = getattr(
@@ -10137,8 +10139,14 @@ class ContainerProvisioner:
             owner,
             expected_runtime_incarnation=expected_runtime_incarnation,
         )
-        if authority == "exact_live" and await self._exact_workspace_pod_never_started(
-            owner, runtime_incarnation=expected_runtime_incarnation
+        if (
+            authority == "exact_live"
+            and await self._exact_workspace_pod_never_started(
+                owner, runtime_incarnation=expected_runtime_incarnation
+            )
+        ) or (
+            authority == "exact_absent"
+            and await self._close_vanished_wake_pod(owner, expected_runtime_incarnation)
         ):
             return await self.reconcile_workspace_cleanup_intent(
                 owner,
@@ -11252,11 +11260,19 @@ class ContainerProvisioner:
                 reservation_id=str(reservation["id"]),
             )
         except Exception as error:
-            if getattr(error, "status", None) == 404 and (
-                await self._reconcile_cancelled_pre_pod_creation(owner, reservation)
-            ):
+            if getattr(error, "status", None) != 404:
+                return "retryable"
+            if await self._reconcile_cancelled_pre_pod_creation(owner, reservation):
                 return "aborted"
-            return "retryable"
+            if (
+                owner.kind != "job"
+                or reservation.get("operation_kind") != "restore"
+                or reservation.get("runtime_incarnation") is None
+            ):
+                return "retryable"
+            # The Job's record names the wake's Pod, and that Pod is gone: its
+            # clean-up record takes over what the creation recorded of it.
+            pod, runtime = None, str(reservation["runtime_incarnation"])
         if not await self._authorize_cancelled_creation_runtime(
             owner,
             reservation,
@@ -11264,7 +11280,12 @@ class ContainerProvisioner:
             runtime_incarnation=runtime,
         ):
             return "retryable"
-        if not await self._capture_cancelled_runtime_resources(
+        if await self._cancelled_pod_was_never_published(owner, reservation):
+            removed = await self._remove_unpublished_cancelled_pod(
+                owner, reservation, pod=pod, runtime_incarnation=runtime
+            ) and await self._reconcile_cancelled_pre_pod_creation(owner, reservation)
+            return "aborted" if removed else "retryable"
+        if pod is not None and not await self._capture_cancelled_runtime_resources(
             owner,
             reservation,
             pod=pod,
@@ -11306,6 +11327,112 @@ class ContainerProvisioner:
             ),
         )
         return "handed_off" if isinstance(intent, dict) else "retryable"
+
+    async def _cancelled_pod_was_never_published(
+        self, owner: WorkspaceOwner, reservation: dict[str, Any]
+    ) -> bool:
+        """Whether a Job's cancelled creation bound a Pod its record never named.
+
+        The record still names the Pod before it: the answer to the new Pod's
+        create was lost, or a restart came between its bind and its publish.
+        No clean-up record can name such a Pod, so the creation removes it.
+        """
+
+        runtime = reservation.get("runtime_incarnation")
+        return bool(
+            owner.kind == "job"
+            and reservation.get("scope") == "workspace_container"
+            and runtime is not None
+            and await self._db.managed_repository_workspace_runtime_is_different_valid(
+                owner.id,
+                owner_kind="job",
+                scope="workspace_container",
+                runtime_incarnation=str(runtime),
+            )
+        )
+
+    async def _remove_unpublished_cancelled_pod(
+        self,
+        owner: WorkspaceOwner,
+        reservation: dict[str, Any],
+        *,
+        pod: Any,
+        runtime_incarnation: str,
+    ) -> bool:
+        """Remove the exact Pod of :meth:`_cancelled_pod_was_never_published`.
+
+        Under the cancelled creation's own claim, as its seed is. The Pod
+        keeps its finalizer until all its containers have stopped, so its
+        absence proves that nothing of it uses the volume. True once it is
+        gone; each step can be repeated after a restart.
+        """
+
+        if not await self._cancelled_creation_claim_is_current(
+            owner, reservation, scope="workspace_container"
+        ):
+            return False
+        try:
+            if pod.metadata.deletion_timestamp is None:
+                await self._bounded_kubernetes_mutation(
+                    self._core_api.delete_namespaced_pod,
+                    name=owner.pod_name,
+                    namespace=self._namespace,
+                    grace_period_seconds=10,
+                    body={
+                        "preconditions": {"uid": runtime_incarnation},
+                        "gracePeriodSeconds": 10,
+                    },
+                )
+            if await self._wait_for_exact_workspace_pod_terminal(
+                owner,
+                expected_runtime_incarnation=runtime_incarnation,
+                timeout=30,
+            ):
+                pod = await self._bounded_kubernetes_call(
+                    self._core_api.read_namespaced_pod,
+                    name=owner.pod_name,
+                    namespace=self._namespace,
+                )
+                finalizers = list(pod.metadata.finalizers or [])
+                if (
+                    STATELESS_WORKSPACE_PROCESS_ZERO_FINALIZER in finalizers
+                    and await self._cancelled_creation_claim_is_current(
+                        owner, reservation, scope="workspace_container"
+                    )
+                ):
+                    slot = "/metadata/finalizers/" + str(
+                        finalizers.index(STATELESS_WORKSPACE_PROCESS_ZERO_FINALIZER)
+                    )
+                    await self._bounded_kubernetes_mutation(
+                        self._core_api.patch_namespaced_pod,
+                        name=owner.pod_name,
+                        namespace=self._namespace,
+                        body=[
+                            {
+                                "op": "test",
+                                "path": "/metadata/uid",
+                                "value": runtime_incarnation,
+                            },
+                            {
+                                "op": "test",
+                                "path": slot,
+                                "value": STATELESS_WORKSPACE_PROCESS_ZERO_FINALIZER,
+                            },
+                            {"op": "remove", "path": slot},
+                        ],
+                    )
+        except Exception as error:
+            if getattr(error, "status", None) != 404:
+                logger.warning(
+                    "Pod %s of a cancelled creation of job %s is not removed yet: %s",
+                    runtime_incarnation,
+                    owner.id,
+                    type(error).__name__,
+                )
+                return False
+        return await self._wait_for_exact_workspace_pod_absent(
+            owner, expected_runtime_incarnation=runtime_incarnation, timeout=30
+        )
 
     async def _cancelled_creation_may_reuse_terminal_intent(
         self,
@@ -11378,6 +11505,15 @@ class ContainerProvisioner:
                     owner.id
                 )
                 == retained
+            )
+        if reservation.get("operation_kind") == "restore":
+            # A wake cut off after its Pod was published: nobody worked in
+            # that Pod, and what the Job saved is in the archive of its sleep.
+            # The clean-up still stops the Pod before it takes the volume.
+            return (
+                reservation.get("cancel_target_disposition") == "deleted"
+                and reservation.get("cancel_resource_policy") == "terminal_reclaim"
+                and (pod is None or self._has_stateless_process_zero_finalizer(pod))
             )
         container_statuses = getattr(
             getattr(pod, "status", None), "container_statuses", None
@@ -11544,7 +11680,8 @@ class ContainerProvisioner:
         owner: WorkspaceOwner,
         reservation: dict[str, Any],
     ) -> bool:
-        """Clean exact partial resources for a generation with no accepted Pod.
+        """Clean exact partial resources for a generation with no accepted Pod,
+        or whose Pod is gone and was never published.
 
         Pod absence is not treated as no-effect.  The deterministic seed,
         PVC, and Service are each inspected and their immutable UID is written
@@ -11563,7 +11700,7 @@ class ContainerProvisioner:
         if (
             reservation.get("runtime_incarnation") is not None
             or reservation.get("pod_uid") is not None
-        ):
+        ) and not await self._cancelled_pod_was_never_published(owner, reservation):
             return False
         if not await self._cancelled_creation_claim_is_current(
             owner, reservation, scope=scope
@@ -12080,7 +12217,12 @@ class ContainerProvisioner:
                         # lost response without clearing successor context or
                         # deleting its deterministic seed ConfigMap.
                         return _STALE_RUNTIME_SETTLED
-                    if replay_authority == "current":
+                    if replay_authority == "current" or (
+                        replay_authority is None
+                        and await self._close_vanished_wake_pod(
+                            owner, str(expected_runtime_incarnation)
+                        )
+                    ):
                         observed_runtime_uid = str(expected_runtime_incarnation)
                     else:
                         return _RUNTIME_DELETION_REFUSED
@@ -12560,6 +12702,35 @@ class ContainerProvisioner:
             )
         await workspace_metering.close_interval(self._db, owner)
         return True
+
+    async def _close_vanished_wake_pod(
+        self, owner: WorkspaceOwner, runtime_incarnation: str
+    ) -> bool:
+        """Record the end of a Job's wake Pod whose object is gone.
+
+        Somebody removed its finalizer, so nothing can show any more that its
+        containers stopped. A wake that did not finish never handed its Pod
+        out: nobody worked in it, and its absence is enough. For every other
+        Pod it is not.
+        """
+
+        never_handed_out = getattr(
+            type(self._db), "job_wake_pod_was_never_handed_out", None
+        )
+        return bool(
+            owner.kind == "job"
+            and callable(never_handed_out)
+            and await never_handed_out(
+                self._db, owner.id, runtime_incarnation=runtime_incarnation
+            )
+            and await self._db.record_managed_repository_workspace_process_zero(
+                owner.id,
+                owner_kind="job",
+                scope="workspace_container",
+                provisioner="k8s",
+                runtime_incarnation=runtime_incarnation,
+            )
+        )
 
     async def _ensure_managed_repository_process_zero_before_delete(
         self,

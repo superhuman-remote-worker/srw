@@ -19567,6 +19567,27 @@ class PostgresDB:
                     is not None
                 )
 
+    async def job_wake_pod_was_never_handed_out(
+        self, job_id: str, *, runtime_incarnation: str
+    ) -> bool:
+        """Whether this Pod was made to wake the Job and that wake never
+        finished: no agent, terminal or IDE was ever let into it."""
+
+        async with self.acquire() as conn:
+            return bool(
+                await conn.fetchval(
+                    "SELECT EXISTS (SELECT 1 FROM "
+                    "managed_repository_workspace_creation_reservations "
+                    "WHERE owner_kind = 'job' AND owner_id = $1 "
+                    "AND scope = 'workspace_container' "
+                    "AND operation_kind = 'restore' "
+                    "AND runtime_incarnation = $2 "
+                    "AND restore_work_result_kind IS DISTINCT FROM 'ready')",
+                    UUID(str(job_id)),
+                    UUID(str(runtime_incarnation)),
+                )
+            )
+
     async def managed_repository_workspace_runtime_is_different_valid(
         self,
         owner_id: str,
@@ -22815,7 +22836,7 @@ class PostgresDB:
         claimant: str,
         claim_token: int,
     ) -> bool:
-        """Settle a cancelled generation that never accepted a Pod UID.
+        """Settle a cancelled generation that has no Pod.
 
         The caller must first remove the exact reservation-owned seed and, for
         an absorbing terminal owner only, the exact recorded PVC/Service.  No
@@ -22824,6 +22845,10 @@ class PostgresDB:
         terminal queue authority when shared resources were reclaimed, then
         publishes the narrow requested no-runtime projection and closes the
         reservation atomically.
+
+        A Job's generation may have bound a Pod its record never named: the
+        caller has removed that Pod and proven it absent. The record still
+        names the Pod before it and says what was requested, so it stays.
         """
 
         if owner_kind not in {"job", "thread"} or scope not in {
@@ -22906,6 +22931,7 @@ class PostgresDB:
                     scope,
                     reservation_generation,
                 )
+                removed_pod = reservation and reservation.get("runtime_incarnation")
                 if (
                     reservation is None
                     or reservation.get("settled_at") is not None
@@ -22919,9 +22945,12 @@ class PostgresDB:
                             reservation["expires_at"],
                         )
                     )
-                    or reservation.get("runtime_incarnation") is not None
-                    or reservation.get("pod_uid") is not None
-                    or str(reservation.get("phase") or "") != "mutating"
+                    or str(reservation.get("phase") or "")
+                    != ("mutating" if removed_pod is None else "runtime_bound")
+                    or (
+                        removed_pod is not None
+                        and (owner_kind, scope) != ("job", "workspace_container")
+                    )
                 ):
                     return False
 
@@ -22962,6 +22991,16 @@ class PostgresDB:
                     except RuntimeError:
                         return False
                     prior_status = str(next_runtime.get("status") or "")
+                    # A Job that ended asleep names the Pod of its sleep as
+                    # `deleted` (0592), and the terminal clean-up admitted for
+                    # that Pod waits for this creation. The clean-up of the
+                    # sleep already proved the Pod gone.
+                    ended_asleep = (
+                        owner_kind == "job"
+                        and scope == "workspace_container"
+                        and policy == "terminal_reclaim"
+                        and prior_status == "deleted"
+                    )
                     if prior_status not in {
                         "deleted",
                         "suspended",
@@ -22969,15 +23008,26 @@ class PostgresDB:
                     } or not bool(
                         await conn.fetchval(
                             "SELECT managed_repository_workspace_cleanup_projection_is_settled("
-                            "$1, $2, $3, $4, $4, $5)",
+                            "$1, $2, $3, $4, $4, $5) OR ($6 AND "
+                            "managed_repository_workspace_has_process_zero_receipt("
+                            "$1, $2, $3, $4) AND "
+                            "managed_repository_workspace_cleanup_projection_is_settled("
+                            "$1, $2, $3, $4, $4, 'suspended'))",
                             owner_kind,
                             owner_uuid,
                             scope,
                             prior_runtime,
                             prior_status,
+                            ended_asleep,
                         )
                     ):
                         return False
+                if removed_pod is not None and (
+                    raw_uid is None
+                    or prior_runtime == str(removed_pod)
+                    or prior_status != target
+                ):
+                    return False
 
                 next_runtime["status"] = target
                 next_runtime["pod_ip"] = None
@@ -23003,15 +23053,17 @@ class PostgresDB:
                     "phase = 'aborted', result_kind = 'aborted' "
                     "WHERE id = $1 AND settled_at IS NULL AND claimed_by = $2 "
                     "AND claim_token = $3 AND expires_at > now() "
-                    "AND runtime_incarnation IS NULL AND pod_uid IS NULL "
-                    "AND phase = 'mutating' AND cancel_requested_at IS NOT NULL",
+                    "AND runtime_incarnation IS NOT DISTINCT FROM $4::uuid "
+                    "AND phase = $5 AND cancel_requested_at IS NOT NULL",
                     reservation["id"],
                     claimant,
                     claim_token,
+                    removed_pod,
+                    reservation["phase"],
                 )
                 if closed != "UPDATE 1":
                     return False
-                if error_only:
+                if error_only or removed_pod is not None:
                     return True
                 updated = await conn.execute(
                     f"UPDATE {table} SET {json_column} = $2::jsonb, "
@@ -23277,7 +23329,8 @@ class PostgresDB:
 
         With ``allow_existing_terminal_intent`` the creation closes onto the
         sole cleanup intent its owner's terminal transition already admitted.
-        For a Job that owner is cancelled or failed; both intents come from
+        For a Job that owner is cancelled or failed, or has ended in any way
+        while a wake was open; the intents come from
         ``terminal_owner_transition``. The caller opts in from exact Pod
         evidence and, for a failed Job, the Job's status
         (``_cancelled_creation_may_reuse_terminal_intent``). That decision
@@ -23511,6 +23564,10 @@ class PostgresDB:
                         )
                     except RuntimeError:
                         return None
+                    waking_job = (
+                        owner_kind == "job"
+                        and reservation.get("operation_kind") == "restore"
+                    )
                     if (
                         not allow_existing_terminal_intent
                         or (
@@ -23521,11 +23578,16 @@ class PostgresDB:
                         or scope != "workspace_container"
                         or owner.get("owner_status")
                         not in (
-                            ("cancelled", "failed")
-                            if owner_kind == "job"
-                            else ("ended",)
+                            ("ended",)
+                            if owner_kind != "job"
+                            else ("cancelled", "failed", "completed")
+                            if waking_job
+                            else ("cancelled", "failed")
                         )
-                        or reservation.get("operation_kind") != "create"
+                        or (
+                            reservation.get("operation_kind") != "create"
+                            and not waking_job
+                        )
                         or current_runtime != runtime
                         or raw_runtime.get("status") != "retiring_process_zero"
                         or raw_runtime.get("provisioner") != "k8s"
