@@ -31,6 +31,7 @@ from pipecat.audio.vad.vad_analyzer import VADAnalyzer  # noqa: E402
 
 from voice_gateway.config import Line  # noqa: E402
 from voice_gateway.engines.cascade import parse_settings  # noqa: E402
+from voice_gateway.engines.cascade.clauses import sentences  # noqa: E402
 from voice_gateway.engines.cascade.engine import CascadeEngine  # noqa: E402
 from voice_gateway.engines.cascade.fileport import FileAudioPort  # noqa: E402
 from pipecat.processors.aggregators import async_tool_messages  # noqa: E402
@@ -48,6 +49,8 @@ from voice_gateway.engines.cascade.services import (  # noqa: E402
     strip_markup,
 )
 from voice_gateway.engines.cascade.settings import (  # noqa: E402
+    FAILED_TALK,
+    FAILED_TURN,
     HOLD_LONGER,
     HOLD_PHRASES,
 )
@@ -60,6 +63,7 @@ INSTRUCTIONS = (
 )
 GREETING = 'Greet the caller now with exactly these words, then listen: "Guten Tag, hier ist das Hotel."'
 FILLER = "Einen Moment, ich schaue nach."
+PREPARED = [*sentences(FAILED_TURN["de"]), *sentences(FAILED_TALK["de"])]
 GREETING_2 = (
     "Greet the caller now with exactly these words, then listen: "
     '"Guten Tag, hier ist das Hotel am 12. März. Ich bin eine KI."'
@@ -104,9 +108,12 @@ class Fakes:
         #: Requests for the hold sentences (prewarmed at the first
         #: delegation), kept out of ``tts_inputs`` too.
         self.hold_requests = 0
+        #: Requests for the sentences prepared for a failure, kept out too.
+        self.prepared_requests = 0
         self.ms_per_char = 40
         #: So many of the next sentences are answered without any audio.
         self.silent = 0
+        self.elevenlabs_requests: list[tuple] = []
 
     async def transcriptions(self, request: web.Request) -> web.Response:
         form = await request.post()
@@ -178,6 +185,8 @@ class Fakes:
             self.filler_requests += 1
         elif body["input"] in (*HOLD_PHRASES["de"], HOLD_LONGER["de"]):
             self.hold_requests += 1
+        elif body["input"] in PREPARED:
+            self.prepared_requests += 1
         else:
             self.tts_inputs.append(body["input"])
             if self.silent:
@@ -190,11 +199,27 @@ class Fakes:
             await response.write(pcm[at : at + 9600])
         return response
 
+    async def elevenlabs(self, request: web.Request) -> web.StreamResponse:
+        self.elevenlabs_requests.append(
+            (
+                request.match_info["voice"],
+                request.headers.get("xi-api-key"),
+                "Authorization" in request.headers,
+                dict(request.query),
+                body := await request.json(),
+            )
+        )
+        response = web.StreamResponse(headers={"Content-Type": "audio/pcm"})
+        await response.prepare(request)
+        await response.write(tone(len(body["text"]) * self.ms_per_char / 1000))
+        return response
+
     async def start(self) -> str:
         app = web.Application()
         app.router.add_post("/v1/audio/transcriptions", self.transcriptions)
         app.router.add_post("/v1/chat/completions", self.completions)
         app.router.add_post("/v1/audio/speech", self.speech)
+        app.router.add_post("/v1/text-to-speech/{voice}/stream", self.elevenlabs)
         self.runner = web.AppRunner(app)
         await self.runner.setup()
         site = web.TCPSite(self.runner, "127.0.0.1", 0)
@@ -393,21 +418,23 @@ async def test_short_sentences_play_back_to_back(call, fakes):
 @pytest.mark.asyncio
 async def test_the_voice_comes_back_after_sentences_without_sound(call, fakes):
     # Pipecat stops asking a TTS for good after three such sentences in a
-    # row; the caller then heard nothing for the rest of the call.
+    # row; the caller then heard nothing for the rest of the call. Words of
+    # which nothing was heard are said again.
     fakes.silent = 3
     say = "Greet the caller now with exactly these words, then listen: "
-    await call.append("instructions", say + '"Guten Tag. Hier ist das Hotel. Hallo."')
-    await call.until(lambda: len(fakes.tts_inputs) == 3)
+    words = ["Guten Tag.", "Hier ist das Hotel.", "Hallo."]
+    await call.append("instructions", say + f'"{" ".join(words)}"')
+    await call.until(lambda: len(call.transcripts("assistant")) == 3)
     await call.quiet()
-    assert call.port.played_ms() == 0
+    assert fakes.tts_inputs == words * 2
+    assert [t.strip() for t in call.transcripts("assistant")] == words
 
     fakes.stt_texts = ["Hallo, ist da jemand?"]
     fakes.llm_replies = ["Ja, ich bin da."]
     call.port.say(tone(1.0))
-    await call.until(lambda: call.transcripts("assistant"))
+    await call.until(lambda: len(call.transcripts("assistant")) == 4)
     await call.quiet()
-    assert fakes.tts_inputs[3:] == ["Ja, ich bin da."]
-    assert call.port.played_ms() > 0
+    assert fakes.tts_inputs[6:] == ["Ja, ich bin da."]
 
 
 @pytest.mark.asyncio
@@ -426,6 +453,48 @@ async def test_a_sentence_without_sound_is_not_in_the_transcript(call, fakes):
         "Der dritte Satz.",
     ]
     assert not call.engine.output.speaking()
+
+
+@pytest.mark.asyncio
+async def test_an_elevenlabs_voice_speaks(fakes, tmp_path):
+    key = tmp_path / "elevenlabs"
+    key.write_text("el-key\n")
+    call = Call(
+        fakes,
+        fakes.base,
+        tts={
+            "api": "elevenlabs",
+            "base_url": fakes.base,
+            "model": "eleven_flash_v2_5",
+            "voice": "voice-id",
+            "api_key_file": str(key),
+            "speed": 0.9,
+            "extra_body": {"voice_settings": {"stability": 0.5}},
+        },
+    )
+    await call.accept()
+    try:
+        await call.append("instructions", GREETING)
+        await call.until(lambda: call.transcripts("assistant"))
+        await call.quiet()
+        text = "Guten Tag, hier ist das Hotel."
+        spoken = [r for r in fakes.elevenlabs_requests if r[4]["text"].strip() == text]
+        assert len(spoken) == 1
+        voice, api_key, bearer, query, body = spoken[0]
+        assert (voice, api_key, bearer) == ("voice-id", "el-key", False)
+        assert query == {"output_format": "pcm_16000"}
+        assert body == {
+            "text": body["text"],
+            "model_id": "eleven_flash_v2_5",
+            "language_code": "de",
+            "voice_settings": {"stability": 0.5, "speed": 0.9},
+        }
+        # The filler is prewarmed the same way, so its first use plays at once.
+        assert FILLER in [r[4]["text"] for r in fakes.elevenlabs_requests]
+        assert call.port.played_ms() >= 0.8 * len(text) * fakes.ms_per_char
+        assert fakes.tts_inputs == []
+    finally:
+        await call.close()
 
 
 @pytest.mark.asyncio

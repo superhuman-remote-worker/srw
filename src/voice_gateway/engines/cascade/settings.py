@@ -1,9 +1,11 @@
 """Settings of a ``cascade`` profile; knowledge-base/knowledge/features/local_voice_gateway.md §4.3.
 
-A profile names three OpenAI-compatible stages (STT, voice LLM, TTS), each a
-``base_url`` and ``model`` with an optional key file, plus turn, barge-in and
-filler settings that default to the note's values. Parsing reads key files
-once, at config load, and never puts a key or a path's content in a message.
+A profile names three stages (STT, voice LLM, TTS), each a ``base_url`` and
+``model`` with an optional key file, plus turn, barge-in and filler settings
+that default to the note's values. A stage's ``api`` is the format it speaks
+(``APIS``, browser_live_talk.md §4.11); without one it is OpenAI's. Parsing
+reads key files once, at config load, and never puts a key or a path's content
+in a message.
 This module imports nothing heavy, so a config check runs without Pipecat.
 """
 
@@ -69,18 +71,46 @@ HOLD_LONGER = {
     "de": "Es dauert leider etwas länger, bitte bleiben Sie dran.",
     "en": "This is taking a little longer, please stay on the line.",
 }
+#: Said when a stage failed: once for a turn that got no reply
+#: (``failed_turn``), once before the talk ends (``failed_talk``).
+FAILED_TURN = {
+    "de": "Das habe ich gerade nicht verstanden, bitte noch einmal.",
+    "en": "Sorry, I didn't catch that, please say it again.",
+}
+FAILED_TALK = {
+    "de": "Entschuldigung, es gibt eine Störung. Bitte versuchen Sie es später noch einmal.",
+    "en": "Sorry, there is a technical problem. Please try again later.",
+}
 #: The phrase cache's limit (``services.PhraseCache``).
 HOLD_MAX_CHARS = 80
+#: How long a stage may be silent (``timeout_secs``): a little more than the
+#: slowest good answer measured (recognition about 1 s on a CPU, a voice once
+#: 7 s on an overloaded one), and still short enough for a talk.
+STAGE_TIMEOUT_SECS = 8.0
+
+
+#: The formats a stage can speak, its default first (``formats``).
+APIS = {
+    "stt": ("openai-transcriptions",),
+    "llm": ("openai-chat",),
+    "tts": ("openai-speech", "elevenlabs"),
+}
+#: ElevenLabs' raw PCM rates (``output_format`` ``pcm_<rate>``).
+ELEVENLABS_RATES = (8_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000)
 
 
 @dataclass(frozen=True)
 class Stage:
-    """One OpenAI-compatible endpoint. ``api_key`` is read from its file."""
+    """One model server. ``api_key`` is read from its file."""
 
     base_url: str
     model: str
     api_key: str | None = field(default=None, repr=False)
     extra_body: dict = field(default_factory=dict)
+    #: The format it speaks, one of ``APIS``.
+    api: str = ""
+    #: The longest it may take to begin its answer, and to go on with it.
+    timeout_secs: float = STAGE_TIMEOUT_SECS
     #: Talks this server takes at once, over all profiles that name it
     #: (places.py); None: no limit.
     max_talks: int | None = None
@@ -88,12 +118,14 @@ class Stage:
 
 @dataclass(frozen=True)
 class SttSettings(Stage):
+    api: str = APIS["stt"][0]
     #: Whisper's initial prompt: vocabulary the transcription should prefer.
     prompt: str | None = None
 
 
 @dataclass(frozen=True)
 class LlmSettings(Stage):
+    api: str = APIS["llm"][0]
     temperature: float = 0.3
     max_tokens: int = 300
     #: Role for the gateway's own notes (back-office commentary, thinking,
@@ -107,12 +139,14 @@ class LlmSettings(Stage):
 
 @dataclass(frozen=True)
 class TtsSettings(Stage):
+    api: str = APIS["tts"][0]
     voice: str = ""
     #: GPT-Live voice names (the expert's ``live.voice``) mapped to this
     #: server's voices; an unmapped name gets ``voice``.
     voices: dict = field(default_factory=dict)
     #: "pcm" (raw 16-bit mono at ``sample_rate``) or "wav" (rate in header).
     response_format: str = "pcm"
+    #: Default 24 kHz; for ElevenLabs the gateway's own 16 kHz.
     sample_rate: int = 24_000
     speed: float | None = None
     #: A reply's first sentence may start at a clause (comma, "und", …) once
@@ -178,6 +212,10 @@ class CascadeSettings:
     hold_phrases: tuple[str, ...] = HOLD_PHRASES["de"]
     #: Empty: none.
     hold_longer: str = HOLD_LONGER["de"]
+    #: Said when a stage failed and the turn got no reply. Empty: nothing.
+    failed_turn: str = FAILED_TURN["de"]
+    #: Said before the talk ends because its voice cannot go on.
+    failed_talk: str = FAILED_TALK["de"]
 
 
 def _mapping(raw, label: str, allowed: set[str]) -> dict:
@@ -290,16 +328,32 @@ def _extra_body(raw: dict, label: str) -> dict:
     return dict(value)
 
 
-_STAGE_KEYS = {"base_url", "model", "api_key_file", "extra_body", "max_talks"}
+_STAGE_KEYS = {
+    "api",
+    "base_url",
+    "model",
+    "api_key_file",
+    "extra_body",
+    "timeout_secs",
+    "max_talks",
+}
 
 
 def _stage(raw, label: str, extra: set[str], base: Path | None) -> dict:
     raw = _mapping(raw, label, _STAGE_KEYS | extra)
+    choices = APIS[label.rpartition(".")[2]]
+    api = raw.get("api", choices[0])
+    if api not in choices:
+        raise ConfigError(f"{label}.api must be {' or '.join(choices)}")
     return {
+        "api": api,
         "base_url": _base_url(raw, label),
         "model": _text(raw, "model", label),
         "api_key": _key(raw, label, base),
         "extra_body": _extra_body(raw, label),
+        "timeout_secs": _number(
+            raw, "timeout_secs", label, STAGE_TIMEOUT_SECS, 0.5, 60.0
+        ),
         "max_talks": None
         if raw.get("max_talks") is None
         else _integer(raw, "max_talks", label, 1, 1, 10_000),
@@ -355,13 +409,33 @@ def _tts(raw, label: str, base: Path | None) -> TtsSettings:
     if response_format not in {"pcm", "wav"}:
         raise ConfigError(f"{label}.response_format must be pcm or wav")
     speed = raw.get("speed")
+    elevenlabs = stage["api"] == "elevenlabs"
+    sample_rate = _integer(
+        raw, "sample_rate", label, 16_000 if elevenlabs else 24_000, 8_000, 48_000
+    )
+    if elevenlabs:
+        if not voice.strip():
+            raise ConfigError(f"{label}.voice must be an ElevenLabs voice id")
+        if response_format != "pcm":
+            raise ConfigError(f"{label}.response_format must be pcm for elevenlabs")
+        if sample_rate not in ELEVENLABS_RATES:
+            raise ConfigError(
+                f"{label}.sample_rate must be one of "
+                f"{', '.join(map(str, ELEVENLABS_RATES))} for elevenlabs"
+            )
+        if not isinstance(stage["extra_body"].get("voice_settings", {}), dict):
+            raise ConfigError(f"{label}.extra_body.voice_settings must be a mapping")
     return TtsSettings(
         **stage,
         voice=voice.strip(),
         voices={k: v.strip() for k, v in voices.items()},
         response_format=response_format,
-        sample_rate=_integer(raw, "sample_rate", label, 24_000, 8_000, 48_000),
-        speed=None if speed is None else _number(raw, "speed", label, 1.0, 0.5, 2.0),
+        sample_rate=sample_rate,
+        speed=None
+        if speed is None
+        else _number(
+            raw, "speed", label, 1.0, *((0.7, 1.2) if elevenlabs else (0.5, 2.0))
+        ),
         clause_chars=_integer(raw, "clause_chars", label, 30, 0, 500),
         cache_phrases=_boolean(raw, "cache_phrases", label, True),
     )
@@ -413,6 +487,14 @@ def _phrase(value, label: str) -> str:
     return value.strip()
 
 
+def _sentences(raw: dict, key: str, label: str, default: str) -> str:
+    """Text the voice prepares; empty for none."""
+    value = raw.get(key, default)
+    if not isinstance(value, str):
+        raise ConfigError(f"{label}.{key} must be a string")
+    return value.strip()
+
+
 def _hold_phrases(raw: dict, label: str, language: str) -> tuple[str, ...]:
     value = raw.get("hold_phrases")
     if value is None:
@@ -440,6 +522,8 @@ _PROFILE_KEYS = {
     "hold_later_secs",
     "hold_phrases",
     "hold_longer",
+    "failed_turn",
+    "failed_talk",
 }
 
 
@@ -481,4 +565,6 @@ def parse_settings(name: str, raw: dict, base: Path | None = None) -> CascadeSet
         hold_longer=_phrase(
             raw.get("hold_longer", HOLD_LONGER[language]), f"{label}.hold_longer"
         ),
+        failed_turn=_sentences(raw, "failed_turn", label, FAILED_TURN[language]),
+        failed_talk=_sentences(raw, "failed_talk", label, FAILED_TALK[language]),
     )
