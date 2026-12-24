@@ -1550,3 +1550,15 @@ async def test_a_holding_sentence_in_place_of_an_answer_is_not_the_answer(call, 
     assert len(fakes.llm_requests) == 3 and len(delegation_ids(call)) == 1
     again = fakes.llm_requests[2]["messages"][-1]["content"]
     assert "Zimmerreinigung täglich." in again and "tell the caller this now" in again
+
+
+@pytest.mark.asyncio
+async def test_an_answer_is_not_lost_to_words_that_got_no_reply(call, fakes):
+    # Handing those words on would drop the answer that is due.
+    delegation = await _delegated(call, fakes, "Ist Zimmer 47 frei?")
+    await _asked(call, fakes, "Sind Sie noch da?", THOUGHT)
+    fakes.llm_replies = [FILLER, "Ja, Zimmer 47 ist frei."]
+    await call.append("commentary", "Zimmer 47 ist frei.", delegation)
+    await call.until(lambda: "ist frei" in "".join(call.transcripts("assistant")))
+    await call.quiet()
+    assert delegation_ids(call) == [delegation] and len(fakes.llm_requests) == 4
