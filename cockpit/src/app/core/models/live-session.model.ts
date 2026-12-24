@@ -23,6 +23,8 @@ export interface LiveSession {
   to_number: string | null;
   /** Where a talk from a page is held; such a talk has no numbers. */
   place?: string | null;
+  /** The stored voice that speaks; absent when nobody chose one. */
+  voice?: {name: string} | null;
 }
 
 export type LiveSessionEventKind =

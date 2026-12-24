@@ -931,9 +931,11 @@
       "backoffice": "Rückfrage an das Backoffice",
       "steering": "Steuerung:",
       "followUps": "Follow-ups nach der Session",
+      "voice": "Stimme: {{name}}",
       "direction": {
         "inbound": "Eingehend",
-        "outbound": "Ausgehend"
+        "outbound": "Ausgehend",
+        "page": "Von einer Seite gestartet"
       },
       "status": {
         "ringing": "Klingelt",
@@ -957,9 +959,9 @@
       },
       "reason": {
         "remote_hangup": "Anrufer hat aufgelegt",
-        "close_requested": "Telefonat auf Wunsch beendet",
-        "expired": "Zeitlimit des Telefonats erreicht",
-        "content": "Telefonat nach dem Gespräch beendet",
+        "close_requested": "Gespräch auf Wunsch beendet",
+        "expired": "Zeitlimit des Gesprächs erreicht",
+        "content": "Nach dem Gespräch beendet",
         "connection_lost": "Verbindung verloren",
         "recorder_lost": "Gesprächsaufzeichnung getrennt",
         "idle": "Beendet, weil niemand mehr sprach",

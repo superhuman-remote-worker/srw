@@ -931,9 +931,11 @@
       "backoffice": "Question for the back office",
       "steering": "Steering:",
       "followUps": "Follow-ups after the session",
+      "voice": "Voice: {{name}}",
       "direction": {
         "inbound": "Incoming",
-        "outbound": "Outgoing"
+        "outbound": "Outgoing",
+        "page": "Started from a page"
       },
       "status": {
         "ringing": "Ringing",
