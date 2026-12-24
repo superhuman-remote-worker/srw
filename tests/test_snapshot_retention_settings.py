@@ -54,9 +54,14 @@ def _client(stored: Any = NO_ROW, *, gate=None, error=None):
             raise error
         return rows.get(key)
 
-    async def upsert(key, value, *, updated_by):
+    async def merge(key, updates, *, damaged_value, updated_by):
+        if error is not None:
+            raise error
+        current = rows[key]["value"] if key in rows else {}
+        if not isinstance(current, dict):
+            current = damaged_value
         rows[key] = {
-            "value": value,
+            "value": {**current, **updates},
             "updated_at": UPDATED_AT,
             "updated_by": updated_by,
         }
@@ -64,7 +69,7 @@ def _client(stored: Any = NO_ROW, *, gate=None, error=None):
 
     store = SimpleNamespace(
         get_system_setting=AsyncMock(side_effect=get),
-        upsert_system_setting=AsyncMock(side_effect=upsert),
+        merge_system_setting=AsyncMock(side_effect=merge),
     )
 
     async def require_admin(request):
@@ -137,18 +142,18 @@ def test_a_save_stores_only_what_the_admin_sent(monkeypatch):
         "updated_at": UPDATED_AT.isoformat(),
         "updated_by": "admin@test",
     }
-    store.upsert_system_setting.assert_awaited_once_with(
-        "snapshot_retention", {"ended_session_days": 365}, updated_by="admin@test"
+    store.merge_system_setting.assert_awaited_once_with(
+        "snapshot_retention",
+        {"ended_session_days": 365},
+        damaged_value={"ended_job_days": 0, "ended_session_days": 0},
+        updated_by="admin@test",
     )
 
     monkeypatch.setenv(ENV, "30")
     assert _days(client) == (30, 365)
 
     client.put(PATH, json={"ended_job_days": 0})
-    assert store.upsert_system_setting.await_args.args[1] == {
-        "ended_job_days": 0,
-        "ended_session_days": 365,
-    }
+    assert store.merge_system_setting.await_args.args[1] == {"ended_job_days": 0}
     assert _days(client) == (0, 365)
 
 
@@ -158,12 +163,8 @@ def test_a_save_does_not_turn_a_damaged_number_into_a_period():
     client.put(PATH, json={"ended_session_days": 365})
     assert _days(client) == (0, 365)
 
-    client, store = _client("nonsense")
+    client, _ = _client("nonsense")
     client.put(PATH, json={"ended_session_days": 365})
-    assert store.upsert_system_setting.await_args.args[1] == {
-        "ended_job_days": 0,
-        "ended_session_days": 365,
-    }
     assert _days(client) == (0, 365)
 
 
@@ -185,14 +186,13 @@ def test_a_bad_save_is_refused(body):
     answer = client.put(PATH, json=body)
     assert answer.status_code == 400
     assert answer.json()["detail"]
-    store.upsert_system_setting.assert_not_awaited()
+    store.merge_system_setting.assert_not_awaited()
 
 
 def test_an_unreadable_setting_is_an_error_and_not_a_number():
-    client, store = _client(error=RuntimeError("db down"))
+    client, _ = _client(error=RuntimeError("db down"))
     assert client.get(PATH).status_code == 500
     assert client.put(PATH, json={"ended_job_days": 30}).status_code == 500
-    store.upsert_system_setting.assert_not_awaited()
 
 
 def test_only_an_admin_reads_and_changes_it():
@@ -203,4 +203,4 @@ def test_only_an_admin_reads_and_changes_it():
     assert client.get(PATH).status_code == 403
     assert client.put(PATH, json={"ended_job_days": 30}).status_code == 403
     store.get_system_setting.assert_not_awaited()
-    store.upsert_system_setting.assert_not_awaited()
+    store.merge_system_setting.assert_not_awaited()

@@ -36,6 +36,15 @@ class SystemSettingsStore(Protocol):
         self, key: str, value: Mapping[str, Any], *, updated_by: str
     ) -> Awaitable[Mapping[str, Any] | None]: ...
 
+    def merge_system_setting(
+        self,
+        key: str,
+        updates: Mapping[str, Any],
+        *,
+        damaged_value: Mapping[str, Any],
+        updated_by: str,
+    ) -> Awaitable[Mapping[str, Any]]: ...
+
 
 @dataclass(frozen=True)
 class SystemSettingsDependencies:
@@ -303,22 +312,18 @@ async def put_snapshot_retention_settings(
 ) -> dict[str, Any]:
     """Change how long saved workspaces are kept. Only the numbers an admin
     sent are stored, not the effective ones: a number nobody has set keeps
-    following its default, which for Jobs is the chart value."""
+    following its default, which for Jobs is the chart value. The store merges
+    them itself: a number saved at the same moment must not fall back to it."""
     problem = snapshot_retention.settings_problem(body)
     if problem:
         raise HTTPException(status_code=400, detail=problem)
     try:
-        current = await dependencies.store.get_system_setting(
-            snapshot_retention.SYSTEM_SETTING_KEY
-        )
-        stored = {} if current is None else current.get("value")
-        if not isinstance(stored, Mapping):
+        row = await dependencies.store.merge_system_setting(
+            snapshot_retention.SYSTEM_SETTING_KEY,
+            dict(body),
             # A damaged row reads "keep" for both. Store that, or the number
             # that was not sent would turn into its default.
-            stored = snapshot_retention.normalize_settings(stored)
-        row = await dependencies.store.upsert_system_setting(
-            snapshot_retention.SYSTEM_SETTING_KEY,
-            {**stored, **body},
+            damaged_value=snapshot_retention.normalize_settings(None),
             updated_by=_actor(admin),
         )
     except Exception as e:

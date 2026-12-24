@@ -71668,6 +71668,18 @@ class PostgresDB:
     # column carries a pointer (e.g. "env:OPENCLOUD_KEYCLOAK_CLIENT_SECRET")
     # that the reader resolves against its own secret store.
 
+    def _system_setting(self, row: Optional[asyncpg.Record]) -> Dict[str, Any]:
+        """A ``system_settings`` row with its value parsed. A value Python cannot
+        read is ``None``, never ``{}``: that would say "nobody set anything"."""
+        d = self._row_to_dict(row) or {}
+        raw_value = d.get("value")
+        if isinstance(raw_value, str):
+            try:
+                d["value"] = json.loads(raw_value)
+            except (ValueError, TypeError):
+                d["value"] = None
+        return d
+
     async def get_system_setting(self, key: str) -> Dict[str, Any] | None:
         """Return the full system_settings row for ``key`` or None."""
         async with self.acquire() as conn:
@@ -71679,16 +71691,7 @@ class PostgresDB:
                 """,
                 key,
             )
-        if row is None:
-            return None
-        d = self._row_to_dict(row) or {}
-        raw_value = d.get("value")
-        if isinstance(raw_value, str):
-            try:
-                d["value"] = json.loads(raw_value)
-            except (ValueError, TypeError):
-                d["value"] = {}
-        return d
+        return None if row is None else self._system_setting(row)
 
     async def upsert_system_setting(
         self,
@@ -71743,14 +71746,47 @@ class PostgresDB:
                 source,
                 helm_value_hash,
             )
-        d = self._row_to_dict(row) or {}
-        raw_value = d.get("value")
-        if isinstance(raw_value, str):
-            try:
-                d["value"] = json.loads(raw_value)
-            except (ValueError, TypeError):
-                d["value"] = {}
-        return d
+        return self._system_setting(row)
+
+    async def merge_system_setting(
+        self,
+        key: str,
+        updates: Dict[str, Any],
+        *,
+        damaged_value: Dict[str, Any],
+        updated_by: str,
+    ) -> Dict[str, Any]:
+        """Merge ``updates`` into the stored object, in one statement.
+
+        Two saves at once, each with its own key, therefore both survive; an
+        :meth:`upsert_system_setting` of what the caller read before would drop
+        one of them. A stored value that is no JSON object is replaced by
+        ``damaged_value`` first. Returns the post-write row.
+        """
+        async with self.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                INSERT INTO system_settings
+                    (key, value, updated_at, updated_by, source, source_updated_at)
+                VALUES ($1, $2::jsonb, CURRENT_TIMESTAMP, $4, 'ui',
+                        CURRENT_TIMESTAMP)
+                ON CONFLICT (key) DO UPDATE SET
+                    value = CASE WHEN jsonb_typeof(system_settings.value) = 'object'
+                                 THEN system_settings.value
+                                 ELSE $3::jsonb END || EXCLUDED.value,
+                    updated_at = CURRENT_TIMESTAMP,
+                    updated_by = EXCLUDED.updated_by,
+                    source = EXCLUDED.source,
+                    source_updated_at = CURRENT_TIMESTAMP
+                RETURNING key, value, credentials_ref, updated_at, updated_by,
+                          source, helm_value_hash, source_updated_at
+                """,
+                key,
+                json.dumps(updates),
+                json.dumps(damaged_value),
+                updated_by,
+            )
+        return self._system_setting(row)
 
     async def delete_system_setting(self, key: str) -> bool:
         """Remove a system_settings row. Returns True if a row was deleted."""
