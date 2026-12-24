@@ -945,6 +945,10 @@
       "steering": "Steering:",
       "followUps": "Follow-ups after the session",
       "voice": "Voice: {{name}}",
+      "backup": {
+        "start": "The backup voice {{name}} spoke from the start, because the first one failed: {{reason}}",
+        "since": "The backup voice {{name}} spoke from {{time}}, because the first one failed: {{reason}}"
+      },
       "direction": {
         "inbound": "Incoming",
         "outbound": "Outgoing",
@@ -4008,7 +4012,8 @@
       "none": "Nothing uses this voice yet.",
       "type": {
         "automation": "Automation",
-        "expert": "Expert"
+        "expert": "Expert",
+        "default": "System default"
       }
     },
     "editor": {

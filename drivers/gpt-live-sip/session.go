@@ -11,6 +11,50 @@ import (
 	"time"
 )
 
+// acceptance is what the engine accepts a call with, beside the model.
+type acceptance struct {
+	Instructions string `json:"instructions"`
+	// A name, or {"id": …} for a voice of one's own.
+	Voice any `json:"voice"`
+	// How soon GPT-Live answers in a pause (empty: the engine's default).
+	SpeechEagerness string `json:"speech_eagerness"`
+}
+
+// normalize gives an empty voice its default and drops what a voice of one's
+// own does not need; false when the voice names nothing.
+func (a *acceptance) normalize() bool {
+	switch v := a.Voice.(type) {
+	case nil:
+		a.Voice = "marin"
+	case string:
+		if v == "" {
+			a.Voice = "marin"
+		}
+	default:
+		id := str(object(v)["id"])
+		if strings.TrimSpace(id) == "" {
+			return false
+		}
+		a.Voice = map[string]any{"id": id}
+	}
+	return true
+}
+
+// session is the accept's body.
+func (a *acceptance) session(model string) map[string]any {
+	body := map[string]any{"type": "live", "model": model, "instructions": a.Instructions, "audio": map[string]any{"output": map[string]any{"voice": a.Voice}}, "delegation": map[string]any{"type": "client"}}
+	if a.SpeechEagerness != "" {
+		body["speech_eagerness"] = a.SpeechEagerness
+	}
+	return map[string]any{"session": body}
+}
+
+// backupVoice is another voice for the same call.
+type backupVoice struct {
+	Model  string     `json:"model"`
+	Accept acceptance `json:"accept"`
+}
+
 type handoff struct {
 	SessionID  string `json:"session_id"`
 	ProviderID string `json:"provider_session_id"`
@@ -22,14 +66,10 @@ type handoff struct {
 	// instructions and greeting went to the engine with its create.
 	Transport  string     `json:"transport,omitempty"`
 	AcceptedAt *time.Time `json:"accepted_at,omitempty"`
-	Accept     struct {
-		Instructions string `json:"instructions"`
-		// A name, or {"id": …} for a voice of one's own.
-		Voice any `json:"voice"`
-		// How soon GPT-Live answers in a pause (empty: the engine's default).
-		SpeechEagerness string `json:"speech_eagerness"`
-	} `json:"accept"`
-	Greeting string `json:"greeting_instruction"`
+	Accept     acceptance `json:"accept"`
+	// What the call is accepted with when the engine refuses Accept.
+	Backup   *backupVoice `json:"backup,omitempty"`
+	Greeting string       `json:"greeting_instruction"`
 	// What the quiet-line watch sends (empty: no nudge).
 	Idle  string `json:"idle_instruction"`
 	Texts struct {
@@ -76,27 +116,17 @@ func (h *handoff) normalize(cfg *config) bool {
 		return false
 	}
 	if h.page() {
-		h.TransferTarget, h.Greeting = "", ""
+		h.TransferTarget, h.Greeting, h.Backup = "", "", nil
 		return true
 	}
 	if h.TransferTarget == "" {
 		h.TransferTarget = cfg.transferTarget
 	}
-	switch v := h.Accept.Voice.(type) {
-	case nil:
-		h.Accept.Voice = "marin"
-	case string:
-		if v == "" {
-			h.Accept.Voice = "marin"
-		}
-	default:
-		id := str(object(v)["id"])
-		if strings.TrimSpace(id) == "" {
-			return false
-		}
-		h.Accept.Voice = map[string]any{"id": id}
+	// A call without a backup is better than none.
+	if b := h.Backup; b != nil && (strings.TrimSpace(b.Model) == "" || strings.TrimSpace(b.Accept.Instructions) == "" || !b.Accept.normalize()) {
+		h.Backup = nil
 	}
-	return true
+	return h.Accept.normalize()
 }
 
 type statusView struct {
@@ -119,12 +149,14 @@ type pendingAppend struct {
 	ws     *websocket
 }
 type session struct {
-	d               *driver
-	h               handoff
-	mu              sync.Mutex
-	actionMu        sync.Mutex
-	view            statusView
-	failure         *engineError
+	d        *driver
+	h        handoff
+	mu       sync.Mutex
+	actionMu sync.Mutex
+	view     statusView
+	failure  *engineError
+	// The refusal of the call's own voice, when the backup was accepted.
+	switched        *engineError
 	initHTTP        int
 	initCode        string
 	initialized     chan struct{}

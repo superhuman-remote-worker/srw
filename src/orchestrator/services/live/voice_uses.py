@@ -1,7 +1,7 @@
 """What uses a voice, or a model of one, before it is deleted or switched off.
 
-A voice is named by a live automation (``job_shape.voice``, by its id) and by
-the roster of an expert (``$ref``). A model is named by the ``engine`` of a
+A voice is named by a live automation (``job_shape.voice``, by its id), by
+the roster of an expert (``$ref``) and by the installation's two default voices. A model is named by the ``engine`` of a
 voice, of an expert's live entry, or of a voice written out in an automation.
 The answers have the shape of ``PostgresDB.expert_delete_blockers``.
 
@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 from typing import Any, Mapping
 
+from orchestrator.services.live.line_voices import BACKUP, PRIMARY, default_setting
 from orchestrator.services.live.voices import is_voice_expert, voice_blocks
 from orchestrator.services.manifest_experts import project_expert_resource
 from orchestrator.services.manifest_store import decoded
@@ -58,8 +59,8 @@ def _use(kind: str, row: Mapping[str, Any], label: str) -> dict[str, str]:
 
 
 async def uses_of_voice(db: Any, expert_id: str) -> list[dict[str, str]]:
-    """The live automations that name this voice and the experts whose roster
-    refers to it. Empty for an expert that is no voice."""
+    """The live automations that name this voice, the experts whose roster
+    refers to it, and the system defaults it is. Empty for an expert that is no voice."""
     if not is_voice_expert(await db.get_expert_by_id(str(expert_id))):
         return []
     wanted = str(expert_id)
@@ -68,11 +69,17 @@ async def uses_of_voice(db: Any, expert_id: str) -> list[dict[str, str]]:
         for row in await db.fetch(_AUTOMATIONS_WITH, wanted)
         if _object(row["voice"]) == wanted
     ]
-    return automations + [
+    experts = [
         _use("expert", row, row["display_name"])
         for row in await _experts_with(db, wanted)
         if wanted in _refs(row)
     ]
+    defaults = [
+        {"type": "default", "id": kind, "label": label}
+        for kind, label in ((PRIMARY, "Live voice"), (BACKUP, "Backup voice"))
+        if (await default_setting(db, kind)).get("expert") == wanted
+    ]
+    return automations + experts + defaults
 
 
 async def uses_of_voice_model(db: Any, model_id: str) -> list[dict[str, str]]:

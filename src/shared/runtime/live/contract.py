@@ -246,16 +246,18 @@ def refused_as_busy(error: Optional[str]) -> bool:
     return bool(_BUSY.search(error or ""))
 
 
-_REFUSAL = re.compile(r",? HTTP \d{3} ([a-z_]+)$")
+_REFUSAL = re.compile(r",? HTTP \d{3} ([a-z_]+)(?=\. |$)")
 
 
 def split_refusal(error: Optional[str]) -> tuple[str, Optional[str]]:
-    """A failed session's ``error`` as ``(what happened, the engine's code)``."""
+    """A failed session's ``error`` as ``(what happened, the engine's code)``; of
+    two failures the first one's code. What is said after it stays."""
 
-    found = _REFUSAL.search(error or "")
+    error = error or ""
+    found = _REFUSAL.search(error)
     if found is None:
-        return error or "", None
-    return (error or "")[: found.start()], found.group(1)
+        return error, None
+    return error[: found.start()] + error[found.end() :], found.group(1)
 
 
 def _int(value: Any) -> Optional[int]:

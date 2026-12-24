@@ -434,7 +434,7 @@ async def prepare_srw_snapshot(
     ``voice`` (``services.live.voices.NamedVoice``, already found and checked
     for the job's user) and ``voice_prompt`` are a live job's own fields; the
     resolver puts them into the live entry of the Expert's roster. A stored
-    voice is recorded among the dependencies, as a roster reference is.
+    voice that speaks is recorded among the dependencies, as a roster reference is.
     """
     from orchestrator.services import session_config_resolution as session_config
     from orchestrator.services.config_resolver import resolve_config
@@ -722,7 +722,7 @@ async def prepare_srw_snapshot(
             if dependency not in dependencies:
                 dependencies.append(dependency)
     if voice is not None and voice.dependency is not None:
-        if voice.dependency not in dependencies:
+        if voice.dependency not in dependencies and voice.speaks_in(blob["agent"]):
             dependencies.append(deepcopy(voice.dependency))
     prepared = rendered_srw_snapshot(
         blob,

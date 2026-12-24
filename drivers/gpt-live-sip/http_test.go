@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -379,5 +380,69 @@ func TestInvalidBodiesAndNoTransferTarget(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != 400 {
 		t.Fatal(resp.StatusCode)
+	}
+}
+
+// The engine refuses the call's own voice: the backup of the handoff is
+// accepted once, and the answer says why the first does not speak.
+func TestAcceptWithBackup(t *testing.T) {
+	refused := func(status int, code string) engineError { return engineError{Status: status, Code: code} }
+	for _, c := range []struct {
+		name     string
+		refusals map[string]engineError
+		bad      bool // a backup that names nothing
+		models   []string
+		status   int
+		answer   string
+	}{
+		{"the first speaks", nil, false, []string{"gpt-live-1"}, 200, `{"status":"active"}`},
+		{"the backup speaks", map[string]engineError{"gpt-live-1": refused(401, "invalid_api_key")}, false, []string{"gpt-live-1", "night-desk"}, 200,
+			`{"backup":{"code":"invalid_api_key","message":"engine request refused","status":401},"status":"active"}`},
+		{"a voice that is not there", map[string]engineError{"gpt-live-1": refused(404, "model_not_found")}, false, []string{"gpt-live-1", "night-desk"}, 200,
+			`{"backup":{"code":"model_not_found","message":"engine request refused","status":404},"status":"active"}`},
+		{"both refused", map[string]engineError{"gpt-live-1": refused(409, "busy"), "night-desk": refused(429, "rate_limit")}, false, []string{"gpt-live-1", "night-desk"}, 502,
+			`{"error":{"backup":{"code":"rate_limit","message":"engine request refused","status":429},"code":"busy","message":"engine request refused","status":409}}`},
+		{"the caller is gone", map[string]engineError{"gpt-live-1": refused(404, "call_not_found")}, false, []string{"gpt-live-1"}, 502,
+			`{"error":{"code":"call_not_found","message":"engine request refused","status":404}}`},
+		{"decided already", map[string]engineError{"gpt-live-1": refused(409, "decision_already_made")}, false, []string{"gpt-live-1"}, 502,
+			`{"error":{"code":"decision_already_made","message":"engine request refused","status":409}}`},
+		{"no usable backup", map[string]engineError{"gpt-live-1": refused(401, "invalid_api_key")}, true, []string{"gpt-live-1"}, 502,
+			`{"error":{"code":"invalid_api_key","message":"engine request refused","status":401}}`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.refusals = c.refusals
+			raw, _ := json.Marshal(testHandoff("s"))
+			h := map[string]any{}
+			if err := json.Unmarshal(raw, &h); err != nil {
+				t.Fatal(err)
+			}
+			backup := map[string]any{"model": "night-desk", "accept": map[string]any{"instructions": "Speak slowly.", "voice": "cedar"}}
+			if c.bad {
+				backup["accept"] = map[string]any{"voice": "cedar"}
+			}
+			h["backup"] = backup
+			for range 2 { // a repeated handoff accepts nothing again
+				status, answer := f.request("POST", "/v1/sessions", f.d.cfg.controlToken, h)
+				if got, _ := json.Marshal(answer); status != c.status || string(got) != c.answer {
+					t.Fatalf("%d %s", status, got)
+				}
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			var models []string
+			for _, r := range f.records {
+				if strings.HasSuffix(r.path, "/accept") {
+					session := object(r.body["session"])
+					models = append(models, str(session["model"]))
+					if len(models) == 2 && (session["instructions"] != "Speak slowly." || object(object(session["audio"])["output"])["voice"] != "cedar") {
+						t.Fatal(session)
+					}
+				}
+			}
+			if !slices.Equal(models, c.models) {
+				t.Fatal(models)
+			}
+		})
 	}
 }

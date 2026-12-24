@@ -66,8 +66,8 @@ EXCLUSIVE_CATALOG_CAPABILITIES = ("live_voice", "image_generation")
 #: Capabilities whose default never falls back to the first enabled row: the
 #: slot stays empty until an admin (or the user) pins a model, because an
 #: enabled row of this kind spends money per call (image_generation decision
-#: D1, 2026-11-17).
-PIN_ONLY_CAPABILITIES = ("image_generation",)
+#: D1, 2026-11-17), or would speak though nobody chose it (live_voice).
+PIN_ONLY_CAPABILITIES = ("live_voice", "image_generation")
 
 
 VALID_CATALOG_PROVIDER_KINDS = ("system", "endpoint")

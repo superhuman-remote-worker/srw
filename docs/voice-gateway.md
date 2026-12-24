@@ -726,8 +726,9 @@ in the gateway's configuration: `turn.vad_model_file` and `playout_lead_ms`.
 ### A backup voice
 
 A second voice that goes on when the first one fails, before the greeting or in
-the middle of the talk. It stands in the same message as `backup` (`pipeline` 2
-or more), and the accept stays as it is:
+the middle of the talk. SRW sends the one an admin sets for the installation
+([When a voice fails](api.md#when-a-voice-fails)). It stands in the same message as
+`backup` (`pipeline` 2 or more), and the accept stays as it is:
 
 ```json
 {

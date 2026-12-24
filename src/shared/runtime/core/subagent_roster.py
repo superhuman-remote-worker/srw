@@ -653,7 +653,8 @@ def _apply_voice(
 ) -> None:
     """Put the job's voice into the resolved roster (browser_live_talk.md
     §4.11 "Where it happens"): over the live entry the expert has, or into one
-    that is added. With a chosen voice exactly one live entry is left.
+    that is added. With a chosen voice exactly one live entry is left; the
+    installation's primary voice only fills an entry that has none.
 
     It works on the resolved entries and not on the authored ones: an entry
     may be live only through its ``$ref``, and a voice replaces ``engine``
@@ -661,8 +662,9 @@ def _apply_voice(
     """
     roster = subagents["roster"]
     found = find_live_entry({"subagents": subagents})
+    chosen = voice is not None and not voice.primary
     if found is None:
-        if voice is None:
+        if not chosen:
             return
         if any(
             str(raw_name) not in roster
@@ -681,7 +683,7 @@ def _apply_voice(
         roster[name] = _resolve_entry(ctx, name, copy.deepcopy(_ADDED_VOICE))
         found = name, roster[name]
     name, entry = found
-    if voice is not None:
+    if chosen:
         for other in [n for n, e in roster.items() if n != name and is_live(e)]:
             del roster[other]
     counts = voice_that_counts(voice, entry)
@@ -713,7 +715,8 @@ def resolve_subagent_roster(
             (never fail the caller; drop + log + ``_roster_warnings``).
             A :class:`LiveEntryError` raises under both.
         voice: The voice a live job names, checked by the caller; it takes the
-            place of the live entry's own (:func:`_apply_voice`).
+            place of the live entry's own, or the installation's primary voice,
+            for an entry without one (:func:`_apply_voice`).
         voice_prompt: What the job adds to what the voice should know.
 
     A missing ``subagents`` key is left missing (the dataclass default
@@ -724,7 +727,7 @@ def resolve_subagent_roster(
         raise ValueError(f"on_missing must be one of {_ON_MISSING}, got {on_missing!r}")
     block = data.get("subagents")
     if block is None:
-        if voice is None:
+        if voice is None or voice.primary:
             return data
         block = {}
 

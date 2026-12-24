@@ -119,6 +119,14 @@ class ProviderCatalogStore(Protocol):
     async def set_default_llm_model(
         self, kind: str, model: str | None, *, updated_by: str | None = None
     ) -> None: ...
+    async def set_default_voice(
+        self,
+        kind: str,
+        expert_id: str,
+        *,
+        updated_by: str | None = None,
+        source: str | None = None,
+    ) -> None: ...
     async def list_models(
         self,
         *,
@@ -987,7 +995,8 @@ class ProviderCatalogService:
         A model is refused (400, naming it) when it is not in the catalog, is
         disabled, lacks the kind's capability, or is restricted: a restricted
         model can never be a system default (restricted_models.md decision 6).
-        Clearing is always allowed.
+        Clearing is always allowed. The two live voices may name a stored voice
+        (``expert``) instead, under the same rules; ``model`` is null then.
         """
         if kind not in VALID_DEFAULT_MODEL_KINDS:
             raise HTTPException(
@@ -996,12 +1005,42 @@ class ProviderCatalogService:
                     f"Invalid kind '{kind}'. Valid: {sorted(VALID_DEFAULT_MODEL_KINDS)}"
                 ),
             )
+        if body.expert is not None:
+            await self._refuse_an_unusable_voice(kind, body.expert)
+            await self.store.set_default_voice(
+                kind, body.expert, updated_by=str(admin.get("id")), source=SOURCE_UI
+            )
+            return {"kind": kind, "model": None, "expert": body.expert}
         if body.model:
             await self._refuse_an_unusable_default(kind, body.model)
         await self.store.set_default_llm_model(
             kind, body.model or None, updated_by=str(admin.get("id")), source=SOURCE_UI
         )
         return {"kind": kind, "model": await self.store.get_default_llm_model(kind)}
+
+    async def _refuse_an_unusable_voice(self, kind: str, expert_id: str) -> None:
+        # Local: the live services import this module through endpoint_tls.
+        from orchestrator.services.live.line_voices import DEFAULT_KINDS, open_voice
+        from orchestrator.services.live.voices import VoiceRefused
+
+        if kind not in DEFAULT_KINDS:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"The {kind} default is a model; only {' and '.join(DEFAULT_KINDS)} "
+                    "can name a voice (expert)"
+                ),
+            )
+        try:
+            await open_voice(self.store, {"expert": expert_id})
+        except VoiceRefused as refusal:
+            raise HTTPException(status_code=400, detail=str(refusal)) from None
+
+    async def default_voices(self) -> dict[str, Any]:
+        """The primary and the backup voice as Admin → Defaults shows them."""
+        from orchestrator.services.live.line_voices import default_voices
+
+        return await default_voices(self.store)
 
     async def _refuse_an_unusable_default(self, kind: str, model_id: str) -> None:
         row = await self.store.find_model_by_model_id(model_id)

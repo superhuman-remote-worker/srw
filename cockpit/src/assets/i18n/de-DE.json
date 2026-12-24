@@ -945,6 +945,10 @@
       "steering": "Steuerung:",
       "followUps": "Follow-ups nach der Session",
       "voice": "Stimme: {{name}}",
+      "backup": {
+        "start": "Die Ersatzstimme {{name}} hat von Anfang an gesprochen, weil die erste ausgefallen ist: {{reason}}",
+        "since": "Die Ersatzstimme {{name}} hat ab {{time}} gesprochen, weil die erste ausgefallen ist: {{reason}}"
+      },
       "direction": {
         "inbound": "Eingehend",
         "outbound": "Ausgehend",
@@ -4008,7 +4012,8 @@
       "none": "Noch verwendet nichts diese Stimme.",
       "type": {
         "automation": "Automation",
-        "expert": "Experte"
+        "expert": "Experte",
+        "default": "Systemstandard"
       }
     },
     "editor": {
