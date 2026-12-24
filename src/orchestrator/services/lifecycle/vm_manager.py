@@ -1513,7 +1513,8 @@ class VMInstanceManager:
         And the recycle of a Job that has ended meanwhile: the VM did not boot or
         did not answer, and the dispatcher does not start this Job any more. It
         is finished like a keep. An older version let such a Job be resumed before
-        that. The record of the VM is put aside then, and the recycle is closed.
+        that. The record of the VM is put aside then, and the recycle is closed once
+        that VM is gone.
         """
         if not self._provisioner_available() or self._db is None:
             return 0
@@ -1532,44 +1533,13 @@ class VMInstanceManager:
         return settled
 
     async def _settle_open_delete(self, row: Any) -> bool:
+        if row["source"] in VM_RECYCLE_SOURCES:
+            return await self._settle_open_recycle(row)
         owner_kind, owner_id = row["owner_kind"], row["owner_id"]
         store = self._workspace_recovery_store
-        recycle = row["source"] in VM_RECYCLE_SOURCES
-        if recycle:
-            if await self._close_recycle_of_an_earlier_vm(row):
-                return True
-            if row["job_vm_generation"] is None:
-                self._report_stuck_recycle(row)
-                return False
         async with asyncio.timeout(LIFECYCLE_EXTERNAL_TIMEOUT_SECONDS):
             identity = await self._provisioner.capture_vm_teardown_identity(
                 owner_id, entity_type=owner_kind
-            )
-        if recycle:
-            cleanup = await store.take_over_job_vm_recycle(
-                row["id"], owner_id, identity
-            )
-            if cleanup is None:
-                self._report_stuck_recycle(row)
-                return False
-            return await self._finish_open_delete(
-                row,
-                identity,
-                cleanup,
-                purge_disk=False,
-                # As the dispatcher does at the end of a recycle. A Resume waits
-                # for it.
-                also={
-                    "retirement_cleanup_pending": False,
-                    "retirement_last_result": None,
-                    "retirement_retry_after": None,
-                    GUEST_SILENCE_KEY: None,
-                    NOT_ASKED_KEY: None,
-                    DISK_STAYS_KEY: None,
-                },
-                # Only a person starts an ended Job again. For one that waits the
-                # dispatcher would make the next VM, on an empty disk.
-                disk_may_be_gone=row["owner_status"] in _TERMINAL_JOB_STATUSES,
             )
         for purge_disk in (False, True):
             cleanup = await store.open_lifecycle_vm_delete(
@@ -1635,10 +1605,61 @@ class VMInstanceManager:
             row, identity, cleanup, purge_disk=purge_disk
         )
 
+    async def _settle_open_recycle(self, row: Any) -> bool:
+        job_id, cleanup = row["owner_id"], None
+        why = "its VM is not the one in the job's record and is not proven gone"
+        try:
+            if await self._close_recycle_of_an_earlier_vm(row):
+                return True
+            if row["job_vm_generation"] is not None:
+                try:
+                    async with asyncio.timeout(LIFECYCLE_EXTERNAL_TIMEOUT_SECONDS):
+                        identity = await self._provisioner.capture_vm_teardown_identity(
+                            job_id
+                        )
+                except RuntimeError as exc:
+                    # Also when an earlier VM has the name that the next one needs.
+                    self._report_stuck_recycle(
+                        row, f"its VM is not proven gone ({exc})"
+                    )
+                    return False
+                cleanup = await self._workspace_recovery_store.take_over_job_vm_recycle(
+                    row["id"], job_id, identity
+                )
+        except WorkspaceRecoveryControlConflict as refused:
+            why = refused.message
+            if why == "active_workspace_access":
+                # A person has the editor open. It goes on when they are done.
+                return False
+        if cleanup is None:
+            self._report_stuck_recycle(row, why)
+            return False
+        return await self._finish_open_delete(
+            row,
+            identity,
+            cleanup,
+            purge_disk=False,
+            # As the dispatcher does at the end of a recycle. A Resume waits
+            # for it.
+            also={
+                "retirement_cleanup_pending": False,
+                "retirement_last_result": None,
+                "retirement_retry_after": None,
+                GUEST_SILENCE_KEY: None,
+                NOT_ASKED_KEY: None,
+                DISK_STAYS_KEY: None,
+            },
+            # Only a person starts an ended Job again. For one that waits the
+            # dispatcher would make the next VM, on an empty disk.
+            disk_may_be_gone=row["owner_status"] in _TERMINAL_JOB_STATUSES,
+        )
+
     async def _close_recycle_of_an_earlier_vm(self, row: Any) -> bool:
         """Close a recycle whose VM is not the Job's current one, and is proven gone.
 
-        Its disk needs no word: the Job's next VM took it, or will.
+        The receipt says that its processes stopped, and it is written before the
+        delete is sent. So the controller has to say that the VM is not there. Its
+        disk needs no word: the Job's next VM took it, or will.
         """
         job_id, store = row["owner_id"], self._workspace_recovery_store
         job = await self._db.get_job(job_id) or {}
@@ -1650,9 +1671,18 @@ class VMInstanceManager:
                 or record.get("rootdisk_pvc_uid") is None
             ):
                 continue
-            if not await store.job_vm_is_proven_gone(job_id, generation):
+            if not await store.job_vm_processes_stopped(job_id, generation):
                 continue
             async with asyncio.timeout(LIFECYCLE_EXTERNAL_TIMEOUT_SECONDS):
+                left = await self._provisioner.what_is_left_of_job_vm(
+                    job_id, generation
+                )
+                if (
+                    left is None
+                    or left["machine"]
+                    or (left["stranger"] or {}).get("uid") == record["vm_uid"]
+                ):
+                    continue
                 identity = await self._provisioner.capture_vm_teardown_identity(
                     job_id, record=record
                 )
@@ -1662,16 +1692,16 @@ class VMInstanceManager:
                 return True
         return False
 
-    def _report_stuck_recycle(self, row: Any) -> None:
+    def _report_stuck_recycle(self, row: Any, why: str) -> None:
         if not row["lasts"] or row["id"] in self._reported_admissions:
             return
         self._reported_admissions.add(row["id"])
         logger.warning(
-            "VM clean-up %s of job %s does not go on: its VM is not the one in the "
-            "job's record and is not proven gone, or another clean-up holds it. The "
-            "job cannot be resumed. An operator has to look at it",
+            "VM clean-up %s of job %s does not go on: %s. The job cannot be resumed. An "
+            "operator has to look at it",
             row["id"],
             row["owner_id"],
+            why,
         )
 
     async def _recycle_is_open(
