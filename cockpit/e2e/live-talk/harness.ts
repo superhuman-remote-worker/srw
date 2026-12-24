@@ -40,8 +40,8 @@ export interface Scenario {
   admin?: boolean;
   /** The first voice is shared with everybody, and is this person's or somebody else's. */
   sharedVoice?: 'own' | 'other';
-  /** What an admin finds as the two voices of the installation; `broken`: a voice that is not shared anymore. */
-  defaultVoices?: 'none' | 'set' | 'broken';
+  /** What an admin finds as the two voices of the installation; `broken`: a voice that is not shared anymore; `pipelines`: an installed one, and somebody else's of three models. */
+  defaultVoices?: 'none' | 'set' | 'broken' | 'pipelines';
 }
 
 export interface Talk {

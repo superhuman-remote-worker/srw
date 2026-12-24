@@ -36,6 +36,7 @@ export class FakeModels {
       row(2, 'gpt-live-1.1', 'GPT-Live 1.1', ['live_voice'], null),
       row(3, 'cascade-hotel-evening', 'Hotel by the lake, evening (Whisper large v3 turbo, Gemma 4 12B, Kokoro on the CPU)', ['live_voice'], null),
       row(4, 'cascade-not-reachable', 'Bakery', ['live_voice'], null),
+      ...(defaultVoices === 'pipelines' ? [row(5, 'cascade-bakery', 'Bakery, early in the morning', ['live_voice'], null)] : []),
     );
   }
 

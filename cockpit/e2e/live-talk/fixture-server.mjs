@@ -99,7 +99,7 @@ if (!existsSync(resolve(DIST_ROOT, 'index.html'))) {
  * @property {object} [testEnds]    how one ends early: fields of its last line
  * @property {{status: number, detail: unknown}} [refuseTest]  the answer to starting one
  * @property {'own' | 'other'} [sharedVoice]  the first voice is shared with everybody, and is this person's or somebody else's
- * @property {'none' | 'set' | 'broken'} [defaultVoices]  what an admin finds as the two voices of the installation
+ * @property {'none' | 'set' | 'broken' | 'pipelines'} [defaultVoices]  what an admin finds as the two voices of the installation
  * @property {{status: number, detail: unknown}} [refuseSave]  the answer to saving a voice or an automation
  */
 const gateway = new FakeGateway();
