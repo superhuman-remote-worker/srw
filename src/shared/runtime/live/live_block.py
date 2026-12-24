@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import copy
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Iterator, Mapping
 
 from shared.live_voice import STAGES, Refused, check_engine
@@ -35,6 +35,8 @@ VOICE_PROMPT_KEY = "voice_prompt"
 #: Written beside a frozen ``engine`` of three models: the settings its models do
 #: not take, as paths (``tts.settings.speed``). For people; nothing reads it.
 NOT_SENT_KEY = "engine_not_sent"
+#: Written beside a frozen ``engine`` that is the installation's primary voice.
+PRIMARY_KEY = "engine_is_primary"
 LIVE_TEXT_KEYS = ("fallback", "follow_up", "goodbye")
 #: The fields of an engine that is one model: GPT-Live, or a voice that is
 #: installed in the voice gateway.
@@ -91,6 +93,8 @@ class Voice:
 
     engine: Mapping[str, Any]
     prompt: str = ""
+    #: The installation's primary voice: it speaks only where nobody chose one.
+    primary: bool = False
 
 
 def is_live(config: Any) -> bool:
@@ -131,16 +135,20 @@ def voice_that_counts(chosen: Voice | None, entry: Mapping[str, Any]) -> Voice |
 
     1. the one the job or its automation names (``chosen``)
     2. the one of the expert's own live entry, if that has an ``engine``
-    3. the installation's primary voice, if it fits the line (not built yet:
-       this is its place)
+    3. the installation's primary voice (``chosen`` with ``primary``), which the
+       caller gives only if it fits the line. It replaces no voice, so where it
+       says nothing about how to speak, the entry's own prompt stays
     4. none: the line's model, as it stands on the connector
     """
-    if chosen is not None:
+    if chosen is not None and not chosen.primary:
         return chosen
     live = entry.get("live")
     engine = live.get("engine") if isinstance(live, Mapping) else None
     if isinstance(engine, Mapping):
         return Voice(engine=engine, prompt=str(live.get("prompt") or ""))
+    if chosen is not None:
+        own = live.get("prompt") if isinstance(live, Mapping) else None
+        return replace(chosen, prompt=chosen.prompt or str(own or ""))
     return None
 
 
@@ -153,9 +161,11 @@ def set_voice(
     result = dict(entry)
     live = dict(entry.get("live") or {})
     if voice is not None:
-        for key in (*VOICE_KEYS, NOT_SENT_KEY):
+        for key in (*VOICE_KEYS, NOT_SENT_KEY, PRIMARY_KEY):
             live.pop(key, None)
         live["engine"] = copy.deepcopy(dict(voice.engine))
+        if voice.primary:
+            live[PRIMARY_KEY] = True
         if voice.prompt:
             live["prompt"] = voice.prompt
     if voice_prompt:
@@ -388,6 +398,7 @@ __all__ = [
     "LiveBlockError",
     "NOT_SENT_KEY",
     "SPEECH_EAGERNESS",
+    "PRIMARY_KEY",
     "VOICE_KEYS",
     "VOICE_PROMPT_KEY",
     "Voice",

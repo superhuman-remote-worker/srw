@@ -4755,6 +4755,8 @@ llm:
     #   embedding / rerank / vision / whisper / tts -> the same-named capability
     #   search, search_fallback        -> search
     #   fetch                          -> fetch
+    #   live_voice, live_voice_fallback -> live_voice (the primary voice, and the
+    #                                     backup voice that goes on when one fails)
     # The readiness gate needs chat, auxiliary, embedding and rerank pinned
     # before jobs and sessions can start. You rarely need to declare them:
     # when one of those four has enabled catalog rows but no pin, the Job

@@ -25,7 +25,7 @@ gets this request: a page's talk on a GPT-Live line has another
 
 ``"pipeline": true`` instead of ``model`` when the talk brings a voice of its own
 (docs/voice-gateway.md, "A voice of its own for a talk"). ``GET {api_base}/models``
-says whether the gateway takes one (:meth:`VoiceGatewayClient.own_voices`), and
+says whether the gateway takes one (:meth:`VoiceGatewayClient.about`), and
 ``POST {api_base}/live/sessions/{id}/pipeline`` gives it (``give_voice``). That
 message holds the keys of the voice's models: it has a handler of its own, and
 only a status and a code of the answer go any further.
@@ -98,12 +98,14 @@ VOICE_REASONS = {
 
 class GatewayRefused(Exception):
     """The gateway made no session. ``status`` and ``code`` are what SRW answers
-    its own caller with; ``str(exc)`` is a sentence to show."""
+    its own caller with; ``str(exc)`` is a sentence to show. ``at``: the field of
+    a voice's message that the gateway names (``backup.model``)."""
 
-    def __init__(self, status: int, code: str, message: str):
+    def __init__(self, status: int, code: str, message: str, at: str | None = None):
         super().__init__(message)
         self.status = status
         self.code = code
+        self.at = at
 
 
 @dataclass(frozen=True)
@@ -179,14 +181,17 @@ def _voice_refused(response: httpx.Response) -> GatewayRefused:
     """Why the gateway did not take a voice of its own. Of the answer only its
     code and ``param``, the name of a field, go any further."""
     error = _error(response)
-    code = error.get("code")
+    code, at = error.get("code"), error.get("param")
+    if not isinstance(at, str) or not _FIELD.fullmatch(at):
+        at = None
     if code not in VOICE_REASONS:
-        return _refused(response)
+        refused = _refused(response)
+        refused.at = at
+        return refused
     status, reason = VOICE_REASONS[code]
-    at = error.get("param")
-    if code == "invalid_pipeline" and isinstance(at, str) and _FIELD.fullmatch(at):
+    if code == "invalid_pipeline" and at:
         reason += f" (it refuses engine.{at})"
-    return GatewayRefused(status, code, reason)
+    return GatewayRefused(status, code, reason, at)
 
 
 class VoiceGatewayClient:

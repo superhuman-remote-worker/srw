@@ -675,6 +675,18 @@ class TestWhenItCannotSpeak:
         assert (await house.desk.made()).jobs == before
 
     @pytest.mark.asyncio
+    async def test_an_experts_own_voice_is_asked_for_too(self, house):
+        """Before anything is made, as for a voice the automation names."""
+        connector = await house.desk.line()
+        own = {"subagents": {"roster": {"voice": {"live": {"engine": engine()}}}}}
+        automation = await house.desk.new_automation(connector, config_override=own)
+        house.gateway.real.own_voices = False
+        page = await house.desk.start(automation)
+        assert page.status_code == 409, page.text
+        assert "The voice of this job's expert" in page.json()["detail"]["message"]
+        assert (await house.desk.made()).jobs == 0
+
+    @pytest.mark.asyncio
     async def test_a_gateway_that_is_away_is_503_for_a_page(self, house, monkeypatch):
         automation = await house.automation(_inline(engine()))
         endpoint = (await house.db.find_model_by_model_id(VOICE))["provider_ref"]

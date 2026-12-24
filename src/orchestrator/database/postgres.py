@@ -62840,6 +62840,24 @@ class PostgresDB:
             key, {"model": model}, updated_by=updated_by, **extra
         )
 
+    async def set_default_voice(
+        self,
+        kind: str,
+        expert_id: str,
+        *,
+        updated_by: str | None = None,
+        source: str | None = None,
+    ) -> None:
+        """Make a stored voice the default ``live_voice`` or
+        ``live_voice_fallback``. It takes the place of a model there; as a
+        *model* the kind has no default then."""
+        await self.upsert_system_setting(
+            self._default_llm_model_key(kind),
+            {"expert": str(expert_id)},
+            updated_by=updated_by,
+            source=source,
+        )
+
     async def pin_default_llm_model_if_unset(
         self,
         kind: str,
@@ -62907,9 +62925,10 @@ class PostgresDB:
     # Kinds whose slot stays empty without an explicit pin (no first-enabled
     # fallback): an enabled image row spends money per call, so the agent's
     # generate_image tool appears only after an admin or the user pins one
-    # (image_generation decision D1, 2026-11-17). Mirrors
+    # (image_generation decision D1, 2026-11-17). Nor does a voice speak that
+    # nobody chose. Mirrors
     # ``orchestrator.schemas.model_catalog.PIN_ONLY_CAPABILITIES``.
-    _PIN_ONLY_CAPABILITIES = frozenset({"image_generation"})
+    _PIN_ONLY_CAPABILITIES = frozenset({"live_voice", "image_generation"})
 
     async def resolve_default_for_capability(self, capability: str) -> str | None:
         """Resolve the effective default model ID for a capability.
@@ -62929,8 +62948,8 @@ class PostgresDB:
           verbatim.
         - Returns ``None`` only when no pin exists AND no enabled catalog
           row is available.
-        - A pin-only capability (``image_generation``) never falls back: no
-          valid pin means ``None``.
+        - A pin-only capability (``image_generation``, ``live_voice``) never
+          falls back: no valid pin means ``None``.
         - A pin naming a restricted row is treated as absent, like a disabled
           one, and the fallback skips restricted rows: a restricted model is
           never a system default (restricted_models.md decision 6).

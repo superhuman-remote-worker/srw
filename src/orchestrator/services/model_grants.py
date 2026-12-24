@@ -32,9 +32,17 @@ logger = logging.getLogger(__name__)
 #: first-by-name tail: a model there is the admin's explicit choice, so a
 #: user who may not use it gets none rather than another model switched on
 #: (image generation spends per call, D1 of image_generation; the search
-#: fallback and the citation model are pin-only kinds).
+#: fallback, the citation model and the two live voices are pin-only kinds).
 PIN_ONLY_KINDS = frozenset(
-    {"image_generation", "search_fallback", "citation", "browser", "builder"}
+    {
+        "image_generation",
+        "search_fallback",
+        "citation",
+        "browser",
+        "builder",
+        "live_voice",
+        "live_voice_fallback",
+    }
 )
 
 

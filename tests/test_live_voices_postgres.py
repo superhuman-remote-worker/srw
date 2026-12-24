@@ -1015,6 +1015,16 @@ class TestTheVoiceOfAManifestJob:
         assert KNOWS in texts[0] and CALM in texts[0]
 
     @pytest.mark.asyncio
+    async def test_without_one_the_installations_primary_voice_speaks(self, room):
+        await room.db.set_default_llm_model("live_voice", SECOND)
+        try:
+            made = await self._apply(room, self._job(room.desk, None))
+        finally:
+            await room.db.set_default_llm_model("live_voice", None)
+        assert made.status_code == 200, made.text
+        assert room.desk.pod.handoffs[-1]["model"] == SECOND
+
+    @pytest.mark.asyncio
     async def test_a_strangers_voice_is_refused_by_name(self, room):
         row = await room.stored(_voice(), by=await room.desk.person())
         refused = await self._apply(
