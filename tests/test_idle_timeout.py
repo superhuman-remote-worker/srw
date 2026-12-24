@@ -715,7 +715,9 @@ async def mark_stuck_working_agents_ready(db):
             SET status = 'ready'
             WHERE status = 'working'
               AND current_job_id IS NULL
-            """
+              AND metadata->>$1::text IS NULL
+            """,
+            "reported_job_id",
         )
     if result.startswith("UPDATE "):
         return int(result.split()[1])

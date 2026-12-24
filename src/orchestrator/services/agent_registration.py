@@ -782,6 +782,11 @@ async def agent_heartbeat(
                     # (a completed todo), so it needs them locally.
                     _hb_qr = _hb_ctx.get("queued_replies")
                     queued_replies = _hb_qr if isinstance(_hb_qr, list) else []
+                else:
+                    # Deleted under the agent. "cancelled" is the word every SRW
+                    # agent image stops a run for; a word of its own would let
+                    # the older ones run on.
+                    job_status = "cancelled"
             except Exception:
                 # Never fail a heartbeat over this — a missing job_status just
                 # degrades to the old push-only behaviour.

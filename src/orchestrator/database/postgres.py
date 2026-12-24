@@ -727,6 +727,11 @@ def project_officer_harvested_state(value: Any) -> Dict[str, Any]:
     }
 
 
+# In ``agents.metadata``: the job the agent named in its last heartbeat. Beside
+# ``agents.current_job_id``, which empties when that job is deleted while the
+# agent's process still works on it.
+REPORTED_JOB_METADATA_KEY = "reported_job_id"
+
 _LEASE_RECOVERY_CONTEXT_KEY = "_lease_recovery"
 LEASE_RECOVERY_UNCHANGED_LIMIT = 3
 LEASE_RECOVERY_AUDIT_TIMEOUT_SECONDS = 5.0
@@ -31212,6 +31217,10 @@ class PostgresDB:
         dispatch cooldown (but not after a pause — paused jobs clear the agent
         before the heartbeat fires).
 
+        A heartbeat that names a deleted job is taken like any other: the
+        agent keeps the status it reports, ``current_job_id`` stays empty and
+        the named job is kept in ``metadata`` (:data:`REPORTED_JOB_METADATA_KEY`).
+
         Args:
             agent_id: Agent UUID
             status: Agent status (booting, ready, working, completed, failed)
@@ -31377,8 +31386,8 @@ class PostgresDB:
             # binds the thread to a pod that's about to disappear — see
             # the 2026-05-24 thread 352144ea regression.
             # Build the UPDATE dynamically: status / current_job_id /
-            # last_heartbeat always change; the metadata merge,
-            # last_completed_at and aux_degraded are conditional. The local
+            # last_heartbeat / metadata always change; last_completed_at and
+            # aux_degraded are conditional. The local
             # positional-arg helper keeps the $N indices correct no matter
             # which optional clauses are present (the previous hand-numbered
             # two-branch form made adding a column an index-shuffling hazard).
@@ -31400,13 +31409,14 @@ class PostgresDB:
                 f"AND {incoming_status} = 'ready' THEN 'session' "
                 f"ELSE {incoming_status} END"
             )
+            job_index = len(params)
             set_clauses = [
                 f"status = {status_expr}",
                 f"current_job_id = {_p(job_uuid)}",
                 "last_heartbeat = CURRENT_TIMESTAMP",
             ]
+            metrics_payload: Dict[str, Any] = dict(metrics or {})
             if metrics:
-                metrics_payload: Dict[str, Any] = dict(metrics)
                 # Registration alone mints this exact-process authority.
                 metrics_payload.pop("dispatch_process_generation", None)
                 graph_progress = metrics_payload.get("graph_progress")
@@ -31416,9 +31426,12 @@ class PostgresDB:
                         metrics_payload["graph_progress_seen_at"] = datetime.now(
                             timezone.utc
                         ).isoformat()
-                set_clauses.append(
-                    f"metadata = metadata || {_p(json.dumps(metrics_payload))}::jsonb"
-                )
+            metrics_payload[REPORTED_JOB_METADATA_KEY] = (
+                str(job_uuid) if job_uuid else None
+            )
+            set_clauses.append(
+                f"metadata = metadata || {_p(json.dumps(metrics_payload))}::jsonb"
+            )
             if set_completed:
                 set_clauses.append("last_completed_at = CURRENT_TIMESTAMP")
             if aux_degraded is not None:
@@ -31456,7 +31469,15 @@ class PostgresDB:
                 # Compatibility mode still pins the binding observed by this
                 # request. Strict/protected rows never take this branch.
                 query += f" AND thread_id = {_p(bound_thread_id)}"
-            result = await conn.execute(query, *params)
+            try:
+                result = await conn.execute(query, *params)
+            except asyncpg.ForeignKeyViolationError:
+                if job_uuid is None:
+                    raise
+                # The job was deleted under the agent. Its heartbeat still
+                # counts, without the reference the row can no longer hold.
+                params[job_index] = None
+                result = await conn.execute(query, *params)
 
             if result != "UPDATE 1":
                 # The agent row existed at admission. A conditional miss is
@@ -55326,11 +55347,16 @@ class PostgresDB:
     async def mark_stuck_working_agents_ready(self) -> int:
         """Reset agents whose self-reported status is internally inconsistent.
 
-        An agent reporting ``status='working'`` while ``current_job_id IS NULL``
-        is in a state that no normal lifecycle transition can produce — the
-        heartbeat handler updates status and current_job_id atomically, so an
-        agent without a job should be 'ready', not 'working'. Flip the row to
+        An agent reporting ``status='working'`` without naming a job is in a
+        state that no normal lifecycle transition can produce — the heartbeat
+        handler updates status and current_job_id atomically, so an agent
+        without a job should be 'ready', not 'working'. Flip the row to
         'ready' so the dispatcher can use the slot.
+
+        An empty ``current_job_id`` alone does not say that: deleting a job
+        empties it at once, while the agent's process works on until it hears
+        of it. Such an agent answers the next job with 409, so it stays
+        'working' until its own heartbeat names no job any more.
 
         Defense in depth for ``_reset_to_idle()`` failures (heartbeat that
         never landed, exception during cleanup, agent process crash mid-
@@ -55347,7 +55373,9 @@ class PostgresDB:
                 SET status = 'ready'
                 WHERE status = 'working'
                   AND current_job_id IS NULL
-                """
+                  AND metadata->>$1::text IS NULL
+                """,
+                REPORTED_JOB_METADATA_KEY,
             )
         if result.startswith("UPDATE "):
             return int(result.split()[1])
