@@ -12375,6 +12375,9 @@ class ContainerProvisioner:
     ) -> bool:
         """Verify fresh attempt storage without claiming that its processes stopped.
 
+        The claim of a Job counts whichever of its starts made it: its clean-up
+        deletes no claim before the files on it are saved.
+
         Initial Session End additionally proves the unused first-generation
         authority at SQL. It may retire an unpublished Running Pod, but still
         needs the exact all-container stop receipt before finalizer release.
@@ -12399,10 +12402,14 @@ class ContainerProvisioner:
             pvc_uid = self._require_stateless_pvc_identity(
                 pvc, owner=owner, pvc_name=pvc_name, allow_any_storage_class=True
             )
+            if str(reservation.get("pvc_uid") or "") != pvc_uid:
+                return False
+            if owner.kind == "job":
+                return not await self._claim_is_foreign(owner, pvc)
             self._require_workspace_creation_reservation_annotation(
                 pvc, reservation_id=str(reservation["id"])
             )
-            return str(reservation.get("pvc_uid") or "") == pvc_uid
+            return True
         except Exception:
             return False
 

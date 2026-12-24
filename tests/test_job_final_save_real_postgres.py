@@ -878,6 +878,57 @@ async def test_a_resumed_job_without_a_workspace_can_be_deleted(
     assert w.cluster.resources == {}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cut", ["by_the_cancel", "by_a_restart"])
+@pytest.mark.parametrize("kept", ["for_its_save", "by_the_timer"])
+@pytest.mark.parametrize(
+    ("lane", "commands_on"),
+    [("pinned", False), ("pinned", True), ("stateless", False)],
+    ids=["pinned", "pinned-cmds", "stateless"],
+)
+async def test_a_job_cancelled_while_it_starts_on_its_volume_ends(
+    db, monkeypatch, tmp_path, lane, commands_on, kept, cut
+):
+    """An earlier start made the volume. The files on it are saved, and the
+    job can be deleted."""
+    if kept == "for_its_save":
+        w = await ended_asleep(db, monkeypatch, lane=lane)
+    else:
+        w = await job_on_a_volume(db, monkeypatch, lane=lane)
+        await loses_its_pod_to_the_timer(w)
+    w.snapshots = w.provisioner._snapshot_service = VolumeSnapshots(db)
+    await _resume(db, tmp_path, w)
+    controls = await controls_of(db, w, commands_on=commands_on)
+    cancels = []
+
+    async def cut_off(*_args, **_kwargs):
+        assert w.cluster.resources["pvc"].metadata.uid == w.claim
+        if cut == "by_a_restart":
+            raise Killed
+        cancels.append(asyncio.create_task(cancel(db, w, controls)))
+        await asyncio.sleep(1)
+        return True, 1, None
+
+    with monkeypatch.context() as patch:
+        patch.setattr(provisioner_module, "wait_for_agent_ssh", cut_off)
+        try:
+            await w.provisioner.create_workspace(w.owner, fail_on_exited_container=True)
+        except Killed:
+            cancels.append(cancel(db, w, controls))
+    assert len(cancels) == 1
+    await asyncio.gather(*cancels)
+    for _ in range(3):
+        await past_the_open_call(db, w)
+        await past_the_snapshot_hold(db, w)
+        await sweep(w)
+        await a_round(service_of(db, w))
+
+    assert w.cluster.resources == {} and await open_cleanups(db, w) == 0
+    copy = f"jobs/{w.job_id}/history/volume-{w.claim}/env.tar.zst"
+    assert w.snapshots.stored[copy] == b"never pushed: notes.txt"
+    assert (await delete(db, w, controls))["status"] == "deleted"
+
+
 # =============================================================================
 # What goes as before
 # =============================================================================
