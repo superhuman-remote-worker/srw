@@ -45,6 +45,8 @@ def catalog(model_catalog_service):  # noqa: F811
         }
     )
     store.endpoint = None
+    # No voice speaks with any of these models.
+    store.fetch = AsyncMock(return_value=[])
     return model_catalog_service
 
 
