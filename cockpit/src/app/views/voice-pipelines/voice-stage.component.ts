@@ -46,7 +46,7 @@ let nextId = 0;
       @if (reset(); as was) {
         <p class="notice">
           {{ (was.count === 1 ? 'voicePipelines.stage.resetOne' : 'voicePipelines.stage.reset') | transloco: {n: was.count, model: was.model} }}
-          <app-button variant="ghost" size="sm" (clicked)="undone.emit()">{{ 'voicePipelines.undo' | transloco }}</app-button>
+          <app-button variant="secondary" size="sm" (clicked)="undone.emit()">{{ 'voicePipelines.undo' | transloco }}</app-button>
         </p>
       }
     </div>
@@ -56,6 +56,18 @@ let nextId = 0;
     @if (!usable()) { <p class="warn">{{ 'voicePipelines.stage.nothing' | transloco }}</p> }
     @if (room()) { <p class="warn">{{ room() }}</p> }
 
+    @if (model(); as m) {
+      @if (m.outside !== null || m.context_window || hidden().length) {
+        <ul>
+          @if (m.outside) { <li>{{ 'voicePipelines.stage.' + stage() + '.outside' | transloco }}</li> }
+          @else if (m.outside === false) { <li>{{ 'voicePipelines.stage.inside' | transloco }}</li> }
+          @if (m.context_window; as tokens) { <li>{{ 'voicePipelines.stage.window' | transloco: {tokens: number(tokens)} }}</li> }
+          @for (line of notTaken(); track line.why) {
+            @if (line.names.length) { <li>{{ 'voicePipelines.stage.' + line.why | transloco: {names: names(line.names)} }}</li> }
+          }
+        </ul>
+      }
+    }
     @if (unchoosable(); as rows) {
       <details>
         <summary>{{ 'voicePipelines.stage.unchoosable' | transloco: {count: rows.length} }}</summary>
@@ -66,16 +78,6 @@ let nextId = 0;
     }
 
     @if (model(); as m) {
-      @if (m.outside !== null || m.context_window || hidden().length) {
-        <ul>
-          @if (m.outside) { <li>{{ 'voicePipelines.stage.' + stage() + '.outside' | transloco }}</li> }
-          @else if (m.outside === false) { <li>{{ 'voicePipelines.stage.inside' | transloco }}</li> }
-          @if (m.context_window; as tokens) { <li>{{ 'voicePipelines.stage.window' | transloco: {tokens: number(tokens)} }}</li> }
-          @if (hidden().length) { <li>{{ 'voicePipelines.stage.notTaken' | transloco: {names: names(hidden())} }}</li> }
-          @if (notSent().length) { <li>{{ 'voicePipelines.stage.notSent' | transloco: {names: names(notSent())} }}</li> }
-        </ul>
-      }
-
       @if (stage() === 'tts' && engine().tts; as voice) {
         <app-voice-picker [model]="m" [value]="voice" [projects]="projects()" [readOnly]="readOnly()" [errors]="errors()"
           (changed)="speakWith(voice, $event)" />
@@ -85,14 +87,14 @@ let nextId = 0;
           (changed)="changed.emit($event)" />
       }
       @if (advanced().length) {
-        <app-expander [heading]="'voicePipelines.stage.advanced' | transloco"
+        <app-expander size="sm" [heading]="'voicePipelines.stage.advanced' | transloco"
           [chip]="set() ? ('voicePipelines.stage.set' | transloco: {n: set()}) : ''" [(expanded)]="open">
           <app-voice-settings [settings]="advanced()" [choices]="choices()" [engine]="engine()" [readOnly]="readOnly()" [errors]="errors()"
             (changed)="changed.emit($event)" />
         </app-expander>
       }
       @if (top().length || advanced().length) {
-        <p>{{ (stage() === 'tts' && m.format === elevenlabs ? 'voicePipelines.stage.unsetVoice' : 'voicePipelines.stage.unset') | transloco }}</p>
+        <p class="small">{{ (stage() === 'tts' && m.format === elevenlabs ? 'voicePipelines.stage.unsetVoice' : 'voicePipelines.stage.unset') | transloco }}</p>
       }
     }
   `,
@@ -100,6 +102,7 @@ let nextId = 0;
     :host { display: flex; flex-direction: column; gap: 0.75rem; min-width: 0; }
     h3 { margin: 0; font-size: 1rem; }
     p, ul, dl, details { margin: 0; font-size: 0.875rem; color: var(--text-secondary); overflow-wrap: anywhere; }
+    .small { font-size: 0.75rem; }
     ul { padding-left: 1.125rem; }
     dt { margin-top: 0.5rem; color: var(--text-primary); }
     dd { margin: 0; }
@@ -143,8 +146,16 @@ export class VoiceStageComponent {
   /** What this model does not get; the form does not offer it. */
   protected readonly hidden = computed(() => this.model()?.not_taken ?? []);
   private readonly settings = computed(() => stageSettings(this.choices(), this.stage(), this.engine()));
-  protected readonly notSent = computed(() => this.settings()
-    .filter(({name, path}) => this.hidden().includes(name) && valueAt(this.engine(), path) !== undefined).map(({name}) => name));
+  protected readonly notTaken = computed(() => {
+    const own = new Map(this.settings().map((setting) => [setting.name, setting]));
+    const stored = (name: string) => own.has(name) && valueAt(this.engine(), own.get(name)!.path) !== undefined;
+    return [
+      {why: 'notTaken', names: this.hidden().filter((name) => own.has(name) && !stored(name))},
+      {why: 'notSent', names: this.hidden().filter(stored)},
+      // One of the talk (`language`): it is set below, for the other models too.
+      {why: 'notTold', names: this.hidden().filter((name) => !own.has(name))},
+    ];
+  });
   private readonly offered = computed(() => this.settings().filter(({name}) => !this.hidden().includes(name)));
   protected readonly top = computed(() => this.offered().filter(({advanced}) => !advanced));
   protected readonly advanced = computed(() => this.offered().filter(({advanced}) => advanced));
@@ -168,7 +179,7 @@ export class VoiceStageComponent {
     return new Intl.NumberFormat(this.transloco.getActiveLang()).format(value);
   }
 
-  /** Settings by the names people read. One of the talk (`language`) can be among them. */
+  /** Settings by the names people read. */
   protected names(settings: readonly string[]): string {
     return settings.map((name) => {
       for (const part of [this.stage(), 'talk']) {

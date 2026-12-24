@@ -8,7 +8,7 @@ import {AppSelectComponent} from '../../ui/select';
 import {VoiceSettingsComponent} from './voice-settings.component';
 import {VoiceStageComponent} from './voice-stage.component';
 import {
-  VoiceDraft, VoiceErrors, copyInstalled, modelOf, ownVoices, refusedAmong, settingsSet, talkSettings, withModel,
+  VoiceDraft, VoiceErrors, VoiceSetting, copyInstalled, modelOf, ownVoices, refusedAmong, settingsSet, talkSettings, withModel,
 } from './voice-stages';
 
 let nextId = 0;
@@ -50,7 +50,7 @@ interface Lost {
             <p>
               {{ 'voicePipelines.from.done' | transloco: {name: from.label} }}
               @if (untouched()) {
-                <app-button variant="ghost" size="sm" (clicked)="undoCopy()">{{ 'voicePipelines.undo' | transloco }}</app-button>
+                <app-button variant="secondary" size="sm" (clicked)="undoCopy()">{{ 'voicePipelines.undo' | transloco }}</app-button>
               }
             </p>
             @if (from.problem) { <p>{{ from.problem }}</p> }
@@ -70,15 +70,16 @@ interface Lost {
       <h3>{{ 'voicePipelines.shared.title' | transloco }}</h3>
       <app-voice-settings [settings]="talk().top" [choices]="choices()" [engine]="engine()" [readOnly]="readOnly()" [errors]="errors()"
         (changed)="changed.emit($event)" />
-      <app-expander [heading]="'voicePipelines.shared.turns' | transloco" [(expanded)]="turnsOpen">
-        <app-voice-settings [settings]="talk().turns" [choices]="choices()" [engine]="engine()" [readOnly]="readOnly()" [errors]="errors()"
-          (changed)="changed.emit($event)" />
-      </app-expander>
-      <app-expander [heading]="'voicePipelines.shared.sentences' | transloco" [question]="'voicePipelines.shared.sentencesInfo' | transloco"
-        [(expanded)]="sentencesOpen">
-        <app-voice-settings [settings]="talk().sentences" [choices]="choices()" [engine]="engine()" [readOnly]="readOnly()" [errors]="errors()"
-          (changed)="changed.emit($event)" />
-      </app-expander>
+      @for (part of talk().parts; track part.name) {
+        <app-expander size="sm" [heading]="'voicePipelines.shared.' + part.name | transloco"
+          [question]="part.name === 'sentences' ? ('voicePipelines.shared.sentencesInfo' | transloco) : ''" [(expanded)]="open[part.name]">
+          <app-voice-settings [settings]="part.top" [choices]="choices()" [engine]="engine()" [readOnly]="readOnly()" [errors]="errors()"
+            (changed)="changed.emit($event)" />
+          <h4>{{ 'voicePipelines.stage.advanced' | transloco }}</h4>
+          <app-voice-settings [settings]="part.advanced" [choices]="choices()" [engine]="engine()" [readOnly]="readOnly()" [errors]="errors()"
+            (changed)="changed.emit($event)" />
+        </app-expander>
+      }
     </section>
   `,
   styles: [`
@@ -86,6 +87,7 @@ interface Lost {
     app-voice-stage, section { padding-top: 1rem; border-top: 1px solid var(--border-hairline); }
     section { display: flex; flex-direction: column; gap: 0.75rem; }
     h3 { margin: 0; font-size: 1rem; }
+    h4 { margin: 1rem 0 0.75rem; font-size: 0.875rem; }
     p { margin: 0; font-size: 0.875rem; overflow-wrap: anywhere; }
     .notice, .warn { padding: 0.5rem 0.75rem; border-radius: var(--radius-control); color: var(--text-primary); }
     .notice { background: var(--info-tint); }
@@ -110,13 +112,15 @@ export class VoiceStagesComponent {
   protected readonly copyable = computed(() => this.installed().some(({engine}) => engine));
   protected readonly talk = computed(() => {
     const settings = talkSettings(this.choices());
-    const [turns, rest] = [settings.filter(({path}) => path.includes('.')), settings.filter(({path}) => !path.includes('.'))];
-    return {
-      turns, top: rest.filter(({node}) => node.kind === 'enum'), sentences: rest.filter(({node}) => node.kind !== 'enum'),
-    };
+    const part = (name: 'turns' | 'sentences', all: VoiceSetting[]) =>
+      ({name, all, top: all.filter(({advanced}) => !advanced), advanced: all.filter(({advanced}) => advanced)});
+    const top = settings.filter(({node}) => node.kind === 'enum');
+    return {top, parts: [
+      part('turns', settings.filter(({path}) => path.includes('.'))),
+      part('sentences', settings.filter((setting) => !setting.path.includes('.') && !top.includes(setting))),
+    ]};
   });
-  protected readonly turnsOpen = this.opensFor(() => this.talk().turns);
-  protected readonly sentencesOpen = this.opensFor(() => this.talk().sentences);
+  protected readonly open = {turns: this.opensFor(0), sentences: this.opensFor(1)};
 
   protected readonly lost = signal<Partial<Record<VoiceStage, Lost>>>({});
   protected readonly copied = signal<(InstalledVoice & {before: VoiceDraft}) | null>(null);
@@ -158,9 +162,9 @@ export class VoiceStagesComponent {
   }
 
   /** Whether a closed part is open: a refused setting in it must be seen. */
-  private opensFor(settings: () => ReturnType<typeof talkSettings>) {
+  private opensFor(part: number) {
     return linkedSignal<boolean, boolean>({
-      source: () => refusedAmong(settings(), this.engine(), this.errors()),
+      source: () => refusedAmong(this.talk().parts[part].all, this.engine(), this.errors()),
       computation: (refused, before) => refused || (before?.value ?? false),
     });
   }

@@ -4060,11 +4060,12 @@
       "window": "Reads {{tokens}} tokens at once. That is its context window; an admin sets it under Admin → Models.",
       "notTaken": "Can't be set for this model: {{names}}.",
       "notSent": "Stored but not sent, because this model doesn't take it: {{names}}.",
+      "notTold": "Set for the whole talk, but this model isn't told: {{names}}.",
       "unlisted": "This model is not available to you, or no longer exists. Its settings stay stored.",
       "unchoosable": "{{count}} can't be chosen. Why?",
       "cannotChoose": "{{label}} (can't be chosen)",
-      "resetOne": "1 setting went with “{{model}}”.",
-      "reset": "{{n}} settings went with “{{model}}”.",
+      "resetOne": "1 setting of “{{model}}” was removed.",
+      "reset": "{{n}} settings of “{{model}}” were removed.",
       "advanced": "Advanced",
       "set": "{{n}} set",
       "unset": "Where it says “Not set”, the value in brackets counts. Without one, nothing is sent and the server decides.",
@@ -4110,11 +4111,11 @@
           "hint": "Names and words it should recognise, as a text."
         },
         "keywords": {
-          "label": "Words to know",
+          "label": "Word list",
           "hint": "One per line: names and words it should recognise."
         },
         "keyterms": {
-          "label": "Words to know",
+          "label": "Word list",
           "hint": "One per line, up to 5 words and 50 characters each. ElevenLabs charges 20 % more with them."
         },
         "no_verbatim": {
@@ -4215,7 +4216,7 @@
         },
         "speech_timeout_secs": {
           "label": "Fixed pause",
-          "hint": "In seconds, when the setting above is off."
+          "hint": "In seconds, when “Hear whether a sentence is finished” is off."
         },
         "vad_confidence": {
           "label": "How sure it must be that somebody speaks"

@@ -75,6 +75,15 @@ describe('VoiceSettingComponent', () => {
     expect(prop('app-form-field', 'hint')).toBe('Low: steady. High: more varied. From 0 to 2.');
   });
 
+  it("keeps the schema's English words for a setting it has none for", () => {
+    const setting = all.find((each) => each.path === 'failed_turn')!;
+    expect(setting.node.description).toBeTruthy();
+    expect(mount(VoiceSettingComponent, {setting}, 'de-DE').prop('app-form-field', 'hint')).toBe('');
+    TestBed.resetTestingModule();
+    const newer = mount(VoiceSettingComponent, {setting: {...setting, texts: 'talk.newer'}}, 'de-DE');
+    expect(newer.prop('app-form-field', 'hint')).toBe(setting.node.description);
+  });
+
   it('invents nothing where it does not know what counts', () => {
     expect(draw('tts.settings.speed').prop('app-input', 'placeholder')).toBe('Not set');
   });
@@ -126,7 +135,7 @@ describe('VoiceSettingComponent', () => {
     TestBed.resetTestingModule();
     expect(draw('hold_phrases', [], ['One moment.']).prop('app-textarea', 'placeholder')).toBe('None');
     TestBed.resetTestingModule();
-    expect(draw('filler', '', 'One moment.').prop('app-input', 'placeholder')).toBe('Nothing is said');
+    expect(draw('filler', '', 'One moment.').prop('app-textarea', 'placeholder')).toBe('Nothing is said');
   });
 });
 
@@ -218,11 +227,13 @@ describe('VoiceStageComponent', () => {
   it('hides what the model does not take, names it, and says when it is stored all the same', () => {
     const {root, prop} = draw('tts', {tts: {model: 'eleven_v4_turbo', voice: 'v-41', settings: {speed: 1.1}}});
     expect((prop('app-voice-settings', 'settings') as {name: string}[]).map(({name}) => name)).toEqual(['stability', 'similarity_boost']);
-    expect(facts(root).slice(1)).toEqual(["Can't be set for this model: Speed, Style, Speaker boost.", "Stored but not sent, because this model doesn't take it: Speed."]);
+    expect(facts(root).slice(1)).toEqual(["Can't be set for this model: Style, Speaker boost.", "Stored but not sent, because this model doesn't take it: Speed."]);
   });
 
   it('says that a setting of the talk has no effect here', () => {
-    expect(facts(draw('tts').root)).toContain("Can't be set for this model: Clone strength, Language.");
+    expect(facts(draw('tts').root).slice(1)).toEqual([
+      "Can't be set for this model: Clone strength.", "Set for the whole talk, but this model isn't told: Language.",
+    ]);
   });
 
   it('keeps a stored model that is not offered, without settings it does not know', () => {
@@ -250,7 +261,7 @@ describe('VoiceStageComponent', () => {
 
   it('says how many settings went, and gives them back', () => {
     const {root, events} = draw('llm', DRAFT, {reset: {count: 2, model: 'Gemma'}});
-    expect(root.querySelector('.notice')?.textContent).toContain('2 settings went with “Gemma”.');
+    expect(root.querySelector('.notice')?.textContent).toContain('2 settings of “Gemma” were removed.');
     root.querySelector('.notice app-button')!.dispatchEvent(new CustomEvent('clicked'));
     expect(events['undone']).toHaveLength(1);
   });
@@ -339,10 +350,12 @@ describe('VoiceStagesComponent', () => {
     expect([...root.querySelectorAll('app-expander')].map((each) => (each as unknown as {expanded: boolean}).expanded)).toEqual([true, false]);
   });
 
-  it('draws every setting of the talk once', () => {
+  it('draws every setting of the talk once, those few people need last', () => {
     const {root} = draw();
     const parts = [...root.querySelectorAll('app-voice-settings')].map((part) => (part as unknown as {settings: {path: string}[]}).settings.map(({path}) => path));
     expect(parts[0]).toEqual(['language']);
+    expect(parts[1]).toEqual(['turn.smart_turn_stop_secs', 'barge_in.min_speech_secs', 'barge_in.min_words', 'barge_in.backchannels']);
+    expect(parts[4]).toEqual(['hold_max', 'hold_later_secs']);
     expect(parts.flat().sort()).toEqual(talkSettings(CHOICES).map(({path}) => path).sort());
   });
 });

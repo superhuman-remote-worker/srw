@@ -40,7 +40,8 @@ let nextId = 0;
       <p class="what">{{ 'voicePipelines.kind.' + base() + '.what' | transloco }}</p>
 
       @if (base() === 'pipeline') {
-        <app-radio-group orientation="vertical" [attr.aria-label]="'voicePipelines.kind.pipeline.source.label' | transloco" [disabled]="readOnly()"
+        <h3 [id]="id('source')">{{ 'voicePipelines.kind.pipeline.source.label' | transloco }}</h3>
+        <app-radio-group orientation="vertical" [attr.aria-labelledby]="id('source')" [disabled]="readOnly()"
           [value]="kind" (valueChange)="choose($event)">
           @for (k of pipelines; track k) {
             <app-radio [value]="k">{{ 'voicePipelines.kind.pipeline.source.' + k | transloco }}</app-radio>
@@ -103,6 +104,7 @@ let nextId = 0;
   `,
   styles: [`
     :host { display: flex; flex-direction: column; gap: 0.75rem; }
+    h3 { margin: 0.25rem 0 0; font-size: 0.875rem; }
     .what, .missing { margin: 0; font-size: 0.875rem; color: var(--text-secondary); }
     .refused { margin: 0; font-size: 0.875rem; color: var(--danger); }
     .missing { padding: 0.5rem 0.75rem; border-radius: var(--radius-control); background: var(--warning-tint); color: var(--text-primary); }

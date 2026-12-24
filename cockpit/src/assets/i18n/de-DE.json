@@ -4060,11 +4060,12 @@
       "window": "Liest {{tokens}} Tokens auf einmal. Das ist sein Kontextfenster; ein Administrator legt es unter Administration → Modelle fest.",
       "notTaken": "Bei diesem Modell nicht einstellbar: {{names}}.",
       "notSent": "Gespeichert, aber nicht gesendet, weil dieses Modell es nicht annimmt: {{names}}.",
+      "notTold": "Für das ganze Gespräch gesetzt, aber dieses Modell erfährt es nicht: {{names}}.",
       "unlisted": "Dieses Modell ist für Sie nicht verfügbar, oder es gibt es nicht mehr. Seine Einstellungen bleiben gespeichert.",
       "unchoosable": "{{count}} nicht wählbar. Warum?",
       "cannotChoose": "{{label}} (nicht wählbar)",
-      "resetOne": "1 Einstellung ging mit „{{model}}“.",
-      "reset": "{{n}} Einstellungen gingen mit „{{model}}“.",
+      "resetOne": "1 Einstellung von „{{model}}“ wurde entfernt.",
+      "reset": "{{n}} Einstellungen von „{{model}}“ wurden entfernt.",
       "advanced": "Erweitert",
       "set": "{{n}} gesetzt",
       "unset": "Wo „Nicht gesetzt“ steht, gilt der Wert in Klammern. Ohne einen wird nichts gesendet und der Server entscheidet.",
@@ -4110,11 +4111,11 @@
           "hint": "Namen und Wörter, die es erkennen soll, als Text."
         },
         "keywords": {
-          "label": "Bekannte Wörter",
+          "label": "Wortliste",
           "hint": "Je Zeile eines: Namen und Wörter, die es erkennen soll."
         },
         "keyterms": {
-          "label": "Bekannte Wörter",
+          "label": "Wortliste",
           "hint": "Je Zeile ein Eintrag mit höchstens 5 Wörtern und 50 Zeichen. ElevenLabs berechnet damit 20 % mehr."
         },
         "no_verbatim": {
@@ -4142,7 +4143,7 @@
         },
         "max_output_tokens": {
           "label": "Längste Antwort",
-          "hint": "In Tokens; 100 Tokens sind etwa 75 Wörter."
+          "hint": "In Tokens; 100 Tokens sind etwa 60 Wörter."
         },
         "top_p": {
           "label": "Top-p",
@@ -4215,7 +4216,7 @@
         },
         "speech_timeout_secs": {
           "label": "Feste Pause",
-          "hint": "In Sekunden, wenn die Einstellung darüber aus ist."
+          "hint": "In Sekunden, wenn „Hören, ob ein Satz zu Ende ist“ aus ist."
         },
         "vad_confidence": {
           "label": "Wie sicher es sein muss, dass jemand spricht"

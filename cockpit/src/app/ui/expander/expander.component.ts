@@ -52,6 +52,7 @@ let nextExpanderId = 0;
   styleUrl: './expander.component.scss',
   host: {
     '[attr.data-expanded]': 'expanded() || null',
+    '[attr.data-size]': 'size()',
   },
 })
 export class AppExpanderComponent {
@@ -64,6 +65,8 @@ export class AppExpanderComponent {
   /** Short status next to the title ("Project default", "2 changes"). */
   chip = input('');
   chipTone = input<BadgeTone>('neutral');
+  /** `sm`: a part inside a section, with a title no larger than the section's own. */
+  size = input<'sm' | 'md'>('md');
   /** Material icon name for the leading glyph. */
   icon = input('');
   expanded = model(false);

@@ -1,5 +1,5 @@
 import {ChangeDetectionStrategy, Component, computed, inject, input, linkedSignal, output} from '@angular/core';
-import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
+import {TranslocoService} from '@jsverse/transloco';
 import {AppFormFieldComponent} from '../../ui/form-field';
 import {AppInputComponent} from '../../ui/input';
 import {AppSelectComponent} from '../../ui/select';
@@ -8,9 +8,6 @@ import {VoiceSetting, linesOf, problemOf} from './voice-stages';
 import {problemText} from './voice-texts';
 
 let nextId = 0;
-
-/** Texts longer than this get more than one line. */
-const ONE_LINE = 200;
 
 /**
  * One setting of a voice, drawn from its schema. Where nothing is set it says
@@ -21,7 +18,7 @@ const ONE_LINE = 200;
   selector: 'app-voice-setting',
   standalone: true,
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [TranslocoPipe, AppFormFieldComponent, AppInputComponent, AppSelectComponent, AppTextareaComponent],
+  imports: [AppFormFieldComponent, AppInputComponent, AppSelectComponent, AppTextareaComponent],
   template: `
     <app-form-field [forId]="id" [label]="label()" [hint]="hint()" [error]="refusal()">
       @switch (control()) {
@@ -31,17 +28,14 @@ const ONE_LINE = 200;
             @for (option of options(); track $index) { <option [value]="'' + $index">{{ option.label }}</option> }
           </app-select>
         }
-        @case ('lines') {
-          <app-textarea [inputId]="id" [value]="text()" [rows]="4" [invalid]="!!refusal()" [disabled]="readOnly()" [placeholder]="unset()"
-            (valueChange)="type($event)" />
-        }
-        @case ('text') {
-          <app-textarea [inputId]="id" [value]="text()" [rows]="3" [invalid]="!!refusal()" [disabled]="readOnly()" [placeholder]="unset()"
-            (valueChange)="type($event)" />
+        @case ('number') {
+          <app-input [inputId]="id" type="number" [step]="node().integer ? 1 : 0.05" [value]="text()" [invalid]="!!refusal()"
+            [disabled]="readOnly()" [placeholder]="unset()" (valueChange)="type($event)" />
         }
         @default {
-          <app-input [inputId]="id" [type]="control() === 'number' ? 'number' : 'text'" [step]="step()" [value]="text()" [invalid]="!!refusal()"
-            [disabled]="readOnly()" [placeholder]="unset()" (valueChange)="type($event)" />
+          <!-- A text gets lines too: what counts when none is set must be readable on a phone. -->
+          <app-textarea [inputId]="id" [value]="text()" [rows]="control() === 'lines' ? 4 : 2" [invalid]="!!refusal()" [disabled]="readOnly()"
+            [placeholder]="unset()" (valueChange)="type($event)" />
         }
       }
     </app-form-field>
@@ -62,16 +56,13 @@ export class VoiceSettingComponent {
   readonly changed = output<unknown>();
 
   protected readonly id = `srw-voice-setting-${nextId++}`;
-  private readonly node = computed(() => this.setting().node);
+  protected readonly node = computed(() => this.setting().node);
   private readonly choices = computed<unknown[]>(() => (this.node().kind === 'boolean' ? [true, false] : this.node().options));
   protected readonly control = computed(() => {
-    const {kind, maxLength} = this.node();
+    const {kind} = this.node();
     if (kind === 'boolean' || kind === 'enum') return 'choice';
-    if (kind === 'list') return 'lines';
-    if (kind === 'number') return 'number';
-    return maxLength !== null && maxLength > ONE_LINE ? 'text' : 'line';
+    return kind === 'list' ? 'lines' : kind === 'number' ? 'number' : 'text';
   });
-  protected readonly step = computed(() => (this.control() !== 'number' ? null : this.node().integer ? 1 : 0.05));
   protected readonly chosen = computed(() => {
     const index = this.choices().indexOf(this.value());
     return index < 0 ? '' : String(index);
@@ -94,7 +85,9 @@ export class VoiceSettingComponent {
     const range = min === null && max === null ? '' : problemText(this.transloco, {
       reason: 'out_of_range', ...(min !== null && {min}), ...(max !== null && {max}),
     });
-    return [this.said('hint') ?? this.node().description ?? '', range].filter(Boolean).join(' ');
+    // The schema's words are English: they only stand in for a setting this page has none for.
+    const hint = this.said('hint') ?? (this.said('label') ? '' : this.node().description);
+    return [hint, range].filter(Boolean).join(' ');
   }
 
   protected unset(): string {
