@@ -286,10 +286,15 @@
                 [disabled]="ed.readOnly || (ed.triggerType !== 'live' && ed.useDefaultConnectors)"
                 (settingsChange)="onConnectorChange()" (retry)="retryConnectors()" />
               <app-workspace-picker role="job" [projectId]="ed.projectId" [disabled]="ed.readOnly"
+                [preview]="workspacePreview()" [recommendation]="workspaceRecommendation()" [recommendedBy]="recommendedBy()"
                 [choice]="ed.workspaceChoice" (choiceChange)="updateEditor('workspaceChoice', $event)"
                 [showNetwork]="true" [networkPreview]="ed.projectId ? null : networkPreview()"
                 [networkStored]="ed.storedNetworkTier"
-                [networkTier]="ed.networkTier" (networkTierChange)="updateEditor('networkTier', $event)" />
+                [networkTier]="ed.networkTier" (networkTierChange)="updateEditor('networkTier', $event)">
+                @if (workspaceKeepsTalkWaiting()) {
+                  <p class="workspace-wait" data-testid="automation-workspace-wait">{{ 'automations.editor.workspaceWait' | transloco }}</p>
+                }
+              </app-workspace-picker>
           </div>
           <label class="field">
             <span class="field-label">{{ 'automations.editor.enabled' | transloco }}</span>

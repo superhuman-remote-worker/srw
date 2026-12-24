@@ -39,8 +39,10 @@ from orchestrator.services.live.voice_models import (
 from shared.runtime.core.srw_manifest_config import SRW_HARNESS_ADAPTER
 from shared.runtime.live.live_block import (
     IS_A_VOICE,
+    PRIMARY_KEY,
     LiveBlockError,
     Voice,
+    find_live_entry,
     has_stages,
     is_live,
     live_entries,
@@ -68,6 +70,17 @@ class NamedVoice:
     default_voice: str | None = None
     #: What a person calls a stored voice; an inline one has no such name.
     name: str | None = None
+    #: One of the installation's two voices: nobody chose it for this job.
+    default: bool = False
+
+    def speaks_in(self, agent: Any) -> bool:
+        """Whether the job with this resolved configuration has it. The
+        installation's primary voice gives way to one the expert has."""
+        if not self.voice.primary:
+            return True
+        found = find_live_entry(agent)
+        live = found[1].get("live") if found is not None else None
+        return isinstance(live, Mapping) and bool(live.get(PRIMARY_KEY))
 
 
 def called(name: str) -> str:

@@ -38,12 +38,22 @@ SELECT image_digest FROM connector_driver_identities
 
 
 class LivePodError(Exception):
-    """The pod could not take the request (not ready, refused, timed out)."""
+    """The pod could not take the request (not ready, refused, timed out).
+    ``backup``: ``{status, code}`` of the backup voice, when the engine refused
+    that one too."""
 
-    def __init__(self, message: str, *, status: int = 0, code: str | None = None):
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: int = 0,
+        code: str | None = None,
+        backup: dict[str, Any] | None = None,
+    ):
         super().__init__(message)
         self.status = status
         self.code = code
+        self.backup = backup
 
 
 @dataclass(frozen=True)
@@ -132,6 +142,9 @@ class LivePodClient:
                     else response.status_code
                 ),
                 code=code if isinstance(code, str) else None,
+                backup=(
+                    error["backup"] if isinstance(error.get("backup"), dict) else None
+                ),
             )
         return answer
 

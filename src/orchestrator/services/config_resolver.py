@@ -282,7 +282,8 @@ def resolve_config(
     (browser_live_talk.md §4.11): the voice it speaks with, already looked up
     and checked, and what it adds to what the voice should know. They are no
     layer: the voice takes the place of the live entry's ``engine`` and
-    ``prompt`` in the resolved roster and changes nothing else. Without them
+    ``prompt`` in the resolved roster and changes nothing else (the
+    installation's primary voice only where the entry has none). Without them
     the result is the same as before they existed.
 
     ``skills`` is the runner's default skill list (``gather_in_scope_skills``)

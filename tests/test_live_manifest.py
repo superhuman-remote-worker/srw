@@ -154,6 +154,8 @@ class _Conn:
 class _DB:
     def __init__(self, connector: Any, rows: list[Any] | None = None) -> None:
         self.get_datasource = AsyncMock(return_value=connector)
+        # No default voices.
+        self.get_system_setting = AsyncMock(return_value=None)
         self.conn = _Conn(rows or [])
 
     @contextlib.asynccontextmanager

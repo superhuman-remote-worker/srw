@@ -798,6 +798,7 @@
       "voiceKnows": "What the voice should know",
       "voiceKnowsInfo": "What the voice should know: its role, facts, opening hours, prices. How it speaks belongs to the voice pipeline.",
       "voiceKnowsPlaceholder": "For example: “You answer for a small hotel. Breakfast is from 7 to 10:30. The pool closes at 9 pm.”",
+      "workspaceWait": "The voice speaks right away, but the agent can answer questions only after the workspace has started: 40 to 60 seconds in our tests, about 10 without a workspace.",
       "onDemandNote": "No schedule. It runs when you choose Run now, or when another system starts it through the API.",
       "incomingLive": "Incoming live session",
       "liveConnectors": "Live connectors",
@@ -944,6 +945,10 @@
       "steering": "Steering:",
       "followUps": "Follow-ups after the session",
       "voice": "Voice: {{name}}",
+      "backup": {
+        "start": "The backup voice {{name}} spoke from the start, because the first one failed: {{reason}}",
+        "since": "The backup voice {{name}} spoke from {{time}}, because the first one failed: {{reason}}"
+      },
       "direction": {
         "inbound": "Incoming",
         "outbound": "Outgoing",
@@ -3995,7 +4000,8 @@
       "none": "Nothing uses this voice yet.",
       "type": {
         "automation": "Automation",
-        "expert": "Expert"
+        "expert": "Expert",
+        "default": "System default"
       }
     },
     "editor": {

@@ -216,6 +216,8 @@ async function answerApi(req, res, method, pathname, query) {
   }
   // ---- the voices, and the automation that names one ----
   const body = method === 'GET' ? null : await readJson(req);
+  // Asks what a job would get and changes nothing: the installation's defaults.
+  if (method === 'POST' && pathname === '/api/persistent/tool-groups/preview') return json(res, 200, PREVIEW);
   if (body) state.saved.push({request: `${method} ${pathname}`, body});
   const {refuseSave} = state.scenario;
   if (refuseSave && body && method !== 'DELETE') return json(res, refuseSave.status, {detail: refuseSave.detail});
@@ -228,26 +230,24 @@ async function answerApi(req, res, method, pathname, query) {
       voice_if_none: {from: 'line', name: 'marin', model: 'gpt-live-1.1', problem: null},
     });
   }
+  if (method === 'POST' && pathname === '/api/automations') return json(res, 201, {...automations()[0], ...body});
   if (method !== 'GET') return false;
+  const expert = EXPERTS.find(({id}) => pathname === `/api/experts/${id}`);
+  if (expert) return json(res, 200, expert);
 
   switch (pathname) {
     // ---- the Automations page ----
     case '/api/automations':
       return json(res, 200, automations());
     case '/api/experts':
-      return json(res, 200, [
-        {
-          id: 'worker', name: 'worker', display_name: 'Worker', description: '', icon: 'smart_toy', color: '#4b6bfb',
-          tags: ['worker'], source: 'bundled', storage_kind: 'bundled', expert_type: 'worker',
-        },
-      ]);
+      return json(res, 200, EXPERTS.map(({workspace_preference: _, ...row}) => row));
     case '/api/datasources':
     case '/api/datasources/eligible':
       return json(res, 200, [LINE]);
     case `/api/datasources/${LINE_ID}`:
       return json(res, 200, LINE);
     case '/api/resources': // The workspace templates to choose from.
-      return json(res, 200, {resources: []});
+      return json(res, 200, {resources: query.get('scope_kind') === 'Catalog' ? WORKSPACES : []});
     case '/api/projects':
       return json(res, 200, [PROJECT]);
     case `/api/projects/${PROJECT_ID}`:
@@ -349,6 +349,35 @@ const STARTED = new Date(Date.now() - 20_000).toISOString();
 const LINE = {
   id: LINE_ID, name: 'Reception line', type: 'gpt_live_sip', description: null, connection_url: null, read_only: false,
   project_id: null, created_by: USER_ID, created_at: '2026-11-01T00:00:00Z', updated_at: '2026-11-01T00:00:00Z',
+};
+/** The second one answers from what it knows and recommends no workspace. */
+const EXPERTS = [
+  ['worker', 'Worker', null],
+  ['front-desk', 'Front desk and concierge of the Grand Hotel by the lake', {backend: 'none'}],
+].map(([id, display_name, workspace_preference]) => ({
+  id, name: id, display_name, description: '', icon: 'smart_toy', color: '#4b6bfb', tags: ['worker'], source: 'bundled',
+  storage_kind: 'bundled', expert_type: 'worker', workspace_preference, config: {}, instructions: null,
+}));
+const WORKSPACES = [
+  ['virtual', {backend: 'virtual'}],
+  ['container-full', {
+    backend: 'sandbox', environment: {image: 'registry.fixture.invalid/hotel/workspace-with-office-and-browser:2026.12'},
+    resources: {cpu: 2, memory: '4Gi', disk: '20Gi'},
+  }],
+].map(([name, spec], i) => ({
+  uid: `cccccccc-0000-4000-8000-00000000000${i + 1}`, resourceVersion: 1, installationManaged: true, managedBy: null,
+  resource: {apiVersion: 'srw/v1alpha1', kind: 'WorkspaceTemplate', metadata: {name, scope: {kind: 'Catalog', name: 'shared'}}, spec},
+}));
+const PREVIEW = {
+  categories: {},
+  workspace: {
+    backend: 'sandbox', source: 'default', binding: null, template_name: 'container-full',
+    sources: {tier: 'installation', template: 'builtin'},
+  },
+  network: {
+    stored: null, effective: {tier: 'internet-only', source: 'installation'}, installation: 'internet-only',
+    choices: [{tier: 'no-internet', allowed: true}, {tier: 'internet-only', allowed: true}, {tier: 'home-allowed', allowed: false}],
+  },
 };
 const PROJECT = {
   id: PROJECT_ID, name: "Ada's Project", status: 'active', is_default: true, user_role: 'owner',

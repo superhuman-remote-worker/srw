@@ -92,7 +92,12 @@ func (d *driver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			reply(w, 502, map[string]any{"error": s.failure})
 			return
 		}
-		reply(w, 200, map[string]any{"status": s.snapshot().Status})
+		answer := map[string]any{"status": s.snapshot().Status}
+		if s.switched != nil {
+			// The backup speaks, and why the call's own voice does not.
+			answer["backup"] = s.switched
+		}
+		reply(w, 200, answer)
 		return
 	}
 	if !strings.HasPrefix(r.URL.Path, "/v1/sessions/") {
