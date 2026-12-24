@@ -26,6 +26,7 @@ from orchestrator.services.vm_rootdisk_use import of_the_vm_before
 from orchestrator.services.workspace_suspension import WorkspaceSuspensionService
 from tests.test_job_vm_final_save_real_postgres import _delete_by_person
 from tests.test_session_vm_never_made_real_postgres import (
+    CREATED_BY,
     MADE_FOR,
     Installation,
     Namespace,
@@ -90,7 +91,31 @@ class Cluster(Namespace):
                 owner["uid"] = made["metadata"]["uid"]
             else:
                 self.make_claim(made)["status"]["phase"] = "Bound"
+        if plural == "virtualmachines":
+            self.make_its_disks(made["metadata"], made["spec"])
         return copy.deepcopy(made)
+
+    def make_its_disks(self, vm, spec):
+        """KubeVirt makes the DataVolumes in the spec of a VM. They go with the VM."""
+        for template in spec.get("dataVolumeTemplates", ()):
+            name = template["metadata"]["name"]
+            if ("datavolumes", name) in self.objects:
+                continue
+            volume = self.put("datavolumes", name)
+            volume["status"]["phase"] = "ImportScheduled"
+            volume["metadata"]["labels"] = {
+                **template["metadata"].get("labels", {}),
+                CREATED_BY: vm["uid"],
+            }
+            volume["metadata"]["ownerReferences"] = [
+                {
+                    "kind": "VirtualMachine",
+                    "name": vm["name"],
+                    "uid": vm["uid"],
+                    "controller": True,
+                }
+            ]
+            self.make_claim(volume)["status"]["phase"] = "Bound"
 
     def disk_reads(self, owner, volume, claim, **annotations):
         """How the DataVolume and its claim stand from now on."""

@@ -19,18 +19,22 @@ from shared.pinned_vm_creation_retirement import (
     ONLY_WANTED_VM_SQL,
     vm_was_only_wanted,
 )
+from tests import test_vm_upgrade_lane_real_postgres as upgrade
 from tests.test_job_gets_its_next_vm_real_postgres import (
     Dispatcher,
+    _has_an_execution,
     _write,
     db as _db_fixture,
     lanes,
 )
 from tests.test_job_vm_never_made_real_postgres import (
     THEN,
+    Job,
     _goes_on,
     _job,
     no_wait,  # noqa: F401
 )
+from tests.test_silent_vm_replaced_real_postgres import _the_next_vm_is_made
 from tests.test_vm_lifecycle_cleanup_real_postgres import (
     _schema_applied,  # noqa: F401
     controller_settings,  # noqa: F401
@@ -38,6 +42,7 @@ from tests.test_vm_lifecycle_cleanup_real_postgres import (
     postgres_db_fixture,  # noqa: F401
     profiled_idle_image_policy,  # noqa: F401
 )
+from vm_controller import controller as controller_module
 
 db = _db_fixture
 
@@ -158,6 +163,58 @@ async def test_a_resume_gets_its_first_vm(
     vm = await Dispatcher(monkeypatch, job).passes()
     assert (vm["status"], vm["rootdisk_pvc_uid"]) == ("created", job.disk_uid)
     assert vm["upgrade_command"] == WANTED["upgrade_command"]
+
+
+async def _moved_to_a_vm(db, monkeypatch, tmp_path, lane, kept):
+    """By the real upgrade, from the container that it ran in."""
+    owner = await upgrade._waiting_job(db, lane=lane)
+    answer = await upgrade._operations(db, tmp_path).upgrade_job_to_vm_internal(
+        str(owner)
+    )
+    assert answer["status"] == "approved_vm_upgrade"
+    await _has_an_execution(db, owner)
+    # The agent in the container has let it go. A Resume waits for that.
+    await db.execute(
+        "UPDATE jobs SET context=context-'_workspace_dispatch_authority' WHERE id=$1",
+        owner,
+    )
+    job = Job(db, monkeypatch, "job", owner)
+    monkeypatch.setattr(controller_module, "VM_PERSISTENT_ROOTDISK", kept)
+    monkeypatch.setenv("VM_PERSISTENT_ROOTDISK", str(kept).lower())
+    containers = AsyncMock(return_value=["container deleted"])
+    monkeypatch.setattr(thread_retirement, "_release_job_container", containers)
+    return job, containers
+
+
+@pytest.mark.asyncio
+@lanes
+@pytest.mark.parametrize("kept", [True, False], ids=["disk_kept", "disk_goes"])
+@pytest.mark.parametrize("status", ["paused", "failed", "cancelled"])
+async def test_a_job_moved_to_a_vm_gets_a_durable_one(
+    db, monkeypatch, tmp_path, status, kept, lane
+):
+    job, containers = await _moved_to_a_vm(db, monkeypatch, tmp_path, lane, kept)
+    monkeypatch.setenv("VM_CREATION_RETRY_ENABLED", "true")
+    wanted = await job.record()
+    assert vm_was_only_wanted(wanted)
+    if status == "cancelled":
+        await _cancelled(job, containers)
+        await job.background()
+    elif status == "failed":
+        await db.update_job_status(job.owner, status="failed", error_message="lost")
+    if status != "paused":
+        assert await job.resume(tmp_path) == (200, "queued")
+
+    await Dispatcher(monkeypatch, job).passes()
+
+    asked = await job.record()
+    assert asked["creation_preflight"]["state"] == "queued"
+    assert not job.requests
+    vm = await _the_next_vm_is_made(db, monkeypatch, UUID(job.owner))
+    assert (vm["status"], bool(vm["vm_uid"])) == ("created", True)
+    # What the upgrade wrote stays: the agent goes on with it in the VM.
+    assert wanted.items() <= asked.items() and wanted.items() <= vm.items()
+    assert "last_vm" not in await job.context()
 
 
 @pytest.mark.asyncio

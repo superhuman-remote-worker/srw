@@ -173,7 +173,7 @@ def legacy_failed_vm_generation(vm) -> str | None:
 
 
 def disk_without_a_vm(vm) -> bool:
-    """Whether a Session's record says that there is a disk, and no VM.
+    """Whether this record says that there is a disk, and no VM.
 
     So it is once a creation is proven to have failed, if its record names no VM
     before it: an older version wrote it, or nobody knows whose the disk is. The

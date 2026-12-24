@@ -1785,17 +1785,23 @@ async def test_a_resume_after_the_loss_gets_a_new_disk(db, monkeypatch, tmp_path
     old = await _vm(db, owner)
     await _click_resume(db, tmp_path, owner)
 
-    monkeypatch.setattr(vm_controller, "VM_PERSISTENT_ROOTDISK", True)
-    store, begun = await _begin_next_vm(db, owner)
+    _store, begun = await _begin_next_vm(db, owner)
     assert begun["expected_pvc_uid"] is None
-    [claim] = await store.claim_due(limit=1)
+    assert (await _context(db, owner))["last_vm"] == old
+    vm = await _the_next_vm_is_made(db, monkeypatch, owner)
+    assert vm["rootdisk_pvc_uid"] != old["rootdisk_pvc_uid"]
+
+
+async def _the_next_vm_is_made(db, monkeypatch, owner):
+    """What the controller does with a durable creation on a new disk."""
+    monkeypatch.setattr(vm_controller, "VM_PERSISTENT_ROOTDISK", True)
+    [claim] = await VMCreationPreflightStore(db).claim_due(limit=1)
     resolved = resolve_creation_configuration(
         creation_controller(), claim["request"]
     ) | {"creation_retry_protocol": 1}
-    admitted = await store.complete_resolution(claim, resolved)
+    admitted = await VMCreationPreflightStore(db).complete_resolution(claim, resolved)
 
     assert admitted["expected_pvc_uid"] is None
-    assert (await _context(db, owner))["last_vm"] == old
     generation = admitted["provision_generation"]
     monkeypatch.setattr(
         creation_effects,
@@ -1824,7 +1830,7 @@ async def test_a_resume_after_the_loss_gets_a_new_disk(db, monkeypatch, tmp_path
     vm = await _vm(db, owner)
     assert vm["provision_generation"] == str(generation)
     assert vm["rootdisk_pvc_uid"] == seen["rootdisk"]["pvc"]["metadata"]["uid"]
-    assert vm["rootdisk_pvc_uid"] != old["rootdisk_pvc_uid"]
+    return vm
 
 
 async def _begin_next_vm(db, owner):
