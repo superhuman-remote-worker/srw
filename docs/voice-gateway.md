@@ -323,6 +323,9 @@ wall display, a meeting client or a device opens a WebSocket, sends the sound
 of its microphone and plays the voice. The voice, the live job and its journal
 are the same as for a call. A gateway may serve phone lines, the socket, or both.
 
+A page that calls a line whose voice is GPT-Live needs no gateway: it talks to
+OpenAI directly. See [A line whose voice is GPT-Live](api.md#a-line-whose-voice-is-gpt-live).
+
 A talk has two halves:
 
 1. **A server** asks the gateway for a talk and gets an address and a ticket.

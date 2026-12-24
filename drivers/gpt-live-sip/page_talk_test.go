@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -110,6 +111,30 @@ func TestAPageTalkIsRecordedAndNeverAccepted(t *testing.T) {
 	stream, _ := json.Marshal(replay)
 	if len(replay) != 3 || strings.Contains(string(records), "7741") || strings.Contains(string(stream), "7741") {
 		t.Fatal("the talk's instructions reached the journal or the job's stream")
+	}
+}
+
+// The file is what the orchestrator sends (tests/test_live_direct_unit.py holds
+// its half against it).
+func TestTheOrchestratorsHandoffOfAPageTalk(t *testing.T) {
+	raw, err := os.ReadFile("testdata/page_handoff.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := newFixture(t)
+	status, out := f.request("POST", "/v1/sessions", f.d.cfg.controlToken, json.RawMessage(raw))
+	if status != 200 || out["status"] != "active" {
+		t.Fatal(status, out)
+	}
+	f.d.mu.Lock()
+	s := f.d.sessions["5b1f6a0e-2d53-4c55-9a55-0d6b6f0f7a11"]
+	f.d.mu.Unlock()
+	began := time.Date(2026, 12, 24, 9, 15, 42, 305117000, time.UTC)
+	if s == nil || !s.h.page() || !s.view.AcceptedAt.Equal(began) || s.h.ProviderID != "rtc_page_7741" || *s.h.Limits.MaxDuration != 240 || *s.h.Limits.Fallback != 6 {
+		t.Fatalf("%+v", s)
+	}
+	for _, path := range f.engineRequests() {
+		t.Fatal("asked the engine for", path)
 	}
 }
 
