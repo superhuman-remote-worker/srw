@@ -475,6 +475,29 @@ async def test_a_page_that_closes_its_socket_hangs_up(opened):
 
 
 @pytest.mark.asyncio
+async def test_a_page_that_stops_reading_is_closed(opened, monkeypatch):
+    """Its own sound keeps the heartbeat quiet, so what is sent to it would
+    pile up for as long as the voice talks."""
+    monkeypatch.setattr("voice_gateway.audio_socket.STALLED_S", 0.3)
+    monkeypatch.setattr("voice_gateway.audio_socket.CLOSE_S", 0.2)
+    channel = await opened()
+    session = await talk(channel)
+    port = channel.pages.ports[session.id]
+
+    async def stalled(data):
+        await asyncio.sleep(3600)
+
+    port.ws.send_bytes = stalled
+    await session.audio.play(wave(300, 500))
+    async with asyncio.timeout(3):
+        while session.state == "active":
+            await channel.send(session, b"\0" * FRAME_BYTES)
+            await asyncio.sleep(0.02)
+    assert session.close_reason == "connection_lost"
+    await until(lambda: not channel.leftovers())
+
+
+@pytest.mark.asyncio
 async def test_a_page_that_leaves_while_it_rings_ends_it(opened):
     channel = await opened()
     session = await channel.ring()
@@ -644,6 +667,7 @@ async def test_a_phone_and_a_page_talk_at_the_same_time():
     await phone.open()
     try:
         page.api, page.http, page.gateway = phone.api, phone.http, phone.gateway
+        phone.gateway.source = None  # each way in says who it is
         call, visit = await talk(phone), await talk(page)
         await asyncio.gather(
             phone.send(call, wave(440, 200)), page.send(visit, wave(900, 200))
@@ -818,10 +842,24 @@ async def test_a_page_that_lost_some_sound_does_not_leave_the_voice_audible():
     heard = Heard()
     await heard.send(1000)
     heard.after(950)
-    for _ in range(4):
+    heard.port.played(900)
+    assert heard.after(500) == 1000
+    for _ in range(3):
         heard.port.played(900)
+        assert heard.port.played_ms() == 1000
         heard.after(500)
-    assert heard.port.played_ms() == 1000
+
+
+@pytest.mark.asyncio
+async def test_a_flush_overtakes_the_sound_a_slow_page_has_not_taken():
+    heard = Heard()
+    await heard.send(100)
+    heard.port.state("speaking")
+    await heard.port.flush()
+    assert [json.loads(item) for item in heard.port._out] == [
+        {"type": "state", "state": "speaking"},
+        {"type": "flush"},
+    ]
 
 
 @pytest.mark.asyncio

@@ -158,6 +158,9 @@ listen: 0.0.0.0:18440
 api_key_files:
   - /run/srw-voice/api-key
 orchestrator_url: {{ printf "http://%s-orchestrator.%s.svc:8085" (include "srw.fullname" .) .Release.Namespace | quote }}
+{{- if not (kindIs "invalid" $gateway.maxSessions) }}
+max_sessions: {{ $gateway.maxSessions | int }}
+{{- end }}
 lines:
   {{- if not $gateway.lines }} []{{ end }}
   {{- range $gateway.lines }}

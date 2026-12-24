@@ -1114,6 +1114,7 @@ class TestJobWorkspaceOwnership:
         agent._workspace_manager = make_workspace_manager()
         agent._datasource_connections = {}
         agent._datasource_clients = {}
+        agent.config = MagicMock(extra={})
         clone = MagicMock(side_effect=Stop)
         with (
             patch("agent.connectors.checkout.clone_repository_datasources", clone),

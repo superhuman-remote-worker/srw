@@ -465,6 +465,24 @@ It needs NetworkPolicy enforced on the k3d node; its preflight checks that.
 Public reach is probed by address. When the cluster resolver cannot reach its
 upstream, the rows about public names come out inconclusive and say so.
 
+Lookups in a live job (a phone or browser conversation whose job asks an MCP
+server) have a gate that also measures how long the person waits. It plays the
+caller and the voice itself, without sound, and runs the MCP server on your
+machine, so the cluster's pods must reach the address you give it:
+
+```bash
+python scripts/k3d-live-mcp-gate.py                              # prints the plan
+python scripts/k3d-live-mcp-gate.py --run --confirm LOCAL-K3D-DISPOSABLE \
+  --advertise-host "$(docker network inspect k3d-srw -f '{{(index .IPAM.Config 0).Gateway}}')"
+python scripts/k3d-live-mcp-gate.py --compare before.json after.json
+```
+
+To compare a change, run it with `--only measure --label before --out
+before.json`, again with the change deployed, and then with `--compare`. Keep
+`--model`, `--protocol` and `--questions` the same. It needs the phone line
+driver and MCP connectors switched on, and prints how to clean up after an
+interrupted run.
+
 The release archives are built by `scripts/release/build_cli.sh VERSION
 COMMIT OUT_DIR` (six archives, `checksums.txt` and the installer). The same
 sources, version, commit and Go toolchain give the same bytes.

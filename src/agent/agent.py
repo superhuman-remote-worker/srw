@@ -4810,6 +4810,7 @@ class UniversalAgent:
             connector_registry,
             deliveries_from_payload,
         )
+        from agent.connectors.mcp import MCP_SLOT, job_request_meta
         from agent.core.datasource_setup import inject_workspace_facts
 
         ds_configs = (
@@ -4830,6 +4831,7 @@ class UniversalAgent:
                 )
                 else "keep"
             ),
+            request_meta=job_request_meta(self._current_job_id, self.config.extra),
         )
         try:
             await connector_registry().setup_worker(deliveries, connectors)
@@ -4846,8 +4848,6 @@ class UniversalAgent:
         # Discovery finished above; its tools load with the rest. Loop-mode
         # workers are process-reused, so a job without MCP clears the prior
         # job's dynamic registry entries.
-        from agent.connectors.mcp import MCP_SLOT
-
         mcp_manager = datasources_dict.get(MCP_SLOT)
         if mcp_manager is not None:
             try:

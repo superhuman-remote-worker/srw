@@ -633,6 +633,12 @@ def test_who_may_reach_the_socket_can_be_narrowed(tmp_path):
     ]
 
 
+def test_the_talks_at_once_can_be_limited(voice_docs, tmp_path):
+    assert "max_sessions" not in _config(voice_docs)
+    limited = _merge(PAGES_ONLY, {"voiceGateway": {"maxSessions": 3}})
+    assert _config(_docs(tmp_path, limited))["max_sessions"] == 3
+
+
 def test_an_address_and_further_origins_can_be_named(tmp_path):
     named = {
         "publicUrl": "wss://talk.example.org/live-audio",

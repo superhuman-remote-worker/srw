@@ -257,7 +257,7 @@ next two weeks, so it works out "next Monday" by itself. The time zone is
 `Europe/Berlin`); it applies to GPT-Live lines too.
 
 A cascade profile bridges a back office that takes long. While the voice waits
-for an answer and neither side has spoken for `hold_after_secs` (default 5;
+for an answer and neither side has spoken for `hold_after_secs` (default 6;
 0 turns it off), it says one short sentence from `hold_phrases`, never the same
 one twice in a row, at most `hold_max` times (default 2) per wait, then
 `hold_longer` once. The defaults follow the profile's `language`:
@@ -266,7 +266,7 @@ one twice in a row, at most `hold_max` times (default 2) per wait, then
 cascade-gpu:
   engine: cascade
   language: de
-  hold_after_secs: 5
+  hold_after_secs: 6
   hold_max: 2
   hold_phrases: ["Einen kleinen Moment noch, bitte.", "Ich bin gleich so weit."]
   hold_longer: "Es dauert leider etwas länger, bitte bleiben Sie dran."
@@ -505,6 +505,9 @@ sources:
 max_sessions: 10           # optional: talks and calls at once in this gateway
 ```
 
+The chart writes this file; its value for `max_sessions` is
+`voiceGateway.maxSessions`.
+
 `source:` with a single entry still works. A socket entry has these keys:
 
 | Key | Default | Meaning |
@@ -536,6 +539,10 @@ profiles that name the same `base_url` share its places, and the smallest number
 counts. When no place is free, a phone caller hears the busy tone and a new talk
 gets `409 busy`; no job starts. With several profiles the gateway may learn only
 at the accept which one a talk uses, and refuses it then.
+
+Each connector that is called runs in a pod of its own, and an installation runs
+ten of those at once (`connectors.servicePods.maxInstallation`). With more lines
+than that in use, raise it.
 
 ## Privacy
 

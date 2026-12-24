@@ -447,8 +447,9 @@ CONTROL_PLANE_METADATA: Dict[str, Dict[str, Any]] = {
             "report first. The next report is pushed automatically; do not "
             "poll after messaging. For a live voice subagent, reply_to "
             "answers one of its questions (the voice says your message to "
-            "the caller), no reply_to steers the voice, and "
-            "call_action='transfer' hands the caller to a person.",
+            "the caller), no reply_to steers the voice, "
+            "call_action='transfer' hands the caller to a person, and "
+            "then_wait=true returns its next question in the same step.",
             "Steer a live child or durably revive a terminal one.",
         ),
         "function": "message_agent",

@@ -4316,6 +4316,10 @@ voiceGateway:
   # each {name, secretName, key} lands at /run/srw-voice/profiles/<name>,
   # which the profile names as its api_key_file.
   profileSecrets: []
+  # -- Talks and calls at once in this gateway; empty: no limit. One more is
+  # refused as busy before a job starts. A profile's stage has its own limit
+  # for its model server: max_talks.
+  maxSessions: null
   # -- Another way in beside the phone: an audio socket a page, a wall display
   # or a device talks over (https://docs.superhuman-remote-worker.com/voice-gateway/).
   # A gateway may serve it alone, without lines and without Asterisk.
