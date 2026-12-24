@@ -25,9 +25,9 @@ from orchestrator.services.live import direct as direct_talk
 from orchestrator.services.live import retire
 from orchestrator.services.live.ledger import usage_event
 from orchestrator.services.live.instructions import (
-    GPT_LIVE_IDLE_INSTRUCTION,
     WAITING_INSTRUCTION,
     GPT_LIVE_RULES,
+    IDLE_INSTRUCTION,
     LIVE_VOICE_RULES,
 )
 from shared.runtime.live.say_now import say_now
@@ -216,7 +216,7 @@ class TestStart:
             "transport": "webrtc",
             "accept": {"instructions": "", "voice": None},
             "greeting_instruction": handoff["greeting_instruction"],
-            "idle_instruction": say_now(GPT_LIVE_IDLE_INSTRUCTION, MODEL),
+            "idle_instruction": say_now(IDLE_INSTRUCTION, MODEL),
             "waiting_instruction": say_now(WAITING_INSTRUCTION, MODEL),
             "texts": handoff["texts"],
             "limits": {"max_duration_s": 900, "no_job_fallback_s": 8},
