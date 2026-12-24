@@ -42,6 +42,16 @@ spec:
     - host: {{ $cockpitHost }}
       http:
         paths:
+          {{- if include "srw.voiceAudioSocket" . }}
+          # A page's sound goes straight to the voice gateway.
+          - path: /live-audio
+            pathType: Exact
+            backend:
+              service:
+                name: {{ include "srw.voiceGatewayAudioName" . }}
+                port:
+                  number: 18442
+          {{- end }}
           {{- if .Values.auth.bff.sameOriginApi }}
           # Same-origin API: /api, /auth, /ws (control-plane WebSocket), and
           # /p (session-router WebSocket) on the cockpit host route to the

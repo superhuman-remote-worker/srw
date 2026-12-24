@@ -83,6 +83,7 @@ from pipecat.audio.turn.smart_turn.local_smart_turn_v3 import (
 from pipecat.frames.frames import (
     Frame,
     FunctionCallResultProperties,
+    InterruptionWorkerFrame,
     LLMMessagesAppendFrame,
     LLMRunFrame,
 )
@@ -94,6 +95,7 @@ from pipecat.processors.aggregators.llm_response_universal import (
     LLMUserAggregator,
     LLMUserAggregatorParams,
 )
+from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.llm_service import FunctionCallParams
 from pipecat.turns.empty_user_turn import DEFAULT_EMPTY_USER_TURN_INTERRUPTED_PROMPT
 from pipecat.turns.user_stop import (
@@ -151,6 +153,9 @@ logger = logging.getLogger(__name__)
 SETTLE_SECS = 0.3
 #: How often the engine looks at the line.
 WATCH_SECS = 0.1
+#: A pause in the work this short is still "thinking" on a page's display:
+#: between the reply's last word and its sentence reaching the voice.
+THINKING_SECS = 0.5
 #: Failures of one stage in a row that end the call.
 MAX_FAILURES = 2
 #: Handovers refused since the caller's last words after which the LLM is not
@@ -216,6 +221,9 @@ class CascadeEngine:
         self._caller_speaking = False
         self._turn_open = False
         self._last_busy = float("-inf")
+        #: What a page is shown (``_show_state``).
+        self._shown = "listening"
+        self._last_thought = float("-inf")
         #: Hold sentences in the current wait and holding sentences in the
         #: call; the last hold sentence said.
         self._holds = 0
@@ -321,6 +329,14 @@ class CascadeEngine:
         else:
             await self._say_when_free(
                 [LLMMessagesAppendFrame(messages=[message], run_llm=not silent)]
+            )
+
+    async def interrupt(self, session: Session) -> None:
+        """A tap while the voice speaks: what speech over the voice does, but
+        no caller turn begins, so the voice waits for the caller's words."""
+        if self._ready.is_set() and self._worker is not None and not self._stopped:
+            await self._worker.queue_frame(
+                InterruptionWorkerFrame(), FrameDirection.UPSTREAM
             )
 
     async def stop(self, session: Session) -> None:
@@ -792,6 +808,24 @@ class CascadeEngine:
             or bool(self.output and self.output.speaking())
         )
 
+    def _show_state(self) -> None:
+        """Tell a page what the voice is doing (browser_live_talk.md §4.4):
+        ``speaking`` while it is audible and between two of its sentences,
+        ``thinking`` once the caller has finished and nothing is audible yet
+        or while the back office has a question, else ``listening``."""
+        output, now = self.output, time.monotonic()
+        audible = bool(output and output.audible())
+        on_the_way = bool(output and output.speaking())
+        if audible or (on_the_way and self._shown == "speaking"):
+            self._shown, self._last_thought = "speaking", float("-inf")
+        elif self._caller_speaking or self._turn_open:
+            self._shown, self._last_thought = "listening", float("-inf")
+        elif on_the_way or self._pending or (self._llm and self._llm.generating):
+            self._shown, self._last_thought = "thinking", now
+        elif now - self._last_thought >= THINKING_SECS:
+            self._shown = "listening"
+        self._session.status(self._shown)
+
     def _line_free(self) -> bool:
         if self._line_busy():
             self._touch()
@@ -814,6 +848,7 @@ class CascadeEngine:
         try:
             while not self._stopped:
                 await asyncio.sleep(WATCH_SECS)
+                self._show_state()
                 await self._look_at_the_line()
         except asyncio.CancelledError:
             raise

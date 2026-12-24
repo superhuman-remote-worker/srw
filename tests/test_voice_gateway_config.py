@@ -13,7 +13,7 @@ import yaml
 from shared.runtime.live.webhook import sign_webhook as runtime_sign
 from shared.runtime.live.webhook import verify_webhook
 from voice_gateway.config import ConfigError, load_config
-from voice_gateway.server import sign_webhook
+from voice_gateway.server import Gateway, sign_webhook
 
 PYTHON = sys.executable
 SRC = str(Path(__file__).resolve().parents[1] / "src")
@@ -41,6 +41,55 @@ def config_file(tmp_path):
     path = tmp_path / "gateway.yaml"
     path.write_text(yaml.safe_dump(raw))
     return path, raw
+
+
+def test_the_older_source_is_a_list_of_one(config_file):
+    path, raw = config_file
+    assert load_config(path).sources == ({"kind": "scripted"},)
+    path.write_text(yaml.safe_dump({**raw, "source": {"kind": "socket"}}))
+    config = load_config(path)
+    assert config.sources == ({"kind": "socket"},)
+    assert config.source == {"kind": "socket"}
+
+
+@pytest.mark.parametrize("lines", [[], None, "absent"])
+def test_a_gateway_for_pages_alone_needs_no_line(config_file, lines):
+    """What the chart renders with the socket on and no phone."""
+    path, raw = config_file
+    raw = {**raw, "lines": lines}
+    if lines == "absent":
+        del raw["lines"]
+    raw["sources"] = [
+        {
+            "kind": "socket",
+            "listen": "0.0.0.0:18442",
+            "public_url": "wss://srw.example.com/live-audio",
+            "allowed_origins": ["https://srw.example.com"],
+        }
+    ]
+    path.write_text(yaml.safe_dump(raw))
+    config = load_config(path)
+    assert config.lines == {}
+    gateway = Gateway(config)
+    assert gateway.sources == (gateway.socket,)
+    assert gateway.socket.settings.port == 18442
+
+
+def test_a_gateway_has_every_way_in_of_its_config(config_file):
+    path, raw = config_file
+    raw["sources"] = [
+        {"kind": "socket", "listen": "127.0.0.1:18777"},
+        {"kind": "scripted"},
+    ]
+    path.write_text(yaml.safe_dump(raw))
+    gateway = Gateway(load_config(path))
+    assert [type(s).__name__ for s in gateway.sources] == [
+        "SocketSource",
+        "ScriptedCallSource",
+    ]
+    assert gateway.socket is gateway.sources[0]
+    # The test-control API's calls need no page.
+    assert gateway.source is gateway.sources[1]
 
 
 def test_load_relative_secret_files_and_defaults(config_file):
@@ -71,6 +120,22 @@ def test_load_relative_secret_files_and_defaults(config_file):
         ({"profiles": {"bad": {"engine": "scripted", "x": 1}}}, "takes no settings"),
         ({"profiles": {"bad": None}}, "must be a mapping"),
         ({"source": "asterisk"}, "source must"),
+        ({"sources": {"kind": "socket"}}, "sources must be a nonempty list"),
+        ({"sources": []}, "sources must be a nonempty list"),
+        ({"sources": ["socket"]}, "each of sources must be a mapping with a kind"),
+        ({"sources": [{"listen": "127.0.0.1:1"}]}, "each of sources must"),
+        ({"sources": [{"kind": "carrier-pigeon"}]}, "carrier-pigeon|kind must"),
+        (
+            {"source": {"kind": "scripted"}, "sources": [{"kind": "scripted"}]},
+            "give source or sources, not both",
+        ),
+        (
+            {"sources": [{"kind": "scripted"}, {"kind": "socket", "lead_ms": 1}]},
+            r"sources\[1\]: source.lead_ms must",
+        ),
+        ({"sources": [{"kind": "socket"}] * 2}, "sources may name one socket"),
+        ({"lines": [], "sources": [{"kind": "scripted"}]}, "lines must"),
+        ({"lines": {}, "sources": [{"kind": "socket"}]}, "lines must"),
         ({"test_control": "false"}, "true or false"),
         ({"allow_remote_test_control": "yes"}, "true or false"),
         ({"webhook_verify_ssl": "no"}, "true or false"),

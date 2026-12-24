@@ -34,11 +34,16 @@ class Config:
     profiles: dict[str, dict]
     test_control: bool = False
     webhook_verify_ssl: bool = True
-    # Where calls come from: {"kind": "scripted"} or a source's own settings
-    # (sources.py); the source module validates the rest.
-    source: dict = field(default_factory=lambda: {"kind": "scripted"})
-    # Relative secret files in ``source`` resolve against the config file.
+    # Where calls come from: one entry per way in, each its ``kind`` and that
+    # kind's settings (sources.py); the source module validates the rest.
+    sources: tuple[dict, ...] = ({"kind": "scripted"},)
+    # Relative secret files in ``sources`` resolve against the config file.
     base_dir: Path = Path(".")
+
+    @property
+    def source(self) -> dict:
+        """The first way in: all there is in a config with ``source``."""
+        return self.sources[0]
 
 
 def _text(value, label: str) -> str:
@@ -65,6 +70,21 @@ def _boolean(raw: dict, name: str, default: bool) -> bool:
     return value
 
 
+def _sources(raw: dict) -> tuple[dict, ...]:
+    """``sources``, or the older ``source`` as a list of one."""
+    if "sources" not in raw:
+        entries, label = [raw.get("source", {"kind": "scripted"})], "source"
+    elif "source" in raw:
+        raise ConfigError("give source or sources, not both")
+    else:
+        entries, label = raw["sources"], "each of sources"
+    if not isinstance(entries, list) or not entries:
+        raise ConfigError("sources must be a nonempty list")
+    if not all(isinstance(e, dict) and isinstance(e.get("kind"), str) for e in entries):
+        raise ConfigError(f"{label} must be a mapping with a kind")
+    return tuple(entries)
+
+
 def load_config(path: str | Path) -> Config:
     """Load YAML, resolving secret file paths relative to the config file."""
     path = Path(path)
@@ -84,6 +104,7 @@ def load_config(path: str | Path) -> Config:
         "allow_remote_test_control",
         "webhook_verify_ssl",
         "source",
+        "sources",
     }
     if raw.keys() - allowed:
         raise ConfigError("config contains unknown fields")
@@ -135,9 +156,17 @@ def load_config(path: str | Path) -> Config:
         raise ConfigError(
             "orchestrator_url must be an http(s) base URL without credentials, query or fragment"
         ) from None
+    sources = _sources(raw)
+    # A gateway for pages alone needs no line: whoever creates a talk without
+    # one starts its job.
+    lineless = any(entry["kind"] == "socket" for entry in sources)
     lines = raw.get("lines")
-    if not isinstance(lines, list) or not lines:
-        raise ConfigError("lines must be a nonempty list")
+    if lines is None and lineless:
+        lines = []
+    if not isinstance(lines, list) or not (lines or lineless):
+        raise ConfigError(
+            "lines must be a nonempty list (it may be empty with a socket source)"
+        )
     configured = {}
     connectors = set()
     for item in lines:
@@ -174,13 +203,10 @@ def load_config(path: str | Path) -> Config:
     for name in profiles:
         _text(name, "profile name")
     build_engines(profiles, path.parent)
-    source = raw.get("source", {"kind": "scripted"})
-    if not isinstance(source, dict) or not isinstance(source.get("kind"), str):
-        raise ConfigError("source must be a mapping with a kind")
     # Imported here: a source imports the session, which imports this module.
-    from voice_gateway.sources import build_source
+    from voice_gateway.sources import build_sources
 
-    build_source(source, path.parent)
+    build_sources(sources, path.parent)
     return Config(
         host,
         port,
@@ -190,6 +216,6 @@ def load_config(path: str | Path) -> Config:
         profiles,
         test_control,
         _boolean(raw, "webhook_verify_ssl", True),
-        source,
+        sources,
         path.parent.absolute(),
     )
