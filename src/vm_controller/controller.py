@@ -5749,8 +5749,8 @@ class VMController:
         marks = _metadata_value(claim, "annotations")
         log.warning(
             "Claim %s (UID %s) was not made for its DataVolume (UID %s): it names %s. "
-            "Somebody put it there, so its files are not of this creation, and it is "
-            "not deleted as a leftover",
+            "Its files may be older than this creation, so it is not deleted as a "
+            "leftover of it",
             name,
             uid,
             _metadata_value(volume, "uid"),

@@ -5543,6 +5543,17 @@ class TestLifecycleIdentityGeneration:
             "status": {"printableStatus": "Running", "activePods": {"pod-uid": "x"}},
         }
         controller.core_api.read_node.return_value = self._node()
+        # CDI made its claim: nothing else is worth a line here.
+        read = controller.core_api.read_namespaced_persistent_volume_claim.side_effect
+
+        def claim(**kwargs):
+            found = read(**kwargs)
+            found.metadata.annotations = {
+                "cdi.kubevirt.io/createdForDataVolume": "admitted-vm-uid-001"
+            }
+            return found
+
+        controller.core_api.read_namespaced_persistent_volume_claim.side_effect = claim
         caplog.set_level("WARNING")
 
         async def status(*nodes, **kwargs):
