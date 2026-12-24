@@ -67,7 +67,6 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 import yaml
 
-from shared.runtime.core.expert_resolution import validate_live_voice_placeholders
 from shared.runtime.core.loader import (
     IGNORE_KEYS_DIRECTIVE,
     INHERIT_MODEL,
@@ -88,6 +87,16 @@ from shared.runtime.core.loader import (
     strip_loader_owned_keys,
 )
 from shared.runtime.core.tool_policy import normalize_tool_policy
+from shared.runtime.live.live_block import (
+    LIVE_DRIVER,
+    LiveBlockError,
+    Voice,
+    find_live_entry,
+    is_live,
+    set_voice,
+    validate_live_block,
+    voice_that_counts,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -262,12 +271,6 @@ def validate_roster_fragment(subagents: Any) -> Set[str]:
     return db_refs
 
 
-#: The only ``driver`` a roster entry may name; absent = an LLM child.
-LIVE_DRIVER = "live"
-_LIVE_TEXT_KEYS = ("fallback", "follow_up", "goodbye")
-_LIVE_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-
-
 class LiveEntryError(RosterResolutionError):
     """A resolved roster entry breaks the live voice contract: a ``live``
     block without ``driver: live``, or a malformed ``live`` block once every
@@ -283,12 +286,8 @@ class LiveEntryError(RosterResolutionError):
 
 
 def _validate_live_entry(name: str, raw: Dict[str, Any], *, resolved: bool) -> None:
-    """The shape of a live voice entry (``driver: live`` + ``live``).
-
-    Mirrors ``$defs/subagentRosterEntry`` in ``config/schema.json``. The
-    orchestrator builds the voice's instructions from the ``live`` block and
-    reads a ``persona_file`` / ``facts_file`` from the expert's directory, so a
-    file is a bare name there; its prose must be plain text like a persona.
+    """A roster entry's ``driver`` and ``live`` block
+    (:func:`~shared.runtime.live.live_block.validate_live_block`).
 
     ``resolved=False`` checks one authored layer (the save, the admission
     gate): a layer may override part of an entry it inherits — a DB expert
@@ -315,49 +314,9 @@ def _validate_live_entry(name: str, raw: Dict[str, Any], *, resolved: bool) -> N
             "is not a live voice entry. Set driver: live on it, or override "
             "only the live keys of an entry that already is one"
         )
-    if not isinstance(live, dict):
-        raise LiveEntryError(
-            f"{where}.live: expected a mapping, got {type(live).__name__}"
-        )
-    for text_key, file_key in (("persona", "persona_file"), ("facts", "facts_file")):
-        if live.get(text_key) is not None and live.get(file_key) is not None:
-            raise LiveEntryError(
-                f"{where}.live: give {text_key} or {file_key}, not both"
-            )
-        file_name = live.get(file_key)
-        if file_name is not None and (
-            not isinstance(file_name, str) or not _LIVE_FILE_RE.match(file_name)
-        ):
-            raise LiveEntryError(
-                f"{where}.live.{file_key}: a file name in the expert's directory, "
-                f"got {file_name!r}"
-            )
-    for key in ("persona", "facts", "greeting", "voice"):
-        value = live.get(key)
-        if value is not None and not isinstance(value, str):
-            raise LiveEntryError(f"{where}.live.{key}: expected a string")
-    timeout = live.get("answer_timeout_s")
-    if timeout is not None and (
-        isinstance(timeout, bool)
-        or not isinstance(timeout, (int, float))
-        or not 1 <= timeout <= 600
-    ):
-        raise LiveEntryError(
-            f"{where}.live.answer_timeout_s: seconds between 1 and 600"
-        )
-    texts = live.get("texts")
-    if texts is not None:
-        if not isinstance(texts, dict) or any(
-            key not in _LIVE_TEXT_KEYS or not isinstance(value, str)
-            for key, value in texts.items()
-        ):
-            raise LiveEntryError(
-                f"{where}.live.texts: a mapping of strings with keys "
-                f"{', '.join(_LIVE_TEXT_KEYS)}"
-            )
     try:
-        validate_live_voice_placeholders({"roster": {name: raw}})
-    except ValueError as exc:
+        validate_live_block(live, f"{where}.live")
+    except LiveBlockError as exc:
         raise LiveEntryError(str(exc)) from None
 
 
@@ -666,12 +625,74 @@ def _resolve_entry(ctx: _Context, name: str, raw: Any) -> Dict[str, Any]:
     return imply_skill_tool(merged)
 
 
+#: The live entry an expert without one gets when its job names a voice.
+_ADDED_VOICE: Dict[str, Any] = {
+    "description": (
+        "The live conversation this job was started for. A voice assistant "
+        "talks with the person; wait_agent returns its questions, "
+        "message_agent(reply_to=...) gives it your answer, and stop_agent ends "
+        "the conversation. Attached by the session; never delegate it."
+    ),
+    "driver": LIVE_DRIVER,
+    "isolation": "shared",
+    "write_policy": "none",
+    "llm": {"model": INHERIT_MODEL},
+    "live": {},
+}
+
+
+def _apply_voice(
+    ctx: _Context,
+    subagents: Dict[str, Any],
+    raw_roster: Dict[Any, Any],
+    voice: Optional[Voice],
+    voice_prompt: str,
+) -> None:
+    """Put the job's voice into the resolved roster (browser_live_talk.md
+    §4.11 "Where it happens"): over the live entry the expert has, or into one
+    that is added. With a chosen voice exactly one live entry is left.
+
+    It works on the resolved entries and not on the authored ones: an entry
+    may be live only through its ``$ref``, and a voice replaces ``engine``
+    whole where a merge would mix two of them.
+    """
+    roster = subagents["roster"]
+    found = find_live_entry({"subagents": subagents})
+    if found is None:
+        if voice is None:
+            return
+        if any(
+            str(raw_name) not in roster
+            and isinstance(raw, dict)
+            and (is_live(raw) or raw.get("live") is not None)
+            for raw_name, raw in raw_roster.items()
+        ):
+            # The expert's own entry was dropped, and its greeting and facts
+            # with it: no other takes its place, and admission says why.
+            return
+        name = next(
+            free
+            for free in ("voice", "live-voice", *(f"voice-{n}" for n in range(2, 99)))
+            if free not in roster
+        )
+        roster[name] = _resolve_entry(ctx, name, copy.deepcopy(_ADDED_VOICE))
+        found = name, roster[name]
+    name, entry = found
+    if voice is not None:
+        for other in [n for n, e in roster.items() if n != name and is_live(e)]:
+            del roster[other]
+    counts = voice_that_counts(voice, entry)
+    roster[name] = set_voice(entry, counts, voice_prompt)
+
+
 def resolve_subagent_roster(
     data: Dict[str, Any],
     *,
     db_refs: Optional[Dict[str, Any]],
     deployment_dir: Optional[str] = None,
     on_missing: str = "raise",
+    voice: Optional[Voice] = None,
+    voice_prompt: str = "",
 ) -> Dict[str, Any]:
     """Materialise ``data["subagents"]`` in place and return ``data``.
 
@@ -688,6 +709,9 @@ def resolve_subagent_roster(
         on_missing: ``"raise"`` (authoring errors surface) or ``"drop"``
             (never fail the caller; drop + log + ``_roster_warnings``).
             A :class:`LiveEntryError` raises under both.
+        voice: The voice a live job names, checked by the caller; it takes the
+            place of the live entry's own (:func:`_apply_voice`).
+        voice_prompt: What the job adds to what the voice should know.
 
     A missing ``subagents`` key is left missing (the dataclass default
     covers it); a present one is rewritten to the canonical
@@ -697,7 +721,9 @@ def resolve_subagent_roster(
         raise ValueError(f"on_missing must be one of {_ON_MISSING}, got {on_missing!r}")
     block = data.get("subagents")
     if block is None:
-        return data
+        if voice is None:
+            return data
+        block = {}
 
     warnings: List[str] = []
     if not isinstance(block, dict):
@@ -727,7 +753,8 @@ def resolve_subagent_roster(
         raw_roster = {}
 
     resolved: Dict[str, Dict[str, Any]] = {}
-    if raw_roster:
+    ctx: Optional[_Context] = None
+    if raw_roster or voice is not None:
         root_path, _ = resolve_config_path(ROLE_ROOTS[SUBAGENT_ROLE])
         parent_llm = data.get("llm")
         ctx = _Context(
@@ -756,6 +783,8 @@ def resolve_subagent_roster(
         warnings.append(f"subagents.default {default!r} names no roster entry")
 
     data["subagents"] = {"default": default, "llm": roster_llm, "roster": resolved}
+    if ctx is not None and (voice is not None or voice_prompt):
+        _apply_voice(ctx, data["subagents"], raw_roster, voice, voice_prompt)
     if warnings:
         for message in warnings:
             logger.warning("config: %s", message)
