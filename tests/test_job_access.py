@@ -1769,6 +1769,11 @@ class TestJobMutationGates:
                 "orchestrator.services.job_workspace_history_cleanup.reclaim_job_workspace_history",
                 AsyncMock(return_value=True),
             ),
+            # And its end left no volume behind.
+            patch(
+                "orchestrator.services.container_provisioner.container_provisioner.reclaim_kept_job_volume",
+                AsyncMock(return_value=True),
+            ),
         ):
             result = await delete_job(fake_request, str(job_a["id"]))
 

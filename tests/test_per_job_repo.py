@@ -194,6 +194,15 @@ class TestDeleteJobGiteaCleanup:
         ) as history:
             yield history
 
+    @pytest.fixture(autouse=True)
+    def kept_volume(self):
+        """And their end left no volume behind."""
+        with patch(
+            "orchestrator.services.container_provisioner.container_provisioner.reclaim_kept_job_volume",
+            AsyncMock(return_value=True),
+        ) as reclaim:
+            yield reclaim
+
     @pytest.mark.asyncio
     async def test_vm_terminal_audit_hold_is_retryable(self):
         job = {
