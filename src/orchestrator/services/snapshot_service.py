@@ -60,6 +60,23 @@ logger = logging.getLogger(__name__)
 
 SnapshotCaptureAuthority = Callable[[], Awaitable[bool]]
 
+
+@dataclass(slots=True)
+class CaptureReport:
+    """What one capture did, for a caller to whom its yes or no is not enough."""
+
+    #: The generation under ``history/`` that a ``history_only`` capture stored.
+    generation: str | None = None
+    #: The archive is of an earlier try of the same command: nothing was read now.
+    was_there_already: bool = False
+    #: Why it failed, in the words of the snapshot's record.
+    error: str | None = None
+    #: The largest archive that is stored, when this one was larger.
+    over_limit_bytes: int | None = None
+    #: The archive was good, and the store did not take it.
+    store_refused: bool = False
+
+
 # The error a capture's record keeps when the capture stopped because its
 # authority said no: another action took over the workspace. Shown by
 # GET /api/jobs/{id}/snapshot.
@@ -964,7 +981,8 @@ class SnapshotService:
         capture_token: Optional[str] = None,
         previously_available: bool = False,
         history_only: bool = False,
-        on_history_stored: Optional[Callable[[str], None]] = None,
+        keep_generation: bool = True,
+        report: Optional[CaptureReport] = None,
     ) -> bool:
         """Upload a snapshot tarball + manifest to S3.
 
@@ -990,7 +1008,9 @@ class SnapshotService:
 
         ``history_only``: only the ``history/`` generation is written. The
         canonical archive and the entity's record stay as they are.
-        ``on_history_stored`` is then told the name of that generation.
+        Without ``keep_generation`` only the canonical archive is written, for
+        a caller that reads it back before it gives up the files. The archive
+        that it replaces has its own generation. ``report`` is filled in.
 
         Args:
             job_id: Job or thread UUID.
@@ -1015,6 +1035,9 @@ class SnapshotService:
                 publication_authority, entity_type=entity_type, entity_id=job_id
             ):
                 error = None
+            if report is not None:
+                report.error = CAPTURE_STOPPED_ERROR if error is None else error
+                report.store_refused = error is not None
             if history_only:
                 return False
             if error is not None or capture_token is not None:
@@ -1157,7 +1180,9 @@ class SnapshotService:
                 # 3 and 4 remains possible; that residual one-op gap is
                 # fail-safe (verify_snapshot's deep hash catches a
                 # tar/manifest mismatch) and recoverable from the
-                # history/<ts>/ generation just written.
+                # history/<ts>/ generation just written, or without one
+                # (``keep_generation``) from the files, which its caller
+                # still has.
                 ts = (
                     _terminal_generation_name(terminal_generation)
                     if terminal_generation is not None
@@ -1167,19 +1192,20 @@ class SnapshotService:
                 history_prefix = f"{prefix}/history/{ts}"
                 copy_source = {"Bucket": self._bucket, "Key": staging_key}
 
-                await _joined_blocking_call(
-                    self._s3.copy,
-                    copy_source,
-                    self._bucket,
-                    f"{history_prefix}/env.tar.zst",
-                )
-                await _joined_blocking_call(
-                    self._s3.put_object,
-                    Bucket=self._bucket,
-                    Key=f"{history_prefix}/manifest.json",
-                    Body=manifest_bytes,
-                    ContentType="application/json",
-                )
+                if keep_generation or history_only:
+                    await _joined_blocking_call(
+                        self._s3.copy,
+                        copy_source,
+                        self._bucket,
+                        f"{history_prefix}/env.tar.zst",
+                    )
+                    await _joined_blocking_call(
+                        self._s3.put_object,
+                        Bucket=self._bucket,
+                        Key=f"{history_prefix}/manifest.json",
+                        Body=manifest_bytes,
+                        ContentType="application/json",
+                    )
                 if not history_only:
                     canonical_replaced = True
                     await _joined_blocking_call(
@@ -1204,9 +1230,15 @@ class SnapshotService:
             # already-durable promote — the new snapshot (canonical + its
             # own history generation) is safe regardless of whether old
             # generations get swept this round or the next.
-            if terminal_generation is None:
+            if terminal_generation is None and (keep_generation or history_only):
                 try:
-                    await self._prune_history(prefix, self._keep_generations())
+                    await self._prune_history(
+                        prefix,
+                        self._keep_generations(),
+                        spare=await self._container_generation(job_id, entity_type)
+                        if history_only
+                        else None,
+                    )
                 except Exception:
                     logger.exception(
                         "History prune failed for %s %s (canonical + new "
@@ -1222,8 +1254,8 @@ class SnapshotService:
 
             if history_only:
                 logger.info("Snapshot stored as %s", history_prefix)
-                if on_history_stored is not None:
-                    on_history_stored(ts)
+                if report is not None:
+                    report.generation = ts
                 return True
 
             # Update entity context
@@ -1546,7 +1578,8 @@ class SnapshotService:
         expected_runtime_incarnation: Optional[str] = None,
         capture_authority: Optional[SnapshotCaptureAuthority] = None,
         history_only: bool = False,
-        on_history_stored: Optional[Callable[[str], None]] = None,
+        keep_generation: bool = True,
+        report: Optional[CaptureReport] = None,
     ) -> bool:
         """Capture a VM environment snapshot via SSH tar and upload to S3.
 
@@ -1563,8 +1596,8 @@ class SnapshotService:
             entity_type: S3 prefix namespace ("jobs" or "threads").
             history_only: Store it beside the entity's current snapshot, which
                 is of something else. Nothing is written to its record.
-            on_history_stored: Told the name of the generation under
-                ``history/`` that a ``history_only`` capture has stored.
+            keep_generation: As in :meth:`upload_snapshot`.
+            report: Filled in with what this capture did.
 
         Returns:
             True if capture + upload succeeded.
@@ -1604,6 +1637,8 @@ class SnapshotService:
                 history_only=history_only,
             )
             if reconciled:
+                if report is not None:
+                    report.was_there_already = True
                 return True
 
         if strict_terminal and not _valid_ssh_sha256_fingerprint(
@@ -1676,6 +1711,8 @@ class SnapshotService:
         capture_token = None if history_only else uuid.uuid4().hex
 
         async def record_failure(error: str) -> None:
+            if report is not None:
+                report.error = error
             if not history_only:
                 await self._record_capture_failure(
                     job_id,
@@ -1794,12 +1831,12 @@ class SnapshotService:
                     # A strict capture keeps repos/, where a token-in-URL
                     # clone holds its token in .git/config: strip it first.
                     # Three captures reach here without the job quiesce: a
-                    # stateless Session's End, a Session's idle release and
-                    # a job's end with completion commands on (S36). At a
-                    # job's own end and its idle release the quiesce
-                    # stripped already, and this strip finds nothing. A
-                    # failed strip exits before tar starts, and the capture
-                    # fails as for a failed archive.
+                    # stateless Session's End, a Session's idle release and,
+                    # with completion commands on (S36), the end of a job
+                    # without a volume. Every other end of a job and its idle
+                    # release ran it, and this strip finds nothing. A failed
+                    # strip exits before tar starts, and the capture fails as
+                    # for a failed archive.
                     tar_cmd = (
                         f"{strip_checkout_tokens_command()} "
                         f"|| exit {CHECKOUT_TOKEN_STRIP_FAILED_STATUS}; {tar_cmd}"
@@ -1888,6 +1925,8 @@ class SnapshotService:
                             entity_type=entity_type,
                             entity_id=job_id,
                         )
+                        if report is not None and not stopped:
+                            report.over_limit_bytes = max_size
                         await record_failure(
                             CAPTURE_STOPPED_ERROR
                             if stopped
@@ -2055,11 +2094,9 @@ class SnapshotService:
                 publication_authority=capture_authority,
                 capture_token=capture_token,
                 previously_available=had_available_snapshot,
-                **(
-                    {"history_only": True, "on_history_stored": on_history_stored}
-                    if history_only
-                    else {}
-                ),
+                **({"history_only": True} if history_only else {}),
+                **({} if keep_generation else {"keep_generation": False}),
+                **({} if report is None else {"report": report}),
             )
             # Record the work-marker (turn count at capture) into the workspace
             # context so the lifecycle reaper's is_dirty can tell whether new
@@ -2351,13 +2388,21 @@ class SnapshotService:
         return await self._ask_for_object(key) is not None
 
     async def snapshot_is_stored(
-        self, owner_id: str, *, size: int | None, entity_type: str = "jobs"
+        self,
+        owner_id: str,
+        *,
+        size: int | None,
+        entity_type: str = "jobs",
+        generation: str | None = None,
     ) -> bool:
-        """Whether the store has the current snapshot: its manifest and its
-        archive, this with ``size`` bytes if that is known. Two small requests on
-        the store-check client, no proof that the archive is good. A store that
+        """Whether the store has the current snapshot, or the one named
+        ``generation`` under ``history/``: its manifest and its archive, this
+        with ``size`` bytes if that is known. Two small requests on the
+        store-check client, no proof that the archive is good. A store that
         is not configured has none; one that gives no answer raises."""
         prefix = f"{entity_type}/{owner_id}"
+        if generation is not None:
+            prefix = f"{prefix}/history/{generation}"
         archive = await self._ask_for_object(f"{prefix}/env.tar.zst")
         return (
             archive is not None
@@ -3583,8 +3628,23 @@ class SnapshotService:
         except Exception:
             logger.warning("Failed to delete staging object %s (non-fatal)", key)
 
-    async def _prune_history(self, prefix: str, keep: int) -> None:
-        """Delete all but the newest ``keep`` generations under ``{prefix}/history/``.
+    async def _container_generation(
+        self, entity_id: str, entity_type: str
+    ) -> str | None:
+        """The generation that holds the container a Job had before its VM, by
+        the Job's record. It was read back; a newer one need not be good."""
+        if entity_type != "jobs" or self._db is None:
+            return None
+        context = (await self._db.get_job(entity_id) or {}).get("context") or {}
+        if isinstance(context, str):
+            context = json.loads(context)
+        return (context.get("container_snapshot") or {}).get("generation")
+
+    async def _prune_history(
+        self, prefix: str, keep: int, *, spare: str | None = None
+    ) -> None:
+        """Delete all but the newest ``keep`` generations under
+        ``{prefix}/history/``, and never ``spare``.
 
         Each generation is named ``<ts>`` (see
         ``_history_generation_stamp``) and holds exactly ``env.tar.zst`` +
@@ -3616,6 +3676,7 @@ class SnapshotService:
             generation
             for group in generations.values()
             for generation in sorted(group, reverse=True)[keep:]
+            if generation != spare
         ]
         for generation in stale:
             for name in ("env.tar.zst", "manifest.json"):

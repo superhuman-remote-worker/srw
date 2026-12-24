@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 from http.client import RemoteDisconnected
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
@@ -9275,6 +9275,7 @@ class TestWorkspaceNamedResourceAuthority:
             "source_type": "pod",
             "entity_type": "jobs",
             "expected_host_key_fingerprint": self.FINGERPRINT,
+            "report": ANY,
             **extra,
         }
 
@@ -9410,10 +9411,20 @@ class TestWorkspaceNamedResourceAuthority:
         assert capture_kwargs["strict_terminal"] is True
 
     @pytest.mark.asyncio
-    async def test_s36_capture_is_not_quiesced_here(self, job_end_quiesce):
+    @pytest.mark.parametrize("volume", (True, False))
+    @pytest.mark.parametrize("stopped", (True, False))
+    async def test_s36_capture_is_quiesced_when_it_frees_a_volume(
+        self, job_end_quiesce, saves, volume, stopped
+    ):
+        """A failed stop changes nothing for the end of the job: the required
+        capture stays strict, and only does not count as the volume's save."""
         generation = "12345678-1234-4678-9abc-123456789abc"
         created_at = "2026-08-13T01:02:03+00:00"
-        p, identity = self._live_release()
+        p, identity = self._live_release(events=job_end_quiesce.events)
+        if not volume:
+            identity = replace(identity, pvc_uid=None)
+        if not stopped:
+            job_end_quiesce.result = QuiesceResult(False, "ssh_failed", 0)
 
         assert await p.release_workspace(
             self.JOB_OWNER,
@@ -9427,15 +9438,17 @@ class TestWorkspaceNamedResourceAuthority:
             strict=True,
         )
 
-        assert job_end_quiesce.calls == []
-        p._snapshot_service.capture_vm_snapshot.assert_awaited_once_with(
-            **self._job_end_capture_kwargs(
-                strict_terminal=True,
-                terminal_generation=generation,
-                terminal_created_at=created_at,
-                expected_runtime_incarnation=self.POD_UID,
-            )
+        assert job_end_quiesce.events == ["quiesce", "capture"][not volume :]
+        expected = self._job_end_capture_kwargs(
+            strict_terminal=True,
+            terminal_generation=generation,
+            terminal_created_at=created_at,
+            expected_runtime_incarnation=self.POD_UID,
         )
+        if not volume:
+            del expected["report"]
+        p._snapshot_service.capture_vm_snapshot.assert_awaited_once_with(**expected)
+        assert saves.await_count == (volume and stopped)
 
     async def _second_try(self, job_end_quiesce, first):
         p, identity = self._live_release(capture=AsyncMock(side_effect=[first, True]))
@@ -9524,9 +9537,8 @@ class TestWorkspaceNamedResourceAuthority:
     async def test_a_failed_required_s36_capture_is_taken_once_and_refuses_the_release(
         self, job_end_quiesce
     ):
-        """A required capture carries a terminal generation, so it is never
-        quiesced and never gets the second try (the try needs a finished
-        quiesce): one capture, and the release is refused."""
+        """A required capture never gets the second try, which leaves the
+        repositories out: one capture, and the release is refused."""
         p, identity = self._live_release(capture=AsyncMock(return_value=False))
 
         assert not await p.release_workspace(
@@ -9543,7 +9555,6 @@ class TestWorkspaceNamedResourceAuthority:
         )
 
         p._snapshot_service.capture_vm_snapshot.assert_awaited_once()
-        assert job_end_quiesce.calls == []
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("saved", (True, False))

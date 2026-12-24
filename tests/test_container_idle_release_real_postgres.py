@@ -146,6 +146,7 @@ class FakeSnapshots:
         self.checksums: list[str] = []
         self.authority_answers: list[bool] = []
         self.verify_answer = (True, "ok")
+        self.stored_answer = True
         self.verify_hook = None
         self.verifies: list[tuple] = []
         # The release's reads of the store, and the error they raise.
@@ -237,6 +238,9 @@ class FakeSnapshots:
             },
             drop_keys=("error", "last_capture_error", "last_capture_failed_at"),
         )
+
+    async def snapshot_is_stored(self, _owner_id, *, size, generation=None):
+        return self.stored_answer
 
     async def verify_snapshot(
         self, job_id, *, entity_type="jobs", deep=None, expected_checksum_sha256=None

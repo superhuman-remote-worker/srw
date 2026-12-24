@@ -15811,8 +15811,10 @@ class PostgresDB:
             "jobs": [
                 # The disk of its VM was kept: nobody proved its files saved.
                 "context #>> '{vm,rootdisk}' IS DISTINCT FROM 'kept'",
-                # The volume of its container was kept, for the same reason.
-                "context #>> '{final_save,state}' IS DISTINCT FROM 'due'",
+                # The volume of its container was kept, for the same reason, or
+                # it is still there: until it is gone, its files may be saved
+                # once more.
+                "NOT COALESCE(context, '{}'::jsonb) ? 'final_save'",
             ],
             "threads": [
                 # Its End is not finished.

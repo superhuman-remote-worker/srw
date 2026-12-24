@@ -2147,7 +2147,8 @@ class WorkspaceInstanceManager:
                 # Its clean-up is finished. Who saves its files deletes it.
                 continue
             reconciled = None
-            if self._completion_lifecycle is None:
+            may_act = self._completion_lifecycle is None
+            if may_act:
                 reconciled = await self._reconcile_terminal_job_workspace_resources(
                     job_id, row
                 )
@@ -2182,6 +2183,7 @@ class WorkspaceInstanceManager:
                     orphan_inst, source="orphan_pvc"
                 ) as permit:
                     if permit.local and await self._permit_external(permit):
+                        may_act = True
                         reconciled = (
                             await self._reconcile_terminal_job_workspace_resources(
                                 job_id, row, permit=permit
@@ -2197,6 +2199,18 @@ class WorkspaceInstanceManager:
                     job_id,
                     status,
                 )
+            elif save is None and may_act:
+                # No clean-up wants it, and nobody noticed that it is there.
+                try:
+                    await self._provisioner.note_unsaved_job_volume(
+                        WorkspaceOwner.job(job_id), pvc
+                    )
+                except Exception:
+                    logger.exception(
+                        "The volume claim %s of ended job %s could not be looked at",
+                        name,
+                        job_id,
+                    )
         if reaped:
             logger.warning(
                 "Workspace cleanup reconciler settled %d exact durable "

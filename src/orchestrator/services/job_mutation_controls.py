@@ -84,6 +84,10 @@ _RELEASING_WORKSPACE_DELETE_MESSAGE = (
     "The job's workspace is still being released. "
     "Try deleting the job again in a minute."
 )
+_CHANGED_VOLUME_DELETE_MESSAGE = (
+    "This job cannot be deleted yet: {why}. An administrator has to correct or "
+    "delete that claim."
+)
 # KEEPS_THAT_DELETE_ACCEPTS: nothing a person or an operator does helps here.
 _DISK_NEEDS_UPDATE_DELETE_MESSAGE = (
     "This job cannot be deleted yet: its disk was kept when its VM was stopped, and "
@@ -713,6 +717,16 @@ class JobControlOperations:
                         job_id,
                     )
                     history_complete = False
+                except RuntimeError as exc:
+                    if reclaim is not reclaim_volume:
+                        raise
+                    raise HTTPException(
+                        status_code=503,
+                        detail={
+                            "code": "job_volume_changed",
+                            "message": _CHANGED_VOLUME_DELETE_MESSAGE.format(why=exc),
+                        },
+                    ) from exc
             if not history_complete:
                 raise HTTPException(
                     status_code=503,

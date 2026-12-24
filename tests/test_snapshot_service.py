@@ -1107,6 +1107,31 @@ class TestUploadSnapshotHistoryPruning:
         assert _staging_keys(fake_s3, prefix) == []
 
     @pytest.mark.asyncio
+    async def test_the_current_snapshot_alone_leaves_the_history_as_it_is(
+        self, fake_svc, fake_s3, tmp_path, monkeypatch
+    ):
+        """What it replaces keeps its own generation, whatever the setting."""
+        monkeypatch.setenv("SNAPSHOT_KEEP_GENERATIONS", "1")
+        prefix = "jobs/job-1"
+
+        for day in (1, 2, 3):
+            data = f"payload-{day}".encode()
+            assert await fake_svc.upload_snapshot(
+                "job-1",
+                _write_tar(tmp_path, f"env-{day}.tar.zst", data),
+                {
+                    "size_compressed_bytes": len(data),
+                    "created_at": f"2026-01-0{day}T00:00:00+00:00",
+                },
+                keep_generation=day == 1,
+            )
+
+        [first] = _history_generations(fake_s3, prefix)
+        assert first.startswith("2026-01-01T")
+        assert fake_s3.store[f"{prefix}/env.tar.zst"] == b"payload-3"
+        assert _staging_keys(fake_s3, prefix) == []
+
+    @pytest.mark.asyncio
     async def test_later_saves_do_not_push_out_the_one_of_the_container(
         self, fake_svc, fake_s3, tmp_path, monkeypatch
     ):

@@ -110,6 +110,7 @@ from orchestrator.services.workspace_lifecycle import (
     SessionWorkspaceObservationYielded,
     WorkspaceNetworkUnavailable,
     WorkspaceOwner,
+    WorkspaceVolumeInUse,
     workspace_network_tier,
 )
 from orchestrator.services.workspace_startup_gate import (
@@ -125,6 +126,7 @@ from orchestrator.services.workspace_startup_gate import (
     startup_gate_from_env,
 )
 from orchestrator.services.snapshot_service import (
+    CaptureReport,
     SnapshotStoreUnreachable,
     _terminal_generation_name,
     snapshot_store_unreachable,
@@ -142,6 +144,7 @@ from orchestrator.services.job_final_save import (
     last_pod_on_claim,
     lock_job,
     prove_and_record_final_save,
+    saved_archive_is_there,
     volume_delete_allowed,
 )
 from orchestrator.services.job_vm_final_save import store_is_configured
@@ -2489,6 +2492,7 @@ class ContainerProvisioner:
             return False
         await self._session_observation_checkpoint(owner, stateless_creation_generation)
         if owner.kind == "job" and operation_kind == "create":
+            await self._wait_for_the_save_of(owner)
             current = await self.get_current_workspace_creation_result(
                 owner, operation_kind="create"
             )
@@ -10391,6 +10395,14 @@ class ContainerProvisioner:
             or await last_pod_on_claim(self._db, job_id=owner.id, pvc_uid=pvc_uid),
             store_configured=store_is_configured(self._snapshot_service),
         )
+        if decision == "saved":
+            decision = (
+                "delete"
+                if await saved_archive_is_there(
+                    self._db, self._snapshot_service, job_id=owner.id
+                )
+                else "keep"
+            )
         if decision == "keep":
             logger.info(
                 "Volume claim %s (UID %s) of ended job %s stays until its files "
@@ -10401,17 +10413,46 @@ class ContainerProvisioner:
             )
         return decision
 
+    async def note_unsaved_job_volume(self, owner: WorkspaceOwner, claim: Any) -> bool:
+        """For the sweep that finds the volume claim of an ended job without a
+        record about its save: its save is ``due`` from now on.
+
+        False, and nothing is written, while a Pod, a clean-up or a creation
+        of the job's workspace is there, and for a claim that is another
+        one's, was never used, or has no store to be saved to.
+        """
+
+        if (
+            owner.kind != "job"
+            or self._db is None
+            or await self._claim_is_foreign(owner, claim)
+        ):
+            return False
+        async with self._workspace_mutation_guard(
+            owner, scope="workspace_container", wait=False
+        ) as owned:
+            if not owned:
+                return False
+            async with self._db.acquire() as conn:
+                if not await self._job_workspace_is_quiet(conn, owner):
+                    return False
+            return (
+                await self._job_volume_decision(owner, pvc_uid=str(claim.metadata.uid))
+                == "keep"
+            )
+
     async def reclaim_kept_job_volume(
         self, owner: WorkspaceOwner, *, without_save: bool = False
     ) -> bool:
         """Delete the volume claim that the end of a job kept, once it may go.
 
         True: no claim of the job is left, and neither is the record about it.
-        The claim goes when the save on record is of exactly this claim, or
-        with ``without_save``: a person deletes the job for good, and its files
-        with it. False, and nothing is done, for a claim that may not go, and
-        while a Pod, a clean-up or a creation of the job's workspace is there:
-        the running clean-up deletes the claim itself.
+        The claim goes when the save on record is of exactly this claim and
+        the store still has it, or with ``without_save``: a person deletes the
+        job for good, and its files with it. False, and nothing is done, for a
+        claim that may not go, and while a Pod, a clean-up or a creation of the
+        job's workspace is there: the running clean-up deletes the claim
+        itself. Raises for a claim that was changed by hand: it stays.
         """
 
         if owner.kind != "job" or self._db is None:
@@ -10447,14 +10488,24 @@ class ContainerProvisioner:
             if getattr(error, "status", None) != 404:
                 return False
         if pvc_uid is not None and not going:
-            self._require_stateless_pvc_identity(
-                claim, owner=owner, pvc_name=name, allow_any_storage_class=True
-            )
+            try:
+                self._require_stateless_pvc_identity(
+                    claim, owner=owner, pvc_name=name, allow_any_storage_class=True
+                )
+            except WorkspaceRuntimeAuthorityError as error:
+                raise WorkspaceRuntimeAuthorityError(
+                    f"the labels or the specification of its volume claim {name} "
+                    "are not the ones it was made with"
+                ) from error
             async with self._db.acquire() as conn, conn.transaction():
                 if not await self._kept_job_volume_may_go(
                     conn, owner, pvc_uid=pvc_uid, without_save=without_save
                 ):
                     return False
+            if not without_save and not await saved_archive_is_there(
+                self._db, self._snapshot_service, job_id=owner.id
+            ):
+                return False
         if not await self._remove_job_save_pod_guarded(owner):
             return False
         if pvc_uid is not None and not going:
@@ -10556,7 +10607,7 @@ class ContainerProvisioner:
         return False
 
     async def start_job_save_pod(
-        self, owner: WorkspaceOwner, *, pvc_uid: str
+        self, owner: WorkspaceOwner, *, pvc_uid: str, own_image: bool = False
     ) -> WorkspaceTeardownIdentity | None:
         """Start a small Pod on the volume claim that the end of a job kept,
         so that its files can be saved. Its attested identity once it takes
@@ -10564,10 +10615,13 @@ class ContainerProvisioner:
         on, its workspace is not finished yet, or the claim is not this one.
         Raises when the Pod does not start. Whoever starts it removes it.
 
-        It has the job's own image and network, and none of the rest: no
-        process-zero finalizer (the job's processes ended with its last Pod),
-        no FUSE, cloud folder, IDE or start-up check, and not the label of the
-        job's workspace.
+        It has the job's network, and none of the rest: no process-zero
+        finalizer (the job's processes ended with its last Pod), no FUSE, cloud
+        folder, IDE or start-up check, and not the label of the job's
+        workspace. Its image is the installation's workspace image, which is
+        there also when the job's own is not any more. The workspace contract
+        gives the files of every image to the same user (1000); for an image
+        that has another one there is ``own_image``, the job's own.
         """
 
         if owner.kind != "job" or self._db is None or not self._k8s_available:
@@ -10590,8 +10644,12 @@ class ContainerProvisioner:
                     or not await self._job_workspace_is_quiet(conn, owner)
                 ):
                     return None
-            profile = await self._sandbox_profile(
-                owner, **_SAVE_POD_RESOURCES, image=None
+            profile = (
+                await self._sandbox_profile(owner, **_SAVE_POD_RESOURCES, image=None)
+                if own_image
+                else sandbox_pod_profile(
+                    SandboxSettings(), self._image_policy(), **_SAVE_POD_RESOURCES
+                )
             )
             created = await self._bounded_kubernetes_mutation(
                 self._core_api.create_namespaced_pod,
@@ -10607,13 +10665,14 @@ class ContainerProvisioner:
             pod_uid = str(created.metadata.uid)
         pod_ip = await self._wait_for_ready(
             name,
-            pull_image=(
-                profile.image if profile.image != self._workspace_image else None
-            ),
+            pull_image=profile.image,
             fail_on_exited_container=True,
+            stop_when_gone=True,
         )
         if not pod_ip:
-            raise WorkspaceRuntimeAuthorityError("its Pod did not become ready")
+            raise WorkspaceRuntimeAuthorityError(
+                "its Pod did not become ready or was removed"
+            )
         backing, host_key, runtime = await self._trusted_pod_ssh_identity(
             name, pvc_name=claim_name
         )
@@ -10685,6 +10744,26 @@ class ContainerProvisioner:
             owner, scope="workspace_container"
         ) as owned:
             return owned and await self._remove_job_save_pod_guarded(owner)
+
+    async def _wait_for_the_save_of(self, owner: WorkspaceOwner) -> None:
+        """Before the first Pod of a job that was resumed: the Pod that saves
+        its volume leaves it. No other can come, because the job goes on. While
+        it is there the job waits (``WorkspaceVolumeInUse``)."""
+
+        job = await self._db.get_job(owner.id)
+        if final_save_from_context((job or {}).get("context")) is None:
+            return
+        if not await self.remove_job_save_pod(owner):
+            logger.warning(
+                "Job %s waits for its workspace: Pod %s, which saved the files on "
+                "its volume, is not gone yet",
+                owner.id,
+                _job_save_pod_name(owner),
+            )
+            raise WorkspaceVolumeInUse(
+                f"Pod {_job_save_pod_name(owner)} still holds the volume of job "
+                f"{owner.id}"
+            )
 
     async def _remove_job_save_pod_guarded(self, owner: WorkspaceOwner) -> bool:
         """:meth:`remove_job_save_pod` for who holds the owner's guard."""
@@ -14372,7 +14451,9 @@ class ContainerProvisioner:
                 expected_host_key_fingerprint=(identity.ssh_host_key_fingerprint),
                 **({"history_only": True} if history_only else {}),
             )
-            files_saved = snapshot_captured
+            # The archive of an earlier try frees no volume by being there: the
+            # try that stopped the job's processes and read it back has written
+            # that in the job's record.
             if history_only:
                 saved_generation = _terminal_generation_name(
                     terminal_snapshot_generation
@@ -14434,13 +14515,11 @@ class ContainerProvisioner:
                     }
                     if strict_terminal_snapshot:
                         capture_kwargs["strict_terminal"] = True
-                    stored_generations: list[str] = []
                     if history_only:
                         capture_kwargs["history_only"] = True
-                        if saves_a_volume and terminal_snapshot_generation is None:
-                            capture_kwargs["on_history_stored"] = (
-                                stored_generations.append
-                            )
+                    report = CaptureReport()
+                    if saves_a_volume:
+                        capture_kwargs["report"] = report
                     if terminal_snapshot_generation is not None:
                         capture_kwargs.update(
                             {
@@ -14453,7 +14532,11 @@ class ContainerProvisioner:
                     # first: that strips the tokens SRW's clones wrote into
                     # the remotes under repos/, which a strict archive keeps,
                     # and leaves nothing writing while it is read. Strict only
-                    # after a stop that finished (ruling X5).
+                    # after a stop that finished (ruling X5). A capture that
+                    # frees a volume comes after a stop as well, with a
+                    # completion command (S36) too: the command came after the
+                    # agent's last step, and a process the agent left behind
+                    # could still write a file that is only on the volume.
                     job_end_capture = (
                         owner.kind == "job"
                         and strict_terminal_snapshot
@@ -14461,7 +14544,7 @@ class ContainerProvisioner:
                     )
                     quiesced = False
                     if (
-                        job_end_capture
+                        (job_end_capture or saves_a_volume)
                         and identity.pod_ip
                         and isinstance(identity.ssh_host_key_fingerprint, str)
                         and identity.ssh_host_key_fingerprint.startswith("SHA256:")
@@ -14478,9 +14561,13 @@ class ContainerProvisioner:
                         if not quiesced:
                             logger.warning(
                                 "Job-end quiesce of job %s did not finish (%s); "
-                                "the snapshot is taken without the repositories",
+                                "the snapshot is taken %s",
                                 owner.id,
                                 quiesce.reason,
+                                "without the repositories"
+                                if job_end_capture
+                                else "all the same, and its volume is kept until "
+                                "its files are saved once more",
                             )
                     if job_end_capture and not quiesced:
                         capture_kwargs.pop("strict_terminal", None)
@@ -14529,9 +14616,14 @@ class ContainerProvisioner:
                     if not captured and (require_snapshot or history_only):
                         return False
                     snapshot_captured = snapshot_captured or captured
-                    files_saved = captured and "strict_terminal" in capture_kwargs
-                    if stored_generations:
-                        saved_generation = stored_generations[-1]
+                    files_saved = (
+                        captured
+                        and quiesced
+                        and "strict_terminal" in capture_kwargs
+                        and not report.was_there_already
+                    )
+                    if report.generation is not None:
+                        saved_generation = report.generation
                 elif require_snapshot and not snapshot_captured:
                     return False
             elif require_snapshot and not snapshot_captured:
@@ -20890,11 +20982,13 @@ class ContainerProvisioner:
         startup_reservation: Mapping[str, Any] | None = None,
         retained_creation: SessionCreationCandidate | None = None,
         fail_on_exited_container: bool = False,
+        stop_when_gone: bool = False,
     ) -> Optional[str]:
         """Poll until the pod is ready and accepts the configured SSH key.
 
         Returns:
-            Pod IP after authenticated readiness, None on Kubernetes timeout.
+            Pod IP after authenticated readiness, None on Kubernetes timeout
+            and, with ``stop_when_gone``, as soon as there is no such Pod.
 
         Raises:
             WorkspaceSSHAuthenticationError: the pod is Kubernetes-ready but
@@ -21140,8 +21234,9 @@ class ContainerProvisioner:
                 raise
             except WorkspaceNetworkGateError:
                 raise
-            except Exception:
-                pass
+            except Exception as error:
+                if stop_when_gone and getattr(error, "status", None) == 404:
+                    return None
 
             if readiness_started_at is not None and loop.time() >= deadline:
                 break

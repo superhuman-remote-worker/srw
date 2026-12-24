@@ -71,7 +71,7 @@ src/orchestrator/services/job_controls.py  JobControlOperations._capture_workspa
 src/orchestrator/services/job_controls.py  JobControlOperations._capture_workspace_snapshot_for_freeze  remote-effect  self.dependencies.snapshots.capture_vm_snapshot  cc065a54844d  #1  contained-k8s
 src/orchestrator/services/job_controls.py  JobControlOperations._resume_job_internal  remote-effect  self.dependencies.ide_sessions.restore_snapshot_for_resume  949910f05071  #1  fresh-k8s-attestation
 src/orchestrator/services/job_diagnostics.py  get_job_shell_state  http  client.post  bf6f92151082  #1  exact-runtime-recipient
-src/orchestrator/services/job_final_save.py  JobFinalSaveService._capture  remote-effect  self._snapshots.capture_vm_snapshot  7698ef83d19e  #1  fresh-k8s-attestation
+src/orchestrator/services/job_final_save.py  JobFinalSaveService._capture  remote-effect  self._snapshots.capture_vm_snapshot  4f6843f950f3  #1  fresh-k8s-attestation
 src/orchestrator/services/job_mutation_controls.py  JobControlOperations._signal  http  client.post  abb511b74512  #1  exact-runtime-recipient
 src/orchestrator/services/job_mutation_target.py  prepare_pinned_job_mutation_target  http  client.get  8c74982a3556  #1  read-only-probe
 src/orchestrator/services/job_vm_final_save.py  save_job_vm  remote-effect  snapshots.capture_vm_snapshot  4401a31ec57b  #1  vm-authority
@@ -87,7 +87,7 @@ src/orchestrator/services/session_attach_binding.py  send_session_attach_locked 
 src/orchestrator/services/session_lifecycle.py  probe_ready  http  client.get  95d911b5ceac  #1  read-only-probe
 src/orchestrator/services/snapshot_service.py  SnapshotService._collect_environment_info  remote-effect  create_owned_subprocess_exec  e9d9dd29f04e  #1  pinned-host-key
 src/orchestrator/services/snapshot_service.py  SnapshotService.capture_vm_snapshot  remote-effect  create_owned_subprocess_exec  48e3950913b3  #1  vm-authority
-src/orchestrator/services/snapshot_service.py  SnapshotService.capture_vm_snapshot  remote-effect  self.upload_snapshot  b426816dbef1  #1  vm-authority
+src/orchestrator/services/snapshot_service.py  SnapshotService.capture_vm_snapshot  remote-effect  self.upload_snapshot  1a0372e25c0f  #1  vm-authority
 src/orchestrator/services/snapshot_service.py  SnapshotService.capture_vm_snapshot  ssh  _workspace_ssh_command  bade8e5089cc  #1  vm-authority
 src/orchestrator/services/snapshot_service.py  SnapshotService.measure_strict_home  remote-effect  create_owned_subprocess_exec  b44d2ab4d5ef  #1  pinned-host-key
 src/orchestrator/services/snapshot_service.py  SnapshotService.measure_strict_home  ssh  _workspace_ssh_command  bad798a3d89a  #1  pinned-host-key

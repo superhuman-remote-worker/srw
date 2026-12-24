@@ -348,6 +348,8 @@ async def test_a_resume_at_the_same_moment_wins(db, entity_type, status):
         ("jobs", {"vm": {"status": "deleted", "rootdisk": "kept"}}),
         # Nor those on the volume of its container.
         ("jobs", {"final_save": {"state": "due", "pvc_uid": str(uuid4())}}),
+        # The volume is still there, and may have to be saved once more.
+        ("jobs", {"final_save": {"state": "saved", "pvc_uid": str(uuid4())}}),
         ("threads", {"ended": RECENTLY}),
         ("threads", {"ended": None}),
         ("threads", {"snapshot": {**ARCHIVE, "pinned": True}}),

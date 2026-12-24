@@ -2827,3 +2827,41 @@ async def test_a_snapshot_beside_the_current_one_changes_nothing_of_it(fails) ->
     written += [call.kwargs["Key"] for call in s3.put_object.call_args_list]
     assert len(written) == (2 if fails is None else 0)
     assert all(key.startswith("jobs/job-token/history/") for key in written)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fails", (None, "limit", "tar", "upload", "authority"))
+async def test_a_capture_reports_what_it_did(monkeypatch, fails) -> None:
+    from orchestrator.services import snapshot_service
+
+    s3, report = _store(), snapshot_service.CaptureReport()
+    if fails == "limit":
+        monkeypatch.setattr(snapshot_service, "_snapshot_archive_max_bytes", lambda: 4)
+    if fails == "upload":
+        s3.upload_file.side_effect = OSError("the bucket is full")
+
+    captured, _ = await _capture_into(
+        _SnapshotRecord({}),
+        s3=s3,
+        process=_capture_process(stdout=[], returncode=255) if fails == "tar" else None,
+        authority=AsyncMock(side_effect=[True, True, True, False, False, False])
+        if fails == "authority"
+        else None,
+        history_only=True,
+        report=report,
+    )
+
+    assert captured is (fails is None)
+    assert (
+        report.error
+        == {
+            None: None,
+            "limit": "Snapshot exceeds size limit",
+            "tar": "SSH tar/zstd failed (rc=255)",
+            "upload": "the bucket is full",
+            "authority": snapshot_service.CAPTURE_STOPPED_ERROR,
+        }[fails]
+    )
+    assert report.over_limit_bytes == (4 if fails == "limit" else None)
+    assert report.store_refused is (fails == "upload")
+    assert (report.generation or "").startswith("container-") is (fails is None)
