@@ -630,6 +630,9 @@ class TestPrompt:
     def test_the_greeting_wording_is_taken_verbatim(self):
         content = 'Greet the caller now with exactly these words, then listen: "Guten Tag, hier ist „Beispielhof“."'
         assert exact_words(content) == "Guten Tag, hier ist „Beispielhof“."
+        # What a GPT-Live line sends, should it ever come here.
+        content = 'Begin immediately and say exactly: "Guten Tag, „Beispielhof“." Then pause and listen.'
+        assert exact_words(content) == "Guten Tag, „Beispielhof“."
         assert exact_words("Say a short, polite goodbye to the caller now.") is None
         assert exact_words("Say exactly nothing") is None
 

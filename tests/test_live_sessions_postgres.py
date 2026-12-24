@@ -1101,12 +1101,14 @@ class TestPodEndpointAndDispatch:
         job = await _job(db)
         async with db.acquire() as conn:
             await store.bind_job(conn, session["id"], job)
+        await store.note_admission(session["id"], model="gpt-live-7741")
         context = {"live_session": {"session_id": str(session["id"])}}
         config = await live_session_config(db, {"id": job, "context": context})
         assert config == {
             "session_id": str(session["id"]),
             "connector_id": connector,
             "provider_session_id": "rtc_dispatch",
+            "model": "gpt-live-7741",
             "endpoint_url": endpoint_url(
                 namespace="srw-connectors",
                 connector_id=connector,

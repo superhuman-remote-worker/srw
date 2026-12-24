@@ -80,6 +80,7 @@ from orchestrator.services.manifest_execution_snapshot import (
     SRW_ADAPTER,
 )
 from shared.runtime.core.subagent_roster import LiveEntryError
+from shared.runtime.live.say_now import say_now
 from shared.runtime.live.contract import MAX_APPEND_CHARS, SessionStatus
 
 # Predates restricted models: grants resolve as an admin's (checks nothing).
@@ -104,7 +105,7 @@ def _voice(**overrides: Any) -> LiveVoice:
     values = {
         "entry": "voice",
         "instructions": "INSTRUCTIONS",
-        "greeting_instruction": "GREET",
+        "greeting": "GREET",
         "voice": "cedar",
         "fallback": "FALLBACK",
     }
@@ -239,7 +240,7 @@ class TestEngineRules:
         assert "SpawnThinking" not in IDLE_INSTRUCTION
 
     def test_the_idle_instruction_per_engine(self):
-        assert idle_instruction("gpt-live-1") == GPT_LIVE_IDLE_INSTRUCTION
+        assert GPT_LIVE_IDLE_INSTRUCTION in idle_instruction("gpt-live-1")
         assert idle_instruction("cascade-gpu-rocm") == IDLE_INSTRUCTION
         assert "<|SpawnThinking|>" in GPT_LIVE_IDLE_INSTRUCTION
 
@@ -330,13 +331,22 @@ class TestCallTime:
 
 class TestGreeting:
     def test_exact_wording(self):
-        assert greeting_instruction("Hi there.") == (
+        assert greeting_instruction("Hi there.", "cascade-gpu-rocm") == (
             'Greet the caller now with exactly these words, then listen: "Hi there."'
+        )
+        assert greeting_instruction("Hi there.", "gpt-live-1.2") == (
+            'Begin immediately and say exactly: "Hi there." Then pause and listen.'
         )
 
     def test_a_greeting_over_the_append_budget_is_refused(self):
         with pytest.raises(LiveVoiceError, match="exact-wording budget"):
-            greeting_instruction("g" * MAX_GREETING_CHARS)
+            build_live_voice("voice", _entry(greeting="g" * MAX_GREETING_CHARS))
+
+    @pytest.mark.parametrize("model", ["cascade-gpu-rocm", "gpt-live-1.2"])
+    def test_the_longest_greeting_fits_an_append(self, model):
+        longest = "g" * (MAX_GREETING_CHARS - 62)
+        assert build_live_voice("voice", _entry(greeting=longest)).greeting == longest
+        assert len(greeting_instruction(longest, model)) <= MAX_APPEND_CHARS
 
     def test_the_budget_is_the_append_budget(self):
         assert MAX_GREETING_CHARS == MAX_APPEND_CHARS
@@ -351,13 +361,13 @@ class TestBuildLiveVoice:
         assert voice.instructions == session_instructions(
             "You are the desk.", "Open 9-5."
         )
-        assert voice.greeting_instruction == greeting_instruction(GREETING)
+        assert voice.greeting == GREETING
 
     def test_greeting_and_texts_are_stripped(self):
         voice = build_live_voice(
             "voice", _entry(greeting=f"  {GREETING}  ", persona="  P  ", facts=" F ")
         )
-        assert voice.greeting_instruction == greeting_instruction(GREETING)
+        assert voice.greeting == GREETING
         assert voice.instructions.startswith("P\n\n## Facts\nF\n\n")
 
     def test_voice_and_fallback_from_the_entry(self):
@@ -702,7 +712,7 @@ class TestFrozenLiveVoice:
             _frozen_agent({"subagents": {"roster": {"voice": {"live": live}}}})
         )
         assert voice.entry == "voice"
-        assert "Hello, this is Example's AI assistant." in voice.greeting_instruction
+        assert "Hello, this is Example's AI assistant." in voice.greeting
         assert "Example is open Monday to Friday." in voice.instructions
         assert "You are the receptionist" in voice.instructions
         assert voice.voice == "marin"
@@ -1048,10 +1058,12 @@ class TestHandoffBody:
                 ),
                 "voice": "cedar",
             },
-            "greeting_instruction": "GREET",
-            "idle_instruction": GPT_LIVE_IDLE_INSTRUCTION,
-            "waiting_instruction": WAITING_INSTRUCTION,
-            "texts": {"fallback": "FALLBACK"},
+            "greeting_instruction": greeting_instruction("GREET", "gpt-live-1"),
+            "idle_instruction": say_now(GPT_LIVE_IDLE_INSTRUCTION, "gpt-live-1"),
+            "waiting_instruction": say_now(WAITING_INSTRUCTION, "gpt-live-1"),
+            "texts": {
+                "fallback": "Begin immediately: FALLBACK. Then pause and listen."
+            },
             "limits": {"max_duration_s": 900, "no_job_fallback_s": 8},
             "transfer_target": None,
         }

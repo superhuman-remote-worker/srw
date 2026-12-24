@@ -578,7 +578,7 @@ A **voice** is an expert with `driver: live` that has only two things to say:
 ```yaml
 driver: live
 live:
-  engine: {model: gpt-live-1, voice: marin}
+  engine: {model: gpt-live-1.2, voice: marin}
   prompt: Speak slowly and warmly. One short sentence at a time.
 ```
 
@@ -624,6 +624,11 @@ You name the voice in one of three places, always with the same two values:
   fixed it before SRW gets the call. `voice_warnings` says so in the answer to the
   job and in every read of the automation, and the job keeps it as a note
   (`context.live_session.notes`).
+- Of the versions of GPT-Live, take `gpt-live-1.2` for something new. `gpt-live-1`
+  is worse at speaking by itself: it left out the greeting, or the sentence that an
+  answer takes longer, more often than the later versions in our tests, though SRW
+  asks for them in the same words. OpenAI ends it on 1 June 2027. Lines and voices
+  that name it go on working until then.
 - Persona, facts, `voice_prompt` and `prompt` share 48,000 characters with SRW's
   own rules for the voice.
 
@@ -632,7 +637,7 @@ page starts the talk):
 
 ```json
 {"detail": {"code": "voice_refused", "field": "voice",
-            "message": "The voice 'calm-evening' cannot speak: its model 'gpt-live-1' is switched off (Admin → Models)"}}
+            "message": "The voice 'calm-evening' cannot speak: its model 'gpt-live-1.2' is switched off (Admin → Models)"}}
 ```
 
 `field` is `voice` or `voice_prompt`. A phone call is different, because nobody is

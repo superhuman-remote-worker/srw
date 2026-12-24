@@ -27,6 +27,7 @@ from orchestrator.services.live.instructions import (
     MAX_INSTRUCTION_CHARS,
     LiveVoiceError,
     build_live_voice,
+    greeting_instruction,
     session_instructions,
     talk_model,
 )
@@ -275,12 +276,15 @@ class TestTheHandoff:
 class TestTheDefaultGreeting:
     def test_it_says_that_an_ai_speaks(self):
         voice = build_live_voice("voice", {"live": {}})
-        assert voice.greeting_instruction == DEFAULT_GREETING_INSTRUCTION
+        assert voice.greeting == ""
+        assert greeting_instruction("", None) == DEFAULT_GREETING_INSTRUCTION
         assert "you are an AI assistant" in DEFAULT_GREETING_INSTRUCTION
         blank = build_live_voice("voice", {"live": {"greeting": " "}})
-        assert blank.greeting_instruction == DEFAULT_GREETING_INSTRUCTION
+        assert blank.greeting == ""
 
     def test_an_experts_own_greeting_stays(self):
         voice = build_live_voice("voice", {"live": {"greeting": "Workshop, hello."}})
-        assert "Workshop, hello." in voice.greeting_instruction
-        assert DEFAULT_GREETING_INSTRUCTION not in voice.greeting_instruction
+        assert voice.greeting == "Workshop, hello."
+        assert DEFAULT_GREETING_INSTRUCTION not in greeting_instruction(
+            voice.greeting, None
+        )

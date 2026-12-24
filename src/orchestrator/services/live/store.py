@@ -31,8 +31,6 @@ from shared.runtime.live.webhook import IncomingCall, sip_uri_user
 LEASE_SECONDS = 30
 #: A live job in one of these may still join its talk.
 JOINING_JOB_STATUSES = ("created", "processing", "paused")
-#: Ids of the appends the pod makes itself: adoption must not repeat them.
-POD_EVENT_PREFIXES = ("srw_greeting_", "srw_fallback_", "srw_max_duration_")
 SESSION_FIELDS = (
     "id connector_id provider_session_id family transport direction origin "
     "status automation_id job_id project_id model created_at accepted_at "

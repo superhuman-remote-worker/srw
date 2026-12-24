@@ -11,7 +11,7 @@ export function liveSessionFixture(overrides: Partial<LiveSession> = {}): LiveSe
     origin: 'phone',
     automation_id: 'automation-1',
     project_id: null,
-    model: 'gpt-live-1',
+    model: 'gpt-live-1.2',
     error: null,
     direction: 'inbound',
     status: 'active',

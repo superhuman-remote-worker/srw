@@ -2813,7 +2813,7 @@
         "model": {
           "type": "string",
           "pattern": "\\S",
-          "description": "The live voice model, e.g. `gpt-live-1.1`."
+          "description": "The live voice model, e.g. `gpt-live-1.2`."
         },
         "voice": {
           "type": "string",

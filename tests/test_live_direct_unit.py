@@ -104,7 +104,8 @@ def live():
 
     async def create(handoff):
         assert handoff["accept"]["instructions"].startswith("INSTRUCTIONS")
-        assert handoff["greeting_instruction"] == "GREET"
+        # The same words, which the pod sends again when the voice stays silent.
+        assert handoff["greeting_instruction"] == PAGE_HANDOFF["greeting_instruction"]
         talk.answer = "ANSWER"
         return PAGE_HANDOFF["provider_session_id"]
 
@@ -129,9 +130,9 @@ def live():
         voice=LiveVoice(
             entry="voice",
             instructions="INSTRUCTIONS",
-            greeting_instruction="GREET",
+            greeting="GREET",
             voice="cedar",
-            fallback=PAGE_HANDOFF["texts"]["fallback"],
+            fallback="One moment, please.",
         ),
         sessions=sessions,
         direct=talk,
@@ -171,7 +172,13 @@ class TestHandOff:
         named = live.sessions.name_at_engine.await_args.args
         assert named[:2] == (SESSION, PAGE_HANDOFF["provider_session_id"])
         assert named[2]["accept"]["voice"] == "cedar"
-        assert {**named[2], "accept": sent["accept"]} == sent
+        # A pod that takes the talk over later does not greet: people have spoken.
+        assert named[2]["greeting_instruction"] == ""
+        assert {
+            **named[2],
+            "accept": sent["accept"],
+            "greeting_instruction": sent["greeting_instruction"],
+        } == sent
         [settled] = live.sessions.transition.await_args_list
         assert settled.args == (SESSION, SessionStatus.ACTIVE)
         assert settled.kwargs["accepted_at"].isoformat() == accepted_at

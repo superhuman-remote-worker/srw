@@ -56,7 +56,7 @@ class TestTheDocumentedVoice:
             (root / "examples/manifests/voice.yaml").read_text()
         )
         voice = validate_voice_expert(document["spec"]["runtime"]["config"]["config"])
-        assert voice.engine == {"model": "gpt-live-1", "voice": "marin"}
+        assert voice.engine == {"model": "gpt-live-1.2", "voice": "marin"}
         assert voice.prompt.startswith("Speak slowly")
 
     def test_the_example_of_three_models_is_a_voice(self):

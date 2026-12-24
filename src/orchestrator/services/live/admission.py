@@ -66,6 +66,7 @@ from orchestrator.services.live.instructions import (
     another_model_speaks,
     catalog_voice,
     find_live_entry,
+    greeting_instruction,
     idle_instruction,
     is_gpt_live,
     live_voice_of,
@@ -98,6 +99,7 @@ from orchestrator.services.live.voices import (
 from shared.connectors.builtin import spec_for_type
 from shared.runtime.live.contract import SessionStatus
 from shared.runtime.live.live_block import engine_models
+from shared.runtime.live.say_now import say_now
 
 logger = logging.getLogger(__name__)
 
@@ -716,15 +718,16 @@ def handoff_body(
     config = admission.connector.get("config") or {}
     voice, spare = admission.voice, admission.spare
     accepts = _accepts(admission, voice, now)
+    model = accepts["model"]
     body = {
         "session_id": str(admission.session["id"]),
         "provider_session_id": admission.session["provider_session_id"],
         "job_id": str(job_id),
         **accepts,
-        "greeting_instruction": voice.greeting_instruction,
-        "idle_instruction": idle_instruction(accepts["model"]),
-        "waiting_instruction": WAITING_INSTRUCTION,
-        "texts": {"fallback": voice.fallback},
+        "greeting_instruction": greeting_instruction(voice.greeting, model),
+        "idle_instruction": idle_instruction(model),
+        "waiting_instruction": say_now(WAITING_INSTRUCTION, model),
+        "texts": {"fallback": say_now(voice.fallback, model)},
         "limits": {
             "max_duration_s": int(config.get("max_duration_s") or 900),
             "no_job_fallback_s": int(config.get("no_job_fallback_s") or 8),

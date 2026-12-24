@@ -193,8 +193,8 @@ class DirectTalk:
 def recorded_handoff(
     handoff: Mapping[str, Any], provider_session_id: str, accepted_at: datetime
 ) -> dict[str, Any]:
-    """The talk as its row keeps it and as a pod adopts it: it runs already, it was
-    greeted in the create, and there is no telephone to transfer."""
+    """The talk as its row keeps it and as a pod adopts it: it runs already, its
+    greeting is over, and there is no telephone to transfer."""
     return {
         **handoff,
         "provider_session_id": provider_session_id,
@@ -216,7 +216,9 @@ async def hand_off_direct(
     gets the engine's id, and the pod joins it. Returns when it began.
 
     The pod gets no instructions. The engine has them, and a driver from before such
-    talks, which would accept this one as a phone call, needs them and refuses.
+    talks, which would accept this one as a phone call, needs them and refuses. It
+    gets the greeting, which the create has too: GPT-Live does not always speak it,
+    and the pod then asks once more.
     Raises :class:`LivePodError` when there is no talk; none is left running then."""
     provider_session_id = await talk.create(handoff)
     accepted_at = datetime.now(timezone.utc)
@@ -227,7 +229,12 @@ async def hand_off_direct(
         ):
             raise LivePodError("it was ended while it started")
         await pods.handoff(
-            connector_id, {**recorded, "accept": {"instructions": "", "voice": None}}
+            connector_id,
+            {
+                **recorded,
+                "accept": {"instructions": "", "voice": None},
+                "greeting_instruction": handoff["greeting_instruction"],
+            },
         )
     except Exception:
         talk.answer = None
