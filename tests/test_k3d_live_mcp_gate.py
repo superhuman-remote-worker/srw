@@ -54,7 +54,7 @@ sys.modules[_SPEC.name] = gate
 _SPEC.loader.exec_module(gate)
 
 CONFIRMED = ["--run", "--confirm", gate.LOCAL_CONFIRMATION]
-REACHABLE = [*CONFIRMED, "--advertise-host", "172.18.0.1"]
+REACHABLE = [*CONFIRMED, "--advertise-host", "192.168.1.20"]
 MODEL = "cheap-model"
 
 
@@ -99,6 +99,8 @@ def no_cluster(monkeypatch):
         [*REACHABLE, "--questions", "0"],
         [*REACHABLE, "--questions", "31"],
         [*REACHABLE, "--mcp-port", "18450"],
+        [*REACHABLE, "--pause", "-1"],
+        [*REACHABLE, "--label", "a b"],
         [*REACHABLE, "--engine-port", "80"],
         [*REACHABLE, "--answer-timeout", "0"],
         [*REACHABLE, "--compare", "a.json", "b.json"],
@@ -126,11 +128,12 @@ def test_only_keeps_the_plans_order():
 
 
 def test_the_gate_writes_nothing_by_sql():
-    source = _SCRIPT.read_text()
-    assert not re.search(r"INSERT INTO|UPDATE \w+ SET|DELETE FROM|TRUNCATE", source)
+    for script in (_SCRIPT, _SCRIPT.with_name("k3d_live_gate.py")):
+        source = script.read_text()
+        assert not re.search(r"INSERT INTO|UPDATE \w+ SET|DELETE FROM|TRUNCATE", source)
     kinds = re.findall(r"SELECT '(\w+)', id", gate.fixtures_sql("lmg-0123abcd"))
     # The order matters: no new work, then the jobs, then what they used.
-    assert kinds == list(gate.DELETE_PATHS)
+    assert kinds == [kind for kind in gate.DELETE_PATHS if kind != "token"]
     assert kinds[:2] == ["automation", "job"] and kinds[-1] == "project"
 
 
@@ -313,6 +316,8 @@ class Stand:
         self.tasks: list[asyncio.Task] = []
         self.remembered: dict[str, str] = {}
         self.asked_for_the_pod = 0
+        #: Jobs that wait for a chat model which gives no answer.
+        self.paused: dict[str, str] = {}
 
     # -- the API ---------------------------------------------------------------
 
@@ -393,6 +398,9 @@ class Stand:
             if row is None:
                 return ""
             return "|".join([row["id"], row["status"], row["job"], row["at"], ""])
+        if "'model_down'" in sql:
+            job = next(job for job in self.jobs if job in quoted)
+            return self.paused.get(job, "")
         assert sql.startswith("SELECT status FROM jobs")
         return self.jobs[quoted[0]]
 
@@ -417,6 +425,11 @@ class Stand:
         job = str(uuid.uuid4())
         row = {"id": str(uuid.uuid4()), "status": "active", "job": job, "at": ""}
         self.sessions[provider], self.jobs[job] = row, "processing"
+        if self.fault == "model-down":
+            self.jobs[job] = "paused"
+            self.paused[job] = json.dumps(
+                {"model_down": True, "reason": "503 no such lane", "status": "paused"}
+            )
         base = f"{self.run.engine.api_base}/live/sessions/{provider}"
         headers = {"Authorization": f"Bearer {self.run.engine_key}"}
         manager, find = None, None
@@ -442,7 +455,8 @@ class Stand:
                     )
 
                 await say("Greet.", event="srw_greeting_1", kind="instructions")
-                row["at"] = "2026-12-24"
+                # The line answers all the same; only the job never comes.
+                row["at"] = "" if job in self.paused else "2026-12-24"
                 heard, answering = "", []
                 async for message in ws:
                     event = message.json()
@@ -519,6 +533,8 @@ async def stand_in(monkeypatch, *argv: str, fault: str = ""):
             return str(error.code)
 
     monkeypatch.setattr(run, "_status_from_a_pod", from_a_pod)
+    refused = ["127.0.0.0/8"] if fault == "refused-range" else ["10.42.0.0/16"]
+    monkeypatch.setattr(run, "_refused_ranges", lambda: refused)
     poll = run.poll
     monkeypatch.setattr(
         run, "poll", lambda read, timeout, interval=1.0: poll(read, timeout, 0.05)
@@ -684,6 +700,31 @@ async def test_a_line_without_a_pod_is_named_instead_of_called(monkeypatch, caps
 
 
 @pytest.mark.asyncio
+async def test_a_model_that_is_away_is_named_at_once_and_ends_the_run(
+    monkeypatch, capsys
+):
+    """SRW pauses such a job and tries again for hours. The gate waited for it
+    phase after phase and then said that no job had attached."""
+    more = ["--attach-timeout", "60"]
+    async with stand_in(monkeypatch, *more, fault="model-down") as (run, stand):
+        assert await asyncio.wait_for(run.run(), 20) == 1
+        assert len(stand.sessions) == 1 and stand.fixtures == {}
+    out = capsys.readouterr().out
+    assert run.failed == ["the run got through"]
+    assert f"the chat model {MODEL} gives no answer" in out
+    assert "503 no such lane" in out and "--model" in out
+
+
+@pytest.mark.asyncio
+async def test_an_address_the_drivers_may_not_reach_is_named(monkeypatch, capsys):
+    async with stand_in(monkeypatch, fault="refused-range") as (run, stand):
+        assert await asyncio.wait_for(run.run(), 20) == 1
+        assert stand.deleted == [] and stand.sessions == {}
+    out = capsys.readouterr().out
+    assert "refuses its drivers' pods 127.0.0.0/8" in out and "refusedCidrs" in out
+
+
+@pytest.mark.asyncio
 async def test_an_unknown_model_is_refused_before_anything_is_created(
     monkeypatch, capsys
 ):
@@ -819,6 +860,30 @@ async def test_the_sql_reads_what_the_gate_needs(databases):
         ("project", ids[name]),
     ]
     assert await _rows(app, gate.ENABLED_MODELS_SQL) == []
+
+    stuck = gate.base.job_stuck_sql(str(job))
+    assert await _rows(app, stuck) == []
+    outage = json.dumps({"freeze_type": "llm_unavailable", "error_summary": "503 x"})
+    for change, reason in (
+        # Paused by hand: it goes on when somebody resumes it.
+        ("status='paused'", None),
+        (f"freeze_data='{outage}'", "503 x"),
+        # A pause may keep the freeze in the context instead.
+        (
+            "context=jsonb_build_object('last_freeze_data', freeze_data), "
+            "freeze_data=NULL",
+            "503 x",
+        ),
+        ("status='processing'", None),
+        ("status='failed', error_message='no workspace'", "no workspace"),
+        ("status='completed'", None),
+    ):
+        await app.execute(f"UPDATE jobs SET {change} WHERE id=$1", job)
+        found = [json.loads(row[0]) for row in await _rows(app, stuck)]
+        assert [row["reason"] for row in found] == ([reason] if reason else []), change
+        assert [row["model_down"] for row in found] == (
+            [reason == "503 x"] if reason else []
+        )
 
     ready = gate.line_ready_sql(str(connector))
     assert await _rows(app, ready) == [(0,)]

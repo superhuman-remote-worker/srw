@@ -473,7 +473,7 @@ machine, so the cluster's pods must reach the address you give it:
 ```bash
 python scripts/k3d-live-mcp-gate.py                              # prints the plan
 python scripts/k3d-live-mcp-gate.py --run --confirm LOCAL-K3D-DISPOSABLE \
-  --advertise-host "$(docker network inspect k3d-srw -f '{{(index .IPAM.Config 0).Gateway}}')"
+  --advertise-host 192.168.1.20                                  # an address of this machine
 python scripts/k3d-live-mcp-gate.py --compare before.json after.json
 ```
 
