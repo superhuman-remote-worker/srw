@@ -22,6 +22,7 @@ import {LiveTalkService} from '../../core/services/live-talk.service';
 import {AutomationsService} from '../../core/services/automations.service';
 import {UserService} from '../../core/services/user.service';
 import {ViewModeService} from '../../core/services/view-mode.service';
+import {ViewportService} from '../../core/services/viewport.service';
 import type {ProjectMemberRole} from '../../core/models/api.model';
 
 /**
@@ -67,6 +68,7 @@ function createComponent(queryParams: Record<string, string> = {}) {
   const viewModeMock = {effectiveMode: signal<'me' | 'all'>('all')};
 
   const liveTalkMock = {active: signal(false), call: vi.fn()};
+  const viewportMock = {isMobile: signal(false)};
   const routerMock = {navigate: vi.fn()};
   const routeMock = {
     snapshot: {queryParamMap: convertToParamMap(queryParams)},
@@ -89,6 +91,7 @@ function createComponent(queryParams: Record<string, string> = {}) {
       {provide: UserService, useValue: userServiceMock},
       {provide: ViewModeService, useValue: viewModeMock},
       {provide: LiveTalkService, useValue: liveTalkMock},
+      {provide: ViewportService, useValue: viewportMock},
     ],
   });
 
@@ -97,7 +100,7 @@ function createComponent(queryParams: Record<string, string> = {}) {
     () => new AutomationsPageComponent(),
   );
 
-  return {component, automationsServiceMock, apiServiceMock, routerMock, userServiceMock, viewModeMock, liveTalkMock};
+  return {component, automationsServiceMock, apiServiceMock, routerMock, userServiceMock, viewModeMock, liveTalkMock, viewportMock};
 }
 
 describe('derivePresetCron', () => {
@@ -761,7 +764,7 @@ describe('live automation rendering', () => {
   beforeAll(async () => { await ɵresolveComponentResources(() => Promise.resolve('')); });
   afterEach(() => TestBed.resetTestingModule());
   function mount(queryParams: Record<string, string> = {}, projects: unknown[] = []) {
-    const {automationsServiceMock: service, apiServiceMock: api, userServiceMock: users, viewModeMock, liveTalkMock: liveTalks} = createComponent();
+    const {automationsServiceMock: service, apiServiceMock: api, userServiceMock: users, viewModeMock, liveTalkMock: liveTalks, viewportMock} = createComponent();
     api.getEligibleDatasources.mockReturnValue(of([{id: 'phone-1', name: 'Empfang', type: 'gpt_live_sip'}]));
     api.getProjects.mockReturnValue(of(projects));
     TestBed.configureTestingModule({imports: [AutomationsPageComponent,
@@ -770,6 +773,7 @@ describe('live automation rendering', () => {
         {provide: AutomationsService, useValue: service}, {provide: ApiService, useValue: api},
         {provide: UserService, useValue: users}, {provide: ViewModeService, useValue: viewModeMock},
         {provide: LiveTalkService, useValue: liveTalks},
+        {provide: ViewportService, useValue: viewportMock},
         provideRouter([]),
         {provide: ActivatedRoute, useValue: {snapshot: {queryParamMap: convertToParamMap(queryParams)}}},
       ]});
@@ -780,7 +784,7 @@ describe('live automation rendering', () => {
     }});
     const fixture = TestBed.createComponent(AutomationsPageComponent);
     fixture.detectChanges();
-    return {fixture, component: fixture.componentInstance, host: fixture.nativeElement as HTMLElement, service, api, liveTalks};
+    return {fixture, component: fixture.componentInstance, host: fixture.nativeElement as HTMLElement, service, api, liveTalks, viewportMock};
   }
 
   it('switches from schedule fields to live connectors and the workspace picker', () => {
@@ -857,6 +861,50 @@ describe('live automation rendering', () => {
       const busy = row(line, ({liveTalks}) => liveTalks.active.set(true)).button!;
       expect(busy.disabled).toBe(true);
       expect(busy.appTooltip).toBe(en.liveTalk.oneAtATime);
+    });
+  });
+
+  describe('the actions of a row on a phone', () => {
+    const plain = {id: 'a-1', name: 'Nightly', trigger_type: 'cron', cron_expr: '0 9 * * *', enabled: true};
+    const words = (element: Element) => {
+      const copy = element.cloneNode(true) as HTMLElement;
+      copy.querySelectorAll('app-icon').forEach((icon) => icon.remove());
+      return copy.textContent?.trim();
+    };
+    function row(automation: object) {
+      const mounted = mount();
+      mounted.viewportMock.isMobile.set(true);
+      mounted.service.automations.set([automation]);
+      mounted.fixture.detectChanges();
+      const actions = mounted.host.querySelector('.row-actions')!;
+      return {...mounted, actions, items: [...actions.querySelectorAll('app-menu app-menu-item')],
+        buttons: [...actions.querySelectorAll('app-button')].map(words)};
+    }
+
+    it('keeps the main action beside the switch and puts the rest into a menu', () => {
+      const {buttons, items, actions} = row(plain);
+      expect(buttons).toEqual([en.automations.list.runNow]);
+      expect(items.map(words)).toEqual([en.common.edit, en.common.delete]);
+      expect((actions.querySelector('app-icon-button') as unknown as {ariaLabel: string}).ariaLabel)
+        .toBe(en.automations.list.moreActions);
+    });
+
+    it('edits and deletes from the menu, and an officer\'s automation has no Delete there', () => {
+      vi.stubGlobal('confirm', () => true);
+      const {items, component, service} = row(plain);
+      items[1].dispatchEvent(new CustomEvent('activated'));
+      expect(service.delete).toHaveBeenCalledExactlyOnceWith('a-1');
+      items[0].dispatchEvent(new CustomEvent('activated'));
+      expect(component.editor()?.id).toBe('a-1');
+      vi.unstubAllGlobals();
+      TestBed.resetTestingModule();
+      expect(row({...plain, officer: 'JARVIS'}).items.map(words)).toEqual([en.common.edit]);
+    });
+
+    it('leaves somebody who may only look one button and no menu', () => {
+      const {buttons, items} = row({...plain, project_id: 'p-other', owner_id: 'user-2'});
+      expect(buttons).toEqual([en.automations.list.view]);
+      expect(items).toEqual([]);
     });
   });
 
@@ -1185,7 +1233,7 @@ describe('a linked automation, rendered', () => {
 
   function mount(role: ProjectMemberRole, user = {id: 'user-1', is_admin: false}) {
     const mocks = createComponent();
-    const {automationsServiceMock: service, apiServiceMock: api, userServiceMock: users, viewModeMock, liveTalkMock: liveTalks} = mocks;
+    const {automationsServiceMock: service, apiServiceMock: api, userServiceMock: users, viewModeMock, liveTalkMock: liveTalks, viewportMock} = mocks;
     users.currentUser.set(user);
     service.get.mockReturnValue(of(linked));
     service.loadByProject.mockImplementation(() => service.automations.set([linked]));
@@ -1196,6 +1244,7 @@ describe('a linked automation, rendered', () => {
         {provide: AutomationsService, useValue: service}, {provide: ApiService, useValue: api},
         {provide: UserService, useValue: users}, {provide: ViewModeService, useValue: viewModeMock},
         {provide: LiveTalkService, useValue: liveTalks},
+        {provide: ViewportService, useValue: viewportMock},
         provideRouter([]),
         {provide: ActivatedRoute, useValue: {snapshot: {queryParamMap: convertToParamMap({automation: A9})}}},
       ]});

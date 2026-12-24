@@ -329,8 +329,10 @@
   }
   .row-actions {
     align-self: stretch;
-    flex-wrap: wrap;
-    justify-content: space-between;
+    // The switch stays left, the action and the menu stand at the thumb.
+    app-switch {
+      margin-right: auto;
+    }
   }
 
   .editor-actions {

@@ -16,7 +16,9 @@ import {catchError, of} from 'rxjs';
 
 import {AppButtonComponent} from '../../ui/button';
 import {AppIconComponent} from '../../ui/icon';
+import {AppIconButtonComponent} from '../../ui/icon-button';
 import {AppInputComponent} from '../../ui/input';
+import {AppMenuComponent, AppMenuItemComponent, AppMenuTriggerDirective} from '../../ui/menu';
 import {AppSelectComponent} from '../../ui/select';
 import {AppSwitchComponent} from '../../ui/switch';
 import {AppTextareaComponent} from '../../ui/textarea';
@@ -34,6 +36,7 @@ import {ApiService} from '../../core/services/api.service';
 import {UserService} from '../../core/services/user.service';
 import {LiveTalkService} from '../../core/services/live-talk.service';
 import {ViewModeService} from '../../core/services/view-mode.service';
+import {ViewportService} from '../../core/services/viewport.service';
 import {
   Automation,
   AutomationsService,
@@ -144,7 +147,11 @@ export function mayEditAutomation(
     TranslocoPipe,
     AppButtonComponent,
     AppIconComponent,
+    AppIconButtonComponent,
     AppInputComponent,
+    AppMenuComponent,
+    AppMenuItemComponent,
+    AppMenuTriggerDirective,
     AppSelectComponent,
     AppSwitchComponent,
     AppTextareaComponent,
@@ -170,6 +177,7 @@ export class AutomationsPageComponent implements OnInit {
   private readonly users = inject(UserService);
   private readonly viewMode = inject(ViewModeService);
   readonly liveTalk = inject(LiveTalkService);
+  protected readonly viewport = inject(ViewportService);
 
   readonly automations = this.service.automations;
   readonly isLoading = this.service.isLoading;

@@ -455,7 +455,17 @@
                     {{ 'liveTalk.call' | transloco }}
                   </app-button>
                 }
-                @if (changeable) {
+                @if (changeable && viewport.isMobile()) {
+                  <!-- A phone's row holds the switch and one action with words, in every language. -->
+                  <app-icon-button variant="ghost" [ariaLabel]="'automations.list.moreActions' | transloco"
+                    [appMenuTrigger]="rowMenu" menuPlacement="bottom-end"><app-icon size="sm">more_vert</app-icon></app-icon-button>
+                  <app-menu #rowMenu>
+                    <app-menu-item (activated)="openEditor(row)">{{ 'common.edit' | transloco }}</app-menu-item>
+                    @if (!row.officer) {
+                      <app-menu-item tone="danger" (activated)="remove(row)">{{ 'common.delete' | transloco }}</app-menu-item>
+                    }
+                  </app-menu>
+                } @else if (changeable) {
                   <app-button variant="ghost" size="sm" (clicked)="openEditor(row)">
                     <app-icon size="inherit">edit</app-icon>
                     {{ 'common.edit' | transloco }}
