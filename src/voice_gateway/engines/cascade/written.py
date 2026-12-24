@@ -11,8 +11,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import uuid
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from pipecat.adapters.schemas.function_schema import FunctionSchema
 from pipecat.adapters.schemas.tools_schema import ToolsSchema
@@ -20,6 +21,7 @@ from pipecat.processors.aggregators.llm_context import LLMContext
 
 from voice_gateway.engines.cascade.engine import quiet_pipecat
 from voice_gateway.engines.cascade.failures import EMPTY, StageFailure
+from voice_gateway.engines.cascade.holding import forgotten_request
 from voice_gateway.engines.cascade.prompt import (
     DELEGATE_TOOL,
     delegate_schema,
@@ -146,7 +148,13 @@ class WrittenTalk:
         self._opening: list[dict] = []
         self._llm = _Writer(
             settings.llm,
-            system=system_prompt(instructions, settings.language, settings.prompt),
+            system=system_prompt(
+                instructions,
+                settings.language,
+                settings.prompt,
+                checking=settings.checking_phrases,
+                person=settings.person_phrases,
+            ),
         )
 
     @property
@@ -174,11 +182,18 @@ class WrittenTalk:
         await self._llm.close()
 
     async def ask(self, turns: list[dict]) -> Answered:
-        """What the voice makes of these turns after its greeting."""
-        reply = await self._llm.reply([*self._opening, *turns])
+        """What the voice makes of these turns after its greeting. A handover the
+        model forgot is made for it, as in a talk."""
+        messages = [*self._opening, *turns]
+        reply = await self._llm.reply(messages)
         if reply.ran_out:  # what a talk counts as a failed turn
             raise StageFailure("llm", EMPTY)
-        return reply
+        if reply.request is not None:
+            return reply
+        request = forgotten_request(reply.said, messages, self.settings)
+        if request is None:
+            return reply
+        return replace(reply, request=request, repaired=True, call=_call(request))
 
     async def relay(self, turns: list[dict], reply: Answered, answer: str) -> str:
         """What the caller is told once the request came back with ``answer``:
@@ -209,6 +224,16 @@ def _add(calls: dict, part) -> None:
     if part.function is not None:
         call["function"]["name"] += part.function.name or ""
         call["function"]["arguments"] += part.function.arguments or ""
+
+
+def _call(request: str) -> dict:
+    """The call the model should have made (its number in the form of a talk's)."""
+    arguments = json.dumps({"request": request}, ensure_ascii=False)
+    return {
+        "id": uuid.uuid4().hex[:9],
+        "type": "function",
+        "function": {"name": DELEGATE_TOOL, "arguments": arguments},
+    }
 
 
 def _request(call: dict) -> str:

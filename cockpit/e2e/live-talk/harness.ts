@@ -27,6 +27,13 @@ export interface Scenario {
   /** false: the voices of the account cannot be read. */
   voiceList?: boolean;
   refuseSave?: {status: number; detail: unknown};
+  /** What the quick check of a voice finds. */
+  check?: 'good' | 'refused' | 'weak' | 'forgot';
+  /** A test in writing says no more after this many lines, until the page leaves. */
+  testHolds?: number;
+  /** How a test in writing ends early. */
+  testEnds?: {reason: string} & Record<string, unknown>;
+  refuseTest?: {status: number; detail: unknown};
   /** What the server says of an automation's texts for the voice once they are longer than 60 characters. */
   voiceWarning?: string;
   /** The person is an admin, of an installation with an ElevenLabs endpoint. */
@@ -50,6 +57,8 @@ export interface FixtureState {
   saved: {request: string; body: Record<string, unknown>}[];
   unmatched: string[];
   talks: Talk[];
+  /** The tests in writing, and whether the page left before the end. */
+  tests: {body: {live: Record<string, unknown>; mode: string; runs?: number}; closed: boolean}[];
 }
 
 export function fixtureState(page: Page): Promise<FixtureState> {

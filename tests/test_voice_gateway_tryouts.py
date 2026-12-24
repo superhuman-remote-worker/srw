@@ -52,7 +52,12 @@ class Written:
 
     rule: object
     settings: object = field(
-        default_factory=lambda: SimpleNamespace(language="en", filler="")
+        default_factory=lambda: SimpleNamespace(
+            language="en",
+            checking_phrases=("We'll have that in no time.",),
+            person_phrases=("I'll fetch somebody.",),
+            filler="Right away.",
+        )
     )
     use: Use = field(default_factory=Use)
     asked: list = field(default_factory=list)
@@ -213,6 +218,7 @@ async def test_a_voice_that_hands_over_what_it_must_is_right(house):
         "why": [],
         "said": "One moment.",
         "request": "a room on Friday",
+        "repaired": False,
         "relayed": "I hear: Room 417 is free.",
         "asked_back": False,
         "remarks": [],
@@ -239,6 +245,19 @@ def verdicts(lines) -> list[tuple]:
         for line in lines
         if line["type"] == "run"
     ]
+
+
+@pytest.mark.asyncio
+async def test_a_handover_the_model_forgot_is_told_as_one_and_marked(house):
+    """Its own sentences are known, too: two of them are one too many."""
+    twice = "We'll have that in no time. I'll fetch somebody. Right away."
+    house.voice.rule = lambda said: Reply(twice, said, repaired=True)
+    lines = await trial(house, message())
+    assert [(r["got"], r["right"], r["repaired"]) for r in lines[1:-1]] == [
+        ("handed_over", True, True),
+        ("handed_over", False, True),
+    ]
+    assert lines[1]["remarks"] == ["two_holding_sentences"]
 
 
 @pytest.mark.asyncio
@@ -303,6 +322,8 @@ async def test_one_failure_is_no_verdict_and_two_in_a_row_end_the_test(house):
         "voice_failed",
         "talking model: no answer",
     )
+    # For a page that says it in its own language, and whose server it is about.
+    assert (last["kind"], last["stage"]) == ("no_answer", "llm")
 
 
 @pytest.mark.asyncio
