@@ -4330,6 +4330,200 @@
         "offer_required": "This voice needs a newer Cockpit. Reload the page and try again.",
         "webrtc_unavailable": "This voice cannot be talked to from a page: its provider would let the page change its instructions."
       }
+    },
+    "test": {
+      "stop": "Stop",
+      "starting": "Starting…",
+      "otherRuns": "Another test is running on this page. Stop it first.",
+      "talkOn": "You are talking with the voice. End the talk first.",
+      "changed": "The form has changed since this test. Run it again to see what that did.",
+      "seconds": "{{time}} s",
+      "quote": "“{{text}}”",
+      "notTested": "Not tested here: {{what}}.",
+      "part": {
+        "hearing": "whether it understands people",
+        "speed": "how fast it is",
+        "sound": "how it sounds",
+        "microphone": "your microphone",
+        "situations": "when it asks the agent"
+      },
+      "ended": {
+        "here": "You stopped the test.",
+        "call": "The test ended early because a call needed the voice.",
+        "time": "The test ended early because it reached its longest time.",
+        "voice_failed": "The test ended early because the voice failed.",
+        "stopped": "The test ended early because the voice gateway stopped answering. Try again in a moment."
+      },
+      "refused": {
+        "unknown": "The test could not be started. Try again in a moment.",
+        "marked": "Something below can't be used. It is marked there.",
+        "test_running": "A test is already running on this voice gateway. Try again when it is over; it takes five minutes at most.",
+        "busy": "The voice is busy with calls. Try again in a moment.",
+        "no_voice_tests": "This voice gateway can't try out a voice yet. An admin has to update it.",
+        "no_pipeline": "No voice gateway here can speak with three models of your choice. An admin has to update it.",
+        "no_live_voice_model": "The voice's model is missing, switched off, or has no key. An admin can check it under Admin → Models.",
+        "gateway_unreachable": "The voice gateway did not answer. Try again in a moment.",
+        "instructions_too_long": "The texts leave no room for a talk with this talking model. Shorten them, or choose a model that reads more at once."
+      },
+      "failed": {
+        "key_refused": "The server of {{model}} refused the key.",
+        "no_balance": "The account behind {{model}} has no balance left.",
+        "not_found": "The server does not know {{model}}, its voice, or the address.",
+        "too_many": "The server of {{model}} has too many requests.",
+        "server_error": "The server of {{model}} failed.",
+        "refused": "The server of {{model}} refused the request.",
+        "no_answer": "{{model}} did not answer in time.",
+        "not_reached": "The server of {{model}} was not reached.",
+        "cut_off": "The answer of {{model}} broke off.",
+        "not_audio": "{{model}} answered, but not with sound.",
+        "empty": "{{model}} gave an empty answer.",
+        "unreadable": "The answer of {{model}} could not be read.",
+        "error": "The server of {{model}} reported an error."
+      },
+      "todo": {
+        "key_refused": "An admin sets the right key under Admin → Models.",
+        "no_balance": "Top it up at the provider, then try again.",
+        "not_found": "Check the model and the voice in this form; an admin checks the address under Admin → Models.",
+        "too_many": "Wait a moment and try again. If it stays like this, the account needs a higher limit.",
+        "server_error": "Try again in a moment. If it stays like this, its log says why.",
+        "refused": "A setting probably doesn't fit this model. Set what you changed under “Advanced” back to “Not set”.",
+        "no_answer": "It may still be loading the model: try again in a minute.",
+        "not_reached": "Check that it is running; an admin checks the address under Admin → Models.",
+        "cut_off": "Try again. If it stays like this, look into the server's log.",
+        "not_audio": "An admin checks its format under Admin → Models.",
+        "empty": "Try again. If it stays like this, choose another model or voice.",
+        "unreadable": "The address may belong to another kind of server; an admin checks address and format under Admin → Models.",
+        "error": "Try again. If it stays like this, look into the server's log."
+      },
+      "installedTodo": "This voice is installed in the voice gateway: its operator can check that there."
+    },
+    "check": {
+      "title": "Check the servers",
+      "hint": "Asks each of the voice's servers once, in a few seconds. A good start before anything else.",
+      "start": "Check",
+      "again": "Check again",
+      "step": {
+        "speak": "Speaks",
+        "hear": "Hears",
+        "answer": "Answers",
+        "hand_over": "Asks the agent"
+      },
+      "state": {
+        "waiting": "Not asked yet",
+        "running": "Is being asked",
+        "good": "Works",
+        "bad": "Doesn't work",
+        "skipped": "Left out"
+      },
+      "said": {
+        "speak": "First sound after {{time}} s.",
+        "hear": "Understood: “{{text}}”",
+        "answer": "Said: “{{text}}”",
+        "hand_over": "Asked for what it can't know: “{{text}}”"
+      },
+      "bad": {
+        "hear": "It understood something else: “{{text}}”. Check that the voice's language and the recognition model fit together.",
+        "hearNothing": "It understood nothing. Check that the voice's language and the recognition model fit together.",
+        "answer": "It answered with nothing at all. Try again, or choose another model.",
+        "hand_over": "It should have asked the agent and said instead: “{{text}}” Such a model makes answers up. Try the situations below, or choose a stronger one.",
+        "handOverNothing": "It should have asked the agent and said nothing. Try the situations below, or choose a stronger model."
+      },
+      "repaired": "It only said that it would look, and forgot to ask. SRW noticed and asked. That works, but a stronger model is safer.",
+      "skipped": {
+        "no_sound": "There was no sound that could be recognised.",
+        "no_model": "The talking model gave no answer before."
+      },
+      "allGood": "All servers work.",
+      "gptLive": "GPT-Live hears, thinks and speaks in one model at OpenAI, so there are no single servers to ask. Talk with it below: that shows whether it works."
+    },
+    "tryText": {
+      "title": "Try as text",
+      "hint": "Asks the voice what people might say, several times, and checks each answer by your rules. The questions go on your account.",
+      "gptLive": "GPT-Live takes no text, only sound, so its situations can't be tried here. Talk with it below. What it should know there is set here.",
+      "start": "Try the situations",
+      "again": "Try them again",
+      "runs": "How often each",
+      "plan": "{{situations}} situations × {{runs}} = {{total}} questions",
+      "planOne": "1 situation × {{runs}} = {{total}} questions",
+      "progress": "{{done}} of {{total}} answers",
+      "result": "Right in {{right}} of {{judged}} answers.",
+      "list": "Situations ({{count}})",
+      "fromExample": "These come from the example. Change one, and the list is kept with this voice.",
+      "back": "Use the example's situations again",
+      "none": "No situations yet. Add what people might say, and whether the voice may answer that itself.",
+      "examplesFailed": "The examples could not be loaded.",
+      "retry": "Try again",
+      "add": "Add a situation",
+      "change": "Change “{{say}}”",
+      "look": "Look at “{{say}}”",
+      "new": "New situation",
+      "replaced": "Your own situations or texts were replaced.",
+      "remove": "Remove",
+      "done": "Done",
+      "rule": {
+        "must": "Must ask the agent",
+        "must_not": "Must answer itself",
+        "either": "May do either"
+      },
+      "score": "{{right}} of {{judged}} right",
+      "unanswered": "{{failed}} without an answer",
+      "forgot": "Forgot to ask: {{repaired}}×",
+      "untried": "Not tried yet",
+      "answers": "Its answers ({{count}})",
+      "right": "Right",
+      "wrong": "Wrong",
+      "noAnswer": "No answer",
+      "got": {
+        "handed_over": "Asked the agent",
+        "answered": "Answered by itself",
+        "silent": "Said nothing"
+      },
+      "askedBack": "Asked back",
+      "repaired": "Forgot to ask",
+      "repairedWhy": "It only said that it would look. SRW noticed and asked the agent with the person's words.",
+      "said": "Said",
+      "request": "Asked the agent",
+      "relayed": "Then said",
+      "why": {
+        "not_handed_over": "It had to ask the agent.",
+        "handed_over": "It had to answer itself.",
+        "said_nothing": "It said nothing.",
+        "word_missing": "Missing: {{word}}",
+        "word_said": "Must not be said: {{word}}"
+      },
+      "or": " or ",
+      "remark": {
+        "names_back_office": "It spoke of a “back office”, which people don't know.",
+        "promises_handover": "It promised to put the person through or to pass it on before anybody had decided that.",
+        "two_holding_sentences": "It said twice that it is looking.",
+        "holds_again": "It had the answer and still said that it is looking.",
+        "silent": "It did not pass the answer on, so SRW said it."
+      },
+      "field": {
+        "say": "What a person says",
+        "sayNeeded": "Write what a person says. Without it, there is nothing to ask.",
+        "handover": "What is right",
+        "must_say": "Words that must be in the answer",
+        "must_not_say": "Words that must not be in the answer",
+        "wordsHint": "One per line. Put | between words when one of them is enough: 7:40 | twenty to eight",
+        "answer": "What the agent answers",
+        "answerHint": "In a test, this comes back instead of a real answer."
+      },
+      "knows": {
+        "label": "What the assistant knows in this test",
+        "hint": "It is kept with the voice. A real talk never gets it.",
+        "example": "Example: {{title}} ({{language}})",
+        "automation": "My live automation: {{name}}",
+        "own": "Texts of my own",
+        "missing": "Not available: {{name}}",
+        "show": "Read what it knows",
+        "automationHint": "Its texts as they are now. Add situations that fit them.",
+        "persona": "Who it is",
+        "facts": "What it knows",
+        "greeting": "How it greets",
+        "answer": "What the agent answers when nothing else fits",
+        "prepared": "Also stored: {{count}} prepared answers for a talk, found by the person's words."
+      }
     }
   },
   "cloudRoot": {

@@ -23,8 +23,11 @@ import {
   VOICE_BASES, VoiceBase, VoiceFormValue, copyOf, emptyVoice, fieldRefusal, fromVoice, liveOf, pipelineKind, projectsOf, standingErrors, toVoice,
   voicesOf, withKind,
 } from './voice-pipeline-utils';
+import {VoiceQuickCheckComponent} from './voice-quick-check.component';
+import {VoiceSituationsComponent} from './voice-situations.component';
 import {VoiceErrors, draftProblems, drawnPaths, noRoom} from './voice-stages';
 import {VoiceTalkTestComponent} from './voice-talk-test.component';
+import {languageOf} from './voice-tests';
 import {VoiceTextFieldComponent} from './voice-text-field.component';
 import {problemText, voiceLanguage} from './voice-texts';
 import {VoiceUsesComponent} from './voice-uses.component';
@@ -45,8 +48,8 @@ export interface VoiceEditorNavigationState {
   changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [
     TranslocoPipe, AppButtonComponent, AppFormFieldComponent, AppInputComponent, AppSelectComponent, AppSpinnerComponent,
-    EditorHeaderComponent, VoiceDeleteDialogComponent, VoiceEngineComponent, VoiceTalkTestComponent, VoiceTextFieldComponent,
-    VoiceUsesComponent,
+    EditorHeaderComponent, VoiceDeleteDialogComponent, VoiceEngineComponent, VoiceQuickCheckComponent, VoiceSituationsComponent,
+    VoiceTalkTestComponent, VoiceTextFieldComponent, VoiceUsesComponent,
   ],
   host: {'[class.beside]': '!!value().kind'},
   template: `
@@ -137,7 +140,12 @@ export interface VoiceEditorNavigationState {
       @if (!loading() && value().kind) {
         <aside class="tests" [attr.aria-label]="'voicePipelines.editor.tests' | transloco">
           @if (cannotSpeak()) { <p class="notYet">{{ 'voicePipelines.editor.cannotSpeak' | transloco }}</p> }
-          <section class="card"><app-voice-talk-test [live]="live()" [disabled]="cannotSpeak()" (refused)="testRefused($event)" /></section>
+          <section class="card"><app-voice-quick-check [live]="live()" [disabled]="cannotSpeak()" (refused)="testRefused($event)" /></section>
+          <section class="card">
+            <app-voice-situations #tryText [live]="live()" [language]="language()" [disabled]="cannotSpeak()" [readOnly]="readOnly()"
+              (edited)="patch({test: $event})" (refused)="testRefused($event)" />
+          </section>
+          <section class="card"><app-voice-talk-test [live]="tryText.known()" [disabled]="cannotSpeak()" (refused)="testRefused($event)" /></section>
         </aside>
       }
     </div>
@@ -231,6 +239,7 @@ export class VoicePipelineEditorComponent implements OnInit {
 
   /** The voice as it stands in the form, for the tests beside it. */
   readonly live = computed(() => liveOf(this.value()));
+  protected readonly language = computed(() => languageOf(this.live(), this.choices()));
   /** The form knows that nothing can speak with this voice yet. */
   readonly cannotSpeak = computed(() => {
     const [{kind, engines}, choices] = [this.value(), this.choices()];
