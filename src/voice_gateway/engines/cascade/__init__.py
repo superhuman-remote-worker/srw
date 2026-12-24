@@ -1,7 +1,7 @@
 """The ``cascade`` engine kind; knowledge-base/knowledge/features/local_voice_gateway.md §4.3.
 
-Turn detection → STT → voice LLM → TTS on Pipecat, each stage an
-OpenAI-compatible server. Settings are checked at config load without
+Turn detection → STT → voice LLM → TTS on Pipecat, each stage a server that
+speaks the format its ``api`` names. Settings are checked at config load without
 importing Pipecat; the pipeline modules load when the gateway starts.
 Pipecat and its models come from the gateway's own requirements
 (``src/voice_gateway/requirements.txt``), not the project's.

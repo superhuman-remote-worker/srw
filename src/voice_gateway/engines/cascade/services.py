@@ -1,6 +1,6 @@
 """The three OpenAI-compatible stages as Pipecat services; knowledge-base/knowledge/features/local_voice_gateway.md §4.3.
 
-- ``TranscriptionSTT``: one ``/audio/transcriptions`` request per stretch of
+- ``TranscriptionSTT``: one request in the stage's format per stretch of
   caller speech (Pipecat segments it by VAD), JSON response.
 - ``VoiceLLM``: Pipecat's OpenAI chat service with the profile's
   ``extra_body`` (e.g. thinking off) and note-role mapping.
@@ -70,9 +70,19 @@ from voice_gateway.engines.cascade.failures import (
     is_text,
     refused,
 )
-from voice_gateway.engines.cascade.formats import left_out, speech_request
+from voice_gateway.engines.cascade.formats import (
+    chat_params,
+    left_out,
+    speech_request,
+    transcription_request,
+)
 from voice_gateway.engines.cascade.prompt import HANDED_ON
-from voice_gateway.engines.cascade.settings import LlmSettings, SttSettings, TtsSettings
+from voice_gateway.engines.cascade.settings import (
+    LlmSettings,
+    Stage,
+    SttSettings,
+    TtsSettings,
+)
 from voice_gateway.engines.cascade.timings import Timings
 from voice_gateway.interfaces import SAMPLE_RATE
 
@@ -98,18 +108,17 @@ WHISPER_PHANTOMS = frozenset(
 )
 
 
-_said: set[tuple] = set()
+#: Models whose missing settings the log already named.
+_named: set[tuple[str, str]] = set()
 
 
-def _say_once(message: str, *values: str) -> None:
-    """Log it for the first talk only."""
-    if (message, *values) not in _said:
-        _said.add((message, *values))
-        logger.warning(message, *values)
-
-
-def _headers(key: str | None) -> dict:
-    return {"Authorization": f"Bearer {key}"} if key else {}
+def _told(stage: Stage) -> Stage:
+    """The stage; the log names, once, what its model is not sent."""
+    for name in left_out(stage):
+        if (stage.model, name) not in _named:
+            _named.add((stage.model, name))
+            logger.warning("%s takes no %s: not sent", stage.model, name)
+    return stage
 
 
 async def _refused(stage: str, response: aiohttp.ClientResponse) -> StageFailure:
@@ -136,7 +145,7 @@ def _lost(stage: str, exc: Exception, answered: bool) -> StageFailure:
 
 
 class TranscriptionSTT(SegmentedSTTService):
-    """Per-stretch transcription over ``POST {base_url}/audio/transcriptions``."""
+    """One request per stretch of speech, in the stage's format (``api``)."""
 
     def __init__(
         self,
@@ -155,7 +164,7 @@ class TranscriptionSTT(SegmentedSTTService):
             settings=STTSettings(model=settings.model, language=None),
             **kwargs,
         )
-        self._stage = settings
+        self._stage = _told(settings)
         self._language = language
         self._http = http
         self._timings = timings
@@ -179,24 +188,17 @@ class TranscriptionSTT(SegmentedSTTService):
     async def _transcribed(self, audio: bytes) -> str:
         """What was said, "" for no speech; ``StageFailure`` if the server
         did not say."""
+        request = transcription_request(self._stage, language=self._language)
         form = aiohttp.FormData()
         form.add_field("file", audio, filename="speech.wav", content_type="audio/wav")
-        form.add_field("model", self._stage.model)
-        form.add_field("language", self._language)
-        form.add_field("response_format", "json")
-        form.add_field("temperature", "0")
-        if self._stage.prompt:
-            form.add_field("prompt", self._stage.prompt)
-        for key, value in self._stage.extra_body.items():
-            form.add_field(key, str(value))
+        for name, value in request.form:
+            form.add_field(name, value)
         answered = False
         try:
             async with (
                 asyncio.timeout(self._stage.timeout_secs),
                 self._http.post(
-                    self._stage.base_url + "/audio/transcriptions",
-                    data=form,
-                    headers=_headers(self._stage.api_key),
+                    request.url, data=form, headers=request.headers
                 ) as response,
             ):
                 answered = True
@@ -326,13 +328,11 @@ class VoiceLLM(OpenAILLMService):
             settings=OpenAILLMService.Settings(
                 model=settings.model,
                 system_instruction=system,
-                temperature=settings.temperature,
-                max_tokens=settings.max_tokens,
             ),
             **kwargs,
         )
         self._client.max_retries = 0  # ``get_chat_completions`` asks again
-        self._stage = settings
+        self._stage = _told(settings)
         self._timings = timings
         self._prepare = prepare
         self._on_reply = on_reply
@@ -368,8 +368,7 @@ class VoiceLLM(OpenAILLMService):
         )
         params = self.build_chat_completion_params(params)
         params.pop("stream_options", None)
-        params.pop("max_completion_tokens", None)
-        params.update(stream=False, max_tokens=1)
+        params.update({"stream": False, self._stage.max_tokens_field: 1})
         try:
             await self._client.chat.completions.create(**params)
         except Exception as exc:  # noqa: BLE001 - a cold cache only costs latency
@@ -380,12 +379,7 @@ class VoiceLLM(OpenAILLMService):
     def build_chat_completion_params(self, params_from_context) -> dict:
         params = super().build_chat_completion_params(params_from_context)
         params["messages"] = note_messages(params["messages"], self._stage.note_role)
-        if self._stage.extra_body:
-            params["extra_body"] = {
-                **params.get("extra_body", {}),
-                **self._stage.extra_body,
-            }
-        return params
+        return chat_params(self._stage, params)
 
     async def _process_context(self, context):
         self.spoke = False
@@ -802,9 +796,7 @@ class SpeechTTS(TTSService):
         self._text_aggregator = SpokenTextAggregator(
             clause_chars=settings.clause_chars, language=language
         )
-        self._stage = settings
-        for name in left_out(settings):
-            _say_once("%s takes no %s: not sent", settings.model, name)
+        self._stage = _told(settings)
         self._voice = voice
         self._language = language
         self._http = http

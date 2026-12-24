@@ -12,9 +12,22 @@ import pytest
 
 from voice_gateway.config import load_config
 from voice_gateway.engines import build_engines
+from voice_gateway.engines.cascade import formats
 from voice_gateway.engines.cascade import cascade_kind, parse_settings
 from voice_gateway.engines.cascade.clauses import clause_end, sentences
-from voice_gateway.engines.cascade.formats import left_out, speech_request
+from voice_gateway.engines.cascade.failures import (
+    CUT_OFF,
+    NO_ANSWER,
+    StageFailure,
+    is_text,
+    refused,
+)
+from voice_gateway.engines.cascade.formats import (
+    chat_params,
+    left_out,
+    speech_request,
+    transcription_request,
+)
 from voice_gateway.engines.cascade.prompt import (
     ADDITION_OPEN,
     COVERED,
@@ -23,7 +36,12 @@ from voice_gateway.engines.cascade.prompt import (
     note,
     system_prompt,
 )
-from voice_gateway.engines.cascade.settings import HOLD_LONGER, HOLD_PHRASES
+from voice_gateway.engines.cascade.settings import (
+    FAILED_TALK,
+    FAILED_TURN,
+    HOLD_LONGER,
+    HOLD_PHRASES,
+)
 from voice_gateway.engines.cascade.timings import Timings
 from voice_gateway.errors import ConfigError
 
@@ -87,7 +105,157 @@ class TestSpeechRequest:
         assert left_out(tts) == ["speed"]
         assert body["voice_settings"]["speed"] == 1.1  # the profile is not changed
         assert left_out(self.request(model=model)[0]) == []
+        body = {"voice_settings": {"speed": 1.1}, "language_code": None}
+        assert self.request(model=model, extra_body=body)[1].json == {
+            "text": "Hallo.",
+            "model_id": model,
+        }
         assert left_out(self.request(speed=0.9)[0]) == []
+
+
+def _parsed(stage: str, **changes):
+    raw = profile()[stage] | changes
+    return getattr(parse_settings("p", profile(**{stage: raw})), stage)
+
+
+class TestFailures:
+    """``failures``: what an answer means, without its text."""
+
+    @pytest.mark.parametrize(
+        ("status", "body", "permanent"),
+        [
+            (401, b"", True),
+            (402, b"", True),
+            (403, b"<html>", True),
+            (404, b"{}", True),
+            (429, b'{"error": {"code": "insufficient_quota"}}', True),
+            (429, b'{"error": {"type": "insufficient_quota", "code": null}}', True),
+            (429, b'{"error": {"code": "rate_limit_exceeded"}}', False),
+            (400, b'{"detail": {"status": "voice_not_found"}}', True),
+            (400, {"code": "model_not_found"}, True),  # the client's: unpacked
+            (400, b'{"detail": "voice_not_found"}', False),
+            (422, b'[{"code": "model_not_found"}]', False),
+            (500, b'{"error": "secret-key', False),
+        ],
+    )
+    def test_whether_a_second_try_can_help(self, status, body, permanent):
+        failure = refused("tts", status, body)
+        assert failure.permanent is permanent
+        assert str(failure) == f"speech: {status}"
+
+    def test_a_failure_names_the_stage_and_the_kind(self):
+        assert str(StageFailure("stt", NO_ANSWER)) == "recognition: no answer"
+        assert str(StageFailure("llm", CUT_OFF)) == "talking model: cut off"
+
+    @pytest.mark.parametrize(
+        ("content_type", "start", "text"),
+        [
+            ("audio/pcm", b"anything", False),
+            ("audio/wav", b"RIFF", False),
+            ("application/octet-stream", bytes(64), False),
+            ("application/octet-stream", b"\x10\x20\x7f\xff" * 16, False),
+            ("application/octet-stream", b'{"error": "no such voice"}', True),
+            ("binary/octet-stream", b"<html>\n<body>", True),
+            ("application/json", b"\x00\x01", True),
+            ("text/html", b"", True),
+        ],
+    )
+    def test_text_is_no_sound(self, content_type, start, text):
+        assert is_text(content_type, start) is text
+
+
+class TestTranscriptionRequest:
+    def test_an_elevenlabs_stretch_of_speech(self, tmp_path):
+        key = tmp_path / "key"
+        key.write_text("el-key\n")
+        stage = {
+            "api": "elevenlabs",
+            "base_url": "https://voice.example/v1/",
+            "model": "scribe_v3",
+            "api_key_file": str(key),
+        }
+        request = transcription_request(_parsed("stt", **stage), language="de")
+        assert request.url == "https://voice.example/v1/speech-to-text"
+        assert request.headers == {"xi-api-key": "el-key"}
+        assert request.form == [
+            ("model_id", "scribe_v3"),
+            ("language_code", "de"),
+            ("tag_audio_events", "false"),
+        ]
+        stage["extra_body"] = {
+            "keyterms": ["Tretlager", "Zimmer 12"],
+            "tag_audio_events": True,
+            "no_verbatim": True,
+            "temperature": 0,
+            "language_code": None,
+        }
+        request = transcription_request(_parsed("stt", **stage), language="de")
+        assert request.form == [
+            ("model_id", "scribe_v3"),
+            ("tag_audio_events", "true"),
+            ("keyterms", "Tretlager"),
+            ("keyterms", "Zimmer 12"),
+            ("no_verbatim", "true"),
+            ("temperature", "0"),
+        ]
+
+    def test_null_leaves_out_a_field_and_a_list_is_one_field_each(self):
+        extra = {"temperature": None, "include[]": ["a", "b"], "beam": 5}
+        stage = _parsed("stt", extra_body=extra)
+        assert transcription_request(stage, language="de").form == [
+            ("model", "whisper"),
+            ("language", "de"),
+            ("response_format", "json"),
+            ("include[]", "a"),
+            ("include[]", "b"),
+            ("beam", "5"),
+        ]
+
+    def test_a_prompt_names_its_place_in_elevenlabs_format(self):
+        with pytest.raises(ConfigError, match="extra_body.keyterms"):
+            _parsed("stt", api="elevenlabs", prompt="Tretlager")
+
+
+class TestChatParams:
+    PARAMS = {
+        "model": "gemma",
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        "max_tokens": "Pipecat's",
+        "max_completion_tokens": "Pipecat's",
+        "temperature": "Pipecat's",
+        "messages": [],
+    }
+
+    def sent(self, **stage) -> dict:
+        params = chat_params(_parsed("llm", **stage), self.PARAMS)
+        return {k: v for k, v in params.items() if k not in {"model", "messages"}}
+
+    def test_the_stage_s_own_fields(self):
+        streamed = {"stream": True, "stream_options": {"include_usage": True}}
+        assert self.sent() == {**streamed, "temperature": 0.3, "max_tokens": 300}
+        assert self.sent(
+            temperature=None, max_tokens_field="max_completion_tokens"
+        ) == {**streamed, "max_completion_tokens": 300}
+        assert self.sent(temperature=0, max_tokens=None) == {
+            **streamed,
+            "temperature": 0,
+        }
+
+    def test_extra_body_adds_fields_and_null_takes_one_away(self):
+        extra = {"stream_options": None, "reasoning_effort": "none", "seed": None}
+        sent = self.sent(extra_body=extra)
+        assert sent["extra_body"] == {"reasoning_effort": "none"}
+        assert "stream_options" not in sent and "seed" not in sent
+        assert "extra_body" not in self.sent(extra_body={"seed": None})
+
+    def test_a_model_is_not_sent_what_it_does_not_take(self, monkeypatch):
+        table = {"openai-chat": {"gem": ("temperature",), "gemma-9": ()}}
+        monkeypatch.setattr(formats, "NOT_TAKEN", table)
+        assert "temperature" not in self.sent()
+        assert left_out(_parsed("llm")) == ["temperature"]
+        # The longest name that fits counts.
+        assert self.sent(model="gemma-9b")["temperature"] == 0.3
 
 
 class TestParseSettings:
@@ -137,8 +305,26 @@ class TestParseSettings:
         assert parse_settings("p", profile(hold_after_secs=0)).hold_after_secs == 0
         # Every default is short enough for the phrase cache.
         for language in HOLD_PHRASES:
-            for phrase in (*HOLD_PHRASES[language], HOLD_LONGER[language]):
+            for phrase in (
+                *HOLD_PHRASES[language],
+                HOLD_LONGER[language],
+                *sentences(FAILED_TURN[language]),
+                *sentences(FAILED_TALK[language]),
+            ):
                 assert len(phrase) <= 80
+
+    def test_the_sentences_for_a_failure_follow_the_language_and_the_profile(self):
+        assert parse_settings("p", profile()).failed_turn == FAILED_TURN["de"]
+        english = parse_settings("p", profile(language="en"))
+        assert english.failed_turn == FAILED_TURN["en"]
+        assert english.failed_talk == FAILED_TALK["en"]
+        own = parse_settings("p", profile(failed_turn=" Wie bitte? ", failed_talk=""))
+        assert (own.failed_turn, own.failed_talk) == ("Wie bitte?", "")
+
+    def test_each_stage_has_its_own_time(self):
+        settings = parse_settings("p", profile())
+        assert settings.stt.timeout_secs == settings.llm.timeout_secs == 8
+        assert _parsed("tts", timeout_secs=3).timeout_secs == 3
 
     def test_key_files_are_read_and_never_shown(self, tmp_path):
         key = tmp_path / "llm.key"
@@ -210,6 +396,28 @@ class TestParseSettings:
                 },
                 "clause_chars",
             ),
+            (
+                {
+                    "llm": {
+                        "base_url": "http://x/v1",
+                        "model": "m",
+                        "max_tokens_field": "tokens",
+                    }
+                },
+                "max_tokens or max_completion_tokens",
+            ),
+            (
+                {
+                    "stt": {
+                        "base_url": "http://x/v1",
+                        "model": "m",
+                        "timeout_secs": 0,
+                    }
+                },
+                "timeout_secs must be a number from 0.5 to 60",
+            ),
+            ({"failed_turn": 5}, "failed_turn must be a string"),
+            ({"failed_talk": None}, "failed_talk must be a string"),
             ({"turn": {"vad_stop_secs": 0}}, "vad_stop_secs"),
             (
                 {"turn": {"vad_model_file": "/nonexistent/silero.onnx"}},

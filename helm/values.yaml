@@ -4284,9 +4284,11 @@ voiceGateway:
   # -- The engines a line's catalog model can name, passed to the gateway as
   # they are (keys as the gateway reads them; src/voice_gateway). Each
   # profile is one live_voice catalog row (its name is the model id). The
-  # cascade engine names OpenAI-compatible STT, LLM and TTS stages (a tts with
-  # `api: elevenlabs` speaks ElevenLabs' API); the image
-  # carries Silero VAD v6.2.3 at /opt/srw-voice/models/silero_vad-v6.2.3.onnx.
+  # cascade engine has three stages, stt, llm and tts. Each names its server
+  # and, with `api`, the format it speaks: OpenAI's when it is left out, or
+  # `elevenlabs` for stt and tts (docs/voice-gateway.md, "Stages and their
+  # formats"). The image carries Silero VAD v6.2.3 at
+  # /opt/srw-voice/models/silero_vad-v6.2.3.onnx.
   # A stage's key is a file: mount it with profileSecrets.
   #   cascade-cpu:
   #     engine: cascade
@@ -4294,6 +4296,18 @@ voiceGateway:
   #     stt: {base_url: "http://stt.voice.svc:8000/v1", model: Systran/faster-whisper-small}
   #     llm: {base_url: "http://llm.voice.svc:8080/v1", model: gemma-4-12b-it}
   #     tts: {base_url: "http://tts.voice.svc:8000/v1", model: de_DE-mls-medium, voice: "10"}
+  #     turn: {vad_model_file: /opt/srw-voice/models/silero_vad-v6.2.3.onnx}
+  #   cascade-hosted-voice:   # as above, but the voice is ElevenLabs'
+  #     engine: cascade
+  #     language: de
+  #     stt: {base_url: "http://stt.voice.svc:8000/v1", model: Systran/faster-whisper-small}
+  #     llm: {base_url: "http://llm.voice.svc:8080/v1", model: gemma-4-12b-it}
+  #     tts:
+  #       api: elevenlabs
+  #       base_url: https://api.elevenlabs.io/v1
+  #       model: eleven_v4_turbo
+  #       voice: "<voice id>"
+  #       api_key_file: /run/srw-voice/profiles/elevenlabs
   #     turn: {vad_model_file: /opt/srw-voice/models/silero_vad-v6.2.3.onnx}
   #   echo:
   #     engine: echo        # plays the caller back: a line test without models

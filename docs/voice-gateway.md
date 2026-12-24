@@ -103,20 +103,106 @@ A stage that needs an API key reads it from a file: list the key under
 `voiceGateway.profileSecrets` and name `/run/srw-voice/profiles/<name>` as the
 stage's `api_key_file`.
 
-The text-to-speech stage can speak ElevenLabs' API instead of the
-OpenAI-compatible one. Recognition and the voice LLM stay where they are; only
-the text of each reply goes to ElevenLabs:
+### Stages and their formats
+
+A profile has three stages: `stt` hears, `llm` is the talking model, `tts` is the
+voice. Each has a server of its own, on your hardware or hosted, and `api` names
+the format it speaks:
+
+| Stage | `api` | What it sends |
+|---|---|---|
+| `stt` | `openai-transcriptions` (default) | `POST {base_url}/audio/transcriptions` |
+| | `elevenlabs` | `POST {base_url}/speech-to-text` |
+| `llm` | `openai-chat` (the only one) | `POST {base_url}/chat/completions` |
+| `tts` | `openai-speech` (default) | `POST {base_url}/audio/speech` |
+| | `elevenlabs` | `POST {base_url}/text-to-speech/{voice}/stream` |
+
+The formats can be mixed. With the voice below, only the text of what is said
+goes to ElevenLabs; what the caller says stays with your own servers:
 
 ```yaml
 tts:
   api: elevenlabs
   base_url: https://api.elevenlabs.io/v1
-  model: eleven_v4_turbo           # or eleven_flash_v2_5
+  model: eleven_v4_turbo             # or eleven_flash_v2_5
   voice: <voice id>
   api_key_file: /run/srw-voice/profiles/elevenlabs
 ```
 
-Fields such as `voice_settings` go under `extra_body`.
+With recognition there too, the caller's voice also leaves your network:
+
+```yaml
+stt:
+  api: elevenlabs
+  base_url: https://api.elevenlabs.io/v1
+  model: scribe_v3
+  api_key_file: /run/srw-voice/profiles/elevenlabs
+  extra_body:
+    keyterms: [Seeblick, Tretlager]  # names and words it should know
+```
+
+A talking model at OpenAI takes `max_completion_tokens`, and its reasoning models
+refuse a temperature:
+
+```yaml
+llm:
+  base_url: https://api.openai.com/v1
+  model: <model>
+  api_key_file: /run/srw-voice/profiles/openai
+  max_tokens_field: max_completion_tokens
+  temperature: null
+```
+
+Settings of a stage:
+
+| Setting | Stage | Meaning |
+|---|---|---|
+| `base_url`, `model` | all | Required |
+| `api_key_file` | all | The file with the key |
+| `timeout_secs` | all | The longest the server may take to begin its answer, and then to go on with it; default 8 (0.5 to 60) |
+| `extra_body` | all | More fields for the request. They win over the gateway's own |
+| `prompt` | `stt` | Words the recognition should prefer. ElevenLabs has `extra_body.keyterms` instead |
+| `temperature`, `max_tokens` | `llm` | Default 0.3 and 300 |
+| `max_tokens_field` | `llm` | `max_tokens` (default) or `max_completion_tokens` |
+| `voice` | `tts` | The voice's name, at ElevenLabs its id |
+| `speed` | `tts` | 0.5 to 2, at ElevenLabs 0.7 to 1.2. Not sent when it is not set |
+| `sample_rate` | `tts` | The rate of the PCM sound. Default 24000, at ElevenLabs 16000 |
+| `response_format` | `tts` | `pcm` (default) or `wav`; ElevenLabs only `pcm` |
+
+- **`null` leaves a field out**: `temperature: null`, `max_tokens: null`, or a
+  field in `extra_body`, also one the gateway sends by itself
+  (`extra_body: {language_code: null}`).
+- **A list** in the `extra_body` of `stt` is sent as one form field per entry.
+- What a model is known not to take is not sent, and the log says so once. Today
+  that is the speed of `eleven_v4` models.
+
+### When a stage fails
+
+The caller hears it when a server gives no answer or a wrong one:
+
+- **One failed turn.** The voice says one short sentence ("I didn't catch that,
+  please say it again") and the talk goes on. Words of its own, such as the
+  greeting, it says again instead, and an answer of the back office is not lost.
+- **The same stage twice in a row**, or a failure that a second try cannot help
+  (a wrong key, an empty balance, an unknown model or voice): the talk ends. If
+  the voice still can, it says so first. SRW marks the job as failed.
+
+Each failure is in the job's journal and in the gateway's log with the stage and
+the status, for example `speech: 401` or `recognition: no answer`. A provider's
+own error text is written nowhere, because it can repeat the key.
+
+The two sentences follow the profile's `language`. To change them:
+
+```yaml
+cascade-gpu:
+  failed_turn: "Das habe ich gerade nicht verstanden, bitte noch einmal."
+  failed_talk: "Entschuldigung, es gibt eine Störung. Bitte versuchen Sie es später noch einmal."
+```
+
+An empty text says nothing. The voice prepares both after the greeting, so that
+it has them when its own server is the one that fails. This costs up to three
+short requests at the voice's server. The gateway keeps the sound in memory for
+the next calls, unless the voice's `cache_phrases` is `false`.
 
 ### How the PBX reaches Asterisk
 
