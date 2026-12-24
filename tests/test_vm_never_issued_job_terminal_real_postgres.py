@@ -21,7 +21,7 @@ from orchestrator.services.managed_repository_authority import (
     revoke_managed_repository_authority,
     revoke_and_delete_managed_repository,
 )
-from orchestrator.services import thread_retirement
+from orchestrator.services import job_delete_check, thread_retirement
 from orchestrator.services.vm_creation_retry_store import VMCreationRetryStore
 from orchestrator.services.vm_provisioner import (
     VMProvisioner,
@@ -388,6 +388,19 @@ async def test_final_delete_retains_never_issued_vm_source_and_terminal_receipt(
         )
 
 
+async def delete_is_refused(db, monkeypatch, owner):
+    """The Delete stops before it takes anything. Then leave that question out: the
+    audit of the row must refuse it too."""
+    before = dict(await db.fetchrow("SELECT * FROM jobs WHERE id=$1", owner))
+    with pytest.raises(job_delete_check.JobDeleteRefused) as refused:
+        await db.prepare_stateless_job_for_delete(str(owner))
+    assert refused.value.code == "job_vm_delete_needs_update"
+    assert dict(await db.fetchrow("SELECT * FROM jobs WHERE id=$1", owner)) == before
+    monkeypatch.setattr(
+        job_delete_check, "refuse_a_delete_that_cannot_finish", AsyncMock()
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("late_delivery", ["worker_bundle", "execution_attempt"])
 async def test_late_delivery_after_settlement_blocks_logical_final_delete(
@@ -415,6 +428,7 @@ async def test_late_delivery_after_settlement_blocks_logical_final_delete(
             "VALUES($1,1,'late-execution-pod','Running')",
             retry["execution_id"],
         )
+    await delete_is_refused(db, monkeypatch, owner)
     assert await db.prepare_stateless_job_for_delete(str(owner))
     with pytest.raises(JobVMAuditNotReady):
         await db.delete_job(str(owner), prepared_stateless=True)
@@ -671,6 +685,8 @@ async def test_logical_cancel_then_charged_physical_successor_final_disposition(
             "VALUES($1,2,'unattributed-pod','Running')",
             second["execution_id"],
         )
+    if unattributed_delivery is not None:
+        await delete_is_refused(db, monkeypatch, owner)
     assert await db.prepare_stateless_job_for_delete(str(owner))
     lease_id = await db.fetchval(
         "INSERT INTO vm_idle_access_leases "

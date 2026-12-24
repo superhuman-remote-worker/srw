@@ -227,6 +227,7 @@ async def _with_a_charge(
         "JOIN vm_workspace_cleanup_admissions a ON a.id=s.cleanup_admission_id "
         "WHERE s.request_id=r.request_id "
         "AND s.stop_evidence->>'pvc_disposition'='retained') AS keep_accepted,"
+        "r.observed_vm_uid IS NOT NULL AS had_vm,"
         "r.observed_vm_uid IS NOT NULL AND NOT EXISTS("
         "SELECT 1 FROM vm_resource_reservations v WHERE v.request_id=r.request_id) "
         "AS without_charge "
@@ -292,7 +293,8 @@ async def _with_a_charge(
                 continue
             raise vm_needs_an_update()
         if not vm_gone or not current:
-            raise disk_needs_an_update()
+            # A VM that was never made kept no disk.
+            raise disk_needs_an_update() if row["had_vm"] else vm_needs_an_update()
         from orchestrator.database.postgres import JobVMAuditNotReady
 
         raise JobVMAuditNotReady(f"VM Job generation {now} has no exact terminal proof")
