@@ -135,22 +135,22 @@ async def test_only_a_guest_that_does_not_answer_is_silent(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("error", "silent"),
+    ("error", "ours"),
     [
-        (TimeoutError(), True),
-        (OSError(errno.EHOSTUNREACH, "No route to host"), True),
-        (ConnectionResetError(), True),
-        # The fault is on our side: nobody was asked.
-        (OSError(errno.ENETUNREACH, "Network is unreachable"), False),
-        (OSError(errno.EMFILE, "Too many open files"), False),
-        (PermissionError(errno.EACCES, "key"), False),
-        (socket.gaierror(socket.EAI_AGAIN, "resolver"), False),
-        ("KeyImportError", False),
-        (RuntimeError("something else"), False),
+        (TimeoutError(), None),
+        (OSError(errno.EHOSTUNREACH, "No route to host"), None),
+        (ConnectionResetError(), None),
+        # The fault is on our side: nobody was asked. Named without an address.
+        (OSError(errno.ENETUNREACH, "192.0.2.1"), "OSError ENETUNREACH"),
+        (OSError(errno.EMFILE, "Too many open files"), "OSError EMFILE"),
+        (PermissionError(errno.EACCES, "/test/key"), "PermissionError EACCES"),
+        (socket.gaierror(socket.EAI_AGAIN, "resolver"), "gaierror"),
+        ("KeyImportError", "KeyImportError"),
+        (RuntimeError("192.0.2.1"), "RuntimeError"),
     ],
 )
 async def test_a_fault_on_our_side_is_no_silence_and_no_answer(
-    monkeypatch, error, silent
+    monkeypatch, error, ours
 ):
     asyncssh = pytest.importorskip("asyncssh")
     if error == "KeyImportError":
@@ -162,11 +162,12 @@ async def test_a_fault_on_our_side_is_no_silence_and_no_answer(
         "port": 22,
         "host_key_fingerprint": "SHA256:" + "a" * 43,
     }
-    expected = subject.WorkspaceSilent if silent else subject.WorkspaceNotAsked
-    with pytest.raises(expected):
+    expected = subject.WorkspaceNotAsked if ours else subject.WorkspaceSilent
+    with pytest.raises(expected) as raised:
         await subject.retire_managed_repository_processes(
             **endpoint, silence_raises=True
         )
+    assert str(raised.value) == (ours or "")
     # Whoever does not ask for it hears the same as ever.
     assert await subject.retire_managed_repository_processes(**endpoint) is False
 
@@ -180,7 +181,7 @@ async def test_an_endpoint_that_we_do_not_know_was_not_asked(monkeypatch, missin
         "resolve_ssh_key_path",
         lambda: None if missing == "our key" else "/test/key",
     )
-    with pytest.raises(subject.WorkspaceNotAsked):
+    with pytest.raises(subject.WorkspaceNotAsked, match="no address, host key or SSH"):
         await subject.retire_managed_repository_processes(
             host="" if missing == "host" else "192.0.2.1",
             port=22,

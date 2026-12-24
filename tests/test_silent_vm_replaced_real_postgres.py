@@ -30,6 +30,7 @@ from orchestrator.services import (
 )
 from orchestrator.services import managed_repository_process_retirement as retirement
 from orchestrator.services import vm_provisioner as vm_provisioner_module
+from orchestrator.services.job_assignment import JobAssignmentOperations
 from orchestrator.services.job_controls import JobControlOperations
 from orchestrator.services.job_workspace_runtime import resume_missing_workspace
 from orchestrator.services.vm_creation_preflight import VMCreationPreflightStore
@@ -124,7 +125,7 @@ class Guest:
         if self.says == "silent" and silence_raises:
             raise retirement.WorkspaceSilent
         if self.says == "fault" and silence_raises:
-            raise retirement.WorkspaceNotAsked
+            raise retirement.WorkspaceNotAsked("OSError ENETUNREACH")
         return self.says == "stops"
 
 
@@ -170,6 +171,17 @@ class Dispatcher:
     @property
     def passed(self):
         return self.clock.now - self.began
+
+
+class Reaper:
+    """The pass that finishes what the dispatcher has left."""
+
+    def __init__(self, db, clock, controller):
+        self.clock = clock
+        self.manager, *_rest = _start(db, controller)
+
+    async def tick(self):
+        await self.manager.settle_open_deletes()
 
 
 async def _ticks_until(done, *dispatchers, limit_s=4 * 3600):
@@ -757,6 +769,200 @@ async def test_a_cancel_at_each_step_keeps_the_disk_and_starts_nothing(
     assert (await db.get_job(str(owner)))["status"] == "cancelled"
 
 
+ENDS = pytest.mark.parametrize("how", ["cancelled", "failed"])
+BOTH = pytest.mark.parametrize("lane", ["pinned", "stateless"])
+
+
+async def _ends(db, owner, how):
+    """The Job ends while its VM is replaced, and nobody deletes it."""
+    if how == "cancelled":
+        assert await db.cancel_job(str(owner))
+    else:
+        assert await db.update_job_status(
+            str(owner),
+            status="failed",
+            error_message="no such model",
+            expected_status="paused",
+        )
+
+
+def _settled(db, owner):
+    async def settled():
+        return await _open_admissions(db, owner) == []
+
+    return settled
+
+
+async def _no_worker_has_it(db, owner):
+    await _unchecked(
+        db,
+        "UPDATE run_queue SET state='done',leased_by=NULL,leased_until=NULL "
+        "WHERE unit_id=$1",
+        owner,
+    )
+
+
+@pytest.mark.asyncio
+@ENDS
+@BOTH
+@pytest.mark.parametrize("retry", [False, True], ids=["", "retry"])
+async def test_a_job_that_ended_without_its_vm_and_disk_can_go_on(
+    db, monkeypatch, tmp_path, how, lane, retry
+):
+    monkeypatch.setenv("VM_CREATION_RETRY_ENABLED", str(retry).lower())
+    owner, controller, dispatcher = await _lost(db, monkeypatch, lane)
+    await _no_worker_has_it(db, owner)
+    await _ends(db, owner, how)
+
+    await _ticks_until(
+        _settled(db, owner), dispatcher, Reaper(db, dispatcher.clock, controller)
+    )
+
+    assert await _admissions(db, owner) == [(RECYCLE, "completed")]
+    old = await _vm(db, owner)
+    assert (old["status"], old["rootdisk"]) == ("deleted", "gone")
+    assert not old["retirement_cleanup_pending"]
+
+    assert (await _click_resume(db, tmp_path, owner))["status"] == "queued"
+
+    context = await _context(db, owner)
+    assert "vm" not in context and context["last_vm"] == old
+    if retry:
+        _store, begun = await _begin_next_vm(db, owner)
+        assert begun["expected_pvc_uid"] is None
+
+
+@pytest.mark.asyncio
+@BOTH
+@pytest.mark.parametrize("how", ["cancelled", "failed", None])
+@pytest.mark.parametrize("step", ["at once", "settled"])
+async def test_a_job_that_lost_its_vm_and_disk_can_be_deleted(
+    db, monkeypatch, how, lane, step
+):
+    owner, controller, dispatcher = await _lost(db, monkeypatch, lane)
+    await _no_worker_has_it(db, owner)
+    if how is not None:
+        await _ends(db, owner, how)
+    if step == "settled":
+        await _ticks_until(
+            _settled(db, owner), dispatcher, Reaper(db, dispatcher.clock, controller)
+        )
+
+    await _ticks_until(
+        _person_deletes(db, monkeypatch, controller, owner), dispatcher, limit_s=1800
+    )
+
+    assert await _open_admissions(db, owner) == []
+
+
+@pytest.mark.asyncio
+@BOTH
+@pytest.mark.parametrize("ended", [False, True], ids=["waits", "ended"])
+async def test_a_disk_counts_as_gone_only_when_it_is(db, monkeypatch, lane, ended):
+    """That it goes with its VM is noted before the delete is sent."""
+    owner, controller, guest, dispatcher = await _silent_job(db, monkeypatch, lane)
+    controller.owns_disk, guest.says = True, "stops"
+    controller.disk_lingers = 10**6
+    reaper = Reaper(db, dispatcher.clock, controller)
+    if ended:
+        await _ends(db, owner, "cancelled")
+
+    await _for(1800, dispatcher, reaper)
+
+    assert controller.deletes == [KEEP]
+    assert (await _vm(db, owner)).get("rootdisk") != "gone"
+    assert await _open_admissions(db, owner) == [(RECYCLE, None)]
+
+    controller.disk_lingers = 0
+    gone_after = await _ticks_until(_settled(db, owner), dispatcher, reaper)
+
+    assert gone_after <= 60
+    assert (await _vm(db, owner))["rootdisk"] == "gone"
+    if not ended:
+        await _waits_for_its_person(db, owner)
+
+
+@pytest.mark.asyncio
+@BOTH
+async def test_the_reaper_leaves_a_waiting_job_without_its_disk_to_a_person(
+    db, monkeypatch, lane
+):
+    """The next VM would start on an empty disk, and nobody would be told."""
+    owner, controller, dispatcher = await _lost(db, monkeypatch, lane)
+    await dispatcher.tick()
+    # The reaper takes a recycle of a waiting Job only from an older version, which
+    # ended the mark before the clean-up.
+    await _unchecked(
+        db,
+        "UPDATE jobs SET context=jsonb_set(context,'{vm}',context->'vm' || "
+        '\'{"status":"deleted","retirement_cleanup_pending":false}\') WHERE id=$1',
+        owner,
+    )
+
+    await _for(4 * 3600, Reaper(db, dispatcher.clock, controller))
+
+    assert await _open_admissions(db, owner) == [(RECYCLE, None)]
+    assert (await _vm(db, owner)).get("rootdisk") != "gone"
+
+
+@pytest.mark.asyncio
+@ENDS
+@BOTH
+@pytest.mark.parametrize("step", ["silent", "stopped"])
+async def test_a_resume_of_an_ended_job_waits_for_its_old_vm(
+    db, monkeypatch, tmp_path, how, lane, step
+):
+    owner, controller, _guest, dispatcher = await _silent_job(db, monkeypatch, lane)
+    await _no_worker_has_it(db, owner)
+    if step == "stopped":
+        await _ticks_until(_stopped(controller), dispatcher)
+    await _ends(db, owner, how)
+    before = await db.get_job(str(owner))
+
+    with pytest.raises(HTTPException) as refused:
+        await _click_resume(db, tmp_path, owner)
+
+    assert refused.value.status_code == 409
+    assert refused.value.detail == "Workspace cleanup is still pending"
+    assert await db.get_job(str(owner)) == before
+    # Also when the clean-up began after that look.
+    assert not await db.shed_workspace_context(str(owner), "vm")
+    assert not await db.queue_job_for_resume(str(owner), {}, expected_status=how)
+
+    await _ticks_until(
+        _settled(db, owner), dispatcher, Reaper(db, dispatcher.clock, controller)
+    )
+    assert (await _vm(db, owner))["rootdisk"] == "kept"
+    assert (await _click_resume(db, tmp_path, owner))["status"] == "queued"
+
+
+async def _click_assign(db, owner):
+    """An admin's Assign. It may not get as far as the workspace."""
+    never = AsyncMock(side_effect=AssertionError("the Job may not start"))
+    return await JobAssignmentOperations(
+        SimpleNamespace(
+            store=db,
+            logger=logging.getLogger("test"),
+            guard_completion_control=AsyncMock(),
+            prepare_job_workspace_runtime=never,
+        )
+    ).assign(str(owner), str(uuid4()))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["failed", None])
+async def test_an_admin_cannot_start_it_on_the_old_vm_either(db, monkeypatch, how):
+    owner, *_rest = await _silent_job(db, monkeypatch)
+    if how is not None:
+        await _ends(db, owner, how)
+
+    with pytest.raises(HTTPException) as refused:
+        await _click_assign(db, owner)
+
+    assert refused.value.status_code == 409
+    assert ("still pending" if how else "still replacing") in refused.value.detail
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("step", ["silent", "stopped", "freed"])
 async def test_a_delete_at_each_step_never_starts_a_new_vm(db, monkeypatch, step):
@@ -1039,6 +1245,70 @@ async def test_a_resume_meanwhile_says_to_try_again(db, monkeypatch, tmp_path, l
     assert "still replacing the VM" in refused.value.detail
     assert "Try again" in refused.value.detail
     assert await db.get_job(str(owner)) == before
+
+
+@pytest.mark.asyncio
+@BOTH
+async def test_a_vm_that_nobody_can_ask_is_named_after_an_hour(
+    db, monkeypatch, tmp_path, caplog, lane
+):
+    owner, controller, guest, dispatcher = await _silent_job(
+        db, monkeypatch, lane, says="fault"
+    )
+
+    def named():
+        return _warnings(caplog, "nobody could ask it")
+
+    with caplog.at_level(logging.WARNING):
+        await _for(1800, dispatcher)
+
+        page = await _page(db, owner)
+        assert page == vm_provisioning_cleanup.VM_CANNOT_BE_ASKED
+        assert "operator" in page
+        with pytest.raises(HTTPException) as refused:
+            await _click_resume(db, tmp_path, owner)
+        assert (refused.value.status_code, refused.value.detail) == (409, page)
+        assert named() == []
+
+        await _for(3 * 3600, dispatcher)
+
+    [line] = named()
+    assert str(owner) in line and "OSError ENETUNREACH" in line
+    assert controller.deletes == [] and await _page(db, owner) == page
+
+    # The route is back, and the guest is silent.
+    guest.says = "silent"
+    await _ticks_until(_stopped(controller), dispatcher)
+
+    assert REPLACED in await _page(db, owner)
+    assert not (await _vm(db, owner)).get("guest_not_asked")
+
+
+@pytest.mark.asyncio
+@BOTH
+async def test_an_open_delete_is_named_and_not_a_replacement(
+    db, monkeypatch, tmp_path, lane
+):
+    owner, controller, _guest, dispatcher = await _silent_job(db, monkeypatch, lane)
+    await _no_worker_has_it(db, owner)
+    monkeypatch.setattr(db, "delete_job", AsyncMock(return_value=True))
+    with pytest.raises(HTTPException) as unproven:
+        await _delete_by_person(db, controller, owner)
+    assert unproven.value.status_code == 503
+    job = await db.get_job(str(owner))
+    if job["status"] == "paused":
+        # At once, before a pass of the dispatcher has seen it.
+        with pytest.raises(HTTPException) as refused:
+            await _click_resume(db, tmp_path, owner)
+        assert refused.value.status_code == 409
+        assert refused.value.detail == vm_provisioning_cleanup.VM_IS_BEING_DELETED
+        await _for(600, dispatcher)
+        assert await _page(db, owner) == refused.value.detail
+        # The Job's own end has the same source, without the note of a Delete.
+        await _set_vm(db, owner, deleted_by_person=None, stop_without_guest=None)
+        assert not await db.job_vm_delete_open(str(owner))
+    else:
+        assert (job["status"], job["error_message"]) == ("cancelled", None)
 
 
 @pytest.mark.asyncio

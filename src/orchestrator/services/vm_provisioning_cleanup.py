@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Mapping
 from typing import Any
 
 from orchestrator.services.vm_workspace_recovery_store import (
@@ -12,6 +13,7 @@ from orchestrator.services.vm_workspace_recovery_store import (
     completed_cleanup_outcome,
     vm_cleanup_kwargs,
 )
+from shared.vm_replacement import vm_replacement_open
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +30,10 @@ RETRY_MAX_S = 300
 TRY_TAKES_S = 120
 #: The proof of a stop from outside runs from when the VM was first seen gone.
 SETTLE_POLL_S = 60
+#: In the same record: since when nobody could ask the guest. There is no limit of
+#: time for that, only one WARNING after this long.
+NOT_ASKED_KEY = "guest_not_asked"
+NOT_ASKED_WARNING_S = 3600
 
 #: What the page of a Job says while its VM is replaced.
 VM_IS_REPLACED = (
@@ -43,12 +49,28 @@ VM_CANNOT_BE_REPLACED = (
     "The VM of this job stopped answering. Its files are only on that VM, so SRW "
     "keeps it. Deleting the job gives the files up."
 )
+VM_CANNOT_BE_ASKED = (
+    "SRW cannot reach the VM of this job to ask whether it still works, so it does "
+    "not replace it. SRW keeps trying; the files stay on its disk. If this lasts, an "
+    "operator has to look at it."
+)
+VM_IS_BEING_DELETED = (
+    "The delete of this job is not finished, because its VM does not answer. Delete "
+    "the job again to go on."
+)
 #: Those of them that no hold comes with. They end when the Job is cancelled.
 WHILE_THE_VM_IS_REPLACED = (
     VM_IS_REPLACED,
     VM_IS_ASKED_AGAIN,
     VM_CANNOT_BE_REPLACED,
+    VM_CANNOT_BE_ASKED,
+    VM_IS_BEING_DELETED,
 )
+#: The result of the last try that says more than "try again".
+_TEXT_OF_RESULT = {
+    "guest_not_asked": VM_CANNOT_BE_ASKED,
+    "disk_goes_with_vm": VM_CANNOT_BE_REPLACED,
+}
 VM_AND_DISK_ARE_GONE = (
     "The VM of this job is gone, and its disk with the files too. The job waits "
     "for Resume."
@@ -60,12 +82,43 @@ def silent_vm_text(provisioner: Any) -> str:
     return VM_IS_REPLACED if provisioner.mode == "same-cluster" else VM_IS_ASKED_AGAIN
 
 
-def resume_while_replaced_text(page: str | None) -> str:
-    """Why a Resume is refused meanwhile. Where trying again does not help, what
-    the page says."""
-    if page in {VM_IS_ASKED_AGAIN, VM_CANNOT_BE_REPLACED}:
-        return page
-    return "SRW is still replacing the VM of this job. Try again in a few minutes."
+async def job_waits_for_its_old_vm(db: Any, job: Mapping[str, Any]) -> str | None:
+    """Why this Job may not go on now, by a Resume or an admin's Assign.
+
+    Its old VM may still run, or a clean-up of the VM or its disk is open. Then the
+    VM's record is what ends it: nothing may drop that or start the Job. None: it
+    may go on.
+    """
+    context = job.get("context") or {}
+    if isinstance(context, str):
+        context = json.loads(context)
+    vm = context.get("vm")
+    if not isinstance(vm, dict) or not vm:
+        return None
+    job_id, status = str(job["id"]), job.get("status")
+    if status in {"created", "paused"} and vm_replacement_open(vm):
+        if await db.job_vm_delete_open(job_id) is True:
+            return VM_IS_BEING_DELETED
+        page = job.get("error_message")
+        return _TEXT_OF_RESULT.get(vm.get("retirement_last_result")) or (
+            page
+            if page == VM_IS_ASKED_AGAIN
+            else "SRW is still replacing the VM of this job. Try again in a few minutes."
+        )
+    # Not by the mark: it can outlast a Delete that is finished.
+    if (
+        status in {"completed", "failed", "cancelled"}
+        and await db.ended_job_vm_cleanup_open(job_id) is True
+    ):
+        return "Workspace cleanup is still pending"
+    return None
+
+
+async def _say(db: Any, job_id: str, text: str) -> None:
+    """Change what the page says about the VM. Any other text stays."""
+    job = await db.get_job(job_id) or {}
+    if job.get("error_message") in set(WHILE_THE_VM_IS_REPLACED) - {text}:
+        await db.update_job_status(job_id, error_message=text, expected_status="paused")
 
 
 def replace_vm_mark(identity: Any) -> dict[str, Any]:
@@ -149,7 +202,7 @@ async def recycle_provisioning_vm(
         return "identity_invalid"
     silence = vm.get(GUEST_SILENCE_KEY)
     updates: dict[str, Any] = {}
-    wait_s = None
+    wait_s = not_asked = None
     try:
         identity = await provisioner.capture_vm_teardown_identity(
             job_id, entity_type="job"
@@ -255,8 +308,10 @@ async def recycle_provisioning_vm(
                 else "recovery_held"
             )
         else:
-            disposition = completed_cleanup_outcome(cleanup)
-            if disposition is None:
+            # The disk went with a VM that the Job has worked in.
+            lost = False
+            replayed = disposition = completed_cleanup_outcome(cleanup)
+            if replayed is None:
                 outcome = await provisioner.release_vm_captured(
                     job_id,
                     identity,
@@ -266,50 +321,50 @@ async def recycle_provisioning_vm(
                     **(
                         {"stop_without_guest": True}
                         if silence is None
-                        else {"when_silent": silent_for_long}
+                        else {"when_silent": silent_for_long, "disk_may_be_gone": True}
                     ),
                     **vm_cleanup_kwargs(cleanup),
                 )
                 disposition, wait_s = outcome.disposition, outcome.wait_s
-                if disposition == "completed":
-                    # Before the clean-up is closed: nothing else names the disk
-                    # when the Job is deleted before it gets its next VM.
-                    # And which one: without its UID, a disk whose first import
-                    # failed counts as one that was used.
-                    # The next VM still waits for the end of this clean-up.
-                    gone: dict[str, Any] = {"status": "deleted"}
-                    if await provisioner.rootdisk_went_with_vm("job", job_id) is True:
-                        gone |= {"rootdisk": None}
-                    elif identity.rootdisk_pvc_uid is not None:
-                        gone |= {
-                            "rootdisk": "kept",
-                            "rootdisk_pvc_uid": identity.rootdisk_pvc_uid,
-                        }
-                    await db.merge_vm_context_if_provision_generation(
-                        job_id, generation, gone
-                    )
-                if disposition in {"completed", "identity_superseded"}:
-                    await complete_vm_cleanup_permit(
-                        recovery_store,
-                        cleanup,
-                        outcome=disposition,
-                        provisioner=provisioner,
-                    )
-            elif disposition == "completed":
+                not_asked = outcome.not_asked
+            if disposition == "completed" and silence is not None:
+                lost = await provisioner.rootdisk_went_with_vm("job", job_id) is True
+                if lost and not await provisioner.captured_vm_and_disk_are_gone(
+                    job_id, identity
+                ):
+                    # That was noted before the delete was sent.
+                    disposition, wait_s = "disk_unconfirmed", SETTLE_POLL_S
+            if disposition == "completed" and replayed is None:
+                # Before the clean-up is closed: nothing else names the disk
+                # when the Job is deleted before it gets its next VM.
+                # And which one: without its UID, a disk whose first import
+                # failed counts as one that was used.
+                # The next VM still waits for the end of this clean-up.
+                gone: dict[str, Any] = {"status": "deleted"}
+                if lost or (
+                    await provisioner.rootdisk_went_with_vm("job", job_id) is True
+                ):
+                    gone |= {"rootdisk": None}
+                elif identity.rootdisk_pvc_uid is not None:
+                    gone |= {
+                        "rootdisk": "kept",
+                        "rootdisk_pvc_uid": identity.rootdisk_pvc_uid,
+                    }
+                await db.merge_vm_context_if_provision_generation(
+                    job_id, generation, gone
+                )
+            if disposition == "completed" or (
+                disposition == "identity_superseded" and replayed is None
+            ):
                 await complete_vm_cleanup_permit(
                     recovery_store,
                     cleanup,
                     outcome=disposition,
                     provisioner=provisioner,
                 )
-            disk_went = False
             if silence is not None:
-                if disposition == "completed":
-                    disk_went = (
-                        await provisioner.rootdisk_went_with_vm("job", job_id) is True
-                    )
-                    if disk_went:
-                        updates = {"rootdisk": "gone"}
+                if disposition == "completed" and lost:
+                    updates = {"rootdisk": "gone"}
                 stopped_outside = vm.get("stop_without_guest") or {}
                 if disposition == "guest_refused":
                     updates = {GUEST_SILENCE_KEY: {"vm_uid": identity.vm_uid}}
@@ -325,12 +380,16 @@ async def recycle_provisioning_vm(
                     "retirement_last_result": None,
                     "retirement_retry_after": None,
                     **({"status": "deleted"} if disposition == "completed" else {}),
-                    **({GUEST_SILENCE_KEY: None} if silence is not None else {}),
+                    **(
+                        {GUEST_SILENCE_KEY: None, NOT_ASKED_KEY: None}
+                        if silence is not None
+                        else {}
+                    ),
                     **updates,
                 }
                 # One write lets the next VM start and holds the Job: only a
                 # person goes on without the files. A Job that ended is not held.
-                if disk_went and await db.hold_paused_job(
+                if lost and await db.hold_paused_job(
                     job_id,
                     paused_by=None,
                     hold_source="workspace_recovery_unavailable",
@@ -342,11 +401,9 @@ async def recycle_provisioning_vm(
                 await db.merge_vm_context_if_provision_generation(
                     job_id, generation, closed
                 )
-                if silence is not None and provisioner.mode != "same-cluster":
-                    # The guest did answer, so its VM is replaced after all.
-                    await db.update_job_status(
-                        job_id, error_message=VM_IS_REPLACED, expected_status="paused"
-                    )
+                if silence is not None:
+                    # Whatever held it back is over.
+                    await _say(db, job_id, VM_IS_REPLACED)
                 return disposition
     except Exception as exc:
         # Controller exceptions can contain signed URLs. Record only the
@@ -361,6 +418,16 @@ async def recycle_provisioning_vm(
     delay = min(60 * 2 ** min(attempts, 3), RETRY_MAX_S)
     if wait_s is not None:
         delay = min(delay, wait_s, SETTLE_POLL_S)
+    if silence is not None:
+        updates |= await _tell(
+            job_id,
+            vm,
+            disposition,
+            not_asked,
+            db=db,
+            provisioner=provisioner,
+            now=now,
+        )
     await db.merge_vm_context_if_provision_generation(
         job_id,
         generation,
@@ -382,6 +449,42 @@ async def recycle_provisioning_vm(
         delay,
     )
     return disposition
+
+
+async def _tell(
+    job_id: str,
+    vm: Mapping[str, Any],
+    result: str,
+    why: str | None,
+    *,
+    db: Any,
+    provisioner: Any,
+    now: float,
+) -> dict[str, Any]:
+    """Say on the page what this try of a replacement means, and once in the log
+    that nobody could ask the guest for an hour. What to note in the VM's record.
+    """
+    if result == "recovery_held":
+        if await db.job_vm_delete_open(job_id) is True:
+            await _say(db, job_id, VM_IS_BEING_DELETED)
+        return {}
+    if result == "guest_not_asked":
+        await _say(db, job_id, VM_CANNOT_BE_ASKED)
+        noted = vm.get(NOT_ASKED_KEY) or {"since": now, "reported": False}
+        if not noted["reported"] and now - noted["since"] >= NOT_ASKED_WARNING_S:
+            logger.warning(
+                "The VM of job %s is not replaced: for %d minutes nobody could ask it "
+                "whether it still works (%s). An operator has to look at it",
+                job_id,
+                (now - noted["since"]) // 60,
+                why,
+            )
+            noted = noted | {"reported": True}
+        return {NOT_ASKED_KEY: noted}
+    if result in {"cleanup_unavailable", "disk_goes_with_vm"}:
+        return {}
+    await _say(db, job_id, silent_vm_text(provisioner))
+    return {NOT_ASKED_KEY: None} if vm.get(NOT_ASKED_KEY) else {}
 
 
 async def _recorded_silence(db: Any, job_id: str) -> dict[str, Any] | None:

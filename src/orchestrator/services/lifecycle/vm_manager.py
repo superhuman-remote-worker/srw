@@ -66,7 +66,10 @@ from orchestrator.services.vm_provisioner import (
     VMTeardownIdentity,
     VMTeardownResult,
 )
-from orchestrator.services.vm_provisioning_cleanup import GUEST_SILENCE_KEY
+from orchestrator.services.vm_provisioning_cleanup import (
+    GUEST_SILENCE_KEY,
+    NOT_ASKED_KEY,
+)
 from orchestrator.services.vm_workspace_recovery_store import (
     KEEPS_THAT_DELETE_ACCEPTS,
     RETIRING_VM_STATUSES,
@@ -1424,6 +1427,7 @@ class VMInstanceManager:
         identity: VMTeardownIdentity,
         *,
         also: Mapping[str, Any] | None = None,
+        disk_is_gone: bool = False,
     ) -> None:
         """The VM is proven gone and its disk is not.
 
@@ -1433,6 +1437,9 @@ class VMInstanceManager:
         Written before the clean-up is closed. After a crash in between, the
         open record is finished by ``settle_open_deletes``; the other way
         round nothing would name the disk any more.
+
+        ``disk_is_gone``: the disk is proven gone too. The next VM gets a new one
+        (``vm_creation_retry_store.disk_is_gone``).
         """
         went = await self._provisioner.rootdisk_went_with_vm(owner_kind, owner_id)
         disk = identity.rootdisk_pvc_uid
@@ -1442,7 +1449,9 @@ class VMInstanceManager:
             identity,
             {
                 "status": "deleted",
-                "rootdisk": None if went is True else "kept",
+                "rootdisk": "gone"
+                if disk_is_gone
+                else (None if went is True else "kept"),
                 # Without it, a disk whose first import failed counts as one that
                 # was used.
                 **({"rootdisk_pvc_uid": disk} if disk is not None else {}),
@@ -1535,7 +1544,11 @@ class VMInstanceManager:
                     "retirement_last_result": None,
                     "retirement_retry_after": None,
                     GUEST_SILENCE_KEY: None,
+                    NOT_ASKED_KEY: None,
                 },
+                # Only a person starts an ended Job again. For one that waits the
+                # dispatcher would make the next VM, on an empty disk.
+                disk_may_be_gone=row["owner_status"] in _TERMINAL_JOB_STATUSES,
             )
         for purge_disk in (False, True):
             cleanup = await store.open_lifecycle_vm_delete(
@@ -1610,6 +1623,7 @@ class VMInstanceManager:
         *,
         purge_disk: bool,
         also: Mapping[str, Any] | None = None,
+        disk_may_be_gone: bool = False,
     ) -> bool:
         store = self._workspace_recovery_store
         if owner_kind == "job":
@@ -1628,16 +1642,32 @@ class VMInstanceManager:
                 record_deleted_status=False,
                 # The VM of a keep retires: its guest was asked to stop before.
                 **({} if purge_disk else {"stop_without_guest": True}),
+                **({"disk_may_be_gone": True} if disk_may_be_gone else {}),
                 **vm_cleanup_kwargs(cleanup),
             )
-        if outcome.disposition != "completed":
-            return False
+            if outcome.disposition != "completed":
+                return False
+            disk_is_gone = (
+                disk_may_be_gone
+                and await self._provisioner.rootdisk_went_with_vm(owner_kind, owner_id)
+                is True
+            )
+            if (
+                disk_is_gone
+                and not await self._provisioner.captured_vm_and_disk_are_gone(
+                    owner_id, identity
+                )
+            ):
+                # That was noted before the delete was sent. The next pass asks again.
+                return False
         if purge_disk:
             await self._merge_vm_record(
                 owner_kind, owner_id, identity, {"status": "deleted", "rootdisk": None}
             )
         else:
-            await self._record_kept_disk(owner_kind, owner_id, identity, also=also)
+            await self._record_kept_disk(
+                owner_kind, owner_id, identity, also=also, disk_is_gone=disk_is_gone
+            )
         await self._complete_destructive_cleanup(cleanup, outcome="completed")
         return True
 

@@ -76,13 +76,12 @@ from orchestrator.services.job_vm_final_save import (
     purge_job_vm_disk,
 )
 from orchestrator.services.vm_provisioner import VMTeardownIdentity
+from orchestrator.services.vm_provisioning_cleanup import job_waits_for_its_old_vm
 from orchestrator.services.vm_thread_legacy_absence import (
     FailedVMNotSettled,
     job_without_failed_vm,
 )
-from orchestrator.services.vm_provisioning_cleanup import resume_while_replaced_text
 from shared.runtime.core.tool_policy import ToolPolicyError
-from shared.vm_replacement import vm_replacement_open
 from shared.workspace_contract import resolve_workspace_contract
 
 # How long an approval waits for the controller's word about a VM's disk.
@@ -1780,15 +1779,11 @@ class JobControlOperations:
                     self.dependencies.trigger_dispatch()
                     return creation
 
-            if job["status"] in {"created", "paused"} and vm_replacement_open(
-                self.dependencies.get_vm_context(job)
-            ):
-                # The old VM may still run. Its record is what ends it, so nothing
-                # below may drop that or start the job.
-                raise HTTPException(
-                    status_code=409,
-                    detail=resume_while_replaced_text(job.get("error_message")),
-                )
+            waits = await job_waits_for_its_old_vm(
+                self.dependencies.store, {**job, "id": job_id}
+            )
+            if waits is not None:
+                raise HTTPException(status_code=409, detail=waits)
 
             joined = await self._resume_during_workspace_creation(
                 job_id,

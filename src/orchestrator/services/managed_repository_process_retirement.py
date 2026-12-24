@@ -108,7 +108,8 @@ class WorkspaceSilent(Exception):
 class WorkspaceNotAsked(Exception):
     """We could not ask: no address, host key, own key or route.
 
-    That is neither the silence of the endpoint nor an answer of it.
+    That is neither the silence of the endpoint nor an answer of it. Its text is
+    the kind of the fault, without an address or a key.
     """
 
 
@@ -406,7 +407,7 @@ async def run_pinned_workspace_command(
     ):
         logger.warning("%s refused without exact SSH authority", operation)
         if silence_raises:
-            raise WorkspaceNotAsked
+            raise WorkspaceNotAsked("no address, host key or SSH key of ours")
         return None
     if (
         isinstance(timeout_seconds, bool)
@@ -444,7 +445,8 @@ async def run_pinned_workspace_command(
         if silence_raises and _is_silence(exc):
             raise WorkspaceSilent from None
         if silence_raises and not _is_answer(exc):
-            raise WorkspaceNotAsked from None
+            code = errno.errorcode.get(getattr(exc, "errno", None) or 0, "")
+            raise WorkspaceNotAsked(f"{type(exc).__name__} {code}".strip()) from None
         return None
     finally:
         if connection is not None:

@@ -16,6 +16,7 @@ from orchestrator.services.job_workspace_wake import (
     workspace_wake_message,
 )
 from orchestrator.services.manifest_runtime_ownership import require_srw_runtime
+from orchestrator.services.vm_provisioning_cleanup import job_waits_for_its_old_vm
 from shared.operator_pause_hold import operator_pause_lift_token
 from shared.workspace_contract import resolve_workspace_runtime
 
@@ -26,6 +27,10 @@ class JobAssignmentStore(Protocol):
     async def get_agent(self, agent_id: str) -> dict[str, Any] | None: ...
 
     async def job_has_checkpoint(self, job_id: str) -> bool: ...
+
+    async def job_vm_delete_open(self, job_id: str) -> bool: ...
+
+    async def ended_job_vm_cleanup_open(self, job_id: str) -> bool: ...
 
     async def claim_job_for_agent(
         self, job_id: str, agent_id: str, **kwargs: Any
@@ -103,6 +108,9 @@ class JobAssignmentOperations:
                 )
 
             await dependencies.guard_completion_control(job_id, source="manual_assign")
+            waits = await job_waits_for_its_old_vm(store, {**job, "id": job_id})
+            if waits is not None:
+                raise HTTPException(status_code=409, detail=waits)
             # An admin assignment is an explicit resume: it may lift the
             # operator pause hold it observed here, and only that one.
             operator_pause_lift = operator_pause_lift_token(job)

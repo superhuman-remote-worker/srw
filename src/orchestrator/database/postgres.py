@@ -559,7 +559,13 @@ _VM_DELETE_COUNTS_REMOVED_NODE_SQL = (
 #: The clean-ups of an ended Job's VM or disk that its Resume waits for.
 #: ``public_vm_delete``: a person deletes the disk. No other VM can take it, so the
 #: Job cannot go on before that delete is repeated and done.
-_RESUME_WAITS_FOR_CLEANUPS = ("public_vm_delete",)
+#: The others: the Job ended while its VM was replaced. The VM may still run, and
+#: the reaper finishes it by the record that a Resume would drop.
+_RESUME_WAITS_FOR_CLEANUPS = (
+    "public_vm_delete",
+    "dispatcher_vm_recycle",
+    "legacy_vm_recovery_release",
+)
 # One of them is open. Read it with the Job's row locked: they are admitted under
 # that lock.
 _ENDED_JOB_VM_CLEANUP_OPEN_SQL = (
@@ -7983,6 +7989,9 @@ class PostgresDB:
                                assigned_agent_id = NULL,
                                context = COALESCE(context, '{}'::jsonb)
                                    || '{"_stateless_delete_pending": true}'::jsonb,
+                               error_message = """
+                        + _error_message_after_cancel_sql()
+                        + """,
                                updated_at = CURRENT_TIMESTAMP
                          WHERE id = $1
                            AND execution_lane = 'stateless'
@@ -15293,6 +15302,29 @@ class PostgresDB:
                     "AND s.stop_evidence->>'pvc_disposition'='retained')",
                     UUID(job_id),
                     list(KEEPS_THAT_DELETE_ACCEPTS),
+                )
+            )
+
+    async def job_vm_delete_open(self, job_id: str) -> bool:
+        """Whether a person's Delete of this Job has begun with its VM or disk and
+        is not finished.
+
+        The Job's end has the same source as a Delete, so that one counts only with
+        the Delete's note in the VM's record.
+        """
+        async with self.acquire() as conn:
+            return bool(
+                await conn.fetchval(
+                    "SELECT EXISTS(SELECT 1 FROM vm_workspace_cleanup_admissions a "
+                    "JOIN jobs j ON j.id=a.owner_id "
+                    "WHERE a.owner_kind='job' AND a.owner_id=$1::uuid "
+                    "AND a.parent_admission_id IS NULL AND a.completed_at IS NULL "
+                    "AND (a.source='public_vm_delete' "
+                    "OR (a.source='job_terminal_vm_release' AND COALESCE("
+                    "j.context #>> '{vm,deleted_by_person}', "
+                    "j.context #>> '{vm,stop_without_guest,deleted_by_person}') "
+                    "IS NOT NULL)))",
+                    UUID(job_id),
                 )
             )
 

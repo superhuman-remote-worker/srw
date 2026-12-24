@@ -108,7 +108,7 @@ class VMTeardownResult:
     "start" the VM, bring back or remove its "node" (``node`` names it), only
     bring it back ("node_back"), or "settle" a VM that is gone and whose node
     nobody knows. "node_unread": the controller could not ask about the node,
-    which can be over at the next try.
+    which can be over at the next try. ``not_asked``: why nobody could ask the guest.
     """
 
     disposition: str
@@ -116,6 +116,7 @@ class VMTeardownResult:
     wait_s: int | None = field(default=None, compare=False)
     by_hand: str | None = field(default=None, compare=False)
     node: str | None = field(default=None, compare=False)
+    not_asked: str | None = field(default=None, compare=False)
 
 
 class VMTeardownUnproven(RuntimeError):
@@ -3172,6 +3173,7 @@ class VMProvisioner:
         record_deleted_status: bool = True,
         stop_without_guest: bool = False,
         when_silent: Callable[[], Awaitable[bool]] | None = None,
+        disk_may_be_gone: bool = False,
     ) -> VMTeardownResult:
         """Best-effort archive, then release only the captured VM incarnation.
 
@@ -3190,7 +3192,11 @@ class VMProvisioner:
         stop from outside, whether it was silent for long enough. A guest that
         answers and refuses, or that could not be asked, is never stopped that
         way. The result says "guest_silent", "guest_refused" or "guest_not_asked"
-        then. Its owner also learns when the disk is gone with a VM that is gone.
+        then.
+
+        ``disk_may_be_gone=True``: also a VM that is gone and took its disk along is
+        released when its stop is proven. The caller says then that the disk is gone.
+        Otherwise the clean-up stays open.
 
         The Delete of a Job by a person is remembered in the VM's record until
         its clean-up ends or the Job goes on. So a pass of the background that
@@ -3282,7 +3288,7 @@ class VMProvisioner:
                 probe,
                 purge_disk=purge_disk,
                 for_good=deleted_for_good,
-                disk_may_be_gone=when_silent is not None,
+                disk_may_be_gone=disk_may_be_gone,
             )
             if stopped and not await self._is_still_kept(
                 entity_type, job_id, identity, record
@@ -3456,6 +3462,7 @@ class VMProvisioner:
 
         async def guest_not_stopped(
             answer: str = "guest_not_asked",
+            not_asked: str | None = "no address or host key of it is on record",
         ) -> VMTeardownResult:
             running_too = stop_without_guest or (kept and noted is not None)
             if (
@@ -3464,7 +3471,11 @@ class VMProvisioner:
                 and not (running_too or probe.machine_absent)
             ):
                 if answer != "guest_silent" or not await when_silent():
-                    return VMTeardownResult(answer, False)
+                    return VMTeardownResult(
+                        answer,
+                        False,
+                        not_asked=not_asked if answer == "guest_not_asked" else None,
+                    )
                 running_too = True
             if not same_cluster or not (running_too or probe.machine_absent):
                 return VMTeardownResult("process_zero_unproven", False)
@@ -3687,7 +3698,7 @@ class VMProvisioner:
                 return await guest_not_stopped()
             # Never learn a new host key from the candidate endpoint. The SSH
             # actuator authenticates the captured, controller-admitted pin.
-            retired, answer = False, "guest_refused"
+            retired, answer, not_asked = False, "guest_refused", None
             try:
                 retired = await retire_managed_repository_processes(
                     host=effective_ssh_host,
@@ -3698,8 +3709,8 @@ class VMProvisioner:
                 )
             except WorkspaceSilent:
                 answer = "guest_silent"
-            except WorkspaceNotAsked:
-                answer = "guest_not_asked"
+            except WorkspaceNotAsked as exc:
+                answer, not_asked = "guest_not_asked", str(exc)
             if not retired:
                 if initial_ready_stop and await self._attempt_pre_ssh_positive_stop(
                     job_id, identity, parent_cleanup
@@ -3719,7 +3730,7 @@ class VMProvisioner:
                                 else {"record_deleted_status": False}
                             ),
                         )
-                return await guest_not_stopped(answer)
+                return await guest_not_stopped(answer, not_asked)
         reprobe = await self._probe_vm_teardown_identity(job_id, generation)
         if (
             self._classify_captured_probe(

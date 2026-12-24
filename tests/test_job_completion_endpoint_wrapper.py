@@ -2173,6 +2173,11 @@ async def test_vm_recovery_pauses_then_retires_the_exact_vm(
         "rootdisk_went_with_vm",
         AsyncMock(return_value=vm_owned_its_disk),
     )
+    monkeypatch.setattr(
+        vm_provisioner_module.vm_provisioner,
+        "captured_vm_and_disk_are_gone",
+        AsyncMock(return_value=True),
+    )
 
     result = await b08_helpers.complete_job_legacy(
         MagicMock(),
