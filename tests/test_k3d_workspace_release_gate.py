@@ -15,7 +15,8 @@ import shutil
 import subprocess
 import sys
 import threading
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -993,7 +994,8 @@ class FakeEndedJobs:
     """The jobs of check 11v, at the level of the gate's steps. Seconds after
     a job's end is asked for the clock decides: at ``saved`` its archive is in
     the store, at ``gone`` its claim is asked to go, which takes ``marked``.
-    The request that ends the job answers after ``takes``."""
+    The request that ends the job answers after ``takes``. The store's clock
+    is ``late``."""
 
     def __init__(
         self,
@@ -1003,13 +1005,14 @@ class FakeEndedJobs:
         gone=40,
         marked=2,
         takes=0,
+        late=0,
         archive=None,
         dies=(),
     ):
         self.clock = _WatchedClock()
         monkeypatch.setattr(gate, "time", self.clock)
         self.saved, self.gone, self.marked = saved, gone, marked
-        self.takes = takes
+        self.takes, self.late = takes, late
         self.archive = archive or {"readable": True, "listed": True}
         self.dies = dies  # the jobs that have no Pod although they should
         self.asleep, self.ended, self.log = set(), {}, []
@@ -1075,8 +1078,13 @@ class FakeEndedJobs:
         assert spec["file"] == "home/agent-host/workspace/not-pushed.txt"
         if self.since_end(spec["job"]) < self.saved:
             return json.dumps({"error": "NoSuchKey"})
+        written = self.ended[spec["job"]] + self.saved
         return json.dumps(
-            {**self.archive, "written": int(self.ended[spec["job"]] + self.saved)}
+            {
+                **self.archive,
+                "written": int(written - self.late),
+                "behind": self.clock.now - int(self.clock.now - self.late),
+            }
         )
 
 
@@ -1090,8 +1098,17 @@ _ELEVEN_V = ["asleep-cancel", "asleep-approve", "awake-cancel", "awake-approve"]
         {"takes": 60},
         {"takes": 60, "saved": 20.2, "gone": 22.5, "marked": 0},
         {"takes": 1, "saved": 0.2, "gone": 3},
+        {"takes": 60, "late": 5},
+        {"takes": 60, "late": -5},
     ],
-    ids=["after the request", "in the request", "close together", "at once"],
+    ids=[
+        "after the request",
+        "in the request",
+        "close together",
+        "at once",
+        "store late",
+        "store early",
+    ],
 )
 def test_check_11v_ends_four_jobs_and_wants_the_file_before_the_claim_goes(
     how, monkeypatch, no_cluster
@@ -1128,6 +1145,9 @@ def test_check_11v_ends_four_jobs_and_wants_the_file_before_the_claim_goes(
         # A product that deletes first: all of it in the request, or after it.
         ({"takes": 60, "gone": 20, "saved": 40}, "went before its files were saved"),
         ({"takes": 3, "gone": 1, "saved": 2}, "went before its files were saved"),
+        # The store's clock makes the archive look older than it is.
+        ({"takes": 60, "gone": 20, "saved": 22, "late": 5}, "order not seen"),
+        ({"takes": 60, "gone": 20, "saved": 20.4, "late": 1}, "order not seen"),
         ({"gone": 20, "saved": 40}, "went, and the store has no archive"),
         ({"saved": 9999}, "went, and the store has no archive"),
         ({"takes": 60, "saved": 9999}, "went, and the store has no archive"),
@@ -1145,6 +1165,8 @@ def test_check_11v_ends_four_jobs_and_wants_the_file_before_the_claim_goes(
     ids=[
         "claim first, in the request",
         "claim first, at once",
+        "claim first, store late",
+        "claim first, store a second late",
         "claim first, archive later",
         "no archive",
         "no archive, in the request",
@@ -1181,13 +1203,40 @@ def test_check_11v_fails_when_another_claim_has_the_name(monkeypatch, no_cluster
         ({"written": 20, "saved": 25, "stood": 30, "went": 40}, "saved first"),
         # No such pair of looks; the times of the store and the cluster tell.
         ({"written": 20, "saved": 41, "stood": 30, "went": 40}, "saved first"),
+        # They tell nothing where the store's clock is wrong or not known.
+        (
+            {"written": 20, "saved": 41, "stood": 30, "went": 40, "behind": 5},
+            "not seen",
+        ),
+        (
+            {"written": 20, "saved": 41, "stood": 30, "went": 40, "behind": -5},
+            "not seen",
+        ),
+        (
+            {"written": 20, "saved": 41, "stood": 30, "went": 40, "behind": None},
+            "not seen",
+        ),
+        (
+            {"written": 45, "saved": 46, "stood": 30, "went": 40, "behind": -5},
+            "not seen",
+        ),
+        # The first proof does not need it.
+        (
+            {"written": 20, "saved": 25, "stood": 30, "went": 40, "behind": None},
+            "saved first",
+        ),
+        # What it may be late counts.
+        (
+            {"written": 28.5, "saved": 41, "stood": 30, "went": 40, "behind": 1.2},
+            "not seen",
+        ),
         (
             {"written": 38, "saved": 41, "stood": 35, "marked": 39, "went": 40},
             "saved first",
         ),
-        ({"written": 41, "saved": 42, "stood": 38, "went": 40.5}, "claim first"),
+        ({"written": 42, "saved": 43, "stood": 38, "went": 40.5}, "claim first"),
         (
-            {"written": 40, "saved": 42, "stood": 38, "marked": 39, "went": 41},
+            {"written": 41, "saved": 42, "stood": 38, "marked": 39, "went": 41},
             "claim first",
         ),
         # Both times are whole seconds: the same one says nothing.
@@ -1203,7 +1252,9 @@ def test_check_11v_fails_when_another_claim_has_the_name(monkeypatch, no_cluster
     ],
 )
 def test_the_order_is_only_told_where_the_times_prove_it(times, order):
-    assert gate.EndSeen(claim=_CLAIM, **times).order() == order
+    # ``behind`` 0.0: the store's clock is right, and its second just began.
+    seen = gate.EndSeen(claim=_CLAIM, **{"behind": 0.0, **times})
+    assert seen.order() == order
 
 
 def test_the_gate_looks_again_and_again_while_the_end_runs(monkeypatch):
@@ -1250,8 +1301,11 @@ def _run_store_program(monkeypatch, store, spec):
 
 
 @pytest.mark.skipif(shutil.which("zstd") is None, reason="needs zstd")
+@pytest.mark.parametrize("late", [0, 5, None])
 @pytest.mark.parametrize("name", ["not-pushed.txt", "other.txt"])
-def test_the_store_program_finds_a_file_in_an_archive(name, monkeypatch, tmp_path):
+def test_the_store_program_finds_a_file_in_an_archive(
+    name, late, monkeypatch, tmp_path
+):
     # The one in-pod program with logic of its own; boto3 is the only fake.
     home = tmp_path / "home" / "agent-host" / "workspace"
     home.mkdir(parents=True)
@@ -1263,9 +1317,14 @@ def test_the_store_program_finds_a_file_in_an_archive(name, monkeypatch, tmp_pat
     class Store:
         def get_object(self, *, Bucket, Key):
             assert Key == f"jobs/{_JOB}/env.tar.zst"
+            headers = {}
+            if late is not None:
+                now = datetime.now(UTC) - timedelta(seconds=late)
+                headers["date"] = format_datetime(now, usegmt=True)
             return {
                 "Body": io.BytesIO(packed.stdout),
                 "LastModified": datetime(2026, 12, 24, 12, 0, 7, tzinfo=UTC),
+                "ResponseMetadata": {"HTTPHeaders": headers},
             }
 
     asked = {
@@ -1273,7 +1332,11 @@ def test_the_store_program_finds_a_file_in_an_archive(name, monkeypatch, tmp_pat
         "job": _JOB,
         "file": "home/agent-host/workspace/not-pushed.txt",
     }
-    assert _run_store_program(monkeypatch, Store(), asked) == {
+    found = _run_store_program(monkeypatch, Store(), asked)
+    behind = found.pop("behind")
+    # The header has whole seconds.
+    assert behind is None if late is None else late <= behind < late + 1.5
+    assert found == {
         "readable": True,
         "listed": name == "not-pushed.txt",
         "written": datetime(2026, 12, 24, 12, 0, 7, tzinfo=UTC).timestamp(),

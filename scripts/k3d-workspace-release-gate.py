@@ -610,9 +610,9 @@ print(json.dumps({"env": env, "store": store, "bucket": bucket,
 
 #: ``manifest``: two fields of a job's manifest; ``corrupt``: other bytes in
 #: place of a job's archive; ``lists``: whether a job's archive can be read to
-#: its end and has the given file, and when it was written; ``inventory``: a
-#: digest of every object outside the given prefixes, and how many each of
-#: these has.
+#: its end and has the given file, when it was written, and how far the store's
+#: clock is behind; ``inventory``: a digest of every object outside the given
+#: prefixes, and how many each of these has.
 IN_POD_S3 = (
     _IN_POD_S3
     + r"""
@@ -629,16 +629,19 @@ try:
         s3.put_object(Bucket=bucket, Key=f"jobs/{spec['job']}/env.tar.zst", Body=data)
         out = {"written": len(data)}
     elif spec["action"] == "lists":
-        import shutil, subprocess, tempfile
+        import email.utils, shutil, subprocess, tempfile, time
         with tempfile.TemporaryFile() as archive:
             found = s3.get_object(Bucket=bucket, Key=f"jobs/{spec['job']}/env.tar.zst")
+            now, date = time.time(), found["ResponseMetadata"]["HTTPHeaders"].get("date")
             shutil.copyfileobj(found["Body"], archive)
             archive.seek(0)
             names = subprocess.run(["bash", "-o", "pipefail", "-c", "zstd -dc | tar -tf -"],
                                    stdin=archive, capture_output=True, timeout=120)
         out = {"readable": names.returncode == 0,
                "listed": spec["file"].encode() in names.stdout.splitlines(),
-               "written": found["LastModified"].timestamp()}
+               "written": found["LastModified"].timestamp(),
+               "behind": now - email.utils.parsedate_to_datetime(date).timestamp()
+                         if date else None}
     elif spec["action"] == "inventory":
         lines, own, token = [], {}, None
         while True:
@@ -907,9 +910,10 @@ def _short(job_id: str) -> str:
 class EndSeen:
     """What the gate saw of a job's claim and archive while the job ended.
 
-    Every time is of the same clock: the gate, the store and the cluster run
-    on one machine. ``marked`` and ``written`` are the cluster's and the
-    store's own, in whole seconds, so each may be up to a second later.
+    The gate and the Pods and nodes of the cluster are on one machine and have
+    its clock. The store can be elsewhere: ``written`` is of its own clock, and
+    ``behind`` says how that one goes. ``marked`` and ``written`` are whole
+    seconds, so each may be up to a second later.
     """
 
     claim: str
@@ -926,16 +930,27 @@ class EndSeen:
     #: name, so its bytes are in the store by then.)
     written: float | None = None
     saved: float | None = None
+    #: The Pod's time less the time in the store's answer to that look, which
+    #: is a whole second too: 0 to 1 when the store's clock is right.
+    behind: float | None = None
 
     def order(self) -> str:
         """``saved first``, ``claim first`` or ``not seen``: the first two only
-        where the times prove it."""
+        where the times prove it. The store's time counts only while its clock
+        is within a second of this machine's, and as late as it can be."""
         if self.written is None or self.saved is None or self.went is None:
             return "not seen"
-        if min(self.saved, self.written + 1) <= max(self.stood, self.marked or 0.0):
-            return "saved first"
+        stood_until = max(self.stood, self.marked or 0.0)
         gone_by = self.went if self.marked is None else min(self.went, self.marked + 1)
-        return "claim first" if self.written >= gone_by else "not seen"
+        if self.saved <= stood_until:
+            return "saved first"
+        if self.behind is None or not -1 <= self.behind <= 2:
+            return "not seen"
+        if self.written + 1 + self.behind <= stood_until:
+            return "saved first"
+        if self.written + self.behind - 1 >= gone_by:
+            return "claim first"
+        return "not seen"
 
 
 class Gate:
@@ -1541,8 +1556,8 @@ class Gate:
 
     def archive(self, job_id: str) -> dict[str, Any] | None:
         """Whether the job's archive in the store is ``readable`` and has the
-        file of check 11v (``listed``), and when it was ``written``; None
-        without an archive."""
+        file of check 11v (``listed``), when it was ``written``, and how far
+        the store's clock is ``behind``; None without an archive."""
         found = self.in_pod(
             IN_POD_S3,
             {"action": "lists", "job": job_id, "file": NOT_PUSHED_IN_ARCHIVE},
@@ -2431,7 +2446,7 @@ class Gate:
         seen.archive = self.archive(job_id)
         if seen.archive and seen.archive["readable"] and seen.archive["listed"]:
             seen.saved = time.time()
-            seen.written = seen.archive["written"]
+            seen.written, seen.behind = seen.archive["written"], seen.archive["behind"]
 
     def saved_before_its_claim_goes(self, job_id: str, how: str, claim: str) -> int:
         """End the job and prove that its archive had the file while its claim
