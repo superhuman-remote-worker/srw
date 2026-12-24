@@ -21,7 +21,16 @@ export interface Scenario {
   offerRequired?: boolean;
   noVoices?: boolean;
   noGateway?: boolean;
+  /** There is also a voice of three models of a person's choice. */
+  stages?: boolean;
+  ownVoices?: 'no' | 'unknown' | 'none';
+  /** false: the voices of the account cannot be read. */
+  voiceList?: boolean;
   refuseSave?: {status: number; detail: unknown};
+  /** What the server says of an automation's texts for the voice once they are longer than 60 characters. */
+  voiceWarning?: string;
+  /** The person is an admin, of an installation with an ElevenLabs endpoint. */
+  admin?: boolean;
 }
 
 export interface Talk {

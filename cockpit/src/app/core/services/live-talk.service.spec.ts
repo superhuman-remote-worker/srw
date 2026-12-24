@@ -70,6 +70,7 @@ beforeEach(() => {
   talks = TestBed.inject(LiveTalkService);
 });
 afterEach(() => {
+  vi.restoreAllMocks();
   talks.end();
   http.verify();
   audio.uninstall();
@@ -355,7 +356,158 @@ describe('LiveTalkService', () => {
     });
   });
 
-  it('asks once more, with the same key, when the answer got lost', async () => {
+  it('calls once more after a call that did not come about, as a talk of its own', async () => {
+    void talks.call(FRONT_DESK);
+    await settle();
+    const first = startRequest();
+    first.flush({ detail: { code: 'busy', message: 'server' } }, { status: 409, statusText: 'no' });
+    await settle();
+    void talks.again();
+    expect(talks.talk()).toMatchObject({ automationId: 'auto-1', name: 'Front desk', phase: 'connecting' });
+    await settle();
+    expect(startRequest().request.headers.get('Idempotency-Key')).not.toBe(first.request.headers.get('Idempotency-Key'));
+  });
+
+  describe('a voice that is tried out', () => {
+    const LIVE = { engine: { model: 'cascade-lobby' }, prompt: 'Speak calmly.' };
+    const TEST = { delay_s: 7, max_duration_s: 300 };
+    const tryRequest = () => http.expectOne((request) => request.url.endsWith('/api/experts/voice-tests/talk'));
+
+    async function open(live: { engine: { model: string } } = LIVE): Promise<FakeSocket> {
+      void talks.tryVoice(live, 'Test of this voice');
+      await settle();
+      tryRequest().flush({ ...TEST, transport: STARTED.transport });
+      await settle();
+      const socket = FakeSocket.all.at(-1)!;
+      socket.open();
+      socket.say(READY);
+      await settle();
+      expect(talks.talk()?.phase).toBe('talking');
+      return socket;
+    }
+    async function direct(): Promise<FakePeer> {
+      void talks.tryVoice({ engine: { model: 'gpt-live-1.1' } }, 'Test of this voice');
+      await settle();
+      FakePeer.all[0].gathered();
+      await settle();
+      const start = tryRequest();
+      expect(start.request.body).toEqual({ live: { engine: { model: 'gpt-live-1.1' } }, offer: FakePeer.OFFER });
+      start.flush({ ...TEST, transport: { type: 'webrtc', sdp: 'v=0 answer of the voice' } });
+      await settle();
+      FakePeer.all[0].open();
+      await settle();
+      expect(talks.talk()?.phase).toBe('talking');
+      return FakePeer.all[0];
+    }
+
+    it('is the one talk of this tab, with the draft and no automation', async () => {
+      void talks.tryVoice(LIVE, 'Test of this voice');
+      await settle();
+      expect(tryRequest().request.body).toEqual({ live: LIVE });
+      expect(talks.talk()).toMatchObject({ automationId: null, jobId: null, name: 'Test of this voice' });
+      expect(talks.active()).toBe(true);
+      await talks.call(FRONT_DESK);
+      http.expectNone((request) => request.url.endsWith(START));
+      expect(talks.talk()?.automationId).toBeNull();
+    });
+
+    it("puts the gateway's times under what they answer", async () => {
+      const socket = await open();
+      expect(talks.talk()).toMatchObject({ test: { delayS: 7, maxS: 300 } });
+      socket.say({ type: 'transcript', id: 'a', speaker: 'user', text: 'Is a room free?', final: true });
+      socket.say({ type: 'timing', turn: 1, first_audio_ms: 853, delegated: false, answer_ms: null });
+      expect(talks.turns()).toMatchObject([{ turn: 1, line: 0, firstMs: 853, pageMs: null }]);
+      for (let frame = 0; frame < 5; frame++) socket.say(new Int16Array(320).fill(9_000).buffer);
+      audio.run(100);
+      expect(talks.turns()[0].pageMs).toBeGreaterThanOrEqual(0);
+      socket.say({ type: 'timing', turn: 1, first_audio_ms: 853, delegated: true, answer_ms: 8461 });
+      expect(talks.turns()).toMatchObject([{ turn: 1, firstMs: 853, delegated: true, answerMs: 8461 }]);
+    });
+
+    it('takes the times of GPT-Live itself', async () => {
+      let now = 40_000;
+      vi.spyOn(performance, 'now').mockImplementation(() => now);
+      const run = (ms: number, person: number, voice: number) => {
+        for (let done = 0; done < ms; done += 10, now += 10) audio.run(10, () => person, () => voice);
+      };
+      const peer = await direct();
+      run(300, 0, 0);
+      run(500, 0.2, 0);
+      peer.say({ type: 'session.input_transcript.delta', delta: 'Is a room free?' });
+      run(600, 0, 0);
+      run(400, 0, 0.3);
+      peer.say({ type: 'session.delegation.created', delegation: { id: 'd' } });
+      run(7_200, 0, 0);
+      run(100, 0, 0.3);
+      const [turn, ...others] = talks.turns();
+      expect(others).toEqual([]);
+      expect(turn).toMatchObject({ line: 0, delegated: true, stages: null });
+      expect(Math.abs(turn.firstMs! - 600)).toBeLessThanOrEqual(60);
+      expect(Math.abs(turn.answerMs! - 8_200)).toBeLessThanOrEqual(60);
+    });
+
+    it('ends by itself after its longest time, also when the server has gone', async () => {
+      vi.useFakeTimers();
+      try {
+        void talks.tryVoice(LIVE, 'x');
+        await vi.advanceTimersByTimeAsync(1);
+        tryRequest().flush({ ...TEST, transport: STARTED.transport });
+        await vi.advanceTimersByTimeAsync(1);
+        const socket = FakeSocket.all.at(-1)!;
+        socket.open();
+        socket.say(READY);
+        await vi.advanceTimersByTimeAsync(299_000);
+        expect(talks.active()).toBe(true);
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(socket.messages.at(-1)).toEqual({ type: 'end' });
+        expect(talks.talk()).toMatchObject({ phase: 'ended', outcome: en.voicePipelines.talk.ended.expired });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('does not end the next one', async () => {
+      await open();
+      talks.end();
+      vi.useFakeTimers();
+      await vi.advanceTimersByTimeAsync(301_000);
+      vi.useRealTimers();
+      await talking();
+      expect(talks.active()).toBe(true);
+    });
+
+    it('says that a call needed the voice', async () => {
+      const socket = await open();
+      socket.say({ type: 'error', code: 'test_ended', message: 'server', fatal: true });
+      socket.say({ type: 'closed', reason: 'close_requested' });
+      expect(talks.talk()).toMatchObject({ phase: 'ended', outcome: en.voicePipelines.talk.ended.test_ended });
+    });
+
+    it.each([
+      ['voice_refused', 'This voice: a pause of 9 s is too long', 'live.engine.turn.max_silence_ms', null],
+      ['talk_refused', 'The talk could not start: HTTP 401 invalid_api_key', undefined, null],
+      ['test_running', 'server', undefined, en.voicePipelines.talk.refused.test_running],
+      ['no_live_voice_model', 'server', undefined, en.voicePipelines.talk.refused.no_live_voice_model],
+      ['busy', 'server', undefined, en.liveTalk.refused.busy],
+    ])('refused (%s): the reason, and the field it is about', async (code, message, field, words) => {
+      void talks.tryVoice(LIVE, 'x');
+      await settle();
+      tryRequest().flush({ detail: { code, message, field } }, { status: 409, statusText: 'no' });
+      await settle();
+      expect(talks.talk()).toMatchObject({ phase: 'failed', jobId: null, outcome: words ?? message });
+      expect(talks.talk()!.field).toBe(field);
+    });
+
+    it('does not ask twice when the answer got lost: there may be a talk already', async () => {
+      void talks.tryVoice(LIVE, 'x');
+      await settle();
+      tryRequest().error(new ProgressEvent('error'));
+      await settle();
+      expect(talks.talk()).toMatchObject({ phase: 'failed' });
+    });
+  });
+
+  it('asks again, with the same key, when the answer got lost, and not for ever', async () => {
     void talks.call(FRONT_DESK);
     await settle();
     vi.useFakeTimers();
@@ -363,12 +515,14 @@ describe('LiveTalkService', () => {
       const first = startRequest();
       first.error(new ProgressEvent('error'));
       await vi.advanceTimersByTimeAsync(1_000);
-      const second = startRequest();
-      expect(second.request.headers.get('Idempotency-Key')).toBe(
-        first.request.headers.get('Idempotency-Key'),
-      );
-      second.error(new ProgressEvent('error'));
-      await vi.advanceTimersByTimeAsync(2_000);
+      // A network that changes does so several times in a row.
+      for (const waited of [2_000, 3_000, 0]) {
+        const again = startRequest();
+        expect(again.request.headers.get('Idempotency-Key')).toBe(first.request.headers.get('Idempotency-Key'));
+        expect(talks.talk()).toMatchObject({ phase: 'connecting' });
+        again.error(new ProgressEvent('error'));
+        await vi.advanceTimersByTimeAsync(waited);
+      }
       expect(talks.talk()).toMatchObject({ phase: 'failed' });
       expect(talks.talk()!.outcome).toBe("Can't reach the server. Check your connection and try again.");
     } finally {

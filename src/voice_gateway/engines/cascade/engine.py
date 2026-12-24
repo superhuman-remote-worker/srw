@@ -342,6 +342,9 @@ class CascadeEngine:
 
     async def start(self, session: Session, accept_body: dict) -> None:
         self._session = session
+        self.timings.changed = lambda number, turn: session.timing(
+            number, turn.as_dict()
+        )
         if session.audio is None:
             # A call without media (the scripted source): speak appends as
             # transcript, like the scripted engine.
@@ -674,7 +677,7 @@ class CascadeEngine:
             return
         self._worked("llm")
         self._answer_owed = None
-        self.timings.delegated()
+        self.timings.delegated(delegation_id)
         self._touch()
         pending = _Delegation(params.result_callback, params.tool_call_id)
         # An addition to an open request: the caller has heard a holding
@@ -703,6 +706,7 @@ class CascadeEngine:
         at = order.index(delegation_id)
         for older in order[:at]:
             await self._settle(older, COVERED, run_llm=False)
+        self.timings.answered(delegation_id)
         later = order[at + 1 :]
         self._hold_reset()
         self._touch()
@@ -827,6 +831,7 @@ class CascadeEngine:
             "call %s: the reply to an answer said nothing twice; speaking it",
             self._session.id,
         )
+        self.timings.answer_is_next()
         self._held.append(speak(Utterance(sentences(owed), again=True)))
 
     def _said_before_call(self, tool_call_id: str, text: str) -> bool:
@@ -888,6 +893,7 @@ class CascadeEngine:
         elif failure.kind == SAME_HANDOVER:
             if self._answer_owed is not None:  # handed over instead of said
                 answer, self._answer_owed = self._answer_owed, None
+                self.timings.answer_is_next()
                 self._held.append(speak(Utterance(sentences(answer), again=True)))
             elif not self._pending:  # else the caller waits for an answer
                 self._sorry = stage
@@ -1216,6 +1222,7 @@ class CascadeEngine:
     def _say(self, speaker: str, text: str) -> None:
         if speaker == "assistant":
             self._last_said = (time.monotonic(), text)
+            self.timings.sentence_out(self.output.pending_ms() if self.output else 0)
             if self._words is not None:
                 left = self._words.sentences[self._words_begun :]
                 if text in left:

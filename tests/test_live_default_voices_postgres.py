@@ -71,9 +71,9 @@ async def office(room):  # noqa: F811
 class TestWhoMayStandThere:
     @pytest.mark.asyncio
     async def test_a_model_or_a_shared_voice_and_what_the_page_reads(self, office):
-        nothing = {"live_voice": None, "live_voice_fallback": None}
         assert await office.read("/live-voices") == {
-            **nothing,
+            "live_voice": None,
+            "live_voice_fallback": None,
             "backup_helped_7_days": 0,
         }
         row = await office.shared(display_name="Calm 8H")
@@ -84,7 +84,10 @@ class TestWhoMayStandThere:
             "expert": str(row["id"]),
         }
         await office.choose("live_voice_fallback", model=SECOND)
-        assert await office.read("/live-voices") == {
+        shown = await office.read("/live-voices")
+        # Which lines it helps: test_an_admin_sees_which_lines_the_backup_helps.
+        assert shown["live_voice_fallback"].pop("lines")
+        assert shown == {
             "live_voice": {
                 "model": None,
                 "expert": str(row["id"]),
@@ -160,6 +163,44 @@ class TestWhoMayStandThere:
             f"{DEFAULTS}/live-voices", headers=nobody
         )
         assert answer.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_an_admin_sees_which_lines_the_backup_helps(self, office):
+        """A line has the key and the address of one engine only."""
+        place = office.room.desk
+        lines = {"gateway": place.connector, "openai": await place.line(GPT)}
+
+        async def helps(**value) -> dict[str, tuple]:
+            await office.choose("live_voice_fallback", **value)
+            shown = (await office.read("/live-voices"))["live_voice_fallback"]["lines"]
+            rows = {row["id"]: row for row in shown}
+            found = {name: rows[line] for name, line in lines.items()}
+            stored = await place.db.get_datasource(place.connector)
+            assert found["gateway"]["name"] == stored["name"]
+            return {k: (row["helps"], row["problem"]) for k, row in found.items()}
+
+        own = await helps(model=SECOND)
+        assert own["gateway"] == ("always", None)
+        assert own["openai"][0] == "never"
+        assert "This line runs at OpenAI" in own["openai"][1]
+
+        gpt = await office.shared(_voice(model=GPT, voice="cedar"))
+        other = await helps(expert=str(gpt["id"]))
+        assert other["openai"] == ("start", None)
+        assert other["gateway"][0] == "never"
+        assert "needs a line at OpenAI" in other["gateway"][1]
+
+        # What the line speaks with anyway, by itself or as the primary voice.
+        same = "Talks on this line speak with it already"
+        assert (await helps(model=VOICE))["gateway"][0] == "never"
+        assert (await helps(model=GPT))["openai"][1].startswith(same)
+        await office.choose(model=SECOND)
+        assert (await helps(model=SECOND))["gateway"][1].startswith(same)
+        assert (await helps(model=VOICE))["gateway"] == ("always", None)
+
+        await _catalog(place, SECOND, enabled=False)
+        off = await helps(model=VOICE)
+        assert off["gateway"][1].startswith(same)  # the primary is passed over
 
     @pytest.mark.asyncio
     async def test_a_voice_that_stands_there_is_not_deleted(self, office):

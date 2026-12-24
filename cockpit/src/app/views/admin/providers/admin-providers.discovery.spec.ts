@@ -149,7 +149,7 @@ function endpoint(label: string, service_adapter: string | null): LlmEndpoint {
 }
 
 describe('AdminProvidersComponent — Discover on an endpoint card', () => {
-  it('is offered for a model server and not for a search, fetch or speech service', async () => {
+  it('is offered for a model server and ElevenLabs, not for a service without a list of models', async () => {
     await ɵresolveComponentResources(() => Promise.resolve(''));
     TestBed.resetTestingModule();
     TestBed.configureTestingModule({
@@ -161,7 +161,11 @@ describe('AdminProvidersComponent — Discover on an endpoint card', () => {
           provide: AdminProvidersService,
           useValue: {
             systemApiKeys: signal([]),
-            systemEndpoints: signal([endpoint('searxng', 'searxng'), endpoint('vllm', null)]),
+            systemEndpoints: signal([
+              endpoint('searxng', 'searxng'),
+              endpoint('vllm', null),
+              {...endpoint('eleven', 'elevenlabs'), discoverable: true},
+            ]),
             loadSystemApiKeys: vi.fn(),
             loadSystemEndpoints: vi.fn(),
           },
@@ -182,8 +186,8 @@ describe('AdminProvidersComponent — Discover on an endpoint card', () => {
       (fixture.nativeElement as HTMLElement).querySelectorAll('.endpoint-card'),
     ).map((card) => card.textContent ?? '');
 
-    expect(cards).toHaveLength(2);
+    expect(cards).toHaveLength(3);
     expect(cards.every((text) => text.includes('admin.providers.endpoints.testButton'))).toBe(true);
-    expect(cards.map((text) => text.includes('Discover'))).toEqual([false, true]);
+    expect(cards.map((text) => text.includes('Discover'))).toEqual([false, true, true]);
   });
 });

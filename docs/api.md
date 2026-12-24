@@ -536,6 +536,7 @@ To try again after such an answer or after `fire_limit`, use a new
 |---|---|---|
 | `409` | `not_live`, `automation_paused`, `no_line`, `no_live_voice_model` | The automation takes no talk: it has another trigger, is paused, or its line or the line's voice is gone. |
 | `409` | `voice_refused` | The voice the job would speak with cannot be used: it is gone, not shared with the automation's owner, or its model is off, restricted or made for another kind of line. The message names it. |
+| `409` | `expert_unavailable` | The automation's expert was deleted, is no longer shared with its owner, or no longer comes with SRW. |
 | `409` | `fire_limit` | `max_fires_per_day` is reached. |
 | `409` | `busy` | Every place at the voice is taken. Try again later. |
 | `409` | `audio_socket_off`, `no_audio_socket` | Talks from a page are off in this installation, or its voice gateway is too old for them. |
@@ -588,13 +589,15 @@ You name the voice in one of three places, always with the same two values:
 - The voice you name takes the place of the `engine` and the `prompt` in the
   expert's live entry, both together. A voice without a `prompt` therefore does
   not speak with the prompt of the one it replaces.
-- Without `voice` the expert's own voice speaks (`engine` in its live entry), and
-  without that the model of the line.
+- Without `voice` the expert's own voice speaks (`engine` in its live entry).
+  Without that, the installation's voice speaks if it fits the line
+  ([Admin → Defaults](#when-a-voice-fails)), and else the model of the line.
 - `voice_prompt` stands after the expert's persona and facts. The agent that
   answers the voice's questions reads it too.
 - The job runs with the rights of its owner: they need to see the voice and to be
-  allowed its model, and the model of the line whoever speaks on it. GPT-Live speaks only on a line at OpenAI, and an installed
-  voice only on a line of the gateway it is installed in.
+  allowed its model, and the model of the line whoever speaks on it. GPT-Live speaks
+  only on a line at OpenAI, and an installed voice only on a line of the gateway it
+  is installed in.
 - Persona, facts, `voice_prompt` and `prompt` share 48,000 characters with SRW's
   own rules for the voice.
 
@@ -608,8 +611,9 @@ page starts the talk):
 
 `field` is `voice` or `voice_prompt`. A phone call is different, because nobody is
 there to read the answer: when an automation's voice stopped working after it was
-saved, the call is declined and leaves a failed job, and the automation's
-`last_status` says why.
+saved, the installation's [backup voice](#when-a-voice-fails) takes the call. Without
+one the call is declined and leaves a failed job, and the automation's `last_status`
+says why.
 
 A live Job from a manifest follows the same rules as a job request: the same
 refusals, and the same check that its owner may use the model of the line (`403`
@@ -619,7 +623,7 @@ with `model.not_allowed`) as well as the voice's.
 |---|---|
 | `GET /api/experts?driver=live` | The voices you can use, each with its `engine` and its `scope` (whose it is). `GET /api/projects/{id}/experts?driver=live` lists a project's. Without `driver` neither list has voices in it. |
 | `GET /api/experts/{id}` | For your own voice also `uses`: the automations and experts that speak with it. |
-| `GET /api/automations/{id}` | `voice_if_none`: who speaks when the automation names no voice. `from` is `expert` or `line`, `name` and `model` say which, and `problem` says why that one cannot speak. |
+| `GET /api/automations/{id}` | `voice_if_none`: who speaks when the automation names no voice. `from` is `expert`, `default` (the installation's voice) or `line`, `name` and `model` say which, and `problem` says why that one cannot speak. |
 
 A save warns when the texts leave no room for a talk in the talking model's
 window. The answer then has `voice_warnings`, a list of sentences, and so has every
@@ -627,9 +631,63 @@ later read of the expert or the automation. The voice is saved all the same; its
 talks are refused with the same sentence until the texts are shorter or another
 model is chosen.
 
-A voice that an automation or an expert still names cannot be deleted: the answer
-is `409`, and `detail.blockers` lists them. For the same reason an expert in use
-cannot be turned into a voice, or a voice into an ordinary expert.
+A voice that an automation or an expert still names, or that is one of the two
+default voices, cannot be deleted, neither as an expert nor as a resource: the answer
+is `409`, and `detail.blockers` lists them (`type` is `automation`, `expert` or
+`default`). For the same reason an expert in use cannot be turned into a voice, or a
+voice into an ordinary expert.
+
+#### When a voice fails
+
+An admin can set two voices for the whole installation, in Admin → Defaults or here:
+
+| `kind` | What it does |
+|---|---|
+| `live_voice` | The primary voice. It speaks where neither the job nor its expert has a voice. |
+| `live_voice_fallback` | The backup voice. It goes on when the voice of a talk fails, whoever chose that one. |
+
+```bash
+curl -X PUT "https://api.example.com/api/admin/providers/defaults/live_voice_fallback" \
+  -H "Authorization: Bearer $SRW_TOKEN" -H "Content-Type: application/json" \
+  -d '{"expert": "<id of a voice>"}'
+```
+
+Name a stored voice with `expert` or a live voice model with `model`; `{"model": ""}`
+clears the setting. A voice that not everybody can use is refused: it must be shared
+with everybody, and none of its models may be restricted.
+`GET /api/admin/providers/defaults/live-voices` says who the two are, in `problem` why
+one of them cannot speak now, and in `backup_helped_7_days` how many talks the backup
+had to help. The backup also has `lines`, every line of the installation with `helps`:
+`always`, `start` (before the greeting only, at OpenAI) or `never`, with the reason in
+`problem`.
+
+The backup speaks with its own `prompt` and with the same persona, facts, greeting and
+`voice_prompt` of the job. It takes over
+
+- **before the greeting**, when the voice cannot be used or its engine does not take the
+  talk;
+- **in the middle of a talk**, on a line of the [voice gateway](voice-gateway.md#a-backup-voice).
+
+The next talk begins with its own voice again. A voice you name in a request is still
+refused when it cannot speak, because you read the answer.
+
+A default voice that does not fit a line is passed over there. A line at OpenAI can have
+only another GPT-Live voice as its backup, and a line of the gateway only a voice that
+its gateway can take, because a line has the key and the address of one of the two. When
+there is no backup, when it cannot help or when it fails too, the talk ends and the job
+fails with the reasons.
+
+The talk's record (`GET /api/jobs/{id}/live-sessions`) then has `backup`:
+
+| Field | Content |
+|---|---|
+| `since` | When the backup took over in the talk; `null` when it spoke from the start. |
+| `stage` | What failed in the talk: `stt`, `llm` or `tts`; `null` when it was the voice as a whole. |
+| `reason` | Why the first voice failed. |
+| `voice` | The backup: `id`, `name`, and `models` for a voice of three models. |
+
+`voice` beside it is the voice the talk began with, and the talk's cost stays with that
+one. The job says the same in `context.live_session.notes`.
 
 #### A voice of three models
 
@@ -725,8 +783,8 @@ installation that can take one, with the models and keys of the catalog.
 | `situations` | Up to 50 sentences. `say`; `handover` is `must`, `must_not` or `either`; `must_say` and `must_not_say` are words the answer needs or must not have (`143\|one hundred and forty-three` for either); `answer` is what the agent would say. |
 | `answers`, `answer` | Prepared answers for what has none of its own, as in [the gateway's `script`](voice-gateway.md#trying-a-voice-out). |
 
-Without `test`, SRW uses `hotel-de`. An installed voice does not tell SRW its
-language, so name `hotel-en` for an English one, or set `engine.language`. With
+Without `test`, SRW uses the hotel in the voice's language: `engine.language`, or
+what the gateway says of an installed voice, and German when nobody says it. With
 `knows.example` and no `situations`, the example's own are used.
 `GET /api/experts/voice-tests` lists the examples in full.
 
@@ -745,6 +803,23 @@ its time or [what went wrong](voice-gateway.md#a-quick-look-at-each-server).
 What is tested with situations is whether the voice hands over, and what it says.
 Hearing, speed and sound are not part of it (`not_tested`).
 
+For those, talk with it: `POST /api/experts/voice-tests/talk` with the same `live`,
+and with `offer` if the voice is GPT-Live. No job starts here either: what the voice
+hands over gets one of the prepared answers of `test`, `delay_s` later. The answer
+(`201`) is
+
+```json
+{"transport": {"type": "websocket", "url": "wss://…", "version": 1, "ticket": "…"},
+ "delay_s": 7.0, "max_duration_s": 300}
+```
+
+`transport` is used as in
+[a talk with an automation](#talk-to-an-automation-from-a-page). Over the gateway's
+socket the page is also told how long each turn took
+([`timing`](voice-gateway.md#messages-from-the-gateway)). The talk ends when its page
+leaves, and after `max_duration_s` at the latest. The talk's seconds are on your
+account's use like those of a test in writing.
+
 | Status | `code` | When |
 |---|---|---|
 | 422 | `voice_refused` | You cannot use a model of the voice, a setting is wrong, or a part of `test.knows` cannot be used. `field` says which: an automation that is gone or not yours is never replaced by the example. |
@@ -754,6 +829,9 @@ Hearing, speed and sound are not part of it (`not_tested`).
 | 409 | `no_voice_tests` | The voice gateway is older than this. |
 | 409 | `no_pipeline` | No voice gateway here can take a voice of three models of its own. |
 | 409 | `busy`, `test_running` | Calls have every place, or another test runs. |
+| 409 | `offer_required` | A talk with GPT-Live needs the page's `offer`. |
+| 501 | `webrtc_unavailable` | The voice's provider would let the page change its instructions. |
+| 502 | `talk_refused`, `talk_not_followed` | GPT-Live refused the talk, or SRW could not follow it and ended it. |
 
 A token needs the scope `admin`, the same as for saving a voice.
 `GET` needs `jobs:read`.

@@ -104,6 +104,8 @@ class Fakes:
         #: Seconds between the streamed words of a reply, and between what is
         #: said with a call and the call.
         self.word_delay = 0.0
+        #: Seconds each server takes before its answer.
+        self.slow = {"stt": 0.0, "llm": 0.0, "tts": 0.0}
         self.call_delay = 0.0
         #: Why a reply of words ends.
         self.finish = "stop"
@@ -124,6 +126,7 @@ class Fakes:
         form = await request.post()
         assert form["model"] == "stt-model" and form["language"] == "de"
         self.stt_calls += 1
+        await asyncio.sleep(self.slow["stt"])
         text = self.stt_texts.pop(0) if self.stt_texts else ""
         return web.json_response({"text": text})
 
@@ -145,6 +148,7 @@ class Fakes:
                 }
             )
         self.llm_requests.append(body)
+        await asyncio.sleep(self.slow["llm"])
         reply = self.llm_replies.pop(0) if self.llm_replies else "Gern."
         response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
         await response.prepare(request)
@@ -195,6 +199,7 @@ class Fakes:
             self.prepared_requests += 1
         else:
             self.tts_inputs.append(body["input"])
+            await asyncio.sleep(self.slow["tts"])
             if self.silent:
                 self.silent -= 1
                 return web.Response(content_type="audio/pcm")

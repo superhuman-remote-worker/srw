@@ -9,10 +9,9 @@ text after a while.
 from __future__ import annotations
 
 import asyncio
-import uuid
 from collections.abc import Mapping
 
-from shared.live_voice.answers import prepared
+from shared.live_voice.answers import PreparedJob, append
 from voice_gateway.session import ProtocolError, Session
 
 
@@ -21,8 +20,6 @@ class StandIn:
 
     def __init__(self, session: Session, script: Mapping, language: str):
         self.session, self.script, self.language = session, script, language
-        self._heard: list[str] = []
-        self._answers: set[asyncio.Task] = set()
 
     async def run(self, accept: Mapping) -> None:
         """From the accept to the talk's end, or its longest length."""
@@ -34,39 +31,24 @@ class StandIn:
             if session.state == "ringing":
                 await session.control("reject", {"status_code": 480})
             return
+
+        async def answer(delegation_id: str, text: str) -> None:
+            command = append("commentary", text, delegation_id=delegation_id)
+            await session.command(command, events)
+
+        job = PreparedJob(self.script, self.language, answer)
         try:
             if greeting := self.script.get("greeting", "").strip():
-                await self._say("instructions", greeting, events)
+                await session.command(append("instructions", greeting), events)
             async with asyncio.timeout(self.script["max_duration_s"]):
                 while (event := await events.get()) is not None:
                     if event["type"] == "session.closed":
                         return
-                    self._follow(event, events)
+                    job.hear(event)
         except TimeoutError:
             pass
         finally:
-            for task in self._answers:
-                task.cancel()
+            job.stop()
             session.subscribers.discard(events)
             if session.state == "active":
                 await session.control("hangup", {})
-
-    def _follow(self, event: dict, events: asyncio.Queue) -> None:
-        if event["type"] == "session.input_transcript.delta":
-            self._heard.append(event["delta"])
-        elif event["type"] == "session.delegation.created":
-            heard, self._heard = "".join(self._heard), []
-            task = asyncio.create_task(
-                self._answer(event["delegation"]["id"], heard, events)
-            )
-            self._answers.add(task)
-            task.add_done_callback(self._answers.discard)
-
-    async def _answer(self, delegation_id: str, heard: str, events) -> None:
-        await asyncio.sleep(self.script["delay_s"])
-        text = prepared(self.script, heard, self.language)
-        await self._say("commentary", text, events, delegation_id=delegation_id)
-
-    async def _say(self, kind: str, content: str, events, **more) -> None:
-        command = {"type": f"session.{kind}.append", "event_id": uuid.uuid4().hex}
-        await self.session.command({**command, "content": content, **more}, events)

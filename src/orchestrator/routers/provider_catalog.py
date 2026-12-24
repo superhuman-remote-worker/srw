@@ -309,6 +309,8 @@ async def admin_default_live_voices(
     """The primary voice (``live_voice``) and the backup voice
     (``live_voice_fallback``): null, or ``model`` or ``expert`` (which of the two
     was chosen), ``name``, and ``problem`` when it cannot speak now.
+    The backup also has ``lines``: for every line ``helps`` (``always``, only at
+    the ``start`` of a talk, ``never``) and in ``problem`` why not.
     ``backup_helped_7_days``: in how many talks the backup had to go on."""
     await dependencies.require_admin(request)
     return await dependencies.service.default_voices()

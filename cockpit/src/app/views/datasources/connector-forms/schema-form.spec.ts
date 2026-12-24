@@ -339,6 +339,30 @@ describe('local checks', () => {
     ]);
   });
 
+  it('flag a number outside its range, a part of a whole number, and too long texts and lists', () => {
+    const model = buildFormModel(driver({
+      type: 'object',
+      properties: {
+        speed: {type: 'number', minimum: 0.7, maximum: 1.2},
+        tries: {type: 'integer', minimum: 1},
+        note: {type: 'string', maxLength: 5},
+        words: {type: 'array', maxItems: 2, items: {type: 'string', maxLength: 3}},
+        labels: {type: 'object', maxProperties: 1, additionalProperties: {type: 'string'}},
+      },
+    }));
+    const problems = (config: Record<string, unknown>) => {
+      const state = initialFormState(model, {config});
+      return formValue(model, state, false).problems.map(({pointer, reason}) => `${pointer} ${reason}`);
+    };
+    expect(problems({speed: 1.2, tries: 1, note: 'abcde', words: ['abc', 'd'], labels: {a: 'x'}})).toEqual([]);
+    expect(problems({speed: 0.7, tries: 4_000})).toEqual([]);
+    expect(problems({speed: 1.21, tries: 0})).toEqual(['/config/speed out_of_range', '/config/tries out_of_range']);
+    expect(problems({speed: 0.69, tries: 1.5})).toEqual(['/config/speed out_of_range', '/config/tries not_whole']);
+    expect(problems({note: 'abcdef', words: ['abcd', 'e'], labels: {a: 'x', b: 'y'}}))
+      .toEqual(['/config/note too_long', '/config/words/0 too_long', '/config/labels too_many']);
+    expect(problems({words: ['a', 'b', 'c']})).toEqual(['/config/words too_many']);
+  });
+
   it('drop a blank value, keep a set boolean', () => {
     const node = parseSchema({type: 'object', properties: {a: {type: 'string'}, b: {type: 'boolean'}}});
     expect(toValue(node, {a: '', b: false})).toBeUndefined();

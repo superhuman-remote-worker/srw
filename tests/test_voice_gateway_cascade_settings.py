@@ -783,6 +783,7 @@ class TestTimings:
             "tts_first_audio_ms": 80,
             "first_audio_ms": 1200,
             "delegated": False,
+            "answer_ms": None,
             "repaired": False,
         }
 
@@ -797,3 +798,62 @@ class TestTimings:
         now[0] = 10.9
         timings.tts_requested()  # the second sentence
         assert timings.turns[0].llm_first_text_ms == 500
+
+    def test_the_real_answer_is_the_first_sentence_made_of_it(self):
+        """Not the holding sentence before it, nor one that begins while the LLM
+        is still at the answer. Every turn has its own, and who watches is told
+        three times: the first sound, the handover, the answer."""
+        now, told = [10.0], []
+        timings = Timings(clock=lambda: now[0])
+        timings.changed = lambda number, turn: told.append(
+            (number, turn.first_audio_ms, turn.delegated, turn.answer_ms)
+        )
+
+        def say(at, *, waits=0.0):
+            now[0] = at
+            timings.audio_out()
+            timings.sentence_out(waits)
+
+        timings.speech_ended(10.0)
+        timings.llm_started()
+        timings.llm_first_token()
+        say(11.0)
+        timings.delegated("d1")
+        timings.speech_ended(12.0)  # they ask something else meanwhile
+        timings.llm_started()
+        timings.llm_first_token()
+        say(12.5)
+        timings.llm_started()  # about neither: it runs when the answer comes
+        now[0] = 17.0
+        timings.answered("d1")
+        timings.llm_first_token()
+        say(17.1)
+        timings.llm_started()
+        say(17.3)
+        timings.llm_first_token()
+        say(17.8, waits=400)  # behind what is still to be heard
+        say(19.0)
+        assert [turn.answer_ms for turn in timings.turns] == [8200, None]
+        assert told == [
+            (1, 1000, False, None),
+            (1, 1000, True, None),
+            (2, 500, False, None),
+            (1, 1000, True, 8200),
+        ]
+
+    def test_an_answer_that_is_handed_over_again_was_not_said(self):
+        now = [10.0]
+        timings = Timings(clock=lambda: now[0])
+        timings.speech_ended(10.0)
+        timings.delegated("d1")
+        timings.answered("d1")
+        timings.llm_started()
+        timings.llm_first_token()
+        timings.delegated("d2")
+        timings.sentence_out(0)  # "One moment."
+        assert timings.turns[0].answer_ms is None
+        now[0] = 15.0
+        timings.answered("d2")
+        timings.answer_is_next()  # said as it is, without the LLM
+        timings.sentence_out(0)
+        assert timings.turns[0].answer_ms == 5000
