@@ -933,7 +933,9 @@ kubectl get pv <volume>
    UID of this claim. The claim then reads `Bound` again. Do not replace the claim:
    SRW takes only the one it knows.
 2. Then press **Resume** for a Job. For a session press **End** and then **Resume**,
-   or send a message if it was asleep. The VM starts on the same disk.
+   or send a message if it was asleep. The VM starts on the same disk. If the chart's
+   `vm.resourceAdmission` is on, first wait for its `inventory.publishIntervalSeconds`.
+   Before that, the start can stop once more with the same message.
 
 If the volume is lost for good, the files on it are gone. **Cancel** the Job, or
 **End** the session, delete it, and go on in a new one. None of this needs the volume.

@@ -1807,12 +1807,13 @@ async def test_a_volume_lost_after_the_look_at_it_gets_no_vm(setup, source, sinc
         assert result["reason"] == "disk_unusable"
         assert latest["state"] == "observed"
     else:
-        # PostgreSQL knows a closed list of reasons for a grant that was not used.
+        # PostgreSQL has a closed list of reasons for a grant that was not used.
+        # This one lets the creation be tried again, and the next try says why.
         assert latest["evidence"] == {
             "outcome": "not_attempted",
-            "reason": "retained_disk_changed",
+            "reason": "resource_inventory_unavailable",
         }
-        authority.row["state"] = "reconciling"
+        assert authority.row["state"] == "queued"
     ctrl._workspace_cleanup_authority_request = call
     result = await ctrl._do_create_serialized(payload)
     assert result["reason"] == "disk_unusable"

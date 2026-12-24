@@ -209,7 +209,9 @@ async def test_collects_complete_scope_without_serializing_private_fields():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("volume", ["gone", "another_claims", "elsewhere", "not_named"])
+@pytest.mark.parametrize(
+    "volume", ["gone", "with_its_class", "another_claims", "elsewhere", "not_named"]
+)
 @pytest.mark.parametrize("phase", ["Lost", "Bound"])
 async def test_a_lost_volume_does_not_hide_the_rest_of_the_cluster(volume, phase):
     """These are the cases in which Kubernetes calls a claim ``Lost``.
@@ -217,12 +219,16 @@ async def test_a_lost_volume_does_not_hide_the_rest_of_the_cluster(volume, phase
     While a claim reads ``Bound``, the same is a contradiction as before."""
     collector, pages, _ = fixture()
     claim = str(uuid4())
+    spec = {} if volume == "not_named" else {"volumeName": "pv-1"}
+    if volume == "with_its_class":
+        # Somebody has removed the storage system.
+        spec["storageClassName"] = "removed"
     pages["pvcs"] = [
         page(
             [
                 {
                     "metadata": {"uid": claim, "name": "root", "namespace": "workers"},
-                    "spec": {} if volume == "not_named" else {"volumeName": "pv-1"},
+                    "spec": spec,
                     "status": {"phase": phase},
                 }
             ]

@@ -17,10 +17,12 @@ from kubernetes.client.exceptions import ApiException
 
 from shared.vm_creation_retry import (
     DISK_REFUSALS,
-    RETAINED_DISK_GONE,
     canonical_request_digest,
 )
-from shared.vm_creation_unused_grant import NOT_ATTEMPTED_REASONS
+from shared.vm_creation_unused_grant import (
+    NOT_ATTEMPTED_REASONS,
+    RETRYABLE_NOT_ATTEMPTED_REASON,
+)
 from shared.vm_disk_unusable import DISK_UNUSABLE
 from shared.vm_creation_issuance import (
     canonical_configuration_digest,
@@ -1375,9 +1377,12 @@ class CreationActuator:
                 ):
                     raise
                 # PostgreSQL has a closed list of reasons for a grant that was
-                # not used. The next try names the lost volume.
+                # not used. Only this one is tried again, and the next try names
+                # the lost volume.
                 reason = (
-                    RETAINED_DISK_GONE if exc.args[0] == DISK_UNUSABLE else exc.args[0]
+                    RETRYABLE_NOT_ATTEMPTED_REASON
+                    if exc.args[0] == DISK_UNUSABLE
+                    else exc.args[0]
                 )
                 if reason not in NOT_ATTEMPTED_REASONS:
                     raise

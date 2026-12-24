@@ -56,8 +56,13 @@ async def retained_wake_partial(
     secret=False,
     effect=True,
     authorize_end=True,
+    admit=True,
+    budget=1,
 ):
-    """Build a real suspended pinned wake, typed grant, and observed retained DV."""
+    """Build a real suspended pinned wake, typed grant, and observed retained DV.
+
+    ``admit=False`` stops at the wake that has asked for its VM and has no place.
+    """
     from tests.test_vm_creation_actuation import SECRET
 
     monkeypatch.setenv("VM_LIFECYCLE_HMAC_SECRET", SECRET.decode())
@@ -178,7 +183,9 @@ async def retained_wake_partial(
         idle_wake_request_id=str(request_id),
         idle_predecessor_pvc_uid=old["pvc_uid"],
     )
-    policy, inventory, sample, _ = await environment(db)
+    policy, inventory, sample, _ = await environment(
+        db, installation_count=budget, owner_count=budget
+    )
     sample = successor(sample)
     pv_uid = str(uuid4())
     sample["pvcs"] = [
@@ -255,6 +262,8 @@ async def retained_wake_partial(
             "controller_configuration_digest": canonical_configuration_digest(config),
         },
     )
+    if not admit:
+        return policy, inventory, sample, thread_id, request_id, old["pvc_uid"]
     admitted = await policy.admit(request_id=str(request_id))
     assert admitted["action"] == "admitted", admitted
     store = VMCreationRetryStore(db)

@@ -30,6 +30,9 @@ from tests.test_vm_resource_job_runtime_real_postgres import (
     runtime_schema,  # noqa: F401
     whole_schema,  # noqa: F401
 )
+from tests.test_vm_resource_thread_disposition_real_postgres import (
+    retained_wake_partial,
+)
 from tests.test_vm_resource_whole_store_real_postgres import environment, waiter
 
 SECRET = b"test-key"
@@ -52,7 +55,7 @@ class Installation:
         assert await self.db.fetchval(
             "SELECT count(*)=1 FROM vm_resource_reservations r "
             "JOIN vm_resource_waiters w USING(request_id) "
-            "WHERE w.job_id=$1::uuid AND r.state='reserved'",
+            "WHERE COALESCE(w.job_id,w.thread_id)=$1::uuid AND r.state='reserved'",
             json["job_id"],
         )
         self.asked.append(json["job_id"])
@@ -179,8 +182,8 @@ class Installation:
 STOPPED = ("attention", "disk_unusable", "parked", "retry_attention")
 
 
-async def installation_with_quotas(db, monkeypatch):  # noqa: F811
-    store, inventory, observed, _ = await environment(
+async def installation_with_quotas(db, monkeypatch, made=None):  # noqa: F811
+    store, inventory, observed, *_ = made or await environment(
         db, installation_count=10, owner_count=10
     )
     observed = successor(observed)
@@ -239,6 +242,35 @@ async def test_the_vms_of_others_do_not_wait_for_it(
         "SELECT count(*) FROM vm_resource_reservations WHERE request_id=$1",
         lost["request_id"],
     )
+
+
+@pytest.mark.asyncio
+async def test_a_sleeping_session_on_it_does_not_hold_up_the_others(
+    db,  # noqa: F811
+    monkeypatch,
+):
+    """A Session keeps its disk while it sleeps, and is woken."""
+    made = await retained_wake_partial(db, monkeypatch, admit=False, budget=10)
+    *_, session, wake, disk = made
+    it = await installation_with_quotas(db, monkeypatch, made)
+    it.disk = disk
+    await it.volume_is("Lost")
+    owner = await db.fetchval("SELECT user_id FROM threads WHERE id=$1", session)
+    of_the_same_person = await it.wants_a_vm(owner)
+    of_another = await it.wants_a_vm(uuid4())
+
+    await it.scans()
+
+    others = {str(of_the_same_person["job_id"]), str(of_another["job_id"])}
+    assert set(it.asked) == others
+    assert await it.state({"request_id": wake}) == STOPPED
+
+    await it.volume_is("Bound")
+    async with db.acquire() as conn:
+        assert await VMCreationRetryStore.requeue_on_conn(conn, wake)
+    await it.scans()
+
+    assert set(it.asked) == others | {str(session)}
 
 
 @pytest.mark.asyncio
