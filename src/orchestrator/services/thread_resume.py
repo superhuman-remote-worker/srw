@@ -55,7 +55,7 @@ from orchestrator.services.thread_retirement import ThreadRetirementOperations
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 from shared.runtime.core.loader import canonical_config_name
 from shared.thread_rewind import UnsafeRewind
-from shared.workspace_disk import volume_uid_from_backing
+from shared.workspace_disk import volume_from_backing
 
 
 @dataclass(frozen=True, slots=True)
@@ -570,16 +570,26 @@ async def resume_thread(
                             "can't be resumed; start a new Session"
                         ),
                     )
-                saved_volume_uid = volume_uid_from_backing(
+                saved_volume = volume_from_backing(
                     settled.get("backing_id") if isinstance(settled, dict) else None
                 )
-                if saved_volume_uid is not None:
+                if saved_volume is not None:
                     # Resumed without its volume, the Session would come back
-                    # empty, or wait for files that are gone.
-                    saved_volume = await container_provisioner.saved_volume_state(
-                        WorkspaceOwner.session(thread_id), pvc_uid=saved_volume_uid
+                    # empty, or wait for files that are gone. Ended while it
+                    # was awake, it takes the claim of its name: a restore
+                    # from a backup gives that a new UID. Ended from its
+                    # sleep, only the same claim proves which files it gets.
+                    namespace, saved_volume_uid = saved_volume
+                    saved_volume_state = await container_provisioner.saved_volume_state(
+                        WorkspaceOwner.session(thread_id),
+                        pvc_uid=(
+                            saved_volume_uid
+                            if settled.get("snapshot_restore_required") is True
+                            else None
+                        ),
+                        namespace=namespace,
                     )
-                    if saved_volume == "missing":
+                    if saved_volume_state == "missing":
                         raise HTTPException(
                             status_code=409,
                             detail=(
@@ -587,7 +597,7 @@ async def resume_thread(
                                 "be resumed; start a new Session"
                             ),
                         )
-                    if saved_volume != "present":
+                    if saved_volume_state != "present":
                         raise HTTPException(
                             status_code=503,
                             detail=(

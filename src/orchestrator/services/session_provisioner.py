@@ -368,6 +368,11 @@ async def _stateless_creation_arguments(
     deadline, or stopped before it was ready, is given back once that Pod is
     retired (the answer then carries :data:`_RESTORE_POD_GIVEN_BACK`, and the
     caller reads the reset record again before it creates).
+
+    A restore that would ask for its Pod in this pass does so only while the
+    claim its files are on is there. Without it nothing is begun: the
+    provisioner records that the volume is gone, and End and Delete need no
+    restore then.
     """
 
     if not requires_runtime_attestation:
@@ -425,6 +430,7 @@ async def _stateless_creation_arguments(
     attempted = marker.get("attempted")
     if not isinstance(generation, str) or type(attempted) is not bool:
         return {"stateless_creation_refused": True}
+    given_back = False
     if (
         marker.get("mode") == "restore"
         and plan.get("state") == "pending"
@@ -437,15 +443,13 @@ async def _stateless_creation_arguments(
             )
             if answer == "given_back":
                 # The refused restore was given back: this pass creates again.
-                return {
-                    "stateless_creation_generation": generation,
-                    "allow_stateless_create": True,
-                }
+                attempted = False
+                given_back = True
             if answer == "waiting":
                 # The cluster refused this restore's Pod: wait out the
                 # refusal's pause without creating or logging on each poll.
                 return {"stateless_creation_refused": True}
-    if marker.get("mode") == "restore":
+    if marker.get("mode") == "restore" and not given_back:
         # A restore's new Pod that did not become ready within the restore
         # start deadline, or stopped before it was ready: published (its
         # record names it) or, once its retirement settled, no longer named
@@ -469,6 +473,15 @@ async def _stateless_creation_arguments(
                 # Its retirement is in flight: nothing re-arms or creates
                 # over that Pod until it settles.
                 return {"stateless_creation_refused": True}
+    if marker.get("mode") == "restore" and attempted is False:
+        released = marker.get("replaces_uid")
+        volume_is_present = getattr(provisioner, "restore_volume_is_present", None)
+        if (
+            isinstance(released, str)
+            and callable(volume_is_present)
+            and not await volume_is_present(WorkspaceOwner.session(thread_id), released)
+        ):
+            return {"stateless_creation_refused": True}
     return {
         "stateless_creation_generation": generation,
         # This is only candidacy. ContainerProvisioner performs the durable

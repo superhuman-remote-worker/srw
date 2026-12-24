@@ -1447,6 +1447,24 @@ def _stateless_runtime_creation_context(
     return metadata, workspace, runtime, marker
 
 
+def _unattempted_restore_of(
+    workspace: dict[str, Any], marker: dict[str, Any], released: str
+) -> bool:
+    """A restore armed for the Pod ``released``, with no Pod asked for yet.
+
+    The record still names that Pod (``suspended``) until the wake clears it,
+    or a Resume armed the restore on the cleared one (``deleted``).
+    """
+
+    return bool(
+        marker["mode"] == "restore"
+        and marker["attempted"] is False
+        and marker["replaces_uid"] == released
+        and (workspace.get("_runtime_incarnation"), workspace.get("status"))
+        in {(released, "suspended"), (None, "deleted")}
+    )
+
+
 def _settled_preserved_cleanup_matches(
     intent: Any, *, runtime: str, target: str
 ) -> bool:
@@ -24867,6 +24885,10 @@ class PostgresDB:
         usable only through the settled preserve generation and an exact,
         currently claimed terminal-reclaim intent. This grants no general
         current/stale runtime authority and never treats Pod absence as proof.
+
+        That generation may belong to an earlier life of the Session: resumed
+        and ended again without a Pod, the End still names the Pod that the
+        first End retired.
         """
 
         try:
@@ -24952,28 +24974,37 @@ class PostgresDB:
                 # Reclaim may have observed an already-absent shared resource;
                 # a present one must still be the prior preserve generation's
                 # captured UID, never a new object at the deterministic name.
+                # A claim that was missing at that End, and is there again, is
+                # the one the settled suspension of the same Pod captured.
                 return bool(
                     await conn.fetchval(
                         "SELECT EXISTS (SELECT 1 FROM managed_repository_workspace_cleanup_intents p "
                         "WHERE p.owner_kind='thread' AND p.owner_id=$1 "
-                        "AND p.thread_runtime_generation=$3 AND p.scope='workspace_container' "
+                        "AND p.scope='workspace_container' "
                         "AND p.runtime_incarnation=$2::uuid AND p.pod_uid=$2::uuid "
                         "AND p.target_disposition='deleted' AND p.resource_policy='preserve' "
                         "AND NOT p.reclaim_shared_resources AND p.capture_complete "
                         "AND p.resources_captured_at IS NOT NULL AND p.phase='settled' "
                         "AND p.result_kind='settled' AND p.cleanup_completed_at IS NOT NULL "
                         "AND p.settled_at IS NOT NULL AND p.projection_transaction_id IS NOT NULL "
-                        "AND ($4::uuid IS NULL OR p.pvc_uid=$4) "
-                        "AND ($5::uuid IS NULL OR p.service_uid=$5) "
-                        "AND ($6::uuid IS NULL OR p.seed_configmap_uid=$6) "
-                        "AND p.intent_generation<$7) "
+                        "AND ($3::uuid IS NULL OR p.pvc_uid=$3 OR p.pvc_uid IS NULL "
+                        "AND EXISTS (SELECT 1 FROM managed_repository_workspace_cleanup_intents s "
+                        "WHERE s.owner_kind='thread' AND s.owner_id=$1 "
+                        "AND s.scope='workspace_container' AND s.pod_uid=$2::uuid "
+                        "AND s.runtime_incarnation=$2::uuid AND s.pvc_uid=$3 "
+                        "AND s.target_disposition='suspended' "
+                        "AND s.resource_policy='preserve' AND s.result_kind='settled' "
+                        "AND s.capture_complete "
+                        "AND s.intent_generation<p.intent_generation)) "
+                        "AND ($4::uuid IS NULL OR p.service_uid=$4) "
+                        "AND ($5::uuid IS NULL OR p.seed_configmap_uid=$5) "
+                        "AND p.intent_generation<$6) "
                         "AND EXISTS (SELECT 1 FROM managed_repository_process_zero_receipts r "
                         "WHERE r.owner_kind='thread' AND r.owner_id=$1 "
                         "AND r.scope='workspace_container' AND r.provisioner='k8s' "
                         "AND r.runtime_incarnation=$2::text)",
                         thread_uuid,
                         runtime,
-                        owner["runtime_generation"],
                         intent["pvc_uid"],
                         intent["service_uid"],
                         intent["seed_configmap_uid"],
@@ -25738,6 +25769,8 @@ class PostgresDB:
                 workspace[_STATELESS_RUNTIME_CREATION_KEY] = _persisted_creation_marker(
                     marker
                 )
+                # A Pod is asked for only on a volume that is there.
+                workspace.pop(_RESTORE_VOLUME_MISSING_KEY, None)
                 metadata["workspace_container"] = workspace
                 result = await conn.execute(
                     "UPDATE threads SET metadata = $2::jsonb, "
@@ -26121,6 +26154,11 @@ class PostgresDB:
         generation), a reclaim, a missing process-zero receipt, or a binding
         that names another backing than the claim the deletion kept, or, when
         it kept none, than that Pod.
+
+        End of a Session asleep on its volume, whose claim was missing at that
+        moment, writes a deletion that names no claim. The release's settled
+        suspension of the same Pod names it: when that is the claim the
+        Session is bound to, it is the source, and the deletion the receipt.
         """
         if workspace.get("status") != "deleted":
             return None
@@ -26143,9 +26181,39 @@ class PostgresDB:
             )
         ):
             return None
-        location = _restore_predecessor_location(latest, metadata)
+        source = latest
+        if latest["pvc_uid"] is None:
+            binding = metadata.get("_workspace_binding")
+            bound_claim = volume_uid_from_backing(
+                binding.get("backing_id") if isinstance(binding, dict) else None
+            )
+            if bound_claim is not None:
+                source = await conn.fetchrow(
+                    "SELECT * FROM managed_repository_workspace_cleanup_intents "
+                    "WHERE owner_kind='thread' AND owner_id=$1 "
+                    "AND scope='workspace_container' AND runtime_incarnation=$2::uuid "
+                    "AND target_disposition='suspended' AND intent_generation < $3 "
+                    "ORDER BY intent_generation DESC LIMIT 1 FOR SHARE",
+                    thread_uuid,
+                    expected_runtime,
+                    latest["intent_generation"],
+                )
+                if (
+                    source is None
+                    or not _settled_preserved_cleanup_matches(
+                        source, runtime=expected_runtime, target="suspended"
+                    )
+                    or str(source["pvc_uid"]) != bound_claim
+                ):
+                    return None
+        location = _restore_predecessor_location(source, metadata)
         if location is None:
             return None
+        if source is not latest:
+            return (
+                {**dict(source), "resource_location": location},
+                dict(latest),
+            )
         deletion = {**dict(latest), "resource_location": location}
         # Two separate objects: a caller that changes the source must not change
         # the receipt.
@@ -26200,13 +26268,16 @@ class PostgresDB:
         thread_id: str,
         *,
         replaces_uid: str,
+        other_claim_uid: str | None = None,
     ) -> bool:
         """Record that a woken Session's wake stopped: its claim is gone.
 
-        Under the thread's row lock, only while the woken Session is still
-        asleep for exactly the Pod ``replaces_uid``, with no restore armed.
-        Written once for that Pod; True when this call wrote it. Arming a
-        restore (the claim is there again) drops it.
+        Under the thread's row lock, only while no Pod was asked for in place
+        of exactly the Pod ``replaces_uid``: the woken Session is still asleep
+        for it, or its restore is armed and unattempted. Written once for that
+        Pod, and again when ``other_claim_uid``, the claim that has the name
+        now, changes; True when this call wrote it. Arming a restore, and the
+        attempt to create its Pod (the claim is there again), drop it.
         """
 
         try:
@@ -26233,19 +26304,29 @@ class PostgresDB:
                 except RuntimeError:
                     return False
                 recorded = workspace.get(_RESTORE_VOLUME_MISSING_KEY)
+                asleep = (
+                    runtime == replaces_uid and workspace.get("status") == "suspended"
+                )
                 if (
-                    runtime != replaces_uid
-                    or marker is not None
-                    or workspace.get("status") != "suspended"
+                    not (
+                        asleep
+                        if marker is None
+                        else _unattempted_restore_of(workspace, marker, replaces_uid)
+                    )
                     or workspace.get("_snapshot_restore_required") is not True
                     or isinstance(recorded, dict)
                     and recorded.get("replaces_uid") == replaces_uid
+                    and recorded.get("other_claim_uid") == other_claim_uid
                 ):
                     return False
                 workspace[_RESTORE_VOLUME_MISSING_KEY] = {
                     "replaces_uid": replaces_uid,
                     "at": row["database_now"].isoformat(),
                 }
+                if other_claim_uid is not None:
+                    workspace[_RESTORE_VOLUME_MISSING_KEY]["other_claim_uid"] = (
+                        other_claim_uid
+                    )
                 metadata["workspace_container"] = workspace
                 return (
                     await conn.execute(
@@ -26255,6 +26336,42 @@ class PostgresDB:
                     )
                     == "UPDATE 1"
                 )
+
+    async def _restore_without_its_volume_on_conn(
+        self, conn, thread, *, released: str
+    ) -> bool:
+        """The restore of the Pod ``released`` stopped before it asked for a Pod.
+
+        Under the thread's row lock: the restore is armed and unattempted, its
+        missing volume is recorded, no creation or cleanup of the owner is
+        open, and the released Pod reached process zero.
+        """
+
+        try:
+            metadata, workspace, _, marker = _stateless_runtime_creation_context(thread)
+        except RuntimeError:
+            return False
+        binding = metadata.get("_workspace_binding")
+        missing = workspace.get(_RESTORE_VOLUME_MISSING_KEY)
+        return bool(
+            marker is not None
+            and _unattempted_restore_of(workspace, marker, released)
+            and workspace.get("_snapshot_restore_required") is True
+            and isinstance(missing, dict)
+            and missing.get("replaces_uid") == released
+            and isinstance(binding, dict)
+            and volume_uid_from_backing(binding.get("backing_id")) is not None
+            and not await conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM "
+                "managed_repository_workspace_creation_reservations "
+                "WHERE owner_kind='thread' AND owner_id=$1 "
+                "AND scope='workspace_container' AND settled_at IS NULL)",
+                thread["id"],
+            )
+            and await self._restore_owner_proofs_on_conn(
+                conn, thread["id"], runtime=released
+            )
+        )
 
     async def _refused_stateless_restore_on_conn(
         self,
@@ -51226,6 +51343,7 @@ class PostgresDB:
         initial_creation: dict[str, Any] | None = None,
         retained_startup_attention: dict[str, Any] | None = None,
         unpublished_creation: dict[str, Any] | None = None,
+        volume_missing_for: str | None = None,
         disposition: Literal["ended", "suspended"] = "ended",
         idle_wait_seconds: int | None = None,
     ) -> Dict[str, Any]:
@@ -51257,6 +51375,14 @@ class PostgresDB:
         snapshot. A Pod that is gone without one settles it. An End of a
         workspace that never started keeps its intent, and so does one the
         clean-up works on right now: the caller refuses the Delete.
+
+        ``volume_missing_for`` names the released Pod whose files were on a
+        volume that is gone, so that no restore of it can run. An End of a
+        restore that was armed and asked for no Pod
+        (:meth:`_restore_without_its_volume_on_conn`) drops that creation and
+        retires the released Pod, as from the sleep; a Delete makes this End
+        first. A Delete after an End through a refused restore turns that
+        End's record into one of the released Pod.
         """
         if disposition not in ("ended", "suspended"):
             raise ValueError("stateless retirement disposition is unknown")
@@ -51267,6 +51393,7 @@ class PostgresDB:
             or initial_creation is not None
             or retained_startup_attention is not None
             or unpublished_creation is not None
+            or volume_missing_for is not None
             or type(idle_wait_seconds) is not int
             or idle_wait_seconds < 0
         ):
@@ -51282,6 +51409,16 @@ class PostgresDB:
             initial_creation is not None or retained_startup_attention is not None
         ):
             raise RuntimeError("one stateless End names one creation authority")
+        if volume_missing_for is not None:
+            volume_missing_for = _canonical_uuid_text(
+                volume_missing_for, label="released workspace runtime incarnation"
+            )
+            if (
+                initial_creation is not None
+                or retained_startup_attention is not None
+                or unpublished_creation is not None
+            ):
+                raise RuntimeError("one stateless End names one creation authority")
         from orchestrator.services.container_provisioner import (
             WORKSPACE_RUNTIME_INCARNATION_KEY,
         )
@@ -51521,7 +51658,30 @@ class PostgresDB:
                         )
                     if disposition == "suspended":
                         return {"state": "busy", "reason": "not_waiting"}
-                    if permanent and settled["permanent"] is not True:
+                    upgrade = permanent and settled["permanent"] is not True
+                    if permanent and "restored" in (
+                        settled.get("unpublished_creation") or {}
+                    ):
+                        restored = settled["unpublished_creation"]["restored"]
+                        if (
+                            volume_missing_for is None
+                            or restored["replaces_uid"] != volume_missing_for
+                            or volume_uid_from_backing(settled.get("backing_id"))
+                            is None
+                        ):
+                            raise RuntimeError(
+                                "a refused restore's End has files to keep"
+                            )
+                        # Nothing is left to resume: the released Pod is
+                        # retired as after an End from its sleep.
+                        settled = {
+                            key: value
+                            for key, value in settled.items()
+                            if key != "unpublished_creation"
+                        }
+                        settled["runtime_incarnation"] = volume_missing_for
+                        upgrade = True
+                    if upgrade:
                         settled = {**settled, "permanent": True}
                         metadata = dict(metadata)
                         metadata["_stateless_workspace_retirement_settled"] = settled
@@ -51747,6 +51907,22 @@ class PostgresDB:
                     or workspace.get(WORKSPACE_RUNTIME_INCARNATION_KEY)
                 )
                 runtime_incarnation = workspace.get(WORKSPACE_RUNTIME_INCARNATION_KEY)
+                if volume_missing_for is not None:
+                    if permanent or not await self._restore_without_its_volume_on_conn(
+                        conn, thread, released=volume_missing_for
+                    ):
+                        raise RuntimeError(
+                            "a restore without its volume changed before its End"
+                        )
+                    # The released Pod is what this End retires; the creation
+                    # that was to replace it asked for no Pod.
+                    runtime_incarnation = volume_missing_for
+                    await conn.execute(
+                        "UPDATE threads SET metadata = "
+                        "metadata #- $2::text[] WHERE id = $1::uuid",
+                        thread_id,
+                        ["workspace_container", _STATELESS_RUNTIME_CREATION_KEY],
+                    )
                 physical_without_runtime = bool(
                     workspace_has_physical_authority and not runtime_incarnation
                 )
@@ -51982,9 +52158,7 @@ class PostgresDB:
                     "permanent": bool(permanent),
                     "workspace_absence_proven": bool(workspace_absence_proven),
                     "workspace_generation": binding.get("generation"),
-                    "runtime_incarnation": workspace.get(
-                        WORKSPACE_RUNTIME_INCARNATION_KEY
-                    ),
+                    "runtime_incarnation": runtime_incarnation,
                     "host_key_fingerprint": binding.get("ssh_host_key_fingerprint"),
                     "endpoint_generation": workspace.get(
                         CANVAS_WORKSPACE_GENERATION_KEY
@@ -53871,6 +54045,22 @@ class PostgresDB:
                         # its own.
                         next_workspace.pop(_RESTORE_START_TIMEOUTS_KEY, None)
                         next_workspace.pop(_RESTORE_VOLUME_MISSING_KEY, None)
+                        if (
+                            resume_replaces_uid is not None
+                            and volume_uid_from_backing(settled_backing) is not None
+                            and await self._stateless_end_restore_predecessor_on_conn(
+                                conn,
+                                thread["id"],
+                                metadata,
+                                next_workspace,
+                                expected_runtime=resume_replaces_uid,
+                            )
+                            is None
+                        ):
+                            # No record proves that this Pod's files are on the
+                            # claim the Session is bound to: a restore armed
+                            # now could never create its Pod.
+                            return False
                         resume_creation_mode = (
                             "restore" if restore_required else "create"
                         )

@@ -3743,22 +3743,28 @@ workspace:
   # A workspace with a volume that comes back while this value is false gets
   # its claim back. What happens when that claim cannot be used depends on
   # how the workspace comes back:
-  #   * a Session resumed after an End that came after its first start, or
+  #   * a Session resumed after an End that came while its workspace ran, or
   #     re-created after its Pod died, and a job given a new Pod after
   #     idlePodReleaseSeconds or the lifecycle's give-up removed its old one:
-  #     the claim is taken back by name and must still have the storage class
-  #     in ephemeralStorageClass, or the workspace is not started. If the claim
-  #     is gone, a new, empty one is made (pvcSize, or the size its
-  #     WorkspaceTemplate sets), and the orchestrator logs a WARNING;
-  #   * a workspace restored from a suspension, a held job that is recovered
-  #     after its Pod died, and a Session that was ended before its first
-  #     start had finished: the exact claim it was saved with is required,
-  #     whatever its storage class. If that claim is gone or was replaced (a
-  #     claim restored from a backup has a new UID and counts as replaced),
-  #     the workspace does not come back: a restore stays waiting, a held
-  #     job's Resume answers 409, a Session ended during its first start
-  #     answers 503 on Resume, and no new claim is made. To clear it, cancel
-  #     the job, or delete the Session permanently and start a new one.
+  #     the claim is taken back by name (also one restored from a backup) and
+  #     must still have the storage class in ephemeralStorageClass, or the
+  #     workspace is not started. If the claim is gone, the Session's Resume
+  #     answers 409; in the other cases a new, empty one is made (pvcSize, or
+  #     the size its WorkspaceTemplate sets), and the orchestrator logs a
+  #     WARNING;
+  #   * a workspace restored from a suspension (also of a Session that was
+  #     ended while it was asleep), a held job that is recovered after its Pod
+  #     died, and a Session that was ended before its first start had
+  #     finished: the exact claim it was saved with is required, whatever its
+  #     storage class. If that claim is gone or was replaced (a claim restored
+  #     from a backup has a new UID and counts as replaced), the workspace
+  #     does not come back and no new claim is made: a wake stays waiting and
+  #     the Session says that its volume is gone, Resume of an ended Session
+  #     and of a held job answers 409, and Resume of a Session ended during
+  #     its first start answers 503. To clear it, cancel the job, or end or
+  #     delete the Session and start a new one; after a restore from a backup
+  #     copy the files out of the restored claim first, because deleting a
+  #     sleeping Session may remove it.
   # Pinned Sessions (Sessions with their own agent Pod instead of the
   # stateless executors, see agent.stateless) are the exception for now:
   # this value decides for them each time a Pod is made. While it is false,

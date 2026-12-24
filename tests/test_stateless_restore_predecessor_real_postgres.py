@@ -13,6 +13,7 @@ import pytest
 from orchestrator.services import stateless_input_admission
 from orchestrator.services.manifest_execution_snapshot import read_execution
 from orchestrator.services.session_provisioner import ensure_session_workspace
+from orchestrator.services.session_workspace_view import session_container_lifecycle
 from orchestrator.services.workspace_lifecycle import EnsureOutcome
 from orchestrator.services.workspace_suspension import (
     WorkspaceSuspensionService,
@@ -101,6 +102,19 @@ async def ensure(case, database):
         provisioner=case.provisioner,
         suspension=case.suspension,
     )
+
+
+async def assert_stopped_without_its_volume(case, database, before):
+    """The armed restore waits: only the missing volume was recorded."""
+    assert await cleanup_rows(database, case.thread_id) == [case.source]
+    thread = await database.get_thread(case.thread_id)
+    metadata = continuation.metadata(thread)
+    missing = metadata["workspace_container"].pop("restore_volume_missing")
+    assert missing["replaces_uid"] == case.pod_uid
+    assert metadata == continuation.metadata(before)
+    marker = metadata["workspace_container"]["_runtime_creation"]
+    assert (marker["mode"], marker["attempted"]) == ("restore", False)
+    assert session_container_lifecycle(thread)["reason_code"] == "volume_missing"
 
 
 async def assert_cleared(case, database):
@@ -303,8 +317,9 @@ async def test_restore_refuses_lost_retained_pvc_before_any_create(
             raise AssertionError("unexpected Kubernetes CREATE")
 
         monkeypatch.setattr(case.cluster, name, forbidden, raising=False)
-    await ensure(case, database)
-    await assert_cleared(case, database)
+    before = await database.get_thread(case.thread_id)
+    assert (await ensure(case, database)).outcome == EnsureOutcome.PENDING
+    await assert_stopped_without_its_volume(case, database, before)
     assert creates == []
     assert case.cluster.pod_create_calls == 1
     assert "pod" not in case.cluster.objects
@@ -388,10 +403,11 @@ async def test_a_session_restore_refused_for_a_lost_volume_does_not_blame_the_se
     creates = forbid_creates(case, monkeypatch)
     caplog.set_level(logging.ERROR, logger=PROVISIONER_LOGGER)
     caplog.clear()
+    before = await database.get_thread(case.thread_id)
 
     await ensure(case, database)
 
-    await assert_cleared(case, database)
+    await assert_stopped_without_its_volume(case, database, before)
     assert creates == []
     assert "pod" not in case.cluster.objects
     assert not [

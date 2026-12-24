@@ -276,8 +276,9 @@ def volume_kept_from_backing(backing_id: Any) -> bool | None:
     return None
 
 
-def volume_uid_from_backing(backing_id: Any) -> str | None:
-    """The UID of the claim a Kubernetes workspace's home directory is on.
+def volume_from_backing(backing_id: Any) -> tuple[str, str] | None:
+    """The namespace and the UID of the claim a Kubernetes workspace's home
+    directory is on.
 
     Only for ``k8s-pvc:<namespace>:<uid>`` with a canonical UUID; None for a
     home without a volume and for anything that does not name one exactly.
@@ -289,9 +290,15 @@ def volume_uid_from_backing(backing_id: Any) -> str | None:
     if kind != "k8s-pvc" or not namespace:
         return None
     try:
-        return uid if str(UUID(uid)) == uid else None
+        return (namespace, uid) if str(UUID(uid)) == uid else None
     except ValueError:
         return None
+
+
+def volume_uid_from_backing(backing_id: Any) -> str | None:
+    """The UID of that claim (:func:`volume_from_backing`), or None."""
+    volume = volume_from_backing(backing_id)
+    return None if volume is None else volume[1]
 
 
 def workspace_hold_facts(

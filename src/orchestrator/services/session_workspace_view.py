@@ -181,7 +181,11 @@ def session_container_lifecycle(thread: Mapping[str, Any]) -> dict[str, Any] | N
             return _view(
                 "waking",
                 reason_code=(
-                    REASON_VOLUME_MISSING if _volume_is_missing(workspace) else None
+                    REASON_VOLUME_MISSING
+                    if _volume_is_missing(
+                        workspace, workspace.get("_runtime_incarnation")
+                    )
+                    else None
                 ),
             )
     return None
@@ -205,12 +209,20 @@ def _held_release(record: Any) -> dict[str, Any] | None:
 
 
 def _waking_reason(workspace: Mapping[str, Any]) -> str | None:
-    """Why a restore that is on its way waits: the later of a counted
-    refusal (``cluster_refused``) and a counted give-back of a restore Pod
-    that did not start in time (``start_timed_out``), or None.
+    """Why a restore that is on its way waits: its volume is gone
+    (``volume_missing``), else the later of a counted refusal
+    (``cluster_refused``) and a counted give-back of a restore Pod that did
+    not start in time (``start_timed_out``), or None.
 
-    A record without an ordered time for both keeps the refusal first.
+    A missing volume is on the record only while no Pod is asked for, so it
+    comes first. A record without an ordered time for the other two keeps the
+    refusal first.
     """
+    creation = workspace.get(_RUNTIME_CREATION_KEY)
+    if isinstance(creation, Mapping) and _volume_is_missing(
+        workspace, creation.get("replaces_uid")
+    ):
+        return REASON_VOLUME_MISSING
     refused = _restore_count(workspace, _RESTORE_REFUSALS_KEY)
     timed_out = _restore_count(workspace, _RESTORE_START_TIMEOUTS_KEY)
     if refused is not None and timed_out is not None:
@@ -231,10 +243,9 @@ def _waking_reason(workspace: Mapping[str, Any]) -> str | None:
     return None
 
 
-def _volume_is_missing(workspace: Mapping[str, Any]) -> bool:
-    """A wake of the Pod this asleep record names did not find its volume."""
+def _volume_is_missing(workspace: Mapping[str, Any], released: Any) -> bool:
+    """A wake of the released Pod ``released`` did not find its volume."""
     missing = workspace.get(_RESTORE_VOLUME_MISSING_KEY)
-    released = workspace.get("_runtime_incarnation")
     return (
         isinstance(missing, Mapping)
         and isinstance(released, str)

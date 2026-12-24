@@ -15,6 +15,7 @@ from shared.workspace_disk import (
     RESUME_REQUIRED,
     recorded_workspace_kept_clause,
     volume_kept_from_backing,
+    volume_from_backing,
     volume_uid_from_backing,
     workspace_hold_facts,
     workspace_kept_clause,
@@ -61,6 +62,9 @@ class TestFacts:
     )
     def test_volume_uid_from_backing(self, backing_id, uid):
         assert volume_uid_from_backing(backing_id) == uid
+        assert volume_from_backing(backing_id) == (
+            None if uid is None else ("agent-workspaces", uid)
+        )
 
     def test_facts_read_the_binding(self):
         assert workspace_hold_facts(

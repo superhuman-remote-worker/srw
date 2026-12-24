@@ -89,10 +89,12 @@ async def generation_of(database, case):
     return str((await database.get_thread(case.thread_id))["runtime_generation"])
 
 
-async def restore_pod_published(database, actor, monkeypatch):
+async def restore_pod_published(database, actor, monkeypatch, *, pvc_enabled=False):
     """Asleep, woken by a message; the restore created B, published it, and
     B is not Ready. Sets ``case.restore_pod_uid`` (B) and ``case.start``."""
-    case = await idle.asleep_session(database, actor, monkeypatch)
+    case = await idle.asleep_session(
+        database, actor, monkeypatch, pvc_enabled=pvc_enabled
+    )
     idle.restored_pods_have_their_own_host_key(monkeypatch)
     case.start = restore_pods_stay_pending(case, monkeypatch)
     await idle.admit(database, case)
@@ -467,6 +469,27 @@ async def test_a_restore_pod_pending_past_its_deadline_is_given_back_and_created
     assert given_back_lines(caplog) == [
         (logging.WARNING, case.restore_pod_uid, "start_deadline")
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("out", idle.WAYS_OUT)
+async def test_a_claim_that_goes_with_the_pod_given_back_does_not_trap_the_session(
+    database, actor, monkeypatch, out
+):
+    case = await restore_pod_published(database, actor, monkeypatch, pvc_enabled=True)
+    idle_protocol.with_deletable_snapshots(case)
+    creates = case.cluster.pod_create_calls
+    await past_the_restore_start_deadline(database, case)
+    case.start()
+    claim = case.cluster.objects["pvc"]
+    idle.lose_the_claim(case, "gone")
+
+    await end_resume.ensure_passes(case, database, limit=3)
+
+    await idle.assert_armed_wake_stopped(database, case, creates=creates)
+    await idle.assert_a_way_out(
+        database, case, actor, claim=claim, out=out, creates=creates
+    )
 
 
 @pytest.mark.asyncio

@@ -8429,6 +8429,96 @@ class TestWorkspaceNamedResourceAuthority:
         assert read.call_args.kwargs["name"] == f"pvc-ws-thread-{self.OWNER.id[:12]}"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("answer", "state"),
+        [
+            ("another_uid", "present"),
+            (404, "missing"),
+            ("deleting", "missing"),
+            ("another_uid_and_owner", "unknown"),
+            ("no_uid", "unknown"),
+            (503, "unknown"),
+        ],
+    )
+    async def test_saved_volume_state_of_the_owners_claim_whatever_its_uid(
+        self, answer, state
+    ):
+        """After a restore from a backup the claim has a new UID."""
+        p = self._provisioner()
+        read = p._core_api.read_namespaced_persistent_volume_claim
+        uid = "12345678-aaaa-4bbb-8ccc-dddddddddddd"
+        claim = TestStrictStatelessWorkspaceCreation._claim
+        if isinstance(answer, int):
+            read.side_effect = ApiException(status=answer)
+        else:
+            read.return_value = {
+                "another_uid": lambda: claim(p, uid=uid),
+                "deleting": lambda: claim(p, uid=uid, deleting=True),
+                "another_uid_and_owner": lambda: claim(p, uid=uid, owner_id="other"),
+                "no_uid": lambda: claim(p, uid=None),
+            }[answer]()
+
+        assert await p.saved_volume_state(self.OWNER, pvc_uid=None) == state
+
+    @pytest.mark.asyncio
+    async def test_a_missing_volume_names_the_claim_that_has_its_name(self):
+        p = self._provisioner()
+        read = p._core_api.read_namespaced_persistent_volume_claim
+        uid = "12345678-aaaa-4bbb-8ccc-dddddddddddd"
+        claim = TestStrictStatelessWorkspaceCreation._claim
+
+        async def saved():
+            return await p.read_saved_volume(self.OWNER, pvc_uid=self.RESOURCE_UID)
+
+        read.return_value = claim(p, uid=uid)
+        assert await saved() == ("missing", uid)
+        read.return_value = claim(p, deleting=True)
+        assert await saved() == ("missing", None)
+        read.return_value = claim(p)
+        assert await saved() == ("present", None)
+        read.side_effect = ApiException(status=404)
+        assert await saved() == ("missing", None)
+
+    @pytest.mark.asyncio
+    async def test_saved_volume_state_in_another_namespace_is_unknown(self):
+        p = self._provisioner()
+        read = p._core_api.read_namespaced_persistent_volume_claim
+        read.return_value = TestStrictStatelessWorkspaceCreation._claim(p)
+
+        async def state(namespace):
+            return await p.saved_volume_state(
+                self.OWNER, pvc_uid=self.RESOURCE_UID, namespace=namespace
+            )
+
+        assert await state("another-namespace") == "unknown"
+        read.assert_not_called()
+        assert await state(p._namespace) == "present"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("error", "said"),
+        [
+            (ApiException(status=403), "ApiException (status 403)"),
+            (TimeoutError("no answer"), "TimeoutError (status None)"),
+        ],
+    )
+    async def test_saved_volume_state_says_why_it_does_not_know(
+        self, error, said, caplog
+    ):
+        caplog.set_level("INFO")
+        p = self._provisioner()
+        p._core_api.read_namespaced_persistent_volume_claim.side_effect = error
+
+        assert (
+            await p.saved_volume_state(self.OWNER, pvc_uid=self.RESOURCE_UID)
+            == "unknown"
+        )
+
+        (line,) = [m for m in caplog.messages if "could not be checked" in m]
+        assert f"pvc-ws-thread-{self.OWNER.id[:12]}" in line
+        assert said in line
+
+    @pytest.mark.asyncio
     async def test_saved_volume_state_of_a_job(self):
         from orchestrator.services.container_provisioner import _pvc_name_for
 

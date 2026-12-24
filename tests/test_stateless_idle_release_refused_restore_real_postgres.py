@@ -1158,6 +1158,96 @@ async def test_the_end_of_a_refused_wake_needs_the_claim_the_session_is_bound_to
     assert others == [None, None, None]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("out", idle.WAYS_OUT)
+async def test_a_claim_that_goes_while_the_cluster_refuses_does_not_trap_the_session(
+    database, actor, monkeypatch, out
+):
+    case = await restore_pod_refused(database, actor, monkeypatch, pvc_enabled=True)
+    idle_protocol.with_deletable_snapshots(case)
+    claim = case.cluster.objects["pvc"]
+    idle.lose_the_claim(case, "gone")
+    await give_back().age_refusal(database, case.thread_id, 16)
+    accept_again(case, monkeypatch)
+    creates = case.cluster.pod_create_calls
+
+    await end_resume.ensure_passes(case, database, limit=3)
+
+    # The volume, not the refusal that is over, is why it waits.
+    await idle.assert_armed_wake_stopped(database, case, creates=creates)
+    assert await idle.unsettled_creations(database, case) == 0
+    await idle.assert_a_way_out(
+        database, case, actor, claim=claim, out=out, creates=creates
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_session_ended_through_a_refusal_whose_claim_is_gone_is_deleted(
+    database, actor, monkeypatch
+):
+    """Resume says that the storage is gone: Delete must not send the person
+    back to Resume."""
+    case = await restore_pod_refused(database, actor, monkeypatch, pvc_enabled=True)
+    idle_protocol.with_deletable_snapshots(case)
+    assert await idle.end_or_delete(database, case, permanent=False, force=True) == {
+        "status": "ended"
+    }
+    ended = await database.get_thread(case.thread_id)
+
+    def unreachable(**_):
+        raise idle.ApiException(status=503, reason="Service Unavailable")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(
+            case.cluster, "read_namespaced_persistent_volume_claim", unreachable
+        )
+        with pytest.raises(HTTPException) as unknown:
+            await idle.end_or_delete(database, case, permanent=True)
+    # Not known to be gone: the files may be there for a Resume.
+    assert (unknown.value.status_code, unknown.value.detail) == (
+        409,
+        ENDED_DURING_A_REFUSAL,
+    )
+    assert await database.get_thread(case.thread_id) == ended
+
+    idle.lose_the_claim(case, "gone")
+    with pytest.raises(HTTPException) as gone:
+        await initial.resume_case(database, case, actor)
+    assert (gone.value.status_code, gone.value.detail) == (409, idle.STORAGE_GONE)
+
+    assert await idle.end_or_delete(database, case, permanent=True) == {
+        "status": "deleted"
+    }
+    assert await database.get_thread(case.thread_id) is None
+    assert case.cluster.objects == {}
+
+
+@pytest.mark.asyncio
+async def test_a_delete_after_a_refusal_takes_away_no_claim_that_is_not_the_sessions(
+    database, actor, monkeypatch
+):
+    """After a restore from a backup the files may be in that claim."""
+    case = await restore_pod_refused(database, actor, monkeypatch, pvc_enabled=True)
+    idle_protocol.with_deletable_snapshots(case)
+    assert await idle.end_or_delete(database, case, permanent=False, force=True) == {
+        "status": "ended"
+    }
+    idle.lose_the_claim(case, "replaced")
+    claim = case.cluster.objects["pvc"]
+
+    for _ in range(2):
+        with pytest.raises(HTTPException) as kept:
+            await idle.end_or_delete(database, case, permanent=True)
+        assert kept.value.status_code == 503
+        assert case.cluster.objects["pvc"] is claim
+
+    del case.cluster.objects["pvc"]
+    assert await idle.end_or_delete(database, case, permanent=True) == {
+        "status": "deleted"
+    }
+    assert await database.get_thread(case.thread_id) is None
+
+
 # A restore Pod stopped by its network gate (Task 5).
 
 

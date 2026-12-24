@@ -2237,6 +2237,9 @@ async def test_a_replacement_or_unknown_runtime_never_consults_the_receipt(
     provisioner.release_workspace.assert_not_awaited()
 
 
+# The cockpit shows this sentence as it is and knows it by its beginning:
+# ``endRefusedForUploads`` in
+# cockpit/src/app/core/services/persistent-chat.service.ts. Change both.
 UPLOADS_PENDING_DETAIL = (
     "Files of the cloud folder are still uploading. Try again when they are done."
 )

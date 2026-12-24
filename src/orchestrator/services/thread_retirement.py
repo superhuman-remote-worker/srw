@@ -30,6 +30,7 @@ from orchestrator.services.cloud_stage_authority import (
 )
 from orchestrator.services.container_idle_settings import container_idle_wait_seconds
 from orchestrator.services.container_provisioner import (
+    WORKSPACE_RESTORE_VOLUME_MISSING_KEY,
     WORKSPACE_RUNTIME_INCARNATION_KEY,
     WorkspaceCleanupOutcome,
     WorkspaceRuntimeAuthorityError,
@@ -66,7 +67,7 @@ from orchestrator.services.vm_workspace_recovery_store import (
     complete_vm_cleanup_permit,
 )
 from shared.pinned_session_identity import PinnedSessionBinding
-from shared.workspace_disk import volume_uid_from_backing
+from shared.workspace_disk import volume_from_backing, volume_uid_from_backing
 
 
 @dataclass(frozen=True, slots=True)
@@ -503,6 +504,113 @@ async def _restore_need_not_finish_before_end(
     )
 
 
+def _restore_stopped_without_its_volume(workspace: Any) -> str | None:
+    """The released Pod whose restore waits for a volume that is gone.
+
+    The restore is armed and asked for no Pod, and its missing volume is
+    recorded (:meth:`~orchestrator.database.postgres.PostgresDB.
+    record_stateless_restore_volume_missing`); Begin checks the same again
+    under the row lock.
+    """
+
+    if not isinstance(workspace, Mapping):
+        return None
+    creation = workspace.get("_runtime_creation")
+    missing = workspace.get(WORKSPACE_RESTORE_VOLUME_MISSING_KEY)
+    if (
+        not isinstance(creation, Mapping)
+        or not isinstance(missing, Mapping)
+        or creation.get("mode") != "restore"
+        or creation.get("attempted") is not False
+        or not isinstance(creation.get("replaces_uid"), str)
+        or missing.get("replaces_uid") != creation["replaces_uid"]
+    ):
+        return None
+    return creation["replaces_uid"]
+
+
+def _soft_end_of_a_pod_already_retired(metadata: Mapping[str, Any]) -> bool:
+    """A soft End without its volume that was cut off before its first proof.
+
+    It names the released Pod, which an earlier sleep or End retired, so a
+    Delete cannot retire that Pod again before this End is finished.
+    """
+
+    marker = metadata.get("_stateless_claim_retirement")
+    workspace = metadata.get("workspace_container")
+    binding = metadata.get("_workspace_binding")
+    return bool(
+        isinstance(marker, Mapping)
+        and marker.get("permanent") is False
+        and marker.get("remote_retired") is False
+        and isinstance(marker.get("runtime_incarnation"), str)
+        and isinstance(workspace, Mapping)
+        and workspace.get("status") == "deleted"
+        and workspace.get("_runtime_incarnation") is None
+        and "_runtime_creation" not in workspace
+        and isinstance(binding, Mapping)
+        and volume_from_backing(binding.get("backing_id")) is not None
+    )
+
+
+async def _refused_restore_ended_without_its_volume(
+    thread_id: str, metadata: Mapping[str, Any], *, container_provisioner: Any
+) -> str | None:
+    """The released Pod of a finished End through a refused restore, when the
+    volume its files were on is gone: nothing is left to resume."""
+
+    settled = metadata.get("_stateless_workspace_retirement_settled")
+    if not isinstance(settled, Mapping):
+        return None
+    volume = volume_from_backing(settled.get("backing_id"))
+    if volume is None:
+        return None
+    namespace, pvc_uid = volume
+    if (
+        await container_provisioner.saved_volume_state(
+            WorkspaceOwner.session(thread_id), pvc_uid=pvc_uid, namespace=namespace
+        )
+        != "missing"
+    ):
+        return None
+    return settled["unpublished_creation"]["restored"]["replaces_uid"]
+
+
+async def _another_claim_has_the_name(
+    thread_id: str,
+    *,
+    backing_id: Any,
+    runtime: str,
+    postgres_db: Any,
+    container_provisioner: Any,
+) -> bool:
+    """A claim under the ended Session's name that its End did not keep.
+
+    A Delete does not take it away (after a restore from a backup the files
+    may be in it), and must not capture it either: the captured UID stays, and
+    the Delete could not finish once that claim is gone.
+    """
+
+    volume = volume_from_backing(backing_id)
+    if volume is None:
+        return False
+    namespace, pvc_uid = volume
+    _, other_claim = await container_provisioner.read_saved_volume(
+        WorkspaceOwner.session(thread_id), pvc_uid=pvc_uid, namespace=namespace
+    )
+    if other_claim is None:
+        return False
+    retired = await postgres_db.get_managed_repository_workspace_cleanup_intent(
+        thread_id,
+        owner_kind="thread",
+        scope="workspace_container",
+        runtime_incarnation=runtime,
+    )
+    return not isinstance(retired, Mapping) or (
+        str(retired.get("pvc_uid")) != other_claim
+    )
+
+
 def _ends_a_refused_restore(metadata: Mapping[str, Any]) -> bool:
     """A soft End of the Session, settled or still pending, names a refused restore.
 
@@ -643,6 +751,8 @@ async def reconcile_stateless_thread_retirement(
     initial_creation = None
     retained_startup_attention = None
     unpublished_creation = None
+    volume_missing_for = None
+    soft_end_first = False
     preflight_thread = await postgres_db.get_thread(thread_id)
     if preflight_thread is None:
         return {"state": "missing"}
@@ -652,15 +762,24 @@ async def reconcile_stateless_thread_retirement(
         # it replaced cannot yet be retired for a permanent Delete (its
         # terminal reclaim needs a runtime the End's marker does not name),
         # and no ensure path is left: waiting does not help, only a Resume
-        # does. Refuse before Begin writes anything.
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                "This Session was ended while the cluster refused its "
-                "workspace. Resume it, and delete it once its workspace runs "
-                "again."
-            ),
+        # does. Refuse before Begin writes anything. With its volume gone no
+        # Resume helps either: Begin then names the Pod it replaced.
+        volume_missing_for = await _refused_restore_ended_without_its_volume(
+            thread_id,
+            preflight_metadata,
+            container_provisioner=container_provisioner,
         )
+        if volume_missing_for is None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "This Session was ended while the cluster refused its "
+                    "workspace. Resume it, and delete it once its workspace runs "
+                    "again."
+                ),
+            )
+    if permanent and _soft_end_of_a_pod_already_retired(preflight_metadata):
+        soft_end_first = True
     if (
         not idle_release
         and not permanent
@@ -865,7 +984,29 @@ async def reconcile_stateless_thread_retirement(
                 preflight_thread.get("status") != "ended"
                 and post_restore_required is True
             )
-            if (
+            volume_missing_for = _restore_stopped_without_its_volume(
+                preflight_workspace
+            )
+            if volume_missing_for is not None:
+                # No restore can bring this Session back, and none asked for a
+                # Pod: it ends as from its sleep. A creation that a pass began
+                # before the volume went is given up first.
+                given_up = (
+                    await container_provisioner.request_workspace_creation_cancellation(
+                        WorkspaceOwner.session(thread_id),
+                        target_disposition="deleted",
+                        reclaim_shared_resources=False,
+                        snapshot_restore_required=True,
+                    )
+                )
+                if (
+                    isinstance(given_up, dict)
+                    and given_up.get("reconciliation_outcome") != "aborted"
+                ):
+                    # Its last call to the cluster is not over for sure yet.
+                    raise _restore_not_ready_for_retirement()
+                soft_end_first = permanent
+            elif (
                 creation_refusal is not None
                 or not isinstance(preflight_workspace, dict)
                 or preflight_workspace.get("status") != "ready"
@@ -874,6 +1015,19 @@ async def reconcile_stateless_thread_retirement(
                 or post_restore_pending
             ):
                 raise _restore_not_ready_for_retirement()
+
+    if soft_end_first:
+        # The released Pod was retired once, keeping its volume. A soft End
+        # names it again, and the Delete goes on from that End as from any
+        # other.
+        await reconcile_stateless_thread_retirement(
+            thread_id,
+            force=force,
+            permanent=False,
+            dependencies=dependencies,
+            ahead_of_permanent_delete=True,
+        )
+        volume_missing_for = None
 
     if retained_startup_attention is not None and permanent:
         raise HTTPException(
@@ -909,6 +1063,11 @@ async def reconcile_stateless_thread_retirement(
                 **(
                     {"unpublished_creation": unpublished_creation}
                     if unpublished_creation is not None
+                    else {}
+                ),
+                **(
+                    {"volume_missing_for": volume_missing_for}
+                    if volume_missing_for is not None
                     else {}
                 ),
             )
@@ -977,6 +1136,17 @@ async def reconcile_stateless_thread_retirement(
                     raise HTTPException(
                         status_code=503,
                         detail=("Settled workspace runtime authority is unavailable"),
+                    )
+                if await _another_claim_has_the_name(
+                    thread_id,
+                    backing_id=backing_id,
+                    runtime=str(runtime_incarnation),
+                    postgres_db=postgres_db,
+                    container_provisioner=container_provisioner,
+                ):
+                    raise HTTPException(
+                        status_code=503,
+                        detail="Settled workspace permanent cleanup is incomplete",
                     )
                 cleanup_intent = (
                     await container_provisioner.prepare_workspace_cleanup_intent(

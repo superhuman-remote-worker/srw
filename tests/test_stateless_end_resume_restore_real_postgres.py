@@ -16,6 +16,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 from fastapi import HTTPException
@@ -651,6 +652,51 @@ async def test_a_session_ended_with_a_volume_that_is_gone_is_not_resumed(
     assert await delete(case, database) == {"status": "deleted"}
     assert await database.get_thread(case.thread_id) is None
     assert case.cluster.objects == {}
+
+
+@pytest.mark.asyncio
+async def test_a_session_ended_while_awake_resumes_on_a_claim_from_a_backup(
+    database, actor, monkeypatch, caplog
+):
+    """A restore from a backup gives every claim a new UID, under its name and
+    with its labels. Nothing of this Session was asleep: it takes that claim."""
+    case = await ready_session(database, actor, monkeypatch, pvc_enabled=True)
+    assert await end(case, database) == {"status": "ended"}
+    from_the_backup = str(uuid4())
+    case.cluster.objects["pvc"].metadata.uid = from_the_backup
+    caplog.set_level(logging.WARNING, logger=PROVISIONER_LOGGER)
+    caplog.clear()
+
+    await resume_until_ready(case, database, actor)
+
+    assert case.cluster.objects["pvc"].metadata.uid == from_the_backup
+    assert claim_name_of_the_home(case.cluster.objects["pod"]) == (
+        f"pvc-ws-thread-{str(case.thread_id)[:12]}"
+    )
+    binding = metadata(await database.get_thread(case.thread_id))["_workspace_binding"]
+    assert binding["backing_id"] == f"k8s-pvc:agent-workspaces:{from_the_backup}"
+    assert new_claim_warnings(caplog) == []
+    assert await end(case, database) == {"status": "ended"}
+    assert await delete(case, database) == {"status": "deleted"}
+    assert case.cluster.objects == {}
+
+
+@pytest.mark.asyncio
+async def test_a_session_ended_while_awake_does_not_take_the_claim_of_another(
+    database, actor, monkeypatch
+):
+    case = await ready_session(database, actor, monkeypatch, pvc_enabled=True)
+    assert await end(case, database) == {"status": "ended"}
+    claim = case.cluster.objects["pvc"]
+    claim.metadata.uid = str(uuid4())
+    claim.metadata.labels = {**claim.metadata.labels, "srw/thread-id": str(uuid4())}
+    before = await database.get_thread(case.thread_id)
+
+    with pytest.raises(HTTPException) as refused:
+        await initial.resume_case(database, case, actor)
+
+    assert refused.value.status_code == 503
+    assert await database.get_thread(case.thread_id) == before
 
 
 @pytest.mark.asyncio
