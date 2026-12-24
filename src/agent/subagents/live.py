@@ -98,6 +98,7 @@ from shared.runtime.live.live_block import (
     VOICE_PROMPT_KEY,
     find_live_entry,
 )
+from shared.runtime.live.say_now import say_now
 from shared.runtime.live.voice_entry import LiveVoiceError, live_entry_text
 
 logger = logging.getLogger(__name__)
@@ -282,6 +283,7 @@ class LiveSessionSettings:
     provider_session_id: str = ""
     lease_token: str = field(default="", repr=False)
     answer_timeout_s: float = DEFAULT_ANSWER_TIMEOUT_S
+    #: Both as the session's voice has to get them (``say_now``).
     follow_up: str = DEFAULT_FOLLOW_UP
     goodbye: str = DEFAULT_GOODBYE
 
@@ -307,6 +309,7 @@ class LiveSessionSettings:
         live = (entry or {}).get("live")
         live = live if isinstance(live, Mapping) else {}
         texts = live.get("texts") if isinstance(live.get("texts"), Mapping) else {}
+        model = str(block.get("model") or "")
         try:
             timeout = float(live.get("answer_timeout_s") or DEFAULT_ANSWER_TIMEOUT_S)
         except (TypeError, ValueError):
@@ -318,8 +321,8 @@ class LiveSessionSettings:
             provider_session_id=str(block.get("provider_session_id") or ""),
             lease_token=lease.token if lease else "",
             answer_timeout_s=timeout if timeout > 0 else DEFAULT_ANSWER_TIMEOUT_S,
-            follow_up=str(texts.get("follow_up") or DEFAULT_FOLLOW_UP),
-            goodbye=str(texts.get("goodbye") or DEFAULT_GOODBYE),
+            follow_up=say_now(str(texts.get("follow_up") or DEFAULT_FOLLOW_UP), model),
+            goodbye=say_now(str(texts.get("goodbye") or DEFAULT_GOODBYE), model),
         )
 
 

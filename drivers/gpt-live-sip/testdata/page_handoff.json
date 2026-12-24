@@ -6,10 +6,10 @@
   "transport": "webrtc",
   "accepted_at": "2026-12-24T09:15:42.305117+00:00",
   "accept": {"instructions": "", "voice": null},
-  "greeting_instruction": "",
+  "greeting_instruction": "Begin immediately and say exactly: \"GREET\" Then pause and listen.",
   "idle_instruction": "IDLE",
   "waiting_instruction": "WAITING",
-  "texts": {"fallback": "One moment, please."},
+  "texts": {"fallback": "Begin immediately: One moment, please. Then pause and listen."},
   "limits": {"max_duration_s": 240, "no_job_fallback_s": 6},
   "transfer_target": null
 }
