@@ -6,7 +6,7 @@ language: de
 test:
   knows:
     greeting: "Hotel Seeblick, guten Tag. Ich bin die KI-Assistentin an der Rezeption. Wie kann ich helfen?"
-    persona: |
+    persona: >
       Du bist die freundliche Stimme an der Rezeption vom Hotel Seeblick, einem
       kleinen Hotel mit 24 Zimmern an einem See. Du sprichst Deutsch und sagst Sie.
     facts: |
