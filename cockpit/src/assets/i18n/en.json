@@ -791,8 +791,8 @@
       "liveConnectors": "Live connectors",
       "primaryConnector": "Primary connector",
       "additionalConnectors": "Additional connectors (optional)",
-      "noLiveConnectors": "No eligible live connectors. Add a phone line under Connectors.",
-      "noLiveConnectorsChooseProject": "No eligible live connectors. Phone lines that belong to a project appear once you choose that project above.",
+      "noLiveConnectors": "No eligible live connectors. Add a voice line under Connectors.",
+      "noLiveConnectorsChooseProject": "No eligible live connectors. Voice lines that belong to a project appear once you choose that project above.",
       "liveConnectorRequired": "Select a primary live connector.",
       "project": "Project",
       "noProject": "No project",
@@ -4034,7 +4034,7 @@
       "cloud_folder": "Cloud folder",
       "cloud_folder_checkout": "Folder checkout",
       "cloud_outbox": "Outbox",
-      "gpt_live_sip": "Phone line (GPT-Live over SIP)"
+      "gpt_live_sip": "Voice line"
     },
     "platform": {
       "kind": {

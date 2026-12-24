@@ -791,8 +791,8 @@
       "liveConnectors": "Live-Connectors",
       "primaryConnector": "Primärer Connector",
       "additionalConnectors": "Weitere Connectors (optional)",
-      "noLiveConnectors": "Keine verfügbaren Live-Connectors. Unter Connectors eine Telefonleitung hinzufügen.",
-      "noLiveConnectorsChooseProject": "Keine verfügbaren Live-Connectors. Telefonleitungen eines Projekts erscheinen, sobald Sie oben dieses Projekt auswählen.",
+      "noLiveConnectors": "Keine verfügbaren Live-Connectors. Unter Connectors eine Sprachleitung hinzufügen.",
+      "noLiveConnectorsChooseProject": "Keine verfügbaren Live-Connectors. Sprachleitungen eines Projekts erscheinen, sobald Sie oben dieses Projekt auswählen.",
       "liveConnectorRequired": "Einen primären Live-Connector auswählen.",
       "project": "Projekt",
       "noProject": "Kein Projekt",
@@ -4034,7 +4034,7 @@
       "cloud_folder": "Cloud-Ordner",
       "cloud_folder_checkout": "Ordner-Checkout",
       "cloud_outbox": "Outbox",
-      "gpt_live_sip": "Telefonleitung (GPT-Live über SIP)"
+      "gpt_live_sip": "Sprachleitung"
     },
     "platform": {
       "kind": {
