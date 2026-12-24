@@ -68,8 +68,12 @@ class _Pod:
         body = json.loads(request.content)
         if request.url.path.endswith("/reject"):
             self.rejects.append(body)
-            await self._decide(body["provider_session_id"], "reject", {})
-            return httpx.Response(200, json={"ok": True})
+            refused = await self._decide(
+                body["provider_session_id"],
+                "reject",
+                {"status_code": body["status_code"]},
+            )
+            return refused or httpx.Response(200, json={"ok": True})
         self.handoffs.append(body)
         if self.gate is not None:
             await self.gate.wait()
@@ -83,7 +87,7 @@ class _Pod:
             return httpx.Response(
                 502, json={"error": {"message": "the engine said no: 7F31"}}
             )
-        await self._decide(
+        refused = await self._decide(
             body["provider_session_id"],
             "accept",
             {
@@ -97,16 +101,26 @@ class _Pod:
                 }
             },
         )
-        return httpx.Response(200, json={"status": "active"})
+        return refused or httpx.Response(200, json={"status": "active"})
 
-    async def _decide(self, session_id: str, action: str, body: dict) -> None:
+    async def _decide(
+        self, session_id: str, action: str, body: dict
+    ) -> httpx.Response | None:
         async with httpx.AsyncClient() as client:
             response = await client.post(
                 f"{self.gateway.api_base}/live/sessions/{session_id}/{action}",
                 json=body,
                 headers={"Authorization": f"Bearer {KEY}"},
             )
-        assert response.status_code == 200, response.text
+        if response.status_code == 200:
+            return None
+        # drivers/gpt-live-sip: enginePost keeps the status and the code.
+        error = {
+            "status": response.status_code,
+            "code": response.json()["error"]["code"],
+            "message": "engine request refused",
+        }
+        return httpx.Response(502, json={"error": error})
 
 
 @pytest_asyncio.fixture

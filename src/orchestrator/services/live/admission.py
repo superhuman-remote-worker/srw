@@ -27,19 +27,23 @@ voice that broke since the automation was saved leaves a job that is already
 marked as failed, with the reason, and the call is rejected
 (browser_live_talk.md §4.11 "When a voice fails"; the backup voice takes this
 place later).
+
+A voice of three own models goes to the line's gateway in :func:`hand_off`,
+before the pod accepts the session with its name (``own_voices.py``).
 """
 
 from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, Awaitable, Callable, Mapping
 from uuid import UUID
 
 from fastapi import HTTPException
 
+from orchestrator.services.live.gateway import VOICE_REASONS, VoiceGatewayClient
 from orchestrator.services.live.instructions import (
     MAX_INSTRUCTION_CHARS,
     NO_LIVE_VOICE,
@@ -50,6 +54,7 @@ from orchestrator.services.live.instructions import (
     idle_instruction,
     is_gpt_live,
     live_voice_of,
+    own_voice_name,
     spoken_name,
     talk_model,
     with_briefing,
@@ -57,6 +62,7 @@ from orchestrator.services.live.instructions import (
     with_default_voice,
     with_engine_rules,
 )
+from orchestrator.services.live.own_voices import give_own_voice, ready_gateway
 from orchestrator.services.live.pods import LivePodClient, LivePodError
 from orchestrator.services.live.store import LiveSessionStore
 from orchestrator.services.live.voices import (
@@ -68,6 +74,7 @@ from orchestrator.services.live.voices import (
 )
 from shared.connectors.builtin import spec_for_type
 from shared.runtime.live.contract import SessionStatus
+from shared.runtime.live.live_block import engine_models
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +90,8 @@ class LiveAdmissionDependencies:
     db: Any
     resolve_connector_refs: Callable[..., Awaitable[list[str]]]
     pods: LivePodClient
+    #: The line's voice gateway, for a voice of three own models.
+    gateway: VoiceGatewayClient = field(default_factory=VoiceGatewayClient)
     #: Who names the session: ``api`` (a REST caller), ``manifest``, or
     #: ``webhook`` (SRW received it; the row exists already).
     session_origin: str = "api"
@@ -102,6 +111,7 @@ class LiveAdmission:
     session: dict[str, Any]
     connector: dict[str, Any]
     sessions: LiveSessionStore
+    gateway: VoiceGatewayClient = field(default_factory=VoiceGatewayClient)
     #: The voice the line's catalog row names, for an expert that names none.
     line_voice: str | None = None
     #: What the job froze; read when the job is created.
@@ -136,12 +146,20 @@ class LiveAdmission:
 
     def spoken_voice(self, model: str) -> dict[str, Any]:
         """The voice of this talk for a person, as it is called now: a stored
-        one may be renamed or deleted later."""
+        one may be renamed or deleted later. ``models``: the three of a voice
+        of its own, whose ``model`` no catalog row has."""
         named = self.named
-        return {
+        spoken = {
             "id": named.expert_id if named else None,
             "name": (named.name if named else None) or spoken_name(self.voice, model),
         }
+        if self.voice.own is not None:
+            spoken["models"] = list(engine_models({"engine": self.voice.own}))
+        return spoken
+
+    @property
+    def voice_label(self) -> str:
+        return self.named.label if self.named is not None else EXPERTS_VOICE
 
     @property
     def context_value(self) -> dict[str, Any]:
@@ -273,13 +291,18 @@ async def settle_voice(
         default = named.default_voice
     else:
         # The expert's own; a named one was checked before the job was made.
-        default = await check_engine(
+        usable = await check_engine(
             db,
-            {"model": voice.model},
+            voice.own or {"model": voice.model},
             label=EXPERTS_VOICE,
             line_model=line_model,
             grants=grants,
         )
+        default = usable.default_voice
+    if voice.own is not None:
+        # Its settings are whole, its voice's name included.
+        called = named.name if named is not None else None
+        return replace(voice, model=own_voice_name(called)) if called else voice
     if default is None and talk_model(line_model, voice) == line_model:
         default = line_voice
     return with_default_voice(voice, default)
@@ -410,6 +433,7 @@ async def prepare_live_session(
         voice_prompt=command.voice_prompt or "",
         fired=dependencies.fired,
         unattended=dependencies.fired and not dependencies.attended,
+        gateway=dependencies.gateway,
     )
 
 
@@ -427,6 +451,7 @@ async def admit_session(
     voice_prompt: str = "",
     fired: bool = False,
     unattended: bool = False,
+    gateway: VoiceGatewayClient | None = None,
 ) -> LiveAdmission:
     """The session of a live job on one of its connectors, for a REST job and
     a Job manifest alike: the connector is a line whose model the job's user
@@ -465,6 +490,7 @@ async def admit_session(
                     ),
                 },
             )
+    gateway = gateway or VoiceGatewayClient()
     named, failure = None, None
     if voice is not None:
         try:
@@ -475,6 +501,7 @@ async def admit_session(
                 project_id=project_id,
                 line_model=line_model_of(connector),
                 grants=grants,
+                gateway=gateway,
             )
         except VoiceRefused as exc:
             if not unattended:
@@ -509,6 +536,7 @@ async def admit_session(
         session=session,
         connector=connector,
         sessions=sessions,
+        gateway=gateway,
         line_voice=line_voice,
         briefing=briefing,
         named=named,
@@ -528,20 +556,24 @@ async def usable_voice(
     project_id: str | None,
     line_model: str,
     grants: Mapping[str, Any] | None,
+    gateway: VoiceGatewayClient | None = None,
 ) -> NamedVoice:
     """The voice a job names, if this user's job can speak with it on this
-    line; :class:`VoiceRefused` otherwise."""
+    line; :class:`VoiceRefused` otherwise. With ``gateway`` a voice of its own
+    is refused too when the line's gateway cannot take one now."""
     named = await find_voice(
         db, voice, user_id=user_id, project_ids=[project_id] if project_id else []
     )
-    default_voice = await check_engine(
+    usable = await check_engine(
         db,
         named.voice.engine,
         label=named.label,
         line_model=line_model,
         grants=grants,
     )
-    return replace(named, default_voice=default_voice)
+    if usable.own is not None and gateway is not None:
+        await ready_gateway(db, gateway, line_model=line_model, label=named.label)
+    return replace(named, default_voice=usable.default_voice)
 
 
 def handoff_body(
@@ -579,6 +611,37 @@ def handoff_body(
         },
         "transfer_target": config.get("transfer_target"),
     }
+
+
+async def _voice_problem(
+    admission: LiveAdmission, body: Mapping[str, Any]
+) -> str | None:
+    """Gives the talk its own voice, if it has one. Why it cannot have it, or
+    ``None``. The keys of its models go to the gateway and nowhere else: an
+    unexpected failure is told by its kind alone."""
+    voice = admission.voice
+    if voice is None or voice.own is None:
+        return None
+    try:
+        await give_own_voice(
+            admission.sessions.db,
+            admission.gateway,
+            engine=voice.own,
+            name=body["model"],
+            label=admission.voice_label,
+            line_model=line_model_of(admission.connector),
+            provider_session_id=body["provider_session_id"],
+            instructions=body["accept"]["instructions"],
+            grants=admission.grants,
+        )
+    except VoiceRefused as exc:
+        # As a refused accept is told: the engine's status and code come last.
+        return f"{exc}, HTTP {exc.status} {exc.code}" if exc.code else str(exc)
+    except Exception as exc:
+        kind = type(exc).__name__
+        logger.error("Live session %s got no voice: %s", body["session_id"], kind)
+        return f"{admission.voice_label} cannot speak: {kind}"
+    return None
 
 
 async def _turn_away(admission: LiveAdmission, pods: LivePodClient) -> dict[str, Any]:
@@ -636,6 +699,9 @@ async def hand_off(
         handoff=body,
         voice=admission.spoken_voice(body["model"]),
     )
+    admission.failure = await _voice_problem(admission, body)
+    if admission.failure is not None:
+        return await _turn_away(admission, pods)
     try:
         await pods.handoff(str(admission.connector["id"]), body)
     except LivePodError as exc:
@@ -647,7 +713,9 @@ async def hand_off(
         )
         # The job's error shows this to a person, and the status tells a
         # refused key from a caller who is gone (404).
-        reason = f"handoff failed: {exc}"
+        told = VOICE_REASONS.get(exc.code or "")
+        own = admission.voice is not None and admission.voice.own is not None
+        reason = f"handoff failed: {told[1] if told and own else exc}"
         if exc.status and "HTTP" not in str(exc):
             reason += f", HTTP {exc.status}"
         if exc.code:

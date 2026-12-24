@@ -9,6 +9,11 @@ is written by hand, none is produced by the code it checks.
   (`request_fields`); then the finished message (`push`), what is not sent
   (`not_sent`) and what each model server must be asked (`requests`; `{text}` is
   the sentence).
+- `catalog_voices.json`: the same from one step earlier, as SRW has it. `rows`
+  are the catalog rows of the three models with their provider or endpoint,
+  `platform_key` is the key SRW uses for ElevenLabs when a row has none, `frozen`
+  what a job keeps of a stage, and `push` has no `model`. SRW's side is
+  `tests/test_live_voice_models.py`.
 - `refused_engines.json`, `refused_pushes.json`: a change to the first voice
   (`set`, a path and a value; or `drop`, a path), the path named in the refusal
   and its reason.

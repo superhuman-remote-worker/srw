@@ -34,6 +34,7 @@ from fastapi import HTTPException
 from orchestrator.services.live.exchange import LivePinnedEndpoint, live_engine
 from orchestrator.services.live.gateway import (
     BUSY_MESSAGE,
+    VOICE_REASONS,
     TRANSPORT,
     GatewayRefused,
     OpenedSession,
@@ -46,10 +47,15 @@ from orchestrator.services.live.inbound import (
 )
 from orchestrator.services.live.admission import line_model_of
 from orchestrator.services.live.instructions import is_gpt_live, talk_model
+from orchestrator.services.live.own_voices import ready_gateway
 from orchestrator.services.live.pods import pod_endpoint
 from orchestrator.services.live.saved_voice import voice_of
 from orchestrator.services.live.voices import VoiceRefused
-from shared.runtime.live.contract import SessionStatus, refused_as_busy
+from shared.runtime.live.contract import (
+    SessionStatus,
+    refused_as_busy,
+    split_refusal,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +97,14 @@ class _Line:
     #: The gateway's address and key, which belong to the line's own model. A
     #: job's voice stands at the same gateway (``voices.check_engine``).
     engine: dict[str, Any] = field(repr=False)
+    #: The talk brings a voice of three own models: ``model`` is its name for
+    #: this talk and no installed one (``own_voices.py``).
+    own_voice: bool = False
+
+    @property
+    def rings_for(self) -> str | None:
+        """The voice whose place the gateway keeps while it rings."""
+        return None if self.own_voice else self.model
 
 
 def _refusal(status: int, code: str, message: str, **details: Any) -> HTTPException:
@@ -181,7 +195,16 @@ async def _ready_line(
             f"The line's live voice model {line_model!r} is missing, switched off or has "
             "no key (Admin → Models).",
         )
-    return _Line(connector=connector, model=model, engine=engine)
+    own_voice = voice is not None and voice.own is not None
+    if own_voice:
+        # Asked before anything is made: the job would only fail.
+        try:
+            await ready_gateway(
+                db, dependencies.gateway, line_model=line_model, label="This voice"
+            )
+        except VoiceRefused as refusal:
+            raise refusal.answer(409) from None
+    return _Line(connector=connector, model=model, engine=engine, own_voice=own_voice)
 
 
 def _session_id_for(automation_id: str, caller_id: str, key: str) -> str:
@@ -223,6 +246,9 @@ async def _not_taken(db: Any, session: Mapping[str, Any]) -> HTTPException:
         # Another talk took the last place between the request and the accept.
         return _refusal(409, "busy", BUSY_MESSAGE, **ids)
     reason = re.sub(r"^(?:handoff|accept) failed:\s*", "", error)
+    told, code = split_refusal(reason)
+    if code in VOICE_REASONS:
+        return _refusal(VOICE_REASONS[code][0], code, f"{told}.", **ids)
     return _refusal(
         502,
         "handoff_failed",
@@ -262,7 +288,9 @@ async def _answer_again(
         raise _refusal(409, "live_session_over", "The talk with this key is over")
     try:
         opened = await dependencies.gateway.open_session(
-            line.engine, model=line.model, session_id=session["provider_session_id"]
+            line.engine,
+            model=line.rings_for,
+            session_id=session["provider_session_id"],
         )
     except GatewayRefused as exc:
         raise _refusal(exc.status, exc.code, str(exc)) from None
@@ -305,7 +333,7 @@ async def _start(
             return await _answer_again(earlier, line, dependencies)
     try:
         opened = await dependencies.gateway.open_session(
-            line.engine, model=line.model, session_id=wanted_id
+            line.engine, model=line.rings_for, session_id=wanted_id
         )
     except GatewayRefused as exc:
         await db.record_live_automation_fire(

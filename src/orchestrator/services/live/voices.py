@@ -28,11 +28,18 @@ from orchestrator.services.live.instructions import (
     characters_too_long,
     is_gpt_live,
 )
+from orchestrator.services.live.voice_models import (
+    OwnVoice,
+    VoiceRefused,
+    own_voice,
+    usable_model,
+)
 from shared.runtime.core.srw_manifest_config import SRW_HARNESS_ADAPTER
 from shared.runtime.live.live_block import (
     IS_A_VOICE,
     LiveBlockError,
     Voice,
+    has_stages,
     is_live,
     live_entries,
     validate_voice_expert,
@@ -41,26 +48,6 @@ from shared.runtime.live.live_block import (
 #: What a message calls a voice that has no name of its own.
 INLINE_VOICE = "The voice of this job"
 EXPERTS_VOICE = "The voice of this job's expert"
-
-
-class VoiceRefused(ValueError):
-    """The named voice cannot be used; the text says which one and why.
-    ``field``: which field of the job or automation it is about."""
-
-    def __init__(self, message: str, field: str = "voice"):
-        super().__init__(message)
-        self.field = field
-
-    def answer(self, status: int = 422) -> HTTPException:
-        """What the caller of a route gets; a form shows it at the field."""
-        return HTTPException(
-            status,
-            detail={
-                "code": "voice_refused",
-                "field": self.field,
-                "message": str(self),
-            },
-        )
 
 
 @dataclass(frozen=True)
@@ -323,6 +310,16 @@ def _inline_voice(db: Any, selection: Any) -> NamedVoice:
     return named_voice(row, INLINE_VOICE)
 
 
+@dataclass(frozen=True)
+class UsableEngine:
+    """An engine whose models are there and stand where the line stands."""
+
+    #: The voice its model's catalog row offers, for an engine that names none.
+    default_voice: str | None = None
+    #: What a voice of three own models is made of; ``None`` for one model.
+    own: OwnVoice | None = None
+
+
 async def check_engine(
     db: Any,
     engine: Mapping[str, Any],
@@ -331,29 +328,24 @@ async def check_engine(
     line_model: str | None,
     grants: Mapping[str, Any] | None,
     user: str = "the user this job runs as",
-) -> str | None:
-    """Refuses (:class:`VoiceRefused`) an engine a talk on this line cannot run
-    on; answers the voice name its catalog row offers. The key and the network
-    target of a line belong to its own model, so the engine must stand where
-    the line stands: another voice of the same gateway, or GPT-Live on a
-    GPT-Live line."""
-    from shared.runtime.core.model_access import model_allowed
-
+) -> UsableEngine:
+    """The engine's models, or :class:`VoiceRefused` for one a talk on this line
+    cannot run on. The key and the network target of a line belong to its own
+    model, so the engine must stand where the line stands: another voice of the
+    same gateway, a voice of its own there, or GPT-Live on a GPT-Live line."""
+    if has_stages(engine):
+        own = await own_voice(db, engine, label=label, grants=grants, user=user)
+        if line_model and is_gpt_live(line_model):
+            raise VoiceRefused(
+                f"This line runs at OpenAI. {label} is made of three models of its "
+                "own and needs a line of the voice gateway; on this line only "
+                "GPT-Live can speak."
+            )
+        return UsableEngine(own=own)
     model = str(engine.get("model") or "")
-    row = await db.resolve_catalog_model(model, capability="live_voice")
-    if row is None:
-        states = await db.catalog_model_states(model)
-        if not states:
-            why = "does not exist in this installation (Admin → Models)"
-        elif any("live_voice" in state["capabilities"] for state in states):
-            why = "is switched off (Admin → Models)"
-        else:
-            why = "is no live voice model"
-        raise VoiceRefused(f"{label} cannot speak: its model {model!r} {why}")
-    if not model_allowed(model, grants):
-        raise VoiceRefused(
-            f"{label} cannot speak: its model {model!r} is not available to {user}"
-        )
+    row = await usable_model(
+        db, model, "live_voice", label=label, grants=grants, user=user
+    )
     if line_model and line_model != model:
         if is_gpt_live(line_model) != is_gpt_live(model):
             raise VoiceRefused(
@@ -370,7 +362,7 @@ async def check_engine(
                 f"its model {model!r} stands at {row.get('endpoint_label')!r}, the "
                 f"line's {line_model!r} at {line.get('endpoint_label')!r}"
             )
-    return catalog_voice(row)
+    return UsableEngine(default_voice=catalog_voice(row))
 
 
 def _place(row: Mapping[str, Any]) -> tuple[Any, Any]:
@@ -384,6 +376,7 @@ __all__ = [
     "EXPERTS_VOICE",
     "INLINE_VOICE",
     "NamedVoice",
+    "UsableEngine",
     "VoiceRefused",
     "called",
     "check_engine",

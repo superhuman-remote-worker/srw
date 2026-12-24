@@ -125,7 +125,7 @@ async def room(desk, monkeypatch):  # noqa: F811
     """The desk with a second installed voice, a GPT-Live line, and the ways to
     ask for a live job."""
     # A REST caller names a session the fake gateway never made.
-    monkeypatch.setattr(desk.pod, "_decide", AsyncMock())
+    monkeypatch.setattr(desk.pod, "_decide", AsyncMock(return_value=None))
     monkeypatch.setenv("EXPERTS_DB_ENABLED", "true")
     await _catalog(desk, SECOND)
     await _catalog(desk, GPT, params_json={"adapter": "openai-live"})
@@ -988,7 +988,7 @@ class TestAVoiceIsSaved:
                     "driver": "live",
                     "live": {"engine": {"stt": {}, "llm": {}, "tts": {}}},
                 },
-                "is not possible yet",
+                "live.engine.stt.model: is missing",
             ),
             (
                 {

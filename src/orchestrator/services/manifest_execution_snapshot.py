@@ -650,6 +650,9 @@ async def prepare_srw_snapshot(
     filter_bound_skills(blob)
     policy = capture["merged_fragment"]
     if work_kind == "Job":
+        from orchestrator.services.live.own_voices import freeze_own_voice
+
+        await freeze_own_voice(db, blob["agent"])
         # Save even an explicitly empty request list. The resolved list
         # already includes any narrower Expert limit.
         if "email" in ((requested or {}).get("tools") or {}):

@@ -32,6 +32,9 @@ VOICE_KEYS = ("engine", "prompt")
 #: What the job's side writes, and the server's copy of the job's
 #: ``voice_prompt``: the resolver puts it on the frozen entry.
 VOICE_PROMPT_KEY = "voice_prompt"
+#: Written beside a frozen ``engine`` of three models: the settings its models do
+#: not take, as paths (``tts.settings.speed``). For people; nothing reads it.
+NOT_SENT_KEY = "engine_not_sent"
 LIVE_TEXT_KEYS = ("fallback", "follow_up", "goodbye")
 #: The fields of an engine that is one model: GPT-Live, or a voice that is
 #: installed in the voice gateway.
@@ -150,7 +153,7 @@ def set_voice(
     result = dict(entry)
     live = dict(entry.get("live") or {})
     if voice is not None:
-        for key in VOICE_KEYS:
+        for key in (*VOICE_KEYS, NOT_SENT_KEY):
             live.pop(key, None)
         live["engine"] = copy.deepcopy(dict(voice.engine))
         if voice.prompt:
@@ -383,6 +386,7 @@ __all__ = [
     "LIVE_DRIVER",
     "LIVE_TEXT_KEYS",
     "LiveBlockError",
+    "NOT_SENT_KEY",
     "SPEECH_EAGERNESS",
     "VOICE_KEYS",
     "VOICE_PROMPT_KEY",

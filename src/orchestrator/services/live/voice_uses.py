@@ -1,4 +1,4 @@
-"""What uses a voice, or a live voice model, before it is deleted or switched off.
+"""What uses a voice, or a model of one, before it is deleted or switched off.
 
 A voice is named by a live automation (``job_shape.voice``, by its id) and by
 the roster of an expert (``$ref``). A model is named by the ``engine`` of a
@@ -18,6 +18,7 @@ from orchestrator.services.live.voices import is_voice_expert, voice_engines
 from orchestrator.services.manifest_experts import project_expert_resource
 from orchestrator.services.manifest_store import decoded
 from shared.runtime.core.subagent_roster import collect_roster_db_refs
+from shared.runtime.live.live_block import engine_models
 
 #: The experts whose definition has a text in it; read closer afterwards.
 _EXPERTS_WITH = """
@@ -113,7 +114,7 @@ def _refs(row: Mapping[str, Any]) -> set[str]:
 
 def _speaks_with(config: Any, layers: Any, model_id: str) -> bool:
     return any(
-        engine.get("model") == model_id
+        model_id in engine_models({"engine": engine})
         for _label, engine in voice_engines(config, name="", layers=layers or ())
     )
 
