@@ -337,6 +337,23 @@ Each sentence is at most 80 characters, so its audio is kept after the first
 call. Anything else the voice says on its own (the greeting, a line the back
 office sends it) waits until the caller has finished and the voice is silent.
 
+### A request the model forgets to hand on
+
+When a caller wants something looked up or done, the voice says that it is checking
+and hands the request on to the back office. A small model sometimes says the
+sentence and forgets the rest, and the caller would wait for nothing. When a whole
+reply is only such a sentence, the gateway hands on what the caller said last, as if
+the model had done it. It asks the model nothing and says nothing more.
+
+Only the wording counts, never the meaning. The reply must be one of the sentences
+the voice was given (`filler`, or the one its rules prescribe for checking or for a
+caller who wants a person) in the same words; case and punctuation do not matter. A
+sentence with an answer after it stands as it is.
+
+The gateway's log has a line for each: "the model said it was checking and forgot to
+hand the request on; done for it (2 in this call)". The list of turns at the end of a
+call marks them with `repaired`. When it happens often, try a larger model.
+
 ## Check a line
 
 ```bash

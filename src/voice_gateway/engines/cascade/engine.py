@@ -29,6 +29,12 @@ enters the LLM's context with the call, where the LLM's own holding sentence
 would stand, before the LLM's next request; appended after the call's result
 it made the LLM open the answer with a second holding sentence.
 
+A model that says it is checking and leaves the call out (``holding.py``) has
+the call made for it, with the caller's last words as the request, as if it
+had called. That holds for an addition to an open request too, and for a
+reply that ended because its tokens were used up; not for one the caller cut
+off or whose stream failed.
+
 Several requests may be open at once: a caller who paused was cut off and
 the voice hands on the rest as another request (the prompt's rules). An
 answer to an earlier request while a later one is open goes to the LLM with
@@ -125,6 +131,7 @@ from voice_gateway.engines.cascade.handover import (
     carried,
     finish,
 )
+from voice_gateway.engines.cascade.holding import forgotten_request, only_holding
 from voice_gateway.engines.cascade.prompt import (
     ADDITION_OPEN,
     COVERED,
@@ -284,6 +291,8 @@ class CascadeEngine:
         self._refused = 0
         #: Whether the LLM's request in flight replies to the caller.
         self._for_caller = False
+        #: Handovers the model forgot and the engine made.
+        self._repaired = 0
         #: The call is ending because a stage failed; whether nothing more of
         #: its goodbye will come (the voice failed too, or a tap ended it).
         self._ending: asyncio.Task | None = None
@@ -585,6 +594,7 @@ class CascadeEngine:
             prepare=self._prepare,
             on_reply=self._replied,
             on_failure=self._failed,
+            forgotten=self._forgotten,
         )
         llm.register_function(
             DELEGATE_TOOL, self._delegate, cancel_on_interruption=False
@@ -748,6 +758,28 @@ class CascadeEngine:
                 )
         return run
 
+    def _forgotten(self, said: str) -> str | None:
+        """The request to hand on for the model, whose whole reply was ``said``
+        without a call. Only for words of the caller that did not go out yet."""
+        if (
+            not self._for_caller
+            or not self._session.caller_since_delegation
+            or self._ending is not None
+            or self._leaving
+        ):
+            return None
+        request = forgotten_request(said, self.context.messages, self.settings)
+        if request is not None:
+            self._repaired += 1
+            self.timings.repaired()
+            logger.info(
+                "call %s: the model said it was checking and forgot to hand the "
+                "request on; done for it (%d in this call)",
+                self._session.id,
+                self._repaired,
+            )
+        return request
+
     async def _replied(self, spoke: bool, called: bool) -> None:
         """An LLM request ran to its end: the net under an unsaid answer.
 
@@ -762,6 +794,8 @@ class CascadeEngine:
         owed = self._answer_owed
         if owed is None or self._llm is None or self._llm.started <= self._owed_after:
             return
+        # That it is checking is not the answer.
+        spoke = spoke and only_holding(self._llm.said, self.settings) is None
         if spoke:
             self._answer_owed = None
         if spoke or called:  # a call may still be refused (``_delegate``)
@@ -1167,11 +1201,7 @@ class CascadeEngine:
         at, text = self._last_said
         if time.monotonic() - at > HELD_RECENTLY_SECS:
             return False
-        holding = (
-            self.settings.filler,
-            *HOLDING_PHRASES.get(self.settings.language, ()),
-        )
-        return _plain(text) in {_plain(p) for p in holding if p}
+        return only_holding(text, self.settings) is not None
 
     def _say(self, speaker: str, text: str) -> None:
         if speaker == "assistant":
@@ -1198,7 +1228,3 @@ def _crash(exc: BaseException) -> str:
     """An exception for the log: its kind and where it was raised. Its text
     may repeat what it was about, and that can be a key."""
     return f"{type(exc).__name__}\n" + "".join(traceback.format_tb(exc.__traceback__))
-
-
-def _plain(text: str) -> str:
-    return " ".join(text.lower().replace(",", " ").replace(".", " ").split())
