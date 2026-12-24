@@ -398,6 +398,8 @@ async def prepare_srw_snapshot(
     workspace_selection: dict | None = None,
     harness_image: str | None = None,
     network_tier: str | None = None,
+    voice: Any = None,
+    voice_prompt: str = "",
 ) -> dict:
     """Render the complete SRW configuration while the insertion is locked.
 
@@ -417,6 +419,11 @@ async def prepare_srw_snapshot(
     operator does not allow it refuses the work (``NetworkTierRefused``).
     ``None`` renders ahead of that decision (a Job manifest, a dry run):
     ``capture_execution`` then checks and stamps the rendered snapshot.
+
+    ``voice`` (``services.live.voices.NamedVoice``, already found and checked
+    for the job's user) and ``voice_prompt`` are a live job's own fields; the
+    resolver puts them into the live entry of the Expert's roster. A stored
+    voice is recorded among the dependencies, as a roster reference is.
     """
     from orchestrator.services import session_config_resolution as session_config
     from orchestrator.services.config_resolver import resolve_config
@@ -470,6 +477,11 @@ async def prepare_srw_snapshot(
         expert = await bundled_expert_for_execution(db, config_name)
     if expert_id and expert is None:
         raise HTTPException(409, "The selected Expert is no longer available.")
+    from orchestrator.services.live.voices import refuse_voice_as_expert
+
+    # Every way to make a job or a session ends here, so a voice is refused
+    # even where no form or default check asked before.
+    refuse_voice_as_expert(expert)
     from orchestrator.services.manifest_runtime_ownership import (
         custom_srw_image,
         require_srw_expert_configuration,
@@ -623,6 +635,8 @@ async def prepare_srw_snapshot(
             model_limits=await catalog_model_limits(
                 defaults, project_override, expert_row=expert
             ),
+            voice=voice.voice if voice is not None else None,
+            voice_prompt=voice_prompt,
         )
     except RosterResolutionError as exc:
         # The fragments above passed one layer at a time; a merged roster
@@ -690,6 +704,9 @@ async def prepare_srw_snapshot(
             }
             if dependency not in dependencies:
                 dependencies.append(dependency)
+    if voice is not None and voice.dependency is not None:
+        if voice.dependency not in dependencies:
+            dependencies.append(deepcopy(voice.dependency))
     prepared = rendered_srw_snapshot(
         blob,
         policy,

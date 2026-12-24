@@ -1,0 +1,182 @@
+"""What a voice may hold, and the one check of a ``live`` block
+(``shared/runtime/live/live_block.py``; browser_live_talk.md §4.11 step 2)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+from shared.runtime.core.subagent_roster import LiveEntryError, validate_roster_fragment
+from shared.runtime.live.live_block import (
+    LiveBlockError,
+    Voice,
+    engine_models,
+    find_live_entry,
+    set_voice,
+    validate_engine,
+    validate_live_block,
+    validate_voice_expert,
+    voice_that_counts,
+)
+
+GATEWAY = {"model": "cascade-de", "voice": "de-3"}
+
+
+def voice_config(**live: Any) -> dict[str, Any]:
+    return {"driver": "live", "live": {"engine": dict(GATEWAY), **live}}
+
+
+class TestAStoredVoice:
+    def test_engine_and_prompt_are_the_voice(self):
+        voice = validate_voice_expert(
+            {**voice_config(prompt="  Short sentences. "), "description": "Calm."}
+        )
+        assert voice == Voice(engine=GATEWAY, prompt="Short sentences.")
+
+    def test_an_ordinary_expert_is_no_voice(self):
+        assert validate_voice_expert({"tools": {"shell": []}}) is None
+
+    @pytest.mark.parametrize(
+        ("key", "value", "hint"),
+        [
+            ("facts", "Open 9-5.", "voice_prompt"),
+            ("facts_file", "facts.md", "voice_prompt"),
+            ("persona", "You are the desk.", "voice_prompt"),
+            ("persona_file", "persona.md", "voice_prompt"),
+            ("greeting", "Workshop, hello.", r"roster\.<name>\.live\.greeting"),
+            ("texts", {"goodbye": "Bye."}, r"roster\.<name>\.live\.texts"),
+            ("voice", "de-3", r"live\.engine\.voice"),
+            ("voice_prompt", "Open 9-5.", "field of the live job"),
+            ("colour", "red", "not a field of a voice"),
+        ],
+    )
+    def test_what_belongs_to_the_job_is_refused_with_its_place(self, key, value, hint):
+        with pytest.raises(LiveBlockError, match=rf"^live\.{key}: .*{hint}"):
+            validate_voice_expert(voice_config(**{key: value}))
+
+    @pytest.mark.parametrize(
+        ("config", "message"),
+        [
+            ({"driver": "banana", "live": {}}, "'banana' is not a driver"),
+            ({"live": {"engine": GATEWAY}}, "requires driver: live"),
+            ({"driver": "live"}, "needs its live block"),
+            ({"driver": "live", "live": {"prompt": "Slow."}}, "live.engine: say what"),
+            ({**voice_config(), "tools": {"shell": ["x"]}}, "^tools: a voice holds"),
+            ({**voice_config(), "llm": {"model": "m"}}, "^llm: a voice holds"),
+            (voice_config(prompt=7), "live.prompt: expected a string"),
+            (voice_config(prompt="Say {agent_display_name}"), "plain text"),
+        ],
+    )
+    def test_an_unusable_voice_is_refused(self, config, message):
+        with pytest.raises(LiveBlockError, match=message):
+            validate_voice_expert(config)
+
+    def test_an_experts_prompts_are_refused(self):
+        with pytest.raises(LiveBlockError, match="live.prompt"):
+            validate_voice_expert(voice_config(), {"persona": "You are the desk."})
+        assert validate_voice_expert(voice_config(), {"persona": ""}) is not None
+
+
+class TestEngine:
+    def test_every_field_of_one_model(self):
+        validate_engine(
+            {
+                "model": "gpt-live-1.1",
+                "voice": "cedar",
+                "voice_label": "Warm",
+                "speech_eagerness": "low",
+            },
+            "engine",
+        )
+
+    @pytest.mark.parametrize(
+        ("engine", "message"),
+        [
+            ("cascade-de", "expected a mapping"),
+            ({}, "name the live voice model"),
+            ({"model": " "}, "name the live voice model"),
+            (
+                {"stt": {}, "llm": {}, "tts": {}},
+                "its own stt, llm, tts is not possible",
+            ),
+            ({**GATEWAY, "tts": {"model": "t"}}, "its own tts is not possible yet"),
+            ({**GATEWAY, "voice": {"id": "voice_1"}}, "by its id is not possible yet"),
+            ({**GATEWAY, "voice": ""}, "engine.voice: expected a name"),
+            ({**GATEWAY, "api_key": "x"}, "engine.api_key: not a field"),
+            ({**GATEWAY, "base_url": "http://x"}, "engine.base_url: not a field"),
+            ({**GATEWAY, "speech_eagerness": "auto"}, "one of low, medium, high"),
+        ],
+    )
+    def test_refusals_name_the_field(self, engine, message):
+        with pytest.raises(LiveBlockError, match=message):
+            validate_engine(engine, "engine")
+
+    def test_the_models_for_the_access_check(self):
+        assert list(engine_models({"engine": GATEWAY})) == ["cascade-de"]
+        stages = {"stt": {"model": "a"}, "llm": {"model": "b"}, "tts": {"voice": "c"}}
+        assert list(engine_models({"engine": stages})) == ["a", "b"]
+        assert list(engine_models({"persona": "x"})) == []
+
+
+class TestARosterEntry:
+    def test_engine_and_prompt_stand_beside_the_jobs_texts(self):
+        validate_live_block(
+            {
+                "persona": "You.",
+                "greeting": "Hi.",
+                "engine": GATEWAY,
+                "prompt": "Slow.",
+            },
+            "live",
+        )
+
+    def test_the_roster_check_uses_it(self):
+        entry = {"driver": "live", "live": {"greeting": "Hi.", "engine": {"model": 3}}}
+        with pytest.raises(
+            LiveEntryError, match=r"roster\.desk\.live\.engine\.model: name the live"
+        ):
+            validate_roster_fragment({"roster": {"desk": entry}})
+
+    def test_a_jobs_voice_prompt_is_not_written_by_an_author(self):
+        with pytest.raises(
+            LiveBlockError, match="live.voice_prompt: .*persona or facts"
+        ):
+            validate_live_block({"voice_prompt": "Open 9-5."}, "live")
+
+
+class TestTheVoiceThatCounts:
+    ENTRY = {
+        "driver": "live",
+        "live": {"greeting": "Hi.", "engine": GATEWAY, "prompt": "The desk's way."},
+    }
+
+    def test_the_jobs_before_the_experts_before_the_lines(self):
+        named = Voice(engine={"model": "gpt-live-1"})
+        assert voice_that_counts(named, self.ENTRY) is named
+        assert voice_that_counts(None, self.ENTRY) == Voice(GATEWAY, "The desk's way.")
+        plain = {"driver": "live", "live": {"greeting": "Hi.", "prompt": "Slow."}}
+        assert voice_that_counts(None, plain) is None
+
+    def test_a_voice_replaces_both_parts_and_keeps_the_rest(self):
+        entry = set_voice(self.ENTRY, Voice(engine={"model": "gpt-live-1"}))
+        assert entry["live"] == {"greeting": "Hi.", "engine": {"model": "gpt-live-1"}}
+        assert self.ENTRY["live"]["prompt"] == "The desk's way."
+
+    def test_without_a_chosen_voice_only_the_jobs_text_is_added(self):
+        entry = set_voice(self.ENTRY, None, "Closed on Monday.")
+        assert entry["live"] == {
+            **self.ENTRY["live"],
+            "voice_prompt": "Closed on Monday.",
+        }
+
+    def test_the_default_entry_speaks_when_it_is_live(self):
+        live, other = {"driver": "live"}, {"description": "Looks things up."}
+        roster = {"clerk": other, "day": live, "night": live}
+
+        def entry(default):
+            agent = {"subagents": {"default": default, "roster": roster}}
+            return find_live_entry(agent)[0]
+
+        assert (entry("night"), entry("clerk"), entry(None)) == ("night", "day", "day")
+        assert find_live_entry({"subagents": {"roster": {"clerk": other}}}) is None

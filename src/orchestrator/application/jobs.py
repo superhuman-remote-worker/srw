@@ -726,10 +726,12 @@ async def _load_expert(
     return await resources.postgres_db.get_expert_by_id(expert_id)
 
 
-def _live_admission_dependencies(resources: ApplicationResources, briefing: str = ""):
+def _live_admission_dependencies(
+    resources: ApplicationResources, briefing: str = "", attended: bool = False
+):
     from orchestrator.application.live import live_admission_dependencies
 
-    return live_admission_dependencies(resources, briefing=briefing)
+    return live_admission_dependencies(resources, briefing=briefing, attended=attended)
 
 
 async def create_bench_job(
@@ -738,12 +740,14 @@ async def create_bench_job(
     command: JobCreate,
     *,
     briefing: str = "",
+    attended: bool = False,
 ) -> dict[str, Any]:
     """Compose trusted in-process admission with deferred creator revalidation.
 
     ``briefing`` is what the page that starts a live job's talk tells its voice
-    (``services/live/start.py``). It is no part of the job request, so no other
-    caller can name it.
+    (``services/live/start.py``), and ``attended`` says that this page waits for
+    the answer. Neither is part of the job request, so no other caller can name
+    them.
     """
     from functools import partial
 
@@ -777,7 +781,7 @@ async def create_bench_job(
         origin="internal_rest",
         dependencies=replace(
             job_admission_dependencies(resources, scope_factory),
-            live=partial(_live_admission_dependencies, resources, briefing),
+            live=partial(_live_admission_dependencies, resources, briefing, attended),
         ),
     )
 

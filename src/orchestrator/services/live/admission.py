@@ -3,40 +3,54 @@
 A live job starts inside a live session (a phone call): ``live_session: true``
 plus ``execution.session {connector, id}`` naming one of the job's
 connectors and the provider's session id. Admission refuses only the
-contradictions (§2): a live job without a session, a session without
-``live_session``, a session connector that is not among the job's
-connectors or is no live connector, an expert with no live voice, and a
-session another job already holds.
+contradictions (§2): a live job without a session, a session or a ``voice``
+without ``live_session``, a session connector that is not among the job's
+connectors or is no live connector, an expert with no live voice, a named
+voice that cannot be used, and a session another job already holds.
 
 The stage runs after the job's connectors are resolved. It ensures the
 session's row, puts the reserved ``context.live_session`` on the job and
 binds the session to the job in the job's own INSERT transaction
-(:meth:`LiveAdmission.on_created`). After creation :func:`hand_off` gives the
-session to the connector's pod, which accepts it at the engine; a handoff
-that fails marks the session failed, and the job, which starts tactical,
-reads that and ends as failed with the reason (browser_live_talk.md §4.11). An
-engine that no longer knows the session is a missed call instead: the person
-hung up while it rang.
+(:meth:`LiveAdmission.on_created`). The voice is read there from the job's
+frozen configuration, which that transaction has just written: the talk
+speaks with what the job froze, a stored expert reached by reference
+included (browser_live_talk.md §4.11 "One resolution instead of two"). After
+creation :func:`hand_off` gives the session to the connector's pod, which
+accepts it at the engine; a handoff that fails marks the session failed, and
+the job, which starts tactical, reads that and ends as failed with the reason
+(§4.11). An engine that no longer knows the session is a missed call instead:
+the person hung up while it rang.
+
+A named voice is refused in a request (:func:`settle_voice`), and so it is when
+a page starts a talk. When a phone rings, nobody is there to read a refusal: a
+voice that broke since the automation was saved leaves a job that is already
+marked as failed, with the reason, and the call is rejected
+(browser_live_talk.md §4.11 "When a voice fails"; the backup voice takes this
+place later).
 """
 
 from __future__ import annotations
 
-import asyncio
-import copy
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Mapping
+from uuid import UUID
 
 from fastapi import HTTPException
 
 from orchestrator.services.live.instructions import (
+    MAX_INSTRUCTION_CHARS,
+    NO_LIVE_VOICE,
     LiveVoice,
     LiveVoiceError,
     catalog_voice,
+    find_live_entry,
     idle_instruction,
+    is_gpt_live,
     live_voice_of,
+    talk_model,
     with_briefing,
     with_call_time,
     with_default_voice,
@@ -44,6 +58,13 @@ from orchestrator.services.live.instructions import (
 )
 from orchestrator.services.live.pods import LivePodClient, LivePodError
 from orchestrator.services.live.store import LiveSessionStore
+from orchestrator.services.live.voices import (
+    EXPERTS_VOICE,
+    NamedVoice,
+    VoiceRefused,
+    check_engine,
+    find_voice,
+)
 from shared.connectors.builtin import spec_for_type
 from shared.runtime.live.contract import SessionStatus
 
@@ -67,15 +88,47 @@ class LiveAdmissionDependencies:
     #: What the page that starts the talk tells the voice; browser_live_talk.md
     #: §4.1. Empty for every other way in.
     briefing: str = ""
+    #: A page waits for the answer of a live automation's start: a broken voice
+    #: is refused, where a phone that rings gets a failed job.
+    attended: bool = False
 
 
 @dataclass
 class LiveAdmission:
     session: dict[str, Any]
     connector: dict[str, Any]
-    voice: LiveVoice
     sessions: LiveSessionStore
+    #: The voice the line's catalog row names, for an expert that names none.
+    line_voice: str | None = None
+    #: What the job froze; read when the job is created.
+    voice: LiveVoice | None = None
+    #: What the page that starts the talk tells the voice.
     briefing: str = ""
+    #: The voice the job or its automation names, looked up and checked.
+    named: NamedVoice | None = None
+    #: What the job adds to what the voice should know.
+    voice_prompt: str = ""
+    #: The user's model grants (``None``: an admin), for a voice's model.
+    grants: Mapping[str, Any] | None = None
+    #: A live automation fired. Texts that do not fit were refused when it was
+    #: saved; what a later edit or a page's briefing pushes out is cut and noted.
+    fired: bool = False
+    #: It fired with nobody there to read a refusal: a broken voice fails the
+    #: job instead.
+    unattended: bool = False
+    #: Why no talk can be held: the job is made and marked as failed.
+    failure: str | None = None
+
+    @property
+    def job_inputs(self) -> dict[str, Any]:
+        """What the job's configuration is resolved with, and nothing for a
+        job that names no voice of its own."""
+        inputs: dict[str, Any] = {}
+        if self.named is not None:
+            inputs["voice"] = self.named
+        if self.voice_prompt:
+            inputs["voice_prompt"] = self.voice_prompt
+        return inputs
 
     @property
     def context_value(self) -> dict[str, Any]:
@@ -85,9 +138,41 @@ class LiveAdmission:
             "provider_session_id": self.session["provider_session_id"],
         }
 
-    async def on_created(self, conn: Any, job_id: str) -> None:
-        """Binds the session in the job's INSERT transaction: one session,
-        one job."""
+    async def on_created(self, conn: Any, job_id: str) -> dict[str, Any] | None:
+        """In the job's INSERT transaction: reads the voice the job froze and
+        binds the session (one session, one job). A job whose configuration
+        cannot hold the talk is refused here and leaves no row; an automation's
+        whose voice broke is marked as failed. Returns the columns this
+        changed on the job's row."""
+        from orchestrator.services.manifest_execution_snapshot import (
+            read_execution,
+            srw_snapshot_config,
+        )
+
+        db = self.sessions.db
+        snapshot = await read_execution(conn, "Job", job_id)
+        blob, _policy = srw_snapshot_config(snapshot or {})
+        try:
+            if self.failure is not None:
+                raise VoiceRefused(self.failure)
+            async with db.using_connection(conn):
+                self.voice = await settle_voice(
+                    db,
+                    blob["agent"],
+                    named=self.named,
+                    line_model=line_model_of(self.connector),
+                    line_voice=self.line_voice,
+                    grants=self.grants,
+                    briefing=self.briefing,
+                )
+            if self.voice.cut and self.job_inputs and not self.fired:
+                raise VoiceRefused(too_long(self.voice))
+        except LiveVoiceError as exc:
+            raise HTTPException(422, str(exc)) from None
+        except VoiceRefused as exc:
+            if not self.unattended:
+                raise HTTPException(422, str(exc)) from None
+            self.failure = str(exc)
         if not await self.sessions.bind_job(conn, self.session["id"], job_id):
             raise HTTPException(
                 status_code=409,
@@ -96,6 +181,105 @@ class LiveAdmission:
                     "message": "This live session is already bound to a job",
                 },
             )
+        if self.failure is not None:
+            await conn.execute(_FAILED, UUID(str(job_id)), self.failure)
+            return {"status": "failed", "error_message": self.failure}
+        if self.voice.cut:
+            await conn.execute(
+                _NOTE, UUID(str(job_id)), json.dumps([_cut_note(self.voice)])
+            )
+        return None
+
+
+#: The job never ran: no agent takes it, and there is nothing to clean up.
+_FAILED = """
+UPDATE jobs SET status = 'failed', error_message = $2,
+       failed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+ WHERE id = $1
+"""
+#: What a person should know about the talk, on the job (``live_session.notes``).
+_NOTE = """
+UPDATE jobs SET context = jsonb_set(context, '{live_session,notes}', $2::jsonb)
+ WHERE id = $1 AND context ? 'live_session'
+"""
+
+
+def _cut_note(voice: LiveVoice) -> str:
+    return (
+        "The texts for the voice are longer than it can take: the last "
+        f"{voice.cut} characters of what it should know were left out."
+    )
+
+
+def too_long(voice: LiveVoice) -> str:
+    return (
+        f"The texts for the voice are {voice.cut} characters too long. The expert's "
+        "persona and facts, what the voice should know (voice_prompt) and how it "
+        f"speaks share {MAX_INSTRUCTION_CHARS} characters with SRW's own rules: "
+        "shorten one of them."
+    )
+
+
+def line_model_of(connector: Mapping[str, Any]) -> str:
+    """The live voice model a line is set up with."""
+    return str((connector.get("config") or {}).get("model") or "")
+
+
+async def settle_voice(
+    db: Any,
+    agent: Mapping[str, Any],
+    *,
+    named: NamedVoice | None,
+    line_model: str,
+    line_voice: str | None,
+    grants: Mapping[str, Any] | None,
+    briefing: str = "",
+) -> LiveVoice:
+    """The voice a job with this resolved configuration speaks with on this
+    line. :class:`LiveVoiceError`: the expert cannot hold a talk at all.
+    :class:`VoiceRefused`: it could, and the voice that counts cannot."""
+    try:
+        voice = frozen_live_voice(agent, briefing=briefing)
+    except LiveVoiceGone as exc:
+        raise VoiceRefused(str(exc)) from None
+    except LiveVoiceError as exc:
+        if named is None:
+            raise
+        raise VoiceRefused(f"{named.label} cannot speak: {exc}") from None
+    if named is not None and not _hears_the_voice(agent):
+        raise VoiceRefused(
+            f"{named.label} cannot be used with this job's expert: the agent "
+            "behind a voice hears its questions through the delegation tools, and "
+            "this expert has them off. Switch on Delegation for it "
+            "(delegation.enabled and tools.delegation), or choose another expert."
+        )
+    if voice.model is None:
+        return with_default_voice(voice, line_voice)
+    if named is not None:
+        default = named.default_voice
+    else:
+        # The expert's own; a named one was checked before the job was made.
+        default = await check_engine(
+            db,
+            {"model": voice.model},
+            label=EXPERTS_VOICE,
+            line_model=line_model,
+            grants=grants,
+        )
+    if default is None and talk_model(line_model, voice) == line_model:
+        default = line_voice
+    return with_default_voice(voice, default)
+
+
+def _hears_the_voice(agent: Mapping[str, Any]) -> bool:
+    delegation = agent.get("delegation")
+    tools = agent.get("tools")
+    return bool(
+        isinstance(delegation, Mapping)
+        and delegation.get("enabled") is True
+        and isinstance(tools, Mapping)
+        and tools.get("delegation")
+    )
 
 
 def refuse_session_contradictions(command: Any) -> tuple[str, str] | None:
@@ -104,6 +288,14 @@ def refuse_session_contradictions(command: Any) -> tuple[str, str] | None:
     execution = getattr(command, "execution", None)
     session = getattr(execution, "session", None) if execution else None
     live = bool(getattr(command, "live_session", False))
+    if not live:
+        for field in ("voice", "voice_prompt"):
+            if getattr(command, field, None):
+                raise HTTPException(
+                    422,
+                    f"{field} belongs to a live job, the only one that speaks: set "
+                    "live_session: true and name its session, or leave it out",
+                )
     if not live and session is None:
         return None
     if live and session is None:
@@ -124,59 +316,33 @@ def refuse_session_contradictions(command: Any) -> tuple[str, str] | None:
     return session.connector, session.id
 
 
-async def resolve_live_voice(
-    db: Any,
-    *,
-    config_name: str | None,
-    expert_id: str | None,
-    expert_row: dict[str, Any] | None,
-    config_override: dict[str, Any] | None,
-    briefing: str = "",
-) -> LiveVoice:
-    """The live voice of the job's expert, as dispatch will resolve it.
+class LiveVoiceGone(LiveVoiceError):
+    """The expert had a live voice, and a reference to it leads nowhere now."""
 
-    Also refuses a configuration that resolves without phases: a live job has
-    its own procedure and starts in a tactical phase, where ``job_complete``
-    is refused. Admission writes ``phases: true`` on every live-session job
+
+def frozen_live_voice(agent: Mapping[str, Any], *, briefing: str = "") -> LiveVoice:
+    """The voice in a job's frozen ``agent`` configuration.
+
+    Also refuses a configuration without phases: a live job has its own
+    procedure and starts in a tactical phase, where ``job_complete`` is
+    refused. Admission writes ``phases: true`` on every live-session job
     (``job_admission.stamp_job_phases``) and refuses an explicit ``false``
     (``job_admission.admit_job_phases``), so this is a backstop.
     """
-    from orchestrator.services.config_resolver import resolve_config
     from shared.job_phases import plans_in_phases
-    from shared.runtime.core.loader import canonical_config_name
-    from shared.runtime.core.subagent_roster import RosterResolutionError
+    from shared.runtime.core.subagent_roster import ROSTER_WARNINGS_KEY
 
-    row = expert_row
-    if row is None and expert_id:
-        row = await db.get_expert_by_id(str(expert_id))
-    try:
-        blob = await asyncio.to_thread(
-            resolve_config,
-            base_config_name=canonical_config_name(config_name or "worker_base"),
-            expert_row=copy.deepcopy(row) if row else None,
-            request_override=copy.deepcopy(config_override)
-            if config_override
-            else None,
-            expert_type="worker",
-            db_refs={},
-        )
-    except RosterResolutionError as exc:
-        # An authoring error in the merged roster (a `live` block on an entry
-        # that is not `driver: live`): its message names the entry and the fix.
-        raise LiveVoiceError(
-            f"The expert's subagent roster is invalid: {exc}"
-        ) from None
-    except Exception as exc:
-        logger.warning("Live admission: the expert's config did not resolve (%s)", exc)
-        raise LiveVoiceError(
-            f"The expert's config could not be resolved ({type(exc).__name__})"
-        ) from None
-    if not plans_in_phases(blob.get("agent")):
+    if not plans_in_phases(agent):
         raise LiveVoiceError(
             "This job's configuration runs it without phases, which a "
             "live-session job cannot do: set phases to true for it."
         )
-    return live_voice_of(blob.get("agent") or {}, briefing=briefing)
+    if find_live_entry(agent) is None and agent.get(ROSTER_WARNINGS_KEY):
+        # The voice may be one the resolver had to leave out (a reference to
+        # an expert that is gone or private): say which.
+        left_out = "; ".join(str(text) for text in agent[ROSTER_WARNINGS_KEY])
+        raise LiveVoiceGone(f"{NO_LIVE_VOICE}. While resolving it: {left_out}")
+    return live_voice_of(agent, briefing=briefing)
 
 
 async def line_default_voice(db: Any, connector: dict[str, Any]) -> str | None:
@@ -200,16 +366,14 @@ async def prepare_live_session(
     datasource_ids: list[str],
     effective_user_id: str | None,
     project_id: str | None,
-    config_name: str | None,
-    expert_id: str | None,
-    expert_row: dict[str, Any] | None,
-    config_override: dict[str, Any] | None,
     dependencies: LiveAdmissionDependencies,
 ) -> LiveAdmission | None:
     named = refuse_session_contradictions(command)
     if named is None:
         return None
     alias, provider_session_id = named
+    # A reserved key only the server writes: a live automation fired.
+    fired = bool((command.context or {}).get("automation_id"))
     from orchestrator.schemas.execution_selection import ExecutionSelection
 
     one = ExecutionSelection(connectors={alias: command.execution.connectors[alias]})
@@ -221,7 +385,42 @@ async def prepare_live_session(
     connector_id = ids[0] if ids else None
     if connector_id is None or connector_id not in {str(i) for i in datasource_ids}:
         raise HTTPException(403, "One or more selected connectors are unavailable")
-    connector = await dependencies.db.get_datasource(str(connector_id))
+    return await admit_session(
+        dependencies.db,
+        connector_id=str(connector_id),
+        alias=alias,
+        provider_session_id=provider_session_id,
+        origin=dependencies.session_origin,
+        user_id=str(effective_user_id) if effective_user_id else None,
+        project_id=str(project_id) if project_id else None,
+        briefing=dependencies.briefing,
+        voice=command.voice,
+        voice_prompt=command.voice_prompt or "",
+        fired=fired,
+        unattended=fired and not dependencies.attended,
+    )
+
+
+async def admit_session(
+    db: Any,
+    *,
+    connector_id: str,
+    alias: str,
+    provider_session_id: str,
+    origin: str,
+    user_id: str | None,
+    project_id: str | None,
+    briefing: str = "",
+    voice: Any = None,
+    voice_prompt: str = "",
+    fired: bool = False,
+    unattended: bool = False,
+) -> LiveAdmission:
+    """The session of a live job on one of its connectors, for a REST job and
+    a Job manifest alike: the connector is a line whose model the job's user
+    may use, the ``voice`` the job names can speak on it, and the session is
+    free and still on."""
+    connector = await db.get_datasource(connector_id)
     spec = spec_for_type((connector or {}).get("type"))
     if connector is None or spec is None or not spec.live:
         raise HTTPException(
@@ -232,15 +431,16 @@ async def prepare_live_session(
     # The line's live voice model must be one the live job's user may use in
     # its project (restricted models, decision 4): a line whose model was
     # restricted after it was set up refuses the call here.
-    line_model = ((connector.get("config") or {}) if connector else {}).get("model")
+    line_model = (connector.get("config") or {}).get("model")
+    grants = None
     if isinstance(line_model, str) and line_model:
         from orchestrator.services.model_grants import resolve_model_grants
         from shared.runtime.core.model_access import model_allowed
 
         grants = await resolve_model_grants(
-            dependencies.db,
-            user_id=str(effective_user_id) if effective_user_id else None,
-            project_ids=[str(project_id)] if project_id else [],
+            db,
+            user_id=user_id,
+            project_ids=[project_id] if project_id else [],
         )
         if not model_allowed(line_model, grants):
             raise HTTPException(
@@ -253,28 +453,29 @@ async def prepare_live_session(
                     ),
                 },
             )
-    try:
-        voice = await resolve_live_voice(
-            dependencies.db,
-            config_name=config_name,
-            expert_id=expert_id,
-            expert_row=expert_row,
-            config_override=config_override,
-            briefing=dependencies.briefing,
-        )
-    except LiveVoiceError as exc:
-        raise HTTPException(422, str(exc)) from None
-    if not voice.voice_named:
-        voice = with_default_voice(
-            voice, await line_default_voice(dependencies.db, connector)
-        )
-    sessions = LiveSessionStore(dependencies.db)
-    async with dependencies.db.acquire() as conn:
+    named, failure = None, None
+    if voice is not None:
+        try:
+            named = await usable_voice(
+                db,
+                voice,
+                user_id=user_id,
+                project_id=project_id,
+                line_model=line_model_of(connector),
+                grants=grants,
+            )
+        except VoiceRefused as exc:
+            if not unattended:
+                raise HTTPException(422, str(exc)) from None
+            failure = str(exc)
+    line_voice = await line_default_voice(db, connector)
+    sessions = LiveSessionStore(db)
+    async with db.acquire() as conn:
         session = await sessions.ensure_session(
             conn,
-            connector_id=str(connector_id),
+            connector_id=connector_id,
             provider_session_id=provider_session_id,
-            origin=dependencies.session_origin,
+            origin=origin,
         )
     if session.get("job_id") is not None:
         raise HTTPException(
@@ -295,10 +496,40 @@ async def prepare_live_session(
     return LiveAdmission(
         session=session,
         connector=connector,
-        voice=voice,
         sessions=sessions,
-        briefing=dependencies.briefing,
+        line_voice=line_voice,
+        briefing=briefing,
+        named=named,
+        voice_prompt=voice_prompt.strip(),
+        grants=grants,
+        fired=fired,
+        unattended=unattended,
+        failure=failure,
     )
+
+
+async def usable_voice(
+    db: Any,
+    voice: Any,
+    *,
+    user_id: str | None,
+    project_id: str | None,
+    line_model: str,
+    grants: Mapping[str, Any] | None,
+) -> NamedVoice:
+    """The voice a job names, if this user's job can speak with it on this
+    line; :class:`VoiceRefused` otherwise."""
+    named = await find_voice(
+        db, voice, user_id=user_id, project_ids=[project_id] if project_id else []
+    )
+    default_voice = await check_engine(
+        db,
+        named.voice.engine,
+        label=named.label,
+        line_model=line_model,
+        grants=grants,
+    )
+    return replace(named, default_voice=default_voice)
 
 
 def handoff_body(
@@ -309,21 +540,24 @@ def handoff_body(
     and time (``now``, the handoff by default)."""
     config = admission.connector.get("config") or {}
     voice = admission.voice
-    model = str(config.get("model") or "")
+    model = talk_model(line_model_of(admission.connector), voice)
+    accept: dict[str, Any] = {
+        "instructions": with_call_time(
+            with_briefing(
+                with_engine_rules(voice.instructions, model), admission.briefing
+            ),
+            now,
+        ),
+        "voice": voice.voice,
+    }
+    if voice.speech_eagerness and is_gpt_live(model):
+        accept["speech_eagerness"] = voice.speech_eagerness
     return {
         "session_id": str(admission.session["id"]),
         "provider_session_id": admission.session["provider_session_id"],
         "job_id": str(job_id),
         "model": model,
-        "accept": {
-            "instructions": with_call_time(
-                with_briefing(
-                    with_engine_rules(voice.instructions, model), admission.briefing
-                ),
-                now,
-            ),
-            "voice": voice.voice,
-        },
+        "accept": accept,
         "greeting_instruction": voice.greeting_instruction,
         "idle_instruction": idle_instruction(model),
         "texts": {"fallback": voice.fallback},
@@ -333,6 +567,27 @@ def handoff_body(
         },
         "transfer_target": config.get("transfer_target"),
     }
+
+
+async def _turn_away(admission: LiveAdmission, pods: LivePodClient) -> dict[str, Any]:
+    """The job failed before the talk began: the line ends the call."""
+    session = admission.session
+    try:
+        await pods.reject(
+            str(admission.connector["id"]),
+            str(session["id"]),
+            session["provider_session_id"],
+            REJECT_STATUS,
+        )
+    except Exception as exc:
+        # The driver's own no-job fallback answers a call nobody rejects.
+        logger.warning(
+            "Live session %s not rejected at its pod: %s", session["id"], exc
+        )
+    _, row = await admission.sessions.transition(
+        str(session["id"]), SessionStatus.FAILED, error=admission.failure
+    )
+    return row or {**session, "status": SessionStatus.FAILED}
 
 
 async def hand_off(
@@ -346,6 +601,8 @@ async def hand_off(
     failure marks the session failed (the job sees it ended)."""
     sessions = admission.sessions
     session_id = str(admission.session["id"])
+    if admission.failure is not None:
+        return await _turn_away(admission, pods)
     body = handoff_body(admission, str(job["id"]))
     if automation_id is None:
         context = job.get("context")

@@ -62,8 +62,16 @@ from orchestrator.services.config_overrides import (
     refuse_hidden_values,
     refuse_execution_owned_workspace_keys,
 )
+from orchestrator.schemas.inline_expert import InlineExpertSelection
 from orchestrator.services.default_experts import ExpertSelectionError
 from orchestrator.services.live.instructions import MAX_BRIEFING_CHARS
+from orchestrator.services.live.saved_voice import (
+    VOICE,
+    VOICE_PROMPT,
+    checked_live_shape,
+    live_jobs_project,
+    refuse_voice_outside_live,
+)
 from orchestrator.services.live.start import (
     MAX_PLACE_CHARS,
     LiveStartDependencies,
@@ -75,6 +83,7 @@ from orchestrator.services.session_tool_policy import with_validated_tool_overri
 from orchestrator.services.workspace_defaults_resolution import check_network_choice
 from shared.network_tiers import NetworkTier
 from shared.runtime.core.loader import canonical_config_name
+from shared.runtime.live.live_block import validate_voice_text
 
 logger = logging.getLogger(__name__)
 
@@ -114,7 +123,8 @@ def get_automations_dependencies(request: Request) -> AutomationsDependencies:
 class AutomationJobShape(BaseModel):
     """The job shape an automation fires with beyond its expert and prompt:
     its connectors by alias (``execution.connectors``, as a job request names
-    them) and its workspace. A missing ``workspace`` key is the default; an
+    them), its workspace, and for a live automation the voice its jobs speak
+    with and what that voice should know. A missing ``workspace`` key is the default; an
     explicit ``null`` is no workspace (the job request's tri-state).
 
     Every trigger type takes one. Connectors named here are the job's whole
@@ -126,6 +136,31 @@ class AutomationJobShape(BaseModel):
 
     execution: dict[str, Any] | None = None
     workspace: dict[str, Any] | None = None
+    voice: str | InlineExpertSelection | None = Field(
+        None,
+        description=(
+            "A live automation only. The voice its jobs speak with: the id or the "
+            "name of a stored voice (an expert with driver: live), or one written "
+            'out here as {"inline": ExpertSpec}. Omit it for the expert\'s own '
+            "voice, then the model of the line. Checked when saved, as the "
+            "automation's owner; one that breaks later fails the job of that talk."
+        ),
+    )
+    voice_prompt: str | None = Field(
+        None,
+        description=(
+            "A live automation only. What the voice should know, added after the "
+            "persona and the facts of the expert. Plain text."
+        ),
+    )
+
+    @field_validator("voice", "voice_prompt")
+    @classmethod
+    def _spoken_fields(cls, value: Any) -> Any:
+        if not isinstance(value, str):
+            return value
+        validate_voice_text(value, "voice_prompt")
+        return value.strip() or None
 
     @field_validator("execution")
     @classmethod
@@ -156,6 +191,14 @@ class AutomationJobShape(BaseModel):
             shape["workspace"] = self.workspace
         if primary_connector:
             shape["primary_connector"] = primary_connector
+        if self.voice is not None:
+            shape[VOICE] = (
+                self.voice
+                if isinstance(self.voice, str)
+                else self.voice.model_dump(mode="json", exclude_unset=True)
+            )
+        if self.voice_prompt:
+            shape[VOICE_PROMPT] = self.voice_prompt
         return shape
 
 
@@ -363,6 +406,14 @@ async def _officer_row_bar(
     await require_project_member(request, db, str(row["project_id"]), min_role="owner")
 
 
+#: A change of one of these can make a live automation's voice impossible.
+_VOICE_DEPENDS_ON = {
+    "job_shape",
+    "primary_connector",
+    "expert",
+    "expert_id",
+    "config_override",
+}
 LIVE_TAKEN = "live_connector_taken"
 
 
@@ -379,15 +430,6 @@ def _live_taken(holder: dict[str, Any]) -> HTTPException:
             "automation_name": holder.get("name"),
         },
     )
-
-
-def _live_jobs_project(
-    owner: dict[str, Any] | None, project_id: str | None
-) -> str | None:
-    """The project a live automation's jobs run in: its own, else its owner's
-    default one, where admission puts a job request that names none."""
-    project = project_id or (owner or {}).get("default_project_id")
-    return str(project) if project else None
 
 
 async def _require_available_line(
@@ -453,7 +495,7 @@ async def _require_stored_line(db: Any, row: dict[str, Any]) -> None:
         db,
         str(row.get("trigger_connector_id") or ""),
         owner=owner,
-        project_id=_live_jobs_project(owner, project_id),
+        project_id=live_jobs_project(owner, project_id),
     )
 
 
@@ -489,7 +531,7 @@ async def _live_trigger_connector(
         connectors={primary_connector: connectors[primary_connector]}
     )
     owner = await db.get_user(owner_id)
-    project_id = _live_jobs_project(owner, project_id)
+    project_id = live_jobs_project(owner, project_id)
     ids = await resolve_execution_connectors(
         db, selection, owner_id=owner_id, project_id=project_id
     )
@@ -647,12 +689,25 @@ async def create_automation(
         )
         if body.enabled:
             await _refuse_second_live(dependencies.store, trigger_connector_id)
+        shape = await checked_live_shape(
+            dependencies.store,
+            shape,
+            owner_id=str(caller["id"]),
+            project_id=live_jobs_project(
+                await dependencies.store.get_user(str(caller["id"])), body.project_id
+            ),
+            connector_id=trigger_connector_id,
+            expert=expert,
+            expert_id=body.expert_id,
+            config_override=validated_override,
+        )
     elif body.primary_connector is not None:
         raise HTTPException(
             422,
             "primary_connector belongs to a live automation (the line it answers)",
         )
     else:
+        refuse_voice_outside_live(shape)
         await _check_job_shape(
             dependencies.store,
             owner_id=str(caller["id"]),
@@ -853,6 +908,7 @@ async def update_automation(
     ):
         await _require_stored_line(dependencies.store, row)
     if not live and ({"job_shape", "config_override"} & set(fields)):
+        refuse_voice_outside_live(fields.get("job_shape") or {})
         await _check_job_shape(
             dependencies.store,
             owner_id=str(row["owner_id"]),
@@ -922,6 +978,26 @@ async def update_automation(
     schedule_changed = trigger_changed or bool(
         {"cron_expr", "timezone", "enabled"} & set(fields)
     )
+    if live and trigger_connector_id:
+        enabling = bool(fields.get("enabled")) and not row["enabled"]
+        if enabling or _VOICE_DEPENDS_ON & body.model_fields_set:
+            project_id = str(row["project_id"]) if row.get("project_id") else None
+            shape = await checked_live_shape(
+                dependencies.store,
+                fields.get("job_shape", current_shape),
+                owner_id=str(row["owner_id"]),
+                project_id=live_jobs_project(
+                    await dependencies.store.get_user(str(row["owner_id"])), project_id
+                ),
+                connector_id=trigger_connector_id,
+                expert=fields.get("expert", row["expert"]),
+                expert_id=fields.get("expert_id", row.get("expert_id")),
+                config_override=fields.get(
+                    "config_override", row.get("config_override")
+                ),
+            )
+            if "job_shape" in fields:
+                fields["job_shape"] = shape
     if live:
         if fields.get("enabled", row["enabled"]) and trigger_connector_id:
             await _refuse_second_live(

@@ -31,12 +31,14 @@ from orchestrator.schemas.execution_selection import (
 )
 from orchestrator.schemas.job_create import PUBLIC_JOB_CREATE_FIELDS, JobCreate
 from orchestrator.security.crypto import live_control_token
+from orchestrator.services.config_resolver import resolve_config
 from orchestrator.services.connector_service_images import ServiceImageSettings
 from orchestrator.services.connector_service_launch import endpoint_url
-from orchestrator.services.live import admission, pods
+from orchestrator.services.live import pods
 from orchestrator.services.live.admission import (
     LiveAdmission,
     LiveAdmissionDependencies,
+    frozen_live_voice,
     hand_off,
     handoff_body,
     prepare_live_session,
@@ -72,6 +74,11 @@ from orchestrator.services.live.instructions import (
     with_engine_rules,
 )
 from orchestrator.services.live.pods import LivePodClient, LivePodError, pod_endpoint
+from orchestrator.services.manifest_execution_snapshot import (
+    SNAPSHOT_FORMAT,
+    SRW_ADAPTER,
+)
+from shared.runtime.core.subagent_roster import LiveEntryError
 from shared.runtime.live.contract import MAX_APPEND_CHARS, SessionStatus
 
 # Predates restricted models: grants resolve as an admin's (checks nothing).
@@ -364,9 +371,9 @@ class TestBuildLiveVoice:
         [
             ({"driver": "live"}, "has no live block"),
             ({"driver": "live", "live": "text"}, "has no live block"),
-            ({"live": {"persona": "p"}}, "has no greeting"),
-            ({"live": {"greeting": "   "}}, "has no greeting"),
-            ({"live": {"greeting": 5}}, "has no greeting"),
+            ({"live": {"greeting": 5}}, "live.greeting is text"),
+            ({"live": {"prompt": 5}}, "live.prompt is text"),
+            ({"live": {"voice_prompt": 5}}, "live.voice_prompt is text"),
             ({"live": {"greeting": "g", "voice": 7}}, "voice name"),
             ({"live": {"greeting": "g", "texts": {"fallback": 7}}}, "fallback is text"),
             ({"live": {"greeting": "g", "persona": 7}}, "live.persona is text"),
@@ -640,8 +647,10 @@ class TestRefuseSessionContradictions:
 
 
 # =============================================================================
-# resolve_live_voice against the real resolver
+# The voice a job froze, against the real resolver
 # =============================================================================
+
+VOICE_EXPERT = "00000000-0000-4000-8000-0000000000f1"
 
 
 def _desk_row(config: dict[str, Any]) -> dict[str, Any]:
@@ -656,31 +665,30 @@ def _desk_row(config: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-class TestResolveLiveVoice:
-    @pytest.mark.asyncio
-    async def test_a_partial_override_keeps_the_inherited_live_entry(self):
+def _frozen_agent(
+    config: dict[str, Any], db_refs: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """The ``agent`` block the job's snapshot holds, after its JSON trip."""
+    blob = resolve_config(
+        base_config_name="worker_base",
+        expert_row=_desk_row(config),
+        request_override=None,
+        expert_type="worker",
+        db_refs=db_refs or {},
+    )
+    return json.loads(json.dumps(blob["agent"]))
+
+
+class TestFrozenLiveVoice:
+    def test_a_partial_override_keeps_the_inherited_live_entry(self):
         """The expert sets only `voice.live.{greeting, facts}`; the voice is
         the receptionist's entry with its organisation's greeting and facts."""
-        row = _desk_row(
-            {
-                "subagents": {
-                    "roster": {
-                        "voice": {
-                            "live": {
-                                "greeting": "Hello, this is Example's AI assistant.",
-                                "facts": "Example is open Monday to Friday.",
-                            }
-                        }
-                    }
-                }
-            }
-        )
-        voice = await admission.resolve_live_voice(
-            SimpleNamespace(),
-            config_name="worker_base",
-            expert_id=None,
-            expert_row=row,
-            config_override=None,
+        live = {
+            "greeting": "Hello, this is Example's AI assistant.",
+            "facts": "Example is open Monday to Friday.",
+        }
+        voice = frozen_live_voice(
+            _frozen_agent({"subagents": {"roster": {"voice": {"live": live}}}})
         )
         assert voice.entry == "voice"
         assert "Hello, this is Example's AI assistant." in voice.greeting_instruction
@@ -688,24 +696,53 @@ class TestResolveLiveVoice:
         assert "You are the receptionist" in voice.instructions
         assert voice.voice == "marin"
 
-    @pytest.mark.asyncio
-    async def test_a_live_block_without_a_live_driver_is_refused_by_name(self):
-        row = _desk_row(
-            {
-                "subagents": {
-                    "default": "desk",
-                    "roster": {"desk": {"live": {"greeting": GREETING}}},
-                }
-            }
-        )
-        with pytest.raises(LiveVoiceError) as refused:
-            await admission.resolve_live_voice(
-                SimpleNamespace(),
-                config_name="worker_base",
-                expert_id=None,
-                expert_row=row,
-                config_override=None,
+    def test_a_voice_by_reference_is_the_stored_experts(self):
+        stored = {
+            "id": VOICE_EXPERT,
+            "name": "workshop-voice",
+            "display_name": "Workshop voice",
+            "expert_type": "worker",
+            "config": _entry(voice="ballad", facts="Closed on Mondays."),
+            "prompts": {},
+        }
+        voice = frozen_live_voice(
+            _frozen_agent(
+                {
+                    "subagents": {
+                        "default": "desk",
+                        "roster": {"desk": {"$ref": VOICE_EXPERT}},
+                    }
+                },
+                {VOICE_EXPERT: stored},
             )
+        )
+        assert (voice.entry, voice.voice) == ("desk", "ballad")
+        assert "Closed on Mondays." in voice.instructions
+
+    def test_a_reference_that_was_left_out_is_named(self):
+        agent = _frozen_agent({})
+        agent["subagents"]["roster"] = {}
+        with pytest.raises(LiveVoiceError) as refused:
+            frozen_live_voice(agent)
+        assert "While resolving it" not in str(refused.value)
+        agent["_roster_warnings"] = [
+            f"subagents.roster.desk: $ref {VOICE_EXPERT!r} has no prefetched row"
+        ]
+        with pytest.raises(LiveVoiceError) as refused:
+            frozen_live_voice(agent)
+        assert "This expert has no live voice" in str(refused.value)
+        assert VOICE_EXPERT in str(refused.value)
+
+    def test_a_live_block_without_a_live_driver_is_refused_by_name(self):
+        """The resolver refuses it, so the job is refused at its INSERT."""
+        config = {
+            "subagents": {
+                "default": "desk",
+                "roster": {"desk": {"live": {"greeting": GREETING}}},
+            }
+        }
+        with pytest.raises(LiveEntryError) as refused:
+            _frozen_agent(config)
         assert "subagents.roster.desk.live: requires driver: live" in str(refused.value)
 
 
@@ -750,13 +787,6 @@ def _session_row(**overrides: Any) -> dict[str, Any]:
     return row
 
 
-@pytest.fixture
-def voice_resolved(monkeypatch):
-    resolve = AsyncMock(return_value=_voice())
-    monkeypatch.setattr(admission, "resolve_live_voice", resolve)
-    return resolve
-
-
 async def _prepare(
     db, *, command=None, ids=(CONNECTOR,), datasource_ids=(CONNECTOR,), origin="api"
 ):
@@ -772,10 +802,6 @@ async def _prepare(
         datasource_ids=list(datasource_ids),
         effective_user_id="user-1",
         project_id=PROJECT,
-        config_name="receptionist",
-        expert_id=None,
-        expert_row=None,
-        config_override={"autonomy": "full"},
         dependencies=dependencies,
     )
     return result, resolve_refs
@@ -783,16 +809,15 @@ async def _prepare(
 
 class TestPrepareLiveSession:
     @pytest.mark.asyncio
-    async def test_a_plain_job_needs_nothing(self, voice_resolved):
+    async def test_a_plain_job_needs_nothing(self):
         db = _Db(connector=None, rows=[])
         result, resolve_refs = await _prepare(db, command=JobCreate(description="x"))
         assert result is None
         resolve_refs.assert_not_awaited()
         db.get_datasource.assert_not_awaited()
-        voice_resolved.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_a_new_session_is_ensured_and_admitted(self, voice_resolved):
+    async def test_a_new_session_is_ensured_and_admitted(self):
         db = _Db(connector=_connector(), rows=[_session_row()])
         result, resolve_refs = await _prepare(db, origin="manifest")
         assert isinstance(result, LiveAdmission)
@@ -801,7 +826,8 @@ class TestPrepareLiveSession:
             "connector_id": CONNECTOR,
             "provider_session_id": "rtc_1",
         }
-        assert result.voice == _voice()
+        # The voice is read when the job is created, from what it froze.
+        assert result.voice is None
         # Only the session's alias is resolved, in the caller's scope.
         selection = resolve_refs.await_args.args[0]
         assert list(selection.connectors) == ["tel"]
@@ -813,24 +839,15 @@ class TestPrepareLiveSession:
         insert = db.conn.fetchrow.await_args_list[0].args
         assert "INSERT INTO live_sessions" in insert[0]
         assert insert[1:] == (UUID(CONNECTOR), "rtc_1", "manifest", "sip", "{}")
-        assert voice_resolved.await_args.kwargs["config_name"] == "receptionist"
-        assert voice_resolved.await_args.kwargs["config_override"] == {
-            "autonomy": "full"
-        }
 
     @pytest.mark.asyncio
-    async def test_an_unnamed_voice_takes_the_lines_catalog_voice(self, monkeypatch):
-        monkeypatch.setattr(
-            admission,
-            "resolve_live_voice",
-            AsyncMock(return_value=_voice(voice=DEFAULT_VOICE, voice_named=False)),
-        )
+    async def test_the_lines_catalog_voice_is_read_ahead(self):
         db = _Db(connector=_connector(model="cascade-cpu"), rows=[_session_row()])
         db.resolve_catalog_model = AsyncMock(
             return_value={"params_json": {"adapter": "openai-live", "voice": "10"}}
         )
         result, _ = await _prepare(db)
-        assert result.voice.voice == "10"
+        assert result.line_voice == "10"
         db.resolve_catalog_model.assert_awaited_once_with(
             "cascade-cpu", capability="live_voice"
         )
@@ -838,25 +855,17 @@ class TestPrepareLiveSession:
         db = _Db(connector=_connector(), rows=[_session_row()])
         db.resolve_catalog_model = AsyncMock(side_effect=RuntimeError("down"))
         result, _ = await _prepare(db)
-        assert result.voice.voice == DEFAULT_VOICE
+        assert result.line_voice is None
 
     @pytest.mark.asyncio
-    async def test_the_experts_voice_needs_no_catalog_lookup(self, voice_resolved):
-        db = _Db(connector=_connector(), rows=[_session_row()])
-        db.resolve_catalog_model = AsyncMock()
-        result, _ = await _prepare(db)
-        assert result.voice.voice == "cedar"
-        db.resolve_catalog_model.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_an_existing_ringing_session_is_reused(self, voice_resolved):
+    async def test_an_existing_ringing_session_is_reused(self):
         db = _Db(connector=_connector(), rows=[None, _session_row(status="active")])
         result, _ = await _prepare(db)
         assert result.session["status"] == "active"
         assert db.conn.fetchrow.await_count == 2
 
     @pytest.mark.asyncio
-    async def test_a_connector_outside_the_jobs_connectors_is_403(self, voice_resolved):
+    async def test_a_connector_outside_the_jobs_connectors_is_403(self):
         db = _Db(connector=_connector(), rows=[_session_row()])
         with pytest.raises(HTTPException) as error:
             await _prepare(db, datasource_ids=[str(uuid4())])
@@ -864,7 +873,7 @@ class TestPrepareLiveSession:
         db.conn.fetchrow.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_an_unresolved_alias_is_403(self, voice_resolved):
+    async def test_an_unresolved_alias_is_403(self):
         db = _Db(connector=_connector(), rows=[])
         with pytest.raises(HTTPException) as error:
             await _prepare(db, ids=())
@@ -872,37 +881,22 @@ class TestPrepareLiveSession:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("ds_type", ["postgresql", "generic", None])
-    async def test_a_connector_of_no_live_driver_is_422(self, voice_resolved, ds_type):
+    async def test_a_connector_of_no_live_driver_is_422(self, ds_type):
         db = _Db(connector=_connector(ds_type), rows=[])
         with pytest.raises(HTTPException) as error:
             await _prepare(db)
         assert error.value.status_code == 422
         assert "not a live connector" in error.value.detail
-        voice_resolved.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_a_vanished_connector_is_422(self, voice_resolved):
+    async def test_a_vanished_connector_is_422(self):
         db = _Db(connector=None, rows=[])
         with pytest.raises(HTTPException) as error:
             await _prepare(db)
         assert error.value.status_code == 422
 
     @pytest.mark.asyncio
-    async def test_an_expert_without_a_live_voice_is_422(self, monkeypatch):
-        monkeypatch.setattr(
-            admission,
-            "resolve_live_voice",
-            AsyncMock(side_effect=LiveVoiceError("This expert has no live voice")),
-        )
-        db = _Db(connector=_connector(), rows=[_session_row()])
-        with pytest.raises(HTTPException) as error:
-            await _prepare(db)
-        assert error.value.status_code == 422
-        assert error.value.detail == "This expert has no live voice"
-        db.conn.fetchrow.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_an_already_bound_session_is_409(self, voice_resolved):
+    async def test_an_already_bound_session_is_409(self):
         db = _Db(connector=_connector(), rows=[None, _session_row(job_id=uuid4())])
         with pytest.raises(HTTPException) as error:
             await _prepare(db)
@@ -911,7 +905,7 @@ class TestPrepareLiveSession:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("status", ["ended", "rejected", "failed"])
-    async def test_a_session_that_is_over_is_409(self, voice_resolved, status):
+    async def test_a_session_that_is_over_is_409(self, status):
         db = _Db(connector=_connector(), rows=[None, _session_row(status=status)])
         with pytest.raises(HTTPException) as error:
             await _prepare(db)
@@ -920,27 +914,92 @@ class TestPrepareLiveSession:
         assert status in error.value.detail["message"]
 
 
+def _frozen_row(agent: dict[str, Any]) -> dict[str, Any]:
+    """The job's ``srw_execution_specs`` row, as ``create_job`` wrote it."""
+    private = {
+        "format": SNAPSHOT_FORMAT,
+        "resolved": {"agent": agent},
+        "policy": {"phases": True},
+    }
+    return {
+        "work_kind": "Job",
+        "harness_adapter": SRW_ADAPTER,
+        "resolved": {
+            "spec": {
+                "execution": {"expert": {"inline": {"runtime": {"config": private}}}}
+            }
+        },
+    }
+
+
+def _agent(**live: Any) -> dict[str, Any]:
+    return {"phases": True, "subagents": {"roster": {"desk": _entry(**live)}}}
+
+
+@contextlib.asynccontextmanager
+async def _same_connection(_conn: Any):
+    yield
+
+
 class TestOnCreated:
-    def _admission(self, bound: bool) -> LiveAdmission:
-        sessions = SimpleNamespace(bind_job=AsyncMock(return_value=bound))
+    def _admission(self, bound: bool = True, **fields: Any) -> LiveAdmission:
         return LiveAdmission(
             session=_session_row(),
             connector=_connector(),
-            voice=_voice(),
-            sessions=sessions,
+            sessions=SimpleNamespace(
+                bind_job=AsyncMock(return_value=bound),
+                db=SimpleNamespace(using_connection=_same_connection),
+            ),
+            **fields,
         )
 
+    @staticmethod
+    def _conn(agent: dict[str, Any]) -> Any:
+        return SimpleNamespace(fetchrow=AsyncMock(return_value=_frozen_row(agent)))
+
     @pytest.mark.asyncio
-    async def test_binds_on_the_jobs_connection(self):
-        live = self._admission(True)
-        conn = object()
+    async def test_reads_the_frozen_voice_and_binds_on_the_jobs_connection(self):
+        live = self._admission()
+        conn = self._conn(_agent(voice="ballad"))
         await live.on_created(conn, JOB)
+        assert (live.voice.entry, live.voice.voice) == ("desk", "ballad")
+        assert conn.fetchrow.await_args.args[1:] == ("Job", UUID(JOB))
         live.sessions.bind_job.assert_awaited_once_with(conn, UUID(SESSION), JOB)
+
+    @pytest.mark.asyncio
+    async def test_the_lines_voice_only_where_the_expert_names_none(self):
+        live = self._admission(line_voice="10")
+        await live.on_created(self._conn(_agent()), JOB)
+        assert live.voice.voice == "10"
+        live = self._admission(line_voice="10")
+        await live.on_created(self._conn(_agent(voice="ballad")), JOB)
+        assert live.voice.voice == "ballad"
+        live = self._admission()
+        await live.on_created(self._conn(_agent()), JOB)
+        assert live.voice.voice == DEFAULT_VOICE
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("agent", "message"),
+        [
+            ({"phases": True, "subagents": {"roster": {}}}, "no live voice"),
+            ({**_agent(), "phases": False}, "without phases"),
+        ],
+    )
+    async def test_a_job_that_cannot_talk_is_422_and_binds_nothing(
+        self, agent, message
+    ):
+        live = self._admission()
+        with pytest.raises(HTTPException) as error:
+            await live.on_created(self._conn(agent), JOB)
+        assert error.value.status_code == 422
+        assert message in error.value.detail
+        live.sessions.bind_job.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_a_session_bound_meanwhile_is_409(self):
         with pytest.raises(HTTPException) as error:
-            await self._admission(False).on_created(object(), JOB)
+            await self._admission(False).on_created(self._conn(_agent()), JOB)
         assert error.value.status_code == 409
         assert error.value.detail["code"] == "live_session_bound"
 

@@ -502,6 +502,7 @@ To try again after such an answer or after `fire_limit`, use a new
 | Status | `code` | Meaning |
 |---|---|---|
 | `409` | `not_live`, `automation_paused`, `no_line`, `no_live_voice_model` | The automation takes no talk: it has another trigger, is paused, or its line or the line's voice is gone. |
+| `409` | `voice_refused` | The voice the job would speak with cannot be used: it is gone, not shared with the automation's owner, or its model is off, restricted or made for another kind of line. The message names it. |
 | `409` | `fire_limit` | `max_fires_per_day` is reached. |
 | `409` | `busy` | Every place at the voice is taken. Try again later. |
 | `409` | `audio_socket_off`, `no_audio_socket` | Talks from a page are off in this installation, or its voice gateway is too old for them. |

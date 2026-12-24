@@ -17,6 +17,7 @@ from typing import Any
 from shared.connectors.builtin import tool_categories
 from shared.permission_modes import PERMISSION_MODES, normalize_permission_mode
 from shared.runtime.core.model_access import model_allowed, refusal_reason
+from shared.runtime.live.live_block import VOICE_KEYS, engine_models
 
 _AUTONOMY_ORDER = ["dependent", "guided", "partial", "review", "full"]
 _PERMISSION_ORDER = list(PERMISSION_MODES)
@@ -376,6 +377,11 @@ def _fragment_models(fragment: dict) -> list[str]:
     for v in candidates:
         if isinstance(v, str) and v and v != _INHERIT_MODEL:
             out.append(v)
+    # What a voice is made of: a stored voice's own block and a live entry's
+    # (browser_live_talk.md §4.11 "Who may use what"). Not a model slot: the
+    # dispatch writes no key there.
+    for holder in (fragment, *(entry for _name, entry in _roster_entries(fragment))):
+        out.extend(engine_models(holder.get("live")))
     return out
 
 
@@ -621,6 +627,13 @@ def strip_to_grants(fragment: dict, grants: dict) -> tuple[dict, list[str]]:
             _drop_model_pin(subagents.get("llm"))
             for _name, entry in _roster_entries(out):
                 _drop_model_pin(entry.get("llm"))
+                # A live entry loses its whole own voice, engine and prompt,
+                # and speaks with the line's model. A voice itself keeps its
+                # engine: without one it is nothing, so its copy is refused.
+                live = entry.get("live")
+                if any(not model_allowed(m, grants) for m in engine_models(live)):
+                    for key in VOICE_KEYS:
+                        _drop_key(live, key)
         dropped.append("model_selection")
     if "autonomy_ceiling" in flagged:
         _drop_key(out, "autonomy")

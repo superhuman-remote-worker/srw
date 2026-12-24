@@ -1,0 +1,46 @@
+{
+  "back_office": {
+    "briefing": "\n\nThe voice was briefed with these facts. It answers what they cover by itself and hands you everything else; rely on them in your answers too.\n<voice_facts>\nOpen from nine to five.\n</voice_facts>",
+    "entry": "voice"
+  },
+  "order": [
+    "voice"
+  ],
+  "subagents": {
+    "default": null,
+    "llm": {},
+    "roster": {
+      "voice": {
+        "_ref": "11111111-1111-4111-8111-111111111111",
+        "_ref_kind": "db",
+        "_ref_name": "workshop-voice",
+        "agent_id": "voice",
+        "description": "The caller.",
+        "display_name": "Workshop Voice",
+        "driver": "live",
+        "live": {
+          "facts": "Open from nine to five.",
+          "greeting": "Workshop two, an AI assistant speaking.",
+          "persona": "You answer for a bicycle workshop.",
+          "voice": "cedar"
+        },
+        "llm": {
+          "_inherit_llm": true,
+          "model": "golden-model-a"
+        },
+        "tags": [
+          "worker"
+        ]
+      }
+    }
+  },
+  "voice": {
+    "entry": "voice",
+    "fallback": "Tell the caller: I have noted your request. A colleague will get back to you as soon as possible.",
+    "greeting_instruction": "Greet the caller now with exactly these words, then listen: \"Workshop two, an AI assistant speaking.\"",
+    "instructions": "You answer for a bicycle workshop.\n\n## Facts\nOpen from nine to five.\n\n<SRW's rules>",
+    "voice": "cedar",
+    "voice_named": true
+  },
+  "warnings": null
+}
