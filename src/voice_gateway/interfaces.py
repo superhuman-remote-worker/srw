@@ -36,6 +36,23 @@ class AudioPort(Protocol):
         ...
 
 
+class Display(Protocol):
+    """What a way in can show beside the sound. A page sets ``Session.display``
+    when it connects; a phone has none. Calls never block and never raise."""
+
+    def state(self, state: str) -> None:
+        """``listening``, ``thinking`` or ``speaking``; only when it changes."""
+        ...
+
+    def transcript(self, item_id: str, speaker: str, text: str, final: bool) -> None:
+        """One piece of what ``user`` or ``assistant`` said."""
+        ...
+
+    def error(self, code: str, message: str, fatal: bool) -> None:
+        """Something failed; the talk goes on unless ``fatal``."""
+        ...
+
+
 class CallSource(Protocol):
     """The real call's controls. Sources enter through Gateway.incoming_call().
 
@@ -49,7 +66,12 @@ class CallSource(Protocol):
 
 
 class Engine(Protocol):
-    """One engine per call; emit through Session's transcript/delegate/dtmf/usage."""
+    """One engine per call; emit through Session's transcript/delegate/dtmf/usage,
+    show its state with ``status`` and report failures with ``problem``/``fail``.
+
+    An engine that can be quietened by hand also defines
+    ``async def interrupt(session)``: stop speaking, as if the person had
+    spoken over it."""
 
     async def start(self, session: Session, accept_body: dict) -> None: ...
     async def append(
