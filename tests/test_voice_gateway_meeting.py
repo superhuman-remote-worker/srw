@@ -198,9 +198,7 @@ def test_the_page_names_every_code_reason_and_message():
         assert f"`{state}`" in text
     # The create call's own refusals.
     create = Path(server.__file__).read_text()
-    create = create[
-        create.index("async def create(") : create.index("async def control(")
-    ]
+    create = create[create.index("async def create(") : create.index("async def push(")]
     refusals = re.findall(r'\d{3},\s*"(\w+)"', create)
     assert "session_mismatch" in refusals
     for code in {*refusals, "already_connected", "session_over", "busy"}:

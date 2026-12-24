@@ -35,6 +35,8 @@ from voice_gateway.server import Gateway
 DATA = Path(__file__).parent / "live_voice"
 VOICES = json.loads((DATA / "voices.json").read_text())
 NAMES = [voice["name"] for voice in VOICES]
+#: A voice and its backup, each put together or installed.
+PAIRS = json.loads((DATA / "two_voices.json").read_text())
 #: The three stages of the voice whose talking model takes one talk.
 PUSH = VOICES[0]["push"]
 OWN = {"session": {**ACCEPT["session"], "model": "own:front-desk"}}
@@ -168,9 +170,8 @@ async def page(monkeypatch):
     monkeypatch.setattr(cascade, "preload", lambda: None)
     monkeypatch.setattr(cascade, "available", lambda: True)
     channel = Page()
-    monkeypatch.setattr(
-        cascade.CascadeFactory, "__call__", lambda self: channel.talker()
-    )
+    for voice in (cascade.CascadeFactory, cascade.WithBackup):
+        monkeypatch.setattr(voice, "__call__", lambda self: channel.talker())
     await channel.open()
     channel.gateway.own_voices = True
     yield channel
@@ -203,7 +204,7 @@ async def test_a_talk_gets_the_voice_pushed_while_it_rings(page):
     response = await page.post(other, "accept", OWN)
     assert (await response.json())["error"]["code"] == "model_not_found"
     listed = await (await page.api.get("/v1/models")).json()
-    assert listed["pipeline"] == 1
+    assert listed["pipeline"] == 2
     assert [model["id"] for model in listed["data"]] == ["talker"]
 
 
@@ -418,6 +419,151 @@ async def test_a_create_says_plainly_which_voice_it_wants(page, body):
     status, answer = await create(page, **body)
     assert (status, answer["error"]["code"]) == (400, "invalid_pipeline")
     assert SID not in page.gateway.sessions
+
+
+# -- a backup voice ----------------------------------------------------------------------------
+
+
+def with_backup(change: dict | None = None, **backup) -> dict:
+    """``PUSH`` with a backup on other servers; ``change`` is one line of a
+    change to the whole message."""
+    part = {**copy.deepcopy(VOICES[1]["push"]), "instructions": "Speak calmly."}
+    for stage in ("stt", "llm", "tts"):
+        part[stage]["base_url"] = f"http://night-{stage}.example/v1"
+    message = {**PUSH, "backup": {**part, "model": "own:night-desk", **backup}}
+    return changed(message, change) if change else message
+
+
+def install(page, name: str, max_talks: int | None = None, **llm) -> None:
+    """A cascade that stands in the gateway's configuration."""
+    base = f"http://{name}.example/v1"
+    raw = {stage: {"base_url": base, "model": "m"} for stage in ("stt", "llm", "tts")}
+    raw["llm"] |= llm
+    raw["tts"]["voice"] = "speaker-1"
+    if max_talks:
+        raw["llm"]["max_talks"] = max_talks
+    settings = cascade.parse_settings(name, raw)
+    page.gateway.engines[name] = cascade.CascadeFactory(settings)
+    page.gateway.places.needs[name] = {
+        server: most for server, most in page.gateway.engines[name].servers
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pair", PAIRS, ids=[pair["name"] for pair in PAIRS])
+async def test_a_voice_and_its_backup_are_taken_in_every_pair(page, pair):
+    install(page, "cascade-gpu")
+    install(page, "cascade-cpu")
+    session = await page.ring()
+    used = {} if pair["voice"] is None else VOICES[pair["voice"]]["push"]
+    message = {**used, **pair["message"]}
+    assert await push(page, session, message) == (200, None)
+    voice = session.pushed[message["model"]]
+    assert voice.first.name == message["model"]
+    assert voice.backup.name == message["backup"]["model"]
+    assert voice.accept["session"] == {
+        "instructions": message["backup"]["instructions"],
+        "audio": {"output": {"voice": message["backup"].get("voice", "")}},
+    }
+    accept = {"session": {**ACCEPT["session"], "model": message["model"]}}
+    assert (await page.post(session, "accept", accept)).status == 200
+
+
+@pytest.mark.asyncio
+async def test_a_backup_the_gateway_does_not_have_is_named(page):
+    page.gateway.engines["echo"] = lambda: None
+    session = await page.ring()
+    installed = {"model": "nobody", "instructions": ""}
+    unknown = "model_not_found"
+    status, code, _, param = await push(page, session, {**PUSH, "backup": installed})
+    assert (status, code, param) == (400, unknown, "backup.model")
+    first = {"model": "nobody", "backup": {"model": "talker", "instructions": ""}}
+    status, code, _, param = await push(page, session, first)
+    assert (status, code, param) == (400, unknown, "model")
+    # A profile that is no cascade can neither hand a talk over nor take one.
+    no_cascade = {**PUSH, "backup": {"model": "echo", "instructions": ""}}
+    status, code, message, param = await push(page, session, no_cascade)
+    assert (status, code, param) == (400, "invalid_pipeline", "backup.model")
+    assert session.state == "ringing" and not session.pushed
+
+
+@pytest.mark.asyncio
+async def test_the_backups_instructions_are_checked_before_the_talk(page):
+    session = await page.ring()
+    small = {"set": ["backup.llm.context_window", 4096]}
+    message = with_backup(small, instructions="Zimmer 47 ist frei. " * 1000)
+    status, code, _, param = await push(page, session, message)
+    assert (status, code, param) == (
+        400,
+        "instructions_too_long",
+        "backup.instructions",
+    )
+    assert session.state == "ringing" and not session.pushed
+    assert await push(page, session, with_backup(small)) == (200, None)
+
+
+@pytest.mark.asyncio
+async def test_a_first_voice_without_room_does_not_end_a_talk_with_a_backup(page):
+    session = await page.ring()
+    small = with_backup({"set": ["llm.context_window", 4096]})
+    assert await push(page, session, small) == (200, None)
+    long = {"session": {**OWN["session"], "instructions": "Zimmer 47. " * 2000}}
+    assert (await page.post(session, "accept", long)).status == 200
+
+
+@pytest.mark.asyncio
+async def test_both_voices_hold_their_places_from_the_push_on(page):
+    first, second, third = [await page.ring() for _ in range(3)]
+    one_talk = with_backup({"set": ["backup.llm.max_talks", 1]})
+    assert await push(page, first, one_talk) == (200, None)
+    # Only the backup has no place: SRW may take the talk without one.
+    free = changed(one_talk, {"set": ["llm.base_url", "http://other.example/v1"]})
+    status, code, _, param = await push(page, second, free)
+    assert (status, code, param) == (409, "busy", "backup")
+    assert not second.pushed and set(second.places) == {"the gateway"}
+    del free["backup"]
+    assert await push(page, second, free) == (200, None)
+    # The used voice has none: that is another answer.
+    status, code, _, param = await push(page, third, one_talk)
+    assert (status, code, param) == (409, "busy", None)
+    await page.post(first, "accept", OWN)
+    assert (await push(page, third, one_talk))[1] == "busy"
+    await page.post(first, "hangup")
+    assert await push(page, third, one_talk) == (200, None)
+
+
+@pytest.mark.asyncio
+async def test_a_server_both_voices_use_counts_once(page):
+    server = PUSH["llm"]["base_url"]
+    shared = with_backup({"set": ["backup.llm.base_url", server]})
+    session = await page.ring()
+    assert await push(page, session, shared) == (200, None)  # its max_talks is 1
+    assert (await page.post(session, "accept", OWN)).status == 200
+
+
+@pytest.mark.asyncio
+async def test_after_the_switch_only_the_backups_places_are_held(page):
+    session, waiting = await page.ring(), await page.ring()
+    message = with_backup({"set": ["backup.llm.max_talks", 1]})
+    await push(page, session, message)
+    await page.post(session, "accept", OWN)
+    assert (await push(page, waiting))[1] == "busy"
+    backup = session.pushed["own:front-desk"].backup
+    session.use_only(backup.name, backup.servers)
+    assert await push(page, waiting) == (200, None)
+    late = await page.ring()
+    alone = {k: v for k, v in message["backup"].items() if k != "instructions"}
+    assert (await push(page, late, alone))[1] == "busy"
+
+
+@pytest.mark.asyncio
+async def test_the_last_message_counts_with_or_without_a_backup(page):
+    session = await page.ring()
+    await push(page, session, with_backup())
+    assert await push(page, session) == (200, None)
+    (voice,) = session.pushed.values()
+    assert isinstance(voice, cascade.CascadeFactory)
+    assert not [server for server in session.places if "night-" in server]
 
 
 # -- what the gateway keeps ------------------------------------------------------------------

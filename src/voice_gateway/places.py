@@ -78,17 +78,23 @@ class Places:
         session: Session,
         model: str | None,
         servers: Iterable[tuple[str, int | None]] | None = None,
+        backup: Iterable[tuple[str, int | None]] = (),
     ) -> None:
         """Give ``session`` a place at every server of the profile ``model``,
         or refuse it. Before the accept the profile may be unknown: then one
         that has room must exist, and the accept decides. ``servers`` are those
         of the talk's own voice and stand for a profile's; none yet: only a
-        place at the gateway."""
+        place at the gateway. The servers of its ``backup`` voice count from
+        now on too, or the talk might find them full when it needs them."""
+        param = None
         if servers is None and model is None and len(self.needs) == 1:
             (model,) = self.needs
         if servers is not None or model is not None:
             needs = self.needs[model] if servers is None else _needs(servers)
             full = self._full(session, needs)
+            if backup and not full:
+                needs = _needs([*(servers or ()), *backup])
+                full, param = self._full(session, needs), "backup"
         else:
             needs = _needs(())
             full_at = [self._full(session, each) for each in self.needs.values()]
@@ -100,7 +106,10 @@ class Places:
                 ", ".join(f"{limit} talks at {at}" for at, limit in full.items()),
             )
             raise ProtocolError(
-                409, "busy", "Every place for a talk is taken. Please try again later."
+                409,
+                "busy",
+                "Every place for a talk is taken. Please try again later.",
+                param,
             )
         session.places = needs
 

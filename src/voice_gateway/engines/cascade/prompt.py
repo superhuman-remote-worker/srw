@@ -147,6 +147,17 @@ def exact_words(content: str) -> str | None:
 
 #: How a note begins that the voice keeps in mind and does not say.
 FOR_LATER = "Back office note for later replies (do not answer it now): "
+#: A request another voice handed on before this one took over the talk.
+STILL_OPEN = FOR_LATER + (
+    "the back office is already working on this request and its answer will "
+    "follow, do not hand it on again: "
+)
+#: What a voice is told that takes over in the middle of a reply.
+BROKE_OFF = (
+    "A technical fault cut your last reply off after these words. Go on from "
+    "there in one or two short sentences, without repeating what you said and "
+    "without mentioning the fault."
+)
 
 
 def note(kind: str, content: str) -> str:
