@@ -1695,6 +1695,33 @@
         "modelMaximum": "Model maximum"
       },
       "deleteConfirm": "Delete \"{{label}}\" from the catalog?",
+      "requestFields": {
+        "label": "Request fields (JSON, optional)",
+        "hint": "Sent with every request to this model, on top of what SRW sends, e.g. {\"service_tier\": \"ultrafast\"}. They win over the settings of an expert or a job. Give the model its own price too.",
+        "notAnObject": "The request fields must be a JSON object, for example {\"service_tier\": \"ultrafast\"}.",
+        "mark": "Request fields",
+        "openLabel": "Request fields of {{label}}: {{fields}}. Edit.",
+        "added": "{{label}} was added. Good to know:",
+        "savedWithWarnings": "Saved. Please read the notes under the request fields.",
+        "warning": {
+          "overrides_temperature": "“{{field}}” sets the temperature. What an expert, a job or a voice sets for it has no effect with this model.",
+          "overrides_top_p": "“{{field}}” sets top_p. What an expert, a job or a voice sets for it has no effect with this model.",
+          "overrides_length": "“{{field}}” sets the longest reply. What an expert, a job or a voice sets for it has no effect with this model.",
+          "overrides_thinking": "“{{field}}” sets how much the model thinks. What an expert, a job or a voice sets for it has no effect with this model.",
+          "no_price": "The model has no price of its own, so its calls are shown without a price. Set one in the Pricing column."
+        }
+      },
+      "ownPrice": {
+        "option": "Its own price",
+        "input": "Input, USD per million tokens",
+        "output": "Output, USD per million tokens",
+        "cachedInput": "Cached input (optional)",
+        "cacheWrite": "Cache write (optional)",
+        "hint": "All four are in USD per million tokens. Without a price for cached input or cache writes, those tokens cost as much as input.",
+        "invalid": "Enter the input and the output price as numbers with a decimal point, e.g. 0.3.",
+        "cellHint": "The price set for this model, in USD per million tokens: input / output.",
+        "notFromId": "This model has request fields, which can change what a call costs. So it is not priced from its model ID: its calls are shown without a price until you set one."
+      },
       "edit": {
         "title": "Edit model",
         "openLabel": "Edit {{label}}",

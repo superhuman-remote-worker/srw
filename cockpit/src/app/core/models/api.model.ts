@@ -1106,6 +1106,10 @@ export interface CatalogModel {
   context_window_source: 'explicit' | 'family_default';
   reasoning_level: string | null;
   params_json: Record<string, unknown> | null;
+  /** What the row adds to every request (`params_json.request_fields`). Read-only here. */
+  request_fields?: Record<string, unknown> | null;
+  /** The settings those fields override, and a missing price. Read-only, computed server-side. */
+  request_fields_warnings?: CatalogRequestFieldsWarning[];
   enabled: boolean;
   seeded_from: string | null;
   notes: string | null;
@@ -1132,6 +1136,22 @@ export interface CatalogModel {
   maker?: ModelMaker | null;
   /** The key that applies while `color` is null. Read-only. */
   default_color?: ModelColorKey;
+}
+
+/** Something to know about a row's request fields; `message` is English. */
+export interface CatalogRequestFieldsWarning {
+  code: string;
+  /** The field it is about, '' for the row as a whole. */
+  field: string;
+  message: string;
+}
+
+/** A row's own price in USD per million tokens (`params_json.rate_usd_per_million_tokens`). */
+export interface CatalogRowPrices {
+  input: number;
+  output: number;
+  cached_input?: number;
+  cache_write?: number;
 }
 
 export type CatalogModelAccessFlag = 'everyone' | 'restricted';
