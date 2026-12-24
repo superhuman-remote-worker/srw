@@ -537,7 +537,7 @@ class Sweeps(asyncio.Event):
         raise asyncio.TimeoutError()
 
 
-async def run_the_detector(database, case, monkeypatch, *, sweeps, pause):
+async def run_the_detector(database, case, monkeypatch, *, sweeps, pause, limit=0.3):
     shutdown = Sweeps(pause=pause)
     store = _mock_db(shutdown)
     done = 0
@@ -555,7 +555,7 @@ async def run_the_detector(database, case, monkeypatch, *, sweeps, pause):
     )
     store.get_thread = database.get_thread
     monkeypatch.setattr(detector, "_offline_retirement_backoff", {})
-    monkeypatch.setattr(detector, "STATELESS_END_SETTLEMENT_SWEEP_SECONDS", 0.3)
+    monkeypatch.setattr(detector, "STATELESS_END_SETTLEMENT_SWEEP_SECONDS", limit)
     monkeypatch.setattr(detector, "PINNED_RETIREMENT_POLL_SECONDS", 60.0)
     await asyncio.wait_for(
         detector.stale_agent_detector(

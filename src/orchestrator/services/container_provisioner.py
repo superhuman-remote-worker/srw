@@ -123,6 +123,10 @@ from orchestrator.services.workspace_startup_gate import (
     network_gate_passed_at,
     startup_gate_from_env,
 )
+from orchestrator.services.snapshot_service import (
+    SnapshotStoreUnreachable,
+    snapshot_store_unreachable,
+)
 from orchestrator.services.stateless_workspace_gate import thread_metadata_object
 from orchestrator.services.managed_repository_process_retirement import (
     retire_managed_repository_processes,
@@ -1248,6 +1252,8 @@ class ContainerProvisioner:
         self._held_session_end_page: int = 0
         # Stopped Pods that wait for an answer of the snapshot store: named once.
         self._stopped_pods_without_an_answer: set[str] = set()
+        # The store did not answer in this pass of the clean-up.
+        self._store_is_silent: bool = False
         # rclone-backed cloud workspaces are the default container path. They
         # need FUSE inside the workspace pod because the agent shell runs there.
         self._fuse_enabled: bool = _env_flag("WORKSPACE_FUSE_ENABLED", True)
@@ -10189,20 +10195,24 @@ class ContainerProvisioner:
     ) -> bool:
         """Whether the End of a Session whose Pod has stopped left no snapshot
         in the store: once the Pod is settled, nothing can record it. True
-        without a store; False while the store gives no answer."""
+        without a store; False while the store gives no answer. A store that
+        cannot be reached is asked once in a pass: the wait for each further
+        Pod would hold up the clean-up and what comes after it."""
 
         try:
             generation = session_end_snapshot_generation(
                 owner.id, thread_metadata_object(await self._db.get_thread(owner.id))
             )
-            stored = (
-                generation is not None
-                and self._snapshot_service is not None
-                and await self._snapshot_service.terminal_snapshot_is_stored(
+            stored = False
+            if generation is not None and self._snapshot_service is not None:
+                if self._store_is_silent:
+                    raise SnapshotStoreUnreachable("no answer for a Pod before it")
+                stored = await self._snapshot_service.terminal_snapshot_is_stored(
                     owner.id, entity_type="threads", terminal_generation=generation
                 )
-            )
         except Exception as exc:
+            if snapshot_store_unreachable(exc):
+                self._store_is_silent = True
             if runtime not in self._stopped_pods_without_an_answer:
                 self._stopped_pods_without_an_answer.add(runtime)
                 logger.warning(
@@ -10210,7 +10220,7 @@ class ContainerProvisioner:
                     "up a drain of its node: whether the snapshot of its home "
                     "folder is in the store could not be asked (%s)",
                     owner.id,
-                    type(exc).__name__,
+                    str(exc) or type(exc).__name__,
                 )
             return False
         self._stopped_pods_without_an_answer.discard(runtime)
@@ -10803,6 +10813,7 @@ class ContainerProvisioner:
     ) -> dict[str, int]:
         """Boundedly retry durable cleanup intents after process restart."""
 
+        self._store_is_silent = False
         # The rollout flag controls discovery/start of autonomous historical
         # work.  It must not strand a generation that an explicit lifecycle
         # request already committed before its process crashed.

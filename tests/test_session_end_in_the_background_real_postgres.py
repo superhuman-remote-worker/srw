@@ -503,6 +503,7 @@ async def test_a_stopped_pod_waits_until_the_store_answers(
         "hold up a drain of its node: whether the snapshot of its home folder is "
         "in the store could not be asked"
     )
+    assert error is None or f"({error})" in warning
 
     case.store.error = None
     case.service._available = True
@@ -514,6 +515,43 @@ async def test_a_stopped_pod_waits_until_the_store_answers(
     else:
         assert await hold.clean_up(case) == hold.DONE
         assert "pod" not in case.cluster.objects
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error", (EndpointConnectionError(endpoint_url="http://store"), TimeoutError())
+)
+async def test_a_store_that_does_not_answer_is_asked_once_in_a_pass(
+    database, actor, monkeypatch, caplog, error
+):
+    cases = [
+        await hold.end_without_a_snapshot(database, actor, monkeypatch)
+        for _ in range(3)
+    ]
+    case = cases[0]
+    # One clean-up sees all three; each fake cluster knows only its own Pod.
+    monkeypatch.setattr(
+        case.provisioner, "_workspace_pod_has_stopped", AsyncMock(return_value=True)
+    )
+    three_left = {"settled": 0, "superseded": 0, "retryable": 3}
+    case.store.error = error
+
+    with caplog.at_level(logging.WARNING, logger=provisioning.__name__):
+        assert await hold.clean_up(case) == three_left
+        assert len(case.store.asked) == 1
+        assert await hold.clean_up(case) == three_left
+        assert len(case.store.asked) == 2
+
+    # Each Pod is named, once.
+    said = warnings(caplog, provisioning)
+    assert len(said) == 3
+    for other in cases:
+        assert sum(other.thread_id in warning for warning in said) == 1
+
+    # A refusal is an answer, and comes at once.
+    case.store.error = _refused("403")
+    assert await hold.clean_up(case) == three_left
+    assert len(case.store.asked) == 5
 
 
 @pytest.mark.asyncio
@@ -856,9 +894,11 @@ async def test_a_delete_is_finished_when_the_store_answers_again(
 
     assert "pod" not in case.cluster.objects
     assert await database.get_thread(case.thread_id) is not None
-    await hold.run_the_detector(database, case, monkeypatch, sweeps=2, pause=0.2)
+    # A Delete does more in one sweep than a busy machine gets done in 0.3 s.
+    sweeps = {"sweeps": 2, "pause": 0.2, "limit": 5}
+    await hold.run_the_detector(database, case, monkeypatch, **sweeps)
     assert await database.get_thread(case.thread_id) is not None
 
     sessions.with_deletable_snapshots(case)
-    await hold.run_the_detector(database, case, monkeypatch, sweeps=2, pause=0.2)
+    await hold.run_the_detector(database, case, monkeypatch, **sweeps)
     await hold.assert_nothing_is_left(database, case)
