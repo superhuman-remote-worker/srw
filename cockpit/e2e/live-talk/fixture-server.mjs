@@ -9,7 +9,8 @@
  * It mocks what the Automations page, the Jobs list and the shell read, the
  * route that starts a talk (`POST /api/automations/{id}/live-sessions`) and
  * the voice gateway's audio socket (fake-gateway.mjs). The stored voices and
- * the routes that change them are in fake-voices.mjs. `/__e2e/alone` is a bare
+ * the routes that change them are in fake-voices.mjs, what an admin reads of the
+ * models in fake-models.mjs. `/__e2e/alone` is a bare
  * page with nothing but the client file, as another page would copy it.
  *
  * Any `/api` path this file does not answer is a 500 and is recorded: the
@@ -23,6 +24,7 @@ import {extname, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import ts from 'typescript';
 import {FakeGateway} from './fake-gateway.mjs';
+import {FakeModels} from './fake-models.mjs';
 import {FakeVoices, PIPELINE_MODEL} from './fake-voices.mjs';
 
 const COCKPIT_ROOT = fileURLToPath(new URL('../..', import.meta.url));
@@ -89,15 +91,18 @@ if (!existsSync(resolve(DIST_ROOT, 'index.html'))) {
  * @property {boolean} [stages]     there is also a voice of three models of a person's choice
  * @property {'no' | 'unknown' | 'none'} [ownVoices]  no gateway can speak with such a voice, none answers, or there is none
  * @property {boolean} [voiceList]  false: the voices of the account cannot be read
+ * @property {boolean} [admin]      the person is an admin, with an ElevenLabs endpoint
  * @property {{status: number, detail: unknown}} [refuseSave]  the answer to saving a voice or an automation
  */
 const gateway = new FakeGateway();
 let voices = new FakeVoices();
+let models = new FakeModels();
 let state = freshState();
 
 function freshState(scenario = {}) {
   gateway.reset({refuse: scenario.closeHelloWith ?? null});
   voices = new FakeVoices({...scenario, none: scenario.noVoices});
+  models = new FakeModels();
   return {
     scenario,
     /** Every start: its automation, body and Idempotency-Key. */
@@ -224,7 +229,7 @@ async function answerApi(req, res, method, pathname, query) {
   if (body) state.saved.push({request: `${method} ${pathname}`, body});
   const {refuseSave} = state.scenario;
   if (refuseSave && body && method !== 'DELETE') return json(res, refuseSave.status, {detail: refuseSave.detail});
-  const answer = voices.answer(method, pathname, query, body);
+  const answer = voices.answer(method, pathname, query, body) ?? (state.scenario.admin ? models.answer(method, pathname, body) : null);
   if (answer) return json(res, ...answer);
   const automation = automations().find(({id}) => pathname === `/api/automations/${id}`);
   if (automation && (method === 'GET' || method === 'PATCH')) {
@@ -296,7 +301,7 @@ async function answerApi(req, res, method, pathname, query) {
     case '/api/auth/me':
       return json(res, 200, {
         user: {
-          id: USER_ID, display_name: 'Ada Fixture', email: 'ada-fixture@example.invalid', is_admin: false,
+          id: USER_ID, display_name: 'Ada Fixture', email: 'ada-fixture@example.invalid', is_admin: state.scenario.admin === true,
           is_approved: true, can_use_vm: false, created_at: '2026-01-01T00:00:00Z', default_project_id: PROJECT_ID,
         },
       });
@@ -306,7 +311,7 @@ async function answerApi(req, res, method, pathname, query) {
       return json(res, 200, [{id: USER_ID, display_name: 'Ada Fixture', avatar_color: '#9c2832'}]);
     case '/api/users/me/capabilities':
       return json(res, 200, {
-        is_admin: false, grants: null, catalog: {actions: [], config: [], groups: []}, features: {},
+        is_admin: state.scenario.admin === true, grants: null, catalog: {actions: [], config: [], groups: []}, features: {},
       });
     case '/api/ssh/host-keys':
       return json(res, 200, {host_keys: [], hostname: 'fixture.invalid'});

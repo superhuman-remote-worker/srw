@@ -1693,6 +1693,12 @@
       }
     },
     "catalog": {
+      "discover": {
+        "speaks": "speaks",
+        "hears": "recognises speech",
+        "voicesOnly": "only for voices",
+        "onRequest": "on request at ElevenLabs"
+      },
       "liveVoice": {
         "adapter": "Live voice adapter",
         "voice": "Voice (optional)",

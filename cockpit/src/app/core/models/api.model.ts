@@ -902,6 +902,8 @@ export interface LlmEndpoint {
   transport_kind: string | null;
   /** The adapter of a search, fetch or speech service (no model list to discover); null for a model server. */
   service_adapter?: string | null;
+  /** Whether Discover has something to list: every model server, and ElevenLabs. */
+  discoverable?: boolean;
   created_at: string | null;
   updated_at: string | null;
   models: never[];
@@ -1430,6 +1432,8 @@ export interface SubscriptionDiscoveredModel {
   registered: boolean;
   catalog_id: string | null;
   routing_drift: boolean;
+  /** `params_json` its row gets: only for a service with an API of its own (ElevenLabs). */
+  params?: Record<string, unknown>;
 }
 
 /** Result of a subscription-aware endpoint discovery. */
@@ -1442,6 +1446,17 @@ export interface SubscriptionDiscoveryResult {
   unreadable_account_ids: string[];
   /** False when enrichment failed — sources are unknown, not absent. */
   attribution_complete: boolean;
+}
+
+/** Discover on ElevenLabs' endpoint: its models are added all or some, as the proxy's are. */
+export interface ImportableDiscoveryResult {
+  subscription: false;
+  importable: true;
+  ok: boolean;
+  status: number | null;
+  error: string | null;
+  probe_url: string;
+  models: SubscriptionDiscoveredModel[];
 }
 
 /** Outcome of a bulk catalog import. */

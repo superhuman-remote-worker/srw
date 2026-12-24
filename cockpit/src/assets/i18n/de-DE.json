@@ -1693,6 +1693,12 @@
       }
     },
     "catalog": {
+      "discover": {
+        "speaks": "spricht",
+        "hears": "erkennt Sprache",
+        "voicesOnly": "nur für Stimmen",
+        "onRequest": "auf Anfrage bei ElevenLabs"
+      },
       "liveVoice": {
         "adapter": "Live-Voice-Adapter",
         "voice": "Stimme (optional)",

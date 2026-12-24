@@ -27,6 +27,8 @@ export interface Scenario {
   /** false: the voices of the account cannot be read. */
   voiceList?: boolean;
   refuseSave?: {status: number; detail: unknown};
+  /** The person is an admin, of an installation with an ElevenLabs endpoint. */
+  admin?: boolean;
 }
 
 export interface Talk {
