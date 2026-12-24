@@ -143,7 +143,7 @@ async def desk(db, monkeypatch):  # noqa: F811
             token_hash=hashlib.sha256(value.encode()).hexdigest(),
             token_prefix=value[:7],
             last_four=value[-4:],
-            scopes=list(scopes or ("admin",)),
+            scopes=list(scopes or ("live:start",)),
         )
         return {"Authorization": f"Bearer {value}"}
 
@@ -401,6 +401,38 @@ class TestRights:
         admin = await desk.person(admin=True)
         response = await desk.start(who=await desk.token(admin, "admin"))
         assert response.status_code == 201, response.text
+
+    @pytest.mark.asyncio
+    async def test_the_scope_opens_this_route_and_nothing_else(self, desk):
+        only = await desk.token(desk.owner, "live:start")
+        jobs = await desk.token(desk.owner, "jobs:write", "jobs:read")
+        refused = await desk.start(who=jobs)
+        assert refused.status_code == 403
+        assert "live:start" in refused.json()["detail"]
+        assert (await desk.made()).jobs == 0
+
+        started = await desk.start(who=only)
+        assert started.status_code == 201, started.text
+        job = started.json()["job_id"]
+        base = f"/api/automations/{desk.automation}"
+        for method, path, body in (
+            ("GET", "/api/automations", None),
+            ("GET", base, None),
+            ("PATCH", base, {"name": "another"}),
+            ("DELETE", base, None),
+            ("POST", f"{base}/run-now", None),
+            ("POST", f"{base}/pause", None),
+            ("GET", f"{base}/runs", None),
+            ("GET", f"/api/jobs/{job}", None),
+            ("GET", f"/api/jobs/{job}/live-sessions", None),
+            ("PUT", f"/api/jobs/{job}/cancel", None),
+            ("DELETE", f"/api/jobs/{job}", None),
+            ("POST", "/api/jobs", {"description": "x"}),
+        ):
+            response = await desk.client.request(method, path, headers=only, json=body)
+            assert response.status_code == 403, (method, path, response.text)
+            assert "Insufficient token scope" in response.json()["detail"]
+        assert await desk.db.get_job(job) is not None
 
 
 class TestRefusedBeforeAJobExists:

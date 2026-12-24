@@ -80,6 +80,7 @@ A token with the `admin` scope can be rotated only while you are an admin.
 |---|---|
 | `jobs:read` | Listing and reading jobs and automations, including a job's run record and a project's run record export; reading your [legion](#your-legion); reading projects, experts, skills, connectors, models and manifests; reading your own preferences, with your default models; validating, previewing and exporting manifests. |
 | `jobs:write` | Creating, renaming, pausing, resuming, cancelling, approving and deleting jobs; creating and changing automations. |
+| `live:start` | Starting [a talk on a live automation](#talk-to-an-automation-from-a-page), and nothing else. `jobs:write` does not include it. |
 | `chat:read` | Reading sessions, their message history and their run records; with `jobs:read`, your sessions in the legion and the archived model requests of your sessions. |
 | `chat:write` | Starting sessions and sending messages. |
 | `knowledge:read` | Searching knowledge, reading sources and citations. |
@@ -427,6 +428,12 @@ An automation that answers live sessions (`trigger_type: live`) is started by
 a phone call on its line. A page can start the same talk: SRW starts the
 automation's job and answers with the address and the ticket the page
 connects its sound with.
+
+The token needs the `live:start` scope. Keep it on your page's server, never
+in the page: whoever has it can start talks. Give that server an SRW account
+of its own that is an editor in one project only. A page that anybody on the
+internet can open needs a limit per visitor in front of this request, because
+every talk is a job.
 
 ```bash
 curl -sS -X POST "https://api.example.com/api/automations/$AUTOMATION_ID/live-sessions" \

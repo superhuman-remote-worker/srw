@@ -1892,6 +1892,7 @@
       "scopes": {
         "jobsRead": "List and inspect jobs, projects, audit trail; validate, preview and export manifests.",
         "jobsWrite": "Create, cancel, resume jobs; send messages; attach files.",
+        "liveStart": "Start a talk on a live automation you may run. Opens nothing else.",
         "chatRead": "Read sessions and their message history.",
         "chatWrite": "Create sessions, send messages, run slash commands.",
         "knowledgeRead": "Search knowledge, list sources and citations.",

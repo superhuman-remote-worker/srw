@@ -1892,6 +1892,7 @@
       "scopes": {
         "jobsRead": "Jobs, Projekte und Audit-Trail einsehen; Manifeste validieren, als Vorschau prüfen und exportieren.",
         "jobsWrite": "Jobs erstellen, abbrechen, fortsetzen; Nachrichten senden; Dateien anhängen.",
+        "liveStart": "Ein Gespräch mit einer Live-Automation starten, die Sie ausführen dürfen. Erlaubt sonst nichts.",
         "chatRead": "Sitzungen und ihren Nachrichtenverlauf lesen.",
         "chatWrite": "Sitzungen erstellen, Nachrichten senden, Slash-Befehle ausführen.",
         "knowledgeRead": "Wissen durchsuchen, Quellen und Zitate auflisten.",
