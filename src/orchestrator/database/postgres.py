@@ -302,6 +302,12 @@ from orchestrator.services.workspace_sleep_gate import (
     unfinished_execution_work_on_conn,
 )
 from orchestrator.services.ssh_handles import is_valid_handle, mint_ssh_handle
+from orchestrator.services.vm_workspace_recovery_store import (
+    CANCELLED_AGENT_WORKS_SQL,
+    CHILD_IN_JOB_VM_SQL,
+    JOB_WITHOUT_CHARGE_SQL,
+    WORKS_IN_A_VM_SQL,
+)
 
 
 class JobVMAuditNotReady(RuntimeError):
@@ -576,17 +582,31 @@ _RESUME_WAITS_FOR_CLEANUPS = (
     "dispatcher_vm_recycle",
     "legacy_vm_recovery_release",
 )
-# One of them is open. Read it with the Job's row locked: they are admitted under
-# that lock.
+# One of them is open, or an agent of a cancelled Job still works in the VM: a
+# second one would write in it beside the first. Read it with the Job's row locked:
+# they are admitted under that lock.
 _ENDED_JOB_VM_CLEANUP_OPEN_SQL = (
-    "EXISTS (SELECT 1 FROM vm_workspace_cleanup_admissions vm_cleanup "
+    "(EXISTS (SELECT 1 FROM vm_workspace_cleanup_admissions vm_cleanup "
     "WHERE vm_cleanup.owner_kind='job' AND vm_cleanup.owner_id=jobs.id "
     f"AND vm_cleanup.source IN ({', '.join(map(repr, _RESUME_WAITS_FOR_CLEANUPS))}) "
     "AND (vm_cleanup.source='public_vm_delete' "
     "OR jobs.status::text IN ('completed', 'failed', 'cancelled')) "
     "AND vm_cleanup.parent_admission_id IS NULL "
-    "AND vm_cleanup.completed_at IS NULL)"
+    "AND vm_cleanup.completed_at IS NULL) "
+    f"OR ({WORKS_IN_A_VM_SQL} AND {CANCELLED_AGENT_WORKS_SQL}))"
 )
+# The pinned agent that works in the VM of an uncharged Job. After a Pause the row
+# does not name it any more. Its claim does, and counts while the agent may not have
+# said yet that it took the Job. One that has another Job by now has left this one.
+_AGENT_IN_THE_VM_SQL = f"""(SELECT a.id FROM agents a WHERE a.id=COALESCE(
+        jobs.assigned_agent_id,
+        (SELECT (claim->>'agent_id')::uuid
+         FROM (SELECT jobs.context->'{WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY}') c(claim)
+         WHERE claim->>'dispatch_kind'='pinned'
+           AND (claim->>'lease_expires_at')::timestamptz>clock_timestamp()))
+    AND {WORKS_IN_A_VM_SQL} AND {JOB_WITHOUT_CHARGE_SQL}
+    AND NOT EXISTS(SELECT 1 FROM jobs other WHERE other.assigned_agent_id=a.id
+        AND other.id<>jobs.id AND other.status='processing'))"""
 
 
 #: A held Job is offered to the dispatcher only while its old VM is replaced.
@@ -6522,8 +6542,14 @@ class PostgresDB:
             else ""
         )
         recovery_cancellation = None
+        agent_in_the_vm = f"SELECT {_AGENT_IN_THE_VM_SQL} FROM jobs WHERE id=$1"
         async with self.acquire() as conn:
             async with conn.transaction():
+                # The agent before its Job, as a claim and a heartbeat lock them.
+                await conn.execute(
+                    "SELECT 1 FROM agents WHERE id=$1 FOR UPDATE",
+                    await conn.fetchval(agent_in_the_vm, uuid_val),
+                )
                 tentative_pvc = await conn.fetchval(
                     "SELECT context->'vm'->>'rootdisk_pvc_uid' FROM jobs WHERE id=$1",
                     uuid_val,
@@ -6626,6 +6652,7 @@ class PostgresDB:
                     uuid_val,
                 ):
                     return False
+                works_in_the_vm = await conn.fetchval(agent_in_the_vm, uuid_val)
                 result = await conn.execute(
                     f"""
                     UPDATE jobs
@@ -6665,20 +6692,19 @@ class PostgresDB:
                         revoke_execution_leases,
                     )
 
-                    if (
-                        vm
-                        and locked_job["assigned_agent_id"] is not None
-                        and await has_no_charge(conn, uuid_val)
-                    ):
+                    if works_in_the_vm is not None:
                         # It works on the Job until it says that it does not
                         # (``CANCELLED_AGENT_WORKS_SQL``). One that has just taken
-                        # the Job may not have said yet that it does.
+                        # the Job may not have said yet that it does. If that is
+                        # another one than above, this does not wait for its row.
                         await conn.execute(
-                            "UPDATE agents SET current_job_id=$1 WHERE id=$2 "
+                            "UPDATE agents SET current_job_id=$1 WHERE id=("
+                            "SELECT id FROM agents WHERE id=$2 "
+                            "FOR UPDATE SKIP LOCKED) "
                             "AND current_job_id IS NULL AND thread_id IS NULL "
                             "AND status NOT IN ('offline','failed')",
                             uuid_val,
-                            locked_job["assigned_agent_id"],
+                            works_in_the_vm,
                         )
                     await revoke_execution_leases(
                         conn, job_id=uuid_val, reason="job_cancelled"
@@ -7212,6 +7238,21 @@ class PostgresDB:
         if row["execution_lane"] != "stateless" or row["status"] != "cancelled":
             return None
         return bool(row["cleanup_pending"])
+
+    async def agents_that_hold_a_cancelled_vm(self, job_id: str) -> list[Any]:
+        """The pinned agents that still work in the VM of this cancelled Job, each
+        as ``agent_id`` and the ``job_id`` it works on: this one, or a child."""
+        async with self.acquire() as conn:
+            return await conn.fetch(
+                "SELECT a.id::text AS agent_id, child.id::text AS job_id "
+                "FROM jobs JOIN jobs child "
+                f"ON child.id=jobs.id OR ({CHILD_IN_JOB_VM_SQL}) "
+                "JOIN agents a ON a.current_job_id=child.id "
+                "AND a.status NOT IN ('offline','failed') "
+                f"WHERE jobs.id=$1::uuid AND {CANCELLED_AGENT_WORKS_SQL} "
+                "AND child.status='cancelled'",
+                UUID(job_id),
+            )
 
     async def list_terminal_vm_cleanup_jobs(
         self,

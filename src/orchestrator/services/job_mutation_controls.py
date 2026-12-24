@@ -46,6 +46,8 @@ from orchestrator.services.completion_teardown_replay import (
 TERMINAL_VM_CLEANUP_TIMEOUT_SECONDS = 900
 #: The first pause of a clean-up that only a person can free. It doubles, up to an hour.
 STUCK_VM_CLEANUP_PAUSE_SECONDS = 60
+#: How long an agent has to answer a Cancel. It ends its work itself after 120 s.
+AGENT_STOP_SECONDS = 130
 HARNESS_PAUSE_UNSUPPORTED_DETAIL = (
     "This job's harness does not support pause; cancel it instead."
 )
@@ -313,6 +315,9 @@ class JobControlOperations:
         self._waiting_vm_cleanups: set[str] = set()
         # Jobs whose clean-up is stuck: the tries so far, and when the next is due.
         self._stuck_vm_cleanups: dict[str, tuple[int, float]] = {}
+        # Cancelled Jobs in whose VM an agent still works: since when, or when it
+        # was last told again.
+        self._agents_told: dict[str, float] = {}
 
     @property
     def commands_enabled(self) -> bool:
@@ -492,9 +497,11 @@ class JobControlOperations:
                     return 0
                 self._waiting_vm_cleanups.discard(job_id)
                 self._stuck_vm_cleanups.pop(job_id, None)
+                self._agents_told.pop(job_id, None)
                 return 1
         except (JobVMSaveDue, FailedVMNotSettled) as due:
             d.logger.info("VM of ended job %s is kept: %s", job_id, due)
+            await self._tell_agents_again(job_id)
         except JobVMCleanupStuck as stuck:
             tries, _ = self._stuck_vm_cleanups.get(job_id, (0, 0.0))
             pause = min(STUCK_VM_CLEANUP_PAUSE_SECONDS * 2 ** min(tries, 6), 3600)
@@ -967,6 +974,40 @@ class JobControlOperations:
                 "Could not reach agent to %s job %s: %s", action, job_id, exc
             )
             return False, None
+
+    async def _tell_agents_again(self, job_id: str) -> None:
+        """Tell the agents that hold the VM of this cancelled Job to stop.
+
+        The Cancel tells an agent once, and not at all one that has not said yet
+        that it works. An agent that hangs ends its work only when it was told.
+        Never while it may still answer the time before: the first of two answers
+        would leave it free for another Job, and the second would end that one.
+        """
+        d = self.dependencies
+        try:
+            agents = await d.store.agents_that_hold_a_cancelled_vm(job_id)
+        except Exception as exc:
+            d.logger.warning("Nobody says who works in the VM of %s: %s", job_id, exc)
+            return
+        if not agents:
+            self._agents_told.pop(job_id, None)
+            return
+        now = time.monotonic()
+        if now - self._agents_told.setdefault(job_id, now) < AGENT_STOP_SECONDS:
+            return
+        self._agents_told[job_id] = now
+        await asyncio.gather(
+            *(
+                self._signal(
+                    agent["job_id"],
+                    agent["agent_id"],
+                    "cancel",
+                    reason="Cancelled via cockpit",
+                    timeout_seconds=5,
+                )
+                for agent in agents
+            )
+        )
 
     async def cascade_cancel_to_children(self, job_id: str) -> bool:
         d = self.dependencies

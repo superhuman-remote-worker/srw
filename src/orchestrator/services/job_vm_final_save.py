@@ -843,7 +843,7 @@ async def free_ended_job_vm(
         if cleanup.reason == CHILD_USES_VM:
             raise await end.later(context, "a child of the job still works in it")
         if cleanup.reason == AGENT_USES_VM:
-            raise await end.later(context, "the agent of the job still works in it")
+            raise await end.later(context, "an agent still works in it")
         if not by_person and cleanup.reason in {
             "disk_not_saved",
             "job_not_ended",

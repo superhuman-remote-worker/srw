@@ -33,6 +33,7 @@ from orchestrator.services.vm_workspace_recovery_store import (
     KEEPS_THAT_DELETE_ACCEPTS,
     VM_RECYCLE_SOURCES,
     WAITING_JOB_STATUSES,
+    WORKS_IN_A_VM_SQL,
 )
 from shared.pinned_vm_creation_retirement import (
     REPLACED_VM_KEY,
@@ -156,11 +157,21 @@ async def refuse_a_delete_that_cannot_finish(
     owner = UUID(str(job_id))
     job = await conn.fetchrow(
         "SELECT parent_job_id,execution_lane,status::text AS status,context,"
-        f"{JOB_WITHOUT_CHARGE_SQL} AS no_charge,{AGENT_WORKS_SQL} AS agent_works "
-        "FROM jobs WHERE id=$1",
+        f"{JOB_WITHOUT_CHARGE_SQL} AS no_charge,{AGENT_WORKS_SQL} AS agent_works,"
+        f"{WORKS_IN_A_VM_SQL} AS in_a_vm FROM jobs WHERE id=$1",
         owner,
     )
-    if job is None or works_in_the_parents_vm(job):
+    if job is None:
+        return
+    if (
+        job["status"] == "cancelled"
+        and as_object(job["context"]).get("inherits_parent_workspace") is True
+        and job["in_a_vm"]
+        and job["agent_works"]
+    ):
+        # Without this row nobody would know that somebody works in that VM.
+        raise vm_in_use("agent")
+    if works_in_the_parents_vm(job):
         return
     if (
         vm_gone

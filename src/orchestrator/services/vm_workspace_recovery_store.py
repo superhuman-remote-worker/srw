@@ -366,17 +366,38 @@ JOB_WITHOUT_CHARGE_SQL = """(
                  jobs.context #>> '{last_vm,workspace_storage}') IS NULL)"""
 #: A pinned agent works on the Job, for a SELECT from ``jobs``. One that died keeps
 #: its row for days, with the Job in it.
-AGENT_WORKS_SQL = (
-    "EXISTS(SELECT 1 FROM agents a WHERE a.current_job_id=jobs.id "
+_AGENT_WORKS_SQL = (
+    "EXISTS(SELECT 1 FROM agents a WHERE a.current_job_id={0}.id "
     "AND a.status NOT IN ('offline','failed'))"
 )
-#: A cancelled Job without a charge whose pinned agent has not stopped yet, for a
-#: SELECT from ``jobs``. With a charge the clean-up of a Cancel stops it itself.
-CANCELLED_AGENT_WORKS_SQL = (
-    f"(jobs.status='cancelled' AND {AGENT_WORKS_SQL} AND {JOB_WITHOUT_CHARGE_SQL})"
+AGENT_WORKS_SQL = _AGENT_WORKS_SQL.format("jobs")
+_VM_NAME_SQL = (
+    "COALESCE({0}.context->'vm'->>'vm_name',{0}.context->'vm'->>'name',"
+    "{0}.context->'vm'->>'ssh_host')"
 )
-#: Why the VM of an ended Job may not go: a child that runs works in it, or the
-#: agent of the Job itself.
+#: ``child`` works in the VM of ``jobs``, as in ``OTHER_WRITERS_SQL``.
+CHILD_IN_JOB_VM_SQL = f"""child.parent_job_id=jobs.id
+      AND (child.context->>'inherits_parent_workspace'='true'
+           OR {_VM_NAME_SQL.format("child")}={_VM_NAME_SQL.format("jobs")})"""
+#: An ended Job without a charge in whose VM somebody still works whose Job was
+#: cancelled, for a SELECT from ``jobs``: its own pinned agent, or who has a child
+#: that shares the VM. With a charge the clean-up of a Cancel stops the agent itself.
+CANCELLED_AGENT_WORKS_SQL = f"""(jobs.status IN ('completed','failed','cancelled')
+    AND ((jobs.status='cancelled' AND {AGENT_WORKS_SQL})
+        OR EXISTS(SELECT 1 FROM jobs child WHERE {CHILD_IN_JOB_VM_SQL}
+            AND child.status='cancelled' AND ({_AGENT_WORKS_SQL.format("child")}
+                OR EXISTS(SELECT 1 FROM run_queue q WHERE q.unit_id=child.id
+                    AND q.unit_kind='worker_batch' AND q.state='leased'))))
+    AND {JOB_WITHOUT_CHARGE_SQL})"""
+#: The Job of ``jobs`` works in a VM, its own or that of its parent.
+WORKS_IN_A_VM_SQL = (
+    "EXISTS(SELECT 1 FROM jobs owner WHERE owner.id=CASE "
+    "WHEN jobs.context->>'inherits_parent_workspace'='true' "
+    "THEN jobs.parent_job_id ELSE jobs.id END "
+    "AND jsonb_typeof(owner.context->'vm')='object')"
+)
+#: Why the VM of an ended Job may not go: a child that runs works in it, or an
+#: agent whose Job was cancelled has not stopped yet.
 CHILD_USES_VM = "child_uses_vm"
 AGENT_USES_VM = "agent_uses_vm"
 # The process stop of a clean-up has begun. It is claimed under the owner's row

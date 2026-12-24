@@ -233,7 +233,9 @@ async def runtime_db(pg_url):
     db = PostgresDB(pg_url, min_connections=1, max_connections=2)
     await db.connect()
     await db.execute("""
-        CREATE TABLE IF NOT EXISTS agents(id uuid PRIMARY KEY, status text);
+        CREATE TABLE IF NOT EXISTS agents(
+            id uuid PRIMARY KEY, status text, current_job_id uuid
+        );
         CREATE TABLE IF NOT EXISTS jobs(
             id uuid PRIMARY KEY, project_id uuid, user_id uuid, status text,
             execution_lane text DEFAULT 'pinned', assigned_agent_id uuid,
@@ -261,6 +263,8 @@ async def runtime_db(pg_url):
         CREATE TABLE IF NOT EXISTS vm_job_creation_owners(
             job_id uuid PRIMARY KEY, live_job_id uuid, deleted_at timestamptz
         );
+        -- Resume asks whether a cancelled Job's VM was charged.
+        CREATE TABLE IF NOT EXISTS vm_creation_retries(job_id uuid);
         -- Pinned resume paths fence on an open idle operation (0270).
         CREATE TABLE IF NOT EXISTS vm_idle_operations(
             owner_kind text NOT NULL, owner_id uuid NOT NULL, closed_at timestamptz
