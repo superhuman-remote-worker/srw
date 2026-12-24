@@ -49,7 +49,7 @@ from orchestrator.services.live.admission import line_model_of
 from orchestrator.services.live.instructions import is_gpt_live, talk_model
 from orchestrator.services.live.own_voices import ready_gateway
 from orchestrator.services.live.pods import pod_endpoint
-from orchestrator.services.live.saved_voice import voice_of
+from orchestrator.services.live.saved_voice import EXPERT_UNAVAILABLE, voice_of
 from orchestrator.services.live.voices import VoiceRefused
 from shared.runtime.live.contract import (
     SessionStatus,
@@ -155,6 +155,8 @@ async def _ready_line(
         voice = await voice_of(db, automation, connector)
     except VoiceRefused as refusal:
         raise refusal.answer(409) from None
+    except EXPERT_UNAVAILABLE as reason:
+        raise _refusal(409, "expert_unavailable", str(reason)) from None
     # Without a voice the job's own admission says what is wrong with it.
     model = talk_model(line_model, voice) if voice is not None else line_model
     if is_gpt_live(model):

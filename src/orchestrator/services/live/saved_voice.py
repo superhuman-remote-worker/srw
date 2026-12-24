@@ -26,6 +26,7 @@ from orchestrator.services.default_experts import (
     ExpertSelectionError,
     resolve_root_expert,
 )
+from orchestrator.services.expert_unavailable import ExpertUnavailable
 from orchestrator.services.live.admission import (
     line_default_voice,
     line_model_of,
@@ -47,6 +48,9 @@ logger = logging.getLogger(__name__)
 #: The keys of ``job_shape`` a live automation's voice stands in.
 VOICE = "voice"
 VOICE_PROMPT = "voice_prompt"
+#: Why a job would have no expert: it is not there, its owner may not use it, or
+#: there is no default. ``str(exc)`` says which.
+EXPERT_UNAVAILABLE = (ExpertUnavailable, ExpertSelectionError, DefaultExpertUnavailable)
 
 
 def refuse_voice_outside_live(shape: Mapping[str, Any]) -> None:
@@ -79,9 +83,10 @@ async def automation_voice(
     config_override: Mapping[str, Any] | None,
 ) -> tuple[LiveVoice | None, NamedVoice | None]:
     """``(the voice its job would speak with, the voice it names)``.
-    :class:`VoiceRefused` for a voice that cannot speak. An automation that names
-    no voice is refused only for its expert's own one: whatever else its job
-    would be refused for is the job's admission to say, and the first is
+    :class:`VoiceRefused` for a voice that cannot speak, and one of
+    :data:`EXPERT_UNAVAILABLE` when the job has no expert to begin with. An
+    automation that names no voice is refused for nothing else: whatever more its
+    job would be refused for is the job's admission to say, and the first is
     ``None``."""
     from orchestrator.services.manifest_execution_snapshot import (
         prepare_srw_snapshot,
@@ -140,12 +145,12 @@ async def automation_voice(
         if not inputs:
             return None, None
         raise VoiceRefused(str(exc)) from None
-    except (HTTPException, ExpertSelectionError, DefaultExpertUnavailable) as exc:
+    except ExpertUnavailable:
+        raise
+    except HTTPException:
         if not inputs:
             return None, None
-        if isinstance(exc, HTTPException):
-            raise
-        raise HTTPException(422, str(exc)) from None
+        raise
     return voice, named
 
 
@@ -189,7 +194,7 @@ async def voice_if_none(
         return None
     try:
         voice = await voice_of(db, automation, connector, shape={})
-    except VoiceRefused as exc:
+    except (VoiceRefused, *EXPERT_UNAVAILABLE) as exc:
         return {"from": "expert", "name": None, "model": None, "problem": str(exc)}
     except Exception:
         # Reading an automation never fails for this line of its form.
@@ -242,6 +247,13 @@ async def checked_live_shape(
             raise too_long(voice, shape.get(VOICE_PROMPT))
     except VoiceRefused as exc:
         raise exc.answer() from None
+    except EXPERT_UNAVAILABLE as exc:
+        # Without a voice of its own only an expert that is not there is refused:
+        # another one may be open to the owner, or a default be set, by then.
+        named_one = VOICE in shape or VOICE_PROMPT in shape
+        if named_one or isinstance(exc, ExpertUnavailable):
+            raise HTTPException(422, str(exc)) from None
+        return checked
     if named is not None:
         checked[VOICE] = named.expert_id or shape[VOICE]
     return checked
@@ -293,6 +305,7 @@ def _object(value: Any) -> dict[str, Any]:
 
 
 __all__ = [
+    "EXPERT_UNAVAILABLE",
     "VOICE",
     "VOICE_PROMPT",
     "automation_voice",

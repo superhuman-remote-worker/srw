@@ -701,6 +701,140 @@ class TestWhatAFormIsTold:
         assert await spoke() == {"id": None, "name": "Front desk voice"}
 
 
+class TestAnExpertThatIsNotThere:
+    """The automation's expert, and with it the voice of its jobs, is unknown:
+    a name nobody has, a saved expert's id in the wrong field, or a bundled one
+    that a later version no longer brings."""
+
+    UNKNOWN = "clerk-of-yesterday"
+
+    async def _gone(self, room, **shape) -> dict:
+        """An automation whose expert existed when it was saved."""
+        made = await room.automation(**shape)
+        assert made.status_code == 201, made.text
+        await room.db.execute(
+            "UPDATE automations SET expert = $1, expert_id = NULL WHERE id = $2",
+            self.UNKNOWN,
+            UUID(made.json()["id"]),
+        )
+        return made.json()
+
+    @pytest.mark.asyncio
+    async def test_it_is_refused_when_it_is_saved(self, room):
+        saved = await room.stored({"phases": True, **_receptionist_like("Pool: 9")})
+        kept = (await room.automation()).json()
+        for name in (self.UNKNOWN, str(saved["id"])):
+            for shape in ({}, {"voice": _inline(_voice())}):
+                refused = await room.automation(expert=name, **shape)
+                assert refused.status_code == 422, refused.text
+                assert refused.json()["detail"].startswith(f"Unknown expert {name!r}")
+                assert "expert_id" in refused.json()["detail"]
+            changed = await room.desk.client.patch(
+                f"/api/automations/{kept['id']}",
+                json={"expert": name},
+                headers=room.owner,
+            )
+            assert changed.status_code == 422, changed.text
+            assert f"Unknown expert {name!r}" in changed.text
+        row = await room.db.get_automation(kept["id"])
+        assert row["expert"] == "receptionist"
+
+    @pytest.mark.asyncio
+    async def test_reading_it_names_the_problem(self, room):
+        gone = await self._gone(room)
+        read = await room.desk.client.get(
+            f"/api/automations/{gone['id']}", headers=room.owner
+        )
+        assert read.status_code == 200, read.text
+        problem = read.json()["voice_if_none"]
+        assert (problem["from"], problem["name"]) == ("expert", None)
+        assert f"Unknown expert {self.UNKNOWN!r}" in problem["problem"]
+        # It can still be switched off, renamed and given another expert.
+        for change in ({"enabled": False}, {"name": "x"}, {"expert": "receptionist"}):
+            changed = await room.desk.client.patch(
+                f"/api/automations/{gone['id']}", json=change, headers=room.owner
+            )
+            assert changed.status_code == 200, changed.text
+
+    @pytest.mark.asyncio
+    async def test_a_shipped_expert_that_was_retired(self, room):
+        made = (await room.automation()).json()
+        retired = await room.db.fetchval(
+            "INSERT INTO srw_resources(kind, scope_kind, scope_name, name, document, "
+            "resolved, revision, deleted_at) VALUES('Expert', 'Catalog', 'shared', "
+            "'receptionist', '{}', '{}', 'r1', now()) RETURNING id"
+        )
+        try:
+            read = await room.desk.client.get(
+                f"/api/automations/{made['id']}", headers=room.owner
+            )
+            refused = await room.desk.start(made["id"])
+        finally:
+            await room.db.execute("DELETE FROM srw_resources WHERE id = $1", retired)
+        assert "is retired" in read.json()["voice_if_none"]["problem"]
+        assert refused.json()["detail"]["code"] == "expert_unavailable"
+
+    @pytest.mark.asyncio
+    async def test_a_saved_expert_the_owner_may_no_longer_use(self, room):
+        clerk = await room.stored(
+            {"phases": True, **_receptionist_like("Pool: 9")},
+            by=await room.desk.person(),
+            is_global=True,
+        )
+        made = await room.automation(expert="worker_base", expert_id=str(clerk["id"]))
+        assert made.json()["voice_if_none"]["problem"] is None
+        await room.db.execute(
+            "UPDATE experts SET is_global = false WHERE id = $1", clerk["id"]
+        )
+        read = await room.desk.client.get(
+            f"/api/automations/{made.json()['id']}", headers=room.owner
+        )
+        assert read.status_code == 200, read.text
+        problem = read.json()["voice_if_none"]
+        assert (problem["from"], problem["name"]) == ("expert", None)
+        assert "xpert" in problem["problem"]
+
+    @pytest.mark.asyncio
+    async def test_a_page_gets_the_reason_and_nothing_is_made(self, room):
+        for shape in ({}, {"voice": _inline(_voice())}):
+            gone = await self._gone(room, **shape)
+            before = vars(await room.desk.made())
+            refused = await room.desk.start(gone["id"])
+            assert refused.status_code == 409, refused.text
+            detail = refused.json()["detail"]
+            assert detail["code"] == "expert_unavailable"
+            assert f"Unknown expert {self.UNKNOWN!r}" in detail["message"]
+            assert vars(await room.desk.made()) == before
+        assert room.desk.gateway.creates == []
+
+    @pytest.mark.asyncio
+    async def test_a_call_ends_with_the_reason(self, room):
+        gone = await self._gone(room)
+        await room.ring(gone)
+        automation = await room.db.get_automation(gone["id"])
+        status = automation["last_status"]
+        assert status.startswith(f"refused: Unknown expert {self.UNKNOWN!r}")
+        session = await room.db.fetchrow(
+            "SELECT status, error FROM live_sessions WHERE connector_id = $1::uuid",
+            str(gone["trigger_connector_id"]),
+        )
+        assert session["status"] == "failed"
+        assert f"Unknown expert {self.UNKNOWN!r}" in session["error"]
+        assert len(room.desk.pod.rejects) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_job_that_names_it_is_refused_without_a_path(self, room):
+        refused = await room.desk.client.post(
+            "/api/jobs",
+            json={"description": "x", "config_name": self.UNKNOWN},
+            headers=room.owner,
+        )
+        assert refused.status_code == 400, refused.text
+        detail = refused.json()["detail"]
+        assert detail.startswith(f"Unknown expert {self.UNKNOWN!r}")
+        assert ".yaml" not in detail
+
+
 class TestAPageStartsATalk:
     """``POST /api/automations/{id}/live-sessions`` with a job's own voice."""
 
