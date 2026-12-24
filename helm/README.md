@@ -1245,17 +1245,20 @@ A change of these values replaces the orchestrator Pods.
 
 **What is never released.**
 
-- A workspace with a volume (`workspace.pvcEnabled`), and a VM workspace.
+- A Job's workspace with a volume (`workspace.pvcEnabled`), and a VM workspace.
 - A pinned Session, including a legacy commissioned officer or conference.
   A named officer's wake check and worker follow the ordinary Job rules.
 - A workspace with an open IDE or SSH connection, and a Job's workspace while
   a sub-job that shares its Pod runs.
-- A workspace whose home folder is larger than `s3.snapshotMaxSizeGb`, and a
-  Session whose home folder holds an entry the snapshot cannot read.
+- A workspace without a volume whose home folder is larger than
+  `s3.snapshotMaxSizeGb`, and a Session without a volume whose home folder
+  holds an entry the snapshot cannot read.
 - A Session whose page is open in a browser. The open page keeps the Session
   awake; its wait starts when the page is closed or its computer goes to
   sleep.
-- Any workspace while the snapshot store does not answer or refuses writes.
+- A Session with follow-ups that still wait to be sent.
+- Any workspace without a volume while the snapshot store does not answer or
+  refuses writes.
 
 **What a release keeps.** SRW stops the workspace's processes, saves the home
 folder (`/home/agent-host`) to the snapshot store, checks the archive, and
@@ -1263,6 +1266,8 @@ only then removes the Pod. The archive holds the home folder and nothing
 else. Running processes are not kept, and neither are packages installed
 outside the home folder. The contents of `node_modules` folders and Python
 bytecode caches are left out, as are the credential files SRW manages itself.
+For a Session on a volume nothing is copied: only the Pod goes, and the volume
+stays.
 
 **What brings a workspace back.**
 
@@ -1342,9 +1347,10 @@ until a try works. A permanent Delete with force ends the Session.
   may not delete stops every release.
 - Leave `orchestrator.completionCommandsEnabled` off. A completion command
   does not yet wait for, or wake, a workspace that is being released.
-- With `workspace.pvcEnabled: true` new workspaces get a volume, and idle
-  release never releases those. A workspace released without a volume comes
-  back without one, also after `workspace.pvcEnabled` was turned on.
+- With `workspace.pvcEnabled: true` new workspaces get a volume. Idle release
+  releases those of Sessions, and never those of Jobs. A workspace released
+  without a volume comes back without one, also after `workspace.pvcEnabled`
+  was turned on.
 - If you keep volumes on, also set
   `orchestrator.workspaceCleanupReconciliationEnabled: true`. With it off,
   nothing removes a workspace Pod that is being deleted, for example by a

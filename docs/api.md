@@ -187,15 +187,17 @@ access token needs `jobs:write` for this request.
 `GET /api/persistent/threads` and `GET /api/persistent/threads/{id}` return
 `container_lifecycle` for a session whose workspace is a container pod that
 idle release can put to sleep. It has the shape of `workspace_lifecycle`.
-`state` is `suspended` (asleep: the home folder is saved and the pod is gone; a
-message or an SSH connection wakes it), `waking` (the files are being brought
-back into a new pod) or `release_held` (putting the workspace to sleep failed
-several times). `since` is a UTC time or `null`; `reason_code` is
-`cluster_refused`, `release_failed`, `store_unreachable` (the release is held
-because the snapshot store cannot be reached), `start_timed_out` (the
-workspace's new pod did not become ready in time and is being replaced) or
-`null`; `idle_expires_at` and `next_retry_at` are always `null`. It is `null`
-for every other session; a VM session reports `workspace_lifecycle` instead.
+`state` is `suspended` (asleep: the home folder is saved, or stays on its
+volume, and the pod is gone; a message or an SSH connection wakes it), `waking`
+(the workspace is being started in a new pod with its files) or `release_held`
+(putting the workspace to sleep failed several times). `since` is a UTC time or
+`null`; `reason_code` is `cluster_refused`, `release_failed`,
+`store_unreachable` (the release is held because the snapshot store cannot be
+reached), `start_timed_out` (the workspace's new pod did not become ready in
+time and is being replaced), `volume_missing` (the volume the session's files
+are on is gone; the session can only be ended or deleted) or `null`;
+`idle_expires_at` and `next_retry_at` are always `null`. It is `null` for every
+other session; a VM session reports `workspace_lifecycle` instead.
 
 SRW does not send webhooks yet. To act when a job finishes, poll
 `GET /api/jobs/{id}` until its status is one of the end states above.

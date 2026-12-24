@@ -25,7 +25,7 @@ sys.modules[_SPEC.name] = gate
 _SPEC.loader.exec_module(gate)
 
 CONFIRMED = ["--run", "--confirm", gate.LOCAL_CONFIRMATION]
-_PLAN_LINE = re.compile(r"^\s*(\d+[ab]?)\. \[(automated|manual)\] ", re.MULTILINE)
+_PLAN_LINE = re.compile(r"^\s*(\d+[abr]?)\. \[(automated|manual)\] ", re.MULTILINE)
 
 #: The store key of the fakes below, and what the orchestrator Pod reports
 #: about its own access key (a digest, never the id).
@@ -289,6 +289,36 @@ def test_wrong_values_are_refused_before_any_job_is_created(
     assert not any("/api/jobs" in call.stdin for call in fake.calls)
 
 
+@pytest.mark.parametrize(
+    ("argv", "volumes"),
+    [([], "true"), (["--volumes"], "false"), (["--volumes"], None)],
+)
+def test_volumes_mode_needs_the_volume_setting(
+    argv, volumes, monkeypatch, no_cluster, capsys
+):
+    fake = FakeRunner(
+        {
+            gate.STEP_SETTINGS: _settings({"WORKSPACE_PVC_ENABLED": volumes}),
+            gate.STEP_MODEL: "1\n",
+            gate.STEP_USER: "6ed1b6f4-4931-461f-ba92-1d98f062af10\n",
+        }
+    )
+    _use(monkeypatch, fake)
+
+    assert gate.main([*CONFIRMED, *argv]) != 0
+
+    wanted = "true" if argv else "false"
+    out = capsys.readouterr().out
+    assert f"WORKSPACE_PVC_ENABLED is {volumes!r}; the gate needs {wanted}" in out
+    assert [call.step for call in fake.calls] == [gate.STEP_SETTINGS]
+
+
+def test_the_volume_setting_that_fits_the_mode_is_accepted():
+    for volumes, value in ((False, "false"), (False, None), (True, "true")):
+        settings = json.loads(_settings({"WORKSPACE_PVC_ENABLED": value}))
+        assert gate.requirement_problem(settings, volumes=volumes) is None
+
+
 def test_a_missing_model_row_is_refused_before_any_job_is_created(
     monkeypatch, no_cluster, capsys
 ):
@@ -318,6 +348,7 @@ def test_the_plan_lists_every_check_in_order_and_marks_the_manual_ones(
         "6",
         "7",
         "8",
+        "8r",
         "9",
         "10",
         "11a",
@@ -345,6 +376,41 @@ def test_the_plan_lists_every_check_in_order_and_marks_the_manual_ones(
     assert [c for c, m, _ in gate.PLAN if m == "automated" and c != "1"] == list(
         gate.AUTOMATED
     )
+
+
+def test_volumes_mode_plans_and_runs_only_the_session_checks(
+    monkeypatch, no_cluster, capsys
+):
+    assert gate.main(["--volumes"]) == 0
+    out = capsys.readouterr().out
+    assert [found[0] for found in _PLAN_LINE.findall(out)] == ["1", "8", "8r"]
+    assert "WORKSPACE_PVC_ENABLED=true" in out
+    assert "--run --confirm LOCAL-K3D-DISPOSABLE --volumes" in out
+
+    fake = FakeRunner(
+        {
+            gate.STEP_SETTINGS: _settings({"WORKSPACE_PVC_ENABLED": "true"}),
+            gate.STEP_MODEL: "1\n",
+            gate.STEP_USER: "6ed1b6f4-4931-461f-ba92-1d98f062af10\n",
+        }
+    )
+    _use(monkeypatch, fake)
+    ran = []
+    for check_id in gate.AUTOMATED:
+        monkeypatch.setattr(
+            gate.Gate,
+            f"check_{check_id}",
+            lambda self, check_id=check_id: ran.append(check_id) or "fine",
+        )
+    monkeypatch.setattr(gate.Gate, "inventory", lambda self: {})
+    monkeypatch.setattr(gate.Gate, "remove_run_objects", lambda self: True)
+
+    assert gate.main([*CONFIRMED, "--volumes"]) == 0
+    out = capsys.readouterr().out
+    assert ran == ["8", "8r"]
+    # No job was made, and nothing says that a check was left out.
+    assert fake.unexpected == []
+    assert "MANUAL" not in out and "not run" not in out
 
 
 _ALLOW_READ_WRITE = ["allow", "--read", "--write", "srw-snapshots", "--key", _KEY_ID]
@@ -594,6 +660,303 @@ def test_check_2_fails_when_the_release_durations_never_come(monkeypatch, no_clu
     assert gate.DURATIONS_WAIT_SECONDS == 60
     assert clock.slept >= gate.DURATIONS_WAIT_SECONDS
     assert len(reads) > 1
+
+
+_CLAIM = "c1a1c1a1-1d2a-4c3b-9e8f-6a5b4c3d2e1f"
+
+
+class FakeSession:
+    """A cluster with one Session, at the level of kubectl.
+
+    ``stage`` is where its workspace is. A release takes 13 s and a wake 5 s,
+    about as on k3d, and only while an orchestrator lives; a new one goes on
+    with either. The clock is the test's, and every kubectl call takes a
+    third of a second of it.
+    """
+
+    RELEASE_SECONDS, WAKE_SECONDS = 13, 5
+
+    def __init__(self, clock, *, durations, stop_seconds=3):
+        self.clock = clock
+        self.durations = durations
+        self.stop_seconds = stop_seconds  # how long the old Pod takes to go
+        self.stage = "awake"
+        self.since = clock.now
+        self.orchestrator = "srw-orchestrator-1"
+        self.claims = {}  # stage -> UID, where it is not _CLAIM
+        self.file = None
+        self.seq = self.consumed = 0
+        self.restarts = []  # the stage at each `rollout restart`
+        self.runner = FakeRunner(
+            {
+                gate.STEP_ORCHESTRATORS: self.pods_of_the_orchestrator,
+                gate.STEP_RESTART: self.restart,
+                gate.STEP_STOP: self.stop,
+                gate.STEP_ROLLOUT: self.rolled_out,
+                "read the Session row": self.row,
+                "read the Session's queue": self.queue,
+                "read the Session's claim": self.claim,
+                "arm the model stand-in": '{"status": 200}',
+                "create the Session": self.answer({"id": _SESSION}),
+                "send a message": self.message,
+                "find the workspace Pod": self.workspace_pod,
+                "write the Session's file": self.write,
+                "read the Session's file": lambda *_: f"{self.file}\n",
+                "end the Session": self.end,
+                "resume the Session": self.resume,
+                "delete the Session": self.answer({}),
+                "look for the Session": "[]",
+            }
+        )
+        run = self.runner.run
+
+        def timed(arguments, **kwargs):
+            clock.now += 0.33
+            self.move_on()
+            return run(arguments, **kwargs)
+
+        self.runner.run = timed
+
+    @staticmethod
+    def answer(body):
+        return json.dumps({"status": 200, "text": json.dumps(body)})
+
+    def go_to(self, stage):
+        self.stage, self.since = stage, self.clock.now
+
+    def move_on(self):
+        if self.orchestrator is None:
+            return
+        after = self.clock.now - self.since
+        if self.stage == "awake" and after > gate.WAIT_SECONDS:
+            self.go_to("releasing")
+        elif self.stage == "releasing" and after > self.RELEASE_SECONDS:
+            self.go_to("asleep")
+        elif self.stage == "waking" and after > self.WAKE_SECONDS:
+            self.go_to("awake")
+            self.consumed = self.seq
+
+    def pods_of_the_orchestrator(self, *_):
+        return json.dumps({"items": [{"metadata": {"name": self.orchestrator}}]})
+
+    def restart(self, arguments, _stdin):
+        assert arguments == ["rollout", "restart", gate.ORCHESTRATOR]
+        self.restarts.append(self.stage)
+        return ""
+
+    def stop(self, arguments, _stdin):
+        assert arguments[:3] == ["delete", "pod", self.orchestrator]
+        assert "--grace-period=1" in arguments
+        self.clock.now += self.stop_seconds
+        self.move_on()
+        self.orchestrator = None
+        return ""
+
+    def rolled_out(self, arguments, _stdin):
+        assert arguments[:3] == ["rollout", "status", gate.ORCHESTRATOR]
+        self.clock.now += 40
+        self.since = self.clock.now
+        self.orchestrator = f"srw-orchestrator-{len(self.restarts) + 1}"
+        return ""
+
+    def row(self, *_):
+        asleep = self.stage in ("releasing", "asleep")
+        workspace = {
+            "awake": "ready",
+            "releasing": "retiring_process_zero",
+            "asleep": "suspended",
+            "waking": "created",
+            "ended": "deleted",
+        }[self.stage]
+        return json.dumps(
+            [
+                {
+                    "status": "suspended"
+                    if asleep
+                    else "ended"
+                    if self.stage == "ended"
+                    else "awaiting_user",
+                    "lane": "stateless",
+                    "workspace": workspace,
+                    "releasing": self.stage == "releasing",
+                    "creating": self.stage == "waking",
+                    "durations": self.durations if self.stage == "asleep" else None,
+                }
+            ]
+        )
+
+    def queue(self, *_):
+        state = "done" if self.consumed == self.seq else "queued"
+        return json.dumps(
+            [{"state": state, "input": self.seq, "consumed": self.consumed}]
+        )
+
+    def message(self, *_):
+        assert self.orchestrator is not None
+        self.seq += 1
+        if self.stage == "awake":
+            self.consumed = self.seq
+            self.since = self.clock.now
+        else:
+            self.go_to("waking")
+        return self.answer({})
+
+    def claim(self, arguments, _stdin):
+        assert arguments[:3] == ["get", "pvc", f"pvc-ws-thread-{_SESSION[:12]}"]
+        return self.claims.get(self.stage, _CLAIM)
+
+    def workspace_pod(self, *_):
+        status = {
+            "phase": "Running",
+            "containerStatuses": [{"name": gate.WORKSPACE_CONTAINER, "ready": True}],
+        }
+        pod = {"metadata": {"name": "ws-thread"}, "status": status}
+        return json.dumps({"items": [pod] if self.stage == "awake" else []})
+
+    def write(self, _arguments, stdin):
+        content = re.search(r"printf '%s' '([0-9a-f]+)' > ", stdin).group(1)
+        self.file = hashlib.sha256(content.encode()).hexdigest()
+        return ""
+
+    def end(self, *_):
+        self.go_to("ended")
+        return self.answer({})
+
+    def resume(self, *_):
+        self.go_to("waking")
+        return self.answer({})
+
+
+def _session_gate(monkeypatch, *, volumes, durations=None, **kwargs):
+    clock = _Clock()
+    monkeypatch.setattr(gate, "time", clock)
+    expected = {"quiesce": 1700, "settle": 11200}
+    if not volumes:
+        expected = _DURATIONS
+    session = FakeSession(clock, durations=durations or expected, **kwargs)
+    _use(monkeypatch, session.runner)
+    argv = [*CONFIRMED, *(["--volumes"] if volumes else [])]
+    return gate.Gate(gate.parser().parse_args(argv)), session
+
+
+@pytest.mark.parametrize("volumes", [False, True], ids=["no volume", "volume"])
+def test_the_restart_check_fires_during_sleep_and_during_wake(
+    volumes, monkeypatch, no_cluster
+):
+    g, session = _session_gate(monkeypatch, volumes=volumes)
+
+    detail = g.check_8r()
+
+    assert session.restarts == ["releasing", "waking"]
+    assert session.runner.unexpected == []
+    # Each restart: the old orchestrator is named before the moment comes, then
+    # restarted, stopped at once, and the next one waited for.
+    steps = [call.step for call in session.runner.calls]
+    restart = [gate.STEP_RESTART, gate.STEP_STOP, "read the Session row"]
+    for at in (i for i, step in enumerate(steps) if step == gate.STEP_RESTART):
+        assert steps[at - 1] == "read the Session row"
+        assert steps[at : at + 4] == [*restart, gate.STEP_ROLLOUT]
+    kept = [s for s in steps if s in (gate.STEP_ORCHESTRATORS, gate.STEP_RESTART)]
+    assert kept == [gate.STEP_ORCHESTRATORS, gate.STEP_RESTART] * 2
+    # The message that wakes it comes after the first restart is over, and the
+    # Pods to stop are known by then: a wake is short.
+    wake = [i for i, step in enumerate(steps) if step == "send a message"][1]
+    assert steps.index(gate.STEP_ROLLOUT) < wake
+    assert gate.STEP_ORCHESTRATORS not in steps[wake:]
+    assert "the sleep was cut" in detail and "the wake was cut" in detail
+    assert ("same claim" in detail) is volumes
+
+
+def test_the_jobs_of_later_checks_sleep_before_the_restart(monkeypatch, no_cluster):
+    # A job's release that a restart cuts stays open for 15 minutes.
+    g, session = _session_gate(monkeypatch, volumes=False)
+    g.jobs = {"held": _JOB, "corrupt": _JOB}
+    waited = []
+
+    def released(label):
+        waited.append((label, len(session.runner.calls)))
+        if label == "held":
+            raise gate.GateFailure("not released")
+        return _JOB
+
+    monkeypatch.setattr(g, "released_batch_job", released)
+
+    g.check_8r()
+
+    assert waited == [("held", 0), ("corrupt", 0)]
+
+
+def test_a_session_is_asleep_only_once_its_release_is_over():
+    # The release writes the record's status before it removes its marker.
+    row = {"status": "suspended", "workspace": "suspended", "releasing": True}
+    assert not gate.Gate.session_asleep(row)
+    assert gate.Gate.session_asleep({**row, "releasing": False})
+
+
+def test_a_restart_that_cuts_no_sleep_is_no_pass(monkeypatch, no_cluster):
+    # The old orchestrator goes on for its 15 s drain: the release, 13 s long,
+    # is over before it stops, and the check would prove nothing.
+    g, session = _session_gate(monkeypatch, volumes=True, stop_seconds=15)
+
+    with pytest.raises(gate.GateFailure, match="cut nothing"):
+        g.check_8r()
+    assert session.restarts == ["releasing"]
+    # The Session is removed all the same, once an orchestrator answers.
+    steps = [call.step for call in session.runner.calls]
+    assert steps.index(gate.STEP_ROLLOUT) < steps.index("delete the Session")
+
+
+def test_a_wake_that_was_faster_than_the_restart_is_said(monkeypatch, no_cluster):
+    g, session = _session_gate(monkeypatch, volumes=True)
+    session.WAKE_SECONDS = 1
+
+    assert "the wake was over before the restart" in g.check_8r()
+
+
+@pytest.mark.parametrize("check", ["8", "8r"])
+@pytest.mark.parametrize(
+    ("stage", "when"), [("asleep", "asleep"), ("awake", "after the wake")]
+)
+def test_another_claim_fails_the_session_checks(
+    check, stage, when, monkeypatch, no_cluster
+):
+    g, session = _session_gate(monkeypatch, volumes=True)
+    message = session.message
+
+    def message_that_wakes(*args):
+        if session.stage == "asleep":
+            session.claims.setdefault("awake", "d" * 8 + _CLAIM[8:])
+        return message(*args)
+
+    if stage == "asleep":
+        session.claims["asleep"] = "d" * 8 + _CLAIM[8:]
+    else:
+        session.runner.answers["send a message"] = message_that_wakes
+
+    with pytest.raises(gate.GateFailure, match=f"another claim {when}"):
+        getattr(g, f"check_{check}")()
+
+
+@pytest.mark.parametrize(
+    ("volumes", "durations", "passes"),
+    [
+        (True, {"quiesce": 1700, "settle": 11200}, True),
+        (True, _DURATIONS, False),
+        (True, {"settle": 11200}, False),
+        (False, _DURATIONS, True),
+        (False, {"quiesce": 1700, "settle": 11200}, False),
+    ],
+)
+def test_check_8_knows_the_steps_of_a_release_with_and_without_a_volume(
+    volumes, durations, passes, monkeypatch, no_cluster
+):
+    g, session = _session_gate(monkeypatch, volumes=volumes, durations=durations)
+    if passes:
+        assert "settle=" in g.check_8()
+    else:
+        with pytest.raises(gate.GateFailure, match="durations_ms"):
+            g.check_8()
+    assert session.runner.unexpected == []
 
 
 @pytest.mark.parametrize(("status", "passes"), [(200, True), (302, False)])

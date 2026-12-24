@@ -658,10 +658,12 @@ is on, a Job has waited for a review, a reply or a Resume longer than
 `orchestrator.containerIdleRelease.waitMinutes`, or a Session has waited for
 its person that long, and its workspace pod is still there.
 
-**Cause.** Some workspaces are never released: one with a volume
+**Cause.** Some workspaces are never released: a Job's with a volume
 (`workspace.pvcEnabled`), a VM workspace, a pinned Session, a legacy commissioned officer or
-conference Session, and a Session whose page is open in a browser. For the
-others the orchestrator logs each try:
+conference Session, a Session whose page is open in a browser, and a Session
+with follow-ups that still wait to be sent. There is no log line for such
+follow-ups, and no time limit: the Session stays awake until they are sent or
+removed. For the others the orchestrator logs each try:
 
 ```bash
 kubectl -n srw logs deploy/srw-orchestrator | grep "Idle release of"
@@ -672,7 +674,8 @@ The lines read `Idle release of job <id>: <result> (<reason>)` and
 
 | Reason | Means |
 |---|---|
-| `has_volume` | The workspace has a volume. |
+| `has_volume` | The Job's workspace has a volume. |
+| `pod_not_live` | The Session's pod is gone or not ready, or its volume is not the one the Session is bound to. |
 | `access_lease` | An IDE or SSH connection to the workspace is open. |
 | `warm` | The wait is not over yet. It starts again when the last IDE or SSH connection ends. |
 | `backoff` | An earlier try failed; the next one comes a wait period later. |
