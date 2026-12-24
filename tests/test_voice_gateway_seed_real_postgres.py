@@ -27,6 +27,9 @@ from orchestrator.seed.llm_config import seed
 from orchestrator.services.live.admission import line_default_voice
 from orchestrator.services.live.exchange import live_engine
 from orchestrator.services.live.ledger import record_session_usage
+from orchestrator.services.live.voice_models import own_voice
+from shared.live_voice import build_push, check_push
+from tests.test_voice_gateway_helm import CASCADES, HOSTED_KEY
 
 ROOT = Path(__file__).resolve().parents[1]
 GATEWAY = "http://srw-voice-gateway.srw.svc:18440/v1"
@@ -57,10 +60,14 @@ VALUES = {
 
 @pytest.fixture(scope="module")
 def payload(tmp_path_factory):
+    return _rendered(tmp_path_factory, VALUES)
+
+
+def _rendered(tmp_path_factory, chosen: dict) -> dict:
     if shutil.which("helm") is None:
         pytest.skip("Helm is not installed")
     values = tmp_path_factory.mktemp("voice") / "values.yaml"
-    values.write_text(yaml.safe_dump(VALUES))
+    values.write_text(yaml.safe_dump(chosen))
     result = subprocess.run(
         [
             "helm",
@@ -160,6 +167,42 @@ async def test_the_rows_name_the_voice_and_price_of_their_profile(db, payload):
         await record_session_usage(ledger, db, session)
         event = ledger.record_events.await_args.args[0][0]
         assert event.cost_usd == cost, model
+
+
+@pytest.mark.asyncio
+async def test_a_user_can_put_a_voice_together_from_what_the_chart_brings(
+    db, tmp_path_factory, monkeypatch
+):
+    """The rows of the models behind the profiles are whole: the message for the
+    gateway comes out of them, the hosted stage's key and the facts included."""
+    monkeypatch.setenv("SEED_VOICE_STAGE_2_API_KEY", "eleven-mark-77")
+    gateway = {**VALUES["voiceGateway"], "catalog": {"models": {}}}
+    gateway |= {"profiles": CASCADES, "profileSecrets": [HOSTED_KEY]}
+    payload = _rendered(tmp_path_factory, {**VALUES, "voiceGateway": gateway})
+    report = await _run_job(db, payload)
+    assert report.models_refused == []
+    voice = await own_voice(
+        db,
+        {
+            "stt": {"model": "org/whisper-7-voice"},
+            "llm": {"model": "gemma-7b-voice"},
+            "tts": {"model": "eleven_v4_turbo-voice", "voice": "alma-7"},
+        },
+        label="It",
+        grants=None,
+    )
+    push = check_push(
+        build_push("own:It", voice.engine, voice.servers, voice.request_fields)
+    )
+    assert (push["tts"]["api"], push["tts"]["api_key"]) == (
+        "elevenlabs",
+        "eleven-mark-77",
+    )
+    assert push["stt"]["model"] == "org/whisper-7"
+    assert (push["llm"]["model"], push["llm"]["max_talks"]) == ("gemma-7b", 2)
+    assert push["llm"]["context_window"] == 12288
+    # Nobody is offered them anywhere else, and none becomes a default.
+    assert await db.resolve_default_for_capability("chat") is None
 
 
 @pytest.mark.asyncio

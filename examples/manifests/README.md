@@ -80,6 +80,9 @@ spec:
     session: {connector: line, id: rtc_0a1b2c}
 ```
 
+[voice-of-three-models.yaml](voice-of-three-models.yaml) is a voice put together from
+three models of the catalog, one that hears, one that talks and one that speaks
+([A voice of three models](../../docs/api.md#a-voice-of-three-models)).
 Applying such a Job follows the rules of a job request, with the same refusals
 ([Choose the voice of a live job](../../docs/api.md#choose-the-voice-of-a-live-job)).
 A voice can also keep the sentences it is tried out with, in `live.test`
