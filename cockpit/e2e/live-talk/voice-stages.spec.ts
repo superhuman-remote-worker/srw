@@ -98,7 +98,7 @@ for (const [look, theme] of Object.entries(THEMES)) {
     // Changed, saved, and read again.
     await model(page, 'stt').selectOption('gpt-transcribe');
     await save(page);
-    await expect(page.getByText(words().workspaces.editor.saved)).toBeVisible();
+    await expect(page.getByText(words().workspaces.editor.saved, {exact: true})).toBeVisible();
     const stored = await live(page);
     expect(stored.engine.stt).toEqual({model: 'gpt-transcribe'});
     expect(stored.engine.llm).toEqual({model: GEMMA, temperature: 0.4, top_p: 0.9, top_k: 40});

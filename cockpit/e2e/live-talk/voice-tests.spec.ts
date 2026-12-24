@@ -112,7 +112,7 @@ for (const [look, theme] of Object.entries(THEMES)) {
 
     // It is kept with the voice, and there again after a save.
     await button(page.locator('app-editor-header'), words().common.save).click();
-    await expect(page.getByText(words().workspaces.editor.saved)).toBeVisible();
+    await expect(page.getByText(words().workspaces.editor.saved, {exact: true})).toBeVisible();
     const kept = {
       knows: {automation: FRONT_DESK},
       situations: [{
