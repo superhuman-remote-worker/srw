@@ -164,6 +164,7 @@ class TranscriptionSTT(SegmentedSTTService):
         timings: Timings,
         on_failure: Callable[[StageFailure], Awaitable[None]],
         on_answer: Callable[[str], None],
+        on_silence: Callable[[], Awaitable[None]],
         **kwargs,
     ):
         super().__init__(
@@ -178,6 +179,7 @@ class TranscriptionSTT(SegmentedSTTService):
         self._timings = timings
         self._on_failure = on_failure
         self._on_answer = on_answer
+        self._on_silence = on_silence
 
     async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame | None, None]:
         started = time.monotonic()
@@ -190,6 +192,7 @@ class TranscriptionSTT(SegmentedSTTService):
         self._timings.stt((time.monotonic() - started) * 1000)
         text = cut_loop(" ".join(text.split()))
         if not text or text.lower().rstrip(".!") in WHISPER_PHANTOMS:
+            await self._on_silence()
             return
         yield TranscriptionFrame(text, "", time_now_iso8601())
 

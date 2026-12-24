@@ -225,6 +225,8 @@ class CascadeEngine:
         #: anything last happened on it.
         self._caller_speaking = False
         self._turn_open = False
+        #: Whether the turn has any words yet.
+        self._turn_words = False
         self._last_busy = float("-inf")
         #: What a page is shown (``_show_state``).
         self._shown = "listening"
@@ -470,6 +472,7 @@ class CascadeEngine:
             timings=self.timings,
             on_failure=self._failed,
             on_answer=self._worked,
+            on_silence=self._nothing_said,
         )
         caller = CallerTranscripts(
             barge_in=settings.barge_in,
@@ -506,7 +509,7 @@ class CascadeEngine:
 
         @user.event_handler("on_user_turn_stopped")
         async def _turn_stopped(aggregator, strategy, message):
-            self._turn_open = False
+            self._turn_open = self._turn_words = False
             self._touch()
             self.timings.turn_released()
 
@@ -830,6 +833,12 @@ class CascadeEngine:
         self._caller_speaking = speaking
         self._touch()
 
+    async def _nothing_said(self) -> None:
+        """What sounded like speech had no words (a cough, a door). Pipecat
+        would keep the turn open for the words, five seconds long."""
+        if self._turn_open and not self._turn_words and not self._caller_speaking:
+            await self._lost_turn.end()
+
     def _line_busy(self) -> bool:
         return (
             self._caller_speaking
@@ -964,6 +973,7 @@ class CascadeEngine:
             self._last_said = (time.monotonic(), text)
         else:
             self._opening = False
+            self._turn_words = True
             self._refused = 0
             if self._sorry == "stt":
                 self._sorry = None
